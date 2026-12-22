@@ -266,6 +266,17 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
     expect(() => extractMachineTargeting(parseCliArgs(argv))).toThrow(pattern);
   });
 
+  it("rebuilds a --project address without its sign-in, and never repeats one it refuses", () => {
+    const target = (url: string) => extractMachineTargeting(parseCliArgs(["lanes", "list", "--machine", "Mac", "--project", url, "--clone", "--clone-dir", "~/Code"])).options.machineProject;
+    expect(target("https://user:fixture-secret@github.com/example/app.git")).toBe("https://github.com/example/app.git");
+    expect(target("git@github.com:example/app.git")).toBe("https://github.com/example/app.git");
+    expect(target("https://git.ade-app.dev/p/abcdefghijklmnopqrstuvwx.git")).toBe("https://git.ade-app.dev/p/abcdefghijklmnopqrstuvwx.git");
+    let refusal = "";
+    try { target("https://user:fixture-secret@evil.test/example/app.git"); } catch (error) { refusal = String(error); }
+    expect(refusal).toMatch(/--project takes the address/);
+    expect(refusal).not.toMatch(/fixture-secret|evil\.test/);
+  });
+
   it("preserves asc flags when targeting one machine", () => {
     const targeted = extractMachineTargeting(parseCliArgs(["asc", "apps", "list", "--output", "json", "--machine", "Mac"]));
     expect(targeted.options.machine).toBe("Mac");

@@ -78,7 +78,7 @@ function isLeanPrimaryPath(file: string): boolean {
   return !file.includes("/") || /^\.(?:daex|ade)\//.test(file);
 }
 
-type LeanGit = (args: string[], options?: { env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string; timedOut?: boolean }>;
+type LeanGit = (args: string[], options?: { env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string; stdoutTruncated?: boolean; timedOut?: boolean }>;
 
 /** Room for `ls-files` of a very large repository (about 60 bytes and a path per file). */
 const LEAN_GIT_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
@@ -456,8 +456,8 @@ export function laneSetupPrimaryPaths(
  * root) back on disk in a lean main folder (`finishLeanClone`), for a lane
  * setup that reads them from the project root: a template's env file
  * sources, copied paths, setup scripts and compose file. Anywhere else, or
- * for paths already there or untracked, it does nothing. Best effort: a
- * failure is logged and the setup reports the missing file itself.
+ * for paths already there or untracked, it does nothing. The caller decides
+ * whether setup may continue if a checkout fails.
  */
 export async function materializePrimaryPaths(rootPath: string, relativePaths: readonly string[], logger: Pick<Logger, "info" | "warn">): Promise<number> {
   const git = leanGitIn(rootPath);
@@ -468,7 +468,7 @@ export async function materializePrimaryPaths(rootPath: string, relativePaths: r
   if (!specs.length) return 0;
   try {
     const listed = await git(["ls-files", "-z", "-s", "-v", "--", ...specs.map((spec) => `:(literal)${spec}`)]);
-    if (listed.exitCode !== 0) throw new Error(`ls-files: ${listed.stderr.trim()}`);
+    if (listed.exitCode !== 0 || listed.stdoutTruncated) throw new Error(`ls-files: ${listed.stderr.trim()}`);
     // A file already on disk at a hidden path is someone's work: it is never overwritten, only shown to git.
     const skipped = parseIndexEntries(listed.stdout, true).filter((entry) => entry.skipWorktree);
     const onDisk = new Set(skipped.filter((entry) => fs.existsSync(path.join(rootPath, entry.file))).map((entry) => entry.file));
@@ -491,7 +491,7 @@ export async function materializePrimaryPaths(rootPath: string, relativePaths: r
     return files.length;
   } catch (error) {
     logger.warn("project_scaffold.lean_primary_paths_failed", { error: redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 300) });
-    return 0;
+    throw new Error("Could not check out the primary project files.");
   }
 }
 
@@ -750,11 +750,13 @@ export type SnapshotDeltaSyncResult = {
  * (`daex.leanPrimary = true`) and full checkouts.
  *
  * Returns `ok: false` if the repo/index is inconsistent or fetch fails so the
- * caller can safely remove the folder and fall back to a clean clone.
+ * caller can preserve the folder and report the recovery failure.
  */
 export async function syncSnapshotCheckout(
   rootPath: string,
   options: {
+    expectedOrigin: string;
+    prepareCredentials?: () => Promise<void>;
     snapshotCommit?: string | null;
     snapshotLockfileHash?: string | null;
     authEnv?: NodeJS.ProcessEnv;
@@ -778,6 +780,47 @@ export async function syncSnapshotCheckout(
   const gitDir = resolveGitMetadataDirectory(rootPath);
   if (!gitDir) return fail("missing git metadata directory");
 
+  const marker = ".daex/snapshot-provenance.json";
+  const markerPath = path.join(rootPath, marker);
+  const expected = snapshotCommit?.trim();
+  const originUrl = options.expectedOrigin.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "") + ".git";
+  if (!expected || !/^[a-f0-9]{40}$/.test(expected)) return fail("missing snapshot commit");
+  try {
+    if (!fs.lstatSync(rootPath).isDirectory() || !fs.lstatSync(path.dirname(markerPath)).isDirectory() || !fs.lstatSync(markerPath).isFile()
+      || !fs.lstatSync(path.join(rootPath, ".git")).isDirectory()) return fail("invalid snapshot metadata");
+    const proof = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    if (proof.commitSha !== expected || proof.originUrl !== originUrl) return fail("snapshot identity mismatch");
+  } catch {
+    return fail("missing or invalid snapshot provenance");
+  }
+  const pristine = async (claimed: boolean) => {
+    const [head, origin, status, index, untracked] = await Promise.all([
+      git(["rev-parse", "--verify", "HEAD"]),
+      git(["config", "--local", "--get-all", "remote.origin.url"]),
+      git(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none"]),
+      git(["ls-files", "-v", "-z"]),
+      git(["ls-files", "--others", "-z", "--", ".", ":(exclude)node_modules/**", ":(exclude)**/node_modules/**"]),
+    ]);
+    if ([head, origin, status, index, untracked].some((res) => res.exitCode !== 0 || res.stdoutTruncated)) return false;
+    return head.stdout.trim() === expected && origin.stdout.trim() === originUrl && !status.stdout
+      && !index.stdout.split("\0").some((entry) => /^[a-z]/.test(entry)
+        || (entry.startsWith("S ") && fs.existsSync(path.join(rootPath, entry.slice(2)))))
+      && untracked.stdout === (claimed ? "" : marker + "\0");
+  };
+  if (!await pristine(false)) return fail("snapshot checkout has local changes or a different origin");
+  // Claim exactly once before credentials, fetch or checkout. Never recursively remove a failed checkout.
+  try {
+    const claimed = path.join(gitDir, "snapshot-" + crypto.randomUUID());
+    fs.renameSync(markerPath, claimed);
+    if (!fs.lstatSync(claimed).isFile()) return fail("snapshot marker changed");
+    const proof = JSON.parse(fs.readFileSync(claimed, "utf8"));
+    if (proof.commitSha !== expected || proof.originUrl !== originUrl) return fail("snapshot marker changed");
+    fs.unlinkSync(claimed);
+  } catch {
+    return fail("snapshot already claimed");
+  }
+  await options.prepareCredentials?.();
+
   // Resolve default branch from origin/HEAD, falling back to current branch then `main`.
   let defaultBranch = "";
   const originHead = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { timeoutMs: 10_000 });
@@ -792,6 +835,7 @@ export async function syncSnapshotCheckout(
   }
   if (!defaultBranch) defaultBranch = "main";
 
+  const initialBranch = defaultBranch;
   // Single-ref delta fetch against origin/<default>.
   const runFetch = async (args: string[]) => (authEnv && Object.keys(authEnv).length > 0
     ? await git(args, { timeoutMs: 120_000 })
@@ -801,7 +845,6 @@ export async function syncSnapshotCheckout(
   let fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`]);
   if (fetched.exitCode !== 0 && /couldn't find remote ref/i.test(String(fetched.stderr ?? ""))) {
     // Default branch may have been renamed upstream: prune stale refs and re-resolve origin/HEAD.
-    const oldBranch = defaultBranch;
     fetched = await runFetch(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--prune", "origin"]);
     if (fetched.exitCode === 0) {
       const setHead = await runFetch(["remote", "set-head", "origin", "-a"]);
@@ -811,8 +854,8 @@ export async function syncSnapshotCheckout(
       const nextBranch = refreshedHead && refreshedHead.exitCode === 0
         ? refreshedHead.stdout.trim().replace(/^origin\//, "")
         : "";
-      if (!nextBranch || nextBranch === oldBranch) {
-        return fail(`remote default branch "${oldBranch}" no longer exists`);
+      if (!nextBranch || nextBranch === initialBranch) {
+        return fail(`remote default branch "${initialBranch}" no longer exists`);
       }
       defaultBranch = nextBranch;
     }
@@ -829,6 +872,19 @@ export async function syncSnapshotCheckout(
   }
   const targetSha = targetRef.stdout.trim();
 
+  const branch = await git(["symbolic-ref", "HEAD"]);
+  const allowed = await git(["merge-base", "--is-ancestor", expected, targetSha]);
+  const modules = await git(["ls-tree", targetSha, "--", "node_modules"]);
+  if (branch.exitCode !== 0 || branch.stdout.trim() !== "refs/heads/" + initialBranch
+    || allowed.exitCode !== 0 || modules.exitCode !== 0 || modules.stdout || !await pristine(true)) {
+    return fail("snapshot is no longer a clean fast-forward of the expected branch");
+  }
+  if (defaultBranch !== initialBranch) {
+    const renamed = await git(["branch", "-m", "--", initialBranch, defaultBranch]);
+    if (renamed.exitCode !== 0) return fail("Cannot rename the snapshot branch.");
+    const upstream = await git(["branch", "--set-upstream-to=origin/" + defaultBranch]);
+    if (upstream.exitCode !== 0) return fail("Cannot track the new default branch.");
+  }
   const lean = await isLeanPrimary(git);
   if (lean) {
     // Capture previously checked-out top-level paths so deleted files don't linger untracked.
@@ -837,9 +893,8 @@ export async function syncSnapshotCheckout(
       ? new Set(parseIndexEntries(prevListed.stdout, true).filter((entry) => !entry.skipWorktree).map((entry) => entry.file))
       : new Set<string>();
 
-    const updateBranch = await git(["update-ref", `refs/heads/${defaultBranch}`, targetSha]);
-    const pointHead = await git(["symbolic-ref", "HEAD", `refs/heads/${defaultBranch}`]);
-    if (updateBranch.exitCode !== 0 || pointHead.exitCode !== 0) {
+    const updateBranch = await git(["update-ref", "HEAD", targetSha, expected]);
+    if (updateBranch.exitCode !== 0) {
       return fail("failed to advance HEAD on lean primary");
     }
 
@@ -858,15 +913,8 @@ export async function syncSnapshotCheckout(
       return fail(msg);
     }
   } else {
-    // Full checkout: advance branch and reset working tree (`reset --hard` keeps untracked `node_modules`).
-    const checkout = await git(["checkout", "--quiet", "-B", defaultBranch, `origin/${defaultBranch}`], { timeoutMs: 2 * 60_000 });
-    if (checkout.exitCode !== 0) {
-      return fail(`checkout failed: ${redactGitOutput(checkout.stderr.trim()).slice(-200)}`);
-    }
-    const reset = await git(["reset", "--quiet", "--hard", `origin/${defaultBranch}`], { timeoutMs: 2 * 60_000 });
-    if (reset.exitCode !== 0) {
-      return fail(`reset failed: ${redactGitOutput(reset.stderr.trim()).slice(-200)}`);
-    }
+    const update = await git(["merge", "--ff-only", "--no-overwrite-ignore", targetSha], { timeoutMs: 2 * 60_000 });
+    if (update.exitCode !== 0) return fail("Cannot fast-forward the snapshot checkout.");
   }
 
   // Count commits behind the snapshot's baked SHA (if provided).

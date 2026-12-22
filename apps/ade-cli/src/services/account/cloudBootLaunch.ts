@@ -112,7 +112,7 @@ export type CloudBootLaunchDeps = {
    * (a partial clone where it can). `freshClone`: this call cloned it now, so
    * its default branch was fetched seconds ago.
    */
-  setUpProject: (originUrl: string) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
+  setUpProject: (originUrl: string, options: { partialClone: boolean }) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
   /**
    * After the clone, before the lane: brings `origin/<branch>` here for a
    * lane on an existing branch (a partial clone has its default branch only).
@@ -122,9 +122,9 @@ export type CloudBootLaunchDeps = {
   /**
    * Before the lane: puts back on disk, in the project's main folder, the
    * tracked files its lane setup reads from there (a partial clone checks out
-   * only the lane's worktree). Best effort.
+   * only the lane's worktree). A primary launch requires the whole tree.
    */
-  preparePrimary?: (projectId: string, rootPath: string) => Promise<void>;
+  preparePrimary?: (projectId: string, rootPath: string, paths?: string[]) => Promise<void>;
   /**
    * Once the launch this boot set up has started its chat: fills the clone's
    * history in the background (`startPartialCloneBackfill`). Never awaited;
@@ -716,9 +716,10 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
 
     let project: { projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null };
+    const primary = cloudCheckoutModeOf(request) === "primary";
     const cloneStartedAt = Date.now();
     try {
-      project = await deps.setUpProject(`https://${request.project.origin}.git`);
+      project = await deps.setUpProject(`https://${request.project.origin}.git`, { partialClone: !primary });
     } catch (error) {
       const raw = errorText(error);
       const sentence = github && /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
@@ -754,12 +755,6 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         logger.warn("cloud_boot_launch.branch_fetch_failed", { launchId, error: errorText(error) });
       });
     }
-    if (deps.preparePrimary) {
-      await deps.preparePrimary(project.projectId, project.rootPath).catch((error: unknown) => {
-        logger.warn("cloud_boot_launch.primary_prepare_failed", { launchId, error: errorText(error) });
-      });
-    }
-
     // Past the clone, anything that stops the hand-off is the launch's failure, reported as one.
     let pendingContinue: PendingContinue | null = null;
     // A lane that comes back (its branch is kept, or a chat of it continues) brings its other chats.
@@ -767,6 +762,12 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ? { laneId: request.lane.id, projectKey: request.project.origin }
       : null;
     try {
+      if (deps.preparePrimary) {
+        await deps.preparePrimary(project.projectId, project.rootPath, primary ? ["."] : undefined).catch((error: unknown) => {
+          logger.warn("cloud_boot_launch.primary_prepare_failed", { launchId, error: errorText(error) });
+          if (primary) throw error;
+        });
+      }
       const fallbackIntents = readCloudLaunchFileIntents(request.launch);
       const rawLaunchFiles = request.chat?.attachments?.length
         ? request.chat.attachments
@@ -1273,15 +1274,16 @@ async function follow(
       save({ launchId, phase: "handed_off", projectId });
     }
     const terminal = TERMINAL.has(snapshot.phase);
-    // The chat's creation is part of the shape, so the report that names the chat goes even with no stage change.
+    // The checkout and chat can resolve independently of stage changes.
     const chatId = chatOf(snapshot);
-    const shape = `${reportShapeOf(snapshot.phase, stages)}${chatId ? "|chat" : ""}`;
+    const shape = `${reportShapeOf(snapshot.phase, stages)}|${snapshot.laneId ?? ""}${chatId ? "|chat" : ""}`;
     if (shape === last) return terminal;
     last = shape;
     const error = snapshot.phase === "cancelled" ? STOPPED_ON_COMPUTER : snapshot.phase === "failed" ? snapshot.error : null;
     const update: CloudLaunchStagesUpdate = {
       state: REPORTED_STATE[snapshot.phase] ?? "running",
       stages,
+      ...(snapshot.laneId ? { laneId: snapshot.laneId } : {}),
       // Named only once the chat exists: the server then marks the first message sent and takes no more.
       ...(chatId ? { sessionId: chatId } : {}),
       ...(error ? { error } : {}),
@@ -1499,16 +1501,19 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         trust: () => ({ clerkIssuer: host.clerkIssuer(), directoryBaseUrl: host.directoryBaseUrl() }),
         logger,
       }),
-      setUpProject: async (originUrl) => {
+      setUpProject: async (originUrl, { partialClone }) => {
         const snapshotSync = readCloudSnapshotEnv();
+        if (snapshotSync && !/^[0-9a-f]{40}$/.test(snapshotSync.commitSha ?? "")) {
+          throw new Error("Missing snapshot revision. Start a fresh computer to preserve the existing checkout.");
+        }
         return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
-          partialClone: true,
+          partialClone,
           ...(snapshotSync ? { snapshotSync } : {}),
         });
       },
       fetchLaneBranch: (rootPath, branch) => fetchCloneBranch(rootPath, branch, logger),
-      preparePrimary: async (projectId, rootPath) => {
-        const paths = await host.laneSetupPaths(projectId);
+      preparePrimary: async (projectId, rootPath, requestedPaths) => {
+        const paths = requestedPaths ?? await host.laneSetupPaths(projectId);
         if (paths.length) await materializePrimaryPaths(rootPath, paths, logger);
       },
       // Not on a DAEX Cloud Mac: its drive is a fixed 20 GB, and the fill downloads the whole history the partial clone saved.

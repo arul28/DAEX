@@ -15,6 +15,7 @@ import {
   ACCOUNT_PROJECT_ICON_MAX_BYTES,
   type AccountProjectMetadata,
   ACCOUNT_PROJECT_MAX_BODY_BYTES,
+  ACCOUNT_PROJECT_SWITCH_MAX_BODY_BYTES,
   ACCOUNT_PROJECT_MAX_BRANCH,
   ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE,
   ACCOUNT_PROJECT_MAX_NAME,
@@ -175,8 +176,10 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       && await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return notFound();
     switch (route.kind) {
       case "hosted": {
-        const body = request.method === "GET" ? {} : await readBody(request);
-        if (!body || body === "too_large") return badRequest(UNREADABLE_REQUEST_MESSAGE);
+        const body = request.method === "GET" ? {} : await readBody(request,
+          route.action === "publish/switch" ? ACCOUNT_PROJECT_SWITCH_MAX_BODY_BYTES : ACCOUNT_PROJECT_MAX_BODY_BYTES);
+        if (body === "too_large") return fail("too_large", "That request is too large.", 413);
+        if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
         return await handleHosted(request, env, userId, route.action, route.id, body, now, ctx);
       }
       case "collection":
@@ -199,6 +202,9 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         if (cursor == null) return notFound();
         const project = await readProject(env.DB, userId, route.id);
         if (!project || project.removedAt != null) return notFound();
+        if ("iconSource" in patch && patch.iconSource === "detected" && project.storageKind === "local") {
+          return fail("local_project_icon", "Choose a custom icon for a local project.", 403);
+        }
         const notify = notifyProjectChanges(env, userId, cursor).catch(() => null);
         if (ctx) ctx.waitUntil(notify);
         else await notify;
@@ -223,10 +229,10 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
 // ---------------------------------------------------------------------------
 // Input
 
-async function readBody(request: Request): Promise<Record<string, unknown> | "too_large" | null> {
+async function readBody(request: Request, maxBytes = ACCOUNT_PROJECT_MAX_BODY_BYTES): Promise<Record<string, unknown> | "too_large" | null> {
   let read: Awaited<ReturnType<typeof readBoundedBody>>;
   try {
-    read = await readBoundedBody(request, ACCOUNT_PROJECT_MAX_BODY_BYTES);
+    read = await readBoundedBody(request, maxBytes);
   } catch {
     return null;
   }
@@ -379,6 +385,7 @@ async function handleAdd(request: Request, env: AccountProjectEnv, userId: strin
     revived: added.revived,
     cursor: await readAccountProjectsCursor(env.DB, userId),
   };
+  await notifyProjectChanges(env, userId, response.cursor).catch(() => null);
   return json(response, added.created ? 201 : 200);
 }
 
@@ -390,6 +397,7 @@ async function handleRemove(env: AccountProjectEnv, userId: string, id: string, 
   if (!project) throw new Error("account_project_row_missing");
   logAccountProject({ event: "account_project.removed", userId, projectId: removedId });
   const response: AccountProjectRemoveResponse = { project, cursor: await readAccountProjectsCursor(env.DB, userId) };
+  await notifyProjectChanges(env, userId, response.cursor).catch(() => null);
   return json(response);
 }
 
@@ -427,5 +435,6 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
   }
   const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now, new URL(request.url).searchParams.get("hosted") === "1");
   const response: AccountProjectCopiesResponse = { copies: results, cursor: await readAccountProjectsCursor(env.DB, userId) };
+  await notifyProjectChanges(env, userId, response.cursor).catch(() => null);
   return json(response);
 }

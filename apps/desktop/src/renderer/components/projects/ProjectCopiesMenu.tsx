@@ -82,7 +82,7 @@ export function ProjectCopiesMenu({
   /** False in the hosted web client, which cannot clone onto a machine. */
   canAddCopies: boolean;
   onAddCopy: (machine: CopyMachine) => void;
-  /** Offered with the "only on one machine" line when Publish can run. */
+  /** Set when Publish to GitHub can run for this project. */
   onPublish: (() => void) | null;
   /** Opens the remove dialog; null where removing cannot run (the hosted web client). */
   onRemove: (() => void) | null;
@@ -190,10 +190,10 @@ export function ProjectCopiesMenu({
         </button>
       ) : null}
       {unconnectedExpanded ? unconnected.map(renderRow) : null}
-      {onlyOneMachine ? (
+      {onlyOneMachine || onPublish ? (
         <>
           <MenuSeparator />
-          <div className="px-3 py-1.5 text-[11px] text-muted-fg/70">{onlyOneMachine}</div>
+          {onlyOneMachine ? <div className="px-3 py-1.5 text-[11px] text-muted-fg/70">{onlyOneMachine}</div> : null}
           {onPublish ? (
             <button
               type="button"

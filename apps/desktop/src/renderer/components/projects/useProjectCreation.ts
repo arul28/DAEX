@@ -3,10 +3,11 @@ import { adeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/bi
 import { BRAND } from "../../../shared/brand";
 import { checkProjectFolderName } from "../../../shared/projectFolderName";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
-import type { CreateProjectInput, CreateProjectResult, OpenProjectBinding } from "../../../shared/types";
+import type { CreateProjectInput, CreateProjectResult, OpenProjectBinding, WebCreateGithubRepoResult } from "../../../shared/types";
 import { useAccountStatus } from "../../lib/account";
 import { extractError } from "../../lib/format";
 import { connectGithubForCloud } from "../../lib/githubConnect";
+import { clearGithubReturnForm, keepGithubReturnForm, readGithubReturnForm } from "../../lib/githubReturnForm";
 import {
   createHostedProject,
   getDefaultProjectsFolder,
@@ -20,7 +21,6 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { adeCloudProjectOf } from "../../state/adeCloudTabs";
 import { useAppStore } from "../../state/appStore";
-import type { WebCreateGithubRepoInput, WebCreateGithubRepoResult } from "../../webclient/github/directAdapter";
 import { captureInstantProjectCreated } from "../home/homeAnalytics";
 import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 import { githubRepoApprovalOf, type GithubRepoApproval } from "./GithubRepoApprovalBanner";
@@ -36,7 +36,12 @@ type RetainedLocalCreation = CreateProjectResult & {
   projectId?: string;
   targetId: string | null;
   binding: OpenProjectBinding;
+  /** GitHub has it: a retry only opens it. */
+  published?: boolean;
 };
+
+const GITHUB_STATUS_TRIES = 4;
+const GITHUB_STATUS_RETRY_MS = 600;
 
 export type ProjectCreationVisibility = "private" | "public";
 
@@ -71,11 +76,16 @@ export function useProjectCreation({
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
   const githubApp = useGithubAccountApp();
 
-  const [name, setName] = useState("");
+  // What the person typed before "Connect GitHub" left the page (web).
+  const [restored] = useState(() => {
+    const kept = targetId ? null : readGithubReturnForm(accountStatus.userId);
+    return kept?.kind === "new-project" ? kept.form : null;
+  });
+  const [name, setName] = useState(restored?.name ?? "");
   // Null follows the project name. An empty string is a field the user cleared:
   // it stays empty to type in, and follows the name again (see `settleRepoSlug`).
-  const [customRepoSlug, setCustomRepoSlug] = useState<string | null>(null);
-  const [description, setDescription] = useState("");
+  const [customRepoSlug, setCustomRepoSlug] = useState<string | null>(restored?.repoSlug ?? null);
+  const [description, setDescription] = useState(restored?.description ?? "");
 
   // Publish to GitHub defaults ON when GitHub is connected, OFF when disconnected,
   // resolved once per draft so late refreshes never flip a user-touched choice.
@@ -85,8 +95,8 @@ export function useProjectCreation({
   const [githubStatusChecked, setGithubStatusChecked] = useState(false);
   const [githubWriteLogin, setGithubWriteLogin] = useState<string | null>(null);
   const [githubConnected, setGithubConnected] = useState(false);
-  const [owner, setOwner] = useState("");
-  const [visibility, setVisibility] = useState<ProjectCreationVisibility>("private");
+  const [owner, setOwner] = useState(restored?.owner ?? "");
+  const [visibility, setVisibility] = useState<ProjectCreationVisibility>(restored && !restored.isPrivate ? "public" : "private");
 
   // Desktop-only: keep strictly local until published. Signed-out desktop locks ON.
   const desktopSignedOut = !webMode && !accountLoading && !accountStatus.signedIn;
@@ -101,7 +111,14 @@ export function useProjectCreation({
   /** GitHub asks the person to approve repository creation: shown in place of `error`. */
   const [githubApproval, setGithubApproval] = useState<GithubRepoApproval | null>(null);
   const [submitAttempted, setSubmitAttempted] = useState(false);
-  const [pendingConnectPublish, setPendingConnectPublish] = useState(false);
+  // The person asked for Publish by connecting GitHub: it turns on once the account is connected.
+  const [pendingConnectPublish, setPendingConnectPublish] = useState(restored != null);
+  /** The folder exists and its publish failed: the person can go on without GitHub. */
+  const [createdUnpublished, setCreatedUnpublished] = useState(false);
+  const hostedRequestId = useRef<string | null>(null);
+  useEffect(() => {
+    hostedRequestId.current = null;
+  }, [name, publishToGithub, keepLocalOnly, targetId]);
   const createdWebRepoRef = useRef<RetainedWebGithubRepo | null>(null);
   const createdLocalRef = useRef<RetainedLocalCreation | null>(null);
 
@@ -146,10 +163,11 @@ export function useProjectCreation({
   // Probe GitHub connection once authoritative account + machine status settles
   // to set the default toggle & owner login without flipping explicit user edits.
   const githubAppLogin = githubApp.status?.githubLogin ?? null;
-  const accountGithubSettled = !githubApp.supported || githubApp.loaded;
+  const accountGithubSettled = !accountLoading && (!githubApp.supported || githubApp.loaded);
   useEffect(() => {
     let cancelled = false;
-    const probe = async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const probe = async (attempt = 1) => {
       if (!accountGithubSettled) return;
       let connected = githubApp.connected;
       let login: string | null = githubAppLogin;
@@ -157,6 +175,11 @@ export function useProjectCreation({
         try {
           const status = await window.ade.github.getStatus();
           const isUnknownStub = status?.authFailure?.message === "GitHub status is still loading.";
+          // No answer yet is not "not connected": ask again before the default is set for good.
+          if (isUnknownStub && !connected && attempt < GITHUB_STATUS_TRIES) {
+            if (!cancelled) retryTimer = setTimeout(() => void probe(attempt + 1), GITHUB_STATUS_RETRY_MS * attempt);
+            return;
+          }
           if (!isUnknownStub && status?.connected) {
             connected = true;
             login = status.writeUserLogin || status.userLogin || login;
@@ -187,25 +210,34 @@ export function useProjectCreation({
     const unsub = window.ade?.github?.onStatusChanged?.(() => void probe());
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
       unsub?.();
     };
   }, [accountGithubSettled, githubApp.connected, githubAppLogin, pendingConnectPublish]);
 
+  const handleConnectGithub = useCallback(() => {
+    setPendingConnectPublish(true);
+    // On the web the connect leaves this page: keep what was typed for the way back.
+    if (!targetId) {
+      keepGithubReturnForm(accountStatus.userId, {
+        kind: "new-project",
+        form: { name, repoSlug: customRepoSlug, owner, description, isPrivate: visibility === "private" },
+      });
+    }
+    connectGithubForCloud("repo_picker");
+  }, [accountStatus.userId, customRepoSlug, description, name, owner, targetId, visibility]);
+
   const setPublishToGithub = useCallback((next: boolean) => {
     publishTouchedRef.current = true;
     if (next && !githubConnected) {
-      setPendingConnectPublish(true);
-      connectGithubForCloud("repo_picker");
+      handleConnectGithub();
       return;
     }
+    // Turned off by hand: a connect that finishes later must not turn it back on.
+    if (!next) setPendingConnectPublish(false);
     setPublishToGithubState(next);
     if (next) setKeepLocalOnlyState(false);
-  }, [githubConnected]);
-
-  const handleConnectGithub = useCallback(() => {
-    setPendingConnectPublish(true);
-    connectGithubForCloud("repo_picker");
-  }, []);
+  }, [githubConnected, handleConnectGithub]);
 
   const setKeepLocalOnly = useCallback((next: boolean) => {
     if (desktopSignedOut) return;
@@ -256,6 +288,11 @@ export function useProjectCreation({
     return `Synced privately across your ${BRAND.NAME} devices. Publish to GitHub anytime.`;
   }, [keepLocalOnly, publishToGithub, visibility]);
 
+  const cancel = useCallback((close: () => void) => {
+    clearGithubReturnForm();
+    close();
+  }, []);
+
   const canSubmit = !pending
     && (githubStatusChecked || publishTouchedRef.current)
     && !unavailableReason
@@ -270,17 +307,44 @@ export function useProjectCreation({
       ? "Create public repository"
       : "Create project";
 
-  const submit = useCallback(async () => {
+  const finishLocalCreation = useCallback(async (created: RetainedLocalCreation) => {
+    await onCreated({
+      rootPath: created.rootPath,
+      displayName: created.displayName,
+      ...(created.projectId ? { projectId: created.projectId } : {}),
+    });
+    createdLocalRef.current = null;
+  }, [onCreated]);
+
+  /** Opens the folder a failed publish left, as it is. Publish stays in the top bar for later. */
+  const openWithoutGithub = useCallback(async () => {
+    const created = createdLocalRef.current;
+    if (!created || pending) return;
+    setPending(true);
+    setError(null);
+    setGithubApproval(null);
+    try {
+      await finishLocalCreation(created);
+    } catch (cause) {
+      setError(extractError(cause) || `${BRAND.NAME} couldn't open the project.`);
+    } finally {
+      setPending(false);
+    }
+  }, [finishLocalCreation, pending]);
+
+  const submit = useCallback(async (existingEmptyRepo = false) => {
     setSubmitAttempted(true);
     if (!canSubmit) return;
     setPending(true);
     setPendingPhase("creating");
     setError(null);
     setGithubApproval(null);
+    setCreatedUnpublished(false);
     try {
       // Web (no local folder required): either create + register GitHub repo directly,
       // or create a private DAEX-hosted project on the account directory.
       if (webMode && !targetId) {
+        clearGithubReturnForm();
         if (publishToGithub) {
           setPendingPhase("publishing");
           const requestedOwner = (owner.trim() || githubWriteLogin || "").trim();
@@ -301,9 +365,7 @@ export function useProjectCreation({
             repo = cached;
           }
           if (!repo) {
-            const directApi = window.ade?.githubDirect as {
-              createProjectRepository?: (arg: WebCreateGithubRepoInput) => Promise<WebCreateGithubRepoResult>;
-            } | undefined;
+            const directApi = window.ade?.githubDirect;
             if (typeof directApi?.createProjectRepository !== "function") {
               throw new Error("Creating a GitHub repository from the web requires updating DAEX.");
             }
@@ -313,6 +375,7 @@ export function useProjectCreation({
               ...(description.trim() ? { description: description.trim() } : {}),
               isPrivate: wantPrivate,
               personalLogin: githubWriteLogin,
+              existingEmptyRepo,
             });
             repo = { ...createdRepo, requestedOwner, requestedName };
             createdWebRepoRef.current = repo;
@@ -343,6 +406,7 @@ export function useProjectCreation({
           created = await createHostedProject({
             name: trimmedName,
             initialSeed: true,
+            requestId: hostedRequestId.current ??= crypto.randomUUID(),
           });
         } catch (hostedError) {
           const { reason } = classifyCloudCreateFailure(hostedError);
@@ -357,6 +421,7 @@ export function useProjectCreation({
           outcome: "completed",
           durationMs: Date.now() - hostedStartedAt,
         });
+        hostedRequestId.current = null;
         noteAccountProjectChange({ added: created.project });
         const store = useAppStore.getState();
         const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
@@ -385,13 +450,24 @@ export function useProjectCreation({
 
       let createdEntry = reusableLocal;
       if (!createdEntry) {
+        const createLocal = createProject ?? window.ade.project.createLocal;
+        const effectiveParent = parentDir.trim()
+          || (await getDefaultProjectsFolder(targetId))
+          || (await window.ade.project.getDefaultParentDir().catch(() => ""));
+        if (!effectiveParent) {
+          setError("Choose a folder for the new project.");
+          return;
+        }
         let daexRemoteUrl: string | undefined;
         if (!publishToGithub && !keepLocalOnly && !desktopSignedOut) {
+          const preflight = { name: trimmedName, parentDir: effectiveParent, validateOnly: true };
+          await createLocal(preflight);
           const hostedStartedAt = Date.now();
           try {
             const hosted = await createHostedProject({
               name: trimmedName,
               initialSeed: false,
+              requestId: hostedRequestId.current ??= crypto.randomUUID(),
             });
             noteAccountProjectChange({ added: hosted.project });
             daexRemoteUrl = hosted.remoteUrl;
@@ -410,20 +486,13 @@ export function useProjectCreation({
           }
         }
 
-        const createLocal = createProject ?? window.ade.project.createLocal;
-        const effectiveParent = parentDir.trim()
-          || (await getDefaultProjectsFolder(targetId))
-          || (await window.ade.project.getDefaultParentDir().catch(() => ""));
-        if (!effectiveParent) {
-          setError("Choose a folder for the new project.");
-          return;
-        }
         const createdLocal: CreateProjectResult & { projectId?: string } = await createLocal({
           name: trimmedName,
           parentDir: effectiveParent,
           initialCommit: true,
           ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
         });
+        hostedRequestId.current = null;
         const pinnedBinding: OpenProjectBinding = targetId && createdLocal.projectId
           ? {
               kind: "remote",
@@ -450,14 +519,13 @@ export function useProjectCreation({
         createdLocalRef.current = createdEntry;
       }
 
-      if (publishToGithub && typeof window.ade?.github?.publishCurrentProject === "function") {
-        // Keep the dialog open while publishing, and pin publish to the exact created project/machine.
+      if (publishToGithub && !createdEntry.published && typeof window.ade?.github?.publishCurrentProject === "function") {
+        // Publish to the project just made, by its own address. This window
+        // stays in front until it worked, so an error or an approval shows here.
         setPendingPhase("publishing");
-        const store = useAppStore.getState();
-        if (createdEntry.binding.kind === "remote") {
-          await store.switchRemoteProject(createdEntry.binding.targetId, createdEntry.binding.projectId);
-        } else {
-          await store.switchProjectToPath(createdEntry.rootPath);
+        if (createdEntry.binding.kind === "local") {
+          // This window may only reach a folder it has open: open it behind Home.
+          await useAppStore.getState().switchProjectToPath(createdEntry.rootPath, { behindHome: true });
         }
         const effectiveOwner = owner.trim() || githubWriteLogin || undefined;
         const published = await window.ade.github.publishCurrentProject({
@@ -470,15 +538,12 @@ export function useProjectCreation({
           const message = (published as { error?: unknown }).error;
           throw new Error(typeof message === "string" && message.trim() ? message : "Couldn't publish to GitHub.");
         }
+        createdEntry.published = true;
       }
 
-      createdLocalRef.current = null;
-      await onCreated({
-        rootPath: createdEntry.rootPath,
-        displayName: createdEntry.displayName,
-        ...(createdEntry.projectId ? { projectId: createdEntry.projectId } : {}),
-      });
+      await finishLocalCreation(createdEntry);
     } catch (cause) {
+      setCreatedUnpublished(publishToGithub && createdLocalRef.current != null && !createdLocalRef.current.published);
       const approval = publishToGithub ? githubRepoApprovalOf(cause, repoSlug || trimmedName) : null;
       setGithubApproval(approval);
       if (!approval) setError(extractError(cause) || `${BRAND.NAME} couldn't create the project.`);
@@ -491,6 +556,7 @@ export function useProjectCreation({
     createProject,
     description,
     desktopSignedOut,
+    finishLocalCreation,
     githubWriteLogin,
     keepLocalOnly,
     machineName,
@@ -539,9 +605,12 @@ export function useProjectCreation({
     ownerError: submitAttempted || owner.trim() ? ownerError : null,
     error,
     githubApproval,
+    cancel,
+    openWithoutGithub: createdUnpublished ? () => void openWithoutGithub() : undefined,
     pending,
     canSubmit,
     submitLabel,
-    submit,
+    submit: () => submit(),
+    useExistingRepo: webMode && !targetId ? () => void submit(true) : undefined,
   };
 }

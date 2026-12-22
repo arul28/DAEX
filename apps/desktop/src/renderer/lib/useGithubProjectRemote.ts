@@ -62,6 +62,8 @@ export function useGithubProjectRemote(
     setRefreshKey((value) => value + 1);
   }, []);
 
+  useEffect(() => window.ade.project.onAccountListChanged?.(refresh), [refresh]);
+
   useEffect(() => {
     const readPin = tabPinRef.current;
     if (!projectRoot || namedRepository || !readPin) {
@@ -114,7 +116,7 @@ export function useGithubProjectRemote(
 
   if (projectRoot && namedRepository) {
     const onGitHub = tab?.kind === "account" && tab.repoKeys.some((key) => key.toLowerCase().startsWith("repo:github.com/"));
-    const onDaex = tab?.kind === "account" && tab.repoKeys.some((key) => isDaexHostedRemote(key));
+    const onDaex = !onGitHub && tab?.kind === "account" && tab.repoKeys.some((key) => isDaexHostedRemote(key));
     const isLocalOnly = tab?.kind === "account" && tab.repoKeys.every((key) => key.startsWith("local:"));
     return {
       loading: false,
@@ -126,7 +128,7 @@ export function useGithubProjectRemote(
   }
   const current = projectRoot && answer?.root === projectRoot ? answer : null;
   const tabOrigin = tabPin?.kind === "remote" ? tabPin.gitOriginUrl : null;
-  const isDaexHosted = isDaexHostedRemote(tabOrigin);
+  const isDaexHosted = !current?.hasGitHubRemote && isDaexHostedRemote(tabOrigin);
   return {
     loading: Boolean(projectRoot) && pendingRoot === projectRoot,
     hasGitHubRemote: isDaexHosted ? false : (current?.hasGitHubRemote ?? null),

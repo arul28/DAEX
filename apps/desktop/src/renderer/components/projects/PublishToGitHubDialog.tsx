@@ -9,11 +9,13 @@ import {
   LockSimple,
   SpinnerGap,
 } from "@phosphor-icons/react";
-import type { GitHubStatus, PublishProjectResult } from "../../../shared/types";
+import type { GitHubStatus, OpenProjectBinding, PublishProjectErrorCode, PublishProjectResult } from "../../../shared/types";
 import { extractCodeFromMessage, parseCodedErrorMessage } from "../../lib/codedError";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { extractError } from "../../lib/format";
+import { useAccountStatus } from "../../lib/account";
 import { connectGithubForCloud } from "../../lib/githubConnect";
+import { clearGithubReturnForm, keepGithubReturnForm, type PublishFormDraft } from "../../lib/githubReturnForm";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
@@ -51,16 +53,20 @@ export type PublishToGitHubDialogProps = {
   onOpenChange: (open: boolean) => void;
   defaultRepoName: string;
   /** Runs once the repository exists (before the person closes the done screen). */
-  onPublished: (result: PublishProjectResult) => void;
+  onPublished: (result: PublishProjectResult, pin: OpenProjectBinding) => void;
   /** The computers that clone the project once it is published: the description names them. */
   copyToNames?: readonly string[];
   /** Current project storage backing before publish (`daex` vs `local`). */
   storageKind?: PublishStorageKind;
+  /** A DAEX-hosted project the account publishes from the web, by its account id. No computer has to be on. */
+  hostedBinding?: OpenProjectBinding | null;
+  /** What the person typed before "Connect GitHub" left the page. */
+  restoredForm?: PublishFormDraft | null;
   /** Which UI entry point opened the dialog. */
   trigger?: PublishTrigger;
 };
 
-type PublishError = { code: string; message: string; approval?: GithubRepoApproval };
+type PublishError = { code: string; message: string; detail?: string; approval?: GithubRepoApproval };
 type TokenError = { message: string; kind: NoticeKind };
 
 /** As wide as Add a project, so the same fields read the same. */
@@ -93,6 +99,11 @@ function validateOwner(rawOwner: string): OwnerValidation {
   return { ok: true };
 }
 
+/** GitHub's own "New repository" form, filled in. */
+function newGithubRepoUrl(name: string, owner: string, isPrivate: boolean): string {
+  return `https://github.com/new?name=${encodeURIComponent(name)}${owner ? `&owner=${encodeURIComponent(owner)}` : ""}&visibility=${isPrivate ? "private" : "public"}`;
+}
+
 function detectTokenType(token: string): "classic" | "fine-grained" | "unknown" {
   if (token.startsWith("github_pat_")) return "fine-grained";
   if (token.startsWith("ghp_")) return "classic";
@@ -105,13 +116,22 @@ const TOKEN_TYPE_LABEL: Record<ReturnType<typeof detectTokenType>, string> = {
   unknown: "Unknown format",
 };
 
+const DESTINATION_NOT_EMPTY: PublishProjectErrorCode = "destination_not_empty";
+const PUBLIC_NEEDS_DESKTOP: PublishProjectErrorCode = "public_publish_requires_desktop";
+
+/** The web can't read the whole history for secrets, so a public publish starts on a computer. */
+const PUBLIC_NEEDS_DESKTOP_NOTE =
+  `To publish publicly, open this project in ${BRAND.NAME} on your computer. It checks the full history for secrets first. You can publish privately from here.`;
+
 /**
  * Answers about the project or the chosen name, not failures: the project
  * already has a remote, or the name is taken. A warning with nothing to report.
  */
-const PUBLISH_STATE_CODES = new Set([
+const PUBLISH_STATE_CODES = new Set<string>([
   "remote_already_exists",
   "repo_name_taken",
+  DESTINATION_NOT_EMPTY,
+  PUBLIC_NEEDS_DESKTOP,
   GITHUB_OWNER_NOT_FOUND_CODE,
 ]);
 
@@ -155,16 +175,18 @@ export function PublishToGitHubDialog({
   defaultRepoName,
   onPublished,
   storageKind = "local",
+  hostedBinding = null,
+  restoredForm = null,
   trigger = "dialog",
 }: PublishToGitHubDialogProps) {
   // Publish is offered for a project with no GitHub remote, which has one
   // copy: the tab's. Every call goes to that copy's machine. On the web the
   // account itself publishes a project synced with DAEX, with the account's
-  // GitHub connection: no computer has to be on, and the open tab names the project.
-  const accountPublishes = isWebClientMode() && storageKind === "daex";
+  // GitHub connection: no computer has to be on, and `hostedBinding` names the project.
+  const accountPublishes = isWebClientMode() && (hostedBinding != null || storageKind === "daex");
   const onlinePin = useOnlineCopyPins(open)[0] ?? null;
   const openBinding = useAppStore((state) => state.projectBinding);
-  const pin = onlinePin ?? (accountPublishes ? openBinding : null);
+  const pin = hostedBinding ?? onlinePin ?? (accountPublishes ? openBinding : null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const [owner, setOwner] = useState("");
@@ -190,6 +212,9 @@ export function PublishToGitHubDialog({
   const githubApp = useGithubAccountApp();
   const [copiedUrl, setCopiedUrl] = useState(false);
   const attemptedRef = useRef(false);
+  const { status: accountStatus } = useAccountStatus();
+  const restoredFormRef = useRef(restoredForm);
+  restoredFormRef.current = restoredForm;
 
   const connectButtonRef = useRef<HTMLButtonElement | null>(null);
   const nameRef = useRef<HTMLInputElement | null>(null);
@@ -215,10 +240,11 @@ export function PublishToGitHubDialog({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    setOwner("");
-    setName(defaultRepoName);
-    setDescription("");
-    setIsPrivate(true);
+    const restored = restoredFormRef.current;
+    setOwner(restored?.owner ?? "");
+    setName(restored?.name.trim() ? restored.name : defaultRepoName);
+    setDescription(restored?.description ?? "");
+    setIsPrivate(restored?.isPrivate ?? true);
     setPending(false);
     setError(null);
     setSuccess(null);
@@ -282,11 +308,14 @@ export function PublishToGitHubDialog({
   const validation = useMemo(() => validateRepoName(name), [name]);
   const trimmedOwner = owner.trim();
   const trimmedName = name.trim();
-  const canSubmit = ownerValidation.ok && validation.ok && !pending && pin != null;
+  const publicNeedsDesktop = accountPublishes && !isPrivate;
+  const canSubmit = ownerValidation.ok && validation.ok && !pending && pin != null && !publicNeedsDesktop;
 
-  const handleSubmit = useCallback(async () => {
+  const handleSubmit = useCallback(async (existingEmptyRepo = false) => {
     const pin = pinRef.current;
-    if (!ownerValidation.ok || !validation.ok || pending || !pin) return;
+    if (!ownerValidation.ok || !validation.ok || pending || !pin || publicNeedsDesktop) return;
+    // The way round a missing permission stays on screen until one attempt works.
+    const openApproval = error?.approval;
     setPending(true);
     setError(null);
     attemptedRef.current = true;
@@ -298,6 +327,7 @@ export function PublishToGitHubDialog({
     });
     try {
       const result = await window.ade.github.publishCurrentProject({
+        ...(existingEmptyRepo ? { existingEmptyRepo } : {}),
         ...(trimmedOwner ? { owner: trimmedOwner } : {}),
         name: trimmedName,
         description: description.trim() || undefined,
@@ -311,7 +341,7 @@ export function PublishToGitHubDialog({
         credentialSource,
         trigger,
       });
-      onPublished(result);
+      onPublished(result, pin);
     } catch (err) {
       const code = extractCodeFromMessage(err);
       const parsedMessage = parseCodedErrorMessage(err).message || extractError(err);
@@ -325,6 +355,18 @@ export function PublishToGitHubDialog({
       const approval = githubRepoApprovalOf(err, trimmedName);
       if (approval) {
         setError({ code: GITHUB_REPO_APPROVAL_CODE, message: parsedMessage, approval });
+      } else if (
+        code === DESTINATION_NOT_EMPTY
+        || (code === "repo_name_taken" && /branches or tags/i.test(parsedMessage))
+      ) {
+        setError({
+          code: DESTINATION_NOT_EMPTY,
+          message: `${trimmedOwner ? `${trimmedOwner}/` : ""}${trimmedName} is not empty`,
+          detail: "The repository must have no commits, README, branches, or tags. Empty it, or use another name.",
+          ...(openApproval ? { approval: openApproval } : {}),
+        });
+      } else if (code === PUBLIC_NEEDS_DESKTOP) {
+        setError({ code, message: `Publishing publicly needs ${BRAND.NAME} on your computer`, detail: PUBLIC_NEEDS_DESKTOP_NOTE });
       } else if (code === "github_not_connected" && accountPublishes) {
         setConnection("disconnected");
       } else if (code === "github_not_connected") {
@@ -357,7 +399,7 @@ export function PublishToGitHubDialog({
     } finally {
       setPending(false);
     }
-  }, [accountPublishes, applyStatus, credentialSource, description, isPrivate, onPublished, ownerValidation.ok, pending, storageKind, trigger, trimmedName, trimmedOwner, validation.ok]);
+  }, [accountPublishes, applyStatus, credentialSource, description, error?.approval, isPrivate, onPublished, ownerValidation.ok, pending, publicNeedsDesktop, storageKind, trigger, trimmedName, trimmedOwner, validation.ok]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -435,6 +477,17 @@ export function PublishToGitHubDialog({
     onOpenChange(false);
   }, [onOpenChange]);
 
+  // On the web the connect leaves this page: keep what was typed for the way back.
+  const handleConnectGithub = useCallback((entry: "tool_gate" | "repo_picker") => {
+    if (hostedBinding?.kind === "remote") {
+      keepGithubReturnForm(accountStatus.userId, {
+        kind: "publish",
+        form: { accountProjectId: hostedBinding.projectId, owner: trimmedOwner, name: trimmedName, description, isPrivate },
+      });
+    }
+    connectGithubForCloud(entry);
+  }, [accountStatus.userId, description, hostedBinding, isPrivate, trimmedName, trimmedOwner]);
+
   const handleCopyUrl = useCallback((url: string) => {
     void copyTextToClipboard(url).then((ok) => {
       if (!ok) return;
@@ -457,6 +510,7 @@ export function PublishToGitHubDialog({
         failureKind: "cancelled",
       });
     }
+    if (!next) clearGithubReturnForm();
     onOpenChange(next);
   }, [connectMode, credentialSource, onOpenChange, storageKind, success, trigger]);
 
@@ -530,6 +584,9 @@ export function PublishToGitHubDialog({
               </button>
             </div>
           </div>
+          {success.recoveryNote ? <p>{success.recoveryNote}</p>
+            : success.retainedPrivateSaves?.length
+              ? <p>Private autosaves remain available for recovery and were not pushed to GitHub.</p> : null}
           {!pushed ? (
             <Banner
               layout="inline"
@@ -612,7 +669,7 @@ export function PublishToGitHubDialog({
             if (tokenDraft.trim().length > 0) {
               void handleSaveToken();
             } else {
-              connectGithubForCloud("repo_picker");
+              handleConnectGithub("repo_picker");
             }
           },
           disabled: checkingGh,
@@ -737,7 +794,7 @@ export function PublishToGitHubDialog({
               type="button"
               className="kit-btn ade-project-primary"
               aria-busy={githubApp.connecting}
-              onClick={() => connectGithubForCloud("tool_gate")}
+              onClick={() => handleConnectGithub("tool_gate")}
             >
               {githubApp.connecting ? <SpinnerGap size={14} weight="bold" className="motion-safe:animate-spin" aria-hidden /> : null}
               {githubApp.connecting ? "Finish on GitHub" : "Connect GitHub"}
@@ -817,6 +874,7 @@ export function PublishToGitHubDialog({
           onDescriptionChange={setDescription}
           isPrivate={isPrivate}
           onPrivateChange={setIsPrivate}
+          visibilityNote={publicNeedsDesktop ? PUBLIC_NEEDS_DESKTOP_NOTE : null}
           disabled={pending}
         />
 
@@ -832,9 +890,36 @@ export function PublishToGitHubDialog({
             }}
           />
         ) : null}
+        {error?.detail ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "publish-github-destination",
+              tone: "warning",
+              report: false,
+              title: error.message,
+              detail: error.detail,
+              ...(error.code === DESTINATION_NOT_EMPTY && !error.approval
+                ? {
+                    actions: [
+                      {
+                        label: "Create empty repo on GitHub",
+                        variant: "link" as const,
+                        href: newGithubRepoUrl(trimmedName, trimmedOwner, isPrivate),
+                      },
+                      ...(accountPublishes
+                        ? [{ label: "Use existing empty repo", variant: "link" as const, onClick: () => void handleSubmit(true) }]
+                        : []),
+                    ],
+                  }
+                : {}),
+            }}
+          />
+        ) : null}
         {error?.approval ? (
           <GithubRepoApprovalBanner
             approval={error.approval}
+            useExistingRepo={accountPublishes ? () => void handleSubmit(true) : undefined}
             retryLabel={isPrivate ? "Publish to GitHub" : "Publish publicly"}
             extraAction={accountPublishes ? undefined : {
               label: githubCliOnly ? "Use GitHub CLI" : "Use CLI or token",
@@ -857,7 +942,7 @@ export function PublishToGitHubDialog({
               actions: [
                 {
                   label: "Create on GitHub",
-                  href: `https://github.com/new?name=${encodeURIComponent(trimmedName)}${trimmedOwner ? `&owner=${encodeURIComponent(trimmedOwner)}` : ""}&visibility=${isPrivate ? "private" : "public"}`,
+                  href: newGithubRepoUrl(trimmedName, trimmedOwner, isPrivate),
                 },
                 {
                   label: githubCliOnly ? "Use GitHub CLI" : "Use gh CLI or paste a token",
@@ -869,7 +954,7 @@ export function PublishToGitHubDialog({
               ],
             }}
           />
-        ) : error ? (
+        ) : error && !error.detail ? (
           <Banner
             layout="inline"
             model={{

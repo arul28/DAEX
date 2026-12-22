@@ -34,6 +34,7 @@ import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
+import { recordUnverifiedSpend, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
 import { handleOwnerPromo } from "../src/cloud/promoCodes";
@@ -310,6 +311,8 @@ function buildHarness(): Harness {
   };
 }
 
+const openFreeGate = () => harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
+
 function seedAccount(data: Harness, userId: string, overrides: Row = {}): void {
   data.insert("cloud_accounts", {
     user_id: userId,
@@ -551,7 +554,7 @@ describe("ADE Cloud account", () => {
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/sleep`)).status).toBe(200);
     }, 2000],
   ])("charges one stretch once: %s", async (_label, run, expectedMilli) => {
-    seedAccount(harness, OWNER);
+    seedAccount(harness, OWNER, { free_github_exempt: 1 });
     seedComputer(harness, { awake_since: NOW - HOUR, machine_key: "key-a" });
     harness.insert("machines", { user_id: OWNER, machine_key: "key-a", last_seen_at: NOW });
     provide(harness);
@@ -4692,6 +4695,7 @@ describe("ADE Cloud server launcher", () => {
   });
 
   describe("a default-size launch whose setup runs out of memory", () => {
+    beforeEach(openFreeGate);
     const LAUNCH_2 = "7a2e4c6b-1d3f-4a5b-8c9d-0e1f2a3b4c5d";
     const LANE_2 = "3c5e7a9b-2d4f-4b6a-8c1d-9e0f1a2b3c4d";
     const moveUp = (launchId = LAUNCH, instanceId = "madenew12345") =>
@@ -5658,6 +5662,7 @@ describe("ADE Cloud server launcher", () => {
  * running it without end, and taking a delivery nobody signed.
  */
 describe("ADE Cloud automations", () => {
+  beforeEach(openFreeGate);
   const VERSION = "2026-11-09T12:00:00.000Z";
   const spec = (triggers: unknown[], limits: Record<string, unknown> = {}) => ({
     name: "Nightly review",
@@ -7971,6 +7976,7 @@ describe("ADE Cloud lane backups", () => {
 });
 
 describe("ADE Cloud iPhone", () => {
+  beforeEach(openFreeGate);
   const PERIOD = NOW - 8 * DAY;
 
   /** A paid Pro account on sub_1 with the ADE Cloud iPhone on. */
@@ -8419,6 +8425,22 @@ describe("ADE Cloud iPhone", () => {
   }
 
   const startPhone = (needs?: string[]) => harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], ...(needs ? { needs } : {}) });
+
+  it("counts a Free NoMac settlement once and closes admission at $50 even without a start flag", async () => {
+    seedPhoneTester("nomac", "off", { free: true });
+    const asked = phoneStartNetwork("ok");
+    expect((await startPhone()).status).toBe(200);
+    await recordUnverifiedSpend(harness.env, OWNER, "compute", 49_985_000, clock);
+    const end = () => nomacDelivery("ses_new", clock, "phone.ended", {
+      state: "ended", cost: { billed_seconds: 60, accrued_microunits: "15000" },
+    });
+    expect((await end()).status).toBe(200);
+    expect((await end()).status).toBe(200);
+    expect(await unverifiedSummary(harness.env, clock)).toMatchObject({ totalMicros: 50_000_000, breakdown: { nomac: 15_000 } });
+    expect(harness.row("select value from cloud_settings where key = 'free_github_gate'").value).toBe("on");
+    expect(await errorCode(await startPhone())).toBe("github_required");
+    expect(asked).toEqual(["nomac"]);
+  });
 
   it("gives tunnel-only credentials to the owner of the live tunnel-capable phone", async () => {
     seedPhoneAccount();
@@ -9452,7 +9474,6 @@ describe("ADE Cloud iPhone", () => {
     harness.insert("cloud_settings", { key: "free_cost_mtd_micros", value: "10000000", updated_at: clock });
     const calls = revylBuildNetwork({ start: 200, job: "running" });
 
-    harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
     harness.exec("update cloud_settings set value = '0' where key = 'free_cost_mtd_micros'");
     const unverified = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
     expect([unverified.status, await errorCode(unverified)]).toEqual([403, "phone_needs_verification"]);
@@ -9535,6 +9556,7 @@ describe("ADE Cloud iPhone", () => {
 });
 
 describe("ADE Cloud server moves", () => {
+  beforeEach(openFreeGate);
   const MOVE = "6f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
   const OTHER_MOVE = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
   const TARGET = "madenew12345";
@@ -14720,6 +14742,7 @@ describe("Pricing v3's ad price", () => {
         expect(harness.rows("select state from cloud_launches")).toEqual([{ state: "failed" }]);
       }
     }
+    if (c.madeBy?.kind === "automation") openFreeGate();
     const answer = await firstMessage();
     expect(answer.status).toBe(status);
     const made = harness.rows("select instance_id, multiplier_milli, ad_full_milli from cloud_computers where deleted_at is null and instance_id not like 'pending:%'");

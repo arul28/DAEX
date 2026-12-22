@@ -2801,7 +2801,8 @@ describe("githubService.publishCurrentProject", () => {
     process.env.GITHUB_TOKEN = "ghp_env_token";
   });
 
-  function localPublishGit(options: { empty?: boolean; pushError?: string; addError?: string } = {}) {
+  function localPublishGit(options: { nonempty?: boolean; empty?: boolean; pushError?: string; addError?: string } = {}) {
+    let pushed = false;
     const refs = options.empty ? "" : ["heads/main", "heads/topic", "tags/v1"]
       .map((ref, index) => `${String(index + 1).repeat(40)} refs/${ref}\n`).join("");
     runGitMock.mockImplementation(async (args: string[]) => {
@@ -2811,8 +2812,12 @@ describe("githubService.publishCurrentProject", () => {
       if (args[0] === "remote" && args[1] === "add") return options.addError ? fail(options.addError) : ok();
       if (args[0] === "for-each-ref") return ok(args.includes("refs/heads") ? refs : "");
       if (args[0] === "update-ref") return ok();
-      if (args[0] === "push") return options.pushError ? fail(options.pushError) : ok();
-      if (args[0] === "ls-remote") return ok(refs);
+      if (args[0] === "push") {
+        pushed = !options.pushError;
+        return options.pushError ? fail(options.pushError) : ok();
+      }
+      if (args[0] === "status" || args[0] === "rev-list") return ok();
+      if (args[0] === "ls-remote") return ok(pushed || options.nonempty ? refs : "");
       throw new Error(`Unexpected git command: ${args.join(" ")}`);
     });
   }
@@ -2847,10 +2852,10 @@ describe("githubService.publishCurrentProject", () => {
 	    });
 	    const gitCalls = runGitMock.mock.calls.map((c) => c[0]);
     const push = gitCalls.find((args) => args[0] === "push");
-    expect(push).toContainEqual(expect.stringMatching(/:refs\/heads\/\*$/));
-    expect(push).toContainEqual(expect.stringMatching(/:refs\/tags\/\*$/));
+    expect(push).toContainEqual(expect.stringMatching(/:refs\/heads\/main$/));
+    expect(push).toContainEqual(expect.stringMatching(/:refs\/tags\/v1$/));
     expect(push.join(" ")).not.toContain("refs/daex/save");
-    const verify = gitCalls.findIndex((args) => args[0] === "ls-remote");
+    const verify = gitCalls.findIndex((args, index) => index > gitCalls.indexOf(push) && args[0] === "ls-remote");
     expect(verify).toBeGreaterThan(-1);
     expect(gitCalls.findIndex((args) => args[0] === "remote" && args[1] === "add")).toBeGreaterThan(verify);
 	  });
@@ -3143,10 +3148,10 @@ describe("githubService.publishCurrentProject", () => {
   // with commits isn't a leftover, and pushing a private project into a public
   // one publishes it.
   it.each([
-    { label: "the existing repo has commits", size: 1234, existingPrivate: true },
+    { label: "the existing repo has commits despite a rounded size of zero", size: 0, existingPrivate: true },
     { label: "the empty existing repo is public and the request is private", size: 0, existingPrivate: false },
   ])("throws repo_name_taken without touching origin when $label", async ({ size, existingPrivate }) => {
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    localPublishGit({ nonempty: existingPrivate });
 
     mockFetch.mockResolvedValueOnce(
       jsonResponse(422, {
@@ -3173,7 +3178,7 @@ describe("githubService.publishCurrentProject", () => {
     }
     expect(caught).toBeInstanceOf(Error);
     expect(caught.code).toBe("repo_name_taken");
-    expect(runGitMock.mock.calls.map((c) => c[0])).toEqual([["remote", "get-url", "origin"]]);
+    expect(runGitMock.mock.calls.some(([args]) => args[0] === "push" || args[1] === "add")).toBe(false);
   });
 });
 

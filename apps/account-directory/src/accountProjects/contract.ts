@@ -56,8 +56,9 @@ export const ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT = 20;
 export const ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE = 200;
 /** Copies on the account, all machines together. */
 export const ACCOUNT_PROJECT_MAX_COPIES = 2_000;
-/** Largest request body the routes read. */
+/** Switch also carries the verified ref manifest. */
 export const ACCOUNT_PROJECT_MAX_BODY_BYTES = 256 * 1024;
+export const ACCOUNT_PROJECT_SWITCH_MAX_BODY_BYTES = 1_200_000;
 export const ACCOUNT_PROJECT_MAX_ROOT_PATH = 1_024;
 export const ACCOUNT_PROJECT_MAX_OWNER = 100;
 export const ACCOUNT_PROJECT_MAX_NAME = 100;

@@ -498,7 +498,7 @@ import {
   createDaexGitTokenClient,
   setDefaultDaexGitTokenClient,
 } from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
-import { setDaexGitTokenAnswer } from "../../desktop/src/main/services/github/githubShellShim";
+import { noteGuestTurnForGitTokens, setDaexGitTokenAnswer } from "../../desktop/src/main/services/github/githubShellShim";
 import { resolveAccountProjectIdByDaexSlug } from "./services/projects/accountProjectSync";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
@@ -1916,8 +1916,7 @@ export async function createAdeRuntime(args: {
       logger,
     });
     setDefaultDaexGitTokenClient(daexGitTokenClient);
-    setDaexGitTokenAnswer(async (slug, { scope, isGuest }) => {
-      if (isGuest) return null;
+    setDaexGitTokenAnswer(async (slug, { scope }) => {
       const result = await daexGitTokenClient.getTokenForSlug(slug, scope);
       return result?.token ?? null;
     });
@@ -4245,6 +4244,7 @@ export async function createAdeRuntime(args: {
         getLocalGitHubToken: () => headlessLinearServices.githubService.getGitTransportTokenOrThrowAsync(),
         onLinearIssueChatLinked: publishLinearChatLink,
         onEvent: (event) => {
+          noteGuestTurnForGitTokens(projectRoot, event.sessionId, event.event);
           feedDemoTrackFromChatEvent(event);
           noteCloudPhoneChatTurn(event);
           noteChatEventForMcp(mcpProjectId, event);

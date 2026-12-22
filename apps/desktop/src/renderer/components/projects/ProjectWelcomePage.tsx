@@ -34,13 +34,14 @@ import {
 import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
-import { useAddProjectRequest } from "../../state/addProjectRequest";
+import { refreshAccountProjectList } from "../../state/accountProjectListClient";
+import { useAddProjectRequest, type AddProjectIntent } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { webStoppedTabCopies } from "../app/webResumeOwnedTabs";
-import { Banner } from "../ui/notice";
+import { Banner, type NoticeAction } from "../ui/notice";
 import {
   ACCOUNT_MACHINE_TARGET_PREFIX,
   recentProjectLocationKey,
@@ -65,9 +66,10 @@ import {
   DEFAULT_HOME_NEW_PROJECT_SELECTION,
   defaultHomePickerSelection,
   sameProjectRow,
+  type HomePickerNewItem,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
-import type { HomeProjectAction } from "../home/HomeProjectPicker";
+import { isHomeSendKey } from "../home/homeSendKey";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { scheduleAfterIdleAndTyping, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
@@ -202,11 +204,11 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectIntent, setProjectIntent] = useState<HomeProjectAction | null>(null);
+  const [projectIntent, setProjectIntent] = useState<AddProjectIntent | null>(null);
   const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
   const [composerReady, setComposerReady] = useState(false);
   const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
-  useAddProjectRequest(openAddProject);
+  useAddProjectRequest(setProjectIntent);
   const [remoteSnapshot, setRemoteSnapshot] =
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const applyRemoteSnapshot = useCallback(
@@ -229,8 +231,11 @@ export function ProjectWelcomePage() {
    * reporting, and only the row knows that.
    */
   const [openingRowKey, setOpeningRowKey] = useState<string | null>(null);
-  // A row action's failure (open, pin, forget).
-  const [rowError, setRowError] = useState<string | null>(null);
+  // A row action's failure (open, pin, forget) or a send's, with the way on when there is one.
+  const [rowError, setRowErrorState] = useState<{ message: string; action?: NoticeAction } | null>(null);
+  const setRowError = useCallback((message: string | null, action?: NoticeAction) => {
+    setRowErrorState(message == null ? null : { message, ...(action ? { action } : {}) });
+  }, []);
   // A failed recents read must not look like "no projects yet".
   const [recentListError, setRecentListError] = useState<string | null>(null);
   // Kept apart from both: a hosted directory retry fails precisely when the
@@ -433,7 +438,7 @@ export function ProjectWelcomePage() {
   // every client; a project with no computer online opens as its repository
   // tab with no machine (0M). Folders kept on one computer are in the same list.
   const { pendingForgetKeys, handleRemoveRow, handleShowAgain } = useHomeRowRemoval({ recentProjects, setRecentProjects, setRowError });
-  const { list: listedHomeRows, accountListState, openNoMachineTab } = useHomeAccountProjects({
+  const { list: listedHomeRows, accountListState, accountListFailed, openNoMachineTab } = useHomeAccountProjects({
     webMode,
     recentProjects,
     recentsLoaded,
@@ -919,7 +924,24 @@ export function ProjectWelcomePage() {
     preferredFirstRunRoot,
     showChatWithoutProject,
   ]);
-  const composerDestinationsLoading = !destinationsHydrated && selectedComposerTarget == null;
+  const accountListError = accountListFailed && (webMode || accountStatus.signedIn)
+    ? `${BRAND.NAME} couldn't load your projects. Your draft is safe.`
+    : null;
+  // A list that failed to load no longer holds the box: it says so and offers Retry.
+  const composerDestinationsLoading = !destinationsHydrated && !accountListError && selectedComposerTarget == null;
+  const [accountListRetrying, setAccountListRetrying] = useState(false);
+  const retryAccountList = useCallback(() => {
+    setAccountListRetrying(true);
+    void refreshAccountProjectList({ force: true }).finally(() => setAccountListRetrying(false));
+  }, []);
+  const composerDestinationsError = recentListError ?? accountListError;
+  const retryDestinations = useCallback(() => {
+    if (recentListError) loadRecentProjects();
+    if (accountListError) retryAccountList();
+  }, [accountListError, loadRecentProjects, recentListError, retryAccountList]);
+  // A send the box takes up itself: Enter pressed before it loaded, or "Continue locally".
+  const [composerSendRequested, setComposerSendRequested] = useState(false);
+  const takeComposerSendRequest = useCallback(() => setComposerSendRequested(false), []);
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
@@ -951,6 +973,12 @@ export function ProjectWelcomePage() {
     setComposerDraft("");
     setComposerAttachments([]);
   }, [setComposerAttachments, setComposerDraft]);
+  // The account couldn't make the synced project: the same prompt, as typed now, on this computer alone.
+  const continueNewProjectLocally = useCallback((target: HomePickerNewItem) => {
+    setRowError(null);
+    setManualSelection({ ...target, keepLocalOnly: true, publishToGithub: false });
+    setComposerSendRequested(true);
+  }, [setRowError]);
   const {
     submit: handleHomeComposerSubmit,
     openShelfAction: handleHomeShelfAction,
@@ -963,6 +991,7 @@ export function ProjectWelcomePage() {
     webMachineByAccountKey,
     projectRootPath: project?.rootPath ?? null,
     setRowError,
+    onContinueLocally: continueNewProjectLocally,
     onWorktreeSendConsumed: clearComposerAfterWorktreeSend,
   });
 
@@ -1236,8 +1265,23 @@ export function ProjectWelcomePage() {
                   model={{
                     id: "welcome-row-error",
                     tone: "error",
-                    title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
-                    ariaLabel: rowError,
+                    title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError.message}</span>,
+                    ...(rowError.action ? { actions: [rowError.action] } : {}),
+                    ariaLabel: rowError.message,
+                  }}
+                />
+              ) : null}
+              {accountListError ? (
+                <Banner
+                  layout="inline"
+                  style={{ maxWidth: 560, width: "100%" }}
+                  model={{
+                    id: "welcome-account-projects-load-error",
+                    tone: "warning",
+                    report: false,
+                    title: accountListError,
+                    detail: "Check your connection, then try again.",
+                    actions: [{ label: "Retry", onClick: retryAccountList, busy: accountListRetrying }],
                   }}
                 />
               ) : null}
@@ -1264,7 +1308,15 @@ export function ProjectWelcomePage() {
                   className="ade-home-first-draft"
                   placeholder="Describe your idea..."
                   value={composerDraft}
+                  readOnly={composerSendRequested}
+                  aria-busy={composerSendRequested}
                   onChange={(event) => setComposerDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (!isHomeSendKey(event)) return;
+                    event.preventDefault();
+                    // The box sends it as soon as it is here.
+                    if (composerDraft.trim()) setComposerSendRequested(true);
+                  }}
                 />
               ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
@@ -1286,8 +1338,10 @@ export function ProjectWelcomePage() {
                   onAttachmentsChange={setComposerAttachments}
                   submitting={composerSubmitting}
                   destinationsLoading={composerDestinationsLoading}
-                  destinationsError={recentListError}
-                  onRetryDestinations={loadRecentProjects}
+                  destinationsError={composerDestinationsError}
+                  onRetryDestinations={retryDestinations}
+                  sendRequested={composerSendRequested}
+                  onSendRequestTaken={takeComposerSendRequest}
                   autoFocus
                 />
               </Suspense>
@@ -1399,8 +1453,23 @@ export function ProjectWelcomePage() {
                 model={{
                   id: "welcome-row-error",
                   tone: "error",
-                  title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
-                  ariaLabel: rowError,
+                  title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError.message}</span>,
+                    ...(rowError.action ? { actions: [rowError.action] } : {}),
+                  ariaLabel: rowError.message,
+                }}
+              />
+            ) : null}
+            {accountListError ? (
+              <Banner
+                layout="inline"
+                style={{ maxWidth: 520, width: "100%" }}
+                model={{
+                  id: "welcome-account-projects-load-error",
+                  tone: "warning",
+                  report: false,
+                  title: accountListError,
+                  detail: "Check your connection, then try again.",
+                  actions: [{ label: "Retry", onClick: retryAccountList, busy: accountListRetrying }],
                 }}
               />
             ) : null}
@@ -1440,8 +1509,10 @@ export function ProjectWelcomePage() {
                     onAttachmentsChange={setComposerAttachments}
                     submitting={composerSubmitting}
                     destinationsLoading={composerDestinationsLoading}
-                    destinationsError={recentListError}
-                    onRetryDestinations={loadRecentProjects}
+                    destinationsError={composerDestinationsError}
+                    onRetryDestinations={retryDestinations}
+                    sendRequested={composerSendRequested}
+                    onSendRequestTaken={takeComposerSendRequest}
                   />
                 </Suspense>
               </div>

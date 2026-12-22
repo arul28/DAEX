@@ -4,6 +4,7 @@ import type { AgentChatFileRef } from "../../../shared/types";
 import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
 import {
   claimHomePromptHandoff,
+  clearPendingHomeOperation,
   clearHomeSendCover,
   getHomeSendCover,
   HOME_PROMPT_HANDOFF_EVENT,
@@ -13,6 +14,8 @@ import {
   type HomePromptHandoff,
   type HomePromptHandoffTarget,
 } from "../../lib/homePromptHandoff";
+import { accountProjectListUserId } from "../../state/accountProjectListClient";
+import { whenChatLaunchTaken } from "../../state/chatLaunchStore";
 
 function matchesCurrentDestination(
   target: HomePromptHandoffTarget,
@@ -79,6 +82,8 @@ export function useHomePromptHandoff(args: {
   coverAllowed: boolean;
   /** The pane draws a chat with its first message: the cover can lift. */
   chatShowing: boolean;
+  /** The chat it draws. */
+  shownSessionId: string | null;
   /** The pane shows why a send stopped (a failure or a hint): the cover lifts so it can be read. */
   stopped: boolean;
 }): HomePromptHandoff | null {
@@ -88,6 +93,9 @@ export function useHomePromptHandoff(args: {
   const cover = useSyncExternalStore(subscribeHomeSendCover, getHomeSendCover, getHomeSendCover);
   const dropCover = (id: string) => clearHomeSendCover(id);
 
+  // The send Home keeps open until its chat exists. The prompt left Home, but a
+  // launch that fails must still find the project it made.
+  const submittedOperationRef = useRef<string | null>(null);
   const [eventTick, setEventTick] = useState(0);
   const [pendingSubmit, setPendingSubmit] = useState<{
     handoff: HomePromptHandoff;
@@ -204,8 +212,9 @@ export function useHomePromptHandoff(args: {
           return;
         }
         setHomeSendCoverPhase(handoff.id, "submitted");
-        handoff.onLaunchAccepted?.();
         latest.submit();
+        submittedOperationRef.current = handoff.launch.operationId ?? null;
+        handoff.onLaunchAccepted?.();
       });
     });
     return () => {
@@ -233,6 +242,14 @@ export function useHomePromptHandoff(args: {
   useEffect(() => {
     if (submittedId && (args.chatShowing || args.stopped)) clearHomeSendCover(submittedId);
   }, [args.chatShowing, args.stopped, submittedId]);
+
+  useEffect(() => {
+    const operationId = submittedOperationRef.current;
+    if (!operationId || !args.chatShowing || !args.shownSessionId) return;
+    submittedOperationRef.current = null;
+    const userId = accountProjectListUserId();
+    whenChatLaunchTaken(args.shownSessionId, () => clearPendingHomeOperation(userId, operationId));
+  }, [args.chatShowing, args.shownSessionId]);
 
   return coverMatchesTarget && args.coverAllowed && cover ? cover.handoff : null;
 }

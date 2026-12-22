@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { pathKey } from "../shared/pathCompare";
 import { GIT_ENGLISH_MESSAGES_ENV, GIT_HEADLESS_PROMPT_ENV } from "./gitReadEnv";
 import type { GitHubGitTransportStatus } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
@@ -196,8 +199,54 @@ export async function invalidateRepoTransportCache(cwd: string): Promise<void> {
   records.delete(key);
 }
 
+/** One key for one repository, however its path is spelled (a symlink, letter case, a Windows short name). */
 async function repoKey(cwd: string): Promise<string> {
-  return (await gitCommonDirFor(cwd).catch(() => "")) || cwd;
+  const commonDir = path.resolve(cwd, (await gitCommonDirFor(cwd).catch(() => "")) || cwd);
+  return pathKey(await fs.promises.realpath(commonDir).catch(() => commonDir));
+}
+
+// Linked worktrees share their remote configuration and must cross the same barrier.
+const repositoryOperations = new Map<string, Promise<void>>();
+
+export async function withRepositoryBarrier<T>(cwd: string, operation: () => Promise<T>): Promise<T> {
+  const key = await repoKey(cwd);
+  const previous = repositoryOperations.get(key);
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  repositoryOperations.set(key, current);
+  try {
+    await previous;
+    return await operation();
+  } finally {
+    release();
+    if (repositoryOperations.get(key) === current) repositoryOperations.delete(key);
+  }
+}
+
+export async function privateSaveDestination(cwd: string, allowLegacySuffix = false): Promise<string | null> {
+  const git = (args: string[]) => runGit(args, { cwd, timeoutMs: 5_000 });
+  const fetchUrl = await git(["remote", "get-url", "--all", "origin"]);
+  const url = fetchUrl.stdout.replace(/\r?\n$/, "");
+  if (fetchUrl.exitCode !== 0 || fetchUrl.stdoutTruncated
+    || !/^https:\/\/git(?:-dev)?\.ade-app\.dev\/p\/[a-z0-9]{24}(?:\.git)?$/.test(url)
+    || (!allowLegacySuffix && !url.endsWith(".git"))) return null;
+  // A configured pushurl can mask pushInsteadOf when Git resolves origin.
+  // Check the literal destination too, including system/global config.
+  const [pushUrl, raw, rules, namedRemote] = await Promise.all([
+    git(["remote", "get-url", "--push", "--all", "origin"]),
+    git(["config", "--get-all", "remote.origin.url"]),
+    git(["config", "--null", "--get-regexp", "^url\\..*\\.(pushinsteadof|insteadof)$"]),
+    git(["remote"]),
+  ]);
+  if (namedRemote.exitCode !== 0 || namedRemote.stdoutTruncated || namedRemote.stdout.split(/\r?\n/).includes(url)) return null;
+  if ([pushUrl, raw].some((result) => result.exitCode !== 0 || result.stdoutTruncated
+    || result.stdout.replace(/\r?\n$/, "") !== url)) return null;
+  if (rules.stdoutTruncated || (rules.exitCode !== 0 && rules.exitCode !== 1)) return null;
+  for (const rule of rules.stdout.split("\0").filter(Boolean)) {
+    const separator = rule.indexOf("\n");
+    if (separator < 0 || url.startsWith(rule.slice(separator + 1))) return null;
+  }
+  return url;
 }
 
 function record(key: string, patch: Partial<RepoTransportRecord>): void {

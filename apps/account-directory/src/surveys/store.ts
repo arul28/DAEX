@@ -76,6 +76,12 @@ export async function acceptEvent(env: CloudEnv, userId: string, surface: Surfac
     kind === "sent" ? Object.entries(input.answers).sort(([a], [b]) => a.localeCompare(b)) : null,
     kind === "dismissed" && input.partiallyCompleted, kind !== "shown" && input.shownForMs]));
   const receipt = (acceptedAt: number) => json({ accepted: true, eventId, acceptedAt } satisfies Receipt);
+  // Earlier Workers marked a failed send with a zero timestamp but left
+  // the unique pending-offer slot occupied. Recover those offers on retry.
+  if (kind !== "shown") {
+    await db.prepare("delete from account_survey_events where user_id = ? and offer_id = ? and kind <> 'shown' and accepted_at is null and claimed_at = 0")
+      .bind(userId, offerId).run();
+  }
   const prior = await db.prepare("select fingerprint,accepted_at from account_survey_events where user_id = ? and event_id = ?")
     .bind(userId, eventId).first<{ fingerprint: string; accepted_at: number | null }>();
   if (prior && prior.fingerprint !== fingerprint) return conflict();
@@ -120,7 +126,11 @@ export async function acceptEvent(env: CloudEnv, userId: string, surface: Surfac
   try {
     await deliver(target, input, surface, properties, uuid);
   } catch {
-    await db.prepare("update account_survey_events set claimed_at = 0 where user_id = ? and event_id = ? and claimed_at = ?").bind(userId, eventId, at).run();
+    // Shown already consumed the display budget. Keep its retry identity,
+    // but let a failed interaction be edited or dismissed.
+    const release = kind === "shown" ? "update account_survey_events set claimed_at = 0" : "delete from account_survey_events";
+    await db.prepare(release + " where user_id = ? and event_id = ? and claimed_at = ? and accepted_at is null")
+      .bind(userId, eventId, at).run();
     return fail("survey_delivery_failed", "Try sending your feedback again.", 503);
   }
   const acceptedAt = Date.now();

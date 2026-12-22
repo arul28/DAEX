@@ -2,10 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { DAEX_LOCAL_SAVE_REF_PREFIX, DAEX_SAVE_REF_PREFIX, isDaexHostedRemote } from "../../../shared/codeHost";
+import { DAEX_LOCAL_SAVE_REF_PREFIX, DAEX_SAVE_REF_PREFIX } from "../../../shared/codeHost";
 import { containsSecretToken } from "../../../shared/secretTokenShapes";
 import { runGit } from "./git";
-import { runGitWithGithubAuthFallback } from "./gitTransportAuth";
+import { privateSaveDestination, runGitWithGithubAuthFallback, withRepositoryBarrier } from "./gitTransportAuth";
 import type { Logger } from "../logging/logger";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import type { ProductAnalyticsSurface } from "../../../shared/types/productAnalytics";
@@ -28,11 +28,10 @@ import type { ProductAnalyticsSurface } from "../../../shared/types/productAnaly
  */
 
 export const MAX_ARTIFACT_FILE_BYTES = 31 * 1024 * 1024;
-const SECRET_SCAN_MAX_BYTES = 256 * 1024;
 export const DAEX_AUTO_SAVE_INTERVAL_MS = 10 * 60_000;
 
 export const SECRET_FILE_NAME_PATTERN =
-  /^(?:.*\/)?(?:\.env(?:\.[^/]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|p8|jks|keystore)|credentials\.json|service[-_]account[^/]*\.json|\.npmrc|\.pypirc|\.netrc)$/i;
+  /^(?:.*\/)?(?:\.env(?:\.[^/]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|p8|jks|keystore)|credentials\.json|service[-_]account[^/]*\.json|\.npmrc|\.pypirc|\.netrc|\.envrc|\.git-credentials|\.aws\/credentials|[^/]*\.tfvars(?:\.json)?|\.kube\/config|(?:[^/]*\.)?kubeconfig(?:\.ya?ml)?)$/i;
 
 const SAFE_ENV_EXAMPLE_PATTERN = /(?:^|\/)\.env\.(?:example|sample|template)$/i;
 
@@ -50,7 +49,22 @@ export function isSecretFileName(relPath: string): boolean {
   return SECRET_FILE_NAME_PATTERN.test(normalized);
 }
 
+/** A private key's header with key data after it, for a file with no footer. The header alone is common in source code. */
+const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----\s+[A-Za-z0-9+/=:,\s-]{40}/;
+
+/**
+ * Whether a file's text holds a secret. PowerShell writes UTF-16, where a NUL
+ * between the letters hides a key from every pattern, so the text is checked
+ * without its NUL bytes too. Not only without them: in a binary file a NUL can
+ * be what separates a key from the bytes before it.
+ */
+export function containsSecretContent(text: string): boolean {
+  const matches = (value: string) => containsSecretToken(value) || PRIVATE_KEY_BLOCK_PATTERN.test(value);
+  return matches(text) || (text.includes("\0") && matches(text.replaceAll("\0", "")));
+}
+
 export type DaexAutoSaveResult =
+  | { status: "failed"; reason: "local_ref_failed"; error: string }
   | { status: "skipped"; reason: "not_daex" | "missing_worktree" }
   | {
       status: "noop";
@@ -112,40 +126,31 @@ function parsePorcelainZ(stdout: string): StatusEntry[] {
   return entries;
 }
 
-function fileContainsSecretToken(absPath: string, size: number): boolean {
-  if (size <= 0 || size > SECRET_SCAN_MAX_BYTES) return false;
-  try {
-    const buf = fs.readFileSync(absPath);
-    if (buf.includes(0)) return false; // Binary file.
-    return containsSecretToken(buf.toString("utf8"));
-  } catch {
-    return false;
-  }
-}
+/** Lists of every path or object in a large repository. */
+const MAX_LIST_BYTES = 128 * 1024 * 1024;
+/** How much file content one `git cat-file --batch` holds in memory. */
+const MAX_BATCH_CONTENT_BYTES = 64 * 1024 * 1024;
 
+/** Null when Git could not answer: that is not the same as a file over the limit. */
 async function headRangeHasOversizedBlob(
   cwd: string,
   headSha: string,
   lastSavedHeadSha: string | null,
-): Promise<boolean> {
+): Promise<boolean | null> {
   const range = lastSavedHeadSha && lastSavedHeadSha !== headSha
     ? `${lastSavedHeadSha}..${headSha}`
     : headSha;
-  const revList = await runGit(["rev-list", "--objects", "--no-object-names", range], { cwd, timeoutMs: 30_000 });
-  if (revList.exitCode !== 0 || revList.stdoutTruncated) return true;
+  const revList = await runGit(["rev-list", "--objects", "--no-object-names", range], {
+    cwd, timeoutMs: 60_000, maxOutputBytes: MAX_LIST_BYTES,
+  });
+  if (revList.exitCode !== 0 || revList.stdoutTruncated) return null;
   if (!revList.stdout.trim()) return false;
-
-  const oids = revList.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim().split(/\s+/)[0] ?? "")
-    .filter((oid) => /^[0-9a-f]{40}$/i.test(oid));
-  if (oids.length === 0) return false;
 
   const batch = await runGit(
     ["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
-    { cwd, timeoutMs: 30_000, stdin: `${oids.join("\n")}\n` },
+    { cwd, timeoutMs: 60_000, stdin: revList.stdout, maxOutputBytes: MAX_LIST_BYTES },
   );
-  if (batch.exitCode !== 0 || batch.stdoutTruncated) return true;
+  if (batch.exitCode !== 0 || batch.stdoutTruncated) return null;
 
   for (const line of batch.stdout.split(/\r?\n/)) {
     const [type, sizeText] = line.trim().split(" ");
@@ -154,6 +159,57 @@ async function headRangeHasOversizedBlob(
     if (Number.isFinite(size) && size >= MAX_ARTIFACT_FILE_BYTES) return true;
   }
   return false;
+}
+
+/**
+ * The content of each Git object in `oids`, read with one `git cat-file --batch`
+ * for each `maxBatchBytes`. Each object is visited alone, so two files that
+ * each hold half of a pattern never read as one secret.
+ */
+export async function forEachGitObject(
+  cwd: string,
+  oids: readonly string[],
+  visit: (oid: string, content: Buffer | "too_large") => void,
+  { maxObjectBytes = MAX_ARTIFACT_FILE_BYTES, maxBatchBytes = MAX_BATCH_CONTENT_BYTES } = {},
+): Promise<void> {
+  if (!oids.length) return;
+  const failed = () => new Error("Cannot inspect the files for secrets.");
+  const sizes = await runGit(["cat-file", "--batch-check=%(objectname) %(objectsize)"], {
+    cwd, timeoutMs: 60_000, stdin: oids.join("\n") + "\n", maxOutputBytes: MAX_LIST_BYTES,
+  });
+  if (sizes.exitCode !== 0 || sizes.stdoutTruncated) throw failed();
+  const batches: Array<{ oids: string[]; bytes: number }> = [];
+  for (const line of sizes.stdout.split("\n").filter(Boolean)) {
+    const [oid, sizeText] = line.split(" ");
+    const size = Number(sizeText);
+    if (!oid || !Number.isFinite(size)) throw failed();
+    if (size >= maxObjectBytes) {
+      visit(oid, "too_large");
+      continue;
+    }
+    // The header line and the newline after each blob count too.
+    const bytes = size + 128;
+    const last = batches.at(-1);
+    if (last && last.bytes + bytes <= maxBatchBytes) {
+      last.oids.push(oid);
+      last.bytes += bytes;
+    } else batches.push({ oids: [oid], bytes });
+  }
+  for (const batch of batches) {
+    const result = await runGit(["cat-file", "--batch"], {
+      cwd, timeoutMs: 120_000, stdin: batch.oids.join("\n") + "\n", rawStdout: true, maxOutputBytes: batch.bytes,
+    });
+    const output = result.stdoutBuffer;
+    if (result.exitCode !== 0 || result.stdoutTruncated || !output) throw failed();
+    let at = 0;
+    for (const oid of batch.oids) {
+      const lineEnd = output.indexOf(10, at);
+      const size = Number(output.toString("latin1", at, lineEnd).split(" ")[2]);
+      if (lineEnd < 0 || !Number.isFinite(size) || lineEnd + 1 + size > output.length) throw failed();
+      visit(oid, output.subarray(lineEnd + 1, lineEnd + 1 + size));
+      at = lineEnd + size + 2;
+    }
+  }
 }
 
 function skippedCountBucket(count: number): "0" | "1" | "2_5" | "6_plus" {
@@ -192,6 +248,7 @@ export function createDaexAutoSaveService(deps: {
   const analyticsSurface: ProductAnalyticsSurface = deps.analyticsSurface ?? "api";
   const lastSavedByKey = new Map<string, LastSavedSnapshot>();
   const inFlightByKey = new Map<string, Promise<DaexAutoSaveResult>>();
+  const trailingSaveNeeded = new Set<string>();
   const periodicTimers = new Map<string, ReturnType<typeof setInterval>>();
 
   const formatSkipNote = (skippedLargeFiles: string[], skippedSecretFiles: string[]): string | null => {
@@ -222,12 +279,8 @@ export function createDaexAutoSaveService(deps: {
       return { status: "skipped", reason: "missing_worktree" };
     }
 
-    const originRes = await runGit(["remote", "get-url", "origin"], {
-      cwd: args.worktreePath,
-      timeoutMs: 5_000,
-    }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    const originUrl = originRes.exitCode === 0 ? originRes.stdout.trim() : "";
-    if (!isDaexHostedRemote(originUrl)) {
+    const originUrl = await privateSaveDestination(args.worktreePath);
+    if (!originUrl) {
       return { status: "skipped", reason: "not_daex" };
     }
 
@@ -238,7 +291,7 @@ export function createDaexAutoSaveService(deps: {
       cwd: args.worktreePath,
       timeoutMs: 5_000,
     }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    const headSha = headRes.exitCode === 0 && /^[0-9a-f]{40}$/i.test(headRes.stdout.trim())
+    const headSha = headRes.exitCode === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(headRes.stdout.trim())
       ? headRes.stdout.trim()
       : null;
 
@@ -264,10 +317,13 @@ export function createDaexAutoSaveService(deps: {
 
       const statusRes = await runGit(
         ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
-        { cwd: args.worktreePath, timeoutMs: 30_000 },
+        { cwd: args.worktreePath, timeoutMs: 60_000, maxOutputBytes: 32 * 1024 * 1024 },
       );
-      if (statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
-        throw new Error(`git status failed: ${statusRes.stderr.trim()}`);
+      if (statusRes.stdoutTruncated) {
+        throw new Error("This lane has too many changed files to save. Add generated folders to .gitignore.");
+      }
+      if (statusRes.exitCode !== 0) {
+        throw new Error(`git status failed: ${statusRes.stderr.trim() || `exit ${statusRes.exitCode}`}`);
       }
 
       const entries = parsePorcelainZ(statusRes.stdout);
@@ -277,7 +333,9 @@ export function createDaexAutoSaveService(deps: {
       for (const entry of entries) {
         if (isIgnoredAutoSavePath(entry.path)) continue;
         const absPath = path.join(args.worktreePath, entry.path);
-        const isDeleted = entry.code[1] === "D" || (entry.code[0] === "D" && !fs.existsSync(absPath));
+        // In a conflict, `UD` says the other side deleted the file. It can still be on disk with the person's text.
+        const isDeleted = (entry.code[1] === "D" && entry.code !== "UD")
+          || (entry.code[0] === "D" && !fs.existsSync(absPath));
         if (isDeleted) {
           toRemove.push(entry.path);
           continue;
@@ -297,33 +355,36 @@ export function createDaexAutoSaveService(deps: {
           continue;
         }
 
-        const isUntrackedOrNew = entry.code === "??" || entry.code[0] === "A";
-        if (isUntrackedOrNew && stat.isFile()) {
-          if (isSecretFileName(entry.path) || fileContainsSecretToken(absPath, stat.size)) {
-            skippedSecretFiles.push(entry.path);
-            continue;
-          }
+        if (isSecretFileName(entry.path)) {
+          // Not staged: the snapshot keeps the version HEAD has, or none. A
+          // removal here would read as "the person deleted it" on restore.
+          skippedSecretFiles.push(entry.path);
+          continue;
         }
         toAdd.push(entry.path);
       }
 
-      const headOversized = headSha
+      const oversizedCheck = headSha
         ? lastSaved?.headSha === headSha ? lastSaved.headOversized
           : await headRangeHasOversizedBlob(args.worktreePath, headSha, lastSaved?.headOversized ? null : lastSaved?.headSha ?? null)
         : false;
+      // A failed check drops nothing: the save keeps HEAD, and the host refuses a file it can't take.
+      if (oversizedCheck === null) deps.logger?.warn("daex_auto_save.size_check_failed", { laneId: args.laneId });
+      const headOversized = oversizedCheck === true;
       if (headOversized && headSha) {
         const tree = await runGit(["ls-tree", "-r", "-l", "-z", headSha], {
-          cwd: args.worktreePath, timeoutMs: 60_000, maxOutputBytes: 64 * 1024 * 1024,
+          cwd: args.worktreePath, timeoutMs: 60_000, maxOutputBytes: MAX_LIST_BYTES,
         });
         if (tree.exitCode !== 0 || tree.stdoutTruncated) throw new Error("Cannot check the size of tracked files.");
         const replaced = new Set([...toAdd, ...toRemove, ...skippedLargeFiles]);
+        const removed = new Set(toRemove);
         for (const entry of tree.stdout.split("\0")) {
           const tab = entry.indexOf("\t");
           if (tab < 0) continue;
           const [, type, , size] = entry.slice(0, tab).split(/\s+/);
           if (type !== "blob" || Number(size) < MAX_ARTIFACT_FILE_BYTES) continue;
           const file = entry.slice(tab + 1);
-          if (toRemove.includes(file)) continue;
+          if (removed.has(file)) continue;
           toRemove.push(file);
           if (!replaced.has(file)) skippedLargeFiles.push(file);
         }
@@ -337,6 +398,49 @@ export function createDaexAutoSaveService(deps: {
       };
       await stage(["update-index", "--force-remove", "-z", "--stdin"], toRemove);
       await stage(["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], toAdd);
+
+      // Inspect the actual staged blobs, including clean filters and tracked edits.
+      if (toAdd.length > 0) {
+        const staged = await runGit(["ls-files", "--stage", "-z"], {
+          cwd: args.worktreePath, env: indexEnv, timeoutMs: 60_000, maxOutputBytes: MAX_LIST_BYTES,
+        });
+        if (staged.exitCode !== 0 || staged.stdoutTruncated) throw new Error("Cannot inspect the snapshot for secrets.");
+        const added = new Set(toAdd);
+        const filesByOid = new Map<string, string[]>();
+        for (const entry of staged.stdout.split("\0")) {
+          const tab = entry.indexOf("\t");
+          const file = entry.slice(tab + 1);
+          // Removed from the set, so what is left is what Git did not stage.
+          if (tab < 0 || !added.delete(file)) continue;
+          const [mode, oid] = entry.slice(0, tab).split(" ");
+          if (mode === "160000" || !oid) continue;
+          filesByOid.set(oid, [...(filesByOid.get(oid) ?? []), file]);
+        }
+        if (added.size > 0) throw new Error("Cannot inspect the snapshot for secrets.");
+        const excluded = new Set<string>();
+        await forEachGitObject(args.worktreePath, [...filesByOid.keys()], (oid, content) => {
+          if (content !== "too_large" && !containsSecretContent(content.toString("utf8"))) return;
+          for (const file of filesByOid.get(oid) ?? []) {
+            (content === "too_large" ? skippedLargeFiles : skippedSecretFiles).push(file);
+            excluded.add(file);
+          }
+        });
+        if (excluded.size > 0) {
+          await stage(["update-index", "--force-remove", "-z", "--stdin"], [...excluded]);
+          // Back to the version HEAD has, as for a secret file name above.
+          if (headSha) {
+            const head = await runGit(["ls-tree", "-r", "-z", "--full-tree", headSha], {
+              cwd: args.worktreePath, timeoutMs: 60_000, maxOutputBytes: MAX_LIST_BYTES,
+            });
+            if (head.exitCode !== 0 || head.stdoutTruncated) throw new Error("Cannot read the last commit of this lane.");
+            const removed = new Set(toRemove);
+            await stage(["update-index", "-z", "--index-info"], head.stdout.split("\0").filter((entry) => {
+              const file = entry.slice(entry.indexOf("\t") + 1);
+              return excluded.has(file) && !removed.has(file);
+            }));
+          }
+        }
+      }
 
       const writeTreeRes = await runGit(["write-tree"], {
         cwd: args.worktreePath,
@@ -389,12 +493,24 @@ export function createDaexAutoSaveService(deps: {
         };
       }
 
-      const parentSha = headOversized ? (lastSaved?.commitSha ?? null) : headSha;
+      const localRef = DAEX_LOCAL_SAVE_REF_PREFIX + args.laneId;
+      const previous = await runGit(["rev-parse", "--verify", "--quiet", localRef], { cwd: args.worktreePath });
+      if (previous.exitCode !== 0 && previous.exitCode !== 1) throw new Error("Cannot read the previous private save.");
+      const previousSha = previous.exitCode === 0 ? previous.stdout.trim() : null;
+      // The chain of saves, and HEAD itself: a commit that a later reset drops
+      // must stay reachable from the save. A HEAD the host refuses stays out.
+      let headParent = headOversized ? null : headSha;
+      if (headParent && previousSha) {
+        const included = await runGit(["merge-base", "--is-ancestor", headParent, previousSha], {
+          cwd: args.worktreePath, timeoutMs: 30_000,
+        });
+        if (included.exitCode === 0) headParent = null;
+      }
 
       const commitArgs = [
         "commit-tree",
         treeSha,
-        ...(parentSha ? ["-p", parentSha] : []),
+        ...[previousSha, headParent].flatMap((parent) => (parent ? ["-p", parent] : [])),
         "-m",
         "daex:auto-save",
       ];
@@ -416,17 +532,22 @@ export function createDaexAutoSaveService(deps: {
       const machineKey = args.machineKey.trim().replace(/^\.+|\.+$/g, "").replace(/(?:\.lock)+$/i, "")
         .replace(/\.{2,}/g, ".").replace(/[^A-Za-z0-9_-]/g, "-") || "machine";
       const saveRef = `${DAEX_SAVE_REF_PREFIX}${args.laneId}/${machineKey}`;
-      const pushRes = await runGitWithGithubAuthFallback(
-        ["push", "--force", "--no-verify", "origin", `${snapshotCommitSha}:${saveRef}`],
-        { cwd: args.worktreePath, timeoutMs: 120_000 },
-      );
+      const update = await runGit(["update-ref", localRef, snapshotCommitSha, previousSha ?? ""], {
+        cwd: args.worktreePath, timeoutMs: 10_000,
+      });
+      if (update.exitCode !== 0) {
+        return { status: "failed", reason: "local_ref_failed", error: "Could not record the private save locally. Check Git ref permissions and retry." };
+      }
+      lastSavedByKey.delete(stateKey);
+      const pushArgs = ["-c", "http.followRedirects=false", "push", "--no-verify", "--no-follow-tags", "--recurse-submodules=no"];
+      const pushRes = originUrl !== await privateSaveDestination(args.worktreePath)
+        ? { exitCode: 1, stdout: "", stderr: "Private sync destination changed during autosave." }
+        : await runGitWithGithubAuthFallback(
+          [...pushArgs, "--force", originUrl, snapshotCommitSha + ":" + saveRef],
+          { cwd: args.worktreePath, timeoutMs: 120_000 },
+        );
 
       if (pushRes.exitCode !== 0) {
-        const localRef = `${DAEX_LOCAL_SAVE_REF_PREFIX}${args.laneId}`;
-        await runGit(["update-ref", localRef, snapshotCommitSha], {
-          cwd: args.worktreePath,
-          timeoutMs: 10_000,
-        }).catch(() => undefined);
         const error = pushRes.stderr.trim() || `exit ${pushRes.exitCode}`;
         const capReason = classifyAutoSaveCapReason(`${pushRes.stderr}\n${pushRes.stdout}`);
         if (capReason) {
@@ -468,9 +589,9 @@ export function createDaexAutoSaveService(deps: {
       let branchDiverged = false;
       const cleanBranch = args.branchName?.trim().replace(/^refs\/heads\//, "") ?? "";
       const cleanDefault = (args.defaultBranch?.trim() || "main").replace(/^refs\/heads\//, "");
-      if (headSha && cleanBranch && cleanBranch !== cleanDefault && !headOversized) {
+      if (headSha && cleanBranch && cleanBranch !== cleanDefault && !headOversized && originUrl === await privateSaveDestination(args.worktreePath)) {
         const branchPush = await runGitWithGithubAuthFallback(
-          ["push", "--no-verify", "origin", `${headSha}:refs/heads/${cleanBranch}`],
+          [...pushArgs, originUrl, `${headSha}:refs/heads/${cleanBranch}`],
           { cwd: args.worktreePath, timeoutMs: 60_000 },
         ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
         if (branchPush.exitCode === 0) {
@@ -519,8 +640,22 @@ export function createDaexAutoSaveService(deps: {
   }): Promise<DaexAutoSaveResult> => {
     const key = `${args.laneId}:${args.machineKey}`;
     const existing = inFlightByKey.get(key);
-    if (existing) return await existing;
-    const promise = runSave(args).finally(() => {
+    if (existing) {
+      trailingSaveNeeded.add(key);
+      return await existing;
+    }
+    const promise = withRepositoryBarrier(args.worktreePath, async () => {
+      for (;;) {
+        try {
+          const result = await runSave(args);
+          if (!trailingSaveNeeded.delete(key)) return result;
+          if (result.status === "failed") deps.logger?.warn("daex_auto_save.retry_after_failure", { laneId: args.laneId, reason: result.reason });
+        } catch (error) {
+          if (!trailingSaveNeeded.delete(key)) throw error;
+          deps.logger?.warn("daex_auto_save.retry_after_failure", { laneId: args.laneId });
+        }
+      }
+    }).finally(() => {
       if (inFlightByKey.get(key) === promise) inFlightByKey.delete(key);
     });
     inFlightByKey.set(key, promise);

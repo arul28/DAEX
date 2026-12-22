@@ -148,9 +148,11 @@ product analytics and never goes to PostHog. The pieces:
   `app_version`, `release_channel`, ...) are added by each surface's analytics
   client, never by a call site.
 - The one free-text exception is a survey answer the person types and chooses to
-  send. It is scrubbed for secrets, email addresses and absolute paths, then cut
-  at 2,000 characters, before it leaves the machine. Always scrub before a cut:
-  a secret that a cut splits no longer matches its pattern.
+  send (on desktop or hosted web). It is scrubbed for secrets, email addresses
+  and absolute paths, then cut at 2,000 characters, before it is sent to
+  PostHog; DAEX's account server checks it (and, on desktop, whether it earns
+  the reward) and does not store the text. Always scrub before a cut: a secret
+  that a cut splits no longer matches its pattern.
 
 ## How to add an event
 
@@ -188,7 +190,8 @@ yes means no survey. `survey dismissed` and `survey sent` carry
 `shown_for_ms`, how long the card was on screen, plus `surface` (`desktop` or `web`). Supported questions: open text, rating (1-5,
 1-7 or 0-10), single choice, multiple choice (with an optional "Other"), and
 link. Put the question you want to read at a glance first: dashboards show the
-first question's answer as `$survey_response`. Do not use PostHog targeting,
+first question's answer as `$survey_response`, and each question's scrubbed
+answer goes under `$survey_response_<question id>`. Do not use PostHog targeting,
 URL or event conditions; DAEX's rules above decide who sees a survey.
 
 ## Weekly review

@@ -1,7 +1,8 @@
 import { readHostedProject } from "../../../shared/adeCloud/accountReader";
 import { copyOperations } from "../../../shared/projectCopyPlan";
 import { webSurveys } from "./surveys";
-import { readAccountProjectList, sameRepositoryNow } from "../../state/accountProjectListStore";
+import { readAccountProjectList, sameRepositoryNow, subscribeAccountProjectList } from "../../state/accountProjectListStore";
+import { canonicalAccountProjectOrigin, publishedOriginOf } from "../../state/publishedOrigin";
 import type {
   AdeAccountMachine,
   AdeAccountMachinePairResult,
@@ -18,6 +19,7 @@ import type {
   SyncRemoteCommandAction,
   UpdateImpact,
   CloneProjectInput,
+  WebCreateGithubRepoInput,
 } from "../../../shared/types";
 import { markExpected } from "../../../shared/expectedError";
 import { parseRuntimeUpdateImpact, UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
@@ -40,7 +42,7 @@ import { adeCloudLaneIndexKnown, isAdeCloudComputer } from "../../state/adeCloud
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { accountProjectOrigins, type AccountProjectMetadata } from "../../../shared/accountProject";
 import { ADE_CLOUD_NAME, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
-import { createAdeCloudAccountReader } from "../../../shared/adeCloud/accountReader";
+import { createAdeCloudAccountReader, type AdeCloudReadScope } from "../../../shared/adeCloud/accountReader";
 import { SAVED_CHATS_MACHINE_PREFIX, savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { runAdeCloudAccountCall, type AdeCloudAccountCallFn } from "../../../shared/adeCloud/accountCalls";
 import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
@@ -256,6 +258,8 @@ export function createFederatedWebAdapter({
     adapter: AdeWebAdapter;
     /** The account answers this binding (`isAccountAnsweredPin`): no machine client to follow. */
     accountAnswered?: boolean;
+    /** What the account reader reads for this binding. Its origin follows a publish to GitHub. */
+    readScope?: AdeCloudReadScope;
   }>();
   const adapters = new Set<AdeWebAdapter>([fallbackAdapter]);
   let currentAdapter = fallbackAdapter;
@@ -507,27 +511,61 @@ export function createFederatedWebAdapter({
     accountCall: () => ((call) => runAdeCloudAccountCall(webAccountCloudApi(accountClient), call)) as AdeCloudAccountCallFn,
   });
 
+  /** A binding's origin, or the GitHub one when its project was published since the binding was made. */
+  const currentOriginOf = (binding: RemoteBinding): string | null => {
+    const list = readAccountProjectList();
+    return (list.state === "ready" ? publishedOriginOf(binding, list.projects) : null) ?? binding.gitOriginUrl ?? null;
+  };
+
+  /**
+   * Publish to GitHub (here or on another device) changed a project's origin:
+   * the open tabs and their readers leave the DAEX repository. The adapters
+   * stay, so chats and subscriptions go on.
+   */
+  const followPublishedOrigins = (): void => {
+    const list = readAccountProjectList();
+    if (list.state !== "ready") return;
+    for (const { readScope } of adaptersByBinding.values()) {
+      const origin = readScope ? publishedOriginOf({ gitOriginUrl: readScope.origin }, list.projects) : null;
+      if (readScope && origin) readScope.origin = origin;
+    }
+    const moved = (binding: RemoteBinding): RemoteBinding => {
+      const origin = isAdeCloudBinding(binding) ? publishedOriginOf(binding, list.projects) : null;
+      if (!origin) return binding;
+      const readScope = adaptersByBinding.get(binding.key)?.readScope;
+      if (readScope) readScope.origin = origin;
+      return { ...binding, gitOriginUrl: origin };
+    };
+    const openBindings = workspace.openBindings.map(moved);
+    if (activeBinding) activeBinding = moved(activeBinding);
+    if (openBindings.every((entry, index) => entry === workspace.openBindings[index])) return;
+    workspace = { ...workspace, openBindings };
+    persist();
+  };
+  const stopFollowingPublishedOrigins = subscribeAccountProjectList(followPublishedOrigins);
+
   /** One adapter per binding the account answers, over a stand-in client that never dials. */
   const accountAnsweredAdapterFor = (
     binding: RemoteBinding,
     options?: { inheritActiveOrigin?: boolean },
   ): AdeWebAdapter => {
     const existing = adaptersByBinding.get(binding.key);
-    if (existing?.accountAnswered) return existing.adapter;
+    if (existing?.accountAnswered) {
+      // The project moved to GitHub, or its address is known now: read there from here.
+      if (existing.readScope && binding.gitOriginUrl) existing.readScope.origin = currentOriginOf(binding);
+      return existing.adapter;
+    }
     const inheritActiveOrigin = options?.inheritActiveOrigin !== false;
-    const client = createAdeCloudSyncClient({
-      binding,
-      reader: adeCloudReader,
-      scope: {
-        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
-        // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
-        origin: binding.gitOriginUrl ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
-        machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
-      },
-    });
+    const readScope: AdeCloudReadScope = {
+      // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
+      // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
+      origin: currentOriginOf(binding) ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
+      machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
+    };
+    const client = createAdeCloudSyncClient({ binding, reader: adeCloudReader, scope: readScope });
     const adapter = createAdeWebAdapter(client, [], accountClient);
     adapter.bindProject(projectInfo(binding), binding.projectId);
-    adaptersByBinding.set(binding.key, { kind: "project", targetId: binding.targetId, client, adapter, accountAnswered: true });
+    adaptersByBinding.set(binding.key, { kind: "project", targetId: binding.targetId, client, adapter, accountAnswered: true, readScope });
     adapters.add(adapter);
     return adapter;
   };
@@ -759,7 +797,7 @@ export function createFederatedWebAdapter({
     const binding = adeCloudBinding({
       accountProjectId: projectId,
       displayName: row?.displayName ?? row?.name ?? known?.displayName ?? projectId,
-      gitOriginUrl: known?.gitOriginUrl ?? null,
+      gitOriginUrl: (known ? currentOriginOf(known) : null) ?? (row ? canonicalAccountProjectOrigin(row) : null),
       iconDataUrl: row?.iconSource ? row.iconDataUrl ?? null : known?.iconDataUrl ?? null,
     });
     return commitRestingBinding(binding);
@@ -1689,8 +1727,8 @@ export function createFederatedWebAdapter({
     personalChats: personalChatsOverrides,
     analytics: { surveys: webSurveys(accountClient) },
     githubDirect: {
-      createProjectRepository: (input: { owner?: string | null; name: string; description?: string; isPrivate: boolean; personalLogin?: string | null }) => {
-        const direct = fallbackAdapter.ade.githubDirect as { createProjectRepository?: (arg: typeof input) => Promise<unknown> } | undefined;
+      createProjectRepository: (input: WebCreateGithubRepoInput) => {
+        const direct = fallbackAdapter.ade.githubDirect;
         if (typeof direct?.createProjectRepository !== "function") {
           return Promise.reject(new Error("Creating a GitHub repository requires updating DAEX."));
         }
@@ -2050,6 +2088,7 @@ export function createFederatedWebAdapter({
       return () => activeAdapterListeners.delete(listener);
     },
     dispose() {
+      stopFollowingPublishedOrigins();
       webBots.dispose();
       invalidationDispose();
       managerDispose();

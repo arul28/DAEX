@@ -163,7 +163,8 @@ function webClientDevEntry(): Plugin {
  * configured with (https://app.ade-app.dev) and 403s any other `Origin` — but
  * it treats a request with no `Origin` at all as a native/daemon caller, which
  * is how the desktop app and the CLI reach it. So the dev server proxies the
- * account routes and strips `Origin` on the way out: the browser sees a
+ * account routes and strips `Origin` on the way out (all but the survey route,
+ * see `DEV_SURVEY_ROUTE`): the browser sees a
  * same-origin request (no CORS at all), the Worker sees a native caller, and
  * nothing about production config changes. `server.proxy` exists only on the
  * dev server, so builds are untouched.
@@ -196,6 +197,18 @@ const DEV_DIRECTORY_PROXY_TARGET =
  * the Worker.
  */
 const DEV_DIRECTORY_PROXY_ROUTE = "^/(?:account/(?:machines|projects|lanes|surveys)|cloud|github)(?:[/?]|$)";
+
+/**
+ * The one directory route that keeps an `Origin`. The Worker reads it to tell a
+ * web survey from a desktop one (a desktop answer can earn a reward), so a
+ * survey call with no `Origin` counts as Desktop. The dev page's own origin is
+ * refused, so the call carries the web origin the Worker trusts. For a Worker
+ * that trusts another one, set ADE_DEV_DIRECTORY_PROXY_WEB_ORIGIN.
+ */
+const DEV_SURVEY_ROUTE = /^\/account\/surveys(?:[/?]|$)/;
+const DEV_DIRECTORY_WEB_ORIGIN = new URL(
+  process.env.ADE_DEV_DIRECTORY_PROXY_WEB_ORIGIN?.trim() || "https://app.ade-app.dev",
+).origin;
 
 /**
  * Same treatment for the push relay, which the Activity surface calls straight
@@ -284,7 +297,8 @@ export default defineConfig(({ command }) => ({
         // never delete, so remove it on the outgoing request itself.
         configure(proxy) {
           proxy.on("proxyReq", (proxyReq) => {
-            proxyReq.removeHeader("origin");
+            if (DEV_SURVEY_ROUTE.test(proxyReq.path)) proxyReq.setHeader("origin", DEV_DIRECTORY_WEB_ORIGIN);
+            else proxyReq.removeHeader("origin");
             proxyReq.removeHeader("referer");
           });
         }

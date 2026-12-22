@@ -6,12 +6,19 @@
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { GIT_TOKEN_DISCOVERY_FILE, type GitTokenDiscovery } from "../../../../desktop/src/main/services/git/gitTokenDiscovery";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { ADE_CLI_COMMAND_NAMES } from "../../../../desktop/src/shared/cliCommandNames";
 import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN } from "../../../../desktop/src/shared/codeHost";
 import type { GitTransportMissingReason } from "../../../../desktop/src/shared/github/githubAppGrant";
+
+// Git requests credentials before disclosing whether this is a push or a fetch.
+export async function readHostedCredential(read: (scope: "write" | "read") => Promise<string | null>) {
+  return await read("write") ?? await read("read");
+}
 
 export const ADE_GIT_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper";
 const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -33,6 +40,28 @@ export function daexGitCredentialConfigKeys(gitHost: string): {
 }
 
 /**
+ * The CLI this process runs from, or null. Inside Electron (the app, or its
+ * brain under ELECTRON_RUN_AS_NODE) `process.execPath` is the app itself:
+ * `DAEX` matches the CLI name when case is ignored, but it opens a window and
+ * never answers Git.
+ */
+function runningCliExecutable(runningExecutable: string): string | null {
+  if ((process.versions as Record<string, string | undefined>).electron) return null;
+  const base = path.posix
+    .basename(runningExecutable.replace(/\\/g, "/"))
+    .replace(/\.(?:exe|cmd|ps1)$/i, "")
+    .toLowerCase();
+  return (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(base) ? runningExecutable : null;
+}
+
+/** Launchers named `names` in `dir`, in the order Windows or a POSIX system prefers them. */
+function launchersIn(dir: string, names: readonly string[], platform: NodeJS.Platform): string[] {
+  return platform === "win32"
+    ? [".exe", ".cmd"].flatMap((extension) => names.map((name) => path.win32.join(dir, `${name}${extension}`)))
+    : names.map((name) => path.posix.join(dir, name));
+}
+
+/**
  * The launcher an ADE Cloud computer's clone records. First the ADE this
  * brain runs: the entrypoint starts the newer of the image's ADE and the ADE
  * home's (`pick_ade`), so `process.execPath` is the one that knows
@@ -46,40 +75,57 @@ export function cloudAdeLauncherPath(
   runningExecutable: string = process.execPath,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
-  const runningBase = path.posix
-    .basename(runningExecutable.replace(/\\/g, "/"))
-    .replace(/\.(?:exe|cmd|ps1)$/i, "")
-    .toLowerCase();
-  const running = (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(runningBase) ? runningExecutable : null;
-  const candidates = platform === "win32"
-    ? [
-      running,
-      path.win32.join(adeHome, "bin", "daex.exe"),
-      path.win32.join(adeHome, "bin", "ade.exe"),
-      path.win32.join(adeHome, "bin", "daex.cmd"),
-      path.win32.join(adeHome, "bin", "ade.cmd"),
-    ]
-    : [
-      running,
-      path.posix.join(adeHome, "bin", "daex"),
-      path.posix.join(adeHome, "bin", "ade"),
-      "/usr/local/bin/daex",
-      "/usr/local/bin/ade",
-    ];
-  for (const candidate of candidates) {
-    if (candidate && isExecutable(candidate)) return candidate;
-  }
-  return null;
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  const candidates = [
+    runningCliExecutable(runningExecutable),
+    ...launchersIn(join(adeHome, "bin"), ADE_CLI_COMMAND_NAMES, platform),
+    ...(platform === "win32" ? [] : launchersIn("/usr/local/bin", ADE_CLI_COMMAND_NAMES, platform)),
+  ];
+  return candidates.find((candidate) => candidate !== null && isExecutable(candidate)) ?? null;
 }
 
-/** Resolve the best local `daex` / `ade` launcher on any platform (macOS, Windows, Linux, Cloud). */
+/**
+ * The `daex` / `ade` launcher a DAEX-hosted checkout records on any computer.
+ * After the places a cloud computer uses: where the app installs its command
+ * (`installTargetPath` in `adeCliService.ts`), then the command inside the
+ * installed app. Null when this computer has no command yet.
+ */
 export function resolveDaexCredentialLauncherPath(
   adeHome: string,
   isExecutable: (file: string) => boolean = isExecutableFile,
   runningExecutable: string = process.execPath,
   platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  return cloudAdeLauncherPath(adeHome, isExecutable, runningExecutable, platform);
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const home = (platform === "win32" ? env.USERPROFILE?.trim() || env.HOME?.trim() : env.HOME?.trim()) || os.homedir();
+  // Alpha keeps its own home and sign-in, so its own command comes first.
+  const alpha = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() === "alpha";
+  const names = [...(alpha ? ADE_CLI_COMMAND_NAMES.map((name) => `${name}-alpha`) : []), ...ADE_CLI_COMMAND_NAMES];
+  const installDir = platform === "win32"
+    ? paths.join(env.LOCALAPPDATA?.trim() || paths.join(home, "AppData", "Local"), "ADE", "bin")
+    : paths.join(home, ".local", "bin");
+  const installed = launchersIn(installDir, names, platform);
+  const packaged = packagedCliBinDir(runningExecutable, platform);
+  const candidates = [
+    ...(alpha ? installed.slice(0, 2) : []),
+    cloudAdeLauncherPath(adeHome, isExecutable, runningExecutable, platform),
+    ...installed,
+    ...(packaged ? launchersIn(packaged, names, platform) : []),
+  ];
+  return candidates.find((candidate) => candidate !== null && isExecutable(candidate)) ?? null;
+}
+
+/** `<resources>/ade-cli/bin` of the installed app this Electron process belongs to, or null. */
+function packagedCliBinDir(runningExecutable: string, platform: NodeJS.Platform): string | null {
+  if (!(process.versions as Record<string, string | undefined>).electron) return null;
+  // These copies of the app disappear (an AppImage mount, a macOS quarantine copy).
+  if (/\/(?:\.mount_[^/]*|AppTranslocation)\//.test(runningExecutable)) return null;
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const appDir = paths.dirname(runningExecutable);
+  return platform === "darwin"
+    ? paths.join(paths.dirname(appDir), "Resources", "ade-cli", "bin")
+    : paths.join(appDir, "resources", "ade-cli", "bin");
 }
 
 function isExecutableFile(file: string): boolean {
@@ -172,6 +218,70 @@ function writeAndFlush(stream: NodeJS.WritableStream, text: string): Promise<voi
   });
 }
 
+/** The brain knows this session and refuses it. Asking another way would go around that. */
+export class GitTokenRefusedError extends Error {}
+
+/**
+ * Asks the running brain for a DAEX project's Git token, so every terminal and
+ * editor shares the brain's one token instead of making its own at each fetch.
+ * A session DAEX started sends the project key DAEX gave it; any other
+ * terminal uses the key in the discovery file, which only this user can read.
+ * Null when no brain answers or it has no token: the caller makes one itself.
+ */
+export function createBrainGitTokens(args: { env: NodeJS.ProcessEnv; sockDir: string }) {
+  const sessionEndpoint = args.env.ADE_GH_TOKEN_ENDPOINT?.trim();
+  const project = args.env.ADE_GH_SHIM_PROJECT?.trim();
+  const chat = encodeURIComponent(args.env.ADE_CHAT_SESSION_ID?.trim() ?? "");
+  let target: { endpoint: string; query: string } | null = null;
+  if (sessionEndpoint && project) {
+    target = { endpoint: sessionEndpoint, query: `project=${encodeURIComponent(project)}&chat=${chat}` };
+  } else {
+    try {
+      const found = JSON.parse(fs.readFileSync(path.join(args.sockDir, GIT_TOKEN_DISCOVERY_FILE), "utf8")) as Partial<GitTokenDiscovery>;
+      if (typeof found.endpoint === "string" && typeof found.key === "string") {
+        target = { endpoint: found.endpoint, query: `key=${encodeURIComponent(found.key)}&chat=${chat}` };
+      }
+    } catch {
+      // No brain runs, or one from before this file.
+    }
+  }
+
+  const ask = async (method: "GET" | "POST", query: string, body?: string): Promise<{ status: number; text: string } | null> => {
+    if (!target) return null;
+    const { endpoint } = target;
+    const answer = await new Promise<{ status: number; text: string } | null>((resolve) => {
+      const request = http.request({
+        socketPath: endpoint, path: `/v1/daex-git-token?${query}&${target!.query}`, method, agent: false, timeout: 5_000,
+      }, (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => { if (text.length < 4096) text += chunk; });
+        response.on("end", () => resolve({ status: response.statusCode ?? 0, text: text.trim() }));
+        response.on("error", () => resolve(null));
+      });
+      request.on("timeout", () => request.destroy());
+      request.on("error", () => resolve(null));
+      request.end(body);
+    });
+    // Gone or stuck: do not make Git wait for it again.
+    if (!answer) target = null;
+    return answer;
+  };
+
+  return {
+    async read(slug: string, scope: "read" | "write"): Promise<string | null> {
+      const answer = await ask("GET", `slug=${encodeURIComponent(slug)}&scope=${scope}`);
+      if (answer?.status === 403) {
+        throw new GitTokenRefusedError("a guest started this turn, so it cannot use the project owner's Git sign-in.");
+      }
+      return answer?.status === 200 && /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/.test(answer.text) ? answer.text : null;
+    },
+    async forget(slug: string, token: string): Promise<void> {
+      await ask("POST", `slug=${encodeURIComponent(slug)}`, token);
+    },
+  };
+}
+
 export type GitCredentialMissingReason = GitTransportMissingReason;
 
 /** Actionable stderr sentence when DAEX has no GitHub credential that can push here. */
@@ -206,12 +316,13 @@ export async function runGitCredentialHelper(
     /** ADE's GitHub token for https://github.com; throws when it has none or can't read it. */
     readToken: (context: { owner: string | null }) => Promise<string | null>;
     /** Short-lived `daex_git_v1_` token reader for DAEX Git proxy hosts (`git.ade-app.dev`). */
-    readDaexToken?: (context: { slug: string; host: string; isGuest: boolean }) => Promise<string | null>;
+    readDaexToken?: (context: { slug: string; host: string }) => Promise<string | null>;
+    /** Git refused `token` for this repository (`erase`): forget it, so the next request gets a new one. */
+    forgetDaexToken?: (context: { slug: string; host: string; token: string }) => Promise<void>;
     /** Optional extra DAEX git hosts (for dev/tests). */
     extraDaexHosts?: readonly string[];
     /** Optional plain explanation of why no credential could answer (no secrets). */
     describeFailure?: (context: { owner: string | null; error: unknown }) => Promise<string | null> | string | null;
-    env?: NodeJS.ProcessEnv;
     stdin?: NodeJS.ReadableStream;
     stdout?: NodeJS.WritableStream;
     stderr?: NodeJS.WritableStream;
@@ -220,10 +331,16 @@ export async function runGitCredentialHelper(
   const stdin = deps.stdin ?? process.stdin;
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
-  const env = deps.env ?? process.env;
   const request = await readAll(stdin);
-  if (operation !== "get") return 0;
+  if (operation !== "get" && operation !== "erase") return 0;
   const fields = parseGitCredentialRequest(request);
+  if (operation === "erase") {
+    const slug = isDaexHttpsRequest(fields, deps.extraDaexHosts) ? daexSlugFromCredentialPath(fields.path) : null;
+    const token = fields.password?.trim() ?? "";
+    // Git ignores a helper's failure here, and the refused token ends by itself.
+    if (slug && token) await deps.forgetDaexToken?.({ slug, host: fields.host ?? "", token }).catch(() => undefined);
+    return 0;
+  }
 
   if (isDaexHttpsRequest(fields, deps.extraDaexHosts)) {
     const host = (fields.host ?? "git.ade-app.dev").trim().toLowerCase();
@@ -235,14 +352,14 @@ export async function runGitCredentialHelper(
       );
       return 0;
     }
-    const isGuest = env.ADE_GUEST_TURN === "1";
-    if (isGuest) return 0;
     if (!deps.readDaexToken) return 0;
     try {
-      const token = (await deps.readDaexToken({ slug, host, isGuest }))?.trim() ?? "";
+      const token = (await deps.readDaexToken({ slug, host }))?.trim() ?? "";
       if (token) await writeAndFlush(stdout, `username=x\npassword=${token}\n`);
-    } catch {
-      await writeAndFlush(stderr, `daex git credential: sign in to ${BRAND.NAME} to access this project.\n`);
+    } catch (error) {
+      await writeAndFlush(stderr, error instanceof GitTokenRefusedError
+        ? `daex git credential: ${error.message}\n`
+        : `daex git credential: sign in to ${BRAND.NAME} to access this project.\n`);
     }
     return 0;
   }

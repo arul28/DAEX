@@ -32293,9 +32293,9 @@ function buildProjectsPlan(args: string[], target: { remote: boolean } = { remot
       formatText: (result) => {
         if (!isRecord(result)) return JSON.stringify(result);
         const outcome = asString(result.outcome);
-        if (outcome === "published" || outcome === "already_github") {
+        if (result.published === true || outcome === "published" || outcome === "already_github") {
           const url = asString(result.htmlUrl) ?? asString(result.fullName) ?? "GitHub";
-          return asString(result.message) ?? `Published to ${url}.`;
+          return [asString(result.message) ?? "Published to " + url + ".", asString(result.recoveryNote)].filter(Boolean).join("\n");
         }
         return asString(result.message) ?? JSON.stringify(result);
       },
@@ -36253,6 +36253,8 @@ async function runServe(
         logger: headlessProjectLogger,
       })
     : null;
+  // Set below on a cloud computer: reads the account's GitHub sign-in from the vault.
+  let readCloudGithubSignIn: (() => void) | null = null;
   if (cloudGitIdentity) {
     const ensureIdentity = () => {
       if (!brainAccountAuthService.getStatus().signedIn) return;
@@ -36316,6 +36318,7 @@ async function runServe(
             cloudGithubHydrating = null;
           });
       };
+      readCloudGithubSignIn = hydrateCloudGithubCredentials;
       const hydrateTimer = setTimeout(hydrateCloudGithubCredentials, 5_000);
       hydrateTimer.unref?.();
       brainAccountAuthService.onSignedIn(hydrateCloudGithubCredentials);
@@ -40761,6 +40764,7 @@ async function runServe(
         isDevTestMachine: () => isDevTestMachineProcess() || isDevTestMachineHome(layout.adeDir),
         logger: headlessProjectLogger,
         onListChanged: () => noteAccountProjectListChanged(),
+        onOriginMigrated: () => readCloudGithubSignIn?.(),
       });
       activeAccountProjectSync = accountProjectSync;
       return accountProjectSync;
@@ -52294,17 +52298,15 @@ async function main(): Promise<void> {
     // or unreadable sign-in is one line on stderr, which git shows.
     if (process.argv[2] === "git" && process.argv[3] === "credential") {
       const [
-        { formatGitCredentialMissingMessage, runGitCredentialHelper },
+        { createBrainGitTokens, formatGitCredentialMissingMessage, readHostedCredential, runGitCredentialHelper },
         { getSignedInAccountAccessToken },
         { createDaexGitTokenClient },
         { resolveAccountProjectIdByDaexSlug },
-        nodeHttp,
       ] = await Promise.all([
         import("./services/github/gitCredentialHelper"),
         import("./services/account/accountAuthService"),
         import("../../desktop/src/main/services/codeHosts/daexGitTokenClient"),
         import("./services/projects/accountProjectSync"),
-        import("node:http"),
       ]);
       const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
       if (configureOutboundProxyFromEnv(process.env, quiet)) {
@@ -52336,40 +52338,16 @@ async function main(): Promise<void> {
         getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
         logger: quiet,
       });
-      const askShimDaexToken = async (slug: string): Promise<string | null> => {
-        const endpoint = process.env.ADE_GH_TOKEN_ENDPOINT?.trim();
-        if (!endpoint) return null;
-        const guest = process.env.ADE_GUEST_TURN === "1" ? "1" : "0";
-        const query = `/v1/daex-git-token?slug=${encodeURIComponent(slug)}&scope=write&guest=${guest}`;
-        return await new Promise<string | null>((resolve) => {
-          const req = nodeHttp.request({ socketPath: endpoint, path: query, method: "GET", agent: false, timeout: 5_000 }, (res) => {
-            let body = "";
-            res.setEncoding("utf8");
-            res.on("data", (chunk: string) => { if (body.length < 4096) body += chunk; });
-            res.on("end", () => {
-              const trimmed = body.trim();
-              resolve(res.statusCode === 200 && /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/.test(trimmed) ? trimmed : null);
-            });
-            res.on("error", () => resolve(null));
-          });
-          req.on("timeout", () => { req.destroy(); resolve(null); });
-          req.on("error", () => resolve(null));
-          req.end();
-        });
-      };
+      const brainTokens = createBrainGitTokens({ env: process.env, sockDir: resolveMachineAdeLayout().sockDir });
       let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {
         readToken: async ({ owner }) => {
           resolvedOwner = owner ?? (await githubService.detectRepo())?.owner ?? null;
           return await githubService.getGitTransportTokenOrThrowAsync({ owner: resolvedOwner });
         },
-        readDaexToken: async ({ slug, isGuest }) => {
-          if (isGuest) return null;
-          const fromShim = await askShimDaexToken(slug);
-          if (fromShim) return fromShim;
-          const result = await daexTokenClient.getTokenForSlug(slug, "write");
-          return result?.token ?? null;
-        },
+        readDaexToken: ({ slug }) => readHostedCredential(async (scope) =>
+          await brainTokens.read(slug, scope) ?? (await daexTokenClient.getTokenForSlug(slug, scope))?.token ?? null),
+        forgetDaexToken: ({ slug, token }) => brainTokens.forget(slug, token),
         describeFailure: ({ owner, error }) => {
           // Only attach cached App state when lookup genuinely found no credential;
           // vault, store, or network errors keep their own failure code.

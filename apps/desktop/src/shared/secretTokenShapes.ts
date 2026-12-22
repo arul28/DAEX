@@ -37,7 +37,7 @@ export const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
   /\bauth_tokens\/[A-Za-z0-9._-]{16,}/g,
   // Cloudflare Artifacts repo access tokens (`art_v1_<40hex>` and `art_v2_<route>_<40hex>`, optional `?expires=...`).
   /\bart_v[12]_[A-Za-z0-9._~+/=-]+(?:\?expires=\d+)?/g,
-  // DAEX Git proxy scoped tokens (`daex_git_v1_<48hex>`).
+  // DAEX Git proxy scoped tokens (`daex_git_v1_<64hex>`).
   /\bdaex_git_v\d+_[A-Za-z0-9_-]{24,}/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ];

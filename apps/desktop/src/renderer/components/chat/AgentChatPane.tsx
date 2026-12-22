@@ -617,6 +617,7 @@ import { useDraftLaneStart } from "./useDraftLaneStart";
 import { peekNewLaneDefaultsCached, useNewLaneDefaults } from "../../lib/newLaneDefaultsCache";
 import { describeAutoCreateStart } from "../lanes/laneStartOptions";
 import { autoLaneMachine, originUrlForBinding } from "../lanes/laneMachines";
+import { copyDestinationOf, type CopyDestination } from "../projects/copyDestination";
 import { draftCloneRowTargetId, useDraftCopyPick, useDraftMachineSetup, type DraftCopyAnswer, type DraftCopyStart } from "./useDraftMachineSetup";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudComposer, useAdeCloudDraft, type AdeCloudSend } from "./useAdeCloudDraft";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
@@ -766,6 +767,7 @@ import {
   insertOptimisticChatLaunch,
   registerChatLaunchLocalRecord,
   useChatLaunchSelector,
+  whenChatLaunchTaken,
   type ChatLaunchCliParams,
 } from "../../state/chatLaunchStore";
 import { firstCopyStage, queueChatLaunchMessage, remoteCopyBinding, startChatLaunch } from "./launch/chatLaunchActions";
@@ -820,6 +822,7 @@ import {
 } from "./launch/rendererOwnedLaunch";
 import { useChatLaunchPaneLifecycle, useChatLaunchPaneState, useWatchChatLaunch } from "./launch/useChatLaunchPaneState";
 import { consumeChatLaunchDraftRestore, useChatLaunchDraftRestore } from "./launch/chatLaunchDraftRestore";
+import { dropCopyDraft, keepCopyDraft, recoverCopyDrafts } from "./launch/keptCopyDraft";
 import { invalidateSessionListCache } from "../../lib/sessionListCache";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { sessionFromSummary } from "./boundAgentChatApi";
@@ -6377,11 +6380,17 @@ function AgentChatPaneContent({
   /** The effective mode (pick and access), written where `adeCloudMode` is derived. */
   const adeCloudModeRef = useRef(false);
   /** The picked computer that needs a copy of the project first, with its answer to "where does it go". */
-  const draftCopyTargetRef = useRef<{ targetId: string; offline: boolean; resolve: () => Promise<DraftCopyAnswer> } | null>(null);
+  const draftCopyTargetRef = useRef<{ targetId: string; offline: boolean; resolve: (agreed: CopyDestination | null) => Promise<DraftCopyAnswer> } | null>(null);
   /** The question a send asks before it copies the project there: which folder, and yes. Its yes sends the same draft again. */
-  const [draftCopyConfirm, setDraftCopyConfirm] = useState<{ targetId: string; kind: DraftLaunchKind; mode: DraftLaunchMode } | null>(null);
+  const [draftCopyConfirm, setDraftCopyConfirm] = useState<{
+    targetId: string;
+    kind: DraftLaunchKind;
+    mode: DraftLaunchMode;
+    /** The computer named another folder after the person agreed to one. */
+    changed?: boolean;
+  } | null>(null);
   /** The computer whose copy the person just confirmed, for the one send that follows. */
-  const draftCopyConfirmedRef = useRef<string | null>(null);
+  const draftCopyConfirmedRef = useRef<{ targetId: string; destination: CopyDestination | null } | null>(null);
   const launchRunsOnAdeCloudRef = useRef(false);
   const adeCloudLaneIdRef = useRef(adeCloudLaneId);
   adeCloudLaneIdRef.current = adeCloudLaneId;
@@ -18211,7 +18220,22 @@ function AgentChatPaneContent({
     // CLI keeps the prompt until the session exists (see the effect above).
     // A chat opens its thread now, so the composer can clear with it.
     // The pictures keep their originals until the launch is confirmed below.
-    if (kind !== "cli") clearDraftLaunchComposer(snapshot, { preserveOriginals: true });
+    if (kind !== "cli") {
+      if (copyFirst) {
+        // Only this window knows the launch until the computer takes it: the
+        // draft is saved first, so closing the window mid-copy keeps it.
+        const { repoKey, machine, destination } = copyFirst.start.job;
+        keepCopyDraft({
+          launchId,
+          bindingKey: launchBinding?.key ?? null,
+          projectRoot: projectRoot ?? null,
+          draftSnapshot: snapshot,
+          copy: { repoKey, machine, destination },
+        });
+        whenChatLaunchTaken(launchId, () => dropCopyDraft(launchId));
+      }
+      clearDraftLaunchComposer(snapshot, { preserveOriginals: true });
+    }
     if (opensNow) {
       // A new DAEX Cloud lane's chat runs on its new computer, not on
       // `launchBinding` (the repository to clone): its pin is the launch's
@@ -18393,7 +18417,7 @@ function AgentChatPaneContent({
     // A copy to another computer is asked first, so nobody misses where it goes.
     const copyConfirmed = draftCopyConfirmedRef.current;
     draftCopyConfirmedRef.current = null;
-    if (copyTarget && !copyTarget.offline && copyConfirmed !== copyTarget.targetId) {
+    if (copyTarget && !copyTarget.offline && copyConfirmed?.targetId !== copyTarget.targetId) {
       setDraftCopyConfirm({ targetId: copyTarget.targetId, kind, mode });
       return;
     }
@@ -18482,14 +18506,14 @@ function AgentChatPaneContent({
           setError({ message: "Open the project again, then send.", kind: "status" });
           return;
         }
-        const answer = await copyTarget.resolve();
+        const answer = await copyTarget.resolve(copyConfirmed?.destination ?? null);
         if (!paneMountedRef.current) return;
         if (draftCopyTargetRef.current?.targetId !== copyTarget.targetId) {
           setError({ message: "The computer changed. Send again.", kind: "hint" });
           return;
         }
-        if (answer.kind === "choose") {
-          setDraftCopyConfirm({ targetId: copyTarget.targetId, kind, mode });
+        if (answer.kind === "choose" || answer.kind === "changed") {
+          setDraftCopyConfirm({ targetId: copyTarget.targetId, kind, mode, changed: answer.kind === "changed" });
           return;
         }
         if (answer.kind === "blocked") {
@@ -23292,6 +23316,15 @@ function AgentChatPaneContent({
   refreshDraftMachineProjectsRef.current = refreshDraftMachineProjects;
   // A picked computer that gets its copy with the send stands in for the tab's machine.
   const { pick: draftCopyPick, setPick: setDraftCopyPick } = useDraftCopyPick(workDraftProjectStateKey ?? "");
+  // A window that closed in the middle of a copy leaves its draft here, with the computer it was for.
+  const recoversCopyDrafts = isWorkDraftComposer && workDraftKind === "chat";
+  const recoverBindingKey = projectBinding?.key ?? null;
+  useEffect(() => {
+    if (!recoversCopyDrafts || (!recoverBindingKey && !projectRoot)) return;
+    return recoverCopyDrafts({ bindingKey: recoverBindingKey, projectRoot }, ({ machine }) => {
+      if (machine.targetId) setDraftCopyPick({ targetId: machine.targetId, name: machine.name });
+    });
+  }, [projectRoot, recoverBindingKey, recoversCopyDrafts, setDraftCopyPick]);
   const draftCopyPicked = draftCopyPick != null && !parallelChatMode;
   const draftMachineUnavailable = routedDraftMachineUnavailable && !draftCopyPicked;
   // The copy the draft starts on, for "Start on"'s last-used machine.
@@ -25488,6 +25521,7 @@ function AgentChatPaneContent({
     coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
       || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
     chatShowing: renderedSessionId != null && (selectedEvents.length > 0 || optimisticOutgoingMessage != null),
+    shownSessionId: renderedSessionId,
     // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
     stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
     coverMatches: (target) => (chatScope?.kind === "personal"
@@ -29036,13 +29070,18 @@ function AgentChatPaneContent({
             machine={draftCopyDestination.machine}
             repoName={draftCopyDestination.repoName}
             plan={draftCopyDestination.plan}
-            note={draftCopyDestination.offline ? `${draftCopyDestination.machine.name} went offline.` : null}
+            note={draftCopyDestination.offline
+              ? `${draftCopyDestination.machine.name} went offline.`
+              : draftCopyConfirm.changed ? "The folder changed. Check it, then send." : null}
             useLabel="Use folder and send"
             copyLabel="Copy and send"
             onCancel={() => setDraftCopyConfirm(null)}
             onConfirm={() => {
               setDraftCopyConfirm(null);
-              draftCopyConfirmedRef.current = draftCopyConfirm.targetId;
+              draftCopyConfirmedRef.current = {
+                targetId: draftCopyConfirm.targetId,
+                destination: copyDestinationOf(draftCopyDestination.plan, draftCopyDestination.plan.chosenMatch),
+              };
               void launchDraftSession(draftCopyConfirm.kind, draftCopyConfirm.mode);
             }}
           />

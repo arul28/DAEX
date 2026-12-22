@@ -338,6 +338,7 @@ import {
 } from "./services/projects/projectService";
 import {
   inspectRecentProject,
+  readGitOriginUrlWithoutGit,
   readGitOriginUrl,
   type RecentProjectInspection,
 } from "./services/projects/recentProjectSummary";
@@ -455,7 +456,7 @@ import {
   resolveAccountProjectIdByDaexSlugFromCache,
   setDefaultDaexGitTokenClient,
 } from "./services/codeHosts/daexGitTokenClient";
-import { setDaexGitTokenAnswer } from "./services/github/githubShellShim";
+import { noteGuestTurnForGitTokens, setDaexGitTokenAnswer } from "./services/github/githubShellShim";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
@@ -6141,8 +6142,14 @@ app.whenReady().then(async () => {
       logger,
     });
     setDefaultDaexGitTokenClient(daexGitTokenClient);
-    setDaexGitTokenAnswer(async (slug, { scope, isGuest }) => {
-      if (isGuest) return null;
+    const oldOrigin = readGitOriginUrlWithoutGit(projectRoot);
+    if (oldOrigin?.includes(".ade-app.dev/p/")) {
+      const { migratePublishedOrigin } = await import("./services/projects/publishedOrigin");
+      const list = await ipcBridge?.readAccountProjectList().catch(() => null);
+      await migratePublishedOrigin(projectRoot, oldOrigin, list?.projects ?? [])
+        .catch(() => logger.warn("project.origin_migration_failed", { projectRoot }));
+    }
+    setDaexGitTokenAnswer(async (slug, { scope }) => {
       const result = await daexGitTokenClient.getTokenForSlug(slug, scope);
       return result?.token ?? null;
     });
@@ -7312,6 +7319,7 @@ app.whenReady().then(async () => {
       getLocalGitHubToken: () => githubService.getGitTransportTokenOrThrowAsync(),
       onLinearIssueChatLinked: publishLinearChatLink,
       onEvent: (event) => {
+        noteGuestTurnForGitTokens(projectRoot, event.sessionId, event.event);
         feedDemoTrackFromChatEvent(event);
         emitProjectChatEvent(projectRoot, event);
       },

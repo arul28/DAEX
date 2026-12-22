@@ -1304,13 +1304,15 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
   const isMove = body.moveFromInstanceId !== undefined;
-  const network = extras.clientRequest && !isMove ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
+  const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return refused(network.refusal);
-  if (!isMove && await isUnverifiedFreeAccount(env, account)) {
-    if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
+    if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
+        && (await readCloudSettings(env)).free_github_gate !== "open") {
       return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
     }
-    if (network?.soft && (size.tier !== "small" || computers.length >= 1)) {
+    if (soft && (size.tier !== "small" || computers.length >= 1)) {
       captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", "cloud_create_soft", now, { operation: "cloud_create" });
       return refused(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
     }
@@ -1389,7 +1391,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { soft: network?.soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1719,11 +1721,8 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
 
   const size = cloudSizeFor(computer.type, body.cpu ?? computer.cpu, body.memory ?? computer.memory_gb);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
-  if (size.tier !== "small") {
-    const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
-    if (network.refusal) return network.refusal;
-    if (network.soft) return fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use a larger computer.", 429);
-  }
+  const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
+  if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return refuse(empty);
@@ -2493,18 +2492,33 @@ async function handleList(env: CloudEnv, userId: string, provider: CloudProvider
   return json(await buildInstancesPayload(env, userId, provider));
 }
 
+async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
+  if (size.tier === "small") return null;
+  const network = request ? await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return network.refusal;
+  if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+    return fail("github_required", "Connect GitHub or add a card to use a larger computer.", 403);
+  }
+  if (network?.soft ?? await tightenedBar(env, account.user_id, now)) {
+    return fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use a larger computer.", 429);
+  }
+  return null;
+}
+
 /**
  * A server move's rules, asked before it starts (`handleMoveStart`): the same
  * ones its create checks again when it makes the new computer
  * (`createComputer` with `moveFromInstanceId`), so a move that can't run is
  * refused at once and never makes anything. Null when it may start.
  */
-async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext): Promise<Response | null> {
+async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
   const userId = source.user_id;
   const { account, computers, outOfHoursFor } = await getAccountContext(env, userId, now);
   const { refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: source.instance_id, refusedAction: "move", now });
   const newWork = await newWorkRefusal(env, userId, "move", now, waitUntil);
   if (newWork) return newWork;
+  const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
+  if (limited) return limited;
   // The size it moves to: a move to a Small never uses hours.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return refuse(empty);
@@ -2523,7 +2537,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   return null;
 }
 
-function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext): MoveRouteDeps {
+function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext, request?: Request): MoveRouteDeps {
   return {
     provider,
     now: ctx.now,
@@ -2531,7 +2545,7 @@ function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
     // The step runs after this request: its own clock, and the free plan's GitHub rules settled as a launch's are.
     createComputer: (userId, launchProvider, extras) => createComputerSettled(env, userId, launchProvider, extras, { now: Date.now(), waitUntil: ctx.waitUntil }),
     forkComputer: (source, jobProvider, extras) => forkComputerSettled(env, source, jobProvider, extras, { now: Date.now(), waitUntil: ctx.waitUntil }),
-    refusal: (source, size) => moveRefusal(env, source, size, ctx),
+    refusal: (source, size) => moveRefusal(env, source, size, ctx, request),
   };
 }
 
@@ -2667,7 +2681,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   // A copy run here a step at a time, signed in with no app open (`copies.ts`).
   "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx, request)),
   // To the other kind (Standard ↔ Full), run here a step at a time (`moves.ts`).
-  "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx)),
+  "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx, request)),
   "POST free": (request, env, computer, provider, ctx) => handleFreeStart(request, env, computer, {
     ...moveDepsFor(env, provider, ctx),
     // A resting computer wakes to push its work: the same rules as a command's wake (hours, the awake cap).
@@ -3554,10 +3568,20 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Automations on ADE Cloud: rows only, except a run's start (Run now), which makes a computer.
   if (path === CLOUD_PATHS.automations || path.startsWith(`${CLOUD_PATHS.automations}/`)) {
+    const registering = request.method === "PUT" && /^\/[^/]+$/.test(path.slice(CLOUD_PATHS.automations.length));
+    if (registering || (request.method === "POST" && (path === CLOUD_PATHS.automations || path.endsWith("/run")))) {
+      const account = preloadedAccount ?? await loadAccount(env, caller.userId, now);
+      const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
+      if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+        return fail("github_required", "Connect GitHub or add a card to run cloud automations.", 403);
+      }
+    }
     return providerCall(() => routeAutomations(request, url, path, env, caller.userId, {
       provider,
       now,
-      createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, { ...extras, clientRequest: request }, ctx),
+      // The request was counted above, including runs queued for later.
+      createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, extras, ctx),
     }));
   }
   // A server move's record reads with no provider; a cancel undoes what the move made when one is there.

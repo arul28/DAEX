@@ -44,7 +44,7 @@ export const APP_REQUIRED_PERMISSIONS = {
  * Optional permissions that enable 1-click repository creation on the GitHub App
  * without nagging existing installations during routine PR/push work.
  */
-export const APP_REPO_CREATE_PERMISSIONS = ["repository_creation", "administration"] as const;
+export const APP_REPO_CREATE_PERMISSIONS = ["administration", "repository_creation"] as const;
 
 export type AppPermissionLevel = "read" | "write";
 
@@ -157,8 +157,7 @@ export function appGrantAllowsCapability(
     case "git":
       return appGrantAllows(grant, "contents", "write");
     case "repo-create":
-      return appGrantAllows(grant, "repository_creation", "write")
-        || appGrantAllows(grant, "administration", "write");
+      return APP_REPO_CREATE_PERMISSIONS.some((name) => appGrantAllows(grant, name, "write"));
   }
 }
 

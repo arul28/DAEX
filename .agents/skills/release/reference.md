@@ -1216,9 +1216,10 @@ KV namespaces, Queues, Hyperdrive, Vectorize, or Analytics Engine. Do not run
 checks for them and do not invent resource names. (`ade-account-directory` DOES
 declare `artifacts`, `durable_objects`, and `routes` with `custom_domain: true`
 for `account.ade-app.dev`, `git.ade-app.dev`, and `git-dev.ade-app.dev` -- verify
-the Artifacts namespace exists with `npx wrangler artifacts namespaces list` and
-create `daex-projects` with `npx wrangler artifacts namespaces create daex-projects`
-before the first production deploy.) If a wrangler config ever declares any other
+the namespaces with `cf artifacts namespaces list`. Before first deploy, create
+missing namespaces with `cf artifacts namespaces create --namespace daex-projects`
+and `cf artifacts namespaces create --namespace daex-projects-dev` as documented
+in [Cloudflare Artifacts CLI commands](https://developers.cloudflare.com/artifacts/api/cli-commands/).) If a wrangler config ever declares any other
 surface, this checklist applies to it unchanged: reconcile the declared name
 against the account listing before deploying, and verify it post-deploy.
 
@@ -1234,13 +1235,13 @@ invocation inside a Worker directory:
 ```bash
 npm ci                                                  # repo root: five backend Workers and Wrangler
 npm --prefix apps/web ci                                # public site
-(cd apps/account-directory && npx wrangler --version)   # expect 4.112.0
+(cd apps/account-directory && npx wrangler --version)   # Artifacts requires >= 4.145.0 (pinned 4.173.1)
 (cd apps/account-directory && npx wrangler whoami)      # CLOUDFLARE_ACCOUNT_ID → right account
 ```
 
-Pinned versions: `4.112.0` exactly in `apps/account-directory`,
-`apps/password-key-service` and `apps/tunnel-relay`, `^4.53.0` (locked to
-4.112.0) in the other two, so every Worker runs the one hoisted wrangler.
+Pinned versions: `4.173.1` exactly in `apps/account-directory`,
+`apps/password-key-service` and `apps/tunnel-relay`, `^4.173.1` (locked to
+4.173.1) in the other two, so every Worker runs the one hoisted wrangler.
 Account-level reads (R2, D1, `whoami`) are account-scoped, not app-scoped; run
 them from `apps/account-directory` so the exact pin is the one talking to the
 account.

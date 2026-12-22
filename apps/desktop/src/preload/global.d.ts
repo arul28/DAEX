@@ -956,6 +956,8 @@ import type {
   ListMyGitHubReposResult,
   PublishProjectInput,
   PublishProjectResult,
+  WebCreateGithubRepoInput,
+  WebCreateGithubRepoResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
   PtyCreateArgs,
@@ -5545,6 +5547,8 @@ declare global {
           options?: GithubDirectRequestOptions,
         ) => Promise<GithubDirectResult<GithubDirectData[O]>>;
         getState: () => Promise<GithubDirectClientState>;
+        /** The web client only: the browser makes the repository with the account's GitHub App. */
+        createProjectRepository?: (input: WebCreateGithubRepoInput) => Promise<WebCreateGithubRepoResult>;
       };
       github: {
         getStatus: (opts?: { forceRefresh?: boolean }, pin?: OpenProjectBinding | null) => Promise<GitHubStatus>;

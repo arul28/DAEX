@@ -2,7 +2,7 @@ import type { AccountProjectView } from "../accountProjects/contract";
 
 export const HOSTED_PATH = "/account/projects/hosted";
 export const HOSTED_ACTIONS = ["git-token", "hosted-status", "publish-direct", "publish/start", "publish/freeze", "publish/switch",
-  "publish/abort", "publish/confirm-computer", "delete-hosted", "restore-hosted", "tree", "file", "commits", "refs"] as const;
+  "publish/acknowledge-private-saves", "publish/abort", "publish/confirm-computer", "delete-hosted", "restore-hosted", "tree", "file", "commits", "refs"] as const;
 export type HostedAction = typeof HOSTED_ACTIONS[number];
 export type GitScope = "read" | "write";
 export type GitTokenRequest = { machineKey: string; scope: GitScope };
@@ -14,8 +14,11 @@ export type HostedCreateRequest = { requestId?: string; name: string; defaultBra
 export type HostedCreateResponse = { project: AccountProjectView; remoteUrl: string; cursor: number };
 export type HostedState = "active" | "frozen_for_publish" | "pending_delete" | "published_locked" | "deleted";
 export type PublishTarget = { targetOwner: string; targetName: string; targetPrivate?: boolean };
-export type PublishMove = PublishTarget & { moveId: string; state: "checking" | "frozen" | "switched" | "aborted" };
-export type PublishSwitch = { moveId: string; targetRepoId: number; verifiedRefs?: Record<string, string> };
+export type PublishMove = PublishTarget & {
+  moveId: string; state: "checking" | "frozen" | "switched" | "aborted";
+  sourceManifest?: Record<string, string> | null; privateSaveRefs?: string[]; retainedPrivateSaves?: string[];
+};
+export type PublishSwitch = { moveId: string; targetRepoId: number; verifiedRefs?: Record<string, string>; fastForwardedFrom?: Record<string, string> };
 export type HostedStatus = {
   state: HostedState; sizeBytes: number; repoCapBytes: number; accountUsedBytes: number;
   accountCapBytes: number; percentUsed: number; deleteAfterAt: number | null; publishMove?: PublishMove;

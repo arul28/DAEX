@@ -7,26 +7,12 @@ import type {
   GithubDirectRequest,
   GithubDirectRequestOptions,
   GithubDirectResult,
+  PublishProjectErrorCode,
+  WebCreateGithubRepoInput,
+  WebCreateGithubRepoResult,
 } from "../../../shared/types";
 import { createGithubDirectClient } from "../../../shared/github/directClient";
 import { createWebGithubAccountCredential, type WebGithubAccountSource } from "./accountCredential";
-
-export type WebCreateGithubRepoInput = {
-  owner?: string | null;
-  name: string;
-  description?: string;
-  isPrivate: boolean;
-  personalLogin?: string | null;
-};
-
-export type WebCreateGithubRepoResult = {
-  owner: string;
-  name: string;
-  htmlUrl: string;
-  cloneUrl: string;
-  isPrivate: boolean;
-  defaultBranch: string | null;
-};
 
 const GITHUB_OWNER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/;
 const GITHUB_REPO_PATTERN = /^[a-zA-Z0-9._-]{1,100}$/;
@@ -66,7 +52,7 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
     const owner = input.owner?.trim() ?? "";
     const personalLogin = input.personalLogin?.trim() ?? "";
     const description = input.description?.trim() ?? "";
-    if (!GITHUB_REPO_PATTERN.test(repoName)) {
+    if (!GITHUB_REPO_PATTERN.test(repoName) || /^\.{1,2}$/.test(repoName)) {
       throw new Error("Enter a valid GitHub repository name.");
     }
     if (owner && !GITHUB_OWNER_PATTERN.test(owner)) {
@@ -118,6 +104,42 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       return Object.assign(new Error(encodeCodedErrorMessage(code, "Approve repository creation on GitHub or create the repository there.")),
         { code, manageUrl, githubNewUrl });
     };
+    if (input.existingEmptyRepo) {
+      if (!grant.installationId || !appGrantAllowsCapability(grant, "git")) throw approval();
+      const repoPath = "/repos/" + target + "/" + repoName;
+      const repo = await get(repoPath);
+      if (!Number.isSafeInteger(repo?.id) || repo.owner?.login?.toLowerCase() !== target.toLowerCase()
+        || repo.name?.toLowerCase() !== repoName.toLowerCase() || repo.private !== input.isPrivate
+        || repo.permissions?.push !== true || repo.archived || repo.disabled) {
+        throw new Error("Check the empty repository's owner, visibility and write access.");
+      }
+      let installed = false;
+      for (let page = 1; page <= 100; page++) {
+        const data = await get("/user/installations/" + grant.installationId + "/repositories?per_page=100&page=" + page);
+        if (!Array.isArray(data?.repositories)) break;
+        installed = data.repositories.some((item: { id: number }) => item.id === repo.id);
+        if (installed || data.repositories.length < 100) break;
+      }
+      if (!installed) throw approval();
+      for (const kind of ["branches", "tags"]) {
+        const refs = await get(repoPath + "/" + kind + "?per_page=1");
+        if (!Array.isArray(refs)) throw new Error("Could not read this repository's branches and tags. Try again.");
+        if (refs.length) {
+          const code: PublishProjectErrorCode = "destination_not_empty";
+          throw Object.assign(new Error(encodeCodedErrorMessage(code, "Choose an empty GitHub repository without branches or tags.")), { code });
+        }
+      }
+      checkScope();
+      const initialized = await fetch("https://api.github.com" + repoPath + "/contents/README.md", {
+        method: "PUT", credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+        headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json", "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Initial commit", content: btoa("# " + repoName + "\n") }),
+      });
+      checkScope();
+      if (initialized.status !== 201) throw new Error("Could not initialize this repository. Check GitHub before retrying.");
+      const htmlUrl = "https://github.com/" + target + "/" + repoName;
+      return { owner: target, name: repoName, htmlUrl, cloneUrl: htmlUrl + ".git", isPrivate: input.isPrivate, defaultBranch: repo.default_branch };
+    }
     if (!appGrantAllowsCapability(grant, "repo-create")) throw approval();
     const useUserEndpoint = !owner || owner.toLowerCase() === login?.toLowerCase();
     const url = useUserEndpoint

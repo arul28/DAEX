@@ -1,3 +1,4 @@
+import { discardBody } from "../sinkUtils";
 import type { GitScope } from "./contract";
 
 // The pinned Workers types predate repository capabilities and object reads.
@@ -39,12 +40,20 @@ export function artifacts(env: ArtifactsEnv): ArtifactsNamespace | null {
     const response = await fetch(base + path, { redirect: "manual", method, signal: AbortSignal.timeout(10_000),
       headers: { authorization: "Bearer " + env.CLOUDFLARE_ARTIFACTS_TOKEN, "content-type": "application/json" },
       body: body && JSON.stringify(body) });
+    if (!response.ok) discardBody(response);
+    if (method === "DELETE" && response.status === 202) {
+      discardBody(response);
+      // Only NOT_FOUND confirms completion. A pending deletion cannot be restored.
+      await call(path);
+      throw new Error("Artifacts deletion still in progress");
+    }
     if (response.status === 404) throw Object.assign(new Error("Repository object not found"), { code: "NOT_FOUND" });
     if (!response.ok) throw new Error("Artifacts request failed");
     if (binary) return await response.blob() as T;
-    if (method === "DELETE") return true as T;
+    if (method === "DELETE" && response.status === 204) return true as T;
     const data = await response.json() as { result: T; success: boolean; result_info?: { cursor?: string } };
     if (!data.success) throw new Error("Artifacts operation failed");
+    if (method === "DELETE") return (data.result !== false) as T;
     if (data.result_info?.cursor) Object.assign(data.result as object, { cursor: data.result_info.cursor });
     return data.result;
   }
@@ -54,9 +63,15 @@ export function artifacts(env: ArtifactsEnv): ArtifactsNamespace | null {
     async get(name) {
       const path = "/repos/" + name;
       return {
-        createToken: (scope, ttl) => call("/tokens", "POST", { repo: name, scope, ttl }),
+        async createToken(scope, ttl) {
+          const token = await call<{ plaintext: string; expires_at?: string; expiresAt?: string }>(
+            "/tokens", "POST", { repo: name, scope, ttl });
+          return { plaintext: token.plaintext, expiresAt: token.expiresAt ?? token.expires_at };
+        },
         info: () => call(path),
-        listRefs: (opts) => call(path + "/refs?" + new URLSearchParams(opts)),
+        listRefs: ({ prefix, cursor } = {}) => call(path + "/refs?" + new URLSearchParams({
+          ...(prefix != null ? { prefix } : {}), ...(cursor != null ? { cursor } : {}),
+        })),
         log: async ({ ref, limit, offset = 0 }) => {
           const commits = await call<(Commit & { tree_hash: string })[]>(path + "/log?" + new URLSearchParams({ ref, limit: String(limit), offset: String(offset) }));
           return commits.map((c) => ({ ...c, treeHash: c.treeHash ?? c.tree_hash }));
@@ -68,8 +83,20 @@ export function artifacts(env: ArtifactsEnv): ArtifactsNamespace | null {
   };
 }
 
+export class DeletionRefusedError extends Error {}
+
 export async function deleteRepository(env: ArtifactsEnv, slug: string) {
   const namespace = artifacts(env);
   if (!namespace) throw new Error("artifacts_not_configured");
-  try { await namespace.delete(slug); } catch (error) { if (!missing(error)) throw error; }
+  try {
+    if (await namespace.delete(slug)) return;
+    // A retry after a lost acknowledgement may find an already absent repo.
+    const repo = await namespace.get(slug);
+    try { await repo.info(); } finally { repo[Symbol.dispose]?.(); }
+    throw new DeletionRefusedError("Artifacts did not confirm repository deletion");
+  } catch (error) {
+    if (missing(error)) return;
+    console.warn("artifacts.delete_failed", { reason: "deletion_unconfirmed" });
+    throw error;
+  }
 }

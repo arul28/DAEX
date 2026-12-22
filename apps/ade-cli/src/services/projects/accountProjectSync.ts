@@ -147,7 +147,8 @@ type Logger = {
 
 export type AccountProjectSyncOptions = {
   adeDir: string;
-  registry: Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">;
+  registry: Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">
+    & Partial<Pick<ProjectRegistry, "invalidateOriginCache">>;
   /** The account signed in on this machine now, or null. */
   getAccountUserId: () => string | null;
   lookupRepo: GithubRepoLookup;
@@ -163,6 +164,12 @@ export type AccountProjectSyncOptions = {
    * joins an open tab without a window focus). Runs after the write.
    */
   onListChanged?: () => void;
+  /**
+   * A checkout here moved from its DAEX address to GitHub (the project was
+   * published on another computer). A cloud computer reads the account's
+   * GitHub sign-in then: it needed none before.
+   */
+  onOriginMigrated?: () => void;
 };
 
 export type AccountProjectSync = {
@@ -307,7 +314,7 @@ export function resolveAccountProjectIdByDaexSlug(
   const state = readAccountProjectState(adeDir);
   if (accountUserId && state.userId !== accountUserId) return null;
   for (const project of Object.values(state.projects)) {
-    if (project.removedAt !== null || project.mergedInto !== null) continue;
+    if (project.mergedInto !== null) continue;
     if (accountProjectStableId(project) === cleanSlug) return project.id;
     if (daexSlugFromRemote(project.repoKey) === cleanSlug) return project.id;
     if (project.aliases.some((alias) => daexSlugFromRemote(alias) === cleanSlug)) return project.id;
@@ -759,14 +766,17 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     const links: ProjectAccountLink[] = [];
     for (const record of options.registry.list()) {
       const identity = githubRepoIdentityFromOrigin(record.gitOriginUrl);
+      const copy = copyByCheckout.get(record.projectId);
+      const repoKey = daexRepoIdentityFromOrigin(record.gitOriginUrl)?.repoKey ?? identity?.repoKey
+        // A project with no remote is its own address.
+        ?? (!record.gitOriginUrl && copy?.host === "local" ? copy.repoKey : null);
       const repoId = identity ? state.repoLookups[identity.repoKey]?.repoId ?? null : null;
       // The copy was published for the address its origin had then. A checkout
       // whose origin moved to another address while this sync ran gets no
       // account link now (the next sync links it from its new origin): saving
       // the old repository's project id with the new origin would send work
       // meant for the old repository here.
-      const copy = copyByCheckout.get(record.projectId);
-      const stillThatAddress = copy != null && identity != null && identity.repoKey === copy.repoKey;
+      const stillThatAddress = copy != null && repoKey === copy.repoKey;
       const projectId = stillThatAddress ? linked.get(record.projectId) ?? null : null;
       links.push({
         projectId: record.projectId,
@@ -794,6 +804,29 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     }
   };
 
+  /**
+   * Moves the checkouts of projects that were published on another computer
+   * from their DAEX address to GitHub. Returns whether one moved.
+   */
+  const migrateOrigins = async (candidates: Candidate[], state: AccountProjectSyncState, userId: string): Promise<boolean> => {
+    let moved = false;
+    for (const candidate of candidates) {
+      if (candidate.identity.kind !== "daex") continue;
+      if (stopped || options.getAccountUserId() !== userId) break;
+      const { migratePublishedOrigin } = await import("../../../../desktop/src/main/services/projects/publishedOrigin");
+      const migrated = await migratePublishedOrigin(candidate.record.rootPath, candidate.record.gitOriginUrl, Object.values(state.projects))
+        .catch((error) => { logger.warn?.("account_projects.origin_migration_failed", { reason: errorReason(error) }); return null; });
+      if (!migrated) continue;
+      options.registry.invalidateOriginCache?.(candidate.record.rootPath);
+      candidate.record = { ...candidate.record, gitOriginUrl: migrated.url };
+      candidate.identity = { kind: "github", ...migrated.identity };
+      delete state.repoLookups[migrated.identity.repoKey];
+      moved = true;
+    }
+    if (moved) options.onOriginMigrated?.();
+    return moved;
+  };
+
   let stopWatching: (() => void) | undefined;
   let latest: AccountProjectHeartbeat | null = null;
   const watch = (event: AccountProjectHeartbeat, userId: string) => {
@@ -817,6 +850,9 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         const state = readAccountProjectState(options.adeDir);
         if (state.userId !== userId || state.cursor === cursor) return;
         if (!await pull(latest, state)) throw new Error("Project refresh failed");
+        if (stopped || options.getAccountUserId() !== userId) return;
+        // Now, not at the next heartbeat: until then a push here goes to the frozen DAEX copy.
+        await migrateOrigins(await eligibleCandidates(latest.machineKey), state, userId);
         if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
         writeState(options.adeDir, state);
         lastGate = null;
@@ -867,6 +903,8 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     if (options.getAccountUserId() !== userId) return;
 
     const candidates = await eligibleCandidates(event.machineKey);
+    if (await migrateOrigins(candidates, state, userId)) dirty = true;
+    if (stopped || options.getAccountUserId() !== userId) return;
     const lookupsBefore = JSON.stringify(state.repoLookups);
     await runLookups(candidates, state, state.firstFill ? LOOKUPS_PER_RUN : LOOKUPS_PER_FIRST_FILL);
     if (JSON.stringify(state.repoLookups) !== lookupsBefore) dirty = true;

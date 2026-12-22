@@ -127,7 +127,7 @@ export async function deleteCloudAccount(
     // Safety (`safety.ts`): a card's free unlock and a block stay, so a re-made account can't use the card or come back
     // unblocked; abuse events and owner alerts stay for the owner. All re-keyed to the hash.
     env.DB.prepare("update cloud_free_card_claims set user_id = ? where user_id = ?").bind(gone, userId),
-    env.DB.prepare("update cloud_blocks set user_id = ? where user_id = ?").bind(gone, userId),
+    env.DB.prepare("update cloud_blocks set user_id = ?, ip_prefix_hash = null where user_id = ?").bind(gone, userId),
     // The ADE Cloud iPhone's phones stay for the cost report, under the hash, and none counts as running
     // (`deleteAccountPhone` stopped them at NoMac above, or does on the retry).
     // Until NoMac's cleanup succeeded they stay under the account, so Clerk's retry still finds them.

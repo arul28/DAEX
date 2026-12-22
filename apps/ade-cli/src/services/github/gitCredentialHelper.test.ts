@@ -15,6 +15,8 @@ import {
   parseAdeGitCredentialHelperLauncher,
   repairCloudLocalCredentialHelper,
   runGitCredentialHelper,
+  readHostedCredential,
+  resolveDaexCredentialLauncherPath,
 } from "./gitCredentialHelper";
 
 async function invokeHelper(
@@ -37,6 +39,32 @@ async function invokeHelper(
   const exitCode = await runGitCredentialHelper(operation, { ...deps, stdin, stdout, stderr });
   return { exitCode, stdout: out, stderr: err };
 }
+
+describe("resolveDaexCredentialLauncherPath", () => {
+  const original = Object.getOwnPropertyDescriptor(process.versions, "electron");
+  beforeEach(() => { Object.defineProperty(process.versions, "electron", { value: "40.0.0", configurable: true }); });
+  afterEach(() => {
+    if (original) Object.defineProperty(process.versions, "electron", original);
+    else delete (process.versions as Record<string, string | undefined>).electron;
+  });
+
+  it("never records the app itself, and finds the command the app installs on each system", () => {
+    const macApp = "/Applications/DAEX.app/Contents/MacOS/DAEX";
+    const winApp = "C:\\Users\\dev\\AppData\\Local\\Programs\\DAEX\\DAEX.exe";
+    const resolve = (app: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, ...installed: string[]) =>
+      resolveDaexCredentialLauncherPath(platform === "win32" ? "C:\\ade" : "/ade-home", (file) => [app, ...installed].includes(file), app, platform, env);
+    const mac = { HOME: "/Users/dev" };
+    const win = { USERPROFILE: "C:\\Users\\dev", LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local" };
+
+    expect(resolve(macApp, "darwin", mac)).toBeNull();
+    expect(resolve(winApp, "win32", win)).toBeNull();
+    const macShim = "/Applications/DAEX.app/Contents/Resources/ade-cli/bin/daex";
+    expect(resolve(macApp, "darwin", mac, macShim)).toBe(macShim);
+    expect(resolve(macApp, "darwin", mac, macShim, "/Users/dev/.local/bin/daex")).toBe("/Users/dev/.local/bin/daex");
+    const winCommand = "C:\\Users\\dev\\AppData\\Local\\ADE\\bin\\daex.cmd";
+    expect(resolve(winApp, "win32", win, winCommand)).toBe(winCommand);
+  });
+});
 
 describe("runGitCredentialHelper", () => {
   it("skips readToken and prints nothing for non-github.com or non-https requests", async () => {
@@ -74,7 +102,7 @@ describe("runGitCredentialHelper", () => {
       const request = "protocol=https\nhost=" + host + "\npath=p/" + slug + ".git\n\n";
       const answer = await invokeHelper("get", request, { readToken, readDaexToken });
       expect(answer.stdout).toBe("username=x\npassword=" + token + "\n");
-      expect(readDaexToken).toHaveBeenCalledWith({ slug, host, isGuest: false });
+      expect(readDaexToken).toHaveBeenCalledWith({ slug, host });
       for (const denied of [request.replace("https", "http"), request.replace(slug, "other"), request.replace(host, host + ".invalid")]) {
         expect((await invokeHelper("get", denied, { readToken, readDaexToken })).stdout).toBe("");
       }
@@ -82,6 +110,32 @@ describe("runGitCredentialHelper", () => {
     expect(requests).toEqual(["/account/projects?hosted=1", "/account/projects/" + id + "/git-token"]);
     expect(readDaexToken).toHaveBeenCalledTimes(2);
     expect(readToken).not.toHaveBeenCalled();
+  });
+
+  it("recovers a published alias with read scope when writes are frozen", async () => {
+    const slug = "abcdefghijklmnopqrstuvwx";
+    const scopes: string[] = [];
+    const token = "daex_git_v1_" + "r".repeat(32);
+    const client = createDaexGitTokenClient({
+      getAccountAccessToken: async () => "account-fixture",
+      getAccountDirectoryBaseUrl: () => DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
+      getMachineKey: () => "machine-fixture",
+      resolveProjectIdBySlug: () => null,
+      fetchImpl: async (_url, init) => {
+        if (init?.method !== "POST") return Response.json({ projects: [{
+          id: "ap_" + "b".repeat(32), host: "github.com", aliases: ["repo:git.ade-app.dev/p/" + slug],
+        }] });
+        const { scope } = JSON.parse(String(init.body));
+        scopes.push(scope);
+        return scope === "write" ? new Response(null, { status: 403 }) : Response.json({ token, scope });
+      },
+    });
+    const response = await invokeHelper("get", "protocol=https\nhost=git.ade-app.dev\npath=p/" + slug + ".git\n\n", {
+      readToken: async () => null,
+      readDaexToken: ({ slug }) => readHostedCredential(async (scope) => (await client.getTokenForSlug(slug, scope))?.token ?? null),
+    });
+    expect(scopes).toEqual(["write", "read"]);
+    expect(response.stdout).toContain("password=" + token);
   });
 
   it("extracts owner from git credential path and answers https://github.com", async () => {

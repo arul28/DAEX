@@ -6,12 +6,17 @@ import { artifacts } from "./binding";
 import type { HostedRow } from "./tokens";
 
 export const GB = 1_000_000_000;
-const accountCapBytesFor = (plan: string) => GB * (plan === "max" ? 25 : plan === "pro" ? 10 : plan === "plus" ? 3 : 1);
+export const accountCapBytesFor = (plan: string) => GB * (plan === "max" ? 25 : plan === "pro" ? 10 : plan === "plus" ? 3 : 1);
 
 export async function usedBytes(env: CloudEnv, userId: string) {
   const usage = await env.DB.prepare("select sum(size_bytes) as bytes from daex_hosted_repos where user_id = ? and state <> 'deleted'")
     .bind(userId).first<{ bytes: number | null }>();
   return usage?.bytes ?? 0;
+}
+
+export async function pushAllowance(env: CloudEnv, row: HostedRow, now: number) {
+  const [account, used] = await Promise.all([loadAccount(env, row.user_id, now), usedBytes(env, row.user_id)]);
+  return Math.min(GB - row.size_bytes, accountCapBytesFor(planIdOf(account)) - used);
 }
 
 export async function meter(
@@ -25,11 +30,13 @@ export async function meter(
   const id = row.project_id;
   let repoSizeBytes: number | null = null;
   if (pushed) {
-    // A repeated pack is transfer, not new storage. Use the largest push as an estimate until measured.
-    const [claim] = await env.DB.batch([
+    // Count every pack until Artifacts provides a measurement. Retransmits may overestimate storage.
+    const [claim, , estimate] = await env.DB.batch<{ size_bytes: number }>([
       env.DB.prepare("update daex_hosted_repos set last_push_at = ? where project_id = ? and (last_push_at is null or last_push_at <= ?)").bind(now, id, now - 60_000),
-      env.DB.prepare("update daex_hosted_repos set size_bytes = max(size_bytes, ?), updated_at = ? where project_id = ?").bind(received, now, id),
+      env.DB.prepare("update daex_hosted_repos set size_bytes = max(size_bytes, min(?, size_bytes + ?)), updated_at = ? where project_id = ?").bind(GB, received, now, id),
+      env.DB.prepare("select size_bytes from daex_hosted_repos where project_id = ?").bind(id),
     ]);
+    repoSizeBytes = Number(estimate.results[0]?.size_bytes ?? 0);
     if (claim.meta.changes) {
       let repo;
       try {
@@ -37,8 +44,9 @@ export async function meter(
         const info = await repo?.info();
         const size = info?.sizeBytes ?? info?.size_bytes ?? info?.storageBytes;
         if (size != null && Number.isSafeInteger(size) && size >= 0) {
-          repoSizeBytes = size;
-          await env.DB.prepare("update daex_hosted_repos set size_bytes = ? where project_id = ? and updated_at = ?").bind(size, id, now).run();
+          const measured = await env.DB.prepare("update daex_hosted_repos set size_bytes = ? where project_id = ? and updated_at = ? and size_bytes = ?")
+            .bind(size, id, now, repoSizeBytes).run();
+          if (measured.meta.changes) repoSizeBytes = size;
         }
       } catch {
         reportCloudFailure(

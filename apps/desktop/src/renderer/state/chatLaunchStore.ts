@@ -118,6 +118,27 @@ export const chatLaunchStore = createStore<ChatLaunchState>(() => ({
   watched: {},
 }));
 
+/**
+ * Runs `taken` once the computer holds the chat `sessionId`. A chat with no
+ * launch entry exists already. A launch only this window knows waits for its
+ * computer's first answer; one that is dropped before that never runs it.
+ */
+export function whenChatLaunchTaken(sessionId: string, taken: () => void): void {
+  const entryOf = (state: ChatLaunchState) => state.entries[sessionId]
+    ?? Object.values(state.entries).find((entry) => entry.snapshot.sessionId === sessionId);
+  const first = entryOf(chatLaunchStore.getState());
+  if (!first || first.hostSeen) {
+    taken();
+    return;
+  }
+  const stop = chatLaunchStore.subscribe((state) => {
+    const entry = state.entries[first.launchId];
+    if (entry && !entry.hostSeen) return;
+    stop();
+    if (entry) taken();
+  });
+}
+
 export function chatLaunchBindingKey(binding: OpenProjectBinding | null | undefined): string {
   return binding?.key ?? UNBOUND_CHAT_LAUNCH_BINDING_KEY;
 }
@@ -169,9 +190,8 @@ export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "di
  * to that computer. Null once the copy is there.
  */
 export type ChatLaunchCopyFirst = {
+  /** Names the folder the person agreed to at Send (`destination`). */
   job: StartCopyJobInput;
-  /** When the computer's answer to "where does it go" ends; past it the copy asks again. */
-  planExpiresAt: number | null;
   /** The folder is already there: nothing is copied. */
   found: boolean;
   /** What `start` needs once the copy is there: its address, and the args with the files saved on it. */

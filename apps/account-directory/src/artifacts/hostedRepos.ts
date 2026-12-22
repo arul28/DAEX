@@ -1,3 +1,5 @@
+import { discardBody } from "../sinkUtils";
+import { notifyProjectChanges } from "../accountProjects/changes";
 import { tip, upstreamUrl } from "./gitProxy";
 import { changeHostedDeletion, createHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
@@ -14,11 +16,18 @@ import { publishDirect } from "./publishDirect";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
 import { denied, hostedRow, mintToken } from "./tokens";
-import { GB, meter, usedBytes } from "./usage";
+import { accountCapBytesFor as cap, GB, meter, usedBytes } from "./usage";
 
 const unavailable = () => fail("artifacts_not_configured", "Project storage is unavailable.", 503);
 const notFound = () => fail("not_found", "Project not found.", 404);
-const cap = (plan: string) => GB * (plan === "max" ? 25 : plan === "pro" ? 10 : plan === "plus" ? 3 : 1);
+
+async function changeCursor(env: CloudEnv & { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, ctx?: ExecutionContext) {
+  const cursor = await readAccountProjectsCursor(env.DB, userId);
+  const notify = notifyProjectChanges(env, userId, cursor).catch(() => null);
+  if (ctx) ctx.waitUntil(notify);
+  else await notify;
+  return cursor;
+}
 
 async function create(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
@@ -29,7 +38,7 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const branch = body.defaultBranch ?? "main";
   if ((body.initialSeed != null && typeof body.initialSeed !== "boolean") || !name || name.length > 100 || /[\p{Cc}\p{Cf}\\/]/u.test(name) || typeof branch !== "string" ||
-      !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,254}$/.test(branch) || /\.\.|\/\.|\/\/|[./]$|\.lock(?:\/|$)/.test(branch)) {
+      !/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,239}$/.test(branch) || /\.\.|\/\.|\/\/|[./]$|\.lock(?:\/|$)/.test(branch)) {
     return fail("bad_request", "Choose a valid project and branch name.", 400);
   }
   if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
@@ -107,7 +116,7 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     ));
   if (ctx) ctx.waitUntil(usage);
   else await usage;
-  return json({ project: await readProject(env.DB, userId, id), remoteUrl: remoteUrl(env, slug), cursor: await readAccountProjectsCursor(env.DB, userId) }, 201);
+  return json({ project: await readProject(env.DB, userId, id), remoteUrl: remoteUrl(env, slug), cursor: await changeCursor(env, userId, ctx) }, 201);
 }
 
 export async function handleHosted(request: Request, env: CloudEnv, userId: string, action: HostedAction | "hosted",
@@ -124,7 +133,7 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
     return publishMove(env, request, userId, id, action, body, now, true, waitUntil);
   }
   if (!row) return notFound();
-  const refusal = await denied(env, request, row, action === "git-token" && body.scope === "write", now);
+  const refusal = await denied(env, request, row, action === "git-token" && body.scope === "write", now, action === "git-token" && body.scope === "read");
   if (refusal) return fail(refusal.code, refusal.message, refusal.status);
   if (request.method === "POST" && action !== "git-token" && row.blocked_at != null) return accountBlocked();
   if (publishing) return publishMove(env, request, userId, id, action, body, now, false, waitUntil);
@@ -140,12 +149,12 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   if (action === "delete-hosted" || action === "restore-hosted") {
     const restore = action === "restore-hosted";
     if (!await changeHostedDeletion(env.DB, userId, id, restore, now, now + GRACE_MS)) return fail("state_conflict", "This project changed. Refresh and try again.", 409);
-    return json({ project: await readProject(env.DB, userId, id), cursor: await readAccountProjectsCursor(env.DB, userId) });
+    return json({ project: await readProject(env.DB, userId, id), cursor: await changeCursor(env, userId, ctx) });
   }
   if (!artifacts(env) || env.ARTIFACTS_NAMESPACE !== row.namespace) return unavailable();
   if (action === "publish-direct") {
-    if (row.state !== "active" || !await env.DB.prepare(`select 1 from account_projects
-      where user_id = ? and id = ? and host = 'daex' and storage_kind = 'daex' and removed_at is null`).bind(userId, id).first()) {
+    if (row.state === "pending_delete" || !await env.DB.prepare(`select 1 from account_projects
+      where user_id = ? and id = ? and host in ('daex','github.com') and removed_at is null`).bind(userId, id).first()) {
       return fail("publish_conflict", "Only active DAEX projects can be published.", 409);
     }
     const task = publishDirect(env, request, row, body, waitUntil);
@@ -189,7 +198,7 @@ async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now:
     const res = await fetch(url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
       headers: { authorization: "Bearer " + plaintext, "content-type": "application/x-git-receive-pack-request" },
       body: new Blob([prefix, pack, await hash(pack)]) });
-    void res.body?.cancel();
+    discardBody(res);
     if (!res.ok || await tip(repo, branch) !== oid) throw new Error("Initial commit failed");
   } finally { repo[Symbol.dispose]?.(); }
 }

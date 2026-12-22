@@ -6,6 +6,7 @@ import { handleSurveyRequest } from "./surveys/routes";
 import { runCloudWakes } from "./cloudWake";
 import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, laneShareGuestWake, linuxTimedWakeCheck, macTimedWake, prWakeComputer } from "./cloud/routes";
 import { runCloudPrWakes } from "./cloud/prWakes";
+import { BlockLookupUnavailable } from "./cloud/blocks";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
@@ -208,6 +209,12 @@ export default Sentry.withSentry(sentryOptions, {
       reportRequest(workerEnv, ctx, WORKER_NAME, request, response.status, startedAt);
       return response;
     } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 503, startedAt);
+        return Response.json({ error: { code: "identity_unavailable", message: error.message } }, {
+          status: 503, headers: { "retry-after": "5", "cache-control": "no-store" },
+        });
+      }
       // A route outside the directory hit D1 restarting under Cloudflare: the
       // caller retries a 503, so answer that and keep it out of Sentry.
       const transient = cloudflareTransientKind(error);

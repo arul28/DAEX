@@ -1119,6 +1119,8 @@ export type CreateProjectInput = {
   initialCommit?: boolean;
   /** Optional DAEX-hosted remote URL (`https://git.ade-app.dev/p/<slug>.git`) to attach as `origin`. */
   daexRemoteUrl?: string;
+  /** Only checks the folder name and the parent folder: nothing is created. */
+  validateOnly?: boolean;
 };
 
 export type CreateProjectResult = {
@@ -1168,7 +1170,36 @@ export type PublishProjectInput = {
   name: string;
   description?: string;
   isPrivate: boolean;
+  /** Publish into a repository the person already made on GitHub. It must be empty. */
+  existingEmptyRepo?: boolean;
 };
+
+/** A repository the browser makes on GitHub itself (`window.ade.githubDirect`, web client only). */
+export type WebCreateGithubRepoInput = {
+  owner?: string | null;
+  name: string;
+  description?: string;
+  isPrivate: boolean;
+  personalLogin?: string | null;
+  /** Use a repository the person already made on GitHub. It must be empty. */
+  existingEmptyRepo?: boolean;
+};
+
+export type WebCreateGithubRepoResult = {
+  owner: string;
+  name: string;
+  htmlUrl: string;
+  cloneUrl: string;
+  isPrivate: boolean;
+  defaultBranch: string | null;
+};
+
+/** Publish failures with an answer of their own in the Publish to GitHub form. */
+export type PublishProjectErrorCode =
+  /** The repository on GitHub has commits, a README, branches or tags. */
+  | "destination_not_empty"
+  /** Only a computer can scan the whole history for secrets before it goes public. */
+  | "public_publish_requires_desktop";
 
 export type PublishProjectResult = {
   state: "pushed" | "remote_added";
@@ -1180,6 +1211,10 @@ export type PublishProjectResult = {
   repoId?: number | null;
   /** The repository's real visibility. Optional for older runtimes. */
   isPrivate?: boolean;
+  /** Private autosave refs that stay with DAEX for recovery and did not go to GitHub. */
+  retainedPrivateSaves?: string[];
+  /** What stayed behind, in words (uncommitted changes, private autosaves). */
+  recoveryNote?: string;
 };
 
 export type ProjectIcon = {

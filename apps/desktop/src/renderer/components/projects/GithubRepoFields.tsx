@@ -44,6 +44,7 @@ export function GithubRepoFields({
   onDescriptionChange,
   isPrivate,
   onPrivateChange,
+  visibilityNote,
   disabled,
 }: {
   owner: RepoField;
@@ -57,6 +58,8 @@ export function GithubRepoFields({
   onDescriptionChange: (next: string) => void;
   isPrivate: boolean;
   onPrivateChange: (next: boolean) => void;
+  /** A quiet line about the chosen visibility, under the address. */
+  visibilityNote?: string | null;
   disabled: boolean;
 }) {
   const id = useId();
@@ -144,6 +147,7 @@ export function GithubRepoFields({
             : <><GlobeHemisphereWest size={12} weight="fill" aria-hidden />Public</>}
         </span>
       </div>
+      {visibilityNote ? <p className="ade-project-repo-note" role="status">{visibilityNote}</p> : null}
     </div>
   );
 }

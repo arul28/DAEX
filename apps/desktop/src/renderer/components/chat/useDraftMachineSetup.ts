@@ -11,6 +11,7 @@ import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import type { LaneMachineOption } from "../lanes/laneMachines";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { repoKeyForUrl } from "../projects/projectCopies";
+import { copyDestinationOf, sameCopyDestination, type CopyDestination } from "../projects/copyDestination";
 import { useDestination, type CopyPlanState } from "../projects/useCopyPlan";
 import type { DraftMachineOption } from "./DraftMachinePicker";
 
@@ -69,6 +70,8 @@ export type DraftCopyAnswer =
   | { kind: "ready"; copy: DraftCopyStart }
   /** Several folders of the project are there and none is picked. */
   | { kind: "choose" }
+  /** The computer names another folder now than the one the person agreed to. */
+  | { kind: "changed" }
   | { kind: "blocked"; reason: string };
 
 /**
@@ -169,14 +172,18 @@ export function useDraftMachineSetup({
   /** The person picked another machine. */
   const clear = useCallback(() => setPick(null), [setPick]);
 
-  /** Where the copy goes, asked at Send: the plan on screen, or a new answer when that one is late or too old. */
-  const resolveForSend = useCallback(async (): Promise<DraftCopyAnswer> => {
+  /**
+   * Where the copy goes, asked at Send: the plan on screen, or a new answer
+   * when that one is late or too old. `agreed` is the folder the person said
+   * yes to; another answer than that is asked again, never used.
+   */
+  const resolveForSend = useCallback(async (agreed: CopyDestination | null): Promise<DraftCopyAnswer> => {
     if (!active || !clone || !connection) {
       return { kind: "blocked", reason: `${pick?.name ?? "The selected computer"} is not connected. Choose another computer.` };
     }
-    let answer: Pick<CopyPlan, "planId" | "placement" | "expiresAt" | "reason" | "matches">;
+    let answer: Pick<CopyPlan, "planId" | "displayPath" | "placement" | "expiresAt" | "reason" | "matches">;
     if (plan.planId && plan.placement && plan.expiresAt != null && plan.expiresAt > Date.now()) {
-      answer = { planId: plan.planId, placement: plan.placement, expiresAt: plan.expiresAt, reason: plan.reason, matches: plan.matches };
+      answer = { planId: plan.planId, displayPath: plan.displayPath ?? "", placement: plan.placement, expiresAt: plan.expiresAt, reason: plan.reason, matches: plan.matches };
     } else {
       const planCopy = window.ade?.projects?.planCopy;
       if (!planCopy || !plan.request) return { kind: "blocked", reason: `This ${BRAND.NAME} can't copy projects. Update ${BRAND.NAME}, then send again.` };
@@ -197,6 +204,11 @@ export function useDraftMachineSetup({
       if (plan.planId !== answer.planId) plan.refresh();
       return { kind: "choose" };
     }
+    const destination = copyDestinationOf(answer, chosenMatch);
+    if (!destination || !agreed || !sameCopyDestination(agreed, destination)) {
+      if (plan.planId !== answer.planId) plan.refresh();
+      return { kind: "changed" };
+    }
     return {
       kind: "ready",
       copy: {
@@ -207,10 +219,12 @@ export function useDraftMachineSetup({
           displayName: clone.repoName,
           parentDir: plan.parentOverride,
           planId: answer.planId,
+          planExpiresAt: answer.expiresAt,
+          request: plan.request,
+          destination,
           chosenMatch,
           machine: { machineId: active.targetId, name: active.name, targetId: active.targetId },
         },
-        planExpiresAt: answer.expiresAt,
         found: answer.placement !== "clone",
         originUrl: clone.url,
         connection,

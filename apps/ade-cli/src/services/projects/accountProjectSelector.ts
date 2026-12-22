@@ -1,4 +1,4 @@
-import { parseCodeHostRemote } from "../../../../desktop/src/shared/codeHost";
+import { canonicalCloneUrl, parseCodeHostRemote } from "../../../../desktop/src/shared/codeHost";
 import {
   accountProjectOriginUrl,
   githubRepoKey,
@@ -89,9 +89,25 @@ export function resolveAccountProject(
   return { kind: "found", project, ids, repoKeys, name };
 }
 
+/** Whether `value` is an address (`https://...`, `ssh://...`, `git@host:...`), not a name, an id or a path. */
+export function isProjectUrl(value: string): boolean {
+  return /^(?:[a-z][a-z0-9+.-]+:\/\/|[^\s/\\@:]+@[^\s/\\:]+:)/i.test(value.trim());
+}
+
+/**
+ * The address to clone, for a GitHub or DAEX project address; null for any
+ * other host. It is built again from its parts, so a user name, a password or
+ * a token in the typed address is never sent to another computer or logged.
+ */
+export function projectCloneUrl(value: string): string | null {
+  const ref = isProjectUrl(value) ? parseCodeHostRemote(value) : null;
+  return ref && (ref.kind === "daex" || ref.kind === "github") ? canonicalCloneUrl(ref) : null;
+}
+
 /** A unique, live account project, or a GitHub owner/name even before sync.
  * Never guess among duplicate display names or use a removed project. */
 export function remoteProjectOrigin(selector: string, projects: readonly AccountProjectView[]): string | null {
+  if (isProjectUrl(selector)) return projectCloneUrl(selector);
   const parsed = parseAccountProjectSelector(selector);
   if (parsed) {
     const resolved = resolveAccountProject(parsed, Object.fromEntries(projects.map((p) => [p.id, p])));

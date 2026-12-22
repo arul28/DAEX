@@ -2,6 +2,14 @@ import { createHmac } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { replaceMachineCopies } from "../src/accountProjects/store";
 import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from "../src/cloud/contract";
+import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import worker from "../src/index";
+import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
+import { MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
+import { clientPrefixHash, recordUnverifiedSpend, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { runJob } from "../src/cloud/jobs";
+import type { CloudProvider } from "../src/cloud/provider";
+import { enqueueRepoSnapshotBuild } from "../src/cloud/repoSnapshots";
 import { cloneOriginOf } from "../src/cloud/repositoryAddresses";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
@@ -68,7 +76,7 @@ async function setup(mac = false) {
   const launch = (origin: string, checkoutMode = "new-lane") => send("POST", "/cloud/launches", {
     launchId: crypto.randomUUID(), kind: "lane", os: mac ? "mac" : "linux", checkoutMode, project: { origin }, lane: { name: "Work" },
   });
-  return { DB, exec, rows, project, starts, githubReads, send, launch };
+  return { DB, env, exec, rows, project, starts, githubReads, send, launch, token };
 }
 
 it("keeps an in-flight primary checkout exclusive across hosted publication and a subsequent GitHub rename", async () => {
@@ -141,6 +149,15 @@ it.each(wakeCases)("wakes a hosted %s lane and restores the saved chat (publishe
   expect(githubReads).toEqual(publish ? ["/repos/acme/published"] : []);
 });
 
+function deliverHook(send: Awaited<ReturnType<typeof setup>>["send"], forward: { url: string; secret: string }, hookId: string) {
+  const delivery = { eventId: crypto.randomUUID(), body: "Review" };
+  const time = Date.now();
+  return send("POST", forward.url, delivery, {
+    [headers.hookId]: hookId, [headers.timestamp]: String(time),
+    [headers.signature]: createHmac("sha256", Buffer.from(forward.secret, "hex")).update(time + "." + JSON.stringify(delivery)).digest("hex"),
+  });
+}
+
 it("runs signed hosted webhooks without GitHub credentials and filters rules across publication", async () => {
   const { project, send, rows, githubReads } = await setup();
   const register = (id: string, origin: string, hookId: string) => send("PUT", "/cloud/automations/" + id, {
@@ -155,15 +172,167 @@ it("runs signed hosted webhooks without GitHub credentials and filters rules acr
   const { forward } = await registered.json() as { forward: { url: string; secret: string } };
   const list = async (origin: string) => (await send("GET", "/cloud/automations?origin=" + encodeURIComponent(origin))).json();
   expect(await list(project.remote)).toMatchObject({ automations: [{ ruleId: "hosted" }] });
-  const delivery = { eventId: crypto.randomUUID(), body: "Review" };
-  const time = Date.now();
-  const sent = await send("POST", forward.url, delivery, {
-    [headers.hookId]: hookId, [headers.timestamp]: String(time),
-    [headers.signature]: createHmac("sha256", Buffer.from(forward.secret, "hex")).update(time + "." + JSON.stringify(delivery)).digest("hex"),
-  });
+  const sent = await deliverHook(send, forward, hookId);
   expect(await sent.json()).toMatchObject({ state: "running" });
   expect(rows("select project_origin from cloud_launches")).toEqual([{ project_origin: project.origin }]);
   expect(githubReads).toEqual(["/repos/acme/elsewhere"]);
   await project.publish();
   expect(await list(project.published)).toMatchObject({ automations: [{ ruleId: "hosted" }] });
+});
+
+it.each(["wait_fork", "scrub", "snapshot"])("removes temporary resources when deletion wins at %s", async (step) => {
+  const { DB, exec, rows } = sqliteD1();
+  const env = { DB } as CloudEnv;
+  const now = Date.now();
+  const { jobId } = await enqueueRepoSnapshotBuild(env, {
+    userId: "owner", sourceInstanceId: "source", repoOrigin: "github.com/acme/app",
+    instanceType: "default", channel: "stable", baseTemplateVersion: "ade@170", diskGb: 8, now,
+  });
+  expect(jobId).toBeTruthy();
+  const [{ snapshot_name }] = rows("select snapshot_name from cloud_repo_snapshots");
+  exec("update cloud_jobs set step = ?, facts_json = ?", step, JSON.stringify({ forkId: "temporary" }));
+  exec("update cloud_repo_snapshots set fork_instance_id = 'temporary'");
+  if (step === "snapshot") {
+    // A delete lands after the last read, at the exact write that would publish the revision.
+    exec(`create trigger deleting before update of revision on cloud_repo_snapshots begin
+      update cloud_repo_snapshots set status = 'deleting';
+      select raise(ignore);
+    end`);
+  } else {
+    exec("update cloud_repo_snapshots set status = 'deleting'");
+  }
+  const provider = {
+    getInstance: vi.fn(), exec: vi.fn(), getTemplate: async () => null,
+    snapshotInstance: vi.fn(async () => ({ status: "ready", revision: 1, snapshotId: "published", sizeBytes: 100 })),
+    deleteTemplate: vi.fn(async () => {}), deleteInstance: vi.fn(async () => {}),
+  };
+  await runJob(env, jobId!, { provider: provider as unknown as CloudProvider, clock: () => now, createComputer: vi.fn() });
+  expect(provider.getInstance).not.toHaveBeenCalled();
+  expect(provider.exec).not.toHaveBeenCalled();
+  expect(provider.snapshotInstance).toHaveBeenCalledTimes(step === "snapshot" ? 1 : 0);
+  expect(provider.deleteTemplate.mock.calls).toEqual(step === "snapshot" ? [[snapshot_name]] : []);
+  expect(provider.deleteInstance).toHaveBeenCalledWith("temporary");
+  expect(rows("select state from cloud_jobs")).toEqual([{ state: "done" }]);
+  expect(rows("select status, revision, fork_instance_id from cloud_repo_snapshots"))
+    .toEqual([{ status: "deleting", revision: 0, fork_instance_id: null }]);
+});
+
+async function unverifiedProject() {
+  const fixture = await setup();
+  const now = Date.now();
+  fixture.exec(`update cloud_accounts set plan = 'free', stripe_status = null, stripe_subscription_id = null,
+    free_github_exempt = 0, unverified_admitted_at = ? where user_id = ?`, now, owner);
+  fixture.exec("insert into cloud_settings values ('free_github_gate', 'open', ?)", now);
+  return fixture;
+}
+
+it.each(["on", "open"])("checks moves and resize against the %s gate and recent spending", async (gate) => {
+  const { exec, send, starts } = await unverifiedProject();
+  const now = Date.now();
+  exec("insert into cloud_settings values (?, '1.2.131', ?)", MACHINE_LAUNCH_MIN_VERSION_SETTING, now);
+  exec("update cloud_settings set value = ? where key = 'free_github_gate'", gate);
+  if (gate === "open") exec("insert into cloud_settings values ('unverified_backstop_tripped_at', '1', ?)", now);
+  exec(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb,
+    multiplier_milli, status, status_changed_at, created_at) values ('source123456', ?, 'default', 2, 4, 4, 0, 'running', ?, ?)`, owner, now, now);
+  const resources = { cpu: 4, memory: 8 };
+  for (const response of [
+    await send("POST", "/cloud/instances/source123456/move", { moveId: crypto.randomUUID(), to: "full" }),
+    await send("POST", "/cloud/instances", { type: "default", resources, moveFromInstanceId: "source123456" }),
+    await send("POST", "/cloud/instances/source123456/resize", resources),
+  ]) {
+    expect(await response.json()).toMatchObject({ error: { code: gate === "on" ? "github_required" : "unverified_ip_rate_limited" } });
+  }
+  expect(starts).toHaveLength(0);
+});
+
+it("counts registration and manual runs once and rechecks soft limits on the unattended launch", async () => {
+  const { exec, rows, send, starts, project } = await unverifiedProject();
+  const hookId = "nightly-hook";
+  const rule = {
+    ruleVersion: new Date().toISOString(), enabled: true,
+    spec: { name: "nightly", project: { origin: project.remote }, triggers: [{ kind: "manual" }, { kind: "webhook", hookId }], sizeId: "medium",
+      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Review changes." } },
+  };
+  const registered = await send("PUT", "/cloud/automations/nightly", rule);
+  expect(registered.status).toBe(200);
+  const { forward } = await registered.json() as { forward: { url: string; secret: string } };
+  exec("insert into cloud_settings values ('unverified_backstop_tripped_at', '1', ?)", Date.now());
+  const run = () => send("POST", "/cloud/automations/nightly/run");
+  expect(await (await run()).json()).toMatchObject({ state: "failed", laneId: expect.any(String), instanceId: null });
+  expect(await (await deliverHook(send, forward, hookId)).json()).toMatchObject({ state: "failed" });
+  expect(rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual([{ count: 2 }]);
+  exec("update cloud_settings set value = 'on' where key = 'free_github_gate'");
+  expect((await run()).status).toBe(403);
+  exec("delete from cloud_settings where key = 'unverified_backstop_tripped_at'");
+  expect(await (await deliverHook(send, forward, hookId)).json()).toMatchObject({ state: "failed" });
+  exec("update cloud_unverified_ip_windows set count = 10");
+  expect((await send("PUT", "/cloud/automations/second", rule)).status).toBe(429);
+  expect((await send("POST", "/cloud/automations", rule)).status).toBe(429);
+  expect((await run()).status).toBe(429);
+  expect(starts).toHaveLength(0);
+});
+
+it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
+  const { env, exec, send, token } = await unverifiedProject();
+  env.CLOUD_PHONE_ACCESS = "all";
+  const hash = await clientPrefixHash(env, new Request("https://directory.test", { headers: { "cf-connecting-ip": "2001:db8:1:2::a" } }));
+  exec("insert into cloud_unverified_ip_windows values (?, ?, 'cloud_create', 10)", hash, Math.floor(Date.now() / 3_600_000));
+  const result = await send("POST", "/cloud/phone", { providers: ["nomac"] }, {
+    authorization: "Bearer " + token, "cf-connecting-ip": "2001:db8:1:2::b",
+  });
+  expect(result.status).toBe(429);
+  expect(await result.json()).toMatchObject({ error: { code: "unverified_ip_rate_limited" } });
+});
+
+it("ignores invalid micros without writing a spend bucket", async () => {
+  const { env, rows } = await unverifiedProject();
+  const now = Date.now();
+  for (const amount of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await recordUnverifiedSpend(env, owner, "artifacts", amount, now);
+  }
+  expect(rows("select * from cloud_unverified_spend_buckets")).toEqual([]);
+  expect((await unverifiedSummary(env, now)).totalMicros).toBe(0);
+});
+
+it("retries Clerk failures and caches only the email hash while checking current blocks", async () => {
+  const { env, exec, token } = await setup();
+  env.CLERK_SECRET_KEY = "test";
+  exec("insert into cloud_blocks (user_id, reason, email_hash, created_at) values (?, 'test', 'other', ?)", other, Date.now());
+  const network = globalThis.fetch;
+  let lookups = 0;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).includes("/users/" + owner)) return network(input, init);
+    lookups++;
+    if (lookups === 1) throw new Error("network offline");
+    if (lookups === 2) return new Response(null, { status: 429 });
+    return Response.json({ email_addresses: [{ email_address: "owner@example.test" }] });
+  });
+  const access = () => worker.fetch(new Request("https://directory.test/cloud/access", {
+    headers: { authorization: "Bearer " + token },
+  }), env as Parameters<typeof worker.fetch>[1]);
+  for (let i = 0; i < 2; i++) {
+    const retry = await access();
+    expect(retry.status).toBe(503);
+    expect(retry.headers.get("retry-after")).toBeTruthy();
+  }
+  expect(await (await access()).json()).toMatchObject({ enabled: true });
+  exec("update cloud_blocks set email_hash = ?", await blockEmailHash(env, owner));
+  expect(await (await access()).json()).toMatchObject({ enabled: false });
+  expect(lookups).toBe(3);
+});
+
+it("expires a shared IP block and drops the prefix on deletion while keeping the email ban", async () => {
+  const { DB, exec, rows } = sqliteD1();
+  const env = { DB } as CloudEnv;
+  const request = new Request("https://directory.test", { headers: { "cf-connecting-ip": "192.0.2.1" } });
+  exec("insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at) values (?, 'test', 'ban', ?, ?)",
+    owner, await clientPrefixHash(env, request), Date.now());
+  expect(await identityBlocked(env, other, request)).toBe(true);
+  exec("update cloud_blocks set created_at = ?", Date.now() - 7 * 86_400_000);
+  expect(await identityBlocked(env, other, request)).toBe(false);
+  await deleteCloudAccount({
+    DB, DIRECTORY_AUTH_SECRET: "test", PUSH_RELAY_URL: "https://relay.test",
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+  }, owner);
+  expect(rows("select email_hash, ip_prefix_hash from cloud_blocks")).toEqual([{ email_hash: "ban", ip_prefix_hash: null }]);
 });

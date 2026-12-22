@@ -2333,6 +2333,8 @@ export type AppState = {
        * for the open.
        */
       showCachedView?: boolean;
+      /** Opens the folder as a tab behind Home when Home is in front: a window on Home stays, with its errors. */
+      behindHome?: boolean;
     },
   ) => Promise<void>;
   dismissWorktreeOpenPrompt: () => void;
@@ -4235,8 +4237,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
 
   switchProjectToPath: async (
     rootPath: string,
-    opts?: { skipWorktreeGate?: boolean; carryWorkView?: boolean; showCachedView?: boolean },
+    opts?: { skipWorktreeGate?: boolean; carryWorkView?: boolean; showCachedView?: boolean; behindHome?: boolean },
   ) => {
+    const behindHome = opts?.behindHome === true && (get().showWelcome || get().isNewTabOpen);
     // Worktree gate: when opening a path that is NOT already a warm tab, inspect
     // it first. If it's an external linked worktree whose owning repo resolves,
     // surface the WorktreeOpenDialog instead of silently creating a standalone
@@ -4406,10 +4409,10 @@ const createAppState: StateCreator<AppState> = (set, get) => {
           }
         : {
             projectHydrated: true,
-            showWelcome: false,
+            showWelcome: behindHome,
             projectTransition: null,
             projectTransitionError: null,
-            isNewTabOpen: false,
+            isNewTabOpen: behindHome,
             standaloneSettingsOpen: false,
             laneSnapshots: cachedLanes?.laneSnapshots ?? [],
             lanes: cachedLanes?.lanes ?? [],

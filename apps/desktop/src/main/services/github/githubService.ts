@@ -10,7 +10,6 @@ import {
 } from "../../../shared/github/githubAppGrant";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
 
-import { containsSecretToken } from "../../../shared/secretTokenShapes";
 import { withProjectMutationLock } from "../lanes/laneFinishService";
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
@@ -26,7 +25,7 @@ import { getMachineMainLogger } from "../logging/machineLogger";
 import { markExpected } from "../../../shared/expectedError";
 import { markExpectedGithubFailure } from "./githubExpectedFailure";
 import { runGit } from "../git/git";
-import { publishProjectRefs } from "./publishProjectRefs";
+import { checkPublishHistory, publishProjectRefs } from "./publishProjectRefs";
 import type {
   GitHubAuthFailure,
   GitHubAppDeviceAuthPollResult,
@@ -2949,62 +2948,6 @@ export function createGithubService({
     };
   };
 
-  const runDaexPublishPreflight = async (isPrivate: boolean): Promise<void> => {
-    const MAX_GITHUB_FILE_BYTES = 100 * 1024 * 1024;
-    const revList = await runGit(["rev-list", "--objects", "--all"], { cwd: projectRoot, timeoutMs: 30_000 })
-      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    if (revList.exitCode === 0 && revList.stdout.trim()) {
-      const pairs = revList.stdout.split(/\r?\n/).map((line) => {
-        const space = line.indexOf(" ");
-        return space > 0 ? { oid: line.slice(0, space), path: line.slice(space + 1) } : { oid: line.trim(), path: "" };
-      }).filter((entry) => /^[0-9a-f]{40}$/i.test(entry.oid));
-      const pathByOid = new Map(pairs.map((p) => [p.oid, p.path]));
-      const batch = await runGit(
-        ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-        { cwd: projectRoot, timeoutMs: 30_000, stdin: `${pairs.map((p) => p.oid).join("\n")}\n` },
-      ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-      if (batch.exitCode === 0) {
-        for (const line of batch.stdout.split(/\r?\n/)) {
-          const [oid, type, sizeStr] = line.trim().split(" ");
-          if (type !== "blob" || !oid) continue;
-          const size = Number.parseInt(sizeStr ?? "", 10);
-          if (Number.isFinite(size) && size > MAX_GITHUB_FILE_BYTES) {
-            const filePath = pathByOid.get(oid) || oid.slice(0, 12);
-            throw codedError(
-              `Repository history contains '${filePath}' (>100 MB), which GitHub rejects. Remove it from history before publishing.`,
-              "file_too_large_for_github",
-            );
-          }
-        }
-      }
-    }
-
-    // Block obvious secrets when publishing as public.
-    if (!isPrivate) {
-      const tracked = await runGit(["ls-files", "-z"], { cwd: projectRoot, timeoutMs: 15_000 })
-        .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-      if (tracked.exitCode === 0) {
-        for (const rel of tracked.stdout.split("\0").filter(Boolean)) {
-          const abs = path.join(projectRoot, rel);
-          try {
-            const stat = fs.lstatSync(abs);
-            if (!stat.isFile() || stat.size > 256 * 1024) continue;
-            const buf = fs.readFileSync(abs);
-            if (buf.includes(0)) continue;
-            if (containsSecretToken(buf.toString("utf8"))) {
-              throw codedError(
-                `Tracked file '${rel}' appears to contain a secret token. Remove it or publish as Private instead.`,
-                "secret_detected_public_publish",
-              );
-            }
-          } catch (error) {
-            if ((error as { code?: string })?.code === "secret_detected_public_publish") throw error;
-          }
-        }
-      }
-    }
-  };
-
   const publishCurrentProject = async (
     args: { owner?: string; name: string; description?: string; isPrivate: boolean },
   ): Promise<PublishProjectResult> => {
@@ -3031,7 +2974,7 @@ export function createGithubService({
           throw err;
         }
         const existing = targetOwner ? await getRepository(targetOwner, args.name).catch(() => null) : null;
-        if (!existing || existing.size > 0 || existing.isPrivate !== args.isPrivate) {
+        if (!existing || existing.isPrivate !== args.isPrivate) {
           throw await diagnoseAccountAppRepoCreateError(targetOwner, args.name);
         }
         appOnlyExisting = existing;
@@ -3051,9 +2994,9 @@ export function createGithubService({
       const accountProjectId = (await resolveAccountProjectId?.(daexSlug))?.trim() || null;
       if (isDaexOrigin && !accountProjectId) throw new Error("Refresh the DAEX project before publishing.");
 
-      if (isDaexOrigin) {
+      if (isDaexOrigin || !args.isPrivate) {
         // Step 0: Preflight checks before creating the GitHub repository.
-        await runDaexPublishPreflight(args.isPrivate);
+        await checkPublishHistory(projectRoot, args.isPrivate);
       }
 
       // Step 1: Create empty target GitHub repository (reusing empty matching-visibility repo on 422).
@@ -3090,9 +3033,7 @@ export function createGithubService({
           if (!owner) throw createErr;
 
           const existing = await getRepository(owner, args.name);
-          const takenReason = existing.size > 0
-            ? "already exists and contains commits"
-            : existing.isPrivate !== args.isPrivate
+          const takenReason = existing.isPrivate !== args.isPrivate
               ? `already exists and is ${existing.isPrivate ? "private" : "public"}`
               : null;
           if (takenReason) {
@@ -3122,12 +3063,10 @@ export function createGithubService({
         getAccountDirectoryBaseUrl, getAccountAccessToken, getMachineKey,
       });
 
-      cachedStatus = null;
-      cachedAt = 0;
-      cachedStatusCredentialInventoryKey = null;
+      invalidateStatusCache();
 
       const result: PublishProjectResult = {
-        state: resultState,
+        ...resultState,
         owner: created.owner,
         name: created.name,
         fullName: created.fullName,

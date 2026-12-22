@@ -1,20 +1,36 @@
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
-import { githubAppRuntime, serveToken, type GithubAppEnv } from "../githubApp/grants";
-import { deleteRepository, type ArtifactsEnv } from "./binding";
+import { artifacts, DeletionRefusedError, deleteRepository, missing, type ArtifactsEnv } from "./binding";
+import { inventory, isManifest, uniqueSaves, verifyDestination, type Manifest } from "./manifest";
 
-async function githubMissing(env: CloudEnv, userId: string, repoId: number, now: number) {
-  const grant = await env.DB.prepare("select 1 from github_app_grants where user_id = ? and state = 'active'").bind(userId).first();
-  if (!grant) return false;
-  const runtime = await githubAppRuntime(env as GithubAppEnv);
-  if (!runtime) return false;
-  const auth = await serveToken(runtime, userId, { rejectedSha256: null }, now);
-  if (auth.kind !== "token") return false;
-  const result = await fetch(runtime.config.apiBase + "/repositories/" + repoId, { redirect: "manual", signal: AbortSignal.timeout(5000),
-    headers: { authorization: "Bearer " + auth.token.accessToken, "user-agent": "DAEX" } });
-  void result.body?.cancel();
-  if (result.status === 404) return true;
-  if (!result.ok) throw new Error("GitHub check unavailable");
-  return false;
+type Candidate = {
+  project_id: string; user_id: string; slug: string; namespace: string; state: string;
+  published_github_repo_id: number | null; delete_after_at: number; failures: number; claimed_at: number | null;
+};
+
+async function verifyBackup(env: CloudEnv, row: Candidate, now: number) {
+  if (row.state === "pending_delete" && !row.published_github_repo_id) return "verified";
+  if (row.state !== "published_locked" || !row.published_github_repo_id) return "unknown_target";
+  const move = await env.DB.prepare(`select m.move_id, target_owner, target_name, source_manifest_json, verified_refs_json, private_save_refs_json,
+      has_unique_private_saves, saves_acknowledged_at
+    from daex_hosted_repo_publish_moves m join daex_hosted_publish_manifests f on m.move_id = f.move_id
+    where user_id = ? and project_id = ? and state = 'switched' and target_github_repo_id = ?`)
+    .bind(row.user_id, row.project_id, row.published_github_repo_id).first<{
+      move_id: string; private_save_refs_json: string; target_owner: string; target_name: string; source_manifest_json: string; verified_refs_json: string;
+      has_unique_private_saves: number; saves_acknowledged_at: number | null;
+    }>();
+  if (!move) return "missing_manifest";
+  if (move.has_unique_private_saves && !move.saves_acknowledged_at) return "private_saves";
+  const source = JSON.parse(move.source_manifest_json), refs = JSON.parse(move.verified_refs_json);
+  if (!isManifest(source) || !isManifest(refs) || Object.keys(source).some((name) => !refs[name])) return "invalid_manifest";
+  return verifyDestination(env, row.user_id, now, row.published_github_repo_id,
+    move.target_owner + "/" + move.target_name, source, refs, async () => {
+      const current = await inventory(env, row.user_id, row.project_id, move.move_id.startsWith("direct:"), "published_locked");
+      if (Object.entries(current.source).some(([name, oid]) => source[name] !== oid && refs[name] !== oid)) return "source_changed";
+      const saved: Manifest = JSON.parse(move.private_save_refs_json);
+      if (uniqueSaves(source, current.saves).some((name) =>
+        !move.saves_acknowledged_at || saved[name] !== current.saves[name])) return "private_saves";
+      return null;
+    });
 }
 
 // Called every minute for the freeze lease. Storage maintenance runs hourly.
@@ -27,38 +43,99 @@ export async function runHostedRepoCleanupCron(env: CloudEnv, now: number) {
   ]);
   if (new Date(now).getUTCMinutes() !== 19) return;
   await env.DB.prepare("delete from daex_git_tokens where token_hash in (select token_hash from daex_git_tokens where expires_at < ? limit 500)").bind(now - 86_400_000).run();
-  const due = await env.DB.prepare(`select project_id,user_id,slug,namespace,published_github_repo_id from daex_hosted_repos
-    where state in ('published_locked','pending_delete') and delete_after_at <= ? order by updated_at limit 10`)
-    .bind(now).all<{ project_id: string; user_id: string; slug: string; namespace: string; published_github_repo_id: number | null }>();
+  const due = await env.DB.prepare(`select r.project_id,user_id,slug,namespace,state,published_github_repo_id,delete_after_at,
+      claimed_at, coalesce(failures,0) as failures from daex_hosted_repos r left join daex_hosted_cleanup c on c.project_id = r.project_id
+    where state in ('published_locked','pending_delete') and hard_locked_at is null and delete_after_at <= ? and coalesce(next_cleanup_attempt_at,0) <= ?
+    order by coalesce(next_cleanup_attempt_at,0), delete_after_at limit 25`).bind(now, now).all<Candidate>();
   for (const row of due.results) {
+    const postpone = async (reason: string, confirmedPresent = false) => {
+      const next = now + Math.min(168, 2 ** row.failures) * 3_600_000;
+      reportCloudFailure("artifacts.cleanup_postponed", { projectId: row.project_id, reason, next });
+      await env.DB.prepare(`insert into daex_hosted_cleanup(project_id, failures, next_cleanup_attempt_at)
+        select project_id, 1, ? from daex_hosted_repos where project_id = ? and state = ? and delete_after_at = ?
+          and hard_locked_at is null
+        on conflict(project_id) do update set failures = failures + 1, next_cleanup_attempt_at = excluded.next_cleanup_attempt_at,
+          claimed_at = case when ? and claimed_at = ? then null else claimed_at end`)
+        .bind(next, row.project_id, row.state, row.delete_after_at, Number(confirmedPresent), now).run();
+    };
     try {
       if (row.namespace !== env.ARTIFACTS_NAMESPACE) throw new Error("Repository namespace changed");
-      if (row.published_github_repo_id && await githubMissing(env, row.user_id, row.published_github_repo_id, now)) {
-        reportCloudFailure("artifacts.cleanup_skipped_github_missing", { projectId: row.project_id });
-        await env.DB.prepare("update daex_hosted_repos set updated_at = ? where project_id = ?").bind(now, row.project_id).run();
+      // A 202 or lost response can finish between ticks. An absent backup
+      // has no refs left to inventory and needs only the D1 transition.
+      let absent = false;
+      if (row.claimed_at != null) {
+        const repo = await artifacts(env)!.get(row.slug);
+        try { await repo.info(); } catch (error) {
+          if (!missing(error)) throw error;
+          absent = true;
+        } finally { repo[Symbol.dispose]?.(); }
+      }
+      const check = absent ? "verified" : await verifyBackup(env, row, now);
+      if (check !== "verified") {
+        await postpone(check);
         continue;
       }
-      await deleteRepository(env, row.slug);
+      // The claim and restore guards serialize in D1. Once physical deletion
+      // might have begun, an ambiguous response must never allow a revival.
+      const claim = await env.DB.prepare(`insert into daex_hosted_cleanup(project_id,claimed_at,next_cleanup_attempt_at)
+        select r.project_id, ?, ? from daex_hosted_repos r join account_projects p on p.id = r.project_id and p.user_id = r.user_id
+        where r.project_id = ? and r.user_id = ? and r.slug = ? and r.namespace = ? and r.state = ?
+          and r.delete_after_at = ? and r.delete_after_at <= ? and r.published_github_repo_id is ?
+          and r.hard_locked_at is null and not exists(select 1 from account_erasures where user_id = r.user_id)
+          and not exists(select 1 from daex_hosted_pushes where project_id = r.project_id and expires_at > ?)
+          and (
+            (r.state = 'pending_delete' and p.host = 'daex' and p.removed_at is not null)
+            or (r.state = 'published_locked' and p.host = 'github.com' and p.repo_id = r.published_github_repo_id
+              and exists (select 1 from daex_hosted_repo_publish_moves m join daex_hosted_publish_manifests f using(move_id)
+                where m.project_id = r.project_id and m.user_id = r.user_id and m.state = 'switched'
+                  and m.target_github_repo_id = r.published_github_repo_id
+                  and (f.has_unique_private_saves = 0 or f.saves_acknowledged_at is not null))))
+        on conflict(project_id) do update set claimed_at = excluded.claimed_at, next_cleanup_attempt_at = excluded.next_cleanup_attempt_at
+        where coalesce(next_cleanup_attempt_at,0) <= ?`)
+        .bind(now, now + 3_600_000, row.project_id, row.user_id, row.slug, row.namespace, row.state, row.delete_after_at,
+          now, row.published_github_repo_id, now, now).run();
+      if (!claim.meta.changes) {
+        await postpone("lifecycle_changed");
+        continue;
+      }
+      if (!absent) await deleteRepository(env, row.slug);
       await env.DB.batch([
         env.DB.prepare("update daex_git_tokens set revoked_at = ? where project_id = ? and revoked_at is null").bind(now, row.project_id),
-        env.DB.prepare("update daex_hosted_repos set state = 'deleted', deleted_at = ?, updated_at = ? where project_id = ?").bind(now, now, row.project_id),
+        env.DB.prepare("update daex_hosted_repos set state = 'deleted', deleted_at = ?, updated_at = ? where project_id = ? and state = ?")
+          .bind(now, now, row.project_id, row.state),
       ]);
-    } catch { reportCloudFailure("artifacts.cleanup_failed", { projectId: row.project_id }); }
+    } catch (error) {
+      await postpone("verification_or_delete_failed", error instanceof DeletionRefusedError).catch(() => reportCloudFailure("artifacts.cleanup_failed", { projectId: row.project_id }));
+    }
   }
 }
 
 export async function eraseHosted(env: ArtifactsEnv & { DB: D1Database }, userId: string) {
   const db = env.DB;
-  await db.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(Date.now(), userId).run();
-  const { results } = await db.prepare("select slug,namespace from daex_hosted_repos where user_id = ? and state <> 'deleted'")
+  // Purge personal metadata before contacting storage. Keep only the rows
+  // needed to retry deletion, even if a later batch times out.
+  await db.batch([
+    db.prepare("delete from daex_hosted_cleanup where project_id in (select project_id from daex_hosted_repos where user_id = ?)").bind(userId),
+    db.prepare("delete from daex_hosted_publish_manifests where move_id in (select move_id from daex_hosted_repo_publish_moves where user_id = ?)").bind(userId),
+    ...["daex_git_tokens", "daex_hosted_pushes", "daex_hosted_repo_publish_moves", "daex_hosted_usage_days",
+      "cloud_unverified_ip_accounts", "cloud_unverified_account_spend", "cloud_unverified_meters"]
+      .map((table) => db.prepare("delete from " + table + " where user_id = ?").bind(userId)),
+    db.prepare("delete from daex_hosted_repos where user_id = ? and state = 'deleted'").bind(userId),
+    db.prepare(`update daex_hosted_repos set hard_locked_at = coalesce(hard_locked_at, ?), hard_lock_reason = null,
+      create_request_id = null, last_known_main_oid = null, previous_main_oid = null, published_github_repo_key = null,
+      published_github_repo_id = null where user_id = ?`).bind(Date.now(), userId),
+  ]);
+  const { results } = await db.prepare("select slug,namespace from daex_hosted_repos where user_id = ?")
     .bind(userId).all<{ slug: string; namespace: string }>();
+  let failed = false;
   for (let i = 0; i < results.length; i += 4) {
-    await Promise.all(results.slice(i, i + 4).map(async (row) => {
+    const batch = await Promise.allSettled(results.slice(i, i + 4).map(async (row) => {
       if (row.namespace !== env.ARTIFACTS_NAMESPACE) throw new Error("Repository namespace changed");
       await deleteRepository(env, row.slug);
+      await db.prepare("delete from daex_hosted_repos where user_id = ? and slug = ? and namespace = ?")
+        .bind(userId, row.slug, row.namespace).run();
     }));
+    if (batch.some((item) => item.status === "rejected")) failed = true;
   }
-  await db.batch(["daex_git_tokens", "daex_hosted_pushes", "daex_hosted_repo_publish_moves", "daex_hosted_usage_days", "daex_hosted_repos",
-    "cloud_unverified_ip_accounts", "cloud_unverified_account_spend", "cloud_unverified_meters"]
-    .map((table) => db.prepare("delete from " + table + " where user_id = ?").bind(userId)));
+  if (failed) throw new Error("Hosted repository deletion incomplete");
 }

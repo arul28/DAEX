@@ -2245,6 +2245,9 @@ function CommandPaletteBody({
           } else {
             await switchProjectToPath(result.rootPath);
           }
+        } else {
+          // It opened behind Home while it published.
+          useAppStore.getState().cancelNewTab();
         }
         navigate("/work");
         onOpenChange(false);

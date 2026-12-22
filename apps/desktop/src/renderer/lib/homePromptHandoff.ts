@@ -67,15 +67,15 @@ export type HomePromptHandoff = {
   attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
   createdAt: number;
-  /** Fired once the destination pane actually accepts and submits the launch. */
+  /** Fired once the destination pane holds the prompt and has submitted it: Home can clear its box. */
   onLaunchAccepted?: () => void;
   /** Fired if the destination pane rejects or cancels automatic submission. */
   onLaunchRejected?: (reason: string | null) => void;
 };
 
-const PENDING_OP_STORAGE_PREFIX = "ade:home:pending-op:v1:";
+const PENDING_OP_STORAGE_PREFIX = "ade:home:pending-op:v2:";
 const PENDING_HANDOFF_STORAGE_PREFIX = "ade:home:pending-handoff:v1:";
-const PENDING_OP_TTL_MS = 5 * 60_000;
+const PENDING_OP_TTL_MS = 24 * 60 * 60_000;
 
 function pendingOpKey(accountUserId: string | null | undefined): string {
   return `${PENDING_OP_STORAGE_PREFIX}${accountUserId?.trim() || "anon"}`;
@@ -122,46 +122,87 @@ function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
 }
 
 /**
- * Reuse or allocate a tab- and account-scoped pending operation requestId so
- * a reload or retry after a lost response deduplicates hosted project & launch creation.
+ * One send from Home that is not a running chat yet: the ids its tries share,
+ * and the project it already made. A retry takes the project up again instead
+ * of making a second one, also after a reload. It ends when the chat's
+ * computer took the launch, on a cleared draft, or when the person asks for
+ * something else (`projectKey`).
  */
-export function beginPendingHomeOperation(accountUserId: string | null | undefined, fingerprint: string): string {
-  const key = pendingOpKey(accountUserId);
-  const now = Date.now();
-  if (typeof window !== "undefined") {
-    try {
-      const raw = window.sessionStorage.getItem(key);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { requestId?: unknown; fingerprint?: unknown; createdAt?: unknown } | null;
-        if (
-          parsed
-          && typeof parsed.requestId === "string"
-          && parsed.requestId.trim()
-          && parsed.fingerprint === fingerprint
-          && typeof parsed.createdAt === "number"
-          && now - parsed.createdAt < PENDING_OP_TTL_MS
-        ) {
-          return parsed.requestId;
-        }
-      }
-    } catch {
-      // Ignore corrupt storage entries and generate a fresh id.
-    }
-  }
-  const requestId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+export type PendingHomeOperation = {
+  /** The launch's id: another prompt gets another one. */
+  requestId: string;
+  /** The project create's id: it stays while the project asked for is the same. */
+  createRequestId: string;
+  projectKey: string;
+  launchKey: string;
+  createdAt: number;
+  phase: "started" | "creating" | "created" | "opened";
+  /** The name settled for the project: a name made from the prompt can differ on a second ask. */
+  projectName?: string;
+  createdProject?: { id: string; name: string; remoteUrl: string };
+  /** The project's folder on this computer. */
+  rootPath?: string;
+};
+
+function newOperationId(now: number): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : `home-op-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  if (typeof window !== "undefined") {
-    try {
-      window.sessionStorage.setItem(key, JSON.stringify({ requestId, fingerprint, createdAt: now }));
-    } catch {
-      // Ignore storage quota errors.
-    }
-  }
-  return requestId;
 }
 
-/** Clear the persisted tab- and account-scoped pending operation id once settled. */
+/** The send this account has open in this browser tab, or null. */
+export function readPendingHomeOperation(accountUserId: string | null | undefined): PendingHomeOperation | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const row = JSON.parse(window.sessionStorage.getItem(pendingOpKey(accountUserId)) ?? "null") as PendingHomeOperation | null;
+    const age = typeof row?.createdAt === "number" ? Date.now() - row.createdAt : Number.POSITIVE_INFINITY;
+    return row && row.requestId && row.createRequestId && row.projectKey && age < PENDING_OP_TTL_MS ? row : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingHomeOperation(accountUserId: string | null | undefined, operation: PendingHomeOperation): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(pendingOpKey(accountUserId), JSON.stringify(operation));
+  } catch {
+    // No session storage: a retry on this page still shares the ids it was given.
+  }
+}
+
+/**
+ * The operation a send belongs to. The same project and prompt take up the
+ * open one. The same project with another prompt keeps the project, with a
+ * new launch id, so the new words are never read as a repeat of the old ones.
+ */
+export function beginPendingHomeOperation(
+  accountUserId: string | null | undefined,
+  keys: { projectKey: string; launchKey: string },
+): PendingHomeOperation {
+  const now = Date.now();
+  const open = readPendingHomeOperation(accountUserId);
+  if (open?.projectKey === keys.projectKey && open.launchKey === keys.launchKey) return open;
+  const requestId = newOperationId(now);
+  const operation: PendingHomeOperation = open?.projectKey === keys.projectKey
+    ? { ...open, requestId, launchKey: keys.launchKey, createdAt: now }
+    : { requestId, createRequestId: requestId, ...keys, createdAt: now, phase: "started" };
+  writePendingHomeOperation(accountUserId, operation);
+  return operation;
+}
+
+/** Records how far the open send came. Another send's progress is left alone. */
+export function notePendingHomeOperation(
+  accountUserId: string | null | undefined,
+  requestId: string | null | undefined,
+  progress: Partial<Pick<PendingHomeOperation, "phase" | "projectName" | "createdProject" | "rootPath" | "createRequestId">>,
+): void {
+  const open = readPendingHomeOperation(accountUserId);
+  if (!requestId || open?.requestId !== requestId) return;
+  writePendingHomeOperation(accountUserId, { ...open, ...progress });
+}
+
+/** Ends the open send: its launch was taken, or the person gave it up. */
 export function clearPendingHomeOperation(accountUserId: string | null | undefined, requestId?: string | null): void {
   if (typeof window === "undefined") return;
   try {

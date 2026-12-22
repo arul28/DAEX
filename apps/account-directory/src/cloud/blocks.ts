@@ -1,10 +1,9 @@
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
-import { accountEmail } from "./email";
 import { sha256Hex } from "../sinkUtils";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
-import { sendCloudEmail, type CloudEmailEnv } from "./email";
+import { lookupClerkUser, sendCloudEmail, type CloudEmailEnv } from "./email";
 import { fail } from "./http";
 import { compPlanOf, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
 
@@ -49,17 +48,40 @@ const NOT_BLOCKED_TTL_MS = 30_000;
 const NOT_BLOCKED_MAX = 10_000;
 const notBlockedUntil = new Map<string, number>();
 
+export class BlockLookupUnavailable extends Error {
+  constructor() {
+    super("Account verification is temporarily unavailable.");
+  }
+}
+
+const emailHashes = new Map<string, { hash: string; until: number }>();
+
 export async function blockEmailHash(env: CloudEnv, userId: string) {
   if (!env.CLERK_SECRET_KEY?.trim()) return null;
-  const email = (await accountEmail(env, userId))?.trim().toLowerCase();
-  return email ? workerKeyedHash(env, "ade-cloud-block-email-v1", email) : null;
+  const cached = emailHashes.get(userId);
+  if (cached && cached.until > Date.now()) return cached.hash;
+  let lookup;
+  try {
+    lookup = await lookupClerkUser(env, userId);
+  } catch {
+    throw new BlockLookupUnavailable();
+  }
+  if (lookup.kind === "unavailable") throw new BlockLookupUnavailable();
+  const email = lookup.kind === "found" ? lookup.user.email?.trim().toLowerCase() : null;
+  if (!email) return null;
+  const hash = await workerKeyedHash(env, "ade-cloud-block-email-v1", email);
+  if (emailHashes.size >= NOT_BLOCKED_MAX) emailHashes.clear();
+  emailHashes.set(userId, { hash, until: Date.now() + NOT_BLOCKED_TTL_MS });
+  return hash;
 }
 
 // Never reuse an allow decision for an IP on a different network. Avoid a Clerk
 // round trip entirely until the owner has recorded an email block.
 export async function identityBlocked(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
   const hash = await clientPrefixHash(env, request);
-  if (hash && await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? limit 1").bind(hash).first()) return true;
+  // A shared network is a temporary signal. The identity block itself persists.
+  if (hash && await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
+    .bind(hash, Date.now() - 7 * DAY_MS).first()) return true;
   if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;
   const email = await blockEmailHash(env, userId);
   return !!email && !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(email).first();
@@ -82,6 +104,7 @@ export async function isCloudBlockedForRequest(env: CloudEnv, userId: string, re
 /** Drops the kept "not blocked" answer, after a block in this isolate. */
 export function forgetNotBlocked(userId: string): void {
   notBlockedUntil.delete(userId);
+  emailHashes.delete(userId);
 }
 
 /** SQL that is true when the account in `userIdSql` is not on the block list, for an account select. */

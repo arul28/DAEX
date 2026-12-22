@@ -27,7 +27,7 @@ import { toQueuedMessage } from "../../../../shared/chatLaunch";
 import { remoteProjectBindingKey } from "../../../../shared/projectIdentity";
 import type { RemoteRuntimeTarget } from "../../../../shared/types/remoteRuntime";
 import type { CopyOpenTarget } from "../../projects/projectCopies";
-import { cancelCopyJob, runCopyJob } from "../../projects/projectCopyJobs";
+import { afterFailedTry, cancelCopyJob, runCopyJob } from "../../projects/projectCopyJobs";
 import { newClientSendId } from "../../../../shared/adeCloud/chatQueue";
 import { showToast } from "../../app/toast/toastStore";
 import { forgetCloudLaneComputer } from "../../../state/adeCloudLaneIndex";
@@ -39,6 +39,7 @@ import {
   type ChatLaunchClosedNotice,
   type ChatLaunchDraftRestoreRequest,
 } from "./chatLaunchDraftRestore";
+import { dropCopyDraft } from "./keptCopyDraft";
 import { requireChatPin } from "../chatMachinePin";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../../../account-directory/src/cloud/contract";
 import { CLOUD_WAKE_WAIT_MS } from "../../../../shared/adeCloud";
@@ -232,8 +233,7 @@ async function copyProjectFirst(
 ): Promise<ChatLaunchLocalRecord | null> {
   const cancelled = () => cancelledBeforeStartLaunches.has(launchId) || !getChatLaunchEntry(launchId);
   const started = setChatLaunchCopyStep(launchId, { status: "running", detail: copyStepText(copy) });
-  const planFresh = copy.planExpiresAt != null && Date.now() < copy.planExpiresAt;
-  const target = await runCopyJob(planFresh ? copy.job : { ...copy.job, planId: undefined });
+  const target = await runCopyJob(copy.job);
   if (cancelled()) return null;
   const next = await copy.finish(target);
   if (cancelled()) return null;
@@ -300,8 +300,10 @@ export function startChatLaunch(
       },
       (error: unknown): StartChatLaunchOutcome => {
         pendingPreStartLaunches.delete(launchId);
-        // The plan this try used is spent: Retry asks the computer again.
-        copy.planExpiresAt = null;
+        // The plan this try used is spent: Retry asks the computer again, and
+        // goes only to the folder agreed to, or to the one this failure names.
+        copy.job = afterFailedTry(copy.job, error);
+        if (copy.job.destination) copy.found = copy.job.destination.placement !== "clone";
         if (!cancelledBeforeStartLaunches.delete(launchId)) {
           setChatLaunchCopyStep(launchId, { status: "failed", error: extractError(error) });
         }
@@ -439,7 +441,7 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     if (!entry.hostSeen && (entry.startError != null || entry.waitingForWake || resolvingAttachments)) {
       if (resolvingAttachments) cancelledBeforeStartLaunches.add(launchId);
       const copy = getChatLaunchLocalRecord(launchId)?.copyFirst;
-      if (copy) cancelCopyJob(copy.job.repoKey, copy.job.machine.machineId);
+      if (copy) cancelCopyJob(copy.job);
       // The host never accepted it. Cancel anyway in case a timed-out start did
       // land, but never let that block removing the card.
       if (entry.binding && !copy) void window.ade?.chatLaunch?.cancel({ launchId }, entry.binding).catch(() => undefined);
@@ -472,6 +474,7 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     // would no longer have the command to start.
     if (!getChatLaunchEntry(launchId) || getChatLaunchEntry(launchId)?.snapshot.phase === "cancelled") {
       forgetChatLaunchLocalRecord(launchId);
+      dropCopyDraft(launchId);
     }
   }
 }

@@ -44,6 +44,7 @@ export function classifyPublishFailureKind(
   if (
     normalizedCode === "repo_name_taken"
     || normalizedCode === "remote_already_exists"
+    || normalizedCode === "destination_not_empty"
     || normalizedCode === "publish_conflict"
     || normalizedCode === "state_conflict"
     || normalizedMsg.includes("already exists")

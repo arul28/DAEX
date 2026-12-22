@@ -16,12 +16,20 @@ const SURVEY_EVENT_SET: ReadonlySet<string> = new Set(PRODUCT_SURVEY_EVENTS);
 const SURVEY_ID_VALUE = /^[A-Za-z0-9-]{1,64}$/;
 const SURVEY_NAME_PREFIX = /^\[ade:[a-z]+\]/i;
 const MAX_SURVEY_QUESTIONS = 10;
+const MAX_SURVEY_CHOICES = 20;
 
 export function isSurveyAnalyticsEvent(event: ProductAnalyticsEventName): boolean {
   return SURVEY_EVENT_SET.has(event);
 }
 
-/** Emit identifiers and lifecycle facts only. Survey wording and answers are private. */
+/**
+ * PostHog's survey properties (`$survey_id`, `$survey_name`,
+ * `$survey_response_<question id>`, `$survey_questions`, ...), rebuilt from a
+ * trusted payload. Free-text answers are scrubbed for secrets, emails and
+ * absolute paths before cutting to 2,000 characters. Anything malformed is left
+ * out; a payload without a survey id or an ADE survey name yields null and the
+ * event is dropped.
+ */
 export function sanitizeSurveyEventProperties(
   event: ProductAnalyticsEventName,
   payload: ProductSurveyEventPayload | undefined,
@@ -32,16 +40,22 @@ export function sanitizeSurveyEventProperties(
   if (!name || !SURVEY_NAME_PREFIX.test(name)) return null;
   const properties: Record<string, unknown> = {
     $survey_id: payload.surveyId,
+    $survey_name: name,
   };
   if (typeof payload.iteration === "number" && Number.isInteger(payload.iteration) && payload.iteration > 0) {
     properties.$survey_iteration = Math.min(payload.iteration, 10_000);
   }
   if (event === "survey shown") return properties;
 
-  properties.$survey_questions = (Array.isArray(payload.questions) ? payload.questions : [])
+  const questions = (Array.isArray(payload.questions) ? payload.questions : [])
     .slice(0, MAX_SURVEY_QUESTIONS)
-    .filter((question) => typeof question?.id === "string" && SURVEY_ID_VALUE.test(question.id))
-    .map(({ id }) => ({ id }));
+    .flatMap((question) => {
+      const text = scrubSurveyText(question?.question, 500);
+      return typeof question?.id === "string" && SURVEY_ID_VALUE.test(question.id) && text
+        ? [{ id: question.id, question: text }]
+        : [];
+    });
+  properties.$survey_questions = questions;
   // Measured by the window, so it does not depend on when main got each call:
   // a "shown" and a "dismissed" one millisecond apart (2026-11-09) could not
   // be told from a stalled main process delivering both at once.
@@ -56,5 +70,25 @@ export function sanitizeSurveyEventProperties(
   if (typeof payload.submissionId !== "string" || !/^[0-9a-f-]{36}$/i.test(payload.submissionId)) return null;
   properties.$survey_submission_id = payload.submissionId.toLowerCase();
   properties.$survey_completed = payload.completed !== false;
+  const responses = payload.responses && typeof payload.responses === "object" ? payload.responses : {};
+  questions.forEach((question, index) => {
+    if (!Object.prototype.hasOwnProperty.call(responses, question.id)) return;
+    const raw = responses[question.id];
+    let value: string | string[] | null = null;
+    if (Array.isArray(raw)) {
+      const items = raw.slice(0, MAX_SURVEY_CHOICES).flatMap((item) => {
+        const safe = scrubSurveyText(item, 500);
+        return safe ? [safe] : [];
+      });
+      value = items.length > 0 ? items : null;
+    } else {
+      value = scrubSurveyText(raw);
+    }
+    if (value == null) return;
+    properties[`$survey_response_${question.id}`] = value;
+    // PostHog's index-based key for the first question: dashboards break a
+    // survey down by it without knowing the question's id.
+    if (index === 0) properties.$survey_response = value;
+  });
   return properties;
 }

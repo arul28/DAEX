@@ -179,6 +179,7 @@ async function askToPublish(
     const res = publishedResult as PublishProjectResult;
     return {
       published: true,
+      ...("recoveryNote" in res ? { recoveryNote: res.recoveryNote } : {}),
       fullName: res.fullName,
       htmlUrl: res.htmlUrl,
       owner: res.owner,

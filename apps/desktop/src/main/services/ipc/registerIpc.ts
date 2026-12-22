@@ -1258,7 +1258,7 @@ import {
 } from "../lanes/laneListSnapshotService";
 import type { AdeProjectService } from "../projects/adeProjectService";
 import type { ConfigReloadService } from "../projects/configReloadService";
-import { projectCloneFailureKind, type createProjectScaffoldService, type ProjectCloneFailureKind } from "../projects/projectScaffoldService";
+import { validateProjectDestination, projectCloneFailureKind, type createProjectScaffoldService, type ProjectCloneFailureKind } from "../projects/projectScaffoldService";
 import type { createAdeCliService } from "../cli/adeCliService";
 import { getErrorMessage, isPathEscapeError, isRecord, nowIso, resolvePathWithinRoot } from "../shared/utils";
 import { withDeadline, withTimeout } from "../shared/withTimeout";
@@ -5309,6 +5309,7 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
+        if ("validateOnly" in arg && arg.validateOnly === true) return validateProjectDestination(arg);
         return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template, ...projectSyncOptions(arg) });
       } catch (error) {
         return surfaceCodedError(error);

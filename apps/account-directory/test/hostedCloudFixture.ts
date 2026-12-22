@@ -3,7 +3,7 @@ import { artifactsGitHost } from "../src/artifacts/binding";
 import { publishMove } from "../src/artifacts/publishMove";
 import type { CloudEnv } from "../src/cloud/store";
 
-/** Exercise the real account aliases and direct publish transaction without a network upload. */
+/** Exercise the real account aliases and publish transaction without a network upload. */
 export async function hostedCloudProject(env: CloudEnv, userId: string, now: number) {
   const slug = "abc123".repeat(4);
   const origin = `${artifactsGitHost(env)}/p/${slug}`;
@@ -12,10 +12,14 @@ export async function hostedCloudProject(env: CloudEnv, userId: string, now: num
     defaultBranch: "main", canonicalRepoKey: null, repoId: null,
   }, env.ARTIFACTS_NAMESPACE ?? "test", now);
   const publish = async () => {
-    const moveId = "direct:" + crypto.randomUUID();
+    const fixture = { ...env, ARTIFACTS_NAMESPACE: env.ARTIFACTS_NAMESPACE ?? "test", ARTIFACTS: {
+      get: async () => ({ listRefs: async () => ({ head: null, refs: [] }) }),
+    } } as unknown as CloudEnv;
+    let moveId: string | undefined;
     for (const action of ["publish/start", "publish/freeze", "publish/switch"] as const) {
-      const response = await publishMove(env, new Request("https://directory.test"), userId, id, action,
-        { moveId, targetOwner: "Acme", targetName: "Published", targetRepoId: 123 }, now, false, undefined, moveId);
+      const response = await publishMove(fixture, new Request("https://directory.test"), userId, id, action,
+        { moveId, targetOwner: "Acme", targetName: "Published", targetRepoId: 123 }, now, false);
+      if (action === "publish/start") moveId = (await response.json() as { moveId: string }).moveId;
       if (!response.ok) throw new Error(`${action} failed with ${response.status}`);
     }
   };

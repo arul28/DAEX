@@ -36,6 +36,10 @@ const FOCUS_READ_MIN_MS = 15_000;
 /** The web reads the account directory, a server call: at most once a minute on focus. */
 const WEB_FOCUS_READ_MIN_MS = 60_000;
 const MACHINE_NAMES_MIN_MS = 10 * 60_000;
+/** Tries after a first read that failed, then nothing until a focus or a Retry press asks. */
+const FIRST_READ_RETRY_MS = [1_500, 4_000, 10_000, 30_000];
+/** One failed read can be a blip: views hear about it from the second one. */
+const FIRST_READ_FAILURES_SHOWN = 2;
 /** One account heartbeat of a brain (60 s) and a margin: by then this computer's brain has read the change too. */
 const CHANGE_NOTICE_FOLLOW_UP_MS = 65_000;
 
@@ -156,6 +160,7 @@ export function noteAccountProjectChange(change: { added: AccountProjectView } |
 
 function publish(next: AccountProjectListState): void {
   const unchanged = next.state === current.state
+    && next.loadFailed === current.loadFailed
     && sameProjects(next.projects, current.projects)
     && sameNames(next.machineNames ?? {}, current.machineNames ?? {});
   if (unchanged) return;
@@ -237,9 +242,35 @@ function noteAccountChanged(): void {
 function forgetOtherAccount(userId: string | null): void {
   if (!userId || !currentUserId || currentUserId === userId) return;
   currentUserId = userId;
+  firstReadFailures = 0;
   pendingChanges.clear();
   writeCache(null);
   publish({ state: "unknown", projects: [] });
+}
+
+let firstReadFailures = 0;
+let firstReadRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Follows a read while no list was ever loaded. A failure is tried again a
+ * few times, and from the second one the state says so (`loadFailed`):
+ * "unknown" alone would hold Home's composer for good.
+ */
+function settleFirstRead(): void {
+  if (firstReadRetryTimer) clearTimeout(firstReadRetryTimer);
+  firstReadRetryTimer = null;
+  if (current.state !== "unknown") {
+    firstReadFailures = 0;
+    return;
+  }
+  firstReadFailures += 1;
+  if (firstReadFailures >= FIRST_READ_FAILURES_SHOWN) publish({ ...current, loadFailed: true });
+  const delay = FIRST_READ_RETRY_MS[firstReadFailures - 1];
+  if (delay == null || starts === 0) return;
+  firstReadRetryTimer = setTimeout(() => {
+    firstReadRetryTimer = null;
+    if (starts > 0 && current.state === "unknown") void refreshAccountProjectList({ force: true });
+  }, delay);
 }
 
 async function readList(): Promise<void> {
@@ -289,6 +320,7 @@ export function refreshAccountProjectList(options?: { force?: boolean }): Promis
   if (!options?.force && Date.now() - lastReadAt < minGap) return Promise.resolve();
   readInFlight = readList().finally(() => {
     readInFlight = null;
+    settleFirstRead();
   });
   return readInFlight;
 }
@@ -328,9 +360,11 @@ function start(): () => void {
     starts -= 1;
     window.removeEventListener("focus", onFocus);
     offChanged?.();
-    if (starts === 0 && followUpTimer) {
-      clearTimeout(followUpTimer);
+    if (starts === 0) {
+      if (followUpTimer) clearTimeout(followUpTimer);
+      if (firstReadRetryTimer) clearTimeout(firstReadRetryTimer);
       followUpTimer = null;
+      firstReadRetryTimer = null;
     }
   };
 }

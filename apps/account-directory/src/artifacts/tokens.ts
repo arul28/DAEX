@@ -21,12 +21,15 @@ const repoQuery = `select r.*, p.default_branch,
 export const hostedRow = (env: CloudEnv, userId: string, id: string) =>
   env.DB.prepare(repoQuery + " where r.user_id = ? and r.project_id = ?").bind(userId, id).first<HostedRow>();
 
-export async function denied(env: CloudEnv, request: Request, row: HostedRow, write: boolean, now: number) {
-  if (row.erased || row.hard_locked_at != null || (row.blocked_at != null && (write || now >= row.blocked_at + GRACE_MS))
-      || (row.blocked_at == null && await identityBlocked(env, row.user_id, request))) {
-    return { status: 403, code: "account_blocked", message: "This account cannot access the project." };
-  }
-  if (row.state === "deleted" || (row.delete_after_at != null && row.delete_after_at <= now)) {
+export async function denied(env: CloudEnv, request: Request, row: HostedRow, write: boolean, now: number, ownerRead = false) {
+  // Only an authenticated owner mint or a verified read credential can opt
+  // into recovery. Account erasure and machine revocation still take priority.
+  const blocked = { status: 403, code: "account_blocked", message: "This account cannot access the project." };
+  if (row.erased || row.hard_locked_at != null) return blocked;
+  if (row.blocked_at != null && (write || now >= row.blocked_at + GRACE_MS)) return blocked;
+  if (ownerRead && !write && row.state !== "deleted") return null;
+  if (row.blocked_at == null && await identityBlocked(env, row.user_id, request)) return blocked;
+  if (row.state === "deleted") {
     return { status: 404, code: "not_found", message: "Project not found." };
   }
   if (write && row.state !== "active") return { status: 403, code: "project_locked", message:
@@ -58,11 +61,12 @@ export async function mintToken(env: CloudEnv, request: Request, row: HostedRow,
   const [insert] = await env.DB.batch([
     env.DB.prepare(`insert into daex_git_tokens(token_hash,user_id,project_id,slug,machine_key,scope,created_at,expires_at)
       select ?,user_id,project_id,slug,?,?,?,? from daex_hosted_repos where project_id = ? and user_id = ?
-        and hard_locked_at is null and state <> 'deleted' and (? = 'read' or (state = 'active'
-          and not exists(select 1 from cloud_blocks where user_id = ?)))
+        and state <> 'deleted' and hard_locked_at is null and (? = 'read' or state = 'active')
+        and not exists(select 1 from cloud_blocks where user_id = ? and (? = 'write' or created_at <= ?))
         and not exists(select 1 from account_erasures where user_id = ?)
         and (select count(*) from daex_git_tokens where user_id = ? and created_at > ?) < 60`)
-      .bind(await digest(env, token), machine, scope, now, expiresAt, row.project_id, row.user_id, scope, row.user_id, row.user_id, row.user_id, now - 3_600_000),
+      .bind(await digest(env, token), machine, scope, now, expiresAt, row.project_id, row.user_id, scope,
+        row.user_id, scope, now - GRACE_MS, row.user_id, row.user_id, now - 3_600_000),
     env.DB.prepare(`insert into daex_hosted_usage_days(day,user_id,token_mints,updated_at)
       select ?,?,1,? where changes() = 1 on conflict(day,user_id) do update set token_mints = token_mints + 1, updated_at = excluded.updated_at`)
       .bind(utcDay(now), row.user_id, now),

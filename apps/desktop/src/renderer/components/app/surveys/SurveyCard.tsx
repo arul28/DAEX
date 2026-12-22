@@ -136,8 +136,15 @@ export default function SurveyCard({
     const current = onScreenSinceRef.current == null ? 0 : performance.now() - onScreenSinceRef.current;
     return Math.round(onScreenMsRef.current + current);
   };
-  const doneRef = useRef(false);
-  const sendingRef = useRef(false);
+  // The card ends once: a send holds it (no dismissal, no second send) until
+  // the answer is saved, and gives it back when the send fails.
+  const phaseRef = useRef<"open" | "sending" | "done">("open");
+  const [sending, setSending] = useState(false);
+  const moveTo = useCallback((phase: "open" | "sending" | "done") => {
+    if (phaseRef.current === "done") return;
+    phaseRef.current = phase;
+    setSending(phase === "sending");
+  }, []);
   const question = survey.questions[step];
   const last = step === survey.questions.length - 1;
 
@@ -174,9 +181,10 @@ export default function SurveyCard({
   }, []);
 
   const finish = useCallback(() => {
-    doneRef.current = true;
+    if (phaseRef.current === "done") return;
+    moveTo("done");
     onDone();
-  }, [onDone]);
+  }, [moveTo, onDone]);
 
   const accountUserId = useAccountUserId();
   const initialUserIdRef = useRef<string | null | undefined>(undefined);
@@ -185,14 +193,12 @@ export default function SurveyCard({
       initialUserIdRef.current = accountUserId;
       return;
     }
-    if (initialUserIdRef.current !== accountUserId && !doneRef.current) {
-      finish();
-    }
+    if (initialUserIdRef.current !== accountUserId) finish();
   }, [accountUserId, finish]);
 
   useEffect(() => {
     const checkConsent = () => {
-      if (doneRef.current) return;
+      if (phaseRef.current === "done") return;
       if (isWebClientMode() && !webAnalyticsAllowed()) {
         finish();
         return;
@@ -200,9 +206,7 @@ export default function SurveyCard({
       const getStatus = window.ade?.analytics?.getStatus;
       if (!getStatus) return;
       void getStatus().then((status) => {
-        if (!doneRef.current && status && status.enabled === false) {
-          finish();
-        }
+        if (status && status.enabled === false) finish();
       }).catch(() => {});
     };
     const onStorage = (event: StorageEvent) => {
@@ -217,7 +221,7 @@ export default function SurveyCard({
   }, [finish]);
 
   const dismiss = useCallback(() => {
-    if (doneRef.current) return;
+    if (phaseRef.current !== "open") return;
     const partiallyCompleted = step > 0 || Object.values(filled).some(Boolean);
     const dwellMs = shownForMs();
     finish();
@@ -231,7 +235,7 @@ export default function SurveyCard({
   }, [bridge, filled, finish, step, survey.id]);
 
   const send = useCallback(async (override: Record<string, ProductSurveyAnswer> = {}) => {
-    if (doneRef.current || sendingRef.current) return;
+    if (phaseRef.current !== "open") return;
     if (isWebClientMode() && !webAnalyticsAllowed()) {
       finish();
       return;
@@ -256,14 +260,17 @@ export default function SurveyCard({
       }
     }
     Object.assign(answers, override);
-    sendingRef.current = true;
-    if (!await shownReceipt.current) {
-      sendingRef.current = false;
+    moveTo("sending");
+    const ended = () => phaseRef.current === "done";
+    const shown = await shownReceipt.current;
+    // The account or the analytics choice can end the card during this wait: nothing is sent then.
+    if (ended()) return;
+    if (!shown) {
+      moveTo("open");
       return;
     }
     const result = await bridge?.record({ kind: "sent", surveyId: survey.id, answers, shownForMs: shownForMs() }).catch(() => null);
-    sendingRef.current = false;
-    if (doneRef.current) return;
+    if (ended()) return;
     // Thank the person only for an answer that left; otherwise keep the card so they can try again.
     if (!result?.accepted) {
       const consentStillOn = !isWebClientMode() || webAnalyticsAllowed();
@@ -272,7 +279,9 @@ export default function SurveyCard({
         finish();
         return;
       }
+      if (ended()) return;
       setRetry(true);
+      moveTo("open");
       return;
     }
     const rewarded = result.reward?.status === "granted" && result.reward.hours > 0;
@@ -284,10 +293,10 @@ export default function SurveyCard({
       message: `Your answer goes straight to the people building ${BRAND.NAME}.`,
     });
     finish();
-  }, [bridge, choices, finish, survey]);
+  }, [bridge, choices, finish, moveTo, survey]);
 
   const pick = useCallback((q: ProductSurveyQuestion, value: string) => {
-    if (sendingRef.current || doneRef.current) return;
+    if (phaseRef.current !== "open") return;
     let next: ProductSurveyAnswer = value;
     if (q.type === "multiple_choice") {
       const list = Array.isArray(choices[q.id]) ? choices[q.id] as string[] : [];
@@ -417,7 +426,9 @@ export default function SurveyCard({
           label: question.buttonText ?? "Open",
           variant: "solid",
           disabled: !question.link,
+          busy: sending,
           onClick: () => {
+            if (phaseRef.current !== "open") return;
             if (question.link) openExternalUrl(question.link);
             if (last) void send({ [question.id]: "link clicked" });
             else {
@@ -430,10 +441,11 @@ export default function SurveyCard({
           label: primaryLabel,
           variant: "solid",
           disabled: !question.optional && !filled[question.id],
+          busy: sending,
           onClick: advance,
         };
-    return [primary, { label: "Not now", variant: "secondary", title: "Hide this question", onClick: dismiss }];
-  }, [advance, dismiss, filled, last, question, retry, send]);
+    return [primary, { label: "Not now", variant: "secondary", title: "Hide this question", disabled: sending, onClick: dismiss }];
+  }, [advance, dismiss, filled, last, question, retry, send, sending]);
 
   // One element until the question changes: this card also reads the banner
   // store, so a new element on each render would update the store without end.

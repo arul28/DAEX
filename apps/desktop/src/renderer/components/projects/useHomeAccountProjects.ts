@@ -88,6 +88,8 @@ export function useHomeAccountProjects(args: {
 }): {
   list: HomeProjectList;
   accountListState: "unknown" | "signed_out" | "ready";
+  /** The account's first list read keeps failing: Home says so and offers Retry. */
+  accountListFailed: boolean;
   openNoMachineTab: (rp: RecentProjectSummary) => boolean;
 } {
   const { webMode, recentProjects, recentsLoaded, webRecents, webComputers, webComputersByKey, remoteSnapshot, pendingForgetKeys } = args;
@@ -152,7 +154,7 @@ export function useHomeAccountProjects(args: {
     return true;
   }, [accountProjects, openAdeCloudProject]);
 
-  return { list, accountListState: accountList.state, openNoMachineTab };
+  return { list, accountListState: accountList.state, accountListFailed: accountList.state === "unknown" && accountList.loadFailed === true, openNoMachineTab };
 }
 
 const DESKTOP_FIRST_TAB_KEY = "ade.desktopFirstAccountTab.v1";

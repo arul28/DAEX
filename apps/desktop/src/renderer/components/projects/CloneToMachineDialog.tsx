@@ -4,6 +4,7 @@ import { Dialog } from "../ui/dialog";
 import { copyJobKey, startCopyJob, useCopyJobs, watchCopyJobs } from "./projectCopyJobs";
 import type { CopyOpenTarget } from "./projectCopies";
 import { PlannedDestination } from "./CopyDestinationRow";
+import { copyDestinationOf } from "./copyDestination";
 import { useDestination, type CopyPlanState } from "./useCopyPlan";
 import "./projectFlow.css";
 
@@ -138,6 +139,9 @@ export function CloneToMachineDialog({
       name: repoName,
       parentDir: plan.parentOverride,
       planId: plan.planId,
+      planExpiresAt: plan.expiresAt,
+      request: plan.request,
+      destination: copyDestinationOf(plan, plan.chosenMatch),
       chosenMatch: plan.chosenMatch ?? null,
       displayName: repoName,
       machine,

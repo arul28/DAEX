@@ -11,6 +11,7 @@ import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTie
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectUrl, projectCloneUrl } from "./services/projects/accountProjectSelector";
 import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import {
   asIsCodeReport,
@@ -629,6 +630,12 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     throw new CliUsageError("--wait is for a command on another machine: add --machine <name>. Here, run the command in your own shell.");
   }
   if (!machine && !allMachines) return parsed;
+  let projectSelector = machineProject ?? projectAlias;
+  if (projectSelector && isProjectUrl(projectSelector)) {
+    // Never repeat the typed address in a message: it can hold a password.
+    projectSelector = projectCloneUrl(projectSelector);
+    if (!projectSelector) throw new CliUsageError(`--project takes the address of a GitHub or ${BRAND.NAME} project, a name, a path or an id.`);
+  }
   return {
     command: kept,
     options: {
@@ -637,7 +644,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       ...(leadingAppFolder ? { workspaceRoot: path.resolve(leadingRoot), projectRoot: null } : {}),
       machine,
       allMachines,
-      machineProject: machineProject ?? projectAlias,
+      machineProject: projectSelector,
       machineClone,
       ...(machineClone ? { cloneDir, cloneDestinations: new Map<string, string>() } : {}),
       ...(machineNoWake ? { machineNoWake: true } : {}),
@@ -673,7 +680,10 @@ function machineCallScopeFor(
   if (method.startsWith("personalChats.")) return { kind: "personal" };
   if (method.startsWith("projects.")) return { kind: "machine" };
   const selector = options.machineProject?.trim();
-  if (selector) return { kind: "project", selector };
+  if (selector) {
+    const cloneUrl = projectCloneUrl(selector);
+    return cloneUrl ? { kind: "repo", originUrl: cloneUrl } : { kind: "project", selector };
+  }
   if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)
     || remoteWorkCopyDeleteRequest(method, params ?? {})) {
     // A scratch command needs no code, so any project there can run it.

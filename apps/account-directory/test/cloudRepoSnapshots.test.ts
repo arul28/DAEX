@@ -766,6 +766,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
       fs.writeFileSync(entrypoint, `#!/bin/sh\n# supports ${SNAPSHOT_HOLD_MARKER}\n`);
       const script = buildSnapshotScrubScript({
+        expectedOrigin: "https://github.com/acme/webapp.git",
         homeDir: home,
         entrypointPath: entrypoint,
         gateWaitSeconds: 0,
@@ -778,6 +779,11 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(parsed.lockfileFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(parsed.branch).toBe("main");
       expect(parsed.leanPrimary).toBe(true);
+      const marker = ".daex/snapshot-provenance.json";
+      expect(JSON.parse(fs.readFileSync(path.join(repo, marker), "utf8"))).toEqual({
+        commitSha: git("rev-parse", "HEAD").trim(), originUrl: "https://github.com/acme/webapp.git",
+      });
+      expect(git("status", "--porcelain", "--", marker)).toBe("");
 
       expect(fs.readdirSync(path.join(home, ".ade"))).toEqual([SNAPSHOT_HOLD_MARKER]);
       for (const secretPath of [

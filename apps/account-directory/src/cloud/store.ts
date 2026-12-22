@@ -2704,9 +2704,9 @@ export function unverifiedSql() {
 
 // Keep the rollups and the high-water mark in the same batch as the provider charge.
 // A stale tick, duplicate stop or already-settled hold contributes zero.
-export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" | "compute" | "free_models" | "revyl", micros: number, now: number,
+export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" | "compute" | "free_models" | "revyl" | "nomac", micros: number, now: number,
   source?: string, guard?: { sql: string; binds: unknown[] }): D1PreparedStatement[] {
-  if (!(micros > 0)) return [];
+  if (!Number.isSafeInteger(micros) || micros <= 0) return [];
   const hour = Math.floor(now / 3_600_000);
   const delta = source ? "(? - coalesce((select micros from cloud_unverified_meters where user_id = ? and kind = ? and source = ?), 0))" : "?";
   const values = source ? [micros, userId, kind, source] : [micros];

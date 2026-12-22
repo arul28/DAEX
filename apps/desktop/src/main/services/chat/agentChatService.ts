@@ -17441,7 +17441,15 @@ export function createAgentChatService(args: {
       branchName: laneMeta?.branchRef ?? null,
       defaultBranch: laneService.getCompareBase?.(cleanLaneId) ?? "main",
       reason,
-    }).catch(() => undefined);
+    }).then((result) => {
+      if (result.status === "failed") {
+        logger.warn("agent_chat.auto_save_failed", { laneId: cleanLaneId, reason, failure: result.reason });
+      }
+    }).catch((error: unknown) => {
+      logger.warn("agent_chat.auto_save_failed", {
+        laneId: cleanLaneId, reason, errorType: error instanceof Error ? error.name : "unknown",
+      });
+    });
   };
   githubService?.setOnPublishedToGithub?.((published) => {
     const note = `This project is now on GitHub at ${published.fullName}. Earlier storage instructions no longer apply; you can now use \`daex prs create\`.`;

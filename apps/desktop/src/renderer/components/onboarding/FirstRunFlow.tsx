@@ -209,13 +209,13 @@ export async function addFirstRunProjects(
  * top imported project pre-selected in the Project Picker (no abrupt project
  * jump). A replay over an open project keeps it open and adds the new ones as
  * tabs beside it, unopened. "Open from GitHub" goes to Home and its
- * Add project window instead, and an account project opens in its own tab.
+ * GitHub clone window instead, and an account project opens in its own tab.
  */
 export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   const store = useAppStore.getState();
   if (result.fromGithub) {
     if (store.project) store.openNewTab();
-    requestAddProject();
+    requestAddProject("project-clone");
     return;
   }
   const first = result.rootPaths[0] ?? null;

@@ -123,7 +123,7 @@ const byCheckoutId = (left: { checkoutId: string }, right: { checkoutId: string 
 type Snapshot = {
   seq: number;
   floor: number;
-  projects: Map<string, ProjectRow>;
+  projects: Map<string, ProjectRow & { live_backup?: number }>;
   /** By address. */
   aliases: Map<string, AliasRow>;
   /** This machine's copies, by checkout id (only when a machine was named). */
@@ -135,7 +135,9 @@ type Snapshot = {
 async function loadSnapshot(db: D1Database, userId: string, machineKey: string | null): Promise<Snapshot> {
   const [state, projects, aliases, copies, otherCopies] = await db.batch([
     db.prepare("select seq, floor_seq from account_project_state where user_id = ?").bind(userId),
-    db.prepare(`select ${PROJECT_COLUMNS} from account_projects where user_id = ?`).bind(userId),
+    db.prepare(`select ${PROJECT_COLUMNS}, exists(
+      select 1 from daex_hosted_repos r where r.project_id = p.id and r.state <> 'deleted'
+    ) as live_backup from account_projects p where user_id = ?`).bind(userId),
     db.prepare("select repo_key, project_id, created_at, pinned from account_project_aliases where user_id = ?").bind(userId),
     db.prepare(`
       select machine_key, checkout_id, project_id, root_path, is_main, last_seen_at
@@ -198,7 +200,7 @@ class Plan {
   private makeRoomForRow(): void {
     if (this.snapshot.projects.size < ACCOUNT_PROJECT_MAX_ROWS) return;
     const tombstones = [...this.snapshot.projects.values()]
-      .filter((row) => row.removed_at != null && row.host !== "daex" && !this.touched.has(row.id))
+      .filter((row) => row.removed_at != null && row.host !== "daex" && !row.live_backup && !this.touched.has(row.id))
       .sort((left, right) => {
         const leftMerged = left.merged_into ? 0 : 1;
         const rightMerged = right.merged_into ? 0 : 1;
@@ -584,6 +586,15 @@ export async function addProject(
     let project: ProjectRow;
     if (found.kind === "found") {
       project = found.project;
+      if (project.host === "daex") {
+        const repo = await db.prepare("select state from daex_hosted_repos where user_id = ? and project_id = ?")
+          .bind(userId, project.id).first<{ state: string }>();
+        if (!repo || repo.state === "deleted") throw new HostedProjectMissingError();
+        if (repo.state === "pending_delete" || project.removed_at != null) {
+          if (!await changeHostedDeletion(db, userId, project.id, true, now, now)) throw new HostedProjectMissingError();
+          return { projectId: project.id, created: false, revived: true };
+        }
+      }
       if (project.removed_at != null) {
         plan.revive(project);
         revived = true;
@@ -608,7 +619,7 @@ export async function updateProjectMetadata(
   const owner = `user_id = ? and id = ? and removed_at is null and merged_into is null
     and not exists (select 1 from account_erasures where user_id = ?)`;
   const detected = "iconSource" in patch && patch.iconSource === "detected";
-  const eligible = owner + (detected ? " and icon_source is null" : "");
+  const eligible = owner + (detected ? " and storage_kind <> 'local' and icon_source is null" : "");
   const fields = "displayName" in patch
     ? "display_name = ?, display_name_updated_at = max(?, coalesce(display_name_updated_at, 0) + 1)"
     : "icon_source = ?, icon_data_url = ?, icon_updated_at = max(?, coalesce(icon_updated_at, 0) + 1)";
@@ -965,10 +976,14 @@ export async function changeHostedDeletion(db: D1Database, userId: string, id: s
   if (!row || row.host !== "daex") return false;
   plan.statements.push(
     db.prepare(`update daex_hosted_repos set state = ?, delete_after_at = ?, updated_at = ?
-      where user_id = ? and project_id = ? and hard_locked_at is null and state = ?
-      and (delete_after_at is null or delete_after_at > ?)`)
-      .bind(restore ? "active" : "pending_delete", restore ? null : deadline, now, userId, id, restore ? "pending_delete" : "active", now),
+      where user_id = ? and project_id = ? and hard_locked_at is null
+      and (state = ? or (? and state = 'active' and exists (
+        select 1 from account_projects p where p.id = project_id and p.removed_at is not null)))
+      and not exists (select 1 from daex_hosted_cleanup c where c.project_id = daex_hosted_repos.project_id and c.claimed_at is not null)
+      and not exists (select 1 from account_erasures e where e.user_id = daex_hosted_repos.user_id)`)
+      .bind(restore ? "active" : "pending_delete", restore ? null : deadline, now, userId, id, restore ? "pending_delete" : "active", Number(restore)),
     requireChange(plan),
+    db.prepare("delete from daex_hosted_cleanup where project_id = ?").bind(id),
     db.prepare("update daex_git_tokens set revoked_at = ? where project_id = ? and scope = 'write' and revoked_at is null").bind(now, id),
     db.prepare("update daex_hosted_repo_publish_moves set state = 'aborted', updated_at = ? where project_id = ? and state = 'checking'").bind(now, id),
   );
@@ -978,7 +993,7 @@ export async function changeHostedDeletion(db: D1Database, userId: string, id: s
 }
 
 export async function switchHostedProjectToGithub(db: D1Database, userId: string, id: string, moveId: string,
-  target: { owner: string; name: string; repoId: number; refs: string; direct?: boolean }, now: number, deadline: number) {
+  target: { owner: string; name: string; repoId: number; refs: string; verified: boolean; direct?: boolean }, now: number, deadline: number) {
   return withRetry(async () => {
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
     const project = plan.snapshot.projects.get(id);
@@ -999,10 +1014,14 @@ export async function switchHostedProjectToGithub(db: D1Database, userId: string
       db.prepare(`update daex_hosted_repo_publish_moves set state = 'switched', target_github_repo_id = ?,
         verified_refs_json = ?, switched_at = ?, updated_at = ?
         where user_id = ? and project_id = ? and move_id = ? and state = 'frozen' and frozen_at > ?
+        and (target_github_repo_id is null or target_github_repo_id = ?)
+        and exists (select 1 from daex_hosted_publish_manifests f where f.move_id = daex_hosted_repo_publish_moves.move_id)
         and not exists (select 1 from account_erasures where user_id = ?)
         and not exists (select 1 from cloud_blocks where user_id = ?)`)
-        .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, userId, userId),
+        .bind(target.repoId, target.refs, now, now, userId, id, moveId, now - 900_000, target.repoId, userId, userId),
       requireChange(plan),
+      db.prepare("update daex_hosted_publish_manifests set github_verified_at = ? where move_id = ?")
+        .bind(target.verified ? now : null, moveId),
     );
     if (project.host === "daex") plan.statements.push(
       db.prepare(`update daex_hosted_repos set state = 'published_locked', published_at = ?, published_github_repo_id = ?,

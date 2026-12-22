@@ -1,7 +1,6 @@
 import { useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { BRAND } from "../../../shared/brand";
-import { connectGithubForCloud } from "../../lib/githubConnect";
 import { BrandMark } from "../terminals/workToolBrandMarks";
 import { welcomeDisplayPath } from "./projectPathText";
 import { HelpHint } from "../ui/HelpHint";
@@ -98,7 +97,7 @@ export function NewProjectFields({
                 className="kit-btn"
                 data-size="sm"
                 disabled={state.pending}
-                onClick={() => connectGithubForCloud("repo_picker")}
+                onClick={state.handleConnectGithub}
               >
                 Connect GitHub
               </button>
@@ -171,15 +170,22 @@ export function NewProjectFields({
         </div>
 
         {state.githubApproval ? (
-          <GithubRepoApprovalBanner approval={state.githubApproval} retryLabel={state.submitLabel} />
+          <GithubRepoApprovalBanner
+            approval={state.githubApproval}
+            useExistingRepo={state.useExistingRepo}
+            retryLabel={state.submitLabel}
+            extraAction={state.openWithoutGithub ? { label: "Open without GitHub", variant: "link", onClick: state.openWithoutGithub } : undefined}
+          />
         ) : state.error ? (
           <Banner
             layout="inline"
             model={{
               id: "new-project-error",
               tone: "error",
-              title: "Couldn't create the project",
+              // The folder is there; only GitHub failed.
+              title: state.openWithoutGithub ? "The project is ready, but GitHub isn't" : "Couldn't create the project",
               detail: state.error,
+              ...(state.openWithoutGithub ? { actions: [{ label: "Open without GitHub", onClick: state.openWithoutGithub }] } : {}),
               report: { surface: "new_project", code: "create_failed", technicalDetail: state.error },
             }}
           />
@@ -196,7 +202,7 @@ export function NewProjectFields({
             onChange={() => setFolderPickerOpen(true)}
           />
         ) : null}
-        <button type="button" className="kit-btn" disabled={state.pending} onClick={onCancel}>
+        <button type="button" className="kit-btn" disabled={state.pending} onClick={() => state.cancel(onCancel)}>
           Cancel
         </button>
         <button type="submit" className="kit-btn ade-project-primary" disabled={!state.canSubmit}>

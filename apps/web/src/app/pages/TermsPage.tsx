@@ -5,7 +5,7 @@ import { LINKS } from "../../lib/links";
 import { ANALYTICS_FEATURE_ATTRIBUTE, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 
-const UPDATED_DATE = "December 21, 2026";
+const UPDATED_DATE = "December 22, 2026";
 
 /** The plain sections of the page, in order. The ads and project-docs cards follow them. */
 const sections: Array<{ title: string; body: string[] }> = [
@@ -27,9 +27,9 @@ const sections: Array<{ title: string; body: string[] }> = [
     title: "Project storage and acceptable use",
     body: [
       "When you create a synced project without publishing it to GitHub, DAEX stores the Git repository privately in Cloudflare Artifacts through git.ade-app.dev so you can use it on DAEX Web, Desktop, your phone and DAEX Cloud computers. DAEX never uses your stored repository to train AI models. For local-only desktop folders, the account list syncs project details such as the name, path and computer and never uploads source files.",
-      "Once DAEX switches your project to GitHub, it schedules the old private copy for automatic deletion after 30 days. DAEX delays deletion if GitHub reports the new repository missing. Deleting an unpublished project from DAEX storage stops writes immediately and gives you 30 days to restore it. Deleting your account starts deletion immediately without that waiting period.",
+      "Once DAEX switches your project to GitHub, from Desktop, the web or your phone, it schedules the old private copy for automatic deletion after 30 days. DAEX keeps the copy longer when it can't confirm that your work is safe on GitHub: when the copy has private saves you have not confirmed can go, when your GitHub account is disconnected, when the GitHub repository is missing or can't be reached, or when its branches or tags no longer contain what DAEX published. It also keeps the copy while the project is locked for a safety review. Deleting an unpublished project from DAEX storage stops writes immediately and gives you 30 days to restore it. Deleting your account starts deletion immediately without that waiting period.",
       "Each unpublished project has a 1 GB storage limit, with up to 32 MiB per file and 64 MiB per push. Total storage for these repositories is 1 GB on Free, 3 GB on Plus, 10 GB on Pro and 25 GB on Max. Copies awaiting deletion count toward your total.",
-      "Use this storage for software projects you have the right to store. Do not use it to distribute malware, store unlawful content or bypass usage limits. DAEX may limit access or take down projects that violate these rules.",
+      "Use this storage for software projects you have the right to store. Do not use it to distribute malware, store unlawful content or bypass usage limits. DAEX may limit access or take down projects that violate these rules, and may block the account. A block stays after the account is deleted, with a hash of its email address, as the Privacy Policy describes.",
     ],
   },
   {

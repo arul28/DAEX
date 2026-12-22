@@ -1,15 +1,21 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { GIT_TOKEN_DISCOVERY_FILE, type GitTokenDiscovery } from "../git/gitTokenDiscovery";
 import { localIpcListenOptions } from "../../../../../ade-cli/src/services/runtime/localIpcListenOptions";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getPathEnvKey } from "../ai/cliExecutableResolver";
 import { installWindowsCliLauncher, resolveWindowsCliLauncherSource } from "../cli/windowsCliLauncher";
 import { defaultCliShimsRoot } from "../shared/cliShimsRoot";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
-import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN, type CodeHostKind } from "../../../shared/codeHost";
+import { pathKey } from "../shared/pathCompare";
+import { isPersonAuthoredUserMessage } from "../chat/crossMachineHandoffSource";
+import { readGitOriginUrlWithoutGit } from "../projects/recentProjectSummary";
+import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN, parseCodeHostRemote, type CodeHostKind } from "../../../shared/codeHost";
+import { isLaneShareGuestSend } from "../../../shared/messageAuthor";
+import type { AgentChatEvent } from "../../../shared/types/chat";
 import { getDefaultDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
 
 /**
@@ -36,6 +42,10 @@ import { getDefaultDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
  *   `GET /v1/token?use=upload` asks for a token that can upload files (`gh
  *   --attach`): only the account's copy of a `gh` login, never the App token
  *   (see {@link GH_TOKEN_USE_UPLOAD}). `ade proof publish` asks it directly.
+ *   `GET /v1/daex-git-token?slug=<slug>&scope=<read|write>` answers a DAEX
+ *   project's Git token; this process decides who may have it
+ *   ({@link authorizeDaexGitRequest}). `POST` on the same path with a token
+ *   Git refused as the body forgets that token.
  * - The shims, written to `<tmp>/ade-cli-shims[-<uid>]/github-<hash>` (beside the
  *   `ade` shims), refusing a folder another user owns or can write:
  *   - macOS/Linux: `gh` is a `#!/bin/sh` script. It asks with `curl`
@@ -70,7 +80,6 @@ export const GITHUB_SHIM_MARKER_FILE = ".ade-github-shim";
 export const GH_TOKEN_ENDPOINT_ENV = "ADE_GH_TOKEN_ENDPOINT";
 export const GH_SHIM_OWNER_ENV = "ADE_GH_SHIM_OWNER";
 export const GH_SHIM_CODE_HOST_ENV = "ADE_GH_SHIM_CODE_HOST";
-export const ADE_GUEST_TURN_ENV = "ADE_GUEST_TURN";
 const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
 const DAEX_GIT_TOKEN_PATTERN = /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/;
 const NON_GITHUB_GH_REFUSAL = "gh: this project has no pull requests or GitHub repository. Stop here, run `daex lanes finish <lane>` if asked to merge, or run `daex projects publish-github --reason \"...\"` to move to GitHub (or pass --repo owner/name to target another GitHub repo).";
@@ -236,17 +245,18 @@ case $0 in */*) ade_dir=\${0%/*} ;; *) ade_dir=. ;; esac
 ade_protocol=
 ade_host=
 ade_path=
+ade_password=
 while IFS= read -r ade_line; do
   [ -n "$ade_line" ] || break
   case $ade_line in
     protocol=*) ade_protocol=\${ade_line#protocol=} ;;
     host=*) ade_host=\${ade_line#host=} ;;
     path=*) ade_path=\${ade_line#path=} ;;
+    password=*) ade_password=\${ade_line#password=} ;;
   esac
 done
-[ "\${1:-}" = get ] || exit 0
+case \${1:-} in get|erase) ;; *) exit 0 ;; esac
 if [ "$ade_protocol" = https ] && { [ "$ade_host" = git.ade-app.dev ] || [ "$ade_host" = git-dev.ade-app.dev ]; }; then
-  [ "\${${ADE_GUEST_TURN_ENV}:-}" = 1 ] && exit 0
   [ -n "\${${GH_TOKEN_ENDPOINT_ENV}:-}" ] || exit 0
   ade_p=\${ade_path#/}
   ade_slug=
@@ -258,14 +268,35 @@ if [ "$ade_protocol" = https ] && { [ "$ade_host" = git.ade-app.dev ] || [ "$ade
       ;;
   esac
   case "$ade_slug" in ''|*[!a-z0-9]*) exit 0 ;; esac
+  ade_project=\${${GH_SHIM_PROJECT_ENV}:-}
+  case $ade_project in *[!a-f0-9-]*) ade_project= ;; esac
+  ade_chat=\${ADE_CHAT_SESSION_ID:-}
+  case $ade_chat in *[!A-Za-z0-9_.:-]*) ade_chat= ;; esac
+  ade_url="http://localhost/v1/daex-git-token?slug=$ade_slug&project=$ade_project&chat=$ade_chat"
+  if [ "$1" = erase ]; then
+    # The token goes through stdin: an argument shows in the process list.
+    case $ade_password in ''|*[!A-Za-z0-9_-]*) exit 0 ;; esac
+    if command -v curl >/dev/null 2>&1; then
+      printf '%s' "$ade_password" | curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" --data-binary @- "$ade_url" >/dev/null 2>&1
+    ${args.nodeExecPath ? `else
+      printf '%s' "$ade_password" | ELECTRON_RUN_AS_NODE=1 ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" daex-git-credential-erase "$ade_slug"
+    ` : ""}fi
+    exit 0
+  fi
   if ! command -v curl >/dev/null 2>&1; then
     ${args.nodeExecPath ? `ELECTRON_RUN_AS_NODE=1 exec ${shSingleQuote(args.nodeExecPath)} "$ade_dir/gh-shim.cjs" daex-git-credential-answer "$ade_slug"` : "exit 0"}
   fi
-  ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "http://localhost/v1/daex-git-token?slug=$ade_slug&scope=write" </dev/null 2>/dev/null) || exit 0
+  # Git asks before it says push or fetch. With no write token (writes are
+  # frozen while a project moves to GitHub), a read token still fetches.
+  for ade_scope in write read; do
+    ade_tok=$(curl -q -sf --noproxy '*' --max-time ${SHIM_CLIENT_TIMEOUT_SEC} --unix-socket "$${GH_TOKEN_ENDPOINT_ENV}" "$ade_url&scope=$ade_scope" </dev/null 2>/dev/null) || exit 0
+    [ -n "$ade_tok" ] && break
+  done
   case $ade_tok in ''|*[!A-Za-z0-9_-]*) exit 0 ;; esac
   printf 'username=x\\npassword=%s\\n' "$ade_tok"
   exit 0
 fi
+[ "$1" = get ] || exit 0
 [ "$ade_protocol" = https ] && [ "$ade_host" = github.com ] || exit 0
 if [ "\${ADE_GH_TOKEN_SOURCE:-}" = account_app ]; then
   [ -n "\${GITHUB_TOKEN:-}" ] && exit 0
@@ -323,7 +354,6 @@ const MARKER = ${JSON.stringify(GITHUB_SHIM_MARKER_FILE)};
 const ENDPOINT_ENV = ${JSON.stringify(GH_TOKEN_ENDPOINT_ENV)};
 const OWNER_ENV = ${JSON.stringify(GH_SHIM_OWNER_ENV)};
 const CODE_HOST_ENV = ${JSON.stringify(GH_SHIM_CODE_HOST_ENV)};
-const GUEST_TURN_ENV = ${JSON.stringify(ADE_GUEST_TURN_ENV)};
 const NON_GITHUB_REFUSAL = ${JSON.stringify(NON_GITHUB_GH_REFUSAL)};
 const DAEX_HOSTS = new Set(${JSON.stringify([...DAEX_GIT_HOSTS])});
 const DAEX_SLUG = /^[a-z0-9]{24}$/;
@@ -441,23 +471,36 @@ function askToken(use, ownerOverride) {
   });
 }
 
-function askDaexGitToken(slug) {
+/** One request about a DAEX project's token. Null when the endpoint does not answer. */
+function daexGitRequest(method, slug, extra, body) {
   const endpoint = (envValue(ENDPOINT_ENV) || "").trim();
   if (!endpoint || !DAEX_SLUG.test(slug)) return Promise.resolve(null);
-  const guest = envValue(GUEST_TURN_ENV) === "1" ? "1" : "0";
-  const query = "/v1/daex-git-token?slug=" + encodeURIComponent(slug) + "&scope=write&guest=" + guest;
+  const query = "/v1/daex-git-token?slug=" + slug
+    + "&project=" + encodeURIComponent(envValue(${JSON.stringify(GH_SHIM_PROJECT_ENV)}) || "")
+    + "&chat=" + encodeURIComponent(envValue("ADE_CHAT_SESSION_ID") || "") + extra;
   return new Promise((resolve) => {
-    const request = http.request({ socketPath: endpoint, path: query, method: "GET", agent: false, timeout: ${SHIM_CLIENT_TIMEOUT_SEC * 1000} }, (response) => {
-      let body = "";
+    const request = http.request({ socketPath: endpoint, path: query, method, agent: false, timeout: ${SHIM_CLIENT_TIMEOUT_SEC * 1000} }, (response) => {
+      let text = "";
       response.setEncoding("utf8");
-      response.on("data", (chunk) => { if (body.length < 4096) body += chunk; });
-      response.on("end", () => resolve(response.statusCode === 200 && DAEX_TOKEN.test(body) ? body : null));
+      response.on("data", (chunk) => { if (text.length < 4096) text += chunk; });
+      response.on("end", () => resolve({ status: response.statusCode, text }));
       response.on("error", () => resolve(null));
     });
     request.on("timeout", () => request.destroy());
     request.on("error", () => resolve(null));
-    request.end();
+    request.end(body);
   });
+}
+
+async function askDaexGitToken(slug) {
+  // Git asks before it says push or fetch. With no write token (writes are
+  // frozen while a project moves to GitHub), a read token still fetches.
+  for (const scope of ["write", "read"]) {
+    const answer = await daexGitRequest("GET", slug, "&scope=" + scope);
+    if (!answer || (answer.status !== 200 && answer.status !== 204)) return null;
+    if (answer.status === 200 && DAEX_TOKEN.test(answer.text)) return answer.text;
+  }
+  return null;
 }
 
 function isRepoScopedGhCommand(args) {
@@ -554,14 +597,17 @@ async function answerGit(ownerOverride) {
 }
 
 async function answerDaexGit(slug) {
-  if (envValue(GUEST_TURN_ENV) === "1") return;
   const token = await askDaexGitToken(slug);
   if (typeof token === "string") process.stdout.write("username=x\\npassword=" + token + "\\n");
 }
 
+async function eraseDaexGit(slug, token) {
+  if (DAEX_TOKEN.test(token)) await daexGitRequest("POST", slug, "", token);
+}
+
 async function gitCredentialMode(action) {
   const request = await readStdin();
-  if (action !== "get") return;
+  if (action !== "get" && action !== "erase") return;
   const fields = {};
   for (const line of request.split(/\\r?\\n/)) {
     const at = line.indexOf("=");
@@ -571,10 +617,12 @@ async function gitCredentialMode(action) {
   const host = (fields.host || "").trim().toLowerCase().replace(/:\\d+$/, "");
   if (DAEX_HOSTS.has(host)) {
     const match = /^\\/?p\\/([a-z0-9]{24})(?:\\.git)?(?:\\/.*)?$/i.exec(String(fields.path || "").trim());
-    if (match && match[1]) await answerDaexGit(match[1].toLowerCase());
+    const slug = match && match[1] ? match[1].toLowerCase() : "";
+    if (slug && action === "erase") await eraseDaexGit(slug, String(fields.password || "").trim());
+    else if (slug) await answerDaexGit(slug);
     return;
   }
-  if (host !== "github.com") return;
+  if (host !== "github.com" || action !== "get") return;
   const pathOwner = typeof fields.path === "string" ? fields.path.replace(/^\\/+/, "").split("/")[0] || "" : "";
   await answerGit(pathOwner);
 }
@@ -584,6 +632,7 @@ if (mode === "gh") ghMode(process.argv.slice(3));
 else if (mode === "git-credential") gitCredentialMode(process.argv[3]);
 else if (mode === "git-credential-answer") answerGit(process.argv[3] || "");
 else if (mode === "daex-git-credential-answer") answerDaexGit((process.argv[3] || "").toLowerCase());
+else if (mode === "daex-git-credential-erase") readStdin().then((token) => eraseDaexGit((process.argv[3] || "").toLowerCase(), token.trim()));
 else process.exit(2);
 `;
 }
@@ -703,10 +752,15 @@ export function installGithubShellShim(args: {
 export type GithubShellTokenAnswer = (owner: string | null, options?: { use?: GithubShellTokenUse }) => Promise<string | null>;
 
 /** Answers `/v1/daex-git-token` requests for a DAEX-hosted project slug. */
-export type DaexGitTokenAnswer = (
-  slug: string,
-  options: { scope: "read" | "write"; isGuest: boolean },
-) => Promise<string | null>;
+export type DaexGitTokenAnswer = (slug: string, options: { scope: "read" | "write" }) => Promise<string | null>;
+
+/** Who asks for a DAEX project's token, in the caller's own words. */
+export type DaexGitTokenRequest = { slug: string; project: string; chat: string; key: string };
+/**
+ * `refuse`: a guest's session; the caller must not try another way. `skip`:
+ * this endpoint gives nothing, and the caller can sign in by itself.
+ */
+export type DaexGitTokenDecision = "allow" | "skip" | "refuse";
 
 /** This process's endpoint: a Unix socket in the ADE sock folder, or a named pipe. */
 export function githubShellTokenEndpointPath(args: {
@@ -750,6 +804,8 @@ export function createGithubShellTokenServer(args: {
   endpoint: string;
   answer: (project: string) => GithubShellTokenAnswer | null;
   answerDaexGitToken?: () => DaexGitTokenAnswer | null;
+  /** Without it, no request gets a DAEX project's token. */
+  authorizeDaexGit?: (request: DaexGitTokenRequest) => DaexGitTokenDecision;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   platform?: NodeJS.Platform;
 }) {
@@ -767,27 +823,38 @@ export function createGithubShellTokenServer(args: {
       });
       response.end(body);
     };
-    if (request.method !== "GET") return finish(405);
     let url: URL;
     try {
       url = new URL(request.url ?? "/", "http://localhost");
     } catch {
       return finish(400);
     }
+    const isDaexGit = url.pathname === "/v1/daex-git-token";
+    if (request.method !== "GET" && !(isDaexGit && request.method === "POST")) return finish(405);
 
-    if (url.pathname === "/v1/daex-git-token") {
-      const slug = (url.searchParams.get("slug") ?? "").trim().toLowerCase();
+    if (isDaexGit) {
+      const param = (name: string) => (url.searchParams.get(name) ?? "").trim();
+      const slug = param("slug").toLowerCase();
       if (!DAEX_SLUG_PATTERN.test(slug)) return finish(400);
-      const scope = url.searchParams.get("scope") === "read" ? "read" : "write";
-      const isGuest = url.searchParams.get("guest") === "1";
-      // Guest isolation: never hand write tokens to a guest-started turn.
-      if (isGuest && scope === "write") return finish(204);
+      if (request.method === "POST") {
+        // No check of the caller: only someone who has the token can make this process forget it.
+        let refused = "";
+        for await (const chunk of request) {
+          refused += String(chunk);
+          if (refused.length > 4096) return finish(413);
+        }
+        getDefaultDaexGitTokenClient()?.forgetToken(slug, refused.trim());
+        return finish(204);
+      }
+      const decision = args.authorizeDaexGit?.({ slug, project: param("project"), chat: param("chat"), key: param("key") }) ?? "skip";
+      if (decision !== "allow") return finish(decision === "refuse" ? 403 : 204);
+      const scope = param("scope") === "read" ? "read" : "write";
       const daexAnswer = args.answerDaexGitToken?.() ?? null;
       let token: string | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
         const lookup = daexAnswer
-          ? daexAnswer(slug, { scope, isGuest })
+          ? daexAnswer(slug, { scope })
           : getDefaultDaexGitTokenClient()?.getTokenForSlug(slug, scope).then((res) => res?.token ?? null) ?? Promise.resolve(null);
         token = await Promise.race([
           lookup,
@@ -904,11 +971,14 @@ export function createGithubShellTokenServer(args: {
 type ShimState = {
   install: GithubShellShimInstall;
   server: ReturnType<typeof createGithubShellTokenServer>;
+  removeDiscovery: () => void;
 };
 
 let shimState: ShimState | null = null;
 let registeredAnswer: GithubShellTokenAnswer | null = null;
 let registeredDaexAnswer: DaexGitTokenAnswer | null = null;
+/** For terminals and editors DAEX did not start (`GIT_TOKEN_DISCOVERY_FILE`). */
+const externalKey = randomBytes(32).toString("hex");
 let disabledReason: string | null = "not configured";
 
 export function setDaexGitTokenAnswer(answer: DaexGitTokenAnswer | null): void {
@@ -919,7 +989,78 @@ export function setDaexGitTokenAnswer(answer: DaexGitTokenAnswer | null): void {
 // share the endpoint, so that lookup must go back to the service that started
 // this chat. Never substitute the last opened project for a closed one.
 const projectAnswers = new Map<string, WeakRef<GithubShellTokenAnswer>>();
-const closedProjects = new FinalizationRegistry<string>((key) => { projectAnswers.delete(key); });
+const closedProjects = new FinalizationRegistry<string>((key) => {
+  projectAnswers.delete(key);
+  projectRoots.delete(key);
+});
+/** The folder of each project key, as this process set it when it started a session. */
+const projectRoots = new Map<string, string>();
+/** Chats whose last person's message came from a guest: the project's folder, and whether that turn still runs. */
+const guestChats = new Map<string, { root: string; turnOpen: boolean }>();
+
+/**
+ * Keeps which chats a guest drives, from the host's own chat events. A guest's
+ * message marks the chat before its turn starts. The mark stays after the turn
+ * (a command it left running, a wake it set) until the host's user writes
+ * there with no guest turn open.
+ */
+export function noteGuestTurnForGitTokens(projectRoot: string, sessionId: string, event: AgentChatEvent): void {
+  const guest = guestChats.get(sessionId);
+  if (event.type === "done") {
+    if (guest) guest.turnOpen = false;
+    return;
+  }
+  // A queued message has not reached the agent. It comes again when it starts.
+  if (event.type !== "user_message" || event.deliveryState === "queued") return;
+  if (isLaneShareGuestSend(event.metadata as Record<string, unknown> | null | undefined)) {
+    guestChats.set(sessionId, { root: pathKey(path.resolve(projectRoot)), turnOpen: true });
+  } else if (guest && !guest.turnOpen && isPersonAuthoredUserMessage(event.metadata)) {
+    guestChats.delete(sessionId);
+  }
+}
+
+/**
+ * Whether a caller may have the token of project `slug` from this process.
+ * Everything a caller sends can be made up by the agent in a guest's turn,
+ * except the two keys this process made. So a chat id can only refuse, and
+ * while a guest drives any chat of the project, nobody gets the token here:
+ * the request cannot be told from the guest's own. The host user's other
+ * chats and terminals sign in by themselves then (`ade git credential`).
+ */
+function authorizeDaexGitRequest(request: DaexGitTokenRequest): DaexGitTokenDecision {
+  if (request.chat && guestChats.has(request.chat)) return "refuse";
+  if (request.key && request.key === externalKey) return guestChats.size > 0 ? "skip" : "allow";
+  const root = request.project ? projectRoots.get(request.project) : undefined;
+  if (!root) return "skip";
+  const folder = pathKey(path.resolve(root));
+  if ([...guestChats.values()].some((guest) => guest.root === folder)) return "skip";
+  const origin = parseCodeHostRemote(readGitOriginUrlWithoutGit(root));
+  return origin?.kind === "daex" && origin.stableId === request.slug ? "allow" : "skip";
+}
+
+function writeGitTokenDiscovery(sockDir: string, endpoint: string): () => void {
+  const file = path.join(sockDir, GIT_TOKEN_DISCOVERY_FILE);
+  const discovery: GitTokenDiscovery = { endpoint, pid: process.pid, key: externalKey };
+  const temp = `${file}.${process.pid}.tmp`;
+  const remove = () => {
+    try {
+      // Another process of this home may have written its own since.
+      if ((JSON.parse(fs.readFileSync(file, "utf8")) as Partial<GitTokenDiscovery>).pid === process.pid) fs.rmSync(file, { force: true });
+    } catch {
+      // Gone already.
+    }
+  };
+  try {
+    fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(temp, JSON.stringify(discovery) + "\n", { mode: 0o600 });
+    fs.renameSync(temp, file);
+    process.once("exit", remove);
+  } catch {
+    // Other terminals make their own tokens then.
+    fs.rmSync(temp, { force: true });
+  }
+  return remove;
+}
 
 export function setGithubShellTokenAnswer(answer: GithubShellTokenAnswer | null): string | null {
   registeredAnswer = answer;
@@ -995,6 +1136,7 @@ export function configureGithubShellShim(args: {
     endpoint,
     answer: (project) => project ? projectAnswers.get(project)?.deref() ?? null : registeredAnswer,
     answerDaexGitToken: () => registeredDaexAnswer,
+    authorizeDaexGit: authorizeDaexGitRequest,
     logger: args.logger,
     platform,
   });
@@ -1002,7 +1144,7 @@ export function configureGithubShellShim(args: {
     disabledReason = "the token endpoint could not start";
     return disabledReason;
   }
-  shimState = { install: installed.install, server };
+  shimState = { install: installed.install, server, removeDiscovery: writeGitTokenDiscovery(layout.sockDir, endpoint) };
   disabledReason = null;
   return null;
 }
@@ -1012,6 +1154,8 @@ export async function resetGithubShellShim(): Promise<void> {
   const current = shimState;
   shimState = null;
   disabledReason = "not configured";
+  guestChats.clear();
+  current?.removeDiscovery();
   if (current) await current.server.close();
 }
 
@@ -1047,8 +1191,10 @@ export function githubShellShimEnv(
   const cleanOwner = owner?.trim() ?? "";
   if (!state || !state.server.isListening() || (cleanOwner.length > 0 && !OWNER_PATTERN.test(cleanOwner))) return null;
   const delimiter = platform === "win32" ? ";" : ":";
-  const pathKey = getPathEnvKey(env);
-  const current = env[pathKey] ?? "";
+  const projectRoot = env.ADE_PROJECT_ROOT?.trim();
+  if (projectKey && projectRoot) projectRoots.set(projectKey, projectRoot);
+  const pathEnvKey = getPathEnvKey(env);
+  const current = env[pathEnvKey] ?? "";
   const keptEntries = (current ? splitPath(current, platform) : []).filter((entry) => {
     if (!entry) return true;
     if (entry === state.install.dir) return false;
@@ -1059,7 +1205,7 @@ export function githubShellShimEnv(
     }
   });
   const result: Record<string, string> = {
-    [pathKey]: [state.install.dir, ...keptEntries].join(delimiter),
+    [pathEnvKey]: [state.install.dir, ...keptEntries].join(delimiter),
     [GH_TOKEN_ENDPOINT_ENV]: state.server.endpoint,
     [GH_SHIM_OWNER_ENV]: cleanOwner,
     [GH_SHIM_PROJECT_ENV]: projectKey ?? "",

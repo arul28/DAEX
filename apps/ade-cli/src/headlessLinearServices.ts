@@ -3,14 +3,12 @@ import { randomUUID } from "node:crypto";
 import { createGithubIssueOps } from "../../desktop/src/main/services/github/githubIssueOps";
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
 import { createRepeatedFailureGate } from "../../desktop/src/main/services/logging/repeatedFailure";
-import { publishProjectRefs } from "../../desktop/src/main/services/github/publishProjectRefs";
+import { checkPublishHistory, publishProjectRefs } from "../../desktop/src/main/services/github/publishProjectRefs";
 import { githubRepoRefFromRemoteUrl } from "../../desktop/src/shared/githubRemote";
 import { STEER_NO_LONGER_QUEUED_MESSAGE } from "../../desktop/src/shared/steerOrder";
 import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, diagnoseRepoCreateAccess, gateAppCandidates } from "../../desktop/src/shared/github/githubAppGrant";
 import { parseCodeHostRemote } from "../../desktop/src/shared/codeHost";
-import { containsSecretToken } from "../../desktop/src/shared/secretTokenShapes";
 import { withProjectMutationLock } from "../../desktop/src/main/services/lanes/laneFinishService";
-import { runGit } from "../../desktop/src/main/services/git/git";
 import { createGithubAccountAppCredential } from "../../desktop/src/main/services/github/githubAccountAppCredential";
 import { ACCOUNT_SCOPE_ALL } from "../../desktop/src/shared/accountSettingsScope";
 import { GITHUB_CONNECT_MODE_SETTING_KEY } from "../../desktop/src/shared/githubConnectMode";
@@ -2242,61 +2240,6 @@ export function createHeadlessGitHubService(
 
   let onPublishedToGithubListener: ((result: import("../../desktop/src/shared/types").PublishProjectResult) => void) | null = null;
 
-  const runDaexPublishPreflight = async (isPrivate: boolean): Promise<void> => {
-    const MAX_GITHUB_FILE_BYTES = 100 * 1024 * 1024;
-    const revList = await runGit(["rev-list", "--objects", "--all"], { cwd: projectRoot, timeoutMs: 30_000 })
-      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    if (revList.exitCode === 0 && revList.stdout.trim()) {
-      const pairs = revList.stdout.split(/\r?\n/).map((line) => {
-        const space = line.indexOf(" ");
-        return space > 0 ? { oid: line.slice(0, space), path: line.slice(space + 1) } : { oid: line.trim(), path: "" };
-      }).filter((entry) => /^[0-9a-f]{40}$/i.test(entry.oid));
-      const pathByOid = new Map(pairs.map((p) => [p.oid, p.path]));
-      const batch = await runGit(
-        ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-        { cwd: projectRoot, timeoutMs: 30_000, stdin: `${pairs.map((p) => p.oid).join("\n")}\n` },
-      ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-      if (batch.exitCode === 0) {
-        for (const line of batch.stdout.split(/\r?\n/)) {
-          const [oid, type, sizeStr] = line.trim().split(" ");
-          if (type !== "blob" || !oid) continue;
-          const size = Number.parseInt(sizeStr ?? "", 10);
-          if (Number.isFinite(size) && size > MAX_GITHUB_FILE_BYTES) {
-            const filePath = pathByOid.get(oid) || oid.slice(0, 12);
-            throw codedError(
-              `Repository history contains '${filePath}' (>100 MB), which GitHub rejects. Remove it from history before publishing.`,
-              "file_too_large_for_github",
-            );
-          }
-        }
-      }
-    }
-
-    if (!isPrivate) {
-      const tracked = await runGit(["ls-files", "-z"], { cwd: projectRoot, timeoutMs: 15_000 })
-        .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-      if (tracked.exitCode === 0) {
-        for (const rel of tracked.stdout.split("\0").filter(Boolean)) {
-          const abs = path.join(projectRoot, rel);
-          try {
-            const stat = fs.lstatSync(abs);
-            if (!stat.isFile() || stat.size > 256 * 1024) continue;
-            const buf = fs.readFileSync(abs);
-            if (buf.includes(0)) continue;
-            if (containsSecretToken(buf.toString("utf8"))) {
-              throw codedError(
-                `Tracked file '${rel}' appears to contain a secret token. Remove it or publish as Private instead.`,
-                "secret_detected_public_publish",
-              );
-            }
-          } catch (error) {
-            if ((error as { code?: string })?.code === "secret_detected_public_publish") throw error;
-          }
-        }
-      }
-    }
-  };
-
   let service: HeadlessGitHubService;
   const emitStatusChanged = (): void => {
     const onStatusChanged = options.onStatusChanged;
@@ -3088,7 +3031,7 @@ export function createHeadlessGitHubService(
             throw err;
           }
           const existing = targetOwner ? await getRepository(targetOwner, args.name).catch(() => null) : null;
-          if (!existing || existing.size > 0 || existing.isPrivate !== args.isPrivate) {
+          if (!existing || existing.isPrivate !== args.isPrivate) {
             throw await diagnoseAccountAppRepoCreateError(targetOwner, args.name);
           }
           appOnlyExisting = existing;
@@ -3114,8 +3057,8 @@ export function createHeadlessGitHubService(
         const accountProjectId = (await options.resolveAccountProjectId?.(daexSlug))?.trim() || null;
         if (isDaexOrigin && !accountProjectId) throw new Error("Refresh the DAEX project before publishing.");
 
-        if (isDaexOrigin) {
-          await runDaexPublishPreflight(args.isPrivate);
+        if (isDaexOrigin || !args.isPrivate) {
+          await checkPublishHistory(projectRoot, args.isPrivate);
         }
 
         let created: {
@@ -3160,9 +3103,7 @@ export function createHeadlessGitHubService(
             if (!owner) throw createErr;
 
             const existing = await getRepository(owner, args.name);
-            const takenReason = existing.size > 0
-              ? "already exists and contains commits"
-              : existing.isPrivate !== args.isPrivate
+            const takenReason = existing.isPrivate !== args.isPrivate
                 ? `already exists and is ${existing.isPrivate ? "private" : "public"}`
                 : null;
             if (takenReason) {
@@ -3196,7 +3137,7 @@ export function createHeadlessGitHubService(
         invalidateStatusCache();
 
         const result: import("../../desktop/src/shared/types").PublishProjectResult = {
-          state: resultState,
+          ...resultState,
           owner: created.owner,
           name: created.name,
           fullName: created.fullName,

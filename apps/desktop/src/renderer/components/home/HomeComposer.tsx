@@ -77,6 +77,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
+import { HOME_SEND_ON_ENTER } from "./homeSendKey";
 import { HOME_CLOUD_OPTION_ID, HOME_NEW_LOCAL_OPTION_ID, HomeCloudSlot, homeCloudGate, useHomeCloudRepoAccess, useHomeCloudTarget, type HomeMachineChoice } from "./homeCloudTarget";
 import {
   captureHomePromptFunnel,
@@ -382,6 +383,8 @@ export default function HomeComposer({
   destinationsLoading = false,
   destinationsError = null,
   onRetryDestinations,
+  sendRequested = false,
+  onSendRequestTaken,
   autoFocus = false,
   firstPrompt = false,
   onReady,
@@ -411,6 +414,9 @@ export default function HomeComposer({
   destinationsLoading?: boolean;
   destinationsError?: string | null;
   onRetryDestinations?: () => void;
+  /** Home asks this box to send what it holds: Enter pressed before it loaded, or "Continue locally". */
+  sendRequested?: boolean;
+  onSendRequestTaken?: () => void;
   autoFocus?: boolean;
   firstPrompt?: boolean;
   onReady?: (ready: boolean) => void;
@@ -421,7 +427,6 @@ export default function HomeComposer({
   const chatTranscriptDensity = useAppStore((s) => s.chatTranscriptDensity);
   const chatChromeTint = useAppStore((s) => s.chatChromeTint);
   // A project config can turn this off in Work; Home has no project yet, so it uses the default.
-  const sendOnEnter = true;
   const appearanceStyle = useMemo(
     () => buildChatAppearanceRootStyle({ chatFontSizePx, transcriptDensity: chatTranscriptDensity }),
     [chatFontSizePx, chatTranscriptDensity],
@@ -798,18 +803,24 @@ export default function HomeComposer({
       const submittedModelId = modelChoice?.id
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
       const accountUserId = accountProjectListUserId();
-      const opFingerprint = JSON.stringify({
-        targetId: selected.id,
-        executionDestination,
-        text: text.trim(),
-        attachments: attachments.map((item) => item.path),
+      const prompt = text.trim();
+      const typedName = selected.kind === "new" ? selected.name.trim() : "";
+      const { requestId: operationId } = beginPendingHomeOperation(accountUserId, {
+        // A project with no name yet takes it from the prompt: other words ask for another project.
+        projectKey: JSON.stringify([
+          selected.id,
+          executionDestination,
+          typedName,
+          selected.kind === "new" && selected.keepLocalOnly === true,
+          typedName ? null : prompt,
+        ]),
+        launchKey: JSON.stringify([prompt, attachments.map((item) => item.path)]),
       });
-      const operationId = beginPendingHomeOperation(accountUserId, opFingerprint);
       let settled = false;
       const onLaunchAccepted = () => {
         if (settled) return;
         settled = true;
-        clearPendingHomeOperation(accountUserId, operationId);
+        // The operation itself ends once the chat exists (`useHomePromptHandoff`).
         captureHomePromptSent(personal ? "personal" : isCloudTarget ? "cloud" : pick ? pick.kind : "local");
         captureHomePromptFunnel({
           stage: "sent",
@@ -826,7 +837,6 @@ export default function HomeComposer({
       const onLaunchRejected = () => {
         if (settled) return;
         settled = true;
-        clearPendingHomeOperation(accountUserId, operationId);
         captureHomePromptFunnel({
           stage: "blocked",
           destination,
@@ -864,7 +874,6 @@ export default function HomeComposer({
         onLaunchRejected,
       });
       if (!ok) {
-        clearPendingHomeOperation(accountUserId, operationId);
         captureHomePromptFunnel({
           stage: "blocked",
           destination,
@@ -880,6 +889,11 @@ export default function HomeComposer({
 
   const triggerSendRef = useRef(triggerSend);
   triggerSendRef.current = triggerSend;
+  useEffect(() => {
+    if (!sendRequested) return;
+    onSendRequestTaken?.();
+    void triggerSendRef.current();
+  }, [onSendRequestTaken, sendRequested]);
   useEffect(() => {
     if (!queuedSendWhileHydrating || destinationsLoading) return;
     setQueuedSendWhileHydrating(false);
@@ -1153,7 +1167,7 @@ export default function HomeComposer({
             allowAttachmentOnlySubmit
             pendingInput={null}
             turnActive={false}
-            sendOnEnter={sendOnEnter}
+            sendOnEnter={HOME_SEND_ON_ENTER}
             busy={false}
             inputLockMessage={submitting
               ? "Opening your chat..."
@@ -1165,7 +1179,7 @@ export default function HomeComposer({
             permissionModeLocked={locked}
             sendBlockedReason={cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
             aboveComposerSlot={(
-              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={sendHint} onAction={onCloudTrayAction} />
+              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={sendHint} sendHintRetries={sendHint != null && sendHint === destinationsError && onRetryDestinations != null} onAction={onCloudTrayAction} />
             )}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}
@@ -1191,7 +1205,11 @@ export default function HomeComposer({
               fastTier: tier ?? null,
             })}
             onDraftChange={(value) => setDraft(value)}
-            onClearDraft={() => setDraft("")}
+            onClearDraft={() => {
+              // Clearing the box gives up the send it was for.
+              clearPendingHomeOperation(accountProjectListUserId());
+              setDraft("");
+            }}
             onSubmit={() => void triggerSend()}
             onInterrupt={noop}
             onApproval={noop}

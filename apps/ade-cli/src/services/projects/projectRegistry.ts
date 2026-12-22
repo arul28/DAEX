@@ -698,6 +698,12 @@ export class ProjectRegistry {
     return updated ? withCanonicalOrigin(updated) : null;
   }
 
+  /** Read the origin of `rootPath` again at the next list: DAEX just changed it. */
+  invalidateOriginCache(rootPath: string): void {
+    fileOriginChecks.delete(rootPath);
+    gitOriginCheckedAt.delete(rootPath);
+  }
+
   /**
    * Write the account project sync's findings on many records in one locked
    * write. A record that is gone (removed or moved since the sync read the

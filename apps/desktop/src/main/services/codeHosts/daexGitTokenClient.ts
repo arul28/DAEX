@@ -53,6 +53,10 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
   const now = deps.now ?? (() => Date.now());
   const cache = new Map<string, CachedEntry>();
   const inFlight = new Map<string, Promise<DaexGitTokenResult | null>>();
+  // A request that was sent before a sign-out or an invalidation must not put
+  // its token back: `signIn` drops the answer, `cacheAge` only keeps it uncached.
+  let signIn = 0;
+  let cacheAge = 0;
 
   const cacheKey = (projectId: string, scope: DaexGitTokenScope): string => `${projectId}:${scope}`;
 
@@ -63,6 +67,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     slug: string,
     scope: DaexGitTokenScope,
   ): Promise<DaexGitTokenResult | null> => {
+    const sentIn = { signIn, cacheAge };
     let baseUrl: string | null = null;
     try {
       baseUrl = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
@@ -92,6 +97,8 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
         method: "POST",
         headers,
         body: JSON.stringify({ scope, machineKey }),
+        // A redirect would send the account's bearer token to another address.
+        redirect: "error",
         signal: controller.signal,
       });
 
@@ -121,7 +128,8 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
         remoteUrl,
         scope: grantedScope,
       };
-      cache.set(cacheKey(projectId, scope), { result, slug, projectId });
+      if (sentIn.signIn !== signIn) return null;
+      if (sentIn.cacheAge === cacheAge) cache.set(cacheKey(projectId, scope), { result, slug, projectId });
       return result;
     } catch (error) {
       deps.logger?.warn?.("daex_git_token.mint_failed", {
@@ -177,8 +185,9 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       headers: { authorization: `Bearer ${bearer}` }, redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!response.ok) return null;
-    const page = await response.json() as { projects?: Array<{ id: string; host: string; stableId: string; removedAt: number | null; mergedInto: string | null }> };
-    return page.projects?.find((p) => p.host === "daex" && p.stableId === slug && p.removedAt == null && p.mergedInto == null)?.id ?? null;
+    const page = await response.json() as { projects?: Array<{ id: string; host: string; stableId: string; aliases?: string[]; removedAt: number | null; mergedInto: string | null }> };
+    return page.projects?.find((p) => p.mergedInto == null
+      && ((p.host === "daex" && p.stableId === slug) || p.aliases?.some((key) => daexSlugFromRemote(key) === slug)))?.id ?? null;
   };
 
   const getTokenForSlug = async (
@@ -203,7 +212,14 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     return await getToken(projectId, scope, { slug: cleanSlug, forceRefresh: options.forceRefresh });
   };
 
+  const startNewCacheAge = (): void => {
+    cacheAge += 1;
+    // The next caller sends its own request instead of joining an older one.
+    inFlight.clear();
+  };
+
   const invalidate = (projectId: string, scope?: DaexGitTokenScope): void => {
+    startNewCacheAge();
     if (scope) {
       cache.delete(cacheKey(projectId, scope));
       return;
@@ -213,6 +229,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
   };
 
   const invalidateSlug = (slug: string, scope?: DaexGitTokenScope): void => {
+    startNewCacheAge();
     const cleanSlug = slug.trim().toLowerCase();
     for (const [key, entry] of cache.entries()) {
       if (entry.slug !== cleanSlug) continue;
@@ -220,7 +237,16 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     }
   };
 
+  /** Git refused this exact token. A newer one for the same project stays. */
+  const forgetToken = (slug: string, token: string): void => {
+    for (const [key, entry] of cache.entries()) {
+      if (entry.slug === slug && entry.result.token === token) cache.delete(key);
+    }
+  };
+
   const clear = (): void => {
+    signIn += 1;
+    startNewCacheAge();
     cache.clear();
   };
 
@@ -230,6 +256,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     resolveProjectIdBySlug,
     invalidate,
     invalidateSlug,
+    forgetToken,
     clear,
   };
 }

@@ -43,6 +43,9 @@ import { remainingCopyOrigins, repoCopyMayRemain, repoKeyForUrl } from "../proje
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { subscribeCopyJobReady } from "../projects/projectCopyJobs";
 import { useProjectCopiesMenu } from "../projects/useProjectCopiesMenu";
+import { clearGithubReturnForm, readGithubReturnForm, type PublishFormDraft } from "../../lib/githubReturnForm";
+import { requestAddProject } from "../../state/addProjectRequest";
+import { hostedPublishTargetFor, type HostedPublishTarget } from "../projects/hostedPublishTarget";
 import type { ProjectIconDialogTarget } from "../projects/ProjectIconDialog";
 import { lastSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
@@ -72,7 +75,8 @@ import {
   useAdeCloudTabsTakeTheirOrigin,
 } from "../../state/adeCloudTabs";
 import { isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
+import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
+import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -842,6 +846,9 @@ export function TopBar({
   );
   const [publishOpen, setPublishOpen] = useState(false);
   const [publishTrigger, setPublishTrigger] = useState<"dialog" | "topbar">("dialog");
+  // Held from the open: a publish changes what the tab says about its project.
+  const [publishHosted, setPublishHosted] = useState<HostedPublishTarget | null>(null);
+  const openPublishRef = useRef<(trigger: "dialog" | "topbar", projectId?: string | null) => void>(() => undefined);
   // An explicit user action asked for Publish to GitHub.
   const publishAsks = usePublishAsks();
   // Only a new ask opens it: a header that mounts again must not replay an old one.
@@ -849,8 +856,7 @@ export function TopBar({
   useEffect(() => {
     if (publishAsks === seenPublishAsks.current) return;
     seenPublishAsks.current = publishAsks;
-    setPublishTrigger("dialog");
-    setPublishOpen(true);
+    openPublishRef.current("dialog");
   }, [publishAsks]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
   const setOpenProjectTabRoots = useAppStore((s) => s.setOpenProjectTabRoots);
@@ -933,13 +939,52 @@ export function TopBar({
     const segments = root.split(/[\\/]/).filter(Boolean);
     return segments[segments.length - 1] ?? "";
   }, [project?.rootPath]);
+  // On the web a project is never a folder of this computer. The account
+  // publishes the one DAEX hosts, with every computer off.
+  const publishProjectList = useAccountProjectList();
+  const activeRepositoryTab = useActiveRepositoryTab();
+  const activeHostedTarget = useMemo(
+    () => (webMode && remoteBinding ? hostedPublishTargetFor(activeRepositoryTab?.id, publishProjectList.projects) : null),
+    [activeRepositoryTab?.id, publishProjectList, remoteBinding, webMode],
+  );
+  openPublishRef.current = (trigger, projectId) => {
+    setPublishHosted(projectId && webMode
+      ? hostedPublishTargetFor(projectId, publishProjectList.projects)
+      : activeHostedTarget);
+    setPublishTrigger(trigger);
+    setPublishOpen(true);
+  };
+  const accountUserId = useAccountUserId();
+  // Back from "Connect GitHub" on the web: the window the person left opens
+  // again with its fields. Once for each page load, and it submits nothing.
+  const [publishRestoredForm, setPublishRestoredForm] = useState<PublishFormDraft | null>(null);
+  const returnFormTaken = useRef(false);
+  useEffect(() => {
+    if (!webMode || returnFormTaken.current || !accountUserId || projectHydrated !== true || publishProjectList.state !== "ready") return;
+    returnFormTaken.current = true;
+    const kept = readGithubReturnForm(accountUserId);
+    if (kept?.kind === "new-project") {
+      const store = useAppStore.getState();
+      if (store.project) store.openNewTab();
+      // The form reads the kept fields itself.
+      requestAddProject("project-create");
+      return;
+    }
+    if (!kept) return;
+    clearGithubReturnForm();
+    if (!hostedPublishTargetFor(kept.form.accountProjectId, publishProjectList.projects)) return;
+    setPublishRestoredForm(kept.form);
+    openPublishRef.current("dialog", kept.form.accountProjectId);
+  }, [accountUserId, projectHydrated, publishProjectList, webMode]);
   // Show the Publish pill for both local-only projects (no origin) and
   // DAEX-hosted private sync projects (origin on git.ade-app.dev).
   const showPublishPill =
-    workspaceProjectOpen &&
-    Boolean(project?.rootPath) &&
-    hasGitHubRemote === false &&
-    (hasOrigin === false || isDaexHosted);
+    (projectSurfaceVisible && activeHostedTarget != null) || (
+      workspaceProjectOpen &&
+      Boolean(project?.rootPath) &&
+      hasGitHubRemote === false &&
+      (hasOrigin === false || isDaexHosted)
+    );
   // Other computers online, as a person counts them: every DAEX Cloud computer
   // is part of the one DAEX Cloud, so any number of awake cloud lanes count once.
   const cloudIndex = useAdeCloudLaneComputers();
@@ -1483,7 +1528,6 @@ export function TopBar({
   // ADE Cloud is the account's machine: signed out there is no ADE Cloud tab
   // to move to. The shared status is kept current by the account surfaces;
   // this reads nothing itself.
-  const accountUserId = useAccountUserId();
   const signedInRef = useRef(accountUserId != null);
   signedInRef.current = accountUserId != null;
   const moveFailedOpenToAdeCloud = useCallback((
@@ -3533,10 +3577,7 @@ export function TopBar({
               "Publish all branches and tags to GitHub and enable pull requests.",
           }}
           disabled={isProjectBusy}
-          onClick={() => {
-            setPublishTrigger("topbar");
-            setPublishOpen(true);
-          }}
+          onClick={() => openPublishRef.current("topbar")}
         />
       ) : null}
 
@@ -3686,11 +3727,8 @@ export function TopBar({
           if (!copiesMenuView?.repoKey) return;
           startCopyForRepo(copiesMenuView.repoKey, copiesMenuView.projectName, machine);
         }}
-        onPublish={copiesMenuModel?.canPublish && !isProjectBusy
-          ? () => {
-              setPublishTrigger("topbar");
-              setPublishOpen(true);
-            }
+        onPublish={copiesMenuView?.canPublish && !isProjectBusy
+          ? () => openPublishRef.current("topbar", copiesMenu?.groupId)
           : null}
         onRemove={!webMode && copiesMenuModel && !isProjectBusy
           ? () => openRemoveDialog(copiesMenuModel.group.id)
@@ -3703,14 +3741,17 @@ export function TopBar({
             open={publishOpen}
             onOpenChange={(next) => {
               setPublishOpen(next);
+              if (!next) setPublishRestoredForm(null);
             }}
-            defaultRepoName={publishDefaultName}
-            storageKind={isDaexHosted ? "daex" : "local"}
+            defaultRepoName={publishHosted?.repoName ?? publishDefaultName}
+            storageKind={publishHosted || isDaexHosted ? "daex" : "local"}
+            hostedBinding={publishHosted?.binding ?? null}
+            restoredForm={publishRestoredForm}
             trigger={publishTrigger}
-            onPublished={(result) => {
+            onPublished={(result, pin) => {
               refreshRemote();
               // DAEX Cloud and copies read the origin from memory: lift "Publish to GitHub first" now.
-              if (projectBinding) rememberPublishedOrigin(projectBinding, result.htmlUrl);
+              rememberPublishedOrigin(pin, result.htmlUrl);
             }}
           />
         </React.Suspense>

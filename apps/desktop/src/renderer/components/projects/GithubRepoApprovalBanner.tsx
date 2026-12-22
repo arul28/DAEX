@@ -33,11 +33,12 @@ export function githubRepoApprovalOf(failure: unknown, repoName: string): Github
 }
 
 /** One press to approve on GitHub, or the quiet way round it: an empty repository made there. */
-export function GithubRepoApprovalBanner({ approval, retryLabel, extraAction }: {
+export function GithubRepoApprovalBanner({ approval, retryLabel, extraAction, useExistingRepo }: {
   approval: GithubRepoApproval;
   /** The button of this form that tries again. */
   retryLabel: string;
   extraAction?: NoticeAction;
+  useExistingRepo?: () => void;
 }) {
   return (
     <Banner
@@ -49,10 +50,13 @@ export function GithubRepoApprovalBanner({ approval, retryLabel, extraAction }: 
         report: false,
         icon: <BrandMark brand="github" size={16} />,
         title: `Let ${BRAND.NAME} create repositories`,
-        detail: `Approve this once on GitHub, then press ${retryLabel} again.`,
+        detail: useExistingRepo
+          ? "Approve creation and retry, or create an empty repository with the same owner and visibility. Give DAEX access, then choose Use existing empty repo."
+          : `Approve this once on GitHub, then press ${retryLabel} again.`,
         actions: [
           { label: "Approve on GitHub", variant: "solid", href: approval.manageUrl },
           { label: "Create empty repo on GitHub", variant: "link", href: approval.githubNewUrl },
+          ...(useExistingRepo ? [{ label: "Use existing empty repo", variant: "link" as const, onClick: useExistingRepo }] : []),
           ...(extraAction ? [extraAction] : []),
         ],
       }}

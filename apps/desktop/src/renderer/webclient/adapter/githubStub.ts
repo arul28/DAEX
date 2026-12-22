@@ -12,6 +12,7 @@ import type {
   GitHubAccountAppSignOutResult,
   GitHubAppUserAuthStatus,
   GitHubStatus,
+  ListMyGitHubReposResult,
 } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { isGithubAppConnectMode, isGithubAppSetupAction } from "../../../../../account-directory/src/githubApp/contract";
@@ -134,7 +135,7 @@ export function createGithubNamespace(deps: {
     createRepoAutolink: (args?: unknown) => call("github.createRepoAutolink", args ?? {}, null, false),
     listRepoLabels: (args?: unknown) => call("github.listRepoLabels", args ?? {}, []),
     listRepoCollaborators: (args?: unknown) => call("github.listRepoCollaborators", args ?? {}, []),
-    listMyRepos: async () => ({ repositories: [], nextCursor: null }),
+    listMyRepos: async (): Promise<ListMyGitHubReposResult> => ({ repos: [] }),
     // Publishing creates a repo + pushes, so keep it explicitly marked as a
     // mutation and ineligible for adapter read caching.
     publishCurrentProject: (opts?: unknown) => call("github.publishCurrentProject", opts, { ok: false, error: "unsupported" }, false),
@@ -170,10 +171,11 @@ export function createWebPublisher(account: BrowserAccountClient, state: Adapter
       const token = await account.getAccessToken({ forceRefresh });
       checkSession();
       const { owner, name, description, isPrivate } = input;
+      const existingEmptyRepo = input.existingEmptyRepo === true;
       return fetch(`${base}/account/projects/${project.id}/publish-direct`, {
         method: "POST", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
         headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-        body: JSON.stringify({ owner, name, description, isPrivate }), signal: AbortSignal.timeout(120_000),
+        body: JSON.stringify({ owner, name, description, isPrivate, ...(existingEmptyRepo ? { existingEmptyRepo } : {}) }), signal: AbortSignal.timeout(120_000),
       });
     };
     let response = await send(false);
@@ -181,7 +183,12 @@ export function createWebPublisher(account: BrowserAccountClient, state: Adapter
     const result = await response.json().catch(() => null);
     checkSession();
     if (!response.ok) {
-      const detail = result?.error;
+      const detail = result?.error ?? result;
+      if (response.status === 413 || detail?.code === "publish_too_large") {
+        throw Object.assign(new Error(encodeCodedErrorMessage("publish_too_large",
+          "This project is too large to publish from the web. Open it in DAEX on a computer and choose Publish to GitHub. No GitHub repository was created.")),
+          { code: "publish_too_large", fallback: "desktop_machine" });
+      }
       const code = detail?.code ?? "publish_direct_failed";
       throw Object.assign(new Error(encodeCodedErrorMessage(code, detail?.message ?? "Could not publish this project.")), {
         code, manageUrl: detail?.manageUrl, githubNewUrl: detail?.githubNewUrl, fallback: detail?.fallback,

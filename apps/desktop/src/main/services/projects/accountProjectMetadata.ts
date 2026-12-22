@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   ACCOUNT_PROJECT_ID_PATTERN, coerceAccountProjectView, type AccountProjectMetadata, type AccountProjectView,
+  accountProjectStorageKind,
 } from "../../../shared/accountProject";
 import { readBoundedAccountDirectoryJson } from "../../../shared/accountDirectory";
 
@@ -89,6 +90,8 @@ export function createAccountProjectMetadata(args: {
     return project;
   }
   function detect(row: AccountProjectView, iconDataUrl: string | null) {
+    // The files of a local-only project stay on this computer, its images too.
+    if (accountProjectStorageKind(row) === "local") return;
     if (row.iconSource || !iconDataUrl?.startsWith("data:image/png;base64,") || detecting.has(row.id)) return;
     detecting.add(row.id);
     void update(row, { iconSource: "detected", iconDataUrl })

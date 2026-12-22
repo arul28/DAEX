@@ -1110,6 +1110,7 @@ const RUNTIME_METHODS = new Set([
   "projects.inspectPath",
   ...COPY_ACTIONS,
   "projects.getDefaultParentDir",
+  "projects.validateDestination",
   "projects.getHandoffStoragePreflight",
   "projects.create",
   "projects.clone",
@@ -6232,6 +6233,11 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "projects.getHandoffStoragePreflight") {
       return await inspectHandoffStorage(params);
+    }
+
+    if (method === "projects.validateDestination") {
+      const { validateProjectDestination } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
+      return validateProjectDestination(readCreateProjectInput(params));
     }
 
     if (method === "projects.create") {

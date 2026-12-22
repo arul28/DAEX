@@ -225,6 +225,8 @@ function blockRowStatement(env: CloudEnv, row: { userId: string | null; githubUs
  */
 export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil, options: { hardLock?: boolean; blockIp?: boolean } = {}): Promise<BlockSummary> {
   const alreadyBlocked = await isCloudBlocked(env, userId);
+  // The owner needs the current identity even if this user just changed email.
+  forgetNotBlocked(userId);
   const { githubUserId, cards, emailHash, ipPrefixHash } = await identityOf(env, userId, options.blockIp);
   await env.DB.batch([
     ...(!alreadyBlocked ? [

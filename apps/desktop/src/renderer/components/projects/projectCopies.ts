@@ -1,3 +1,4 @@
+import { CopyDestinationChangedError } from "./copyDestination";
 import { pickLiveCheckout } from "../../../shared/crossMachineHandoff";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
@@ -362,6 +363,8 @@ export type CopyFailureKind =
   | "unsupported"
   | "git_missing"
   | "web"
+  /** Another folder than the one the person agreed to. */
+  | "destination_changed"
   | "unknown";
 
 export type CopyFailure = {
@@ -384,6 +387,7 @@ function errorText(error: unknown): string {
  */
 export function describeCopyFailure(error: unknown, online: boolean): CopyFailure {
   const detail = errorText(error);
+  if (error instanceof CopyDestinationChangedError) return { kind: "destination_changed", reason: detail, detail };
   const text = detail.toLowerCase();
   const failure = (kind: CopyFailureKind, reason: string): CopyFailure => ({ kind, reason, detail });
   if (text.startsWith("copy_web_unsupported")) return failure("web", "Needs the desktop app");
