@@ -67,6 +67,7 @@ import {
   switchRowTapPoints,
   switchState,
 } from "./iosSemanticActions";
+import { areTwoControls, coveringElement, holdsPoint } from "./iosTapCover";
 import { BRAND } from "../../../shared/brand";
 import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
 
@@ -493,9 +494,32 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
   };
 
   /**
+   * Finds `found` again after the screen moved. Neither the query nor the ref
+   * names it alone: rows of one list often share a ref (one identifier for all
+   * of them), and an index counts from another row once the first ones scroll
+   * away. So the ref and the label must both agree. An element whose words
+   * changed in place still counts when it is the query's only match; anything
+   * else is not found, rather than another row.
+   */
+  const findAgain = async (
+    args: IosSimulatorFindElementArgs,
+    found: IosSimulatorElementMatch,
+  ): ReturnType<typeof findMatch> => {
+    const next = await findMatch(args, { labelPrefix: true });
+    const sameLabel = next.match?.element.label === found.element.label;
+    if (next.match && sameLabel && next.match.ref === found.ref) return next;
+    if (found.ref && !found.ref.startsWith("pos:")) {
+      const byRef = await findMatch({ ...args, query: { ref: found.ref, label: found.element.label } });
+      if (byRef.match?.matchCount === 1) return byRef;
+    }
+    if (!next.match || sameLabel || next.match.matchCount === 1) return next;
+    return { ...next, match: null, choice: null };
+  };
+
+  /**
    * Ensures a matched element's tap center sits inside the visible viewport.
    * When offscreen, performs up to `maxSteps` bounded scrolls, reacquires the
-   * element by identity (durable ref first, else the original query), and
+   * element ({@link findAgain}), and
    * verifies viewport containment before returning.
    */
   const ensureElementInViewport = async (
@@ -519,7 +543,6 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         scrolledSteps: 0,
       };
     }
-    const durableRef = current.match.ref && !current.match.ref.startsWith("pos:") ? current.match.ref : null;
     for (let step = 1; step <= maxSteps; step += 1) {
       const plan = scrollDirectionTowardElement(current.match.element, current.snapshot.screen);
       if (!plan) {
@@ -533,13 +556,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         noRecord: args.noRecord,
       });
       await pause(AUTO_SCROLL_SETTLE_MS);
-      // Reacquire by durable ref first, falling back to the original query.
-      let next = durableRef
-        ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
-        : null;
-      if (!next?.match) {
-        next = await findMatch(args, { labelPrefix: true });
-      }
+      const next = await findAgain(args, current.match);
       if (!next.match) {
         return {
           ok: false,
@@ -1408,10 +1425,12 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           effect: unsentEffect(scrolledSteps > 0),
         };
       }
-      // Sticky-chrome occlusion guard: when the target lands near the top or
-      // bottom edge of the screen, verify via point hit-test (`ax-hit`) that a
-      // sticky header/footer isn't covering its center. If covered, nudge-scroll
-      // it toward the viewport center and re-acquire before tapping.
+      // Occlusion guard: a point hit-test (`ax-hit`) says what is on top where
+      // the tap would go. Near the top or bottom edge anything that is not the
+      // target counts, as sticky chrome lives there. Elsewhere (a pinned button
+      // the keyboard lifted, a snackbar) only a certain cover does
+      // (`coveringElement`). A covered target is scrolled into the clear; one
+      // still under a certain cover after that is refused, never tapped.
       const screenH = snapshot.screen?.height ?? 0;
       const inStickyEdgeZone = (y: number) => screenH > 0 && (y >= screenH * 0.72 || y <= screenH * 0.20);
       const hitMatchesTarget = (hits: IosScreenElement[] | null, el: IosScreenElement): boolean => {
@@ -1420,7 +1439,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         const targetLabel = el.label?.trim().toLowerCase() ?? "";
         return hits.some((h) => {
           if (targetId && h.identifier?.trim().toLowerCase() === targetId) return true;
-          if (targetLabel && h.label?.trim().toLowerCase() === targetLabel) return true;
+          if (targetLabel && h.label?.trim().toLowerCase() === targetLabel && !areTwoControls(h, el)) return true;
           const dx = Math.abs((h.frame.x + h.frame.width / 2) - (el.frame.x + el.frame.width / 2));
           const dy = Math.abs((h.frame.y + h.frame.height / 2) - (el.frame.y + el.frame.height / 2));
           return dx <= 8 && dy <= 8 && Math.abs(h.frame.width - el.frame.width) <= 24 && Math.abs(h.frame.height - el.frame.height) <= 24;
@@ -1432,55 +1451,94 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const hitIsScreenContainer = (hits: IosScreenElement[]): boolean =>
         hits.some((h) => h.frame.height >= screenH * 0.85 && h.frame.width >= (snapshot.screen?.width ?? 0) * 0.9);
       let scrolledClear = false;
-      if (holdMs === null && deps.readElementAt && deps.scroll && inStickyEdgeZone(point.y)) {
-        const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;
-        for (let nudge = 0; nudge < 2 && inStickyEdgeZone(point.y); nudge += 1) {
+      let coveredBy: IosScreenElement | null = null;
+      const notTapped = (at: IosSimulatorElementMatch | null, message: string): IosSimulatorElementActionResult => ({
+        ok: false,
+        action: "tap",
+        match: at,
+        matchCount: at?.matchCount ?? 0,
+        message,
+        waitedMs: null,
+        effect: unsentEffect(scrolledClear || scrolledSteps > 0),
+      });
+      if (holdMs === null && deps.readElementAt) {
+        // Two matches with one ref and label (the third "Delete" of a list) can change
+        // places in a scroll, so a covered one is refused where it is.
+        const found = match;
+        const hasTwin = matchElements(snapshot.elements, args.query, { labelPrefix: true })
+          .matches.filter((element) => element.label === found.element.label && buildElementRef(element) === found.ref).length > 1;
+        let nudges = 0;
+        let readTwice = false;
+        let stuck = false;
+        for (;;) {
           const hits = await deps.readElementAt(snapshot.deviceUdid, point.x, point.y).catch(() => null);
-          if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element) || hitIsScreenContainer(hits)) break;
-          const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
-          const nudgeDir = point.y >= screenH * 0.72 ? "down" : "up";
-          await deps.scroll({
-            deviceUdid: snapshot.deviceUdid,
-            direction: nudgeDir,
-            amount: Math.round(160 * scale),
-            noRecord: args.noRecord,
-          });
-          scrolledClear = true;
+          if (!hits?.length) {
+            // Nothing answered: a cover seen a moment ago still counts while the point is on it.
+            if (coveredBy && !holdsPoint(coveredBy, point)) coveredBy = null;
+            break;
+          }
+          coveredBy = null;
+          if (hitMatchesTarget(hits, match.element) || hitIsScreenContainer(hits)) break;
+          coveredBy = coveringElement(match.element, hits, point, snapshot.elements);
+          const atEdge = inStickyEdgeZone(point.y);
+          if (stuck || nudges === 2 || (!coveredBy && !atEdge)) break;
+          // Away from the edges, look twice before scrolling the person's list:
+          // a sheet or a list still moving looks like a cover for a moment.
+          const nudge = Boolean(deps.scroll) && (atEdge || readTwice) && !(coveredBy && hasTwin);
+          if (!nudge && (readTwice || !coveredBy)) break;
+          if (nudge && deps.scroll) {
+            const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
+            let direction: "up" | "down" = point.y >= screenH * 0.72 ? "down" : "up";
+            if (coveredBy && !atEdge) {
+              // Toward the side of the cover with more room, above the keyboard.
+              const keyboard = detectIosKeyboard(snapshot);
+              const roomBelow = (keyboard.visible ? keyboard.topY : screenH) - (coveredBy.frame.y + coveredBy.frame.height);
+              direction = coveredBy.frame.y >= roomBelow ? "down" : "up";
+            }
+            await deps.scroll({
+              deviceUdid: snapshot.deviceUdid,
+              direction,
+              amount: Math.round(160 * scale),
+              noRecord: args.noRecord,
+            });
+            nudges += 1;
+            scrolledClear = true;
+          }
+          readTwice = true;
           await pause(AUTO_SCROLL_SETTLE_MS);
-          let next = durableRef
-            ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
-            : null;
-          if (!next?.match) next = await findMatch(args, { labelPrefix: true });
+          let next = await findAgain(args, match);
+          // A list glides on after the scroll, and a tap would go where the
+          // target was: wait until two looks find it in one place.
+          for (let look = 0, still = !nudge; !still && next.match && look < 6; look += 1) {
+            const seenAt = next.match.element.frame.y;
+            await pause(AUTO_SCROLL_SETTLE_MS);
+            next = await findAgain(args, next.match);
+            still = next.match !== null && Math.abs(next.match.element.frame.y - seenAt) < 2;
+          }
           if (!next.match) {
-            return {
-              ok: false,
-              action: "tap",
-              match: null,
-              matchCount: 0,
-              message: next.reason ?? `${describeElement(match.element)} disappeared after scrolling clear of sticky chrome.`,
-              waitedMs: null,
-              effect: unsentEffect(true),
-            };
+            return notTapped(null, `${describeElement(match.element)} was not tapped: ${coveredBy ? describeElement(coveredBy) : "another element"} covered it, `
+              + `and it is not on the screen ${nudge ? "after scrolling to clear it. Scroll it back into view" : "now. Look at the screen"}, then run the command again.`);
           }
           const nextPoint = aim(next.match.element, next.snapshot.screen);
           if (!nextPoint) {
-            return {
-              ok: false,
-              action: "tap",
-              match: next.match,
-              matchCount: next.match.matchCount,
-              message: `${describeElement(next.match.element)} has no usable frame to tap after scrolling.`,
-              waitedMs: null,
-              effect: unsentEffect(true),
-            };
+            return notTapped(next.match, `${describeElement(next.match.element)} has no usable frame to tap after scrolling.`);
           }
-          const moved = Math.abs(nextPoint.y - point.y) >= 4;
+          // At the end of its list it will not move again: one last look, then decide.
+          stuck = nudge && Math.abs(nextPoint.y - point.y) < 4;
           match = next.match;
           choice = next.choice;
           snapshot = next.snapshot;
           point = nextPoint;
-          if (!moved) break;
         }
+      }
+      if (coveredBy) {
+        return notTapped(
+          match,
+          `${describeElement(coveredBy)} covers ${describeElement(match.element)}, so the tap would press the covering element. `
+            + `The target was not tapped${scrolledClear ? ", and scrolling did not clear it" : ""}. `
+            + "Close what covers it (a keyboard, a sheet, a banner) or scroll the target clear, then run the command again. "
+            + `To tap that point anyway: daex apple tap ${point.x} ${point.y}`,
+        );
       }
       let effect = APPLE_ACTION_EFFECT;
       let flipped: Awaited<ReturnType<typeof confirmSwitch>> | null = null;
