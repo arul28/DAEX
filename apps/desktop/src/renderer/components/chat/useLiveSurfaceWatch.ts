@@ -146,37 +146,59 @@ export function useLiveSurfaceWatch({
           return false;
         }
         if (res.videoFrame && activeConn.media?.kind === "daex") {
-          watch.consecutiveFailures = 0;
           const frameData = res.videoFrame.dataBase64;
-          if (firstTick || frameData !== watch.lastFrameData) {
-            watch.lastFrameData = frameData;
-            await activeConn.media.handle.sendVideoFrame({
+          const isInitialDelivery = watch.lastFrameData === null;
+          if (isInitialDelivery || frameData !== watch.lastFrameData) {
+            const sent = await activeConn.media.handle.sendVideoFrame({
               mimeType: res.videoFrame.mimeType,
               dataBase64: res.videoFrame.dataBase64,
             });
             if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
               return false;
             }
-            if (firstTick) {
+            if (!sent) {
+              watch.consecutiveFailures += 1;
+              if (watch.consecutiveFailures >= LIVE_WATCH_MAX_CONSECUTIVE_ERRORS) {
+                stopLiveWatch(false);
+                const failed: VoiceBarActivity = {
+                  kind: "surface",
+                  label: "Surface watch paused",
+                  detail: "Voice transport busy",
+                  running: false,
+                  ok: false,
+                  updatedAt: Date.now(),
+                };
+                activeConn.activity = failed;
+                onActivity(failed);
+                return false;
+              }
+              return true;
+            }
+            watch.consecutiveFailures = 0;
+            watch.lastFrameData = frameData;
+            if (isInitialDelivery) {
               activeConn.lookupCount += 1;
               activeConn.lastActivityAt = Date.now();
               await activeConn.media.handle.sendInput(
                 "silent",
                 `[DAEX] Live watch started on ${res.videoFrame.surfaceLabel}. Fresh frames will stream once per second when the screen changes.`,
               );
+              if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
+                return false;
+              }
+              const liveBanner: VoiceBarActivity = {
+                kind: "surface",
+                label: `Watching ${res.videoFrame.surfaceLabel}`,
+                detail: "1 fps · click eye to stop",
+                running: false,
+                ok: true,
+                updatedAt: Date.now(),
+              };
+              activeConn.activity = liveBanner;
+              onActivity(liveBanner);
             }
-          }
-          if (firstTick) {
-            const liveBanner: VoiceBarActivity = {
-              kind: "surface",
-              label: `Watching ${res.videoFrame.surfaceLabel}`,
-              detail: "1 fps · click eye to stop",
-              running: false,
-              ok: true,
-              updatedAt: Date.now(),
-            };
-            activeConn.activity = liveBanner;
-            onActivity(liveBanner);
+          } else {
+            watch.consecutiveFailures = 0;
           }
           return true;
         }

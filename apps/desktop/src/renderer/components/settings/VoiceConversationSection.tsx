@@ -2,11 +2,12 @@ import { BRAND } from "../../../shared/brand";
 import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, Check, SpinnerGap } from "@phosphor-icons/react";
-import { useAppStore } from "../../state/appStore";
+import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import {
   CODEX_VOICE_NAMES,
   DEFAULT_CODEX_VOICE_NAME,
   GEMINI_VOICE_NAMES,
+  codexPlanIncludesVoice,
   type CodexVoiceCatalog,
   type CodexVoicePersonality,
   type CodexVoiceUpdateLevel,
@@ -14,6 +15,8 @@ import {
   type VoiceEngine,
   type VoiceEnginePreference,
 } from "../../../shared/codexVoice";
+import type { AiSettingsStatus } from "../../../shared/types";
+import { getAiStatusCached, peekAiStatusCached } from "../../lib/aiDiscoveryCache";
 import {
   beginDaexVoiceByoVerification,
   isDaexVoiceReady,
@@ -214,9 +217,30 @@ function SegRadio<T extends string>({
 export function VoiceConversationSection() {
   const web = isWebClientMode();
   const saved = useAppStore((s) => s.codexVoice);
+  const projectRoot = useAppStore(selectActiveProjectRoot);
   const preferences = web ? { ...saved, engine: "daex" as const } : saved;
   const update = useAppStore((s) => s.setCodexVoicePreferences);
   const daexStatus = useDaexVoiceStatus(true);
+  const [aiStatus, setAiStatus] = useState<AiSettingsStatus | null>(() => (
+    web ? null : peekAiStatusCached(projectRoot)
+  ));
+
+  useEffect(() => {
+    if (web) return;
+    let stale = false;
+    void getAiStatusCached({ projectRoot }).then((next) => {
+      if (!stale) setAiStatus(next);
+    }).catch(() => undefined);
+    return () => { stale = true; };
+  }, [projectRoot, web]);
+
+  const codexAccount = aiStatus?.providerConnections?.codex;
+  const codexReady = Boolean(
+    !web
+    && aiStatus?.availableProviders.codex === true
+    && (!codexAccount || (codexAccount.authAvailable && (!codexAccount.signInState || codexAccount.signInState === "signed-in")))
+    && codexPlanIncludesVoice(codexAccount?.accountPlan),
+  );
 
   const [catalog, setCatalog] = useState<CodexVoiceCatalog | null>(null);
   const [byoEditing, setByoEditing] = useState(false);
@@ -437,9 +461,16 @@ export function VoiceConversationSection() {
       };
     }
     if (isAuto) {
+      if (codexReady) {
+        return {
+          tone: "ready" as const,
+          text: "Auto · Uses your ChatGPT sub (GPT-Live-1.2) on Free — upgrade or add a Gemini key for workspace tools & preview watch",
+          showUpgrade: Boolean(daexStatus?.signedIn),
+        };
+      }
       return {
-        tone: "ready" as const,
-        text: "Auto · Uses your ChatGPT sub (GPT-Live-1.2) on Free — upgrade or add a Gemini key for workspace tools & preview watch",
+        tone: "neutral" as const,
+        text: "Auto · Sign in with ChatGPT Plus/Pro (Codex), add a Gemini key, or upgrade DAEX to start voice calls",
         showUpgrade: Boolean(daexStatus?.signedIn),
       };
     }

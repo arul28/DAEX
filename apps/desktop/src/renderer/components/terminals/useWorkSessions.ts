@@ -2946,7 +2946,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       event: /^\d+$/.test(eventRaw) ? Number(eventRaw) : undefined,
       offset: /^\d+$/.test(offsetRaw) ? Number(offsetRaw) : undefined,
     });
-    if (searchParams.get("call") === "1") {
+    const wantsCall = searchParams.get("call") === "1";
+    if (wantsCall) {
       requestPendingVoiceCall({ kind: "session", sessionId: session.id });
     }
     selectLaneForActiveTab(session.id);
@@ -2955,10 +2956,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const nextOpen = prev.openItemIds.includes(session.id)
         ? prev.openItemIds
         : [...prev.openItemIds, session.id];
+      const nextWorkViewMode = wantsCall ? "list" : prev.workViewMode;
       if (
         arraysEqual(prev.openItemIds, nextOpen)
         && prev.activeItemId === session.id
         && prev.selectedItemId === session.id
+        && prev.workViewMode === nextWorkViewMode
       ) {
         return prev;
       }
@@ -2967,6 +2970,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         openItemIds: nextOpen,
         activeItemId: session.id,
         selectedItemId: session.id,
+        ...(wantsCall ? { workViewMode: "list" as const } : {}),
       };
     });
   }, [focusSession, isWorkRoute, searchParams, selectLaneForActiveTab, sessionsById, setProjectViewState, stripUrlFilterParams]);

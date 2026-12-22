@@ -4108,20 +4108,28 @@ function AgentChatComposerImpl({
   const codexVoiceStartRef = useRef(codexVoice.start);
   codexVoiceStartRef.current = codexVoice.start;
   useEffect(() => {
-    if (!voiceHostEligible || !codexVoice.canStart || codexVoice.phase !== "idle") return;
-    const tryStart = () => {
+    if (!voiceHostEligible) return;
+    const alreadyInCall = codexVoice.phase !== "idle";
+    if (!alreadyInCall && !codexVoice.canStart) return;
+    const handlePending = () => {
+      let consumed = false;
       if (sessionId && hasPendingVoiceCall({ kind: "session", sessionId }) && takePendingVoiceCall({ kind: "session", sessionId })) {
-        codexVoiceStartRef.current();
-        return;
+        consumed = true;
       }
       if (voiceBotId && hasPendingVoiceCall({ kind: "bot", botId: voiceBotId }) && takePendingVoiceCall({ kind: "bot", botId: voiceBotId })) {
+        consumed = true;
+      }
+      if (!consumed) return;
+      // Treat duplicate call links arriving while already connecting/live as fulfilled
+      // so they do not linger and auto-redial immediately after hang-up.
+      if (!alreadyInCall) {
         codexVoiceStartRef.current();
       }
     };
-    tryStart();
+    handlePending();
     const unsubs: Array<() => void> = [];
-    if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, tryStart));
-    if (voiceBotId) unsubs.push(subscribePendingVoiceCall({ kind: "bot", botId: voiceBotId }, tryStart));
+    if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, handlePending));
+    if (voiceBotId) unsubs.push(subscribePendingVoiceCall({ kind: "bot", botId: voiceBotId }, handlePending));
     return () => {
       for (const unsub of unsubs) unsub();
     };

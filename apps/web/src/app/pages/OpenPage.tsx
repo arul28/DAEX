@@ -270,7 +270,10 @@ function parseQuery(search: string): OpenTarget {
       return { kind: "call", targetKind: "bot", botId };
     }
     if (sessionId && !botId && sessionId.length <= 512 && !MACHINE_ID_BAD_RE.test(sessionId)) {
-      const laneId = params.get("lane") ?? "";
+      const laneId = (params.get("lane") ?? "").trim();
+      if (laneId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(laneId)) {
+        return { kind: "unknown" };
+      }
       return {
         kind: "call",
         targetKind: "session",
