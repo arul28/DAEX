@@ -6050,15 +6050,15 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
-  register("chat.createEventWait", { viewerAllowed: false, queueable: false }, async (payload) => {
+  register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const chat = requireService(args.agentChatService, "Agent chat service not available.");
     return chat.createEventWait(createEventWaitSchema.parse(payload));
   });
-  register("chat.listEventWaits", { viewerAllowed: false, queueable: false }, async (payload) => {
+  register("chat.listEventWaits", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const chat = requireService(args.agentChatService, "Agent chat service not available.");
     return chat.listEventWaits(listEventWaitsSchema.parse(payload));
   });
-  register("chat.cancelEventWait", { viewerAllowed: false, queueable: false }, async (payload) => {
+  register("chat.cancelEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const chat = requireService(args.agentChatService, "Agent chat service not available.");
     return chat.cancelEventWait(cancelEventWaitSchema.parse(payload));
   });

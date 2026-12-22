@@ -193,7 +193,7 @@ type RestSaveState = {
   capsules: Record<string, string>;
   /** The event-wake topics the server holds for this computer, sorted; null before the first write. */
   eventWakes?: string[] | null;
-  /** Serialized digest of `{ topics, filters }` last sent to `putEventWakes`. */
+  /** Versioned digest of the last fully acknowledged event wake registration. */
   eventWakesDigest?: string | null;
   /** How many PR watches the server holds for this computer, as last sent; null before the first send or after a failed one. */
   prWakes?: number | null;
@@ -571,7 +571,7 @@ function parseWaitFilter(raw: unknown): ParsedWaitFilter | null {
   }
   const withoutNumbers = source.numbers !== undefined ? { ...source, numbers: undefined } : source;
   const base = normalizeRoutineEventFilter(withoutNumbers);
-  if (!base) return null;
+  if (!base?.waitUntil || !Number.isFinite(Date.parse(base.waitUntil))) return null;
   return { base, numbers };
 }
 
@@ -723,6 +723,7 @@ export function eventWakeSubscriptions(
     for (const rawWait of rawWaitFilters) {
       const parsed = parseWaitFilter(rawWait);
       if (!parsed) {
+        waitsUncovered = true;
         logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_filter" });
         continue;
       }
@@ -731,6 +732,7 @@ export function eventWakeSubscriptions(
       if (base.type.startsWith("github.") || base.type === "github-webhook") {
         const repo = exactGithubRepo(base.repo);
         if (!repo) {
+          waitsUncovered = true;
           logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_github_repo", type: base.type });
           continue;
         }
@@ -746,6 +748,7 @@ export function eventWakeSubscriptions(
         }
         targetTopic = `hooks-account:${ownUser}`;
       } else {
+        waitsUncovered = true;
         continue;
       }
       const bucket = waitFiltersByTopic.get(targetTopic) ?? [];
@@ -756,19 +759,16 @@ export function eventWakeSubscriptions(
 
   const savedTopics = new Set(topics);
   // Merge wait filters per topic: coalesce `numbers` across identical bases, chunk to
-  // `ROUTINE_EVENT_NUMBERS_MAX`, and cap at `ROUTINE_EVENT_FILTERS_PER_TOPIC` without ever
-  // degrading to `"unfiltered"`.
+  // `ROUTINE_EVENT_NUMBERS_MAX`. Waits have their own bounded filter list on
+  // the wire, so adding a saved rule never evicts an admitted wait.
   for (const [topic, entries] of waitFiltersByTopic) {
     const existing = topicFilters.get(topic);
     if (existing === "unfiltered") continue;
     const list: RoutineEventFilter[] = existing ? [...existing] : [];
-    const seen = new Set(list.map((entry) => JSON.stringify(entry)));
-    const alreadyCoveringBase = new Set(list.filter((entry) => !entry.numbers?.length).map((entry) => JSON.stringify(entry)));
 
     const byBase = new Map<string, { base: RoutineEventFilter; anyNumber: boolean; numbers: Set<number> }>();
     for (const entry of entries) {
       const baseKey = JSON.stringify(entry.base);
-      if (alreadyCoveringBase.has(baseKey)) continue;
       let group = byBase.get(baseKey);
       if (!group) {
         group = { base: entry.base, anyNumber: false, numbers: new Set<number>() };
@@ -794,18 +794,8 @@ export function eventWakeSubscriptions(
       }
     }
 
-    let capped = false;
-    for (const filter of emitted) {
-      const key = JSON.stringify(filter);
-      if (seen.has(key)) continue;
-      if (list.length >= ROUTINE_EVENT_FILTERS_PER_TOPIC) {
-        capped = true;
-        break;
-      }
-      seen.add(key);
-      list.push(filter);
-    }
-    if (capped) {
+    list.push(...emitted.slice(0, ROUTINE_EVENT_FILTERS_PER_TOPIC));
+    if (emitted.length > ROUTINE_EVENT_FILTERS_PER_TOPIC) {
       waitsUncovered = true;
       logger?.warn("cloud.rest_save_event_wait_filters_capped", {
         topicKind: topic.slice(0, topic.indexOf(":")),
@@ -862,6 +852,15 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   const { logger, instanceId } = deps;
   const statePath = path.join(deps.adeHome, "cloud", STATE_FILE);
   let queue: Promise<unknown> = Promise.resolve();
+  const setCoverageProblem = (runtimes: readonly AdeRuntime[], message: string | null) => {
+    for (const runtime of runtimes) {
+      try {
+        runtime.automationService?.eventWaits?.setCloudCoverageProblem?.(message);
+      } catch {
+        logger.warn("cloud.rest_save_wait_status_failed", { projectId: runtime.projectId });
+      }
+    }
+  };
 
   const readState = (machineKey: string): RestSaveState => {
     try {
@@ -907,6 +906,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const api = await deps.api().catch(() => null);
     const machineKey = deps.machineKey();
     if (!api || !machineKey || !instanceId) {
+      const open = await deps.openRuntimes().catch(() => []);
+      setCoverageProblem(open.map(entry => entry.runtime), "Cloud could not register event wakes. Check this computer’s sign-in before it sleeps.");
       return { ...report, ok: false, error: !api ? "not_signed_in" : "no_machine_key" };
     }
     const state = readState(machineKey);
@@ -1329,23 +1330,34 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (idle()) {
       const { topics, filters, rulesReadFailed, waitsUncovered } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
       if (waitsUncovered) logger.warn("cloud.rest_save_wait_capacity_changed", { topicCount: topics.length });
-      const digest = JSON.stringify({ topics, filters });
-      const same = state.eventWakesDigest === digest;
+      // A previous brain cached requests without checking the response.
+      const digest = JSON.stringify({ version: 2, topics, filters });
+      let confirmed = state.eventWakesDigest === digest;
       // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
-      if (!same && !rulesReadFailed) {
+      if (!confirmed && !rulesReadFailed) {
+        // One attempt per natural rest save. Failure never starts a timer,
+        // keeps the computer awake, or falls back to an unfiltered topic.
+        state.eventWakes = null;
+        state.eventWakesDigest = null;
         try {
-          // An older server (null) has no event wakes: it is not asked again for the same list.
-          await api.putEventWakes(instanceId, topics, filters);
-          state.eventWakes = topics;
-          state.eventWakesDigest = digest;
-        } catch (error) {
-          // The server may have stored part of the list (a Linear workspace it couldn't match yet),
-          // so no list counts as sent: the next rest sends this one, or an earlier one, again.
-          state.eventWakes = null;
-          state.eventWakesDigest = null;
-          logger.warn("cloud.rest_save_event_wakes_failed", { error: errorText(error) });
+          const response = await api.putEventWakes(instanceId, topics, filters);
+          const installed = Array.isArray(response?.topics) ? response.topics : null;
+          const needsWaitSupport = Object.values(filters).some(list => list.some(filter => filter.waitUntil));
+          confirmed = installed !== null && installed.length === topics.length && topics.every(topic => installed.includes(topic))
+            && (!needsWaitSupport || response?.waitFilterVersion === 1);
+          if (confirmed) {
+            state.eventWakes = topics;
+            state.eventWakesDigest = digest;
+          } else {
+            logger.warn("cloud.rest_save_event_wakes_unconfirmed", { requested: topics.length, accepted: installed?.length ?? 0 });
+          }
+        } catch {
+          logger.warn("cloud.rest_save_event_wakes_failed");
         }
       }
+      setCoverageProblem(runtimes, waitsUncovered || rulesReadFailed || !confirmed
+        ? "Cloud could not confirm all event wakes. Some waits may miss events while this computer sleeps. Check connections and active waits."
+        : null);
     }
     // 6. The open PRs this computer waits on (`daex prs watch`, `daex prs ship`): the server
     // watches them while it rests and wakes it on news. The whole list at every rest, so the

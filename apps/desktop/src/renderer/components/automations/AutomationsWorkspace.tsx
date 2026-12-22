@@ -312,6 +312,8 @@ export function AutomationsWorkspace({
   const [selectedWaitKey, setSelectedWaitKey] = useState<string | null>(null);
   /** The wait being set up. Closing the form to look at another wait keeps it. */
   const [waitForm, setWaitForm] = useState<{ draft: EventWaitDraft; open: boolean } | null>(null);
+  const waitFormRef = useRef(waitForm);
+  waitFormRef.current = waitForm;
   const [cancellingWaitKey, setCancellingWaitKey] = useState<string | null>(null);
   /** The pin of a machine, or of the tab's machine for null. Throws when there is none. */
   const machinePin = useCallback((machine: LaneMachine | null): OpenProjectBinding => {
@@ -1172,7 +1174,7 @@ export function AutomationsWorkspace({
     [eventWaits.entries, view],
   );
   // The picked wait stays open when it ends, so what it came to can be read.
-  const selectedWait = visibleWaits.find((entry) => entry.key === selectedWaitKey) ?? visibleWaits[0] ?? null;
+  const selectedWait = eventWaits.entries.find((entry) => entry.key === selectedWaitKey) ?? visibleWaits[0] ?? null;
   const openWaitForm = () => setWaitForm((current) => ({ draft: current?.draft ?? blankEventWaitDraft(machines), open: true }));
   const cancelWait = async (entry: EventWaitEntry) => {
     const ok = await confirmDialog({
@@ -1262,6 +1264,9 @@ export function AutomationsWorkspace({
   );
 
   const showView = (next: WorkspaceView) => {
+    if (next === "waits" && view !== next && selectedWait && !isActiveEventWait(selectedWait.wait)) {
+      setSelectedWaitKey(null);
+    }
     setPickedView(next);
     onCloseTemplates?.();
   };
@@ -1317,6 +1322,8 @@ export function AutomationsWorkspace({
               onChange={(draft) => setWaitForm({ draft, open: true })}
               onCreate={async (machine, args) => {
                 const key = await eventWaits.create(machine, args);
+                // Each edit and reopen creates a new form, even with the same draft.
+                if (waitFormRef.current !== waitForm) return;
                 setWaitForm(null);
                 setSelectedWaitKey(key);
               }}

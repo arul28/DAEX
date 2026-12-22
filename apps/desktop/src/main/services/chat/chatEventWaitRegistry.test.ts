@@ -64,6 +64,21 @@ describe("one-shot chat event delivery", () => {
     expect(readPr).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps crash recovery required across a deferred handoff to another owner", async () => {
+    await registry.arm({ ...input, numbers: [3608] }, { repo });
+    deliver.mockImplementationOnce(async () => {
+      registry.dispose(); // Exit before the original owner can commit delivery.
+      return "delivered";
+    });
+    registry.signal(merge(3608));
+    await vi.advanceTimersByTimeAsync(0);
+    start();
+    deliver.mockResolvedValueOnce("deferred");
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(deliver).toHaveBeenNthCalledWith(3, expect.objectContaining({ sessionId: input.sessionId }), true);
+    expect(registry.list()).toEqual([]);
+  });
+
   it("counts a merge racing the initial state read only once", async () => {
     const wait = await registry.arm(input, { repo, readPr: async number => {
       registry.signal(merge(3608));
@@ -82,11 +97,32 @@ describe("one-shot chat event delivery", () => {
     const close = { ...input, numbers: [1], event: "github.pr_closed", timeoutSeconds: 1 };
     await registry.arm(close, { repo });
     deliver.mockResolvedValueOnce("deferred");
+    recoverPr.mockRejectedValueOnce(new Error("GitHub unavailable"));
+    await expect(registry.reconcile(repo)).rejects.toThrow("GitHub unavailable");
     await registry.reconcile(repo);
     await vi.advanceTimersByTimeAsync(65_000);
     expect(registry.list({ includeHistory: true })[0].status).toBe("delivered");
     await expect(registry.arm(close, { repo, readPr: recoverPr })).rejects.toThrow();
-    expect(recoverPr).toHaveBeenCalledTimes(1);
+    expect(recoverPr).toHaveBeenCalledTimes(2);
+  });
+
+  it("repairs other candidates before retrying only missing PRs on a relay gap", async () => {
+    registry.dispose();
+    const recoverPr = vi.fn(async (_repo: string, number: number) => {
+      if (number === 1) throw new Error("offline");
+      return { closed: number === 2, merged: number === 2, targetBranch: "main" };
+    });
+    registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver, recoverPr });
+    registry.start(null);
+    await registry.arm({ ...input, match: "any", numbers: [1, 2] }, { repo });
+    await registry.arm({ ...input, numbers: [1, 3] }, { repo });
+    await expect(registry.reconcile(repo)).rejects.toThrow("offline");
+    await expect(registry.reconcile(repo)).rejects.toThrow("offline");
+    await registry.reconcile(repo);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoverPr).toHaveBeenCalledTimes(5);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(registry.list()).toHaveLength(0);
   });
 
   it("isolates private callbacks, removes expired endpoints and refuses cancellation by another chat", async () => {

@@ -1441,6 +1441,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         fromCursor?: string | null,
         firstEventAt?: string | null,
       ): Promise<string | null> => {
+        // A chat can arm during the head request. Drain from the durable
+        // cursor instead of skipping its first event.
+        if (args.automationService?.eventWaits?.has("github")) return null;
         if (headCursor) {
           try {
             await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(target)));
@@ -1460,6 +1463,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
               fingerprint: ["automations", "github-relay", "history-repair-failed"],
             });
           }
+          if (args.automationService?.eventWaits?.has("github")) return null;
           setIngressCursor({ source: "github-relay", cursor: headCursor });
           if (reason === "stale_backlog") {
             args.logger.info("automations.github_relay_stale_backlog_skipped", {
@@ -1588,6 +1592,20 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
             });
             return null;
           })));
+          // A wait observes the occurrence, even when a newer PR snapshot
+          // makes this delivery stale for saved rules.
+          const waits = args.automationService?.eventWaits;
+          const mapped = (args.relayDispatchesTypedGithubEvents || waits?.has("github")) && isRecord(rawPayload)
+            ? withTrackedPrBranches(mapGithubWebhookToTrigger(githubEvent, rawPayload), args.prService)
+            : null;
+          if (mapped && waits) {
+            waits.signal({
+              event: mapped.triggerType, at: lastDeliveryAt,
+              repo: mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined,
+              number: mapped.pr?.number ?? mapped.issue?.number,
+              targetBranch: mapped.targetBranch ?? undefined,
+            });
+          }
           // DAEX already knows newer state than this event. A rule must not start
           // on it (a review of a PR that has merged since), and one refresh of
           // the PR in this drain is enough.
@@ -1640,18 +1658,6 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           // the raw one. Where no poller emits them, the relay must, or those
           // rules never run. Same mapping as the local-webhook path. Its own
           // try: a failed raw dispatch must not drop the typed one.
-          const waits = args.automationService?.eventWaits;
-          const mapped = (args.relayDispatchesTypedGithubEvents || waits?.has("github")) && isRecord(rawPayload)
-            ? withTrackedPrBranches(mapGithubWebhookToTrigger(githubEvent, rawPayload), args.prService)
-            : null;
-          if (mapped && waits) {
-            waits.signal({
-              event: mapped.triggerType, at: lastDeliveryAt,
-              repo: mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined,
-              number: mapped.pr?.number ?? mapped.issue?.number,
-              targetBranch: mapped.targetBranch ?? undefined,
-            });
-          }
           if (mapped && args.relayDispatchesTypedGithubEvents) {
             try {
               await run.wait(Promise.resolve(args.automationService?.dispatchIngressTrigger({
@@ -1685,7 +1691,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           : null;
         if (responseCursor) pageLastCursor = responseCursor;
         if (payload.cursorExpired === true && repo) {
-          await run.wait(Promise.resolve(args.automationService?.eventWaits?.reconcile(`${repo.owner}/${repo.name}`)));
+          await run.wait(Promise.resolve(args.automationService?.eventWaits?.reconcile(`${repo.owner}/${repo.name}`, pageCursor)));
           await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(repo)));
         }
         // Commit only after every event and any cursor-expiry repair in this

@@ -31,7 +31,8 @@ export function useRecentChats(
       ?.list({ includeIdentity }, runtimePin)
       .then((list) => {
         if (cancelled) return;
-        const sorted = [...list].sort((a, b) => Date.parse(b.lastActivityAt ?? "") - Date.parse(a.lastActivityAt ?? ""));
+        const sorted = list.filter((chat) => !chat.archivedAt)
+          .sort((a, b) => Date.parse(b.lastActivityAt ?? "") - Date.parse(a.lastActivityAt ?? ""));
         setChats(sorted.slice(0, 40));
       })
       .catch(() => {

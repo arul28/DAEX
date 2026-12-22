@@ -7581,6 +7581,7 @@ app.whenReady().then(async () => {
           getAccountAccessToken,
           cursorStore: createKvIngressCursorStore(db),
           hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+          eventWaits: automationService.eventWaits,
           isAdeAppConnection: () =>
             linearCredentialService.getStatus().authMode === "oauth"
             && linearCredentialService.getOAuthClientSource() === "ade-app",

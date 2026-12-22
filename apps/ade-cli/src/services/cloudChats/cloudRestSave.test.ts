@@ -4,7 +4,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
 import { createCloudRestSave, eventWakeSubscriptions, splitCapsule } from "./cloudRestSave";
@@ -511,7 +511,7 @@ describe("createCloudRestSave PR wakes", () => {
       setPrWakes: async () => ({ watches: 0, serverWatched: true }),
       putEventWakes: vi.fn(async (_instance: string, topics: string[], filters?: Record<string, unknown>) => {
         sent.push({ topics, filters });
-        return { topics: topics.length };
+        return { topics };
       }),
     } as unknown as CloudApiClient;
     const saver = createCloudRestSave({
@@ -558,6 +558,7 @@ describe("createCloudRestSave PR wakes", () => {
   });
 
   it("registers filtered event wakes for chat waits (GitHub, Linear, custom webhook), updates on all-of PR progress, and never falls back to unfiltered", async () => {
+    const waitUntil = "2099-01-01T00:00:00Z";
     const sent: Array<{ topics: string[]; filters?: Record<string, RoutineEventFilter[]> }> = [];
     let waitFilters: RoutineEventFilter[] = [
       { type: "github.pr_merged", repo: "Acme/Widgets", targetBranch: "main", numbers: [43, 42] },
@@ -587,7 +588,7 @@ describe("createCloudRestSave PR wakes", () => {
       agentChatService: {
         eventWaitFilters: () => {
           if (waitReadFails) throw new Error("wait store unreadable");
-          return waitFilters;
+          return waitFilters.map(filter => ({ ...filter, waitUntil }));
         },
       },
     } as unknown as AdeRuntime;
@@ -596,7 +597,7 @@ describe("createCloudRestSave PR wakes", () => {
       setPrWakes: async () => ({ watches: 0, serverWatched: true }),
       putEventWakes: vi.fn(async (_instance: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) => {
         sent.push({ topics, filters });
-        return { topics: topics.length };
+        return { topics, waitFilterVersion: 1 };
       }),
     } as unknown as CloudApiClient;
     const saver = createCloudRestSave({
@@ -619,9 +620,9 @@ describe("createCloudRestSave PR wakes", () => {
     ]);
     // Coalesced sorted PR numbers on exact lowercase repo; linear-account never subscribed by waits.
     expect(sent[0]!.filters).toEqual({
-      "github-repo:acme/widgets": [{ type: "github.pr_merged", repo: "acme/widgets", targetBranch: "main", numbers: [42, 43, 44] }],
-      "hooks-account:user-1": [{ type: "webhook", webhook: { hookId: "hook-1", filters: [{ path: "body.ok", op: "equals", value: "true" }] } }],
-      "linear-org:org-1": [{ type: "linear.issue_status_changed", team: "ENG", stateTransition: "In Progress->Done" }],
+      "github-repo:acme/widgets": [{ waitUntil, type: "github.pr_merged", repo: "acme/widgets", targetBranch: "main", numbers: [42, 43, 44] }],
+      "hooks-account:user-1": [{ waitUntil, type: "webhook", webhook: { hookId: "hook-1", filters: [{ path: "body.ok", op: "equals", value: "true" }] } }],
+      "linear-org:org-1": [{ waitUntil, type: "linear.issue_status_changed", team: "ENG", stateTransition: "In Progress->Done" }],
     });
 
     // Unchanged subscriptions do not re-call putEventWakes on subsequent rest saves.
@@ -634,7 +635,7 @@ describe("createCloudRestSave PR wakes", () => {
     expect(sent).toHaveLength(2);
     expect(sent[1]!).toEqual({
       topics: ["github-repo:acme/widgets"],
-      filters: { "github-repo:acme/widgets": [{ type: "github.pr_merged", repo: "acme/widgets", targetBranch: "main", numbers: [44] }] },
+      filters: { "github-repo:acme/widgets": [{ waitUntil, type: "github.pr_merged", repo: "acme/widgets", targetBranch: "main", numbers: [44] }] },
     });
 
     // A transient error reading waits preserves server subscriptions instead of wiping them.
@@ -649,6 +650,54 @@ describe("createCloudRestSave PR wakes", () => {
     await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
     expect(sent).toHaveLength(3);
     expect(sent[2]!).toEqual({ topics: [], filters: {} });
+  });
+
+  it("keeps waits out of legacy registrations and retries only at rest until the full list is confirmed", async () => {
+    const waitUntil = "2099-01-01T00:00:00Z";
+    const rules = Array.from({ length: ROUTINE_EVENT_FILTERS_PER_TOPIC }, (_, i) => ({ type: "linear.issue_assigned", team: `team-${i}` }));
+    const wait = { type: "linear.issue_status_changed", linearIssue: "DAEX-42", waitUntil };
+    const pr = { type: "github.pr_merged", repo: "acme/widgets", numbers: [42], waitUntil };
+    const org = "linear-org:org-1";
+    const repo = "github-repo:acme/widgets";
+    const setCloudCoverageProblem = vi.fn();
+    const runtime = {
+      projectId: "project-1", projectRoot: fs.mkdtempSync(path.join(os.tmpdir(), "ade-coverage-")),
+      sessionService: { list: () => [] }, laneService: { list: async () => [] },
+      linearIngressService: { getStatus: () => ({ organizationId: "org-1" }) },
+      automationService: { listRules: () => [{ triggers: rules }], eventWaits: { setCloudCoverageProblem } },
+      agentChatService: { eventWaitFilters: () => [wait, pr] },
+    } as unknown as AdeRuntime;
+    const sent: unknown[] = [];
+    const { putEventWakes } = createCloudApiClient({
+      baseUrl: "https://directory.test", accessToken: () => "test",
+      fetch: async (_, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        if (sent.length === 1) return new Response(null, { status: 404 });
+        if (sent.length === 2) return Response.json({ topics: [org, repo] });
+        if (sent.length === 3) return Response.json({ topics: [org], waitFilterVersion: 1 });
+        return Response.json({ topics: [org, repo], waitFilterVersion: 1 });
+      },
+    });
+    const api = {
+      putEventWakes, putGitSummary: async () => ({ kept: false }), setPrWakes: async () => ({ watches: 0, serverWatched: true }),
+    } as unknown as CloudApiClient;
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-coverage-"));
+    const rest = () => createCloudRestSave({
+      adeHome, instanceId: "instance-ev", logger: { info: () => {}, warn: () => {} },
+      api: async () => api, machineKey: () => "machine-ev", accountUserId: () => "user-1",
+      openRuntimes: async () => [{ projectId: "project-1", runtime }],
+      flushChats: async () => ({}) as CloudChatUploadPendingResult,
+    }).save({ budgetMs: 60_000, reason: "idle" });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await rest();
+      expect(sent).toHaveLength(attempt);
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.any(String));
+    }
+    expect(sent[0]).toEqual({ topics: [org], filters: { [org]: rules }, waitFilters: { [org]: [wait], [repo]: [pr] } });
+    await rest();
+    expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(null);
+    await rest();
+    expect(sent).toHaveLength(4);
   });
 
   it("caps overflowing wait filters and chunks large number lists without degrading to unfiltered", () => {
@@ -667,7 +716,7 @@ describe("createCloudRestSave PR wakes", () => {
       projectId: "project-1",
       projectRoot: "/nowhere",
       automationService: { listRules: () => [] },
-      agentChatService: { eventWaitFilters: () => [...manyBranches, manyNumbers] },
+      agentChatService: { eventWaitFilters: () => [...manyBranches, manyNumbers].map(filter => ({ ...filter, waitUntil: "2099-01-01T00:00:00Z" })) },
     } as unknown as AdeRuntime;
 
     const result = eventWakeSubscriptions([runtime], "user-1");

@@ -59,6 +59,8 @@ waits shows pending conditions and Activity shows recent outcomes.
 
 Use `daex prs watch 3608,3610 --on merge --base main` for both merges or
 `daex chat wait-event linear.issue_status_changed --issue ENG-8 --state Done`.
+For comment waits, DAEX resolves an issue key like ENG-8 once at setup
+because some Linear comments include only the issue ID.
 The CLI uses the bound session or `--session`. MCP exposes `waitForEvent`,
 `listEventWaits` and `cancelEventWait`. For a single private callback use
 `daex chat wait-event webhook`. Treat the URL as a secret. The callback
@@ -75,7 +77,7 @@ busy chat. History is pruned when arming new waits. A moved chat must re-arm
 on its new owner. A project needs its own connected event source.
 
 Cloud includes only pending numbers in rest subscriptions. Deploy the webhook
-relay facts and account-directory filter support before rolling out clients.
+relay first, then account-directory, before rolling out clients.
 Older workers that omit a fact can wake computers for unrelated events.
 
 ## Gotchas

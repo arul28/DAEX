@@ -1,8 +1,6 @@
-import { useEffect, useState } from "react";
-import type { ChatEventWait } from "../../../shared/chatEventWait";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { EventWaitRows } from "./EventWaitRows";
-import { showToast } from "../app/toast/toastStore";
+import { useActiveWaitSnapshot } from "./useActiveWaitSnapshot";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight } from "@phosphor-icons/react";
 import { Button } from "../ui/Button";
@@ -47,40 +45,22 @@ export function ProductionAutomationsComingSoon() {
  */
 function WebActiveWaits() {
   const pin = useTabCopyPin();
-  const [snapshot, setSnapshot] = useState<{ key: string; rows: ChatEventWait[] }>();
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    if (!pin) return;
-    let active = true;
-    void window.ade.agentChat.listEventWaits({}, pin).then(rows => {
-      if (active) setSnapshot({ key: pin.key, rows });
-    }).catch(error => {
-      if (!active) return;
-      console.warn("web.event_wait_load_failed", error);
-      setSnapshot(undefined);
-    });
-    return () => { active = false; };
-    // A copy is identified by its key, never reload on object churn.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pin?.key, revision]);
-  if (!pin || snapshot?.key !== pin.key) return null;
-  const cancel = async ({ sessionId, id }: ChatEventWait) => {
-    try {
-      await window.ade.agentChat.cancelEventWait({ sessionId, id }, pin);
-      setRevision(value => value + 1);
-    } catch (error) {
-      console.warn("web.event_wait_cancel_failed", error);
-      showToast({ tone: "error", title: "Couldn’t cancel this wait" });
-    }
-  };
+  const { snapshot, refresh, cancel } = useActiveWaitSnapshot(pin ? {
+    key: pin.key,
+    read: () => window.ade.agentChat.listEventWaits({}, pin),
+    cancel: ({ sessionId, id }) => window.ade.agentChat.cancelEventWait({ sessionId, id }, pin),
+  } : null);
+  if (!pin) return null;
   return (
     <section className="flex flex-col gap-2">
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-semibold">Active waits</h2>
-        <Button size="sm" onClick={() => setRevision(value => value + 1)}>Refresh</Button>
+        <Button size="sm" onClick={refresh}>Refresh</Button>
       </div>
-      {snapshot.rows.length ? <EventWaitRows waits={snapshot.rows} onCancel={cancel} />
-        : <p className="text-xs text-muted-fg">No chats are waiting for events.</p>}
+      {snapshot ? <EventWaitRows waits={snapshot.rows} onCancel={cancel} onRetry={snapshot.failed ? refresh : undefined} /> : null}
+      {snapshot && !snapshot.failed && !snapshot.rows.length ? (
+        <p className="text-xs text-muted-fg">No chats are waiting for events.</p>
+      ) : null}
     </section>
   );
 }

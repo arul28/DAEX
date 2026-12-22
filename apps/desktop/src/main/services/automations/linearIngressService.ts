@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import type { ChatEventWaitRegistry } from "../chat/chatEventWaitRegistry";
+import { buildLinearAutomationDispatches } from "./linearAutomationDispatch";
 import type { LinearIngressEventRecord } from "../../../shared/types/linearSync";
 import type { AutomationLinearIngressStatus } from "../../../shared/types/automations";
 import { linearIngressKindFromParts } from "../../../shared/types/linearSync";
@@ -62,6 +64,7 @@ const LINEAR_WEBHOOK_RESOURCE_TYPES = ["Issue", "Comment", "IssueLabel", "Projec
 const LINEAR_WEBHOOK_LABEL = `${BRAND.NAME} automations`;
 
 type LinearWebhookClient = {
+  fetchIssueById?: (id: string) => Promise<{ id: string } | null>;
   listWebhooks: () => Promise<LinearWebhookSummary[]>;
   createWebhook: (params: {
     url: string;
@@ -112,6 +115,7 @@ export type LinearIngressServiceDeps = {
   getLinearAccessToken: () => string | null | Promise<string | null>;
   getAccountAccessToken?: () => Promise<string | null>;
   cursorStore: LinearIngressCursorStore;
+  eventWaits?: Pick<ChatEventWaitRegistry, "has" | "signalLinear" | "bindLinear">;
   /** Awaited before the cursor advances past the delivery. */
   dispatch: (record: LinearIngressEventRecord) => void | Promise<void>;
   logger: Logger;
@@ -318,7 +322,7 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
     return organizationId;
   };
 
-  const setup = async (): Promise<LinearIngressStatus> => {
+  const register = async (): Promise<LinearIngressStatus> => {
     let createdWebhookId: string | null = null;
     try {
       const client = deps.getLinearClient();
@@ -400,6 +404,11 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       throw error;
     }
   };
+
+  // Concurrent first waits and the shared catch-up poll need the same
+  // registration. Only one request may rotate the workspace secret at a time.
+  let registering: Promise<LinearIngressStatus> | undefined;
+  const setup = () => registering ??= register().finally(() => { registering = undefined; });
 
   const teardown = async (): Promise<LinearIngressStatus> => {
     const persisted = readLinearRelayPersistedState(deps.db);
@@ -510,6 +519,14 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       }
       const payload = parseRelayEventsResponse(rawPayload);
       if (payload.cursorExpired) {
+        // A reset page may include a new comment. Replay only into the
+        // time-checked one-shot inbox, never into persistent rules.
+        if (deps.eventWaits?.has("linear")) {
+          for (const event of payload.events) {
+            const record = mapRelayEventToRecord(event);
+            deps.eventWaits.signalLinear(buildLinearAutomationDispatches(record), record.createdAt);
+          }
+        }
         deps.cursorStore.set({ source: "linear-relay", cursor: payload.nextCursor });
         setLastError(null);
         deps.logger.info("automations.linear_relay_cursor_reset", { cursor: payload.nextCursor });
@@ -617,6 +634,28 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       },
     };
   };
+
+  deps.eventWaits?.bindLinear({
+    async prepare() {
+      // Cloud admission needs the organization topic before the first wait
+      // exists. App-managed workspaces already have a webhook at the relay.
+      if (deps.isAdeAppConnection?.() && !getStatus().organizationId) await setup();
+    },
+    activate() {
+      if (!pollTimer || stopped || wakeSockets[0]?.connected()) return;
+      // Only the first pending wait after idle needs to kick the shared
+      // listener. A connected socket already drains on every delivery.
+      wakeSockets[0]?.retryNow();
+      if (!getStatus().organizationId) void pollNow();
+    },
+    async resolveIssue(identifier) {
+      const client = deps.getLinearClient();
+      if (!client?.fetchIssueById) return undefined;
+      const issue = await client.fetchIssueById(identifier);
+      if (!issue) throw new Error("Cannot find this Linear issue. Check its identifier or use its issue ID.");
+      return issue.id;
+    },
+  });
 
   const start = (): void => {
     if (pollTimer) return;

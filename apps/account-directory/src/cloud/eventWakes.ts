@@ -47,9 +47,8 @@ import { logCloud, ownedComputer, reportCloudFailure, takeRequest, type CloudEnv
  * routines' event filters per topic; the relay sends the delivery's facts,
  * and a computer is woken only when one of its filters matches one of them
  * (`routineEventFiltersMatch`), before its cooldown slot is taken. The server
- * is never stricter than the computer: no facts, a fact left out, a filter it
- * can't read, or an account past its daily checks
- * (`CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY`) all wake as with no filter.
+ * requires readable facts and filters and room in the account's daily
+ * check budget for any filtered wake.
  * A subscription is not use. A wake from an event is: its time bills hours
  * and it restarts the idle cleanup's clock, the same as a person's wake.
  */
@@ -190,7 +189,7 @@ async function topicsInReadableRepos(env: RelayEnv & GithubAppEnv, computer: Com
  * normalized, or null (wake on every event). A list with an entry the server
  * can't read is none (`normalizeRoutineEventFilters`).
  */
-function filterJsonOf(filters: unknown, topic: string): string | null {
+function filtersOfTopic(filters: unknown, topic: string): RoutineEventFilter[] | null {
   if (!filters || typeof filters !== "object" || Array.isArray(filters)) return null;
   const byTopic = filters as Record<string, unknown>;
   // A repository topic is stored in lower case (`eventWakeTopicsOf`); its filters may be keyed as the computer spelled it.
@@ -198,12 +197,28 @@ function filterJsonOf(filters: unknown, topic: string): string | null {
     ? topic
     : topic.startsWith(GITHUB_REPO_PREFIX) ? Object.keys(byTopic).find((candidate) => candidate.toLowerCase() === topic) : undefined;
   if (key === undefined) return null;
-  const normalized = normalizeRoutineEventFilters(byTopic[key]);
-  return normalized ? JSON.stringify(normalized) : null;
+  return normalizeRoutineEventFilters(byTopic[key]);
+}
+
+function waitFiltersOf(raw: unknown): RoutineEventFilter[] | null {
+  if (!Array.isArray(raw)) return null;
+  const waits = normalizeRoutineEventFilters(raw);
+  // The routine normalizer drops an empty number list. For a one-shot wait
+  // that means nothing is pending, never a wildcard.
+  return waits?.every((filter, index) => filter.waitUntil && Number.isFinite(Date.parse(filter.waitUntil))
+    && (raw[index]?.numbers === undefined || filter.numbers?.length)) ? waits : null;
+}
+
+/** On rollback a legacy reader sees just the rules on mixed topics and
+ * rejects the non-array on wait-only topics. It can never broaden a wait. */
+function storedFilterJson(rules: RoutineEventFilter[] | null, waits?: RoutineEventFilter[]): string | null {
+  if (!waits) return rules ? JSON.stringify(rules) : null;
+  if (!rules) return JSON.stringify({ waits });
+  return JSON.stringify([{ ...rules[0], waits }, ...rules.slice(1)]);
 }
 
 /**
- * `PUT /cloud/instances/:id/event-wakes {topics, filters?}`: the computer's
+ * `PUT /cloud/instances/:id/event-wakes {topics, filters?, waitFilters?}`: the computer's
  * whole list, replaced, each topic with its filters. An empty list removes it.
  */
 export async function routeEventWakeSubscription(request: Request, env: RelayEnv & GithubAppEnv, userId: string, instanceId: string, now: number): Promise<Response> {
@@ -212,22 +227,47 @@ export async function routeEventWakeSubscription(request: Request, env: RelayEnv
   if (!computer) return fail("not_found", "DAEX Cloud has no such computer.", 404);
   const body = await readJson(request);
   if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-  const asked = eventWakeTopicsOf(body.topics, userId);
+  const rules = eventWakeTopicsOf(body.topics, userId);
+  if (typeof rules === "string") return fail("bad_request", rules, 400);
+  const waits = new Map<string, RoutineEventFilter[]>();
+  if (body.waitFilters !== undefined) {
+    if (!body.waitFilters || typeof body.waitFilters !== "object" || Array.isArray(body.waitFilters)) {
+      return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+    }
+    const waitTopics = eventWakeTopicsOf(Object.keys(body.waitFilters), userId);
+    if (typeof waitTopics === "string") return fail("bad_request", waitTopics, 400);
+    for (const [topic, raw] of Object.entries(body.waitFilters)) {
+      const filters = waitFiltersOf(raw);
+      if (!filters || !waitTopics.includes(topic)) {
+        return fail("bad_request", "Invalid event wait filters.", 400);
+      }
+      waits.set(topic, filters);
+    }
+  }
+  const asked = eventWakeTopicsOf([...new Set([...rules, ...waits.keys()])], userId);
   if (typeof asked === "string") return fail("bad_request", asked, 400);
+  const subscriptions = new Map<string, string | null>();
+  for (const topic of asked) {
+    const saved = rules.includes(topic) ? filtersOfTopic(body.filters, topic) : null;
+    if (waits.has(topic) && rules.includes(topic) && !saved) {
+      return fail("bad_request", "A shared wait topic requires readable rule filters.", 400);
+    }
+    subscriptions.set(topic, storedFilterJson(saved, waits.get(topic)));
+  }
   const workspace = await topicsInOwnWorkspace(env, request, computer, asked, now);
   const repos = await topicsInReadableRepos(env, computer, workspace.topics, now);
   const topics = repos.topics;
   await env.DB.batch([
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(instanceId),
     ...topics.map((topic) => env.DB.prepare("insert into cloud_event_wakes (instance_id, topic, user_id, updated_at, filter_json) values (?, ?, ?, ?, ?)")
-      .bind(instanceId, topic, userId, now, filterJsonOf(body.filters, topic))),
+      .bind(instanceId, topic, userId, now, subscriptions.get(topic)!)),
   ]);
   const settled = workspace.settled && repos.settled;
   logCloud("cloud.event_wakes_set", { instanceId, topics: topics.length, ...(settled && !repos.refused ? {} : { leftOut: asked.length - topics.length }) });
   // Not a success, so the computer doesn't record the list as sent and sends it again at its next rest.
   if (!workspace.settled) return fail("linear_workspace_unchecked", "DAEX couldn't match a Linear workspace to this lane's Linear connection yet. It checks again next time.", 409);
   if (!repos.settled) return fail("github_repo_unchecked", "DAEX couldn't check this repository with your GitHub sign-in yet. It checks again next time.", 409);
-  return json({ topics } satisfies CloudEventWakesResult);
+  return json({ topics, ...(waits.size ? { waitFilterVersion: 1 as const } : {}) } satisfies CloudEventWakesResult);
 }
 
 /**
@@ -331,11 +371,15 @@ function deliveryFactsOf(raw: unknown): RoutineEventFacts[] | null {
   return facts;
 }
 
-/** The stored filters of one listener, or null (wake on every event): an unreadable value is none. */
+/** A declared filter that no longer parses fails closed at delivery. */
 function storedFiltersOf(raw: string | null | undefined): RoutineEventFilter[] | null {
   if (!raw) return null;
   try {
-    return normalizeRoutineEventFilters(JSON.parse(raw));
+    const stored = JSON.parse(raw);
+    if (!Array.isArray(stored)) return waitFiltersOf(stored?.waits);
+    const rules = normalizeRoutineEventFilters(stored);
+    const waits = waitFiltersOf(stored[0]?.waits);
+    return waits ? [...(rules ?? []), ...waits] : rules;
   } catch {
     return null;
   }
@@ -360,6 +404,7 @@ type ListenerRow = ComputerRow & { wake_filter_json: string | null };
  * relay never stops naming a topic someone listens to.
  */
 export async function handleInternalEventWake(request: Request, env: EventWakeEnv, wake: EventWakeComputer, now: number): Promise<Response> {
+  const startedAt = Date.now();
   const proven = presentsEventWakeSecret(request, env);
   if (proven === null) return fail("unavailable", "Event wakes are not set up on this server.", 503);
   if (request.method !== "POST" || !proven) return fail("not_found", "DAEX Cloud has no such route.", 404);
@@ -385,8 +430,8 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
   `).bind(topic, facts ? MAX_LISTENERS_PER_DELIVERY : MAX_WAKES_PER_TOPIC).all<ListenerRow>()).results ?? [];
   const resting = rows.filter((computer) => !isMeteredStatus(computer.status)
     && !(computer.idle_claimed_at != null && computer.idle_claimed_at >= now - IDLE_CLAIM_HOLD_MS));
-  // The filter checks this delivery runs, counted per account in one upsert each: past the day's bound, that
-  // account's listeners wake as with no filter (the bound caps the server's work, never a routine).
+  // Count checks per account in one upsert each. Past the daily bound,
+  // filtered listeners stay asleep.
   const filtersOf = new Map<string, RoutineEventFilter[] | null>();
   const checksPerAccount = new Map<string, number>();
   for (const computer of resting) {
@@ -421,22 +466,25 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     // during the same sleep, including concurrent delivery claims.
     const newSleep = computer.status === "sleeping" && filters?.some(filter => filter.waitUntil
       && facts?.some(fact => routineEventFiltersMatch([filter], fact))) ? computer.status_changed_at : 0;
+    // The listener may have entered this sleep during our asynchronous reads.
+    // Never record a successful claim earlier than the sleep it consumed.
+    const claimAt = Math.max(now + Math.max(0, Date.now() - startedAt), computer.status_changed_at);
     const claimed = await env.DB.prepare(`
       insert into cloud_event_wake_state (instance_id, user_id, last_woken_at, last_status) values (?, ?, ?, 'waking')
       on conflict (instance_id) do update set last_woken_at = excluded.last_woken_at, last_status = 'waking'
       where cloud_event_wake_state.last_woken_at <= ?
          or (cloud_event_wake_state.last_status = 'woken' and cloud_event_wake_state.last_woken_at < ?)
-    `).bind(computer.instance_id, computer.user_id, now, now - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep).run();
+    `).bind(computer.instance_id, computer.user_id, claimAt, claimAt - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep).run();
     if ((claimed.meta?.changes ?? 0) === 0) continue;
     let outcome: EventWakeOutcome;
     try {
-      outcome = await wake(computer, now);
+      outcome = await wake(computer, claimAt);
     } catch (error) {
       reportCloudFailure("cloud.event_wake_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.name : "unknown" });
       outcome = "failed";
     }
     await env.DB.prepare("update cloud_event_wake_state set last_status = ? where instance_id = ? and last_woken_at = ?")
-      .bind(outcome, computer.instance_id, now).run();
+      .bind(outcome, computer.instance_id, claimAt).run();
     logCloud("cloud.event_wake", { userId: computer.user_id, instanceId: computer.instance_id, topicKind: topic.slice(0, topic.indexOf(":")), outcome });
     if (outcome === "woken") woken += 1;
   }

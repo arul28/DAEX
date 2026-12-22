@@ -30,6 +30,8 @@ type EndpointService = {
 type WaitOwner = {
   title?: string;
   repo?: string;
+  /** Recheck ownership synchronously after repository or callback setup. */
+  assertActive?: () => void;
   // One initial read per PR closes the subscribe vs already-merged race.
   readPr?: (number: number) => Promise<{ merged: boolean; closed: boolean; targetBranch?: string }>;
 };
@@ -53,13 +55,19 @@ export function createChatEventWaitRegistry(deps: {
 }) {
   const { db, projectId } = deps;
   let checkAdmission: (() => void) | null = null;
+  let linear: {
+    prepare(): Promise<void>;
+    activate(): void;
+    resolveIssue(identifier: string): Promise<string | undefined>;
+  } | undefined;
   let endpoints: EndpointService | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let draining = false;
   let retryMs = 0;
   let failures = 0;
-  const creatingHooks = new Map<string, string>();
+  let repair: { repo: string; cursor: string | null; attempts: number; pending: Set<number> } | undefined;
+  const reservations = new Map<string, string>();
   const pending = new Map<string, Promise<ChatEventWait & { webhookUrl?: string }>>();
   const read = (id: string) => {
     const row = db.get<Row>("select payload from chat_event_waits where project_id=? and id=?", [projectId, id]);
@@ -80,7 +88,7 @@ export function createChatEventWaitRegistry(deps: {
     if (!type || Date.parse(wait.expiresAt) <= Date.now()) return [];
     return [{
       type, repo: wait.repo, targetBranch: wait.targetBranch,
-      waitUntil: wait.expiresAt, linearIssue: wait.issue, linearState: wait.state,
+      waitUntil: wait.expiresAt, linearIssue: wait.linearIssueId ?? wait.issue, linearState: wait.state,
       numbers: wait.numbers?.filter((n) => !wait.matched.includes(n)),
       ...(wait.hookId ? { webhook: { hookId: wait.hookId } } : {}),
     }];
@@ -163,6 +171,9 @@ export function createChatEventWaitRegistry(deps: {
         try {
           const result = await deps.deliver(claimed, wait.status === "delivering");
           if (stopped) return;
+          // A fresh owner must still verify the previous delivery against the
+          // transcript. Keep the claim and use the normal recovery delay.
+          if (wait.status === "delivering" && result === "deferred") continue;
           retry ||= result === "deferred";
           change(claimed, { ...wait, status: result === "deferred" ? "ready" : result });
         } catch (error) {
@@ -181,13 +192,15 @@ export function createChatEventWaitRegistry(deps: {
     }
   };
 
-  function apply(wait: ChatEventWait, signal: WaitSignal): boolean {
+  function apply(wait: ChatEventWait, signal: WaitSignal, retryCoverage = true): boolean {
     if (wait.status !== "waiting" || wait.event !== signal.event
       || Date.parse(signal.at) < Date.parse(wait.createdAt)
       || Date.parse(wait.expiresAt) <= Date.now()
       || (wait.repo && !same(wait.repo, signal.repo))
       || (wait.targetBranch && wait.targetBranch !== signal.targetBranch)
-      || (wait.issue && !same(wait.issue, signal.issue) && !same(wait.issue, signal.identifier))
+      || (wait.linearIssueId
+        ? !same(wait.linearIssueId, signal.issue)
+        : wait.issue && !same(wait.issue, signal.issue) && !same(wait.issue, signal.identifier))
       || (wait.state && !same(wait.state, signal.state))
       || (wait.hookId && wait.hookId !== signal.hookId)) return false;
     const matched = [...wait.matched];
@@ -197,9 +210,11 @@ export function createChatEventWaitRegistry(deps: {
       matched.push(signal.number);
     }
     const ready = !wait.numbers || wait.match === "any" || matched.length === wait.numbers.length;
-    if (change(wait, { ...wait, matched, status: ready ? "ready" : "waiting" })) return true;
+    if (change(wait, { ...wait, matched, status: ready ? "ready" : "waiting", error: ready ? undefined : wait.error })) return true;
     const current = read(wait.id);
-    return Boolean(current && current.matched.length > wait.matched.length && apply(current, signal));
+    if (!current) return false;
+    if (current.matched.length > wait.matched.length) return apply(current, signal, retryCoverage);
+    return retryCoverage && current.error !== wait.error && apply(current, signal, false);
   }
 
   const signal = (event: WaitSignal) => {
@@ -247,8 +262,8 @@ export function createChatEventWaitRegistry(deps: {
         }
         return duplicate;
       }
-      const reserved = [...creatingHooks.values()].filter(id => id === args.sessionId).length;
-      if (existing.length + reserved >= 20 || list().length + creatingHooks.size >= 200) throw new Error("Event wait limit reached. Cancel unused waits first.");
+      const reserved = [...reservations.values()].filter(id => id === args.sessionId).length;
+      if (existing.length + reserved >= 20 || list().length + reservations.size >= 200) throw new Error("Event wait limit reached. Cancel unused waits first.");
       const now = Date.now();
       // A completed PR is still merged on every subsequent read. Refuse
       // re-arming the same condition from its own continuation, even if the
@@ -263,18 +278,30 @@ export function createChatEventWaitRegistry(deps: {
         }
       }
       if (recent.length >= 20) throw new Error("Too many waits in one minute. Do not retry automatically.");
-      if (webhook) creatingHooks.set(key, args.sessionId);
+      const commentKey = args.event === "linear.comment_created" && args.issue && /^[a-z][a-z0-9_]*-\d+$/i.test(args.issue) ? args.issue : null;
+      const isLinear = args.event.startsWith("linear.");
+      if (webhook || isLinear) reservations.set(key, args.sessionId);
+      if (isLinear) await linear?.prepare();
+      const linearIssueId = commentKey ? await linear?.resolveIssue(commentKey) : undefined;
       const endpoint = webhook ? await endpoints!.createEndpoint({ label: title }) : undefined;
-      creatingHooks.delete(key);
+      reservations.delete(key);
+      if (stopped && !endpoint) throw new Error("This project is closing.");
       if (endpoint && (stopped || !endpoint.url || endpoint.route === "local")) {
         retire(endpoint.hookId);
         throw new Error(endpoint.setupError ?? "Connect a webhook relay first.");
       }
+      try {
+        owner.assertActive?.();
+      } catch (error) {
+        if (endpoint) retire(endpoint.hookId);
+        throw error;
+      }
       const wait: ChatEventWait = {
         ...args, numbers, id: randomUUID(), title, sessionTitle: owner.title, repo,
-        hookId: endpoint?.hookId, status: "waiting", matched: [],
+        linearIssueId, hookId: endpoint?.hookId, status: "waiting", matched: [],
         createdAt: new Date(now).toISOString(), expiresAt: new Date(now + args.timeoutSeconds * 1000).toISOString(),
       };
+      const activateLinear = isLinear && !has("linear");
       db.run(`delete from chat_event_waits where project_id=? and status not in ${active} and updated_at<?`, [projectId, now - 7 * day]);
       db.run("insert into chat_event_waits(id, project_id, session_id, event, status, expires_at, updated_at, payload) values(?,?,?,?,?,?,?,?)",
         [wait.id, projectId, wait.sessionId, wait.event, wait.status, wait.expiresAt, now, JSON.stringify(wait)]);
@@ -286,6 +313,7 @@ export function createChatEventWaitRegistry(deps: {
         change(wait, { ...wait, status: "failed", error: String(error) });
         throw error;
       }
+      if (activateLinear) linear?.activate();
       deps.changed(wait.sessionId);
       schedule();
       if (numbers && owner.readPr && (args.event === "github.pr_merged" || args.event === "github.pr_closed")) {
@@ -325,7 +353,7 @@ export function createChatEventWaitRegistry(deps: {
     };
     const task = create();
     pending.set(key, task);
-    try { return await task; } finally { pending.delete(key); creatingHooks.delete(key); }
+    try { return await task; } finally { pending.delete(key); reservations.delete(key); }
   };
 
   const cancel = ({ sessionId, id }: { sessionId: string; id: string }) => {
@@ -340,31 +368,63 @@ export function createChatEventWaitRegistry(deps: {
 
   return {
     arm, cancel, signal, list, filters, has,
+    bindLinear(ingress: NonNullable<typeof linear>) { linear = ingress; },
     setAdmissionCheck(check: () => void) { checkAdmission = check; },
+    setCloudCoverageProblem(error: string | null) {
+      for (const wait of rows("status='waiting'")) {
+        if ((wait.error ?? null) !== error) change(wait, { ...wait, error: error ?? undefined });
+      }
+    },
     hasActive: () => Boolean(db.get(`select 1 from chat_event_waits where project_id=? and status in ${active} limit 1`, [projectId])),
     // Only on a relay retention gap. Share one snapshot per distinct PR.
-    async reconcile(repo: string) {
+    async reconcile(repo: string, cursor: string | null = null) {
       if (!deps.recoverPr || stopped) return;
       const pending = rows("status='waiting' and event in ('github.pr_merged','github.pr_closed')")
         .filter(wait => same(wait.repo, repo));
       const numbers = new Set(pending.flatMap(wait => wait.numbers?.filter(n => !wait.matched.includes(n)) ?? []));
-      for (const number of numbers) {
-        if (stopped) return;
+      // Retry only unresolved reads for this gap. Never fail an "any"
+      // condition before checking its other candidates.
+      const pass = repair?.repo === repo && repair.cursor === cursor
+        ? repair
+        : { repo, cursor, attempts: 0, pending: numbers };
+      const failed = new Set<number>();
+      let cause: unknown;
+      for (const number of pass.pending) {
+        if (!numbers.has(number)) continue;
+        if (stopped) throw new Error("Event waits stopped during relay recovery.");
+        let snapshot;
         try {
-          const snapshot = await deps.recoverPr(repo, number);
-          if (!snapshot.closed && !snapshot.merged) continue;
-          const event = snapshot.merged ? "github.pr_merged" : "github.pr_closed";
-          for (const wait of pending) {
-            if (!wait.numbers?.includes(number)) continue;
-            const current = read(wait.id);
-            if (current) apply(current, { event, number, repo, targetBranch: snapshot.targetBranch, at: current.createdAt });
-          }
+          snapshot = await deps.recoverPr(repo, number);
         } catch (error) {
-          deps.logger.warn("chat.event_wait_reconcile_failed", { number, error: String(error) });
-          break;
+          failed.add(number);
+          cause = error;
+          continue;
+        }
+        if (!snapshot.closed && !snapshot.merged) continue;
+        const event = snapshot.merged ? "github.pr_merged" : "github.pr_closed";
+        for (const wait of pending) {
+          if (!wait.numbers?.includes(number)) continue;
+          const current = read(wait.id);
+          if (current && apply(current, { event, number, repo, targetBranch: snapshot.targetBranch, at: current.createdAt })) schedule(true);
         }
       }
-      if (numbers.size) schedule(true);
+      const retry = new Set<number>();
+      for (const wait of failed.size ? pending : []) {
+        const current = read(wait.id);
+        if (current?.status !== "waiting") continue;
+        const missing = current.numbers?.filter(n => failed.has(n) && !current.matched.includes(n));
+        if (!missing?.length) continue;
+        if (pass.attempts < 2) {
+          for (const n of missing) retry.add(n);
+        } else {
+          change(current, { ...current, status: "failed", error: `Could not verify PR #${missing[0]} after a relay gap. Check GitHub access and retry.` });
+        }
+      }
+      repair = undefined;
+      if (retry.size) {
+        repair = { repo, cursor, attempts: pass.attempts + 1, pending: retry };
+        throw cause;
+      }
     },
     signalLinear(dispatches: readonly LinearAutomationDispatch[], at: string) {
       for (const fact of linearWaitFacts(dispatches)) signal({ ...fact, at });

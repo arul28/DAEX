@@ -92083,10 +92083,14 @@ export function createAgentChatService(args: {
 
   const eventWaitApi: EventWaitApi = {
     async createEventWait(input) {
-      const row = sessionService.get(input.sessionId);
-      if (!row || row.archivedAt || !isSchedulableAgentSession(row)) throw new Error("Choose an active chat or tracked agent CLI.");
-      assertChatNotMovedAway(input.sessionId, "chat_wait");
-      assertChatNotMovingAway(input.sessionId, "chat_wait");
+      const assertActive = () => {
+        const row = sessionService.get(input.sessionId);
+        if (serviceDisposed || !row || row.archivedAt || !isSchedulableAgentSession(row)) throw new Error("Choose an active chat or tracked agent CLI.");
+        assertChatNotMovedAway(input.sessionId, "chat_wait");
+        assertChatNotMovingAway(input.sessionId, "chat_wait");
+        return row;
+      };
+      const row = assertActive();
       const automation = getAutomationService?.();
       if (!automation?.eventWaits) throw new Error("This runtime cannot receive relay events.");
       const delivery = automation.getIngressStatus?.().delivery;
@@ -92095,6 +92099,7 @@ export function createAgentChatService(args: {
       if (github && delivery?.github.via !== "github-relay") throw new Error("Connect the GitHub relay for this project before waiting.");
       const repo = github ? await githubService?.detectRepo?.() : null;
       return automation.eventWaits.arm(input, {
+        assertActive,
         title: row.title ?? undefined,
         repo: repo ? `${repo.owner}/${repo.name}` : undefined,
         readPr: repo ? number => readEventWaitPr(`${repo.owner}/${repo.name}`, number) : undefined,

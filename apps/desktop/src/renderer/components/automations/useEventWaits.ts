@@ -122,6 +122,12 @@ export function useEventWaits({
   const commitRef = useRef<(machine: LaneMachine, pin: OpenProjectBinding, wait: ChatEventWait) => void>(() => undefined);
   commitRef.current = (machine, pin, wait) => {
     if (!machine.isActiveBinding) {
+      const current = machines.find(candidate => candidate.machineId === machine.machineId);
+      if (current?.pin?.key !== pin.key || current.isActiveBinding) {
+        // The old result must not invalidate a read on the replacement checkout.
+        if (shown && current && !current.isActiveBinding) foreign.refreshMachine(machine.machineId);
+        return;
+      }
       setMachineData(machine.machineId, withWait(waitsOf(machine), wait));
       return;
     }

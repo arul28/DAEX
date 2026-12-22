@@ -20,6 +20,8 @@ export type CreateEventWaitArgs = {
 
 export type ChatEventWait = CreateEventWaitArgs & {
   id: string;
+  /** Comments can carry only the issue UUID. Keep the typed key for display. */
+  linearIssueId?: string;
   hookId?: string;
   sessionTitle?: string;
   repo?: string;

@@ -5267,6 +5267,7 @@ export async function createAdeRuntime(args: {
         getAccountAccessToken,
         cursorStore: createKvIngressCursorStore(db),
         hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+        eventWaits: automationService.eventWaits,
         getAgentSubscribeTarget: () => linearAgentRuntime?.relay.subscribeTarget() ?? Promise.resolve(null),
         // Linear-linked lanes stay in step with Linear even with no rules.
         wantsLinearEvents: () => {

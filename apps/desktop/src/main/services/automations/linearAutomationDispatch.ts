@@ -295,6 +295,10 @@ export function linearWaitFacts(dispatches: readonly LinearAutomationDispatch[])
   const data = readNested(first?.rawPayload, "data");
   const comment = first?.triggerType === "linear.comment_created";
   const issue = comment ? readNested(data, "issue") : data;
+  const teamKey = readString(readNested(issue, "team"), "key");
+  const number = issue?.number;
+  const identifier = readString(issue, "identifier") ?? readString(data, "issueIdentifier")
+    ?? (teamKey && typeof number === "number" && Number.isSafeInteger(number) ? `${teamKey}-${number}` : undefined);
   const state = readString(readNested(issue, "state"), "name") ?? readString(issue, "stateName");
   const prev = readNested(first?.rawPayload, "updatedFrom");
   if (first?.triggerType.startsWith("linear.issue_") && first.eventName === "update" && prev) {
@@ -304,6 +308,6 @@ export function linearWaitFacts(dispatches: readonly LinearAutomationDispatch[])
   }
   return [...types].map(event => ({
     event, state, issue: first?.linear?.issue.id,
-    identifier: readString(issue, "identifier") ?? readString(data, "issueIdentifier"),
+    identifier,
   }));
 }

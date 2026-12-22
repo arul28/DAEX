@@ -12278,6 +12278,8 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
   return trimmed;
 }
 
+const WAIT_VALUE_FLAGS = new Set(["--base", "--issue", "--state", "--prompt", "--title", "--timeout", "--numbers"]);
+
 function eventWaitStep(args: string[], sessionId: string, event: string, targets?: string): CliPlan {
   const input: JsonObject = { sessionId, event, match: readFlag(args, ["--any"]) ? "any" : "all" };
   const numbers = targets ?? readValue(args, ["--numbers"]);
@@ -12607,7 +12609,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     if (on != null) {
       if (sub !== "watch" || !["merge", "close"].includes(on)) throw new CliUsageError("Use prs watch --on merge or --on close.");
       return eventWaitStep(args, requireValue(sessionId, "chat"), on === "merge" ? "github.pr_merged" : "github.pr_closed",
-        requireValue(prId ?? firstPositional(args), "PR numbers"));
+        requireValue(prId ?? firstStandalonePositional(args, WAIT_VALUE_FLAGS), "PR numbers"));
     }
     if (sub === "watch-status") {
       const input: JsonObject = {};
@@ -14732,7 +14734,7 @@ function buildChatPlan(args: string[]): CliPlan {
   if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
   if (sub === "wait-event" || sub === "event-waits") {
     const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
-    if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstPositional(args), "event"));
+    if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstStandalonePositional(args, WAIT_VALUE_FLAGS), "event"));
     const id = readValue(args, ["--cancel"]);
     return { kind: "execute", label: "Event waits", steps: [id
       ? actionStep("result", "chat", "cancelEventWait", { sessionId, id })

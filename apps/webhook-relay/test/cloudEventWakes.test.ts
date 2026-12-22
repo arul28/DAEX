@@ -76,10 +76,12 @@ describe("githubEventFacts + routineEventFiltersMatch number/targetBranch precis
   });
 
   it("matches targetBranch on non-merge PR events and PR/issue numbers on comments and issues", () => {
-    const openWait: RoutineEventFilter = { type: "github.pr_opened", repo: "acme/widgets", targetBranch: "main" };
+    const openWait: RoutineEventFilter = { waitUntil: "2099-01-01T00:00:00Z", type: "github.pr_opened", repo: "acme/widgets", targetBranch: "main" };
     const openedMain = githubEventFacts("pull_request", { ...prPayload({ merged: false }), action: "opened" });
     const openedDev = githubEventFacts("pull_request", { ...prPayload({ merged: false, base: { ref: "dev" } }), action: "opened" });
     expect(openedMain.some((fact) => routineEventFiltersMatch([openWait], fact))).toBe(true);
+    const saved: RoutineEventFilter = { type: "github.pr_opened", targetBranch: "main" };
+    expect(openedDev.some((fact) => routineEventFiltersMatch([saved], fact))).toBe(true);
     expect(openedDev.some((fact) => routineEventFiltersMatch([openWait], fact))).toBe(false);
 
     const prComment = githubEventFacts("issue_comment", {

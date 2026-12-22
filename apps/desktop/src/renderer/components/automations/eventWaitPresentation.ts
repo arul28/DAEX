@@ -131,7 +131,10 @@ export function eventWaitTime(
   nowMs: number,
 ): string | null {
   if (wait.status === "expired") return compactRelativeTime(wait.expiresAt, nowMs);
-  if (isActiveEventWait(wait)) {
+  // After a match the chat can still accept delivery beyond the event deadline.
+  if (wait.status === "ready") return "Delivery pending";
+  if (wait.status === "delivering") return null;
+  if (wait.status === "waiting") {
     const at = Date.parse(wait.expiresAt);
     if (!Number.isFinite(at)) return null;
     // Its computer closes it a moment later; until then it never reads as "ago".

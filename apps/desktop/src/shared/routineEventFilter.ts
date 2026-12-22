@@ -224,16 +224,21 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   if (filter.linearIssue) {
     const issue = filter.linearIssue.toLowerCase();
     const value = issue.includes("-") && !/^[0-9a-f]{8}-/.test(issue) ? facts.linearIdentifier : facts.linearIssueId;
-    if (value && value.toLowerCase() !== issue) return false;
+    // A chat only wakes for a positive match. A missing field cannot
+    // satisfy the same condition in the host's registry.
+    if ((value || filter.waitUntil) && value?.toLowerCase() !== issue) return false;
   }
-  if (filter.linearState && facts.linearState && filter.linearState.toLowerCase() !== facts.linearState.toLowerCase()) return false;
+  if (filter.linearState && (facts.linearState || filter.waitUntil)
+    && filter.linearState.toLowerCase() !== facts.linearState?.toLowerCase()) return false;
 
   if (type === "github.pr_merged") {
     const expected = (filter.targetBranch ?? filter.branch ?? "").trim();
     if (!globPasses(expected, facts.targetBranch)) return false;
   } else {
     if (!globPasses(filter.branch, facts.branch)) return false;
-    if (!globPasses(filter.targetBranch, facts.targetBranch)) return false;
+    // Previously saved non-merge rules may still carry a target branch
+    // that the desktop ignores. Only one-shot waits narrow those events.
+    if (filter.waitUntil && !globPasses(filter.targetBranch, facts.targetBranch)) return false;
   }
 
   if (filter.event?.trim() && facts.eventName !== undefined && filter.event.trim() !== (facts.eventName ?? "").trim()) return false;

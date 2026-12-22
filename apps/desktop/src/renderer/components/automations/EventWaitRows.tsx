@@ -5,6 +5,7 @@ import { useMinuteClock } from "../../hooks/useMinuteClock";
 import { formatDate } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
 import { cn } from "../ui/cn";
+import { Banner } from "../ui/notice";
 import {
   canCancelEventWait,
   eventWaitConditions,
@@ -103,7 +104,7 @@ export function EventWaitRow({
               {progress ? `${progress.done} of ${progress.total} done` : status.label}
             </span>
             {time ? (
-              <span title={formatDate(isActiveEventWait(wait) || wait.status === "expired" ? wait.expiresAt : wait.createdAt)}>{time}</span>
+              <span title={wait.status === "ready" ? undefined : formatDate(wait.status === "waiting" || wait.status === "expired" ? wait.expiresAt : wait.createdAt)}>{time}</span>
             ) : null}
             {owner ? (
               <span className="inline-flex min-w-0 items-center gap-1" title={`Wakes ${owner}`}>
@@ -211,7 +212,7 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
         {wait.issue ? <Fact label="Linear issue">{wait.issue}</Fact> : null}
         {wait.state ? <Fact label="New status">{wait.state}</Fact> : null}
         <Fact label="Set up">{formatDate(wait.createdAt)}</Fact>
-        {isActiveEventWait(wait) || wait.status === "expired" ? (
+        {wait.status === "waiting" || wait.status === "expired" ? (
           <Fact label={wait.status === "expired" ? "Expired" : "Expires"}>{formatDate(wait.expiresAt)}</Fact>
         ) : null}
       </dl>
@@ -221,39 +222,53 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
 
 /**
  * A chat's event waits as one compact panel. A press on a row opens its details
- * in place. Draws nothing for an empty list, and reads nothing: the owner
- * passes the waits and cancels them.
+ * in place. A failed read keeps the last known rows and offers a retry,
+ * even when there are no rows to show.
  */
 export function EventWaitRows({
   waits,
   onCancel,
+  onRetry,
 }: {
   waits: ChatEventWait[];
   onCancel: (wait: ChatEventWait) => void;
+  onRetry?: () => void;
 }) {
   const nowMs = useMinuteClock(waits.some(isActiveEventWait));
   const [openId, setOpenId] = useState<string | null>(null);
-  if (waits.length === 0) return null;
+  const warning = onRetry ? (
+    <Banner layout="inline" model={{
+      id: "active-waits-load",
+      tone: "warning",
+      title: "Couldn’t refresh event waits",
+      detail: waits.length ? "Showing the last known progress." : undefined,
+      actions: [{ label: "Try again", onClick: onRetry }],
+    }} />
+  ) : null;
+  if (waits.length === 0) return warning;
   return (
-    <ul className={cn(panelCls, "divide-y divide-[color-mix(in_srgb,var(--color-fg)_7%,transparent)]")} aria-label="Event waits">
-      {waits.map((wait) => {
-        const open = wait.id === openId;
-        return (
-          <li key={wait.id}>
-            <EventWaitRow
-              wait={wait}
-              nowMs={nowMs}
-              expanded={open}
-              onPress={() => setOpenId(open ? null : wait.id)}
-              onCancel={() => onCancel(wait)}
-            />
-            {open ? (
-              // Under the title, past the state glyph.
-              <div className="pb-3 pl-[38px] pr-3"><EventWaitFacts wait={wait} /></div>
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      {warning}
+      <ul className={cn(panelCls, "divide-y divide-[color-mix(in_srgb,var(--color-fg)_7%,transparent)]")} aria-label="Event waits">
+        {waits.map((wait) => {
+          const open = wait.id === openId;
+          return (
+            <li key={wait.id}>
+              <EventWaitRow
+                wait={wait}
+                nowMs={nowMs}
+                expanded={open}
+                onPress={() => setOpenId(open ? null : wait.id)}
+                onCancel={() => onCancel(wait)}
+              />
+              {open ? (
+                // Under the title, past the state glyph.
+                <div className="pb-3 pl-[38px] pr-3"><EventWaitFacts wait={wait} /></div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }

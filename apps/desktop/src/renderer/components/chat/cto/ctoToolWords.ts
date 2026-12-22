@@ -453,20 +453,20 @@ export function ctoSpawnObjective(title: string | null | undefined): string | nu
 const SCHEDULE_TIME_ERROR_RE = /cron|runAt|delaySeconds|recur/i;
 
 /**
- * The keys of a `scheduleWork` call: its chat plus its reason or prompt. The
+ * The keys of a `scheduleWork` call: its chat, reason and prompt. The
  * same words at another time are another job (a morning and an evening check),
  * so the time must match too, unless the time is what the failure was about.
  */
 function scheduleObjectives(args: Record<string, unknown>, error: string | null): string[] {
   const chat = str(args.sessionId) ?? "";
   const time = String(args.cron ?? args.runAt ?? args.delaySeconds ?? "").trim();
-  return [objectiveText(args.reason), objectiveText(args.prompt)].flatMap((text) => {
-    if (!text) return [];
-    const job = `scheduleWork:${chat}:${text}`;
-    const timed = `${job}@${time}`;
-    if (error == null) return [job, timed];
-    return [SCHEDULE_TIME_ERROR_RE.test(error) ? job : timed];
-  });
+  const reason = objectiveText(args.reason);
+  const prompt = objectiveText(args.prompt);
+  if (!reason && !prompt) return [];
+  const job = `scheduleWork:${JSON.stringify([chat, reason, prompt])}`;
+  const timed = `${job}@${time}`;
+  if (error == null) return [job, timed];
+  return [SCHEDULE_TIME_ERROR_RE.test(error) ? job : timed];
 }
 
 /** The PR or issue numbers of a `waitForEvent` call, in order. */
@@ -483,14 +483,16 @@ function waitWords(args: Record<string, unknown>): string | null {
   return [words, waitNumbers(args).map((number) => `#${number}`).join(", ")].filter(Boolean).join(" ");
 }
 
-/** The keys of a `waitForEvent` call: what it watches, by its event or by its title. */
+/** Accept a retry that corrected a missing provider prefix, never a different event. */
 function waitObjectives(args: Record<string, unknown>): string[] {
+  const event = objectiveText(args.event);
+  if (!event) return [];
+  const canonical = event.startsWith("pr_") ? `github.${event}` : event;
   const subject = [
-    waitNumbers(args).join(","), str(args.issue), str(args.targetBranch), str(args.state), str(args.match) ?? "all",
-    args.event === "webhook" ? objectiveText(args.title) ?? objectiveText(args.prompt) : null,
-  ].join("|");
-  const title = objectiveText(args.title);
-  return objectiveKeys(`waitForEvent:${subject}`, objectiveText(args.event), title ? `title ${title}` : null);
+    canonical, waitNumbers(args), str(args.issue), str(args.targetBranch), str(args.state), str(args.match) ?? "all",
+    canonical === "webhook" ? objectiveText(args.title) ?? objectiveText(args.prompt) : null,
+  ];
+  return [`waitForEvent:${JSON.stringify(subject)}`];
 }
 
 /**
@@ -584,7 +586,8 @@ function buildCtoChip(entry: ChatWorkLogEntry): CtoToolChip | null {
       const description = str(args.text) ?? str(payload?.text);
       text = title ?? description;
       extra = title && description !== title ? description : null;
-      objectives = objectiveKeys(name, objectiveText(args.title), objectiveText(args.text));
+      const target = [str(args.owner) ?? "cto", str(args.machine), str(args.chatSessionId), args.prNumber];
+      objectives = objectiveKeys(`${name}:${JSON.stringify(target)}`, objectiveText(args.title) ?? objectiveText(args.text));
       tracked = ctoTrackedChatForEntry(entry);
       break;
     }

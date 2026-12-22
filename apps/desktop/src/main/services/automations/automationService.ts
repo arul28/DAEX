@@ -2490,11 +2490,20 @@ export function createAutomationService({
     };
   };
 
+  // A relay delivery or a registration change can affect many waits at once.
+  const changedWaitChats = new Set<string>();
   const eventWaits = createChatEventWaitRegistry({
     db, projectId, logger,
     changed: (sessionId) => {
-      emit({ type: "event-waits-updated" });
-      agentChatServiceRef?.notifyEventWaitChange?.(sessionId);
+      const queue = changedWaitChats.size === 0;
+      changedWaitChats.add(sessionId);
+      if (!queue) return;
+      queueMicrotask(() => {
+        const sessions = [...changedWaitChats];
+        changedWaitChats.clear();
+        emit({ type: "event-waits-updated" });
+        for (const id of sessions) agentChatServiceRef?.notifyEventWaitChange?.(id);
+      });
     },
     recoverPr: (repo, number) => {
       if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");

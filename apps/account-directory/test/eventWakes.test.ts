@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RelayEnv } from "../src/cloud/accountVault";
 import { CLOUD_EVENT_WAKE_HEADER } from "../src/cloud/contract";
+import { normalizeRoutineEventFilters, ROUTINE_EVENT_FILTERS_PER_TOPIC } from "../../desktop/src/shared/routineEventFilter";
 import { handleInternalEventWake, routeEventWakeSubscription, type EventWakeEnv } from "../src/cloud/eventWakes";
 import type { GithubAppEnv } from "../src/githubApp/grants";
 import { sqliteD1 } from "./sqliteD1";
@@ -10,7 +11,7 @@ const OWNER = "user_owner";
 const INSTANCE = "abcde12345";
 const SECRET = "test-event-wake-secret";
 
-function setupGithubRepoWake(filters: unknown) {
+function setupGithubRepoWake(filters: unknown, waits?: unknown) {
   const db = sqliteD1();
   db.exec(`
     insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
@@ -25,7 +26,11 @@ function setupGithubRepoWake(filters: unknown) {
   const put = () => routeEventWakeSubscription(new Request(`https://directory.test/cloud/instances/${INSTANCE}/event-wakes`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ topics: [topic], ...(filters === undefined ? {} : { filters: { [topic]: filters } }) }),
+    body: JSON.stringify({
+      topics: filters === undefined ? [] : [topic],
+      ...(filters === undefined ? {} : { filters: { [topic]: filters } }),
+      ...(waits === undefined ? {} : { waitFilters: { [topic]: waits } }),
+    }),
   }), env, OWNER, INSTANCE, NOW);
   const wokenIds: string[] = [];
   const deliver = async (facts: unknown, now = NOW) => {
@@ -44,17 +49,38 @@ function setupGithubRepoWake(filters: unknown) {
 
 describe("account-directory event wakes number/targetBranch filtering", () => {
   it("respects cooldown within one sleep, then wakes for a second PR after a new sleep", async () => {
-    const { db, put, deliver, wokenIds } = setupGithubRepoWake([
+    const { db, put, deliver, wokenIds } = setupGithubRepoWake(undefined, [
       { type: "github.pr_merged", numbers: [42, 43], waitUntil: "2099-01-01T00:00:00Z" },
     ]);
-    await put();
+    expect(await (await put()).json()).toEqual({ topics: ["github-repo:acme/widgets"], waitFilterVersion: 1 });
+    // A rolled-back directory rejects this row instead of stripping wait conditions.
+    const row = db.rows("select filter_json from cloud_event_wakes where instance_id = ?", INSTANCE)[0] as { filter_json: string };
+    expect(normalizeRoutineEventFilters(JSON.parse(row.filter_json))).toBeNull();
     const event = { type: "github.pr_merged", number: 42 };
-    await deliver([event]);
+    // This request started before the listener entered its current sleep.
+    await deliver([event], NOW - 1000);
     await deliver([event], NOW + 1000);
     expect(wokenIds).toEqual([INSTANCE]);
     db.exec("update cloud_computers set status_changed_at = ? where instance_id = ?", NOW + 5000, INSTANCE);
     await deliver([{ ...event, number: 43 }], NOW + 7000);
     expect(wokenIds).toEqual([INSTANCE, INSTANCE]);
+  });
+
+  it("keeps every saved rule at the cap alongside a wait and preserves only rules on rollback", async () => {
+    const rules = Array.from({ length: ROUTINE_EVENT_FILTERS_PER_TOPIC }, (_, i) => ({
+      type: "github.pr_merged", targetBranch: `release-${i}`,
+    }));
+    const { db, put, deliver } = setupGithubRepoWake(rules, [
+      { type: "github.pr_merged", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" },
+      { type: "github.pr_merged", numbers: [41], waitUntil: "2000-01-01T00:00:00Z" },
+    ]);
+    expect((await put()).status).toBe(200);
+    const row = db.rows("select filter_json from cloud_event_wakes where instance_id = ?", INSTANCE)[0] as { filter_json: string };
+    expect(normalizeRoutineEventFilters(JSON.parse(row.filter_json))).toEqual(rules);
+    const event = { type: "github.pr_merged", targetBranch: "main" };
+    expect(await deliver({ ...event, number: 41 })).toEqual({ subscribed: true, woken: 0 });
+    expect(await deliver({ ...event, number: 42 })).toEqual({ subscribed: true, woken: 1 });
+    expect(await deliver({ ...event, targetBranch: "release-19", number: 43 }, NOW + 600_000)).toEqual({ subscribed: true, woken: 1 });
   });
 
   it("keeps resting computers asleep for unrelated PR numbers/branches and wakes on matching facts", async () => {
