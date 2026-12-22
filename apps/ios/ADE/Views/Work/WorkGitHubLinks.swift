@@ -67,24 +67,30 @@ private func workGitHubLinkReader(_ link: WorkGitHubLink, sync: SyncService) asy
   return github.state.isConnected ? .account(repo) : nil
 }
 
-/// The link that opens now. A second tap on it does nothing, and a tap on
-/// another link takes its place.
-@MainActor private var workGitHubLinkOpening: URL?
+/// The link that opens now. A second tap on it does nothing. A tap on another
+/// link takes its place, and a move to another place in the app ends it.
+@MainActor private var workGitHubLinkOpening: (id: UUID, url: URL)?
 
 /// Opens a GitHub pull request or issue in the app. False for every other
 /// address: the caller opens it its usual way.
 @MainActor
 func workOpenGitHubLink(_ url: URL) -> Bool {
   guard let link = WorkGitHubLink(url), let sync = SyncService.shared else { return false }
-  guard workGitHubLinkOpening != url else { return true }
-  workGitHubLinkOpening = url
+  guard workGitHubLinkOpening?.url != url else { return true }
+  let id = UUID()
+  workGitHubLinkOpening = (id, url)
+  let isWanted: @MainActor () -> Bool = { workGitHubLinkOpening?.id == id }
+  let departure = workNavigationRequests(sync).first().sink {
+    if isWanted() { workGitHubLinkOpening = nil }
+  }
   Task { @MainActor in
-    let reader = await workGitHubLinkReader(link, sync: sync)
-    guard workGitHubLinkOpening == url else { return }
-    var shown = false
-    if let reader { shown = await WorkGitHubLinkController.present(link, reader: reader, sync: sync) }
-    if !shown { _ = await UIApplication.shared.open(url) }
-    if workGitHubLinkOpening == url { workGitHubLinkOpening = nil }
+    defer {
+      departure.cancel()
+      if isWanted() { workGitHubLinkOpening = nil }
+    }
+    if let reader = await workGitHubLinkReader(link, sync: sync),
+       await WorkGitHubLinkController.present(link, reader: reader, sync: sync, isWanted: isWanted) { return }
+    if isWanted() { _ = await UIApplication.shared.open(url) }
   }
   return true
 }
@@ -101,11 +107,17 @@ func workOpenWebLink(_ url: URL) {
 private final class WorkGitHubLinkController: UIHostingController<AnyView> {
   private var departures: AnyCancellable?
 
-  /// False when no controller could take the sheet.
-  static func present(_ link: WorkGitHubLink, reader: WorkGitHubLinkReader, sync: SyncService) async -> Bool {
+  /// False when no controller could take the sheet, or the tap is not wanted any more.
+  static func present(
+    _ link: WorkGitHubLink,
+    reader: WorkGitHubLinkReader,
+    sync: SyncService,
+    isWanted: @MainActor () -> Bool
+  ) async -> Bool {
     // A long-press menu still closes when its action runs, and would take a
     // sheet on it along. Wait for it, for one second at most.
     for _ in 0..<20 {
+      guard isWanted() else { return false }
       if let front = frontMost() {
         let sheet = WorkGitHubLinkController(rootView: AnyView(
           WorkGitHubLinkSheet(link: link, reader: reader)
@@ -177,7 +189,7 @@ private struct WorkGitHubLinkSheet: View {
   private var page: some View {
     switch reader {
     case .account(let repo):
-      PrDirectDetailScreen(repo: repo, number: link.number, initialPull: nil, computerName: nil)
+      PrDirectDetailScreen(repo: repo, number: link.number, initialPull: nil, computerName: nil, initialTab: link.pullRequestTab)
         .toolbar { WorkOpenOnGitHubItem(url: link.url) }
     case .computer where link.kind == .pullRequest || issueIsPullRequest:
       PrDetailView(
@@ -217,7 +229,6 @@ private struct WorkGitHubIssueLinkScreen: View {
   var body: some View {
     if let issue {
       GitHubIssueDetailScreen(repo: repo, initial: issue, store: store, initialIsFresh: true)
-        .task { await store.refreshWriteAccess() }
     } else {
       Group {
         if let failure {

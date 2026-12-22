@@ -282,7 +282,11 @@ export type WorkToolsStateService = ToolHoldActions & {
   clearAgentBrowserActivity(
     args: { laneId: string | null; chatSessionId: string | null; sequence: number },
   ): void;
-  getLaneState(args: WorkToolsGetLaneStateArgs): Promise<WorkToolsLaneState>;
+  /**
+   * `askDesktopNow`: a person's tap acts on the answer, so ask the desktop
+   * even when it did not answer a poll a moment ago.
+   */
+  getLaneState(args: WorkToolsGetLaneStateArgs, options?: { askDesktopNow?: boolean }): Promise<WorkToolsLaneState>;
   readObservationPreview(
     args: WorkToolsReadObservationPreviewArgs,
   ): Promise<WorkToolsObservationPreview | null>;
@@ -731,6 +735,7 @@ export function createWorkToolsStateService(
 
   const readBrowser = async (
     laneId: string,
+    askDesktopNow: boolean,
   ): Promise<{
     browser: WorkToolsBrowserState | null;
     unavailable: WorkToolsLaneState["browserUnavailable"];
@@ -738,7 +743,7 @@ export function createWorkToolsStateService(
   }> => {
     const reader = args.getBrowserStatus;
     if (!reader) return { browser: null, unavailable: "desktop_not_attached", presence: [] };
-    if (Date.now() < browserStatusRetryAtMs) return { browser: null, unavailable: "error", presence: [] };
+    if (!askDesktopNow && Date.now() < browserStatusRetryAtMs) return { browser: null, unavailable: "error", presence: [] };
     let status: BuiltInBrowserRuntimeStatus;
     try {
       status = await reader();
@@ -991,11 +996,11 @@ export function createWorkToolsStateService(
       return { ok: true };
     },
 
-    async getLaneState(input) {
+    async getLaneState(input, options) {
       const laneId = requireLaneId(input?.laneId, "work_tools.getLaneState");
       const active = activeToolByLane.get(laneId) ?? null;
       const [{ browser, unavailable, presence }, appControl, macDesktop] = await Promise.all([
-        readBrowser(laneId),
+        readBrowser(laneId, options?.askDesktopNow === true),
         readAppControl(laneId),
         readMacDesktop(laneId),
       ]);

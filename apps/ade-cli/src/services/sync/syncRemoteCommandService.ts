@@ -389,7 +389,7 @@ import {
 import type { PushPublisherService } from "../push/pushPublisherService";
 import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
-import { openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
+import { DESKTOP_NOT_ANSWERING_MESSAGE, openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
 import type { ComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { ComputerUseArtifactListArgs } from "../../../../desktop/src/shared/types";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
@@ -7052,7 +7052,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       const tabId = requireString(payload.tabId, "workTools.closeBrowserTab requires tabId.");
       const browser = args.builtInBrowserService;
       if (!browser) throw new Error("The browser isn't available on this machine.");
-      const state = await workToolsStateService.getLaneState({ laneId });
+      const state = await workToolsStateService.getLaneState({ laneId }, { askDesktopNow: true });
+      if (state.browserUnavailable === "error") throw new Error(DESKTOP_NOT_ANSWERING_MESSAGE);
       if (!state.browser) {
         throw new Error(`${BRAND.NAME} Desktop isn't showing this project's browser right now, so the tab can't be closed from here.`);
       }

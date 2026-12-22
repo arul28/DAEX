@@ -15,6 +15,7 @@ struct PRsTabView: View, Equatable {
   private struct DirectSelection: Hashable {
     let repo: GitHubDirectRepoRef
     let number: Int
+    var tab: PrDetailTab = .overview
   }
   @State private var directOpened: DirectSelection?
   /// The repository read from GitHub the last time the tab showed.
@@ -566,7 +567,8 @@ struct PRsTabView: View, Equatable {
       repo: selection.repo,
       number: selection.number,
       initialPull: directPrs.loadedPull(selection.repo, number: selection.number),
-      computerName: inputs.directComputerName
+      computerName: inputs.directComputerName,
+      initialTab: selection.tab
     )
   }
 
@@ -1030,9 +1032,9 @@ struct PRsTabView: View, Equatable {
     return remotePrs.machines.first { $0.machineKey == remote.machineKey }?.name ?? "another machine"
   }
 
-  private func openDirectPr(_ repo: GitHubDirectRepoRef, number: Int) {
+  private func openDirectPr(_ repo: GitHubDirectRepoRef, number: Int, tab: PrDetailTab = .overview) {
     duoSelectedPrId = nil
-    directOpened = DirectSelection(repo: repo, number: number)
+    directOpened = DirectSelection(repo: repo, number: number, tab: tab)
     duoSelectionTapToken &+= 1
   }
 
@@ -1428,7 +1430,7 @@ struct PRsTabView: View, Equatable {
       return
     }
     if GitHubDirectRepoRef(owner: route.repoOwner, name: route.repoName)?.key == directRepo.key {
-      openDirectPr(directRepo, number: route.githubPrNumber)
+      openDirectPr(directRepo, number: route.githubPrNumber, tab: initialTab)
     } else if let url = prGitHubUrl(repoOwner: route.repoOwner, repoName: route.repoName, githubPrNumber: route.githubPrNumber) {
       _ = workOpenGitHubLink(url)
     }

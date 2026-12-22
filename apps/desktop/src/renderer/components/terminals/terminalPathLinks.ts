@@ -158,6 +158,9 @@ type LogicalLine = {
   text: string;
   /** Where each terminal row starts in `text`, in order. */
   rows: { y: number; offset: number }[];
+  /** The wrapped line goes on above or below the rows read (`MAX_WRAPPED_ROWS`). */
+  cutAbove: boolean;
+  cutBelow: boolean;
 };
 
 /** The row under the pointer plus the rows it wraps from and onto, as one string. */
@@ -167,15 +170,27 @@ export function readLogicalLine(term: Terminal, lineIndex: number): LogicalLine 
   while (first > 0 && lineIndex - first < MAX_WRAPPED_ROWS && buffer.getLine(first)?.isWrapped) first -= 1;
   const rows: LogicalLine["rows"] = [];
   let text = "";
+  let cutBelow = true;
   for (let y = first; y - lineIndex < MAX_WRAPPED_ROWS; y += 1) {
     const line = buffer.getLine(y);
-    if (!line) break;
+    if (!line) {
+      cutBelow = false;
+      break;
+    }
     const continues = Boolean(buffer.getLine(y + 1)?.isWrapped);
     rows.push({ y, offset: text.length });
     text += line.translateToString(!continues);
-    if (!continues) break;
+    if (!continues) {
+      cutBelow = false;
+      break;
+    }
   }
-  return rows.length ? { text, rows } : null;
+  return rows.length ? { text, rows, cutAbove: Boolean(first > 0 && buffer.getLine(first)?.isWrapped), cutBelow } : null;
+}
+
+/** Text that reaches the end of what was read, where the line goes on: the rest of a link there is unknown. */
+export function isCutText(line: LogicalLine, start: number, end: number): boolean {
+  return (line.cutAbove && start === 0) || (line.cutBelow && end >= line.text.length);
 }
 
 /**
@@ -284,6 +299,7 @@ export function createTerminalPathLinkProvider(term: Terminal, context: Terminal
         return;
       }
       const tokens = scanTerminalPathTokens(line.text).flatMap((token) => {
+        if (isCutText(line, token.start, token.end)) return [];
         const range = linkRangeOnRow(term, line, token.start, token.end, bufferLineNumber);
         return range ? [{ ...token, range }] : [];
       }).slice(0, MAX_PROBED_TOKENS);

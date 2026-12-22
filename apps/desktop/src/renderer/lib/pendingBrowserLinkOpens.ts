@@ -22,30 +22,27 @@ export type PendingBrowserLinkOpen = {
 
 type Held = {
   link: PendingBrowserLinkOpen;
-  id: number;
-  fallback: ReturnType<typeof setTimeout>;
+  fallback: () => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 /** Long enough for the Work pane to switch tools and mount the browser. */
 const FALLBACK_MS = 3_000;
 const HOLD_CAP = 8;
 
-let nextId = 1;
 let holds: Held[] = [];
 
 export function holdBrowserLinkOpen(link: PendingBrowserLinkOpen, fallback: () => void): void {
-  const id = nextId++;
-  const timer = setTimeout(() => {
-    const index = holds.findIndex((held) => held.id === id);
-    if (index < 0) return;
-    holds.splice(index, 1);
-    fallback();
-  }, FALLBACK_MS);
-  holds.push({ link, id, fallback: timer });
-  while (holds.length > HOLD_CAP) {
-    const dropped = holds.shift();
-    if (dropped) clearTimeout(dropped.fallback);
-  }
+  const held: Held = { link, fallback, timer: setTimeout(() => openWithoutPane(held), FALLBACK_MS) };
+  holds.push(held);
+  // Past the cap the oldest link stops waiting. It still opens.
+  if (holds.length > HOLD_CAP) openWithoutPane(holds[0]!);
+}
+
+function openWithoutPane(held: Held): void {
+  clearTimeout(held.timer);
+  holds = holds.filter((other) => other !== held);
+  held.fallback();
 }
 
 /** Take every held link that the pane says it can open. */
@@ -55,7 +52,7 @@ export function takeHeldBrowserLinkOpens(
   const taken: PendingBrowserLinkOpen[] = [];
   holds = holds.filter((held) => {
     if (!canOpen(held.link)) return true;
-    clearTimeout(held.fallback);
+    clearTimeout(held.timer);
     taken.push(held.link);
     return false;
   });

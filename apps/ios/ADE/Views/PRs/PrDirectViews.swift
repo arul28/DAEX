@@ -630,6 +630,8 @@ struct PrDirectDetailScreen: View {
   let number: Int
   let initialPull: GitHubDirectPull?
   let computerName: String?
+  /// The part the person asked for. This page is one scroll, so it opens there.
+  var initialTab: PrDetailTab = .overview
 
   @Environment(\.openURL) private var openURL
   @ObservedObject private var connection = GitHubAccountConnection.shared
@@ -643,9 +645,30 @@ struct PrDirectDetailScreen: View {
   @State private var loading = false
   /// A checks, reviews, comments or files read failed: that section is empty, not current.
   @State private var partial = false
+  @State private var shownInitialTab = false
   @State private var toast: ADEToastMessage?
 
+  private var initialSection: String? {
+    switch initialTab {
+    case .overview: return nil
+    case .files: return "files"
+    case .checks: return "checks"
+    case .activity: return reviews.isEmpty ? "comments" : "reviews"
+    }
+  }
+
   var body: some View {
+    ScrollViewReader { proxy in
+      page
+        .onChange(of: loading) {
+          guard !loading, detail != nil, !shownInitialTab else { return }
+          shownInitialTab = true
+          if let initialSection { proxy.scrollTo(initialSection, anchor: .top) }
+        }
+    }
+  }
+
+  private var page: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
         if let current = detail?.pull ?? initialPull { header(current) }
@@ -718,9 +741,11 @@ struct PrDirectDetailScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
           }
+          .id("files")
         }
         if let checks, !(checks.runs.isEmpty && checks.statuses.isEmpty) {
           section("Checks") { checksList(checks) }
+            .id("checks")
         }
         if !reviews.isEmpty {
           section("Reviews") {
@@ -728,6 +753,7 @@ struct PrDirectDetailScreen: View {
               entry(author: review.author, meta: prDirectReviewState(review.state), text: review.body, when: review.submittedAt)
             }
           }
+          .id("reviews")
         }
         if !comments.isEmpty {
           section("Comments") {
@@ -740,6 +766,7 @@ struct PrDirectDetailScreen: View {
               )
             }
           }
+          .id("comments")
         }
         if partial {
           Text("Some parts of this PR did not load. Pull down to try again.")

@@ -368,11 +368,22 @@ final class GitHubIssuesPaneStore: ObservableObject {
     }
   }
 
+  /// The computer `canWrite` is about: its GitHub sign-in does the edits.
+  private var writeAccessMachineKey: String?
+
   func refreshWriteAccess() async {
     guard let repo else { return }
-    if let access = try? await sync.fetchGitHubIssueWriteAccess(repo) {
+    let machineKey = sync.focusedMachineKey
+    if machineKey != writeAccessMachineKey { canWrite = nil }
+    if let access = try? await sync.fetchGitHubIssueWriteAccess(repo), sync.focusedMachineKey == machineKey {
       canWrite = access.writeSource != nil
+      writeAccessMachineKey = machineKey
     }
+  }
+
+  /// For an open issue: asks when the answer is not there, or is another computer's.
+  func ensureWriteAccess() async {
+    if canWrite == nil || sync.focusedMachineKey != writeAccessMachineKey { await refreshWriteAccess() }
   }
 
   /// Keep the list in step with an issue the detail screen changed.

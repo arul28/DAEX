@@ -79,11 +79,15 @@ export async function openPullRequest(
   fallback: () => void,
 ): Promise<void> {
   const { scope } = context;
+  const hostAtClick = visitingPrHostOnScreen();
   const [pr] = await findListedPrs(target, { pin: scope.pin, projectRoot: scope.rootPath }).catch((error: unknown) => {
     // The PR still opens (GitHub, or the caller's route); note why it skipped ADE.
     console.warn("[chips] PR lookup failed; opening the link directly", error);
     return [];
   });
+  // The person went to another chat in Work while the lookup ran: the PR must
+  // not take them away from it.
+  if (hostAtClick && visitingPrHostOnScreen() !== hostAtClick) return;
   if (!pr) {
     if (scope.sessionId && canHostVisitingPr(scope.sessionId)) {
       if (await openPrFromElsewhere(scope.sessionId, target, scope)) return;

@@ -21,6 +21,8 @@ import {
   type McpAppToolResult,
 } from "../../../shared/mcpApp";
 import type { AdeCardPayload } from "../../../shared/adeCard";
+import { looksLikeAdeDeeplink } from "../../../shared/deeplinks";
+import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { Banner } from "../ui/notice";
@@ -220,6 +222,7 @@ function useMcpAppGrants(
 type AppRequestContext = {
   app: McpAppDocument;
   frame: HTMLIFrameElement | null;
+  pin: RuntimePin;
   openLink: ChatLinkOpener;
   post: (message: Record<string, unknown>) => void;
   hostContext: () => Record<string, unknown>;
@@ -265,7 +268,10 @@ function answerAppRequest(message: Extract<McpAppFrameMessage, { kind: "request"
         refuse("An app opens a link only in answer to a click or a key press.");
         return;
       }
-      ctx.openLink(url);
+      // The person clicked in the app's page and did not see this address, so
+      // a DAEX link stays a web page: it does not act in DAEX.
+      if (looksLikeAdeDeeplink(url)) openUrlInAdeBrowser(url, { runtimePin: ctx.pin });
+      else ctx.openLink(url);
       post({ id, result: {} });
       return;
     }
@@ -576,6 +582,7 @@ export function McpAppCard({ card }: { card: AdeCardPayload }) {
       answerAppRequest(message, {
         app: current,
         frame: frameRef.current,
+        pin,
         openLink,
         post,
         hostContext,
@@ -588,7 +595,7 @@ export function McpAppCard({ card }: { card: AdeCardPayload }) {
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [src, cacheKey, heightKey, openLink, post, replyToComposer, hostContext, forward]);
+  }, [src, cacheKey, heightKey, pin, openLink, post, replyToComposer, hostContext, forward]);
 
   // Before the frame comes down, tell the page. Best effort: nothing waits on it.
   useEffect(() => {

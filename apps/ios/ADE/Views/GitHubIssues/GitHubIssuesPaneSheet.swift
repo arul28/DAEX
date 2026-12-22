@@ -288,6 +288,12 @@ struct GitHubIssueDetailScreen: View {
     _issue = State(initialValue: initial)
   }
 
+  /// What a write-access answer depends on: the phone can move to another computer while this is open.
+  private struct WriteAccessInputs: Equatable {
+    let machineKey: String?
+    let connected: Bool
+  }
+
   private var canWrite: Bool? { store.canWrite }
   private var writable: Bool { canWrite == true }
   private func onChange(_ updated: GitHubIssueRow) { store.replace(updated) }
@@ -351,6 +357,10 @@ struct GitHubIssueDetailScreen: View {
       }
     }
     .task(id: issue.number) { await load(readsIssue: !initialIsFresh) }
+    .task(id: WriteAccessInputs(
+      machineKey: syncService.focusedMachineKey,
+      connected: syncService.connectionState == .connected
+    )) { await store.ensureWriteAccess() }
   }
 
   @ToolbarContentBuilder

@@ -57,17 +57,21 @@ export function useTerminalLinkOpener({ sessionId, runtimePin, readLaneId }: {
       return;
     }
     void (async () => {
+      const host = visitingPrHostOnScreen();
+      // A session without a pin runs on the tab's own machine.
+      const atClick = appStore.getState();
+      const binding = runtimePin ?? atClick.projectBinding ?? null;
       const laneId = chat.sessionId ? null : await readLaneId();
-      const state = appStore.getState();
-      const binding = runtimePin ?? state.projectBinding ?? null;
+      // The person chose another session while the lane was read.
+      if (host && visitingPrHostOnScreen() !== host) return;
       const scope: PullRequestOpenScope = chat.sessionId ? chat : {
-        sessionId: visitingPrHostOnScreen() ?? sessionId,
+        sessionId: host ?? sessionId,
         laneId,
         pin: runtimePin,
         binding,
         rootPath: binding?.rootPath ?? null,
       };
-      await openPullRequest(pull, { scope, ...readMachineRowsForPin(state, scope.binding) }, openPage);
+      await openPullRequest(pull, { scope, ...readMachineRowsForPin(appStore.getState(), scope.binding) }, openPage);
     })();
   });
 }

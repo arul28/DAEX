@@ -10867,7 +10867,12 @@ function AgentChatMessageListMain({
       if (
         !stickToBottomRef.current
         && (!anchor || movedByAPixel(anchor.offset - anchor.viewTop, target.scrollTop))
-      ) armScrollSettle();
+      ) {
+        // An anchor from before the jump would undo it on the next reflow. A
+        // correction the list made itself wrote this scrollTop on its anchor.
+        if (anchor && movedByAPixel(anchor.scrollTop, target.scrollTop)) readerAnchorRef.current = null;
+        armScrollSettle();
+      }
       return;
     }
     programmaticScrollTargetRef.current = null;

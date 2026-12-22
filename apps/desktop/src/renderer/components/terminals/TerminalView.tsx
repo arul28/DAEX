@@ -38,6 +38,7 @@ import { TerminalPathLinkBridge, type TerminalPathLinkHandle } from "./terminalP
 import {
   linkRangeOnRow,
   createTerminalPathLinkProvider,
+  isCutText,
   readLogicalLine,
   readOsc7Cwd,
   type TerminalPathLinkContext,
@@ -424,7 +425,7 @@ function createTerminalLinkProvider(term: Terminal, context: TerminalPathLinkCon
       let match: RegExpExecArray | null;
       while ((match = TERMINAL_LINK_PATTERN.exec(line.text))) {
         const text = cleanTerminalLinkText(match[0]);
-        if (!text.length) continue;
+        if (!text.length || isCutText(line, match.index, match.index + match[0].length)) continue;
         const range = linkRangeOnRow(term, line, match.index, match.index + text.length, bufferLineNumber);
         if (!range) continue;
         links.push({
