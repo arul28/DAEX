@@ -5609,11 +5609,16 @@ final class SyncService: ObservableObject {
   /// Every side chat id this phone has seen. A side chat is never a Work row,
   /// even after its main chat's pointer is gone from every cache.
   var knownSideChatSessionIds: Set<String> = []
-  /// Every CTO or scout chat this phone has seen: each has its own page and is
-  /// never a Work row, a Hub row or a widget agent. Its synced row does not say
-  /// so and summaries last only as long as the app runs, so the ids are saved: a
+  /// Every CTO or scout chat this phone knows: each has its own page and is
+  /// never a Work row, a Hub row or a widget agent. The account's list of scouts
+  /// names the chat of each, seen here before or not.
+  var knownIdentitySessionIds: Set<String> {
+    seenIdentitySessionIds.union(BotsStore.shared.bots.compactMap { $0.status?.sessionId })
+  }
+  /// The ones a chat summary named. A synced row does not say what it is and
+  /// summaries last only as long as the app runs, so the ids are saved: a
   /// launch, a project switch or a sleeping computer must hide it too.
-  private(set) var knownIdentitySessionIds =
+  private var seenIdentitySessionIds =
     Set(UserDefaults.standard.stringArray(forKey: SyncService.knownIdentitySessionIdsDefaultsKey) ?? [])
   static let knownIdentitySessionIdsDefaultsKey = "ade.sync.knownIdentitySessionIds"
   /// What this phone heard live of each main chat's side chat while it runs
@@ -5732,7 +5737,10 @@ final class SyncService: ObservableObject {
   @Published private(set) var cursorCloudConnectionStatus: CursorCloudConnectionStatus?
   @Published var requestedWorkLaneNavigation: WorkLaneNavigationRequest?
   @Published var requestedWorkSessionNavigation: WorkSessionNavigationRequest? {
-    didSet { armWorkSessionNavigationWatchdog() }
+    didSet {
+      openScoutPageInsteadOfWork()
+      armWorkSessionNavigationWatchdog()
+    }
   }
   /// A short line the Hub shows once: why a tap landed on the Hub instead of
   /// where it pointed. The Hub consumes it and sets it back to nil.
@@ -7035,6 +7043,18 @@ final class SyncService: ObservableObject {
   /// A pane is up over the Hub. A Hub notice waits until it closes.
   var hubIsCoveredBySheet: Bool {
     linearPanePresented || cursorCloudPanePresented || githubIssuesPanePresented || cloudPanePresented
+  }
+
+  /// A request for a scout's own chat (a link, an Activity row) opens the
+  /// scout's page: Work never shows that chat.
+  private func openScoutPageInsteadOfWork() {
+    guard let request = requestedWorkSessionNavigation,
+          let scout = BotsStore.shared.bots.first(where: { $0.status?.sessionId == request.sessionId }) else { return }
+    requestedWorkSessionNavigation = nil
+    BotsStore.shared.requestOpen(botId: scout.id)
+    if request.attentionItemId != nil {
+      Task { await AccountService.shared.acknowledgeAttentionNavigation(request.attentionItemId) }
+    }
   }
 
   /// Starts (or stops) the timer for the current session request. Only an
@@ -13952,7 +13972,7 @@ final class SyncService: ObservableObject {
     UserDefaults.standard.removeObject(forKey: Self.cloudMachineFleetKeysDefaultsKey)
     // After the clear: its didSet records the keys it removed.
     UserDefaults.standard.removeObject(forKey: Self.seenCloudFleetKeysDefaultsKey)
-    knownIdentitySessionIds = []
+    seenIdentitySessionIds = []
     UserDefaults.standard.removeObject(forKey: Self.knownIdentitySessionIdsDefaultsKey)
     // Per-project view state, archive marks, pinned lanes and the plan seen.
     for key in ["ade.work.viewStateByScope.v1", "ade.work.newSessionModeByProject.v1"] {
@@ -33096,8 +33116,8 @@ extension SyncService {
 
   private func noteIdentityChat(_ summary: AgentChatSessionSummary) {
     guard Self.isIdentityChatSummaryValue(summary),
-          knownIdentitySessionIds.insert(summary.sessionId).inserted else { return }
-    UserDefaults.standard.set(knownIdentitySessionIds.sorted(), forKey: Self.knownIdentitySessionIdsDefaultsKey)
+          seenIdentitySessionIds.insert(summary.sessionId).inserted else { return }
+    UserDefaults.standard.set(seenIdentitySessionIds.sorted(), forKey: Self.knownIdentitySessionIdsDefaultsKey)
   }
 
   func cacheChatSummary(_ summary: AgentChatSessionSummary) {

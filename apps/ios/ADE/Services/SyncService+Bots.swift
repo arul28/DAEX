@@ -1917,9 +1917,13 @@ final class BotsStore: ObservableObject {
   /// The scout that link named, for the Scouts list to open once it shows.
   @Published private(set) var pendingScoutId: String?
 
-  func requestOpen(botId: String?, target: OpenTarget) {
+  /// Without a `target` the page opens on the Scouts tab, or on the Hub's
+  /// Scouts list with no project open.
+  func requestOpen(botId: String?, target: OpenTarget? = nil) {
+    let hasOpenProject = SyncService.shared?.activeProjectId != nil
+      || SyncService.shared?.isAccountProjectScope == true
     pendingScoutId = botId.flatMap { BotRegistry.isBotId($0) ? $0 : nil }
-    openRequest = OpenRequest(target: target)
+    openRequest = OpenRequest(target: target ?? (hasOpenProject ? .projectTab : .hub))
   }
 
   /// The scout a link named, once: nil when it is unknown or deleted (the

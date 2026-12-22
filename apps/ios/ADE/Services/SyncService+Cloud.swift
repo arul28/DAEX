@@ -2122,7 +2122,9 @@ extension SyncService {
         repoOriginUrl: origin
       )
     }
-    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+    // A saved chat does not say it is the CTO's or a scout's.
+    let scoutChatIds = knownIdentitySessionIds
+    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) {
       guard let origin = row.projectKey.flatMap({ nonEmptyTrimmed($0) })?.lowercased() else { continue }
       var entry = project(for: origin, projectId: nonEmptyTrimmed(row.projectId), root: nonEmptyTrimmed(row.projectRoot))
       let laneId = nonEmptyTrimmed(row.laneId) ?? "saved-chats"

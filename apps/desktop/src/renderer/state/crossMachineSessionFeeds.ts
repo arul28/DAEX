@@ -100,9 +100,8 @@ const MAX_SESSION_READS_PER_WINDOW = 6;
  *
  * A chat is never added from a single read. `session.get` answers for any
  * chat by id, including the ones `session.list` hides from Work (a scout's
- * own chat, a side chat), and its row carries nothing that tells them apart
- * on any brain version. The machine's list decides whether a new chat is a
- * Work row.
+ * own chat, a side chat), and an older brain's row does not say which it is.
+ * The machine's list decides whether a new chat is a Work row.
  */
 function patchSessions(
   current: readonly TerminalSessionSummary[],
@@ -118,9 +117,11 @@ function patchSessions(
   const droppedIds: string[] = [];
   for (const [sessionId, session] of read) {
     const hidden = session != null && isHiddenFromWork(session);
-    const keep = session && !session.archivedAt && !hidden ? session : null;
-    // A terminal the CTO or a scout opened is no row, but its open tab stays.
-    if (!session || session.archivedAt || (hidden && isChatToolType(session.toolType))) droppedIds.push(sessionId);
+    // A terminal the CTO or a scout opened is never added; one held here for
+    // its open tab is kept fresh (it is no sidebar row, `buildWorkNesting`).
+    if (hidden && !isChatToolType(session.toolType) && !session.archivedAt && !currentIds.has(sessionId)) continue;
+    const keep = session && !session.archivedAt && !(hidden && isChatToolType(session.toolType)) ? session : null;
+    if (!keep) droppedIds.push(sessionId);
     if (keep && !currentIds.has(sessionId) && isChatToolType(keep.toolType)) {
       unlistedChats.push(keep);
       continue;

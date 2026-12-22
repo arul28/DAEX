@@ -1963,6 +1963,7 @@ function AppNavigationBridge() {
       const scoutId = (await scoutsByChatId()).get(sessionId);
       if (isAbandoned()) return true;
       if (scoutId) {
+        dismissToast(`saved-chat-open-failed:${sessionId}`);
         navigate(scoutRoute(scoutId));
         return true;
       }

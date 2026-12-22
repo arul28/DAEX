@@ -1141,6 +1141,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const isWorkRoute = active && (location.pathname === "/work" || location.pathname.startsWith("/work/"));
   // Read by a request that answers later (`hiddenChatRedirect`).
   const shownRef = useRef(active);
+  const timesShownRef = useRef(0);
+  if (active && !shownRef.current) timesShownRef.current += 1;
   shownRef.current = active;
   const locationRef = useRef(location);
   locationRef.current = location;
@@ -2480,6 +2482,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hiddenChatRedirect = useCallback((sessionId: string) => {
     const stateKey = projectStateKeyRef.current;
     const askedWhileShown = shownRef.current;
+    const shownBefore = timesShownRef.current;
     const before = stateKey ? appStore.getState().workViewByProject[stateKey] : undefined;
     return (chat: HiddenChatMarker, foreignPin: OpenProjectBinding | null): void => {
       if (!stateKey) return;
@@ -2499,8 +2502,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           selectedItemId: putBack(prev.selectedItemId, before?.selectedItemId),
         };
       });
+      // Asked from another page and answered before Work came up: Work is where
+      // the person is going. Once it has been up, being off it means they left.
       const stillHere = shownRef.current
-        || (!askedWhileShown && selectActiveProjectStateKey(rootAppStoreApi.getState()) === stateKey);
+        || (!askedWhileShown && timesShownRef.current === shownBefore
+          && selectActiveProjectStateKey(rootAppStoreApi.getState()) === stateKey);
       if (!asked || !stillHere) return;
       if (chat.sideChatParentSessionId) {
         focusWorkSession(chat.sideChatParentSessionId, null, foreignPin);
