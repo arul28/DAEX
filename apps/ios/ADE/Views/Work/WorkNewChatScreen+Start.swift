@@ -36,6 +36,11 @@ extension WorkNewChatScreen {
       errorMessage = "Add this project to your account to use \(Brand.cloudName)."
       return false
     }
+    // A folder on one computer has no address DAEX Cloud can copy.
+    guard let origin = project.canonicalCloudOrigin else {
+      errorMessage = workNewChatLocalProjectCloudRefusal
+      return false
+    }
     // The first message on a DAEX Free Model asks about its ads first; a no sends it on OpenCode Zen's.
     guard await askCloudFreeModelsIfNeeded() else { return false }
     // A no to the ads moved the model: the Mac's refusal reads the one that sends.
@@ -71,7 +76,7 @@ extension WorkNewChatScreen {
     // they went meanwhile.
     let launchId = await cloudLaunches.start(
       accountProjectId: project.id,
-      origin: project.canonicalCloudOrigin ?? "\(project.host)/\(project.owner)/\(project.name)",
+      origin: origin,
       prompt: opener,
       provider: entry.provider,
       modelId: modelId,
@@ -121,6 +126,7 @@ extension WorkNewChatScreen {
     let opener = workChatOutgoingText(openingMessage, attachmentCount: files.count)
     guard !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) else { return false }
     guard !opener.isEmpty && !modelId.isEmpty else { return false }
+    guard startPlaceIsReady else { return false }
     guard await settleStartMode() else { return false }
     let routedRepo: WorkRemoteMachineRepo?
     let wakeLane: LaneSummary?
@@ -265,6 +271,11 @@ extension WorkNewChatScreen {
   /// other (woken first when it sleeps). Any other pick is its machine.
   func routeCloudPick(opener: String, rawText: String, files: [WorkChatInputAttachment]) async -> StartRoute {
     guard isCloudSelected else { return .machine(repo: selectedRemoteRepo, wakeLane: nil) }
+    if let refusal = projectCloudRefusal {
+      ADEHaptics.error()
+      errorMessage = refusal
+      return .done(false)
+    }
     // The account's start sends the issues with the message, in the
     // desktop's shape; one that can't be built stays in the text.
     let issues = launchIssues.compactMap(\.contextAttachment)

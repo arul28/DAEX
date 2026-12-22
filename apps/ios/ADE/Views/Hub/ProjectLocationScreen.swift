@@ -215,6 +215,13 @@ struct ProjectLocationScreen: View {
         }
       }
 
+      if !project.supportsCrossMachineCopy {
+        Text("This project is only on \(computers.first?.machine?.displayName ?? "its original computer"). Publish or sync it from there first. Then you can put a copy on another computer.")
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
       if !computers.isEmpty {
         HStack(alignment: .top, spacing: 8) {
           Image(systemName: "folder")
@@ -341,6 +348,7 @@ struct ProjectLocationScreen: View {
 
   /// Online account computers with no folder of the project.
   private func spareComputers(_ project: AccountProject) -> [AccountMachine] {
+    guard project.supportsCrossMachineCopy else { return [] }
     let holders = Set(project.copies.map(\.machineKey))
     return account.machines
       .filter { isAccountComputer($0) && !settingsMachineIsCloud($0, syncService: syncService) && !holders.contains($0.machineKey) }

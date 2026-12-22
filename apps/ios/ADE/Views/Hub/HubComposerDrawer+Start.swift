@@ -1,8 +1,31 @@
+import CryptoKit
 import SwiftUI
 
 // How the Hub's composer starts what Send asks for, as Work's new chat does
 // (`WorkNewChatScreen+Start.swift`): through DAEX Cloud's account, by the
 // machine itself, step by step on this phone, or offline in one go.
+
+/// One id for every try at the project a first message makes, so a retry
+/// after a lost answer gets the project the first try made. Another message
+/// gets another id, and so does another account. It lives here because each
+/// pose builds the composer again. It keeps a fingerprint of the message, not
+/// its text.
+@MainActor
+enum HubNewProjectRequest {
+  private static var pending: (accountUserId: String?, fingerprint: String, id: String)?
+
+  static func id(forPrompt prompt: String) -> String {
+    let accountUserId = AccountProjectStore.shared.activeUserId
+    let message = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fingerprint = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+    if let pending, pending.accountUserId == accountUserId, pending.fingerprint == fingerprint { return pending.id }
+    let id = UUID().uuidString
+    pending = (accountUserId, fingerprint, id)
+    return id
+  }
+
+  static func clearAll() { pending = nil }
+}
 
 extension HubInlineComposer {
   /// Where a Hub start goes once DAEX Cloud's pick is read.
@@ -16,12 +39,10 @@ extension HubInlineComposer {
   }
 
   @MainActor
-  func submit(
-    opener rawOpener: String,
-    attachments inputAttachments: [WorkChatInputAttachment],
-    issues: [WorkLaunchIssue]
-  ) async -> Bool {
-    let files = workChatInputReadyAttachments(inputAttachments)
+  func submit(_ submission: HubComposerLiveSelection.Submission) async -> Bool {
+    let rawOpener = submission.text
+    let issues = submission.issues
+    let files = workChatInputReadyAttachments(submission.attachments)
     let rawText = rawOpener.trimmingCharacters(in: .whitespacesAndNewlines)
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
@@ -34,7 +55,7 @@ extension HubInlineComposer {
       return false
     }
     var cloudLane: (lane: RemoteRosterLane, repo: WorkRemoteMachineRepo?, wake: (@MainActor () async -> CloudLaneChatRoute)?)?
-    switch await routeCloudPick(opener: opener, rawText: rawText, files: files, issues: issues) {
+    switch await routeCloudPick(submission: submission, opener: opener, rawText: rawText, files: files) {
     case .done(let started): return started
     case .picked: break
     case .cloudLane(let lane, let repo, let wake): cloudLane = (lane, repo, wake)
@@ -201,19 +222,22 @@ extension HubInlineComposer {
   /// other machine, woken first when it sleeps (as on Work's new chat).
   @MainActor
   func routeCloudPick(
+    submission: HubComposerLiveSelection.Submission,
     opener: String,
     rawText: String,
-    files: [WorkChatInputAttachment],
-    issues: [WorkLaunchIssue]
+    files: [WorkChatInputAttachment]
   ) async -> StartRoute {
     guard pickedAccountCloud else { return .picked }
     guard !isAutoCreateLane,
           let lane = lanesForPickedProject.first(where: { $0.id == selectedLaneId }),
           let cloudProject = accountCloudProject else {
-      return .done(await submitOnCloud(opener: opener, rawText: rawText, attachments: files, issues: issues))
+      return .done(await submitOnCloud(submission: submission, opener: opener, rawText: rawText, attachments: files))
     }
-    let origin = cloudProject.canonicalCloudOrigin
-      ?? "\(cloudProject.host)/\(cloudProject.owner)/\(cloudProject.name)".lowercased()
+    guard let origin = cloudProject.canonicalCloudOrigin else {
+      ADEHaptics.error()
+      errorMessage = workNewChatLocalProjectCloudRefusal
+      return .done(false)
+    }
     switch syncService.routeNewChatToCloudLaneWithoutWake(fleetKey: nil, laneId: lane.id, laneName: lane.displayName, origin: origin) {
     case nil:
       let syncService = syncService
@@ -223,7 +247,7 @@ extension HubInlineComposer {
     case .computer(let repo):
       return .cloudLane(lane, repo: repo, wake: nil)
     case .noComputer:
-      return .done(await submitOnCloud(opener: opener, rawText: rawText, attachments: files, issues: issues))
+      return .done(await submitOnCloud(submission: submission, opener: opener, rawText: rawText, attachments: files))
     case .refused(let sentence):
       ADEHaptics.error()
       errorMessage = sentence
@@ -310,7 +334,7 @@ extension HubInlineComposer {
   /// a private one here, named from the message, after every refusal that
   /// could stop the start. Nil (with the error set) when it was not made.
   @MainActor
-  private func cloudStartProject(prompt: String) async -> AccountProject? {
+  private func cloudStartProject(prompt: String, requestId: String?) async -> AccountProject? {
     guard startsNewProject else {
       if accountCloudProject == nil { errorMessage = "Pick a project first." }
       return accountCloudProject
@@ -319,13 +343,22 @@ extension HubInlineComposer {
     // The new project reaches the list before this returns: keep the pick.
     holdsDestination = true
     do {
-      let project = try await accountProjects.createHosted(name: hubProjectName(fromPrompt: prompt))
+      let project = try await accountProjects.createHosted(
+        name: hubProjectName(fromPrompt: prompt),
+        requestId: requestId ?? HubNewProjectRequest.id(forPrompt: prompt)
+      )
+      // Stays picked if the launch fails later: the next send runs in it.
       pickedProjectId = project.id
       return project
     } catch {
       ADEHaptics.error()
       let change = error as? AccountProjectsClient.ChangeError
+      // The id names a project that was removed since: the next send makes a new one.
+      if change?.status == 404 { HubNewProjectRequest.clearAll() }
       errorMessage = change?.message ?? SyncUserFacingError.message(for: error)
+      // The account must connect GitHub or add a card first: the server's
+      // sentence shows with the control that connects GitHub.
+      if change?.code == "verification_required" { errorIsGitHubHold = true }
       // The answer was lost: the project may exist. The fresh list then moves
       // the destination to it, so the next send does not make a second one.
       holdsDestination = false
@@ -339,11 +372,12 @@ extension HubInlineComposer {
   /// tab opens on the launch's page as soon as the launch has its id.
   @MainActor
   func submitOnCloud(
+    submission: HubComposerLiveSelection.Submission,
     opener: String,
     rawText: String,
-    attachments: [WorkChatInputAttachment],
-    issues: [WorkLaunchIssue]
+    attachments: [WorkChatInputAttachment]
   ) async -> Bool {
+    let issues = submission.issues
     errorIsGitHubHold = false
     // A Mac always uses credits, and so does a bigger size picked for a new
     // lane; otherwise the server picks the size and refuses one that needs credits itself.
@@ -361,7 +395,7 @@ extension HubInlineComposer {
     let modelName = cloudLaunches.catalog?.providers.first { $0.provider == provider }?.models.first { $0.id == modelId }?.displayName ?? modelId
     // An open question is kept with its message for the next layout (a pose
     // change), which asks again; only this layout's answer clears it.
-    let live = HubComposerLiveSelection.shared
+    let live = liveSelection
     let question = HubComposerLiveSelection.FreeModelsQuestion(
       owner: layoutId, text: rawText, attachments: attachments, issues: issues
     )
@@ -378,6 +412,8 @@ extension HubInlineComposer {
     )
     if live.freeModelsQuestion?.owner == question.owner { live.freeModelsQuestion = nil }
     busy = false
+    // The person signed out, or the next layout asks this again: nothing starts here.
+    guard live.submission(submission.id) != nil else { return false }
     switch answer {
     case .send: break
     case .sendOn(let zen):
@@ -428,8 +464,15 @@ extension HubInlineComposer {
     busy = true
     errorMessage = nil
     errorIsGitHubHold = false
-    guard let project = await cloudStartProject(prompt: rawText) else {
+    guard let project = await cloudStartProject(prompt: rawText, requestId: submission.hostedRequestId),
+          live.submission(submission.id) != nil else {
       busy = false
+      return false
+    }
+    guard let origin = project.canonicalCloudOrigin else {
+      busy = false
+      ADEHaptics.error()
+      errorMessage = workNewChatLocalProjectCloudRefusal
       return false
     }
     // The issues go with the message in the desktop's shape; one that can't
@@ -437,7 +480,7 @@ extension HubInlineComposer {
     let issueAttachments = issues.compactMap(\.contextAttachment)
     let launchId = await cloudLaunches.start(
       accountProjectId: project.id,
-      origin: project.canonicalCloudOrigin ?? "\(project.host)/\(project.owner)/\(project.name)",
+      origin: origin,
       prompt: workLaunchChatOpener(opener, issues: issues.filter { $0.contextAttachment == nil }),
       provider: entry.provider,
       modelId: modelId,
@@ -461,6 +504,8 @@ extension HubInlineComposer {
       shownFiles: workCloudLaunchShownFiles(attachments),
       using: syncService,
       onCreated: { launchId in
+        // The launch holds the message and its files from here on.
+        live.accept(submission.id)
         // The launch's page opens at once, in the project's Work tab: the
         // start can take a minute, and the page shows it, then the chat. A
         // start that fails says so there, with Retry.
@@ -470,6 +515,7 @@ extension HubInlineComposer {
     )
     busy = false
     if cloudLaunches.entries.first(where: { $0.launchId == launchId })?.startError == nil {
+      HubNewProjectRequest.clearAll()
       ADEHaptics.success()
     } else {
       ADEHaptics.error()

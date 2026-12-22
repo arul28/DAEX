@@ -313,6 +313,143 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertNil(startOnDefault(onlyOffline))
   }
 
+  // MARK: - Account server
+
+  /// The retry id stops a second hosted project after a lost answer, and the
+  /// publish codes pick the phone's next step.
+  func testCreateAndPublishMatchTheServerContract() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AccountProjectsStub.self]
+    let client = AccountProjectsClient(session: URLSession(configuration: config))
+    let base = try XCTUnwrap(URL(string: "https://account.test"))
+    func sent(status: Int, _ answer: String, _ call: () async throws -> Void) async throws -> (fields: NSDictionary, error: AccountProjectsClient.ChangeError?) {
+      AccountProjectsStub.answer = (status, Data(answer.utf8))
+      var refusal: AccountProjectsClient.ChangeError?
+      do { try await call() } catch { refusal = try XCTUnwrap(error as? AccountProjectsClient.ChangeError) }
+      return (try XCTUnwrap(JSONSerialization.jsonObject(with: AccountProjectsStub.body) as? NSDictionary), refusal)
+    }
+
+    let made = #"{"project":{"id":"ap_1","repoKey":"repo:daex/p/x","name":"App","host":"daex","addedAt":1},"cursor":1}"#
+    for requestId in ["try-1", nil] {
+      let create = try await sent(status: 201, made) {
+        _ = try await client.createHosted(baseURL: base, token: "t", name: "App", requestId: requestId) { nil }
+      }
+      var expected: [String: Any] = ["name": "App", "initialSeed": true]
+      expected["requestId"] = requestId
+      XCTAssertEqual(create.fields, expected as NSDictionary)
+      XCTAssertNil(create.error)
+    }
+
+    for (code, status, existing) in [
+      ("repo_name_taken", 409, false), ("destination_not_empty", 409, true), ("public_publish_requires_desktop", 422, false),
+    ] {
+      let publish = try await sent(status: status, #"{"error":{"code":"\#(code)","message":"No."}}"#) {
+        _ = try await client.publishDirect(baseURL: base, token: "t", projectId: projectId("a"), owner: "octo", name: "app",
+                                           description: nil, isPrivate: true, existingEmptyRepo: existing) { nil }
+      }
+      var expected: [String: Any] = ["name": "app", "owner": "octo", "isPrivate": true]
+      if existing { expected["existingEmptyRepo"] = true }
+      XCTAssertEqual(publish.fields, expected as NSDictionary)
+      XCTAssertEqual(publish.error?.code, code)
+      XCTAssertEqual(publish.error?.unconfirmed, false)
+    }
+  }
+
+  /// A refusal keeps the server's words, code and links; only a refused
+  /// sign-in asks the person to sign in again.
+  func testARefusalKeepsTheServersAnswer() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AccountProjectsStub.self]
+    let client = AccountProjectsClient(session: URLSession(configuration: config))
+    let base = try XCTUnwrap(URL(string: "https://account.test"))
+    let cases: [(status: Int, answer: String, code: String?, message: String?)] = [
+      (403, #"{"error":{"code":"verification_required","message":"Connect GitHub or add a card."}}"#,
+       "verification_required", "Connect GitHub or add a card."),
+      (403, #"{"error":"This computer was signed out.","code":"machine_signed_out"}"#, "machine_signed_out", "This computer was signed out."),
+      (401, #"{"error":{"code":"unauthorized","message":"No."}}"#, "unauthorized", nil),
+      (403, "<html>", nil, nil),
+    ]
+    for item in cases {
+      AccountProjectsStub.answer = (item.status, Data(item.answer.utf8))
+      do {
+        _ = try await client.remove(baseURL: base, token: "t", projectId: projectId("a"))
+        XCTFail("\(item.status) was accepted")
+      } catch let error as AccountProjectsClient.ChangeError {
+        XCTAssertEqual(error.code, item.code)
+        if let message = item.message { XCTAssertEqual(error.message, message) }
+        XCTAssertEqual(error.message.contains("again, then try again"), item.status == 401, item.answer)
+      }
+    }
+  }
+
+  // MARK: - Upgrade
+
+  /// A list saved before the projects DAEX hosts still shows offline, and its
+  /// cursor goes so the next read gets the whole list.
+  func testAnOlderCacheShowsOfflineAndReadsTheWholeListNext() throws {
+    func cache(version: Int) -> Data {
+      Data("""
+      {"version":\(version),"userId":"user_1","fetchedAt":1,"display":{},"state":{"cursor":7,"rows":{"\(projectId("a"))":
+      {"id":"\(projectId("a"))","host":"github.com","repoKey":"repo:github.com/owner/ade","owner":"owner","name":"ade","addedAt":1,"aliases":[],"copies":[]}}}}
+      """.utf8)
+    }
+    let old = try XCTUnwrap(AccountProjectStore.decodeCache(cache(version: 1), userId: "user_1"))
+    XCTAssertEqual(old.state.liveProjects.map(\.name), ["ade"])
+    XCTAssertEqual(old.state.liveProjects.first?.storageKind, "github")
+    XCTAssertNil(old.state.cursor)
+    XCTAssertEqual(AccountProjectStore.decodeCache(cache(version: 2), userId: "user_1")?.state.cursor, 7)
+    XCTAssertNil(AccountProjectStore.decodeCache(cache(version: 1), userId: "user_2"))
+    XCTAssertNil(AccountProjectStore.decodeCache(cache(version: 3), userId: "user_1"))
+  }
+
+  // MARK: - What may reach GitHub
+
+  /// A private address must never be asked of GitHub as `owner/name`, and a
+  /// real GitHub user named `p` still works.
+  func testOnlyAGitHubAddressNamesAGitHubRepository() {
+    let slug = "k3jd92ksla0x1mfpq7rt5uvw"
+    let cases: [(origin: String?, repo: String?)] = [
+      ("github.com/p/site", "p/site"),
+      ("repo:github.com/Octo/App", "Octo/App"),
+      ("https://github.com/octo/app.git", "octo/app"),
+      ("https://token@github.com/octo/app/", "octo/app"),
+      ("git@github.com:octo/app.git", "octo/app"),
+      ("ssh://git@github.com:22/octo/app.git", "octo/app"),
+      ("git.ade-app.dev/p/\(slug)", nil),
+      ("https://git-dev.ade-app.dev/p/\(slug).git", nil),
+      ("https://github.com.evil.example/octo/app", nil),
+      ("https://evil.example/github.com/octo/app", nil),
+      ("https://evil.example/x@github.com/octo/app", nil),
+      ("gitlab.com/octo/app", nil),
+      ("github.com/octo", nil),
+      (nil, nil),
+    ]
+    for item in cases {
+      XCTAssertEqual(gitHubRepo(fromOrigin: item.origin)?.fullName, item.repo, item.origin ?? "none")
+    }
+    var hosted = project("a", name: slug, host: "daex")
+    hosted.storageKind = "daex"
+    XCTAssertNil(hosted.gitHubRepo)
+    XCTAssertNil(project("b", name: "app", host: "github.example.com").gitHubRepo)
+    XCTAssertEqual(project("c", name: "app").gitHubRepo?.fullName, "owner/app")
+  }
+
+  /// The phone refuses what the account server refuses.
+  func testNamesFollowTheServersRules() {
+    for owner in ["a", "octo-cat", "A1", String(repeating: "a", count: 39)] { XCTAssertTrue(GitHubOwnerName.isValid(owner), owner) }
+    for owner in ["", "-a", "a-", "a--b", "a_b", "a b", "a\n", String(repeating: "a", count: 40)] {
+      XCTAssertFalse(GitHubOwnerName.isValid(owner), owner)
+    }
+    for name in ["App", "My app 2", String(repeating: "a", count: 100)] { XCTAssertTrue(ProjectName.isValid(name), name) }
+    for name in ["", "  ", ".app", "a/b", "a\\b", "a\u{200B}b", String(repeating: "a", count: 101)] {
+      XCTAssertFalse(ProjectName.isValid(name), name)
+    }
+    for name in ["app", "my.app_2"] { XCTAssertTrue(ProjectRepositoryName.isValid(name), name) }
+    for name in ["", "a b", "app.git", "..", "app\n", String(repeating: "a", count: 101)] {
+      XCTAssertFalse(ProjectRepositoryName.isValid(name), name)
+    }
+  }
+
   private func projectId(_ seed: String) -> String {
     "ap_" + String(repeating: seed, count: 32)
   }
@@ -377,4 +514,29 @@ final class AccountProjectsJoinTests: XCTestCase {
   private func response(cursor: Int, reset: Bool, _ projects: [AccountProject]) -> AccountProjectListResponse {
     AccountProjectListResponse(cursor: cursor, reset: reset, projects: projects)
   }
+}
+
+/// Records the last body and gives the case's answer.
+private final class AccountProjectsStub: URLProtocol {
+  nonisolated(unsafe) static var answer = (status: 200, data: Data())
+  nonisolated(unsafe) static var body = Data()
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    Self.body = request.httpBody ?? Data()
+    if let stream = request.httpBodyStream {
+      stream.open()
+      defer { stream.close() }
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { Self.body.append(contentsOf: buffer[..<count]) }
+    }
+    let response = HTTPURLResponse(url: request.url!, statusCode: Self.answer.status, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Self.answer.data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }

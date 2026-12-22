@@ -19,12 +19,34 @@ struct WorkNewChatMachineOption: Identifiable, Equatable {
   var id: String { machineKey ?? "primary" }
 }
 
-/// The ADE Cloud option. Always listed, also before the account server
-/// answers: every account has ADE Cloud.
+/// Why DAEX Cloud is off for a project that is only a folder on a computer:
+/// DAEX Cloud has no address to copy it from.
+let workNewChatLocalProjectCloudRefusal = "Publish or sync this project from its computer to run on \(Brand.cloudName)."
+
+/// The sentence above when the open project has no address DAEX Cloud can
+/// copy. Nil when DAEX Cloud can run it, and while that is not known yet.
 @MainActor
-func workNewChatCloudOption(store: AccountCloudStore = .shared) -> WorkNewChatMachineOption {
-  let refusal = store.startRefusal(.unknown)
-  let needsGitHub = store.isBlockedByFreeCreditsGitHubHold(.unknown)
+func workNewChatProjectCloudRefusal(syncService: SyncService) -> String? {
+  if let project = syncService.activeAccountProjectForCloud {
+    return project.canonicalCloudOrigin == nil ? workNewChatLocalProjectCloudRefusal : nil
+  }
+  // A folder the account does not list: a repository can still be added to it.
+  guard AccountProjectStore.shared.hasList, !syncService.isAccountProjectScope,
+        let active = syncService.activeProject,
+        (active.repoOwner ?? "").isEmpty || (active.repoName ?? "").isEmpty else { return nil }
+  return workNewChatLocalProjectCloudRefusal
+}
+
+/// The ADE Cloud option. Always listed, also before the account server
+/// answers: every account has ADE Cloud. `projectRefusal`: why it can't run
+/// the open project at all, which no plan or sign-in changes.
+@MainActor
+func workNewChatCloudOption(
+  store: AccountCloudStore = .shared,
+  projectRefusal: String? = nil
+) -> WorkNewChatMachineOption {
+  let refusal = projectRefusal ?? store.startRefusal(.unknown)
+  let needsGitHub = projectRefusal == nil && store.isBlockedByFreeCreditsGitHubHold(.unknown)
   return WorkNewChatMachineOption(
     machineKey: ADECloudMachine.id,
     name: ADECloudMachine.name,
@@ -40,9 +62,10 @@ func workNewChatCloudOption(store: AccountCloudStore = .shared) -> WorkNewChatMa
 /// computer of the person's own serves, the open copy is on an ADE Cloud
 /// computer (it holds its one lane, so a new lane gets its own computer
 /// through the account, never a lane on that computer), or the account has
-/// no computer of its own.
+/// no computer of its own. Never for a project DAEX Cloud can't run.
 @MainActor
 func workNewChatPrefersCloud(syncService: SyncService) -> Bool {
+  if workNewChatProjectCloudRefusal(syncService: syncService) != nil { return false }
   if syncService.isAccountProjectScope { return true }
   if syncService.isCloudFleetKey(syncService.focusedMachineKey) { return true }
   return syncService.cloudServerReadFinished && !syncService.accountHasOwnComputer(AccountService.shared.machines)
@@ -87,7 +110,7 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
     guard let name = names[option.id], name != option.name else { return option }
     return WorkNewChatMachineOption(machineKey: option.machineKey, name: name, symbol: option.symbol, isLive: option.isLive)
   }
-  return named + [workNewChatCloudOption()]
+  return named + [workNewChatCloudOption(projectRefusal: workNewChatProjectCloudRefusal(syncService: syncService))]
 }
 
 /// The lanes the DAEX Cloud option lists: each cloud computer's that
@@ -189,16 +212,10 @@ func workNewChatModelCheck(machineKey: String?, provider: String, mode: WorkCurs
 /// The machine dropdown beside the lane dropdown: the same solid kit capsule
 /// the Hub composer's destination control uses. Its text and icons follow the
 /// text size (capped, so a pill never outgrows a row).
-///
-/// While DAEX Cloud is the machine and the lane is new, `computer` joins the
-/// pill as its right part (`CloudComputerSegment`): one capsule reading cloud
-/// mark, "DAEX Cloud", a hairline, the kind's logo, the size, one chevron.
-/// The left part opens this menu; the right part opens the computer sheet.
 struct WorkNewChatMachineDropdown: View {
   let options: [WorkNewChatMachineOption]
   let selected: WorkNewChatMachineOption
   let onSelect: (WorkNewChatMachineOption) -> Void
-  var computer: CloudComputerChoice? = nil
 
   @ScaledMetric(relativeTo: .subheadline) private var scaledText: CGFloat = 13
 
@@ -208,11 +225,10 @@ struct WorkNewChatMachineDropdown: View {
   private var pillHeight: CGFloat { (34 * scale).rounded() }
 
   var body: some View {
-    let joined = computer != nil && selected.isCloud
     let singleCloudOnly = options.count == 1 && selected.isCloud && selected.refusal == nil
-    CloudJoinedPill(computer: joined ? computer : nil, textSize: textSize, pillHeight: pillHeight) {
+    Group {
       if singleCloudOnly {
-        machineLabel(joined: joined, showChevron: false)
+        machineLabel(showChevron: false)
           .accessibilityLabel("Machine")
           .accessibilityValue(selected.name)
       } else {
@@ -279,28 +295,24 @@ struct WorkNewChatMachineDropdown: View {
             }
           }
         } label: {
-          machineLabel(joined: joined, showChevron: true)
+          machineLabel(showChevron: true)
         }
-        .buttonStyle(CloudPillZonePressStyle(edge: joined ? .leading : .both, pillHeight: pillHeight))
+        .buttonStyle(WorkPillPressStyle(pillHeight: pillHeight))
         .accessibilityLabel("Machine")
         .accessibilityValue(selected.name)
         .accessibilityHint("Choose where this chat runs.")
       }
     }
-    .frame(minHeight: joined ? max(44, pillHeight) : pillHeight)
-    .adeInspectable(joined ? "Work.NewChat.CloudPill" : "Work.NewChat.MachinePill")
+    .background { WorkPillPlane(height: pillHeight) }
+    .frame(minHeight: pillHeight)
+    .adeInspectable("Work.NewChat.MachinePill")
   }
 
-  private func machineLabel(joined: Bool, showChevron: Bool) -> some View {
-    HStack(spacing: ((joined ? 5 : 6) * scale).rounded()) {
-      if joined {
-        // DAEX Cloud's own mark: the pill is part of DAEX Cloud.
-        CloudLogo(size: (textSize * 0.72).rounded())
-      } else {
-        Image(systemName: selected.symbol)
-          .font(.system(size: (11 * scale).rounded(), weight: .semibold))
-          .foregroundStyle(selected.isLive ? ADEColor.textSecondary : ADEColor.textMuted)
-      }
+  private func machineLabel(showChevron: Bool) -> some View {
+    HStack(spacing: (6 * scale).rounded()) {
+      Image(systemName: selected.symbol)
+        .font(.system(size: (11 * scale).rounded(), weight: .semibold))
+        .foregroundStyle(selected.isLive ? ADEColor.textSecondary : ADEColor.textMuted)
       Text(selected.name)
         .font(.system(size: textSize, weight: .semibold))
         // As wide as the name, up to 140: the pill hugs "This machine"
@@ -309,15 +321,14 @@ struct WorkNewChatMachineDropdown: View {
         .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(selected.isLive ? ADEColor.textPrimary : ADEColor.textMuted)
         .lineLimit(1)
-      if !joined && showChevron {
+      if showChevron {
         Image(systemName: "chevron.up.chevron.down")
           .font(.system(size: (9 * scale).rounded(), weight: .semibold))
           .foregroundStyle(ADEColor.textMuted)
       }
     }
-    .padding(.leading, ((joined ? 11 : 12) * scale).rounded())
-    .padding(.trailing, joined ? 7 : (12 * scale).rounded())
-    .frame(minHeight: joined ? max(44, pillHeight) : pillHeight)
+    .padding(.horizontal, (12 * scale).rounded())
+    .frame(minHeight: pillHeight)
     .contentShape(Rectangle())
   }
 }
@@ -377,6 +388,288 @@ struct WorkPillWrapLayout: Layout {
         at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
         proposal: ProposedViewSize(width: frame.width, height: frame.height)
       )
+    }
+  }
+}
+
+/// The kit capsule a start pill sits on.
+struct WorkPillPlane: View {
+  let height: CGFloat
+
+  var body: some View {
+    Capsule(style: .continuous)
+      .fill(ADEKit.surface)
+      .overlay(Capsule(style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.75))
+      .frame(height: height)
+  }
+}
+
+/// A start pill when pressed: its capsule lights.
+struct WorkPillPressStyle: ButtonStyle {
+  var pillHeight: CGFloat = 34
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background {
+        Capsule(style: .continuous)
+          .fill(ADEColor.textPrimary.opacity(configuration.isPressed ? 0.09 : 0))
+          .frame(height: pillHeight)
+      }
+      .animation(.easeOut(duration: configuration.isPressed ? 0.05 : 0.2), value: configuration.isPressed)
+  }
+}
+
+// MARK: - The two start pills (the Hub's composer and Work's new chat)
+
+/// Where a new chat starts, as two pills right above the prompt box: the
+/// project and its lane, then the computer. Each opens its own sheet
+/// (`WorkStartPlaceSheet`, `WorkRunOnSheet`).
+struct WorkStartPills: View {
+  struct Place: Equatable {
+    /// Nil while none is picked.
+    var project: String?
+    var iconDataUrl: String?
+    /// Nil while the first message makes the project ("New project").
+    var lane: String?
+    var isNewProject = false
+  }
+
+  struct RunOn: Equatable {
+    var name: String
+    var symbol: String
+    /// A new DAEX Cloud lane's computer: "Small", "Mac".
+    var detail: String?
+    var isLive = true
+  }
+
+  let place: Place
+  let runOn: RunOn
+  let disabled: Bool
+  let onPlace: () -> Void
+  let onRunOn: () -> Void
+
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @ScaledMetric(relativeTo: .subheadline) private var scaledText: CGFloat = 13.5
+
+  private var textSize: CGFloat { min(scaledText, workPillMaxTextSize) }
+  private var scale: CGFloat { textSize / 13.5 }
+  private var pillHeight: CGFloat { (36 * scale).rounded() }
+
+  var body: some View {
+    // At the largest text sizes each pill takes its own row.
+    let layout = dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(spacing: 8))
+    layout {
+      pill(action: onPlace) {
+        if place.isNewProject {
+          Image(systemName: "plus")
+            .font(.system(size: textSize, weight: .semibold))
+            .foregroundStyle(ADEColor.accentText)
+        } else if let project = place.project {
+          HubProjectIcon(iconDataUrl: place.iconDataUrl, isActive: false, size: (18 * scale).rounded(), name: project)
+        } else {
+          Image(systemName: "folder")
+            .font(.system(size: (12.5 * scale).rounded(), weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+        words(place.project ?? "Select project", detail: place.lane)
+      }
+      .accessibilityLabel("Project and lane")
+      .accessibilityValue([place.project, place.lane].compactMap { $0 }.joined(separator: ", "))
+      .accessibilityHint("Choose the project and lane for this chat.")
+      .accessibilityIdentifier("start-pill-place")
+
+      // The computer keeps its words; a long lane name gives way first.
+      pill(action: onRunOn) {
+        Image(systemName: runOn.symbol)
+          .font(.system(size: (12.5 * scale).rounded(), weight: .semibold))
+          .foregroundStyle(runOn.isLive ? ADEColor.accentText : ADEColor.textMuted)
+        words(runOn.name, detail: runOn.detail)
+      }
+      .layoutPriority(1)
+      .accessibilityLabel("Run on")
+      .accessibilityValue([runOn.name, runOn.detail].compactMap { $0 }.joined(separator: ", "))
+      .accessibilityHint("Choose the computer this chat runs on.")
+      .accessibilityIdentifier("start-pill-run-on")
+    }
+    // However long the names are, the row reports the container's width.
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .disabled(disabled)
+  }
+
+  private func pill<Content: View>(action: @escaping () -> Void, @ViewBuilder content: () -> Content) -> some View {
+    Button(action: action) {
+      HStack(spacing: (7 * scale).rounded()) {
+        content()
+        Image(systemName: "chevron.down")
+          .font(.system(size: (10 * scale).rounded(), weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted)
+      }
+      .padding(.horizontal, (12 * scale).rounded())
+      .frame(height: pillHeight)
+      // A finger's 44 points, past the drawn capsule.
+      .contentShape(Rectangle().inset(by: -4))
+    }
+    .buttonStyle(WorkPillPressStyle(pillHeight: pillHeight))
+    .background { WorkPillPlane(height: pillHeight) }
+  }
+
+  /// "DAEX", a dot, "New lane": the second word gives way first.
+  @ViewBuilder
+  private func words(_ title: String, detail: String?) -> some View {
+    Text(title)
+      .font(.system(size: textSize, weight: .semibold))
+      .foregroundStyle(ADEColor.textPrimary)
+      .lineLimit(1)
+      .layoutPriority(1)
+    if let detail {
+      Text(verbatim: "\u{00B7}")
+        .font(.system(size: textSize, weight: .semibold))
+        .foregroundStyle(ADEColor.textMuted)
+      Text(detail)
+        .font(.system(size: textSize, weight: .medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+    }
+  }
+}
+
+// MARK: - Run on
+
+/// One computer of the Run on sheet, or DAEX Cloud.
+struct WorkRunOnRow: Identifiable, Equatable {
+  let id: String
+  let name: String
+  let symbol: String
+  /// Its state, the folder when the computer holds two of the project, or
+  /// why it can't take this chat.
+  var detail: String?
+  var isCloud = false
+  var isSelected = false
+  var isDisabled = false
+  var warns = false
+  /// The sheet stays after a pick: DAEX Cloud has sizes to choose, and an
+  /// offline computer connects first.
+  var staysOpen = false
+}
+
+/// Where the chat runs: DAEX Cloud, with the new computer's size inside its
+/// row, then every computer, one under the other with a check on the one in
+/// use. The arrow after the sizes opens the full list (Linux or Mac, X-Large).
+struct WorkRunOnSheet: View {
+  let rows: [WorkRunOnRow]
+  /// The computer a new DAEX Cloud lane starts; nil unless that is picked.
+  let computer: CloudComputerChoice?
+  let onPick: (WorkRunOnRow) -> Void
+
+  @Environment(\.dismiss) private var dismiss
+  @State private var contentHeight: CGFloat = 320
+  @State private var showsAllSizes = false
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        ADESettingsRows {
+          ForEach(rows) { row in
+            VStack(alignment: .leading, spacing: 0) {
+              rowButton(row)
+              if row.isCloud, row.isSelected, let computer {
+                CloudSizeChips(choice: computer, onShowAll: { showsAllSizes = true })
+                  .padding(.leading, ADEKit.inset + 36)
+                  .padding(.trailing, ADEKit.inset)
+                  .padding(.bottom, 12)
+              }
+            }
+            .background(row.isSelected ? ADEColor.accent.opacity(0.10) : Color.clear)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 20)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle("Run on")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") { dismiss() }
+        }
+      }
+      .navigationDestination(isPresented: $showsAllSizes) {
+        if let computer {
+          CloudComputerPage(choice: computer)
+            .toolbar {
+              ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { dismiss() }
+              }
+            }
+        }
+      }
+    }
+    .presentationDetents(showsAllSizes ? [.large] : [.height(contentHeight + 76), .large])
+    .presentationDragIndicator(.visible)
+    .adeInspectable("Work.RunOn")
+  }
+
+  private func rowButton(_ row: WorkRunOnRow) -> some View {
+    Button {
+      onPick(row)
+      if !row.staysOpen { dismiss() }
+    } label: {
+      HStack(spacing: 12) {
+        Image(systemName: row.symbol)
+          .font(.system(size: 17, weight: .regular))
+          .foregroundStyle(row.isCloud ? ADEColor.accentText : ADEColor.textSecondary)
+          .frame(width: 24)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(row.name)
+            .font(.body.weight(row.isSelected ? .semibold : .regular))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          if let computer, row.isCloud, row.isSelected, row.detail == nil {
+            CloudComputerSpecLine(choice: computer)
+          } else if let detail = row.detail {
+            Text(detail)
+              .font(.footnote)
+              .foregroundStyle(row.warns ? ADEColor.warning : ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Image(systemName: "checkmark")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(ADEColor.accentText)
+          .opacity(row.isSelected ? 1 : 0)
+          .accessibilityHidden(true)
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 10)
+      .frame(minHeight: 54)
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+    .disabled(row.isDisabled)
+    .accessibilityAddTraits(row.isSelected ? .isSelected : [])
+    .accessibilityIdentifier("run-on-\(row.id)")
+  }
+}
+
+extension View {
+  /// The Run on sheet, held by the screen that owns the pick: an iPhone Duo
+  /// unfold draws the pills again, and a sheet they held would close.
+  func workRunOnSheet(
+    isPresented: Binding<Bool>,
+    computer: CloudComputerChoice?,
+    onDismiss: @escaping () -> Void = {},
+    rows: @escaping () -> [WorkRunOnRow],
+    onPick: @escaping (WorkRunOnRow) -> Void
+  ) -> some View {
+    sheet(isPresented: isPresented, onDismiss: onDismiss) {
+      WorkRunOnSheet(rows: rows(), computer: computer, onPick: onPick)
     }
   }
 }

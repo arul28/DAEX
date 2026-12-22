@@ -262,6 +262,8 @@ struct WorkModelPickerSheet: View {
     rescopeCatalog()
     selectedProviderTabKey = nil
     machineCatalogError = nil
+    // The old list's read no longer ends this.
+    isLoadingCatalog = false
   }
 
   /// Re-scope in place when a scoping input changes without the host catalog changing.
@@ -350,13 +352,25 @@ struct WorkModelPickerSheet: View {
     }
   }
 
-  /// Which machine `catalogMachine` names, for the load's identity.
+  /// Whose models the page lists: the machine, then the project they are read
+  /// in. A change of either starts the lists over.
   private var catalogMachineKey: String {
-    switch catalogMachine {
-    case .automatic: return "auto"
-    case .unreachable: return "none"
-    case .host(let host): return "host:\(ObjectIdentifier(host))"
+    guard cloudCatalog == nil else { return "cloud" }
+    let machine: String
+    if commandScope == .personal {
+      machine = "personal:\(personalMachineKey ?? syncService.focusedMachineKey ?? "")"
+    } else {
+      switch catalogMachine {
+      // The primary connection can move to another machine under the page.
+      case .automatic: machine = "auto:\(syncService.focusedMachineKey ?? "")"
+      case .unreachable: machine = "none"
+      case .host(let host): machine = "host:\(WorkFreeModelsStatusStore.key(for: host))"
+      }
     }
+    guard commandScope == .project else { return machine }
+    let project = catalogProject.map { [$0.id, $0.rootPath ?? ""] }
+      ?? [syncService.activeProjectId ?? "", syncService.activeProjectRootPath ?? ""]
+    return ([machine] + project).joined(separator: "|")
   }
 
   /// The free machine when the main catalog comes from another machine (New
@@ -365,6 +379,12 @@ struct WorkModelPickerSheet: View {
   /// catalog.
   private var separateFreeModelsHost: ProviderAccountsHost? {
     guard cloudCatalog == nil, case .host(let host) = freeModelsMachine else { return nil }
+    // The main list comes from another machine: one read serves both when it
+    // is the same one.
+    if catalogOffPrimary {
+      if case .host(let main) = catalogMachine, main === host { return nil }
+      return host
+    }
     let catalogMachineKey = commandScope == .personal ? (personalMachineKey ?? syncService.focusedMachineKey) : nil
     if host === syncService {
       let sameMachine = catalogMachineKey == nil || catalogMachineKey == syncService.focusedMachineKey
@@ -1047,6 +1067,7 @@ struct WorkModelPickerSheet: View {
         cloudCatalogError = nil
         isLoadingCatalog = true
         await launches.loadCatalogIfNeeded(using: syncService)
+        guard loadedCatalogMachineKey == "cloud" else { return }
         isLoadingCatalog = false
         guard !Task.isCancelled else { return }
         if let loaded = launches.catalog {
@@ -1059,8 +1080,11 @@ struct WorkModelPickerSheet: View {
       setHostGroups(workModelCatalogGroups(cloudCatalog: cloudCatalog))
       return
     }
+    let scope = catalogMachineKey
     isLoadingCatalog = true
-    defer { isLoadingCatalog = false }
+    // A late answer for another machine or project neither lists its models
+    // nor ends the newer read's progress.
+    defer { if loadedCatalogMachineKey == scope { isLoadingCatalog = false } }
 
     if commandScope == .project, !catalogOffPrimary, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog(project: catalogProject) {
       apply(hostCatalog: cached)
@@ -1075,10 +1099,10 @@ struct WorkModelPickerSheet: View {
         // A computer still opening the project answers the second read.
         hostCatalog = try await modelCatalog(mode: "cached")
       }
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
       apply(hostCatalog: hostCatalog)
     } catch {
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
       CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
       machineCatalogError = error.localizedDescription
     }
@@ -1126,11 +1150,13 @@ struct WorkModelPickerSheet: View {
   @MainActor
   private func refreshFreeCatalog() async {
     guard cloudCatalog == nil else { return }
+    let scope = catalogMachineKey
     freeCatalogRefreshing = true
     defer { freeCatalogRefreshing = false }
     if separateFreeModelsHost != nil {
       await loadSeparateFreeCatalog(mode: "force", refreshProvider: "opencode")
-    } else if let fresh = try? await modelCatalog(mode: "force", refreshProvider: "opencode") {
+    } else if let fresh = try? await modelCatalog(mode: "force", refreshProvider: "opencode"),
+              loadedCatalogMachineKey == scope {
       apply(hostCatalog: fresh)
     }
     // The New Chat page tries its free default again with the new list.
@@ -1169,13 +1195,14 @@ struct WorkModelPickerSheet: View {
   private func refreshCatalog(for groupKey: String) async {
     guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return }
     let refreshProvider = groupKey
+    let scope = catalogMachineKey
     do {
       let hostCatalog = try await modelCatalog(mode: "refresh-stale", refreshProvider: refreshProvider)
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
       apply(hostCatalog: hostCatalog)
       if hostCatalog.stale == true {
         let freshCatalog = try await modelCatalog(mode: "force", refreshProvider: refreshProvider)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
         apply(hostCatalog: freshCatalog)
       }
     } catch {

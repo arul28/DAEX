@@ -780,6 +780,37 @@ private struct DirectoryBrowserRow: View {
 
 /// The GitHub repository name of a new project. The rules match the desktop's
 /// `repoSlugFromProjectName`.
+/// A GitHub user or organization name, by the account server's rule for a
+/// publish: letters, numbers and single hyphens inside, 39 at most.
+enum GitHubOwnerName {
+  static let problem = "Enter a GitHub user or organization: letters, numbers and single hyphens, up to 39 characters."
+
+  static func isValid(_ owner: String) -> Bool {
+    owner.range(of: #"^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}\z"#, options: .regularExpression) != nil
+  }
+}
+
+/// A project's own name, by the account server's rule for a private project.
+enum ProjectName {
+  static let limit = 100
+
+  /// What is wrong with a typed name; nil for a good or an empty one.
+  static func problem(_ name: String) -> String? {
+    let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if name.utf16.count > limit { return "Use \(limit) characters or fewer in the project name." }
+    if name.hasPrefix(".") { return "A project name can't start with a dot." }
+    let hidden = name.unicodeScalars.contains { [Unicode.GeneralCategory.control, .format].contains($0.properties.generalCategory) }
+    if hidden || name.contains("/") || name.contains("\\") {
+      return "A project name can't have slashes or hidden characters."
+    }
+    return nil
+  }
+
+  static func isValid(_ name: String) -> Bool {
+    !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && problem(name) == nil
+  }
+}
+
 enum ProjectRepositoryName {
   static func slug(from projectName: String) -> String {
     let slug = projectName
@@ -802,7 +833,7 @@ enum ProjectRepositoryName {
       && !name.hasPrefix(".")
       && !name.contains("..")
       && !name.lowercased().hasSuffix(".git")
-      && name.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+      && name.range(of: #"^[A-Za-z0-9_.-]+\z"#, options: .regularExpression) != nil
   }
 }
 
@@ -833,12 +864,9 @@ struct RemoteProjectCreateForm: View {
     ProjectRepositoryName.effective(custom: customRepository, projectName: name)
   }
   private var canCreate: Bool {
-    !trimmedName.isEmpty
-      && !trimmedName.hasPrefix(".")
-      && !trimmedName.contains("/")
-      && !trimmedName.contains("\\")
+    ProjectName.isValid(name)
       && (publish != nil || !parentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-      && (publish?.wrappedValue != true || connected && !trimmedOwner.isEmpty && ProjectRepositoryName.isValid(repositoryName))
+      && (publish?.wrappedValue != true || connected && GitHubOwnerName.isValid(trimmedOwner) && ProjectRepositoryName.isValid(repositoryName))
   }
 
   var body: some View {
@@ -848,6 +876,10 @@ struct RemoteProjectCreateForm: View {
           .font(.body)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled()
+          .disabled(isSubmitting)
+      }
+      if let problem = ProjectName.problem(name) {
+        InlineProjectNotice(message: problem, tone: .danger)
       }
 
       if publish == nil {
@@ -862,6 +894,7 @@ struct RemoteProjectCreateForm: View {
             }
             .buttonStyle(ProjectIconButtonStyle())
           }
+          .disabled(isSubmitting)
         }
         if !parentDir.isEmpty && !trimmedName.isEmpty {
           InlineProjectNotice(message: projectJoinPath(parentDir, trimmedName), tone: .muted)
@@ -961,6 +994,8 @@ struct ProjectRepositoryRows: View {
   @Binding var isPrivate: Bool
   /// Actual visibility if this owner/name was already created on GitHub before a retry.
   var createdRepositoryVisibility: Bool? = nil
+  /// Why Public can't be picked here. The row then stays on Private.
+  var publicUnavailableNote: String? = nil
   let isSubmitting: Bool
 
   @FocusState private var repositoryFocused: Bool
@@ -1028,15 +1063,26 @@ struct ProjectRepositoryRows: View {
         .multilineTextAlignment(.trailing)
         .disabled(isSubmitting)
     }
-    ADESettingsRow(title: "Visibility") {
-      Picker("Visibility", selection: $isPrivate) {
-        Text("Private").tag(true)
-        Text("Public").tag(false)
+    VStack(alignment: .leading, spacing: 0) {
+      ADESettingsRow(title: "Visibility") {
+        Picker("Visibility", selection: $isPrivate) {
+          Text("Private").tag(true)
+          Text("Public").tag(false)
+            .selectionDisabled(publicUnavailableNote != nil)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: 176)
+        .disabled(isSubmitting)
       }
-      .pickerStyle(.segmented)
-      .labelsHidden()
-      .frame(maxWidth: 176)
-      .disabled(isSubmitting)
+      if let publicUnavailableNote {
+        Text(publicUnavailableNote)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, ADEKit.inset)
+          .padding(.bottom, 12)
+      }
     }
     if let createdVisibility = createdRepositoryVisibility {
       let actualLabel = createdVisibility ? "private" : "public"
@@ -1047,10 +1093,13 @@ struct ProjectRepositoryRows: View {
         .padding(12)
     } else if hasProjectName && !ProjectRepositoryName.isValid(repositoryName) {
       InlineProjectNotice(
-        message: "Use letters, numbers, hyphens, underscores and dots in the repository name.",
+        message: "Use up to 100 letters, numbers, hyphens, underscores and dots in the repository name.",
         tone: .danger
       )
       .padding(12)
+    } else if !trimmedOwner.isEmpty && !GitHubOwnerName.isValid(trimmedOwner) {
+      InlineProjectNotice(message: GitHubOwnerName.problem, tone: .danger)
+        .padding(12)
     } else if !trimmedOwner.isEmpty {
       repositoryStrip
     }
@@ -1449,6 +1498,8 @@ struct ProjectGitHubApprovalCard: View {
   let retryTitle: String
   /// An empty repository the person makes on GitHub works too.
   var offersNewRepository = false
+  /// Publishes into the empty repository the person made; nil hides the button.
+  var onUseExisting: (() -> Void)? = nil
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -1478,6 +1529,15 @@ struct ProjectGitHubApprovalCard: View {
           .font(.footnote.weight(.medium))
           .foregroundStyle(ADEColor.accentText)
           .frame(maxWidth: .infinity, minHeight: 32)
+        if let onUseExisting {
+          Text("Make it private and empty: no README, commits or branches. Let \(Brand.name) access it on GitHub, then use it here.")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          Button("Use existing empty repository", action: onUseExisting)
+            .buttonStyle(ADEKitButtonStyle(wide: true))
+            .accessibilityIdentifier("Project.Approval.UseExistingRepository")
+        }
       }
     }
     .padding(14)
@@ -1499,9 +1559,10 @@ struct ProjectPublishSheet: View {
   @State private var owner = ""
   @State private var customRepository: String?
   @State private var repositoryDescription = ""
-  @State private var isPrivate = true
   @State private var publishing = false
   @State private var errorText: String?
+  /// GitHub already has the shown owner and name: offer to use it if it is empty.
+  @State private var offersExistingRepository = false
   @State private var approval: ProjectGitHubApproval?
   @State private var published: Published?
 
@@ -1515,7 +1576,7 @@ struct ProjectPublishSheet: View {
     ProjectRepositoryName.effective(custom: customRepository, projectName: project.shownName)
   }
   private var canPublish: Bool {
-    github.state.isConnected && !trimmedOwner.isEmpty && ProjectRepositoryName.isValid(repositoryName)
+    github.state.isConnected && GitHubOwnerName.isValid(trimmedOwner) && ProjectRepositoryName.isValid(repositoryName)
   }
 
   var body: some View {
@@ -1539,10 +1600,19 @@ struct ProjectPublishSheet: View {
             repositoryCard
             if let approval {
               ProjectGitHubApprovalCard(
-                approval: approval, owner: trimmedOwner, retryTitle: "Publish", offersNewRepository: true
+                approval: approval, owner: trimmedOwner, retryTitle: "Publish", offersNewRepository: true,
+                onUseExisting: { Task { await publish(existingEmptyRepo: true) } }
               )
             } else if let errorText {
               InlineProjectNotice(message: errorText, tone: .danger)
+              if offersExistingRepository {
+                Button("Use existing empty repository") {
+                  Task { await publish(existingEmptyRepo: true) }
+                }
+                .buttonStyle(ADEKitButtonStyle(wide: true))
+                .disabled(!canPublish || publishing)
+                .accessibilityIdentifier("Project.Publish.UseExistingRepository")
+              }
             }
           }
         }
@@ -1590,8 +1660,12 @@ struct ProjectPublishSheet: View {
     .interactiveDismissDisabled(publishing)
     .task { await github.refreshStatus() }
     .onChange(of: github.state.login, initial: true) { _, login in owner = login ?? "" }
-    // The approval names one owner.
+    // The approval names one owner; an error and its offer, one repository.
     .onChange(of: trimmedOwner) { _, _ in approval = nil }
+    .onChange(of: "\(trimmedOwner)/\(repositoryName)") { _, _ in
+      errorText = nil
+      offersExistingRepository = false
+    }
   }
 
   private var repositoryCard: some View {
@@ -1619,7 +1693,8 @@ struct ProjectPublishSheet: View {
           owner: $owner,
           customRepository: $customRepository,
           repositoryDescription: $repositoryDescription,
-          isPrivate: $isPrivate,
+          isPrivate: .constant(true),
+          publicUnavailableNote: "Publishing as Public requires \(Brand.name) Desktop so \(Brand.name) can scan your history for secrets first.",
           isSubmitting: publishing
         )
       } else {
@@ -1637,10 +1712,11 @@ struct ProjectPublishSheet: View {
     }
   }
 
-  private func publish() async {
+  private func publish(existingEmptyRepo: Bool = false) async {
     guard canPublish, !publishing else { return }
     publishing = true
     errorText = nil
+    offersExistingRepository = false
     approval = nil
     defer { publishing = false }
     let description = repositoryDescription.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1650,7 +1726,9 @@ struct ProjectPublishSheet: View {
         owner: trimmedOwner,
         name: repositoryName,
         description: description.isEmpty ? nil : description,
-        isPrivate: isPrivate
+        // Always private: this phone can't scan the history for secrets.
+        isPrivate: true,
+        existingEmptyRepo: existingEmptyRepo
       )
       ADEHaptics.success()
       published = Published(fullName: result.fullName, url: ProjectGitHubApproval.gitHubURL(result.htmlUrl))
@@ -1670,6 +1748,7 @@ struct ProjectPublishSheet: View {
       }
       ADEHaptics.error()
       approval = ProjectGitHubApproval(error)
+      offersExistingRepository = change?.code == "repo_name_taken"
       errorText = change?.message ?? SyncUserFacingError.message(for: error)
     }
   }

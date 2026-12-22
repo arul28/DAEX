@@ -524,12 +524,47 @@ final class GitHubDirectClient {
     return (allowed, manage)
   }
 
+  /// `ChangeError.code` when the create request went out and GitHub's answer
+  /// was lost or unreadable: the repository may exist. Never sent again by itself.
+  static let unconfirmedCreateCode = "github_repo_create_unconfirmed"
+
+  /// A repository as GitHub describes it, only when it is `owner/name` and
+  /// its id and visibility are readable.
+  nonisolated static func createdRepository(from body: [String: Any]?, owner: String, name: String) -> CreatedProjectRepository? {
+    guard let body, let id = body["id"] as? Int, id > 0,
+          let actual = body["name"] as? String, actual.caseInsensitiveCompare(name) == .orderedSame,
+          let account = (body["owner"] as? [String: Any])?["login"] as? String,
+          account.caseInsensitiveCompare(owner) == .orderedSame,
+          let isPrivate = body["private"] as? Bool else { return nil }
+    return CreatedProjectRepository(
+      identity: AccountProjectIdentity(owner: account, name: actual, repoId: id, defaultBranch: body["default_branch"] as? String),
+      isPrivate: isPrivate
+    )
+  }
+
+  /// Reads a repository whose create had no clear answer. Nil: GitHub does
+  /// not show it under that owner and name.
+  func findProjectRepository(owner: String, name: String) async throws -> CreatedProjectRepository? {
+    let failed = AccountProjectsClient.ChangeError(status: nil, message: "\(Brand.name) could not check GitHub right now. Try again.")
+    guard let repo = GitHubDirectRepoRef(owner: owner, name: name) else { throw failed }
+    let answer: Result<CreatedProjectRepository?, GitHubDirectError> = await read(repo: nil, background: false) { token, scope in
+      do {
+        let body = try await self.single(path: "/repos/\(repo.owner)/\(repo.name)", token: token, scope: scope, repo: nil) as? [String: Any]
+        guard body?["id"] != nil else { return .failure(GitHubDirectError(kind: .githubUnavailable)) }
+        return .success(Self.createdRepository(from: body, owner: owner, name: name))
+      } catch let error as GitHubDirectError where error.kind == .notFound {
+        return .success(nil)
+      }
+    }
+    guard case .success(let found) = answer else { throw failed }
+    return found
+  }
+
   func createProjectRepository(owner: String, name: String, description: String? = nil, isPrivate: Bool) async throws -> CreatedProjectRepository {
     let connection = GitHubAccountConnection.shared
     let denied = AccountProjectsClient.ChangeError(status: nil, message: "Check the GitHub owner, repository name and permission to create repositories.")
     guard let scope = connection.accountUserId, let login = connection.state.login,
-          owner.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$"#, options: .regularExpression) != nil,
-          name.range(of: #"^[a-zA-Z0-9_.-]{1,100}$"#, options: .regularExpression) != nil else { throw denied }
+          GitHubOwnerName.isValid(owner), ProjectRepositoryName.isValid(name) else { throw denied }
     let epoch = signInEpoch
     let (allowed, manage) = try await checkRepoCreateAccess(owner: owner)
     func approval(_ reason: String? = nil) -> AccountProjectsClient.ChangeError {
@@ -551,8 +586,27 @@ final class GitHubDirectClient {
       fields["description"] = description
     }
     request.httpBody = try JSONSerialization.data(withJSONObject: fields)
-    let (data, response) = try await session.data(for: request)
-    guard connection.accountUserId == scope, epoch == signInEpoch, let http = response as? HTTPURLResponse else { throw denied }
+    let unconfirmed = AccountProjectsClient.ChangeError(
+      status: nil,
+      message: "GitHub did not confirm the new repository. It may exist. Check for it before you create it again.",
+      unconfirmed: true,
+      code: Self.unconfirmedCreateCode
+    )
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await session.data(for: request)
+    } catch {
+      // With no connection the request never left the phone.
+      let neverSent: [URLError.Code] = [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                                        .dataNotAllowed, .internationalRoamingOff, .secureConnectionFailed]
+      if let code = (error as? URLError)?.code, neverSent.contains(code) {
+        throw AccountProjectsClient.ChangeError(status: nil, message: "\(Brand.name) can't reach GitHub right now. Try again.")
+      }
+      throw unconfirmed
+    }
+    guard connection.accountUserId == scope, epoch == signInEpoch else { throw denied }
+    guard let http = response as? HTTPURLResponse, http.statusCode < 500 else { throw unconfirmed }
     let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     guard http.statusCode == 201 else {
       let detail = (payload?["errors"] as? [[String: Any]])?.first?["message"] as? String
@@ -562,12 +616,8 @@ final class GitHubDirectClient {
       throw AccountProjectsClient.ChangeError(status: http.statusCode,
         message: message ?? "GitHub could not create the repository (HTTP \(http.statusCode)).")
     }
-    guard let body = payload,
-          let actual = body["name"] as? String, let ownerInfo = body["owner"] as? [String: Any],
-          let account = ownerInfo["login"] as? String else { throw denied }
-    let actualPrivate = (body["private"] as? Bool) ?? isPrivate
-    let identity = AccountProjectIdentity(owner: account, name: actual, defaultBranch: body["default_branch"] as? String)
-    return CreatedProjectRepository(identity: identity, isPrivate: actualPrivate)
+    guard let created = Self.createdRepository(from: payload, owner: owner, name: name) else { throw unconfirmed }
+    return created
   }
 
   /// Drops every stored page and diagnosis (sign-out, account switch, a new sign-in).

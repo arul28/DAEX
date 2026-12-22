@@ -6801,7 +6801,7 @@ final class SyncService: ObservableObject {
   /// copy, ADE Cloud lanes included. Nil once the project left the account.
   var projectSupportsPullRequests: Bool {
     if let account = activeAccountProjectForCloud { return account.isGitHub }
-    guard let project = activeProject else { return false }
+    guard !restingProjectIsNotOnGitHub, let project = activeProject else { return false }
     return project.repoOwner?.isEmpty == false && project.repoName?.isEmpty == false
   }
 
@@ -6866,19 +6866,25 @@ final class SyncService: ObservableObject {
       activeAccountProjectId = nil
       UserDefaults.standard.removeObject(forKey: Self.activeAccountProjectIdKey)
     }
+    // Only a repository known to be on GitHub keeps its owner and name: the
+    // pair is sent to GitHub, and a project DAEX hosts has a private address.
+    // With no origin, GitHub's own repository id says it.
+    let repo = nonEmptyTrimmed(origin) == nil && project.githubRepoId != nil
+      ? GitHubDirectRepoRef(owner: project.repoOwner, name: project.repoName)
+      : gitHubRepo(fromOrigin: origin)
     var summary = MobileProjectSummary(
       id: "resting-cloud:\(project.id)",
       displayName: project.displayName,
       rootPath: nil,
-      repoOwner: project.repoOwner,
-      repoName: project.repoName,
+      repoOwner: repo?.owner,
+      repoName: repo?.name,
       defaultBaseRef: project.defaultBaseRef,
       laneCount: 0,
       isAvailable: true,
       isCached: true
     )
     summary.accountProjectId = project.accountProjectId
-    summary.githubRepoId = project.githubRepoId
+    summary.githubRepoId = repo == nil ? nil : project.githubRepoId
     activeRestingCloudProjectSummary = summary
     activeRestingCloudProjectOrigin = origin.flatMap { nonEmptyTrimmed($0)?.lowercased() }
     projectHubPresented = false
@@ -9133,6 +9139,8 @@ final class SyncService: ObservableObject {
     projectSwitchInFlightRootPath = nil
     projectSwitchTimingStartedAt = nil
     projectSwitchTimingLastPhaseAt = nil
+    // An older open's failure is not this one's.
+    projectOpenFailure = nil
     // A project the person picks is theirs to ask for again.
     hostedProjectReasserts.removeAll()
     projectSelectionGeneration &+= 1
@@ -37376,7 +37384,9 @@ extension SyncService {
     if let resolvedAccountId {
       openAccountProjectScope(resolvedAccountId)
     } else {
-      openRestingCloudProjectScope(project)
+      let origin = machineFleet?.listedMachines.first { $0.machineKey == machineKey }?
+        .projects.first { $0.projectId == project.id }?.repoOriginUrl
+      openRestingCloudProjectScope(project, origin: origin)
     }
 
     // Run the background focus switch and desktop handoff inside
@@ -37408,13 +37418,15 @@ extension SyncService {
             self.setActiveProjectId(previousProjectId, rootPath: previousRootPath)
           }
           self.projectHubPresented = true
-          self.projectOpenFailure = SyncProjectOpenFailure(
-            project: project,
-            message: self.lastError ?? "Could not reach the computer hosting this project.",
-            machineKey: machineKey,
-            accountProjectId: resolvedAccountId
-          )
         }
+        // In an account project the tabs stay open: New Chat reads this and
+        // keeps the computer the person asked for, with a retry.
+        self.projectOpenFailure = SyncProjectOpenFailure(
+          project: project,
+          message: self.lastError ?? "Could not reach the computer hosting this project.",
+          machineKey: machineKey,
+          accountProjectId: resolvedAccountId
+        )
         return
       }
       let root = normalizedProjectRoot(project.rootPath)

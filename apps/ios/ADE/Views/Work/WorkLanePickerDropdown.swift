@@ -24,7 +24,7 @@ func workNewLaneStartDetail(_ snapshot: NewLaneDefaultsSnapshot) -> String? {
   return start.on == .uncommitted ? "from \(ref) + changes" : "from \(ref)"
 }
 
-/// Desktop-shaped lane picker for the new-chat welcome screen. Mirrors
+/// Desktop-shaped lane picker of the pull-request wizard. Mirrors
 /// `apps/desktop/src/renderer/components/terminals/LaneCombobox.tsx`: a pill
 /// trigger showing lane name + branch, and a searchable dropdown with an
 /// auto-create row plus color-coded lane rows.
@@ -36,16 +36,6 @@ struct WorkLanePickerDropdown: View {
   var laneSubtitle: ((LaneSummary) -> String?)? = nil
   var isLaneDisabled: ((LaneSummary) -> Bool)? = nil
   var onRefresh: (@MainActor () async -> Void)? = nil
-  /// Fires with the presentation state of the lane sheet. Callers that own a
-  /// composer use it to park and restore keyboard focus around the sheet.
-  /// Declared last with a default so existing call sites compile unchanged.
-  var onMenuPresentationChange: ((Bool) -> Void)? = nil
-  /// Floating glass bubble (new-chat page): one line — lane mark, name,
-  /// branch, chevron — sized to its content instead of a wide slab.
-  var floatingGlass: Bool = false
-  /// Where "New lane" starts ("from origin/main"), shown under that row. Nil
-  /// until the caller has read the project's new-lane defaults.
-  var newLaneStartDetail: String? = nil
 
   @State private var menuPresented = false
   @State private var searchQuery = ""
@@ -92,11 +82,7 @@ struct WorkLanePickerDropdown: View {
       Button {
         menuPresented = true
       } label: {
-        if floatingGlass {
-          floatingTriggerLabel
-        } else {
-          triggerLabel
-        }
+        triggerLabel
       }
       .buttonStyle(.plain)
       .accessibilityLabel("Select lane")
@@ -106,12 +92,7 @@ struct WorkLanePickerDropdown: View {
       // list to a few rows. A sheet owns its own space and resizes for the
       // keyboard instead.
       .sheet(isPresented: $menuPresented, onDismiss: {
-        // The closed edge fires here, not from `onChange`: `menuPresented`
-        // flips when the dismissal *starts*, so restoring composer focus from
-        // there races the sheet still animating away and the keyboard loses.
-        // `onDismiss` runs once the sheet is actually gone.
         searchQuery = ""
-        onMenuPresentationChange?(false)
       }) {
         WorkLanePickerMenu(
           lanes: filteredLanes,
@@ -125,16 +106,10 @@ struct WorkLanePickerDropdown: View {
             selectedLaneId = laneId
             menuPresented = false
             searchQuery = ""
-          },
-          newLaneStartDetail: newLaneStartDetail
+          }
         )
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-      }
-      .onChange(of: menuPresented) { _, isOpen in
-        // Only the open edge; the closed edge is reported from `onDismiss`.
-        guard isOpen else { return }
-        onMenuPresentationChange?(true)
       }
 
       if let onRefresh {
@@ -172,52 +147,6 @@ struct WorkLanePickerDropdown: View {
     .padding(.vertical, triggerBranchLabel == nil ? 10 : 9)
     .adeKitPill()
     .frame(minWidth: 180, maxWidth: 320)
-  }
-
-  private var floatingTriggerLabel: some View {
-    // The branch only when it fits whole enough to read; otherwise the lane
-    // name alone rather than a two-letter stub of the branch.
-    ViewThatFits(in: .horizontal) {
-      floatingTriggerContent(showsBranch: true)
-      floatingTriggerContent(showsBranch: false)
-    }
-    .padding(.horizontal, scaled(12))
-    .frame(height: scaled(34))
-    // Solid kit surface, as the Hub composer's destination control: the lane's
-    // colour stays on its mark.
-    .adeKitPill()
-    // Leading: the pill sits right after the machine pill, never centred in
-    // the room it was offered.
-    .frame(maxWidth: 300 * scale, alignment: .leading)
-    .fixedSize(horizontal: false, vertical: true)
-    .contentShape(Capsule(style: .continuous))
-  }
-
-  private func floatingTriggerContent(showsBranch: Bool) -> some View {
-    HStack(spacing: scaled(6)) {
-      if isAutoCreateSelected {
-        Image(systemName: "sparkles")
-          .font(.system(size: scaled(11), weight: .semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-      } else if let triggerLaneColor {
-        WorkLaneLogoMark(color: triggerLaneColor, laneIcon: selectedLane?.icon, emoji: selectedLane?.emoji, size: scaled(11))
-      }
-      Text(triggerTitle)
-        .font(.system(size: scaled(13), weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-        .layoutPriority(1)
-      if showsBranch, let branch = triggerBranchLabel {
-        Text(branch)
-          .font(.adeMono(scaled(11)))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-          .fixedSize()
-      }
-      Image(systemName: "chevron.up.chevron.down")
-        .font(.system(size: scaled(9), weight: .semibold))
-        .foregroundStyle(ADEColor.textMuted)
-    }
   }
 
   @ViewBuilder
@@ -274,8 +203,6 @@ struct WorkLanePickerMenu: View {
   var isLaneDisabled: ((LaneSummary) -> Bool)? = nil
   @Binding var searchQuery: String
   let onSelect: (String) -> Void
-  /// Where "New lane" starts ("from origin/main"); nil hides the line.
-  var newLaneStartDetail: String? = nil
 
   @FocusState private var searchFocused: Bool
 
@@ -353,18 +280,9 @@ struct WorkLanePickerMenu: View {
           .font(.system(size: 13, weight: .medium))
           .foregroundStyle(ADEColor.textSecondary)
           .frame(width: 18)
-        VStack(alignment: .leading, spacing: 2) {
-          Text("New lane")
-            .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
-            .foregroundStyle(ADEColor.textPrimary)
-          if let newLaneStartDetail, !newLaneStartDetail.isEmpty {
-            Text(newLaneStartDetail)
-              .font(.adeMono(11.5))
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-              .truncationMode(.middle)
-          }
-        }
+        Text("New lane")
+          .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+          .foregroundStyle(ADEColor.textPrimary)
         Spacer(minLength: 8)
         if isSelected {
           Image(systemName: "checkmark")
@@ -435,3 +353,317 @@ struct WorkLanePickerMenu: View {
   }
 }
 
+// MARK: - Project and lane (the left start pill's sheet)
+
+/// One project of the sheet.
+struct WorkStartPlaceProject: Identifiable, Equatable {
+  let id: String
+  let name: String
+  var iconDataUrl: String?
+  var isSelected = false
+}
+
+/// One lane of the picked project, or "New lane".
+struct WorkStartPlaceLane: Identifiable {
+  let id: String
+  let name: String
+  /// Its branch, or where a new lane starts ("from origin/main").
+  var detail: String?
+  var color: Color = ADEColor.textSecondary
+  var icon: LaneIcon?
+  var emoji: String?
+  var isNew = false
+  var isSelected = false
+
+  /// `startDetail`: nil until the project's new-lane defaults are read.
+  static func new(startDetail: String? = nil, isSelected: Bool) -> Self {
+    Self(id: workAutoCreateLaneSentinelId, name: "New lane", detail: startDetail, isNew: true, isSelected: isSelected)
+  }
+
+  static func existing(_ lane: LaneSummary, id: String? = nil, isSelected: Bool) -> Self {
+    let branch = normalizedPrBranchName(lane.branchRef)
+    return Self(
+      id: id ?? lane.id,
+      name: lane.displayName,
+      detail: branch.isEmpty ? nil : branch,
+      color: LaneColorPalette.displayColor(forHex: lane.color, fallback: ADEColor.textSecondary),
+      icon: lane.icon,
+      emoji: lane.emoji,
+      isSelected: isSelected
+    )
+  }
+}
+
+/// Which project, and which lane of it: one list with one search. The picked
+/// project's lanes come first; a project pick stays here to show its lanes,
+/// a lane pick closes the sheet.
+struct WorkStartPlaceSheet: View {
+  let projects: [WorkStartPlaceProject]
+  let lanes: [WorkStartPlaceLane]
+  var lanesLoading = false
+  /// An account with no projects: the first message makes one.
+  var startsNewProject = false
+  let onPickProject: (String) -> Void
+  let onPickLane: (String) -> Void
+  /// Opens the sheet that adds a project; nil where the screen has none.
+  var onOpenProject: (() -> Void)?
+
+  @Environment(\.dismiss) private var dismiss
+  @State private var query = ""
+  @State private var showsAllLanes = false
+  @FocusState private var searchFocused: Bool
+
+  /// Lanes shown before "Show all", with the picked one always among them.
+  private static let shortLaneCount = 3
+  private static let topId = "place-top"
+
+  private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  private var shownLanes: [WorkStartPlaceLane] {
+    guard trimmedQuery.isEmpty else {
+      return lanes.filter {
+        $0.name.localizedStandardContains(trimmedQuery) || ($0.detail?.localizedStandardContains(trimmedQuery) ?? false)
+      }
+    }
+    // One lane over the short list reads better than a row that says so.
+    guard !showsAllLanes, lanes.count > Self.shortLaneCount + 1 else { return lanes }
+    var short = Array(lanes.prefix(Self.shortLaneCount))
+    if let picked = lanes.first(where: \.isSelected), !short.contains(where: { $0.id == picked.id }) {
+      short[short.count - 1] = picked
+    }
+    return short
+  }
+
+  private var shownProjects: [WorkStartPlaceProject] {
+    // The picked one leads: in a long list its check would be out of sight.
+    guard !trimmedQuery.isEmpty else { return projects.filter(\.isSelected) + projects.filter { !$0.isSelected } }
+    return projects.filter { $0.name.localizedStandardContains(trimmedQuery) }
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollViewReader { scroll in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 0) {
+            if startsNewProject {
+              newProjectCard
+            } else {
+              searchField.id(Self.topId)
+              laneSection
+              projectSection(scroll)
+            }
+          }
+          .padding(.horizontal, 16)
+          .padding(.top, 8)
+          .padding(.bottom, 24)
+          .frame(maxWidth: 560)
+          .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle(startsNewProject ? "Project" : "Project and lane")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") { dismiss() }
+        }
+      }
+    }
+    .presentationDetents(startsNewProject ? [.height(220)] : [.large])
+    .presentationDragIndicator(.visible)
+    .adeInspectable("Work.StartPlace")
+  }
+
+  private var searchField: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "magnifyingglass")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textMuted)
+        .accessibilityHidden(true)
+      TextField("Search projects and lanes", text: $query)
+        .textFieldStyle(.plain)
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .submitLabel(.done)
+        .focused($searchFocused)
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
+        .accessibilityIdentifier("place-search")
+      if !query.isEmpty {
+        Button("Clear search", systemImage: "xmark.circle.fill") { query = "" }
+          .labelStyle(.iconOnly)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textMuted)
+          .buttonStyle(.plain)
+      }
+    }
+    .padding(.horizontal, 12)
+    .frame(minHeight: 40)
+    .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+  }
+
+  @ViewBuilder
+  private var laneSection: some View {
+    let shown = shownLanes
+    // A search with no lane in it leaves the page to the projects.
+    if lanesLoading || !shown.isEmpty {
+      header("Lane")
+      ADESettingsRows {
+        ForEach(shown) { lane in
+          Button {
+            onPickLane(lane.id)
+            dismiss()
+          } label: {
+            row(lane.name, detail: lane.detail, monoDetail: true, isSelected: lane.isSelected) {
+              if lane.isNew {
+                Image(systemName: "sparkles")
+                  .font(.system(size: 15, weight: .medium))
+                  .foregroundStyle(ADEColor.textSecondary)
+              } else {
+                WorkLaneLogoMark(color: lane.color, laneIcon: lane.icon, emoji: lane.emoji, size: 14)
+              }
+            }
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          // While another computer's lanes load, a listed lane can be the
+          // last computer's: only a new lane is a sure pick.
+          .disabled(lanesLoading && !lane.isNew)
+          .accessibilityAddTraits(lane.isSelected ? .isSelected : [])
+        }
+        if lanesLoading {
+          ProgressView()
+            .controlSize(.small)
+            .frame(maxWidth: .infinity, minHeight: 48)
+        } else if trimmedQuery.isEmpty, shown.count < lanes.count {
+          Button { showsAllLanes = true } label: {
+            Text("Show all \(lanes.count - lanes.filter(\.isNew).count) lanes")
+              .font(.subheadline)
+              .foregroundStyle(ADEColor.accentText)
+              .padding(.horizontal, ADEKit.inset)
+              .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func projectSection(_ scroll: ScrollViewProxy) -> some View {
+    let shown = shownProjects
+    header("Project")
+    if projects.isEmpty {
+      VStack(spacing: 10) {
+        Text("No projects yet")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+        if let onOpenProject {
+          Button("New or open project", systemImage: "plus", action: onOpenProject)
+            .font(.footnote.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(ADEColor.accent)
+            .accessibilityIdentifier("hub-composer-add-project")
+        }
+      }
+      .frame(maxWidth: .infinity)
+      .padding(12)
+    } else if shown.isEmpty {
+      Text("No project matches \u{201C}\(trimmedQuery)\u{201D}")
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, ADEKit.inset)
+    } else {
+      ADESettingsRows {
+        ForEach(shown) { project in
+          Button {
+            guard !project.isSelected else { return }
+            query = ""
+            searchFocused = false
+            showsAllLanes = false
+            onPickProject(project.id)
+            // Its lanes are at the top.
+            withAnimation(.snappy(duration: 0.25)) { scroll.scrollTo(Self.topId, anchor: .top) }
+          } label: {
+            row(project.name, detail: nil, isSelected: project.isSelected) {
+              HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: project.isSelected, name: project.name)
+            }
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          .accessibilityAddTraits(project.isSelected ? .isSelected : [])
+        }
+      }
+    }
+  }
+
+  /// The first message makes a project; the one other way in opens a project
+  /// the person has.
+  private var newProjectCard: some View {
+    ADESettingsRows {
+      Button { dismiss() } label: {
+        row(hubNewProjectTitle, detail: nil, isSelected: true) {
+          Image(systemName: "plus")
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(ADEColor.accentText)
+        }
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityAddTraits(.isSelected)
+      if let onOpenProject {
+        Button(action: onOpenProject) {
+          row("Open an existing project", detail: nil, isSelected: false) {
+            Image(systemName: "folder")
+              .font(.system(size: 15, weight: .medium))
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityIdentifier("hub-composer-add-project")
+      }
+    }
+  }
+
+  private func header(_ title: String) -> some View {
+    Text(title)
+      .font(.footnote.weight(.semibold))
+      .foregroundStyle(ADEColor.textSecondary)
+      .accessibilityAddTraits(.isHeader)
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.top, 18)
+      .padding(.bottom, 6)
+  }
+
+  private func row<Icon: View>(
+    _ title: String,
+    detail: String?,
+    monoDetail: Bool = false,
+    isSelected: Bool,
+    @ViewBuilder icon: () -> Icon
+  ) -> some View {
+    HStack(spacing: 12) {
+      icon().frame(width: 24, height: 24)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(.body.weight(isSelected ? .semibold : .regular))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+        if let detail, !detail.isEmpty {
+          Text(detail)
+            .font(monoDetail ? .adeMono(11.5) : .footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Image(systemName: "checkmark")
+        .font(.system(size: 15, weight: .semibold))
+        .foregroundStyle(ADEColor.accentText)
+        .opacity(isSelected ? 1 : 0)
+        .accessibilityHidden(true)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 8)
+    .frame(minHeight: 48)
+  }
+}

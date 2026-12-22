@@ -56,13 +56,16 @@ struct PrsRootInputs: Equatable {
        GitHubAccountConnection.shared.state != .unsupported,
        let project = sync.activeProject {
       let accountProject = sync.accountProjectForActiveProject() ?? prsAccountProject(forFolder: project, sync: sync)
-      if let owner = project.repoOwner, let name = project.repoName {
-        directRepoOwner = owner
-        directRepoName = name
-      } else if let accountProject, accountProject.host == "github.com" {
-        // A cached folder can lack its repository; its account project has it.
-        directRepoOwner = accountProject.owner
-        directRepoName = accountProject.name
+      if let accountProject {
+        // Its account project says where it lives (a cached folder can lack
+        // its repository): off github.com, nothing is asked of GitHub.
+        if let repo = accountProject.gitHubRepo {
+          directRepoOwner = repo.owner
+          directRepoName = repo.name
+        }
+      } else if !sync.restingProjectIsNotOnGitHub {
+        directRepoOwner = project.repoOwner
+        directRepoName = project.repoName
       }
       // The computer that holds this folder, which can differ from the one
       // the phone tried last.

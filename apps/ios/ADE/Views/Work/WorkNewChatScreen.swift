@@ -289,7 +289,7 @@ extension WorkNewSessionMode {
 /// composers. Restored as the default when the composer opens so the choice
 /// survives app restarts, project switches, and launching a session — desktop
 /// keeps the same choice per project in `WorkProjectViewState.draftKind`.
-/// Written ONLY on an explicit tap of the Chat/CLI switcher, never by
+/// Written ONLY on an explicit pick in the Chat/CLI menu, never by
 /// programmatic model-availability fallbacks, so a stored CLI choice that a
 /// restored chat-only model can't honor drops to chat for that session without
 /// discarding the preference. Shared between the in-project New Chat screen and
@@ -327,7 +327,7 @@ enum WorkNewSessionModePreferences {
   /// and the current model: honors the stored choice but drops a CLI preference
   /// to chat when the model can't run in CLI. Pure — reads and writes no store —
   /// so it is safe to reuse from init and from live per-project switches without
-  /// ever overwriting an explicit switcher choice.
+  /// ever overwriting an explicit menu choice.
   static func resolvedMode(
     stored: WorkNewSessionMode?,
     modelId: String,
@@ -392,6 +392,108 @@ struct WorkSessionTypeSwitcher: View {
     .background(ADEKit.track, in: Capsule(style: .continuous))
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Session type")
+  }
+}
+
+/// What a new start is: a chat or an agent CLI (kept for the project), or one
+/// of the two that begin at once, a shell and an imported session. The Hub's
+/// composer has it beside the model. New Chat has Chat and CLI at its top, and
+/// puts only `startRows` in the composer's menu.
+struct WorkStartModeMenu: View {
+  /// A row that acts at once. A blocked one stays, dimmed, and says why.
+  struct Start {
+    /// Nil while it can start.
+    var blocked: String?
+    let action: () -> Void
+  }
+
+  let mode: WorkNewSessionMode
+  let disabled: Bool
+  /// Only an explicit pick calls this, so the caller can keep the choice.
+  let onSelect: (WorkNewSessionMode) -> Void
+  let shell: Start
+  let importSession: Start
+  private(set) var showsTitle = true
+
+  @ScaledMetric(relativeTo: .caption) private var chevronSize: CGFloat = 9
+
+  /// The same menu with its icon alone, for a narrow toolbar.
+  var iconOnly: Self {
+    var copy = self
+    copy.showsTitle = false
+    return copy
+  }
+
+  init(
+    mode: WorkNewSessionMode,
+    disabled: Bool,
+    onSelect: @escaping (WorkNewSessionMode) -> Void,
+    shell: Start,
+    importSession: Start
+  ) {
+    self.mode = mode
+    self.disabled = disabled
+    self.onSelect = onSelect
+    self.shell = shell
+    self.importSession = importSession
+  }
+
+  var body: some View {
+    ADEMenu {
+      Picker("Start as", selection: Binding(
+        get: { mode },
+        set: { if $0 != mode { onSelect($0) } }
+      )) {
+        ForEach(WorkNewSessionMode.allCases) { mode in
+          Label(mode.title, systemImage: mode.systemImage).tag(mode)
+        }
+      }
+      .pickerStyle(.inline)
+      .labelsHidden()
+      startRows
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: mode.systemImage)
+          .font(.caption.weight(.medium))
+        if showsTitle {
+          Text(mode.title)
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
+        }
+        Image(systemName: "chevron.down")
+          .font(.system(size: chevronSize, weight: .bold))
+          .foregroundStyle(ADEColor.textMuted)
+      }
+      .foregroundStyle(ADEColor.textSecondary)
+      .padding(.horizontal, 4)
+      .frame(minHeight: 28)
+      // A finger's height around the drawn row.
+      .contentShape(Rectangle().inset(by: -8))
+    }
+    .disabled(disabled)
+    .accessibilityLabel("Start as")
+    .accessibilityValue(mode.title)
+    .accessibilityHint(mode.accessibilityDescription)
+    .accessibilityIdentifier("start-mode")
+  }
+
+  /// Shell and Import session.
+  var startRows: some View {
+    Section {
+      startRow("Shell", symbol: "terminal", start: shell)
+      startRow("Import session", symbol: "square.and.arrow.down", start: importSession)
+    }
+    .disabled(disabled)
+  }
+
+  private func startRow(_ title: String, symbol: String, start: Start) -> some View {
+    Button(action: start.action) {
+      Text(title)
+      if let blocked = start.blocked { Text(blocked) }
+      Image(systemName: symbol)
+    }
+    .disabled(start.blocked != nil)
   }
 }
 
@@ -599,30 +701,26 @@ private func workReplacingRegexMatches(
 
 /// Progressive-disclosure tiers for the new-chat header. The screen picks one
 /// from the measured height left for the scrollable header after the pinned
-/// lane picker and the (growable) composer have taken their space — never from
+/// start pills and the (growable) composer have taken their space, never from
 /// keyboard notifications, so composer growth and the keyboard collapse the
 /// header the same way.
 enum WorkNewChatHeaderTier: Int, Comparable {
   /// Nothing but the pinned rows fit.
   case hidden = 0
-  /// Action chips only.
-  case minimal = 1
-  /// Action chips + usage carousel.
-  case compact = 2
-  /// Welcome, workspace, chips and usage carousel.
-  case full = 3
+  /// Usage carousel only.
+  case compact = 1
+  /// Welcome, action chips and usage carousel.
+  case full = 2
 
   static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 
   var showsBranding: Bool { self == .full }
   var showsUsageCarousel: Bool { self >= .compact }
-  var showsActionChips: Bool { self >= .minimal }
 
   /// Minimum scroll-area height each tier needs, richest first.
   private static let thresholds: [(tier: Self, minHeight: CGFloat)] = [
     (.full, 300),
     (.compact, 190),
-    (.minimal, 96),
   ]
 
   /// Extra height required to step *up* a tier, so revealing content that then
@@ -638,7 +736,7 @@ enum WorkNewChatHeaderTier: Int, Comparable {
   }
 }
 
-/// The welcome and usage panel yield space to the pinned lane picker and
+/// The welcome and usage panel yield space to the pinned start pills and
 /// composer as the keyboard opens or the draft grows.
 struct WorkNewChatScreen: View {
   @AppStorage(StreamerMode.key) private var streamerMode = false
@@ -647,7 +745,6 @@ struct WorkNewChatScreen: View {
   var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject var machineFleet: MachineFleet
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// Where a start this page runs gets its machine (`WorkPhoneLaunchSource`).
   @Environment(\.workPhoneLaunchSource) var phoneLaunchSource
 
@@ -656,9 +753,8 @@ struct WorkNewChatScreen: View {
   /// The opened page this is (`WorkNewChatRoute.id`), so a fold or an unfold
   /// that builds it again keeps its picks.
   let pageId: UUID?
-  /// Project scope for the per-project Chat/CLI interface preference. Captured at
-  /// construction (the screen is pushed for the active project) so it is stable
-  /// while shown.
+  /// The active project: the scope of the per-project Chat/CLI preference and
+  /// of every read here. The left pill can switch it while the page is open.
   let activeProjectId: String?
   let activeProjectRootPath: String?
   let onStarted: @MainActor (AgentChatSessionSummary, String, Bool, String?, [AgentChatFileRef]) async -> Void
@@ -680,19 +776,35 @@ struct WorkNewChatScreen: View {
   @State var selectedMachineKey: String?
   /// This copy of the page looked for its picks (`WorkNewChatPoseCarry`).
   @State private var poseCarryChecked = false
-  /// Mac picked for a new cloud lane (`CloudComputerSegment`); Linux each time the screen opens.
+  /// Mac picked for a new cloud lane (the Run on sheet); Linux each time the screen opens.
   @State private var cloudMac = false
-  /// The Linux size a new cloud lane asks for (`CloudComputerSegment`), Small each time the screen opens.
+  /// The Linux size a new cloud lane asks for (the Run on sheet), Small each time the screen opens.
   @State private var cloudSizeId = cloudDefaultStartSizeId
   /// The person chose `cloudSizeId` in the menu: the start says `picked`, so
   /// the server keeps it as chosen.
   @State private var cloudSizePicked = false
-  /// The New computer sheet is open. Held here, not in the pill, so an
-  /// iPhone Duo unfold that draws the pill again keeps it open.
-  @State private var cloudComputerMenuOpen = false
+  /// The pills' sheets are open. Held here, not in the pills, so an iPhone
+  /// Duo unfold that draws the pills again keeps them open.
+  @State private var placePresented = false
+  /// The open project's icon, as the place sheet shows it: a copy on a
+  /// computer can have one where DAEX Cloud has none.
+  @State private var placeIcon: String?
+  @State private var runOnPresented = false
+  /// A project of another computer that is being opened: what the pills show,
+  /// and Send waits, until that computer answers.
+  @State private var openingPlace: WorkNewChatOpenTarget?
+  /// A project whose computer did not answer: the pills keep showing it and
+  /// Send waits, until a retry reaches it or the person picks another place.
+  @State private var unreachedPlace: WorkNewChatOpenTarget?
+  @State private var importPresented = false
   /// That machine's lanes (namespaced ids), when it is not the primary one.
   @State private var remoteLanes: [LaneSummary] = []
   @State private var remoteLanesLoading = false
+  /// The newest read of a computer's lanes; an older one changes nothing.
+  @State private var remoteLanesGeneration = 0
+  /// Goes up with every lane the person picks, so a read that began before
+  /// the pick does not replace it.
+  @State private var lanePickGeneration = 0
   /// Set when the chosen model has no account on the chosen machine.
   @State private var machineModelHint: String?
   @State var provider: String = "claude"
@@ -760,17 +872,17 @@ struct WorkNewChatScreen: View {
   /// tier is chosen from what is left between them.
   @State private var scrollAreaHeight: CGFloat = 0
   @State private var bottomControlsHeight: CGFloat = 0
-  /// Word-mark + action chips, as laid out.
-  @State private var headerContentHeight: CGFloat = 0
-  /// Composer keyboard focus, hoisted out of the composer bar so presenting the
-  /// lane sheet can park it and restore it on dismiss (mirrors
-  /// `HubComposerDrawer`'s destination-picker focus restore).
+  /// The headline and the action chips, as laid out.
+  @State private var headlineHeight: CGFloat = 0
+  /// Composer keyboard focus, hoisted out of the composer bar so a pill's
+  /// sheet can park it and restore it on dismiss.
   @State private var composerFocused: Bool = false
-  @State private var composerFocusedBeforeLaneSheet: Bool = false
+  @State private var composerFocusedBeforeSheet: Bool = false
   /// Where "New lane" starts ("from origin/main"), read the first time the
-  /// lane sheet opens, never on page load.
+  /// place sheet opens, never on page load.
   @State private var newLaneStartDetail: String?
-  @State private var newLaneStartDetailRequested = false
+  /// The project and computer that detail was asked for.
+  @State private var newLaneStartScope: WorkNewChatStartScope?
   /// The selection the screen opened on, so the host's launch defaults only
   /// replace it while the user has not picked anything here yet.
   private let openingSelection: WorkComposerPreferences.Selection
@@ -799,6 +911,8 @@ struct WorkNewChatScreen: View {
   @State private var freeDefaultModelId: String?
   /// Tells the page when a machine's free models were read again.
   @ObservedObject private var freeModelsStore = WorkFreeModelsStatusStore.shared
+  /// Lives as long as this copy of the page does (`WorkNewChatPoseCarry`).
+  @StateObject private var pageLifetime = WorkNewChatPageLifetime()
 
   init(
     lanes: [LaneSummary],
@@ -847,7 +961,7 @@ struct WorkNewChatScreen: View {
     // sessionMode onChange from firing and resetting runtimeMode to the provider
     // default. A stored CLI choice is only honored when the restored model can
     // actually run in CLI; otherwise the session opens on chat WITHOUT rewriting
-    // the stored preference (a later switcher tap overwrites it).
+    // the stored preference (a later menu pick overwrites it).
     _sessionMode = State(initialValue: WorkNewSessionModePreferences.resolvedMode(
       stored: WorkNewSessionModePreferences.load(projectId: activeProjectId),
       modelId: restoredModelId,
@@ -940,7 +1054,6 @@ struct WorkNewChatScreen: View {
       mac: $cloudMac,
       sizeId: $cloudSizeId,
       sizePicked: $cloudSizePicked,
-      menuOpen: $cloudComputerMenuOpen,
       cloudStore: cloudStore,
       cloudLaunches: cloudLaunches
     )
@@ -980,9 +1093,25 @@ struct WorkNewChatScreen: View {
   }
 
   private var cloudLaneOrigin: String? {
-    syncService.activeAccountProjectForCloud.map {
-      $0.canonicalCloudOrigin ?? "\($0.host)/\($0.owner)/\($0.name)".lowercased()
-    }
+    syncService.activeAccountProjectForCloud?.canonicalCloudOrigin
+  }
+
+  /// Why DAEX Cloud can't run the open project at all; nil when it can.
+  var projectCloudRefusal: String? {
+    workNewChatProjectCloudRefusal(syncService: syncService)
+  }
+
+  /// The open project is only on a computer that is away, and DAEX Cloud
+  /// can't run it: nothing here can take the chat.
+  private var hasNoStartPlace: Bool {
+    selectedMachineKey == nil && openingPlace == nil && unreachedPlace == nil
+      && syncService.isAccountProjectScope && projectCloudRefusal != nil
+  }
+
+  /// The place the pills show can take the chat now.
+  var startPlaceIsReady: Bool {
+    openingPlace == nil && unreachedPlace == nil && !hasNoStartPlace
+      && !(isCloudSelected && projectCloudRefusal != nil)
   }
 
   /// Fast on ADE Cloud is the catalog model's own flag, never this
@@ -995,6 +1124,7 @@ struct WorkNewChatScreen: View {
   /// can't start work now, what a model that signs in on the desktop needs,
   /// or that only a Small still runs at 0 credits. `warns` draws it orange.
   private var cloudFootnote: (text: String, warns: Bool)? {
+    if isCloudSelected || hasNoStartPlace, let refusal = projectCloudRefusal { return (refusal, true) }
     guard isCloudSelected else { return nil }
     let pick = cloudPick
     if let refusal = cloudStore.startRefusal(pick.startSize) { return (refusal, true) }
@@ -1112,21 +1242,25 @@ struct WorkNewChatScreen: View {
   }
 
   private var screenBody: some View {
-    // Keep the lane picker and composer over the same backdrop as the header.
+    // Keep the start pills and composer over the same backdrop as the header.
     ScrollView {
       // Outer stack is unspaced so the collapsed carousel below contributes
       // neither height nor inter-item spacing.
       VStack(spacing: 0) {
-        VStack(spacing: 12) {
-          if headerTier.showsBranding {
-            newChatWelcome
-          }
-
-          if headerTier.showsActionChips {
+        if headerTier.showsBranding {
+          // The free height goes in equal parts above the logo, under it and
+          // under the headline, so the logo is midway between the switcher
+          // and the headline. What is left stays under the usage card.
+          headerGap(minimum: Self.logoGap)
+          ADEBrandGlyphHero(height: brandGlyphHeight, tint: ADEColor.textPrimary)
+          headerGap(minimum: Self.logoGap)
+          VStack(spacing: 12) {
+            newChatHeadline
             sessionActionChips
           }
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headlineHeight = $0 }
+          headerGap(minimum: Self.usageCardGap)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerContentHeight = $0 }
 
         // The carousel stays mounted at every tier and collapses to nothing
         // when the tier hides it: it owns `@State` stats behind a
@@ -1141,10 +1275,12 @@ struct WorkNewChatScreen: View {
           .opacity(headerTier.showsUsageCarousel ? 1 : 0)
           .allowsHitTesting(headerTier.showsUsageCarousel)
           .accessibilityHidden(!headerTier.showsUsageCarousel)
+
+        Spacer(minLength: 0)
       }
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
-      .padding(.top, headerTier.showsBranding ? 12 : 8)
+      .padding(.top, headerTier.showsBranding ? 0 : 8)
       .padding(.bottom, headerTier == .compact ? 8 : 16)
       .frame(minHeight: headerTier.showsBranding ? max(0, scrollAreaHeight - bottomControlsHeight) : nil)
     }
@@ -1158,18 +1294,11 @@ struct WorkNewChatScreen: View {
     .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: headerTier)
     .safeAreaInset(edge: .bottom, spacing: 0) {
       VStack(spacing: 8) {
-        // Pinned: the lane picker must stay reachable no matter how tall the
-        // composer grows or whether the keyboard is up.
-        // Left-aligned in one row, on the prompt box's own left edge.
-        laneSelector
+        // Pinned: where the chat starts stays reachable no matter how tall the
+        // composer grows or whether the keyboard is up. On the prompt box's
+        // own left edge.
+        startControls
           .padding(.horizontal, 10)
-
-        if let choice = cloudPick.choice {
-          CloudComputerLine(choice: choice)
-            .padding(.horizontal, 14)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: cloudSizeId)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: cloudMac)
-        }
 
         if let cloudFootnote {
           Text(cloudFootnote.text)
@@ -1177,9 +1306,13 @@ struct WorkNewChatScreen: View {
             .foregroundStyle(cloudFootnote.warns ? ADEColor.warning : ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(WorkNewChatNotePlane())
             .padding(.horizontal, 14)
             .adeInspectable("Work.NewChat.CloudFootnote")
-          if cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize) {
+          if projectCloudRefusal != nil {
+            // No sign-in and no ads change what this project needs.
+            EmptyView()
+          } else if cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize) {
             GitHubAuthRecoveryControls(
               forCloudLaunch: true,
               connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
@@ -1250,7 +1383,7 @@ struct WorkNewChatScreen: View {
       scrollAreaHeight = height
       applyHeaderHeight()
     }
-    .adeAtmosphericBackground(.ambient)
+    .adeAtmosphericBackground(.hero)
     .adeNavigationGlass()
     .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
@@ -1267,29 +1400,18 @@ struct WorkNewChatScreen: View {
     }
     .navigationBarBackButtonHidden(displayHasEdgeRail)
     .modifier(WorkNewChatTopBackButton(shown: displayHasEdgeRail) { dismiss() })
-    .toolbar {
-      // The busy spinner rides beside the switcher, in the same item: a
-      // trailing item declared only while busy left an empty glass circle
-      // over the composer when it went away (the edge bar does not drop a
-      // removed item), and an always-declared empty one draws the circle too.
-      ToolbarItem(placement: .principal) {
-        WorkSessionTypeSwitcher(selection: $sessionMode, onUserSelect: { mode in
-          WorkNewSessionModePreferences.save(mode, projectId: activeProjectId)
-        })
-        .overlay(alignment: .trailing) {
-          if busy {
-            ProgressView()
-              .controlSize(.small)
-              .offset(x: 28)
-          }
-        }
-      }
-    }
+    .modifier(WorkNewChatTopSwitcher(
+      selection: $sessionMode,
+      busy: busy,
+      disabled: busy || shellLaunchBusy,
+      onUserSelect: { mode in WorkNewSessionModePreferences.save(mode, projectId: activeProjectId) }
+    ))
     // First: the page a fold or an unfold just built again keeps its picks.
     .onChange(of: poseCarry, initial: true) { _, next in
       let carry = WorkNewChatPoseCarry.shared
       if !poseCarryChecked {
         poseCarryChecked = true
+        pageLifetime.hold(pageId)
         if let pageId, carry.pageId == pageId, let kept = carry.picks {
           restore(kept)
           return
@@ -1302,8 +1424,7 @@ struct WorkNewChatScreen: View {
       // A sign-in or key may have changed since the last read: DAEX Cloud's next load reads them again.
       cloudLaunches.signInsMayHaveChanged()
       // No computer of the person's own serves this project: start on ADE Cloud.
-      if selectedMachineKey == nil, workNewChatPrefersCloud(syncService: syncService) {
-        selectMachine(workNewChatCloudOption())
+      if selectDefaultMachine() {
         // Opened from a lane of the focused cloud computer: that lane stays picked.
         if focusedIsCloudComputer, let preferredLaneId, let key = syncService.focusedMachineKey {
           let ids = [preferredLaneId, workRemoteLaneId(machineKey: key, laneId: preferredLaneId)]
@@ -1311,13 +1432,13 @@ struct WorkNewChatScreen: View {
         }
       }
       // A lane of another machine opens the page on that machine.
-      if selectedMachineKey == nil,
+      if selectedMachineKey == nil, openingPlace == nil,
          let preferredLaneId,
          let remote = workParseRemoteLaneId(preferredLaneId),
          remote.machineKey != syncService.focusedMachineKey {
         selectedMachineKey = remote.machineKey
         selectedLaneId = preferredLaneId
-        Task { await loadRemoteLanes(keepSelection: true) }
+        startRemoteLanesLoad(keepSelection: true)
       }
       if selectedLaneId.isEmpty {
         selectedLaneId = defaultNewSessionLane?.id ?? ""
@@ -1359,7 +1480,7 @@ struct WorkNewChatScreen: View {
     // "A newer version is out" for the composer's model on the chosen machine.
     .modifier(WorkModelUpgradeRefreshTask(key: modelUpgradeTaskKey) { await refreshModelUpgrade() })
     .task(id: launchAccountsTaskKey) { await loadLaunchAccounts() }
-    .cloudComputerMenuSheet(isPresented: $cloudComputerMenuOpen, choice: cloudPick.choice)
+    .modifier(startSheets)
     .workCloudFreeModelsAsk($cloudFreeModelsAsk)
     .sheet(isPresented: $linearIssuePickerPresented) {
       WorkLinearIssuePickerSheet(syncService: syncService, onPick: addLinearLaunchIssue)
@@ -1412,6 +1533,8 @@ struct WorkNewChatScreen: View {
         cloudCatalog: isCloudSelected ? (cloudLaunches.catalog ?? .pending) : nil,
         // Free models are read and downloaded on the chosen machine only.
         freeModelsMachine: selectedMachineHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable,
+        // So is the main list: another computer's models, never the open one's.
+        catalogMachine: pickerCatalogMachine,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           modelPickedByPerson = true
           // An older version picked by hand turns its newer-version pair down.
@@ -1446,6 +1569,13 @@ struct WorkNewChatScreen: View {
     guard !isCloudSelected else { return nil }
     guard let selectedMachineKey else { return syncService }
     return machineFleet.connection(for: selectedMachineKey)
+  }
+
+  /// The computer the picker reads its main list from.
+  private var pickerCatalogMachine: WorkFreeModelsMachine {
+    guard selectedMachineKey != nil, !isCloudSelected else { return .automatic }
+    guard let host = selectedMachineHost else { return .unreachable }
+    return .host(host)
   }
 
   private var freeDefaultTaskKey: String {
@@ -1737,78 +1867,53 @@ struct WorkNewChatScreen: View {
     applyFreeModelSelection(freeModelSelection(id))
   }
 
-  private var newChatWelcome: some View {
-    let project = syncService.activeProject
-    let projectName = project?.id == activeProjectId ? project?.displayName : nil
-    let laneName = isAutoCreateLane ? "New lane" : selectedConcreteLane?.displayName
-    let workspace = [projectName, laneName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  /  ")
-    let compact = scrollAreaHeight > 0 && scrollAreaHeight - bottomControlsHeight < 370
-
-    return VStack(spacing: compact ? 6 : 10) {
-      ADEBrandGlyphHero(height: compact ? 30 : 44, tint: ADEColor.textPrimary)
-
-      Text(sessionMode == .chat ? "What would you like to work on?" : "Start a CLI session")
-        .font(compact ? .headline : .title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityAddTraits(.isHeader)
-
-      if !workspace.isEmpty {
-        HStack(spacing: 6) {
-          Image(systemName: laneName == nil ? "folder" : "arrow.triangle.branch")
-            .foregroundStyle(ADEColor.accentText)
-            .accessibilityHidden(true)
-          Text(verbatim: workspace)
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-            .truncationMode(.middle)
-            .multilineTextAlignment(.center)
-        }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(ADEColor.textSecondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(ADEKit.track, in: Capsule())
-      }
-    }
-    .frame(maxWidth: .infinity)
+  /// Little height above the composer: a smaller logo and headline.
+  private var brandingIsCompact: Bool {
+    scrollAreaHeight > 0 && scrollAreaHeight - bottomControlsHeight < 370
   }
 
-  @ViewBuilder
-  private var laneSelector: some View {
+  private var brandGlyphHeight: CGFloat { brandingIsCompact ? 30 : 44 }
+
+  /// The least space above and below the logo, and above the usage card.
+  private static let logoGap: CGFloat = 8
+  private static let usageCardGap: CGFloat = 16
+
+  /// A part of the page's free height, up to a limit so a tall screen keeps
+  /// the logo and the headline together.
+  private func headerGap(minimum: CGFloat) -> some View {
+    Color.clear
+      .frame(minHeight: minimum, maxHeight: 56)
+      .accessibilityHidden(true)
+  }
+
+  private var newChatHeadline: some View {
+    Text(sessionMode == .chat ? "What would you like to work on?" : "Start a CLI session")
+      .font(brandingIsCompact ? .headline : .title3.weight(.semibold))
+      .foregroundStyle(ADEColor.textPrimary)
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: true)
+      .accessibilityAddTraits(.isHeader)
+      .frame(maxWidth: .infinity)
+  }
+
+  /// The two pills, and what the picked computer can't run under them.
+  private var startControls: some View {
     VStack(alignment: .leading, spacing: 6) {
-      // Neither pill may be `fixedSize()`: the machine name and the lane name
-      // + branch are user data, and an ideal width larger than the screen
-      // made the whole page — usage card and composer included — lay out
-      // wider than the viewport until some later interaction forced a
-      // relayout. The machine pill keeps its width; the lane pill absorbs the
-      // squeeze and its own label truncates, or (large text) starts a row of
-      // its own. A new lane on DAEX Cloud joins the computer to the machine
-      // pill (`WorkNewChatMachineDropdown`'s `computer`).
-      WorkPillWrapLayout(wrapsBeforeCutting: dynamicTypeSize.isAccessibilitySize) {
-        WorkNewChatMachineDropdown(
-          options: machineOptions,
-          selected: selectedMachineOption,
-          onSelect: selectMachine,
-          computer: cloudPick.choice
-        )
-        .disabled(busy)
-        if remoteLanesLoading {
-          ProgressView().controlSize(.small)
-        } else {
-          WorkLanePickerDropdown(
-            lanes: visibleLanes,
-            selectedLaneId: $selectedLaneId,
-            onMenuPresentationChange: handleLaneSheetPresentation,
-            floatingGlass: true,
-            newLaneStartDetail: newLaneStartDetail
-          )
-        }
-      }
-      // A hard clamp: however wide the pills' ideal sizes are, the row reports
-      // the container's width, so nothing above it can grow.
-      .frame(maxWidth: .infinity, alignment: .leading)
-      if let machineModelHint {
+      let asked = openingPlace ?? unreachedPlace
+      WorkStartPills(
+        place: .init(
+          project: asked?.entry.name ?? syncService.activeProject?.displayName,
+          iconDataUrl: asked == nil ? placeIcon : asked?.entry.iconDataUrl,
+          lane: isAutoCreateLane ? "New lane" : selectedConcreteLane?.displayName ?? (remoteLanesLoading ? "\u{2026}" : "Select lane")
+        ),
+        runOn: runOnPill,
+        disabled: busy || openingPlace != nil,
+        onPlace: { openSheet($placePresented) },
+        onRunOn: { openSheet($runOnPresented) }
+      )
+      if let unreachedPlace {
+        unreachedNote(unreachedPlace)
+      } else if let machineModelHint {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
           Text(machineModelHint)
             .font(.caption)
@@ -1824,10 +1929,50 @@ struct WorkNewChatScreen: View {
               .accessibilityIdentifier("Work.NewChat.UseFreeModel")
           }
         }
+        .modifier(WorkNewChatNotePlane())
         .padding(.horizontal, 4)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var runOnPill: WorkStartPills.RunOn {
+    if let asked = openingPlace ?? unreachedPlace {
+      return .init(name: asked.copy.machineName, symbol: asked.machineSymbol, isLive: false)
+    }
+    if hasNoStartPlace { return .init(name: "Select computer", symbol: "desktopcomputer", isLive: false) }
+    let machine = selectedMachineOption
+    return machine.isCloud
+      ? .init(name: "Cloud", symbol: machine.symbol, detail: cloudPick.choice?.label)
+      : .init(name: machine.name, symbol: machine.symbol, isLive: machine.isLive)
+  }
+
+  /// The asked computer did not answer: try it again, or move the chat to
+  /// DAEX Cloud, which happens only on this tap.
+  private func unreachedNote(_ place: WorkNewChatOpenTarget) -> some View {
+    let cloud = workNewChatCloudOption(projectRefusal: projectCloudRefusal)
+    return HStack(alignment: .firstTextBaseline, spacing: 10) {
+      Text("Can\u{2019}t reach \(place.copy.machineName) right now.")
+        .font(.caption)
+        .foregroundStyle(ADEColor.warning)
+        .lineLimit(2)
+      Button("Try again") { openOnComputer(place) }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.accent)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityIdentifier("Work.NewChat.RetryComputer")
+      if cloud.refusal == nil {
+        Button("Use \(Brand.cloudName)") { selectMachine(cloud) }
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.accent)
+          .buttonStyle(.plain)
+          .fixedSize()
+          .accessibilityIdentifier("Work.NewChat.UseCloud")
+      }
+    }
+    .modifier(WorkNewChatNotePlane())
+    .padding(.horizontal, 4)
   }
 
   private var poseCarry: WorkNewChatPoseCarry.Picks {
@@ -1837,12 +1982,15 @@ struct WorkNewChatScreen: View {
       cloudMac: cloudMac,
       cloudSizeId: cloudSizeId,
       cloudSizePicked: cloudSizePicked,
-      cloudComputerMenuOpen: cloudComputerMenuOpen,
+      placePresented: placePresented,
+      runOnPresented: runOnPresented,
       text: firstMessage.text,
       issues: launchIssues,
       modelPickedByPerson: modelPickedByPerson,
       hostLaunchDefaultsChecked: hostLaunchDefaultsChecked,
-      fastModeAllowed: fastModeAllowed
+      fastModeAllowed: fastModeAllowed,
+      opening: openingPlace,
+      unreached: unreachedPlace
     )
   }
 
@@ -1852,15 +2000,21 @@ struct WorkNewChatScreen: View {
       selectMachine(workNewChatCloudOption())
     } else if let key = kept.machineKey {
       selectedMachineKey = key
-      Task { await loadRemoteLanes(keepSelection: true) }
+      if kept.unreached == nil { startRemoteLanesLoad(keepSelection: true) }
     } else {
       selectedMachineKey = nil
+    }
+    unreachedPlace = kept.unreached
+    // The copy of the page before this one began this open: follow the same one.
+    if let target = kept.opening, let open = WorkNewChatPoseCarry.shared.openTask, open.target == target {
+      follow(open.task, to: target)
     }
     if !kept.laneId.isEmpty { selectedLaneId = kept.laneId }
     cloudMac = kept.cloudMac
     cloudSizeId = kept.cloudSizeId
     cloudSizePicked = kept.cloudSizePicked
-    cloudComputerMenuOpen = kept.cloudComputerMenuOpen
+    placePresented = kept.placePresented
+    runOnPresented = kept.runOnPresented
     if firstMessage.text.isEmpty { firstMessage.text = kept.text }
     launchIssues = kept.issues
     // The computer's launch defaults never replace a model picked before.
@@ -1875,6 +2029,18 @@ struct WorkNewChatScreen: View {
     // A send in flight has already read its machine, account and issues.
     guard !busy else { return }
     errorMessage = nil
+    if option.isCloud, let refusal = projectCloudRefusal {
+      errorMessage = refusal
+      return
+    }
+    if let place = unreachedPlace {
+      // The same computer again is a retry of the project there.
+      guard option.machineKey != place.machineKey else {
+        openOnComputer(place)
+        return
+      }
+      unreachedPlace = nil
+    }
     guard option.machineKey != selectedMachineKey else {
       // DAEX Cloud picked again: a new lane there, as the first pick gives.
       if option.isCloud { selectedLaneId = workAutoCreateLaneSentinelId }
@@ -1891,11 +2057,8 @@ struct WorkNewChatScreen: View {
       // ADE Cloud: a new cloud lane by default, or one of the project's
       // cloud lanes. Its models come from the server's catalog.
       selectedPreset = nil
-      remoteLanes = workNewChatCloudLanes(
-        listed: syncService.cloudLanesForActiveProject(),
-        focusedCloudKey: focusedIsCloudComputer ? syncService.focusedMachineKey : nil,
-        focusedLanes: lanes
-      )
+      clearRemoteLanes()
+      remoteLanes = cloudLanes
       selectedLaneId = workAutoCreateLaneSentinelId
       machineModelHint = nil
       Task {
@@ -1905,7 +2068,7 @@ struct WorkNewChatScreen: View {
       return
     }
     if option.machineKey == nil {
-      remoteLanes = []
+      clearRemoteLanes()
       selectedLaneId = keepsAutoCreate ? workAutoCreateLaneSentinelId : (workNewChatPrimaryLane(lanes)?.id ?? "")
     } else {
       // A saved Custom harness resolves against the machine that owns its key
@@ -1913,7 +2076,7 @@ struct WorkNewChatScreen: View {
       // reason, so a selection made on the primary host must not ride along.
       selectedPreset = nil
       selectedLaneId = keepsAutoCreate ? workAutoCreateLaneSentinelId : ""
-      Task { await loadRemoteLanes(keepSelection: keepsAutoCreate) }
+      startRemoteLanesLoad(keepSelection: keepsAutoCreate)
     }
     checkModelOnMachine()
   }
@@ -1929,14 +2092,63 @@ struct WorkNewChatScreen: View {
     codexFastMode = false
   }
 
-  @MainActor
-  private func loadRemoteLanes(keepSelection: Bool) async {
+  /// DAEX Cloud's lanes of the open project.
+  private var cloudLanes: [LaneSummary] {
+    workNewChatCloudLanes(
+      listed: syncService.cloudLanesForActiveProject(),
+      focusedCloudKey: focusedIsCloudComputer ? syncService.focusedMachineKey : nil,
+      focusedLanes: lanes
+    )
+  }
+
+  /// The lanes shown belong to a computer or a project just left: they go at
+  /// once, and a read still in progress for them changes nothing.
+  private func clearRemoteLanes() {
+    remoteLanesGeneration &+= 1
+    remoteLanes = []
+    remoteLanesLoading = false
+  }
+
+  /// The open project as it is now, with the computer whose lanes are read.
+  /// A nil key: the open one.
+  private func startScope(machineKey: String?) -> WorkNewChatStartScope {
+    WorkNewChatStartScope(
+      projectId: syncService.activeProjectId ?? syncService.activeAccountProjectForCloud?.id,
+      root: syncService.activeProjectRootPath,
+      machineKey: machineKey ?? syncService.focusedMachineKey
+    )
+  }
+
+  /// Reads the picked computer's lanes, in place of the ones shown.
+  private func startRemoteLanesLoad(keepSelection: Bool) {
+    clearRemoteLanes()
     guard let key = selectedMachineKey, key != ADECloudMachine.id else { return }
     remoteLanesLoading = true
-    defer { remoteLanesLoading = false }
+    let generation = remoteLanesGeneration
+    let lanePick = lanePickGeneration
+    let scope = startScope(machineKey: key)
+    Task { @MainActor in
+      await loadRemoteLanes(
+        key: key, generation: generation, scope: scope, keepSelection: keepSelection, lanePick: lanePick
+      )
+      if remoteLanesGeneration == generation { remoteLanesLoading = false }
+    }
+  }
+
+  @MainActor
+  private func loadRemoteLanes(
+    key: String,
+    generation: Int,
+    scope: WorkNewChatStartScope,
+    keepSelection: Bool,
+    lanePick: Int
+  ) async {
+    func isCurrent() -> Bool {
+      remoteLanesGeneration == generation && selectedMachineKey == key && startScope(machineKey: key) == scope
+    }
     // A machine that is not connected is connected now (reading its lanes never wakes a cloud computer).
     let live = await machineFleet.connect(machineKey: key, wake: false)
-    guard selectedMachineKey == key else { return }
+    guard isCurrent() else { return }
     guard let repo = syncService.remoteLaneRepo(machineKey: key) else {
       errorMessage = "That machine has no checkout of this project."
       return
@@ -1950,13 +2162,16 @@ struct WorkNewChatScreen: View {
         repo: repo,
         timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
       )
-      guard selectedMachineKey == key else { return }
-      remoteLanes = snapshots.map(\.lane).filter { $0.archivedAt == nil }
-      if !keepSelection || !remoteLanes.contains(where: { $0.id == selectedLaneId }) && !isAutoCreateLane {
-        selectedLaneId = workNewChatPrimaryLane(remoteLanes)?.id ?? ""
+      guard isCurrent() else { return }
+      let read = snapshots.map(\.lane).filter { $0.archivedAt == nil }
+      remoteLanes = read
+      // A lane picked since the read began is newer than what the caller asked.
+      let keeps = keepSelection || lanePickGeneration != lanePick
+      if !keeps || !read.contains(where: { $0.id == selectedLaneId }) && !isAutoCreateLane {
+        selectedLaneId = workNewChatPrimaryLane(read)?.id ?? ""
       }
     } catch {
-      guard selectedMachineKey == key else { return }
+      guard isCurrent() else { return }
       errorMessage = "Can’t read \(repo.machineName)’s lanes: \(error.localizedDescription)"
     }
   }
@@ -2189,6 +2404,8 @@ struct WorkNewChatScreen: View {
   /// starts on, and the issues it starts with.
   @ViewBuilder
   private var launchOptionsMenu: some View {
+    // Chat and CLI are at the top of the page; these two start at once.
+    startModeMenu.startRows
     launchAccountMenu
     WorkLaunchIssueMenuSection(
       linearAvailable: canAttachLinearLaunchIssue && syncService.linearConnected,
@@ -2291,62 +2508,398 @@ struct WorkNewChatScreen: View {
     }
   }
 
-  /// Parks composer focus while the lane sheet is up and restores it after the
-  /// sheet has finished dismissing, so the flow stays continuous (same pattern
-  /// as HubComposerDrawer's destination picker) — but only if it had focus.
-  private func handleLaneSheetPresentation(_ presented: Bool) {
-    if presented {
-      composerFocusedBeforeLaneSheet = composerFocused
-      composerFocused = false
-      loadNewLaneStartDetailIfNeeded()
-    } else if composerFocusedBeforeLaneSheet {
-      composerFocusedBeforeLaneSheet = false
-      composerFocused = true
+  /// Parks composer focus while a pill's sheet is up; `sheetClosed` puts it
+  /// back once the sheet is gone, but only if the composer had it.
+  private func openSheet(_ presented: Binding<Bool>) {
+    composerFocusedBeforeSheet = composerFocused
+    composerFocused = false
+    presented.wrappedValue = true
+  }
+
+  private func sheetClosed() {
+    guard composerFocusedBeforeSheet else { return }
+    composerFocusedBeforeSheet = false
+    composerFocused = true
+  }
+
+  // MARK: Project and lane
+
+  private var activeProjectIcon: String? {
+    let own = syncService.activeProject?.iconDataUrl
+    return syncService.activeAccountProjectForCloud.map { $0.shownIcon(own) } ?? own
+  }
+
+  /// The two pills' sheets and the import page. A modifier of its own: the
+  /// screen's chain is already as long as the type checker takes.
+  private var startSheets: WorkNewChatStartSheets {
+    WorkNewChatStartSheets(
+      placePresented: $placePresented,
+      runOnPresented: $runOnPresented,
+      importPresented: $importPresented,
+      projectId: activeProjectId,
+      iconKey: "\(syncService.activeProject?.id ?? "")|\(syncService.rosterRevision)",
+      computer: cloudPick.choice,
+      onClosed: sheetClosed,
+      onProjectChanged: projectChanged,
+      // Built from the whole list, so read once per change, not per keystroke.
+      onIconChanged: { placeIcon = openEntry(in: projectEntries)?.iconDataUrl ?? activeProjectIcon },
+      onPlaceOpened: loadNewLaneStartDetailIfNeeded,
+      missingLanesKey: missingLanesKey,
+      onMissingLanes: onRefreshLanes,
+      runOnRows: { runOnRows },
+      onPickRunOn: pickRunOn,
+      place: { AnyView(placeSheet) },
+      importPage: { AnyView(importPage) }
+    )
+  }
+
+  /// Another project is open under the page: what it read for the last one goes.
+  private func projectChanged() {
+    newLaneStartDetail = nil
+    newLaneStartScope = nil
+    if placePresented { loadNewLaneStartDetailIfNeeded() }
+    // An open this page began settles the place itself when it ends.
+    guard openingPlace == nil, !busy else { return }
+    if unreachedPlace != nil {
+      // Still the project that did not answer, unless a computer's is open now.
+      guard syncService.activeProjectId != nil else { return }
+      startOver()
+    } else if isCloudSelected {
+      guard projectCloudRefusal == nil else {
+        startOver()
+        return
+      }
+      clearRemoteLanes()
+      remoteLanes = cloudLanes
+      if !isAutoCreateLane, selectedConcreteLane == nil { selectedLaneId = workAutoCreateLaneSentinelId }
+    } else if selectedMachineKey != nil {
+      startRemoteLanesLoad(keepSelection: isAutoCreateLane)
     }
   }
 
-  /// The project's new-lane start, read once per page and only while the host
-  /// answers. A slow answer never drops the connection: the line is a hint.
-  private func loadNewLaneStartDetailIfNeeded() {
-    guard !newLaneStartDetailRequested, syncService.canSendLiveRequests() else { return }
-    newLaneStartDetailRequested = true
-    Task { @MainActor in
-      let snapshot = try? await syncService.loadNewLaneDefaults(
-        targetProjectId: activeProjectId,
-        targetProjectRootPath: activeProjectRootPath,
-        disconnectOnTimeout: false
+  /// Set while a project this page changed to has no lanes here yet, and new
+  /// with each change of its rows: the Work list under the page reads nothing.
+  private var missingLanesKey: String? {
+    guard lanes.isEmpty, pageId != nil, WorkNewChatPoseCarry.shared.projectChangePageId == pageId,
+          let id = syncService.activeProjectId else { return nil }
+    return "\(id)|\(syncService.isAttached)|\(syncService.workProjectionRevision)"
+  }
+
+  private var projectEntries: [HubComposerProjectEntry] {
+    hubComposerEntries(syncService: syncService, fleet: machineFleet, isPicked: isOpenCopy)
+  }
+
+  private func isOpenCopy(_ copy: HubComposerCopy) -> Bool {
+    copy.machineKey == nil && copy.project.id == syncService.activeProjectId
+  }
+
+  private func openEntry(in entries: [HubComposerProjectEntry]) -> HubComposerProjectEntry? {
+    let accountId = syncService.activeAccountProjectForCloud?.id
+    return entries.first { $0.accountProjectId != nil && $0.accountProjectId == accountId }
+      ?? entries.first { $0.copies.contains(where: isOpenCopy) }
+  }
+
+  private var placeSheet: some View {
+    let entries = projectEntries
+    let open = openEntry(in: entries)
+    var projects = entries.map { entry in
+      WorkStartPlaceProject(id: entry.id, name: entry.name, iconDataUrl: entry.iconDataUrl, isSelected: entry.id == open?.id)
+    }
+    // The open project is always listed, also while its computer is away.
+    if open == nil, let active = syncService.activeProject {
+      projects.insert(
+        WorkStartPlaceProject(id: active.id, name: active.displayName, iconDataUrl: activeProjectIcon, isSelected: true),
+        at: 0
       )
-      if let snapshot {
-        newLaneStartDetail = workNewLaneStartDetail(snapshot)
-      } else {
-        // Ask again on the next open.
-        newLaneStartDetailRequested = false
+    }
+    return WorkStartPlaceSheet(
+      projects: projects,
+      lanes: [.new(
+        startDetail: newLaneStartScope == startScope(machineKey: nil) ? newLaneStartDetail : nil,
+        isSelected: isAutoCreateLane || openingPlace != nil
+      )]
+        // Until a project that opens answers, the lanes here are the last one's.
+        + (openingPlace == nil ? visibleLanes : []).map { .existing($0, isSelected: $0.id == selectedLaneId) },
+      lanesLoading: remoteLanesLoading || openingPlace != nil,
+      onPickProject: { id in
+        guard let entry = entries.first(where: { $0.id == id }), let copy = hubComposerDefaultCopy(entry) else { return }
+        openProject(copy, of: entry)
+      },
+      onPickLane: { id in
+        lanePickGeneration &+= 1
+        selectedLaneId = id
+      }
+    )
+  }
+
+  /// Opens another project under this page: the message, the model and the
+  /// mode stay; the lane and the computer start over for that project.
+  private func openProject(_ copy: HubComposerCopy, of entry: HubComposerProjectEntry) {
+    guard !busy, openingPlace == nil else { return }
+    if !copy.isCloud, let key = copy.machineKey {
+      openOnComputer(WorkNewChatOpenTarget(
+        copy: copy, entry: entry, machineKey: key,
+        machineSymbol: machineSymbol(machineKey: key, name: copy.machineName)
+      ))
+      return
+    }
+    WorkNewChatPoseCarry.shared.projectChangePageId = pageId
+    if copy.isCloud, let accountId = entry.accountProjectId {
+      syncService.openAccountProjectScope(accountId)
+      startOver()
+    } else {
+      syncService.selectProject(copy.project, accountProjectId: entry.accountProjectId)
+      startOver()
+    }
+  }
+
+  /// Opens the project on its computer and waits for that computer.
+  private func openOnComputer(_ target: WorkNewChatOpenTarget) {
+    guard !busy, openingPlace == nil else { return }
+    let carry = WorkNewChatPoseCarry.shared
+    carry.projectChangePageId = pageId
+    errorMessage = nil
+    unreachedPlace = nil
+    follow(carry.open(target, using: syncService), to: target)
+  }
+
+  private func follow(_ open: Task<WorkNewChatOpenResult, Never>, to target: WorkNewChatOpenTarget) {
+    openingPlace = target
+    Task { @MainActor in
+      let result = await open.value
+      guard openingPlace == target else { return }
+      openingPlace = nil
+      switch result {
+      case .reached:
+        startOver()
+      case .unreached:
+        keepUnreached(target)
+      case .elsewhere:
+        // The Hub is up with its own notice, or another project opened.
+        if !syncService.projectHubPresented { startOver() }
       }
     }
   }
 
-  /// Gap above the usage carousel. Matches what the old `VStack(spacing: 14)`
-  /// plus its 2pt top padding produced: 16pt below whatever precedes it, 2pt
-  /// when it is the only header content, nothing at all when it is collapsed.
-  private var usageCarouselTopPadding: CGFloat {
-    guard headerTier.showsUsageCarousel else { return 0 }
-    // The chips row only renders for a concrete lane, so key off what is
-    // actually drawn rather than off the tier flag alone.
-    let chipsRendered = headerTier.showsActionChips && selectedConcreteLane != nil
-    if headerTier == .compact {
-      return chipsRendered ? 8 : 2
+  /// The computer did not answer: the pills keep it, for a new lane there.
+  /// DAEX Cloud is the person's own choice, never what this falls back to.
+  private func keepUnreached(_ target: WorkNewChatOpenTarget) {
+    clearPlacePicks()
+    selectedPreset = nil
+    selectedMachineKey = target.machineKey
+    unreachedPlace = target
+  }
+
+  /// A new lane, and nothing that names the previous project or its computer.
+  private func clearPlacePicks() {
+    errorMessage = nil
+    machineModelHint = nil
+    unreachedPlace = nil
+    clearRemoteLanes()
+    selectedLaneId = workAutoCreateLaneSentinelId
+    selectedLaunchAccountId = nil
+    launchIssues.removeAll()
+    launchAccountState.clear()
+  }
+
+  /// The place a page with no pick starts on, when that is not the open
+  /// computer: DAEX Cloud, or, for a project DAEX Cloud can't run, another
+  /// computer that has it. True when it picked one.
+  @discardableResult
+  private func selectDefaultMachine() -> Bool {
+    guard selectedMachineKey == nil, openingPlace == nil, unreachedPlace == nil else { return false }
+    if workNewChatPrefersCloud(syncService: syncService) {
+      selectMachine(workNewChatCloudOption())
+      return true
     }
-    return (headerTier.showsBranding || chipsRendered) ? 16 : 2
+    guard syncService.isAccountProjectScope, let own = machineOptions.first(where: { !$0.isCloud }) else { return false }
+    selectMachine(own)
+    return true
+  }
+
+  /// A new lane on the project's own computer, or on DAEX Cloud when none
+  /// serves it.
+  private func startOver() {
+    clearPlacePicks()
+    selectedMachineKey = nil
+    if !selectDefaultMachine() { checkModelOnMachine() }
+  }
+
+  // MARK: Run on
+
+  /// The open project's folders on connected computers, and the ones among
+  /// them no machine option stands for: a computer's second folder.
+  private var projectFolders: (entry: HubComposerProjectEntry, all: [HubComposerCopy], second: [HubComposerCopy])? {
+    guard let entry = openEntry(in: projectEntries) else { return nil }
+    let all = entry.copies.filter { !$0.isCloud }
+    return (entry, all, all.filter { $0.project.id != optionProjectId(machineKey: $0.machineKey) })
+  }
+
+  /// The folder a machine option starts in.
+  private func optionProjectId(machineKey: String?) -> String? {
+    guard let machineKey else { return syncService.activeProjectId }
+    return syncService.remoteLaneRepo(machineKey: machineKey)?.projectId
+  }
+
+  private var runOnRows: [WorkRunOnRow] {
+    let options = machineOptions
+    let folders = projectFolders
+    func folder(_ copy: HubComposerCopy?) -> String? {
+      copy.flatMap { hubComposerFolderLabel($0, among: folders?.all ?? []) }
+    }
+    func folderRows(_ copies: [HubComposerCopy]) -> [WorkRunOnRow] {
+      copies.map { copy in
+        WorkRunOnRow(
+          id: copy.id, name: copy.machineName,
+          symbol: machineSymbol(machineKey: copy.machineKey ?? syncService.focusedMachineKey, name: copy.machineName),
+          detail: folder(copy) ?? "Connected"
+        )
+      }
+    }
+    let second = folders?.second ?? []
+    let machines = (options.filter(\.isCloud) + options.filter { !$0.isCloud }).flatMap { option in
+      let isSelected = option.machineKey == selectedMachineKey
+      let detail: String? = if let refusal = option.refusal {
+        refusal
+      } else if option.isCloud {
+        // A new lane reads its computer's size; a lane there has its own.
+        !isSelected ? "A new lane on its own computer"
+          : isAutoCreateLane ? nil : selectedConcreteLane.map { "In \($0.displayName)" }
+      } else {
+        !option.isLive ? "Not connected. Tap to connect." : folder(folders?.all.first {
+          $0.machineKey == option.machineKey && $0.project.id == optionProjectId(machineKey: option.machineKey)
+        }) ?? "Connected"
+      }
+      let row = WorkRunOnRow(
+        id: option.id, name: option.name, symbol: option.symbol, detail: detail,
+        isCloud: option.isCloud, isSelected: isSelected,
+        isDisabled: option.refusal != nil && !option.needsGitHubForFreeCredits,
+        warns: option.refusal != nil,
+        staysOpen: option.isCloud && !option.needsGitHubForFreeCredits
+      )
+      // The computer's other folders of the project, right under it.
+      return [row] + folderRows(second.filter { $0.machineKey == option.machineKey })
+    }
+    return machines + folderRows(second.filter { copy in !options.contains { $0.machineKey == copy.machineKey } })
+  }
+
+  private func pickRunOn(_ row: WorkRunOnRow) {
+    guard let option = machineOptions.first(where: { $0.id == row.id }) else {
+      // A second folder is another checkout: the page opens it.
+      if let folders = projectFolders, let copy = folders.second.first(where: { $0.id == row.id }) {
+        openProject(copy, of: folders.entry)
+      }
+      return
+    }
+    if option.needsGitHubForFreeCredits {
+      // Picked all the same: the page then says what the hold is.
+      selectMachine(option)
+      Task { await GitHubAccountConnection.shared.connect(forCloudLaunch: true) }
+    } else {
+      selectMachine(option)
+    }
+  }
+
+  // MARK: Chat, CLI, shell, import
+
+  private var startModeMenu: WorkStartModeMenu {
+    WorkStartModeMenu(
+      mode: sessionMode,
+      disabled: busy || shellLaunchBusy,
+      onSelect: { mode in
+        sessionMode = mode
+        WorkNewSessionModePreferences.save(mode, projectId: activeProjectId)
+      },
+      shell: .init(
+        blocked: shellBlocked,
+        action: { if let lane = shellLane { Task { await launchShell(in: lane) } } }
+      ),
+      importSession: .init(
+        blocked: importLane == nil ? "Needs a computer with this project" : nil,
+        action: { importPresented = true }
+      )
+    )
+  }
+
+  /// A shell opens in a lane that exists on the primary machine.
+  private var shellLane: LaneSummary? {
+    selectedMachineKey == nil ? selectedConcreteLane : nil
+  }
+
+  private var shellBlocked: String? {
+    if let shellLane { return queuedShellLaneIds.contains(shellLane.id) ? "Queued" : nil }
+    guard selectedMachineKey == nil else {
+      return syncService.isAccountProjectScope ? "Needs a computer with this project" : "Only on \(syncService.focusedMachineDisplayName)"
+    }
+    return "Pick a lane first"
+  }
+
+  /// Where the import browser starts: the picked lane, else the main
+  /// checkout. The browser itself can look at another computer.
+  private var importLane: LaneSummary? {
+    guard !syncService.isAccountProjectScope, !focusedIsCloudComputer else { return nil }
+    return shellLane ?? workNewChatPrimaryLane(lanes)
+  }
+
+  @ViewBuilder
+  private var importPage: some View {
+    if let importLane {
+      WorkImportSessionScreen(
+        lane: importLane,
+        lanes: lanes,
+        onCliImported: onCliStarted,
+        onChatImported: onChatImported
+      )
+      .environmentObject(syncService)
+    }
+  }
+
+  /// The project's new-lane start, read once per project and only while the host
+  /// answers. A slow answer never drops the connection: the line is a hint.
+  private func loadNewLaneStartDetailIfNeeded() {
+    let scope = startScope(machineKey: nil)
+    guard newLaneStartScope != scope, syncService.canSendLiveRequests() else { return }
+    newLaneStartDetail = nil
+    newLaneStartScope = scope
+    let projectId = syncService.activeProjectId
+    Task { @MainActor in
+      let snapshot = try? await syncService.loadNewLaneDefaults(
+        targetProjectId: projectId,
+        targetProjectRootPath: scope.root,
+        disconnectOnTimeout: false
+      )
+      // A newer read owns the line now.
+      guard newLaneStartScope == scope else { return }
+      if let snapshot, startScope(machineKey: nil) == scope {
+        newLaneStartDetail = workNewLaneStartDetail(snapshot)
+      } else {
+        // No answer, or one for a project or computer just left: ask again
+        // on the next open.
+        newLaneStartScope = nil
+      }
+    }
+  }
+
+  /// Gap above the usage carousel when it is the only header content. Under
+  /// the headline, `headerGap` gives the space.
+  private var usageCarouselTopPadding: CGFloat {
+    headerTier == .compact ? 2 : 0
+  }
+
+  /// The least height the logo, the headline and the gaps around them take.
+  private var brandingMinHeight: CGFloat {
+    guard headerTier.showsBranding else { return 0 }
+    return brandGlyphHeight + headlineHeight + 2 * Self.logoGap + Self.usageCardGap
   }
 
   /// The page never scrolls: the usage panel gets exactly the height left
-  /// between the header and the floating lane bubble (content taller than that
+  /// between the header and the floating pills (content taller than that
   /// scrolls inside the panel), so the panel can no longer run under the
-  /// bubble. Nil until the page has been measured.
+  /// pills. Nil until the page has been measured.
   private var usagePanelMaxHeight: CGFloat? {
     guard scrollAreaHeight > 0, bottomControlsHeight > 0 else { return nil }
-    let pagePadding: CGFloat = (headerTier.showsBranding ? 12 : 8) + (headerTier == .compact ? 8 : 16)
-    let remaining = scrollAreaHeight - bottomControlsHeight - headerContentHeight
+    let pagePadding: CGFloat = (headerTier.showsBranding ? 0 : 8) + (headerTier == .compact ? 8 : 16)
+    let remaining = scrollAreaHeight - bottomControlsHeight - brandingMinHeight
       - usageCarouselTopPadding - pagePadding - 1
     return max(120, remaining)
   }
@@ -2366,7 +2919,7 @@ struct WorkNewChatScreen: View {
   /// existing worktree.
   @ViewBuilder
   private var sessionActionChips: some View {
-    if selectedMachineKey == nil, let lane = selectedConcreteLane {
+    if let lane = shellLane {
       let chipsDisabled = busy || shellLaunchBusy
       let shellQueued = queuedShellLaneIds.contains(lane.id)
       let shellDisabled = chipsDisabled || shellQueued
@@ -2379,15 +2932,7 @@ struct WorkNewChatScreen: View {
         .buttonStyle(.plain)
         .disabled(shellDisabled)
 
-        NavigationLink {
-          WorkImportSessionScreen(
-            lane: lane,
-            lanes: visibleLanes,
-            onCliImported: onCliStarted,
-            onChatImported: onChatImported
-          )
-          .environmentObject(syncService)
-        } label: {
+        Button { importPresented = true } label: {
           importSessionAffordance(disabled: chipsDisabled)
         }
         .buttonStyle(.plain)
@@ -2450,7 +2995,7 @@ struct WorkNewChatScreen: View {
       preset: selectedPreset,
       busy: busy,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
-      canStart: !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
+      canStart: !busy && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
       runtimeMode: $runtimeMode,
@@ -2582,7 +3127,7 @@ private struct WorkNewChatComposerBar: View {
   /// The account's Fast permission; false draws the muted bolt and disables the
   /// picker's switch without offering a dead toggle.
   let fastModeAllowed: Bool
-  /// Owned by the screen so the lane sheet can park and restore keyboard focus.
+  /// Owned by the screen so a pill's sheet can park and restore keyboard focus.
   @Binding var composerFocused: Bool
   let onOpenModelPicker: () -> Void
   /// Launch options the ⋯ menu draws (account, issue context), owned by the
@@ -2726,6 +3271,48 @@ private struct WorkNewChatComposerBar: View {
 
 }
 
+/// The sheets of the page's two pills, and the import page its menu opens.
+private struct WorkNewChatStartSheets: ViewModifier {
+  @Binding var placePresented: Bool
+  @Binding var runOnPresented: Bool
+  @Binding var importPresented: Bool
+  let projectId: String?
+  let iconKey: String
+  let computer: CloudComputerChoice?
+  let onClosed: () -> Void
+  let onProjectChanged: () -> Void
+  let onIconChanged: () -> Void
+  let onPlaceOpened: () -> Void
+  let missingLanesKey: String?
+  let onMissingLanes: @MainActor () async -> Void
+  let runOnRows: () -> [WorkRunOnRow]
+  let onPickRunOn: (WorkRunOnRow) -> Void
+  let place: () -> AnyView
+  let importPage: () -> AnyView
+
+  func body(content: Content) -> some View {
+    content
+      .sheet(isPresented: $placePresented, onDismiss: onClosed) { place() }
+      .workRunOnSheet(
+        isPresented: $runOnPresented, computer: computer, onDismiss: onClosed,
+        rows: runOnRows, onPick: onPickRunOn
+      )
+      .navigationDestination(isPresented: $importPresented) { importPage() }
+      .onChange(of: placePresented) { _, isOpen in
+        if isOpen { onPlaceOpened() }
+      }
+      .onChange(of: projectId) { _, _ in onProjectChanged() }
+      .onChange(of: iconKey, initial: true) { _, _ in onIconChanged() }
+      .task(id: missingLanesKey) {
+        guard missingLanesKey != nil else { return }
+        // A project change writes its rows in bursts: read once per burst.
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled else { return }
+        await onMissingLanes()
+      }
+  }
+}
+
 /// Back as a top-leading item that stays in the top row (never moves into a
 /// vertical edge bar). Only where the system back button would land there.
 private struct WorkNewChatTopBackButton: ViewModifier {
@@ -2761,6 +3348,105 @@ private struct WorkNewChatTopBackButton: ViewModifier {
   }
 }
 
+/// Chat or CLI, centered in the page's top row. On a display with a vertical
+/// edge bar it stays there too, beside Back: the bar down the edge has no room
+/// for words.
+private struct WorkNewChatTopSwitcher: ViewModifier {
+  @Binding var selection: WorkNewSessionMode
+  let busy: Bool
+  let disabled: Bool
+  let onUserSelect: (WorkNewSessionMode) -> Void
+
+  func body(content: Content) -> some View {
+    #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
+    if #available(iOS 27.1, *) {
+      content.toolbar {
+        ToolbarItem(placement: .principal) { switcher }
+          .axisBehavior(.horizontalOnly)
+      }
+    } else {
+      content.toolbar {
+        ToolbarItem(placement: .principal) { switcher }
+      }
+    }
+    #else
+    content.toolbar {
+      ToolbarItem(placement: .principal) { switcher }
+    }
+    #endif
+  }
+
+  // The busy spinner is in the same item: a trailing item of its own left an
+  // empty glass circle over the composer when it went away.
+  private var switcher: some View {
+    WorkSessionTypeSwitcher(selection: $selection, onUserSelect: onUserSelect)
+      .disabled(disabled)
+      .overlay(alignment: .trailing) {
+        if busy {
+          ProgressView()
+            .controlSize(.small)
+            .offset(x: 28)
+        }
+      }
+  }
+}
+
+/// The plane behind a note over the page's picture, so its small text stays
+/// easy to read on the bright part of the sky.
+private struct WorkNewChatNotePlane: ViewModifier {
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    content
+      .padding(.horizontal, 12)
+      .padding(.vertical, 6)
+      .background(ADEKit.surface, in: shape)
+      .overlay(shape.strokeBorder(ADEKit.edge, lineWidth: 0.75))
+  }
+}
+
+/// The project, its folder and the computer a read was made for. The answer
+/// counts only while all three are the same.
+struct WorkNewChatStartScope: Equatable {
+  let projectId: String?
+  let root: String?
+  let machineKey: String?
+}
+
+/// A project New Chat opens on another computer.
+struct WorkNewChatOpenTarget: Equatable {
+  let copy: HubComposerCopy
+  let entry: HubComposerProjectEntry
+  let machineKey: String
+  let machineSymbol: String
+}
+
+enum WorkNewChatOpenResult {
+  /// The computer is the open one now, with the project.
+  case reached
+  /// It did not answer. The project's tabs stay open.
+  case unreached
+  /// The phone shows the Hub or another project now.
+  case elsewhere
+}
+
+/// One copy of the page, from its first layout until SwiftUI drops it. A fold
+/// drops one copy and builds another; a closed page has none.
+final class WorkNewChatPageLifetime: ObservableObject {
+  private var pageId: UUID?
+
+  @MainActor
+  func hold(_ pageId: UUID?) {
+    guard self.pageId == nil, let pageId else { return }
+    self.pageId = pageId
+    WorkNewChatPoseCarry.shared.hold(pageId)
+  }
+
+  deinit {
+    guard let pageId else { return }
+    Task { @MainActor in WorkNewChatPoseCarry.shared.release(pageId) }
+  }
+}
+
 struct WorkNewChatRoute: Hashable {
   /// One opened page, the same through every fold and unfold.
   let id = UUID()
@@ -2769,7 +3455,7 @@ struct WorkNewChatRoute: Hashable {
 
 /// The open new-chat page's picks. Each pose lays out its own copy of the page
 /// (a fold builds more than one), and a copy starts from these when they are
-/// its page's. A page opened anew starts fresh.
+/// its page's. A page opened anew starts fresh, and a closed one leaves nothing.
 @MainActor
 final class WorkNewChatPoseCarry {
   static let shared = WorkNewChatPoseCarry()
@@ -2780,16 +3466,88 @@ final class WorkNewChatPoseCarry {
     var cloudMac: Bool
     var cloudSizeId: String
     var cloudSizePicked: Bool
-    var cloudComputerMenuOpen: Bool
+    var placePresented: Bool
+    var runOnPresented: Bool
     var text: String
     var issues: [WorkLaunchIssue]
     var modelPickedByPerson: Bool
     var hostLaunchDefaultsChecked: Bool
     var fastModeAllowed: Bool
+    var opening: WorkNewChatOpenTarget?
+    var unreached: WorkNewChatOpenTarget?
   }
 
   var pageId: UUID?
   var picks: Picks?
+  /// The newest open of a project on another computer, for the copy of the
+  /// page that began it and for one built meanwhile.
+  private(set) var openTask: (target: WorkNewChatOpenTarget, task: Task<WorkNewChatOpenResult, Never>)?
+  /// How many copies of each page SwiftUI holds (`WorkNewChatPageLifetime`).
+  private var copies: [UUID: Int] = [:]
+  /// The page whose own picker last changed the open project. The Work list
+  /// keeps that page through the change (`WorkRootListScreen.workListScope`).
+  var projectChangePageId: UUID?
+
+  /// Opens the project, then says whether its computer answered.
+  func open(_ target: WorkNewChatOpenTarget, using sync: SyncService) -> Task<WorkNewChatOpenResult, Never> {
+    let task = Task { @MainActor () -> WorkNewChatOpenResult in
+      // A failure of an earlier try is not this one's answer.
+      if sync.projectOpenFailure?.machineKey == target.machineKey { sync.projectOpenFailure = nil }
+      await sync.openProject(
+        target.copy.project, onMachine: target.machineKey, accountProjectId: target.entry.accountProjectId
+      )
+      let failed = sync.projectOpenFailure?.machineKey == target.machineKey
+      if !failed, sync.focusedMachineKey == target.machineKey { return .reached }
+      // The Hub shows the failure itself when it is up.
+      if sync.projectHubPresented { return .elsewhere }
+      if failed {
+        sync.projectOpenFailure = nil
+        return .unreached
+      }
+      let showsTarget = sync.activeProjectId == nil && target.entry.accountProjectId != nil
+        && sync.activeAccountProjectForCloud?.id == target.entry.accountProjectId
+      return showsTarget ? .unreached : .elsewhere
+    }
+    openTask = (target, task)
+    return task
+  }
+
+  func hold(_ pageId: UUID) {
+    copies[pageId, default: 0] += 1
+  }
+
+  /// A copy of the page is gone. A fold can drop the old copy before it builds
+  /// the new one, so the picks go only when no copy comes back.
+  func release(_ pageId: UUID) {
+    let left = (copies[pageId] ?? 1) - 1
+    guard left <= 0 else {
+      copies[pageId] = left
+      return
+    }
+    copies[pageId] = nil
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(3))
+      if copies[pageId] == nil { forget(pageId) }
+    }
+  }
+
+  private func forget(_ closed: UUID) {
+    if pageId == closed {
+      pageId = nil
+      picks = nil
+      openTask = nil
+    }
+    if projectChangePageId == closed { projectChangePageId = nil }
+  }
+
+  /// The account left this phone: the message, the issues and the projects
+  /// here are its own.
+  func clearAll() {
+    pageId = nil
+    picks = nil
+    openTask = nil
+    projectChangePageId = nil
+  }
 }
 
 /// A machine's Primary lane, else its first lane.

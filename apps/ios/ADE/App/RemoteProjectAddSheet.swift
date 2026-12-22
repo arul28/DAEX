@@ -89,6 +89,8 @@ struct RemoteProjectAddSheet: View {
   @State private var cloneTab: ProjectCloneTab = .url
   @State private var browsePath = ""
   @State private var actionError: String?
+  /// The account wants GitHub or a card first: Connect GitHub shows with `actionError`.
+  @State private var needsVerification = false
   /// GitHub refused to let the create step make the repository.
   @State private var gitHubApproval: ProjectGitHubApproval?
   @State private var isSubmitting = false
@@ -98,7 +100,6 @@ struct RemoteProjectAddSheet: View {
   @State private var customRepository: String?
   @State private var publishDescription = ""
   @State private var repositoryPrivate = true
-  @State private var createdRepository: GitHubDirectClient.CreatedProjectRepository?
   /// From GitHub reads the account's GitHub sign-in on this phone, with no
   /// computer chosen.
   @State private var gitHubDirect = false
@@ -130,17 +131,29 @@ struct RemoteProjectAddSheet: View {
     ProjectRepositoryName.effective(custom: customRepository, projectName: createName)
   }
 
+  private var repositoryOwner: String { publishOwner.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  /// Where an earlier try at the shown owner and repository stopped.
+  private var unfinishedRepository: AccountProjectStore.UnfinishedRepository? {
+    accountProjects.unfinishedRepository(owner: repositoryOwner, name: repositoryName)
+  }
+
+  /// GitHub may already have the shown repository: check before a new create.
+  private var mustCheckRepository: Bool {
+    screen == .create && governsAccount && publishOnCreate && unfinishedRepository == .unconfirmed
+  }
+
+  /// A create in progress keeps its name and its sheet until the answer.
+  private var isCreating: Bool { isSubmitting && screen == .create }
+
   private var canCreateProject: Bool {
-    let trimmed = createName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty,
-          !trimmed.hasPrefix("."),
-          !trimmed.contains("/"),
-          !trimmed.contains("\\") else { return false }
+    guard ProjectName.isValid(createName) else { return false }
     if governsAccount {
       if publishOnCreate {
         return accountGitHub.state.isConnected
-          && !publishOwner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          && GitHubOwnerName.isValid(repositoryOwner)
           && ProjectRepositoryName.isValid(repositoryName)
+          && !mustCheckRepository
       }
       return true
     }
@@ -298,11 +311,27 @@ struct RemoteProjectAddSheet: View {
               if screen == .create, publishOnCreate, let gitHubApproval {
                 ProjectGitHubApprovalCard(
                   approval: gitHubApproval,
-                  owner: publishOwner.trimmingCharacters(in: .whitespacesAndNewlines),
+                  owner: repositoryOwner,
                   retryTitle: "Create and publish"
                 )
               } else if let actionError {
                 InlineProjectNotice(message: actionError, tone: .danger)
+              } else if mustCheckRepository {
+                InlineProjectNotice(
+                  message: "GitHub did not confirm \(repositoryOwner)/\(repositoryName). It may exist. Check for it before you create it again.",
+                  tone: .muted
+                )
+              }
+              if mustCheckRepository {
+                Button("Check for the repository and finish adding it") {
+                  Task { await createProject(checkingGitHub: true) }
+                }
+                .buttonStyle(ADEKitButtonStyle(wide: true, adaptive: true))
+                .disabled(isSubmitting)
+                .accessibilityIdentifier("Project.Create.CheckRepository")
+              } else if screen == .create, needsVerification, !accountGitHub.state.isConnected {
+                GitHubAuthRecoveryControls(connectAccessibilityIdentifier: "Project.Create.ConnectGitHub")
+                  .frame(maxWidth: .infinity, alignment: .leading)
               }
             }
             .padding(20)
@@ -335,22 +364,34 @@ struct RemoteProjectAddSheet: View {
           Button("Close") {
             dismiss()
           }
+          .disabled(isCreating)
         }
       }
     }
     .sensoryFeedback(.selection, trigger: doorSelectionTrigger)
     .presentationDetents([.large])
     .presentationDragIndicator(.visible)
+    .interactiveDismissDisabled(isCreating)
     .task(id: targetPhoneKey ?? "primary") {
       await loadDefaultParent()
     }
     .task { await account.loadMachines() }
     .task { await accountGitHub.refreshStatus() }
+    // An error is about the names it was shown for.
+    .onChange(of: "\(createName)\n\(repositoryOwner)/\(repositoryName)") { _, _ in
+      guard screen == .create else { return }
+      actionError = nil
+      needsVerification = false
+    }
     // The approval names one owner.
     .onChange(of: publishOwner) { _, _ in gitHubApproval = nil }
     .onChange(of: accountGitHub.state.login, initial: true) { _, login in
       if !publishEdited || login == nil { publishOnCreate = login != nil }
       publishOwner = login ?? ""
+      if login != nil, needsVerification {
+        actionError = nil
+        needsVerification = false
+      }
     }
   }
 
@@ -610,17 +651,51 @@ struct RemoteProjectAddSheet: View {
   }
 
   private var matchingCreatedRepositoryVisibility: Bool? {
-    guard let created = createdRepository else { return nil }
-    let owner = publishOwner.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard created.identity.owner.caseInsensitiveCompare(owner) == .orderedSame,
-          created.identity.name.caseInsensitiveCompare(repositoryName) == .orderedSame else {
-      return nil
-    }
+    guard case .created(let created) = unfinishedRepository else { return nil }
     return created.isPrivate
   }
 
-  /// Whether the chosen computer's ADE can publish a folder for the phone.
-  private func createProject() async {
+  /// The GitHub repository for the new project: the one an earlier try made,
+  /// the one a check finds (`checking`), or a new one. A create whose answer
+  /// was lost is never sent again before a check.
+  private func projectRepository(owner: String, name: String, checking: Bool) async throws -> GitHubDirectClient.CreatedProjectRepository {
+    let account = accountProjects.activeUserId
+    let unfinished = accountProjects.unfinishedRepository(owner: owner, name: name)
+    if case .created(let created) = unfinished { return created }
+    if checking {
+      guard let found = try await GitHubDirectClient.shared.findProjectRepository(owner: owner, name: name) else {
+        accountProjects.setUnfinishedRepository(.notFound, owner: owner, name: name, account: account)
+        throw AccountProjectsClient.ChangeError(
+          status: nil, message: "GitHub does not show \(owner)/\(name). Tap Create and publish to make it."
+        )
+      }
+      accountProjects.setUnfinishedRepository(.created(found), owner: owner, name: name, account: account)
+      return found
+    }
+    guard unfinished != .unconfirmed else {
+      throw AccountProjectsClient.ChangeError(status: nil, message: "Check GitHub for \(owner)/\(name) first.")
+    }
+    do {
+      let created = try await GitHubDirectClient.shared.createProjectRepository(
+        owner: owner,
+        name: name,
+        description: publishDescription,
+        isPrivate: repositoryPrivate
+      )
+      accountProjects.setUnfinishedRepository(.created(created), owner: owner, name: name, account: account)
+      return created
+    } catch let error as AccountProjectsClient.ChangeError
+      where error.code == GitHubDirectClient.unconfirmedCreateCode
+        // The name is taken after a check that did not find it: GitHub had it all along.
+        || (unfinished == .notFound && error.status == 422) {
+      accountProjects.setUnfinishedRepository(.unconfirmed, owner: owner, name: name, account: account)
+      throw error
+    }
+  }
+
+  /// Makes the project. `checkingGitHub`: look for the repository an
+  /// unconfirmed create may have made, and never create another.
+  private func createProject(checkingGitHub: Bool = false) async {
     guard !isSubmitting else { return }
     let name = createName.trimmingCharacters(in: .whitespacesAndNewlines)
     if !governsAccount {
@@ -631,37 +706,33 @@ struct RemoteProjectAddSheet: View {
     }
     isSubmitting = true
     gitHubApproval = nil
+    needsVerification = false
     defer { isSubmitting = false }
     do {
       let project: AccountProject
       if publishOnCreate {
-        let owner = publishOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = repositoryOwner
         let repository = repositoryName
-        if let created = createdRepository,
-           created.identity.owner.caseInsensitiveCompare(owner) == .orderedSame,
-           created.identity.name.caseInsensitiveCompare(repository) == .orderedSame {
-          if created.isPrivate != repositoryPrivate {
-            let actualLabel = created.isPrivate ? "private" : "public"
-            actionError = "\(created.identity.owner)/\(created.identity.name) was already created on GitHub as \(actualLabel). Keep \(actualLabel) to finish adding it, change visibility on GitHub first, or choose a new name."
-            return
-          }
-        } else {
-          createdRepository = try await GitHubDirectClient.shared.createProjectRepository(
-            owner: owner,
-            name: repository,
-            description: publishDescription,
-            isPrivate: repositoryPrivate
-          )
+        let account = accountProjects.activeUserId
+        let created = try await projectRepository(owner: owner, name: repository, checking: checkingGitHub)
+        guard created.isPrivate == repositoryPrivate else {
+          let actualLabel = created.isPrivate ? "private" : "public"
+          actionError = "\(created.identity.owner)/\(created.identity.name) was already created on GitHub as \(actualLabel). Keep \(actualLabel) to finish adding it, change visibility on GitHub first, or choose a new name."
+          return
         }
-        guard let created = createdRepository else { return }
         project = try await accountProjects.add(created.identity).project
-        createdRepository = nil
+        accountProjects.setUnfinishedRepository(nil, owner: owner, name: repository, account: account)
       } else {
-        project = try await accountProjects.createHosted(name: name)
+        project = try await accountProjects.createHostedOnce(name: name)
       }
       actionError = nil
       finish(ProjectAddOutcome(kind: .added, name: project.name, accountProject: project))
     } catch {
+      if (error as? AccountProjectsClient.ChangeError)?.code == "verification_required" {
+        needsVerification = true
+        // Connecting GitHub must not turn this private project into a published one.
+        publishEdited = true
+      }
       // The approval has its own card; its message holds a bare address.
       gitHubApproval = ProjectGitHubApproval(error)
       actionError = gitHubApproval == nil ? changeMessage(error) : nil

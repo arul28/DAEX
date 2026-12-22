@@ -269,7 +269,8 @@ struct HubScreen: View {
     .onChange(of: syncService.hubIsCoveredBySheet) { _, _ in
       showHubNoticeIfVisible()
     }
-    .onChange(of: syncService.projectOpenFailure) { _, failure in
+    // Read at first too: a failed open from New Chat brings the Hub back.
+    .onChange(of: syncService.projectOpenFailure, initial: true) { _, failure in
       guard let failure else { return }
       let project = failure.project
       projectOpenFailureToast = ADEToastMessage(

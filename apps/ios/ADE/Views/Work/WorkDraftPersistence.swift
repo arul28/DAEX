@@ -200,6 +200,9 @@ enum WorkComposerDraftStore {
   /// The two "new chat" composers are singletons, so they get fixed keys.
   static let hubNewChatKey = "hub-new-chat"
   static let workNewChatKey = "work-new-chat"
+  /// The Hub message whose start is not accepted yet. Its text and files stay
+  /// here until the start is accepted, or until a composer takes them back.
+  static let hubPendingSubmissionKey = "hub-new-chat-sending"
 
   /// The stored draft, or "" when the key is blank, absent, or undecodable —
   /// restoring must never be able to fail loudly in a view body.
@@ -298,6 +301,65 @@ enum WorkComposerDraftStore {
     }
     map[key] = next
     persistEvicting(map)
+  }
+
+  /// A composer's text and its files, as one value.
+  struct ComposerContent {
+    var text: String
+    var attachments: [WorkChatInputAttachment]
+
+    var isEmpty: Bool {
+      text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
+    }
+
+    /// This content first, then `newer`. Each `[Image #k]` / `[File #k: name]`
+    /// follows its own file to the number the joined list gives it.
+    @MainActor
+    func joined(with newer: ComposerContent) -> ComposerContent {
+      if newer.isEmpty || (newer.text == text && newer.attachments.map(\.id) == attachments.map(\.id)) { return self }
+      if isEmpty { return newer }
+      let ids = Set(attachments.map(\.id))
+      let all = attachments + newer.attachments.filter { !ids.contains($0.id) }
+      let kept = Array(all.filter { !workChatInputAttachmentIsLimitNotice($0) }.prefix(workChatInputAttachmentLimit))
+      let texts = [self, newer].map { content in
+        WorkAttachmentTokenGrammar.renumbered(
+          content.text, from: AttachmentOrdinals(numbering: content.attachments), to: kept
+        )
+      }
+      return ComposerContent(
+        text: texts
+          .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+          .joined(separator: "\n\n"),
+        attachments: kept
+      )
+    }
+  }
+
+  /// Writes the text and the files of a composer that keeps bytes only (the
+  /// Hub's), in one entry. The files are on disk before the entry names them.
+  static func saveComposer(_ content: ComposerContent, for key: String) {
+    let files = WorkComposerDraftAttachmentCache.stageFiles(content.attachments.filter(\.isReady), for: key)
+    saveDraft(text: content.text, attachments: [], owner: nil, localFiles: files, for: key)
+    WorkComposerDraftAttachmentCache.pruneUnusedFiles(keeping: files, for: key)
+  }
+
+  /// What `saveComposer` stored under `key`.
+  static func loadComposer(_ key: String) -> ComposerContent {
+    guard let entry = loadEntry(key) else { return ComposerContent(text: "", attachments: []) }
+    return ComposerContent(
+      text: entry.text,
+      attachments: WorkComposerDraftAttachmentCache.read(entry.localFiles, for: key)
+    )
+  }
+
+  /// The app stopped while a start was not accepted: its message goes back to
+  /// the composer's own draft, before anything the person typed after it.
+  @MainActor
+  static func recoverHeldSubmission(from heldKey: String, into key: String) {
+    guard loadEntry(heldKey) != nil else { return }
+    let held = loadComposer(heldKey)
+    if !held.isEmpty { saveComposer(held.joined(with: loadComposer(key)), for: key) }
+    clear(heldKey)
   }
 
   /// Drops a draft that has been consumed (sent) so it can't reappear — text,

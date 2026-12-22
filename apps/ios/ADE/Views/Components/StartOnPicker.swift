@@ -124,7 +124,7 @@ func startOnCandidateList(
     }
     candidates.append(candidate)
   }
-  for machine in machines where project.storageKind != "local" && !withCopy.contains(machine.machineKey) && isAccountComputer(machine) {
+  for machine in machines where project.supportsCrossMachineCopy && !withCopy.contains(machine.machineKey) && isAccountComputer(machine) {
     let key = phoneKey(machine)
     let live = key.map(isLive) ?? false
     guard live || awake(machine) else { continue }
@@ -336,7 +336,9 @@ extension SyncService {
   }
 
   func planProjectCopy(_ project: AccountProject, key: String, parent: String? = nil) async throws -> PhoneCopyPlan {
-    guard project.storageKind != "local" else { throw PhoneCopyFailure("Publish from the original computer first.") }
+    guard project.supportsCrossMachineCopy else {
+      throw PhoneCopyFailure("Publish or sync this project from its original computer first.")
+    }
     var args: [String: Any] = ["source": ["accountProjectId": project.id], "reason": "copy"]
     if let parent { args["parentOverride"] = parent }
     do {
@@ -414,6 +416,11 @@ struct PhoneCopyPlan: Decodable {
   let expiresAt: Double?
   let reason: String?
   var allowed: Bool { ["registered", "found", "clone"].contains(placement) }
+  /// The folder the copy uses: the person's pick, while the plan offers it.
+  func destination(chosen: String?) -> String {
+    chosen.flatMap { offers($0) ? $0 : nil } ?? displayPath
+  }
+  func offers(_ match: String) -> Bool { placement == "choose" && matches?.contains(match) == true }
   var isExpired: Bool {
     guard let expiresAt else { return false }
     return Date().timeIntervalSince1970 * 1000 >= expiresAt
@@ -437,11 +444,15 @@ struct PhoneCopySheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var key: String?
   @State private var plan: PhoneCopyPlan?
+  /// The folder the person picked to copy into; every new plan keeps it.
+  @State private var chosenParent: String?
   @State private var chosenMatch: String?
   @State private var path = "~"
   @State private var browsing = false
   @State private var working = false
   @State private var problem: String?
+  /// A new plan points at another folder than the one the person confirmed.
+  @State private var destinationChanged = false
   private var sync: SyncService { SyncMenuSafePublisher.shared.service }
 
   var body: some View {
@@ -451,7 +462,9 @@ struct PhoneCopySheet: View {
           RemoteProjectDirectoryBrowser(mode: .parent, machineKey: key, path: $path, isSubmitting: working,
             onCancel: { browsing = false }, onChoose: { folder in
               browsing = false
-              Task { await preview(parent: folder) }
+              chosenParent = folder
+              chosenMatch = nil
+              Task { await preview() }
             })
         } else {
           ScrollView {
@@ -487,22 +500,13 @@ struct PhoneCopySheet: View {
                   }
                 }
                 if let reason = plan.reason { Text(reason).foregroundStyle(.secondary) }
+                if destinationChanged {
+                  Text("The folder changed since you opened this. Check it, then continue.")
+                    .foregroundStyle(.secondary)
+                }
                 let canSubmit = (plan.allowed || (plan.placement == "choose" && chosenMatch != nil)) && !working
                 Button(working ? "Copying project..." : (plan.placement == "found" || chosenMatch != nil) ? "Use this folder" : "Add copy") {
-                  guard let key else { return }
-                  if plan.isExpired {
-                    Task { await preview() }
-                    return
-                  }
-                  working = true
-                  Task {
-                    defer { working = false }
-                    do {
-                      let folder = try await sync.ensureProjectCopy(plan, key: key, chosenMatch: chosenMatch)
-                      dismiss()
-                      onReady(folder, key)
-                    } catch { problem = error.localizedDescription }
-                  }
+                  Task { await submit(plan) }
                 }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!canSubmit)
               } else if problem == nil { ProgressView("Checking folder...") }
               if let problem {
@@ -530,16 +534,44 @@ struct PhoneCopySheet: View {
     }
   }
 
-  private func preview(parent: String? = nil) async {
+  /// Copies with `shown`, the plan on screen. An old plan is read again
+  /// first, and a new destination waits for another tap.
+  private func submit(_ shown: PhoneCopyPlan) async {
+    guard !working else { return }
+    working = true
+    defer { working = false }
+    var current = shown
+    if shown.isExpired {
+      let confirmed = shown.destination(chosen: chosenMatch)
+      await preview()
+      guard let plan else { return }
+      guard plan.placement == shown.placement, plan.destination(chosen: chosenMatch) == confirmed else {
+        destinationChanged = true
+        return
+      }
+      current = plan
+    }
+    guard let key else { return }
+    do {
+      let folder = try await sync.ensureProjectCopy(current, key: key, chosenMatch: chosenMatch)
+      dismiss()
+      onReady(folder, key)
+    } catch { problem = error.localizedDescription }
+  }
+
+  private func preview() async {
     problem = nil
     plan = nil
-    chosenMatch = nil
+    destinationChanged = false
     switch await sync.connectForStartOn(accountMachineKey: machineKey) {
     case .failure(let failure): problem = failure.message
     case .success(let connected):
       key = connected
-      do { plan = try await sync.planProjectCopy(project, key: connected, parent: parent) }
-      catch { problem = error.localizedDescription }
+      do {
+        let next = try await sync.planProjectCopy(project, key: connected, parent: chosenParent)
+        if let chosenMatch, !next.offers(chosenMatch) { self.chosenMatch = nil }
+        plan = next
+      } catch { problem = error.localizedDescription }
     }
   }
 }

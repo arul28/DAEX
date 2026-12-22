@@ -57,6 +57,14 @@ struct AccountProject: Codable, Equatable, Hashable, Identifiable {
   var stableId: String? = nil
   var storageKind: String = "github"
   var isGitHub: Bool { storageKind == "github" }
+  /// The GitHub repository the phone can read straight from GitHub: nil for a
+  /// project DAEX hosts, a local folder and a GitHub Enterprise host.
+  var gitHubRepo: GitHubDirectRepoRef? {
+    isGitHub && host == "github.com" ? GitHubDirectRepoRef(owner: owner, name: name) : nil
+  }
+  /// Another computer can get a copy only of a project with a shared home; a
+  /// local folder must be published or synced from its own computer first.
+  var supportsCrossMachineCopy: Bool { isGitHub || storageKind == "daex" }
   var localMachineKey: String? {
     guard storageKind == "local" else { return nil }
     return copies.first?.machineKey ?? stableId?.split(separator: ":").first.map(String.init)
@@ -183,7 +191,8 @@ struct AccountProjectIdentity: Encodable, Equatable {
   }
 }
 
-/// An error answer: `{error: {code, message}}`.
+/// An error answer: `{error: {code, message}}`, or `{error: "message", code}`
+/// from the sign-in checks in front of the routes.
 struct AccountProjectChangeFailure: Decodable {
   struct Body: Decodable {
     let message: String?
@@ -193,6 +202,18 @@ struct AccountProjectChangeFailure: Decodable {
     let fallback: String?
   }
   let error: Body?
+
+  private enum CodingKeys: String, CodingKey { case error, code }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    if let message = try? values.decode(String.self, forKey: .error) {
+      error = Body(message: message, code: try values.decodeIfPresent(String.self, forKey: .code),
+                   manageUrl: nil, githubNewUrl: nil, fallback: nil)
+    } else {
+      error = try values.decodeIfPresent(Body.self, forKey: .error)
+    }
+  }
 }
 
 /// The answer of an add: the project, and whether it is new to the account,
@@ -409,13 +430,15 @@ struct AccountProjectsClient {
   }
 
   func publishDirect(baseURL: URL, token: String, projectId: String, owner: String?, name: String,
-                     description: String?, isPrivate: Bool, refreshToken: @escaping () async -> String?) async throws -> PublishedProject {
+                     description: String?, isPrivate: Bool, existingEmptyRepo: Bool = false,
+                     refreshToken: @escaping () async -> String?) async throws -> PublishedProject {
     guard projectId.range(of: #"^ap_[0-9a-f]{32}$"#, options: .regularExpression) != nil else {
       throw ChangeError(status: nil, message: "Refresh this project before publishing.")
     }
     var fields: [String: Any] = ["name": name, "isPrivate": isPrivate]
     if let owner, !owner.isEmpty { fields["owner"] = owner }
     if let description { fields["description"] = description }
+    if existingEmptyRepo { fields["existingEmptyRepo"] = true }
     let answer: PublishedProject = try await change(
       url: baseURL.appendingPathComponent("account/projects").appendingPathComponent(projectId).appendingPathComponent("publish-direct"),
       body: try JSONSerialization.data(withJSONObject: fields), token: token, refreshToken: refreshToken, timeout: 120
@@ -426,9 +449,13 @@ struct AccountProjectsClient {
     return answer
   }
 
-  func createHosted(baseURL: URL, token: String, name: String, refreshToken: @escaping () async -> String?) async throws -> AccountProjectRemoveResponse {
-    try await change(url: baseURL.appendingPathComponent("account/projects/hosted"),
-      body: try JSONSerialization.data(withJSONObject: ["name": name, "initialSeed": true]),
+  /// The same `requestId` again answers with the project the first request made.
+  func createHosted(baseURL: URL, token: String, name: String, requestId: String? = nil,
+                    refreshToken: @escaping () async -> String?) async throws -> AccountProjectRemoveResponse {
+    var fields: [String: Any] = ["name": name, "initialSeed": true]
+    if let requestId { fields["requestId"] = requestId }
+    return try await change(url: baseURL.appendingPathComponent("account/projects/hosted"),
+      body: try JSONSerialization.data(withJSONObject: fields),
       token: token, refreshToken: refreshToken)
   }
 
@@ -490,24 +517,23 @@ struct AccountProjectsClient {
     }
     guard (200..<300).contains(http.statusCode) else {
       let failure = (try? JSONDecoder().decode(AccountProjectChangeFailure.self, from: data))?.error
-      let message = failure?.message
-      if url.lastPathComponent == "publish-direct", let failure, let message, http.statusCode != 401 {
-        let guidance = failure.manageUrl.map { " " + $0 } ?? ""
-        throw ChangeError(status: http.statusCode, message: message + guidance, unconfirmed: http.statusCode >= 500,
-                          code: failure.code, manageUrl: failure.manageUrl, githubNewUrl: failure.githubNewUrl, fallback: failure.fallback)
-      }
-      switch http.statusCode {
-      case 401, 403:
-        throw ChangeError(status: http.statusCode, message: "Sign in to \(Brand.name) again, then try again.")
-      default:
+      // Only a refused sign-in asks for a new one. Every other refusal says
+      // what the server said: a 403 can ask for GitHub or a card.
+      let signedOut = http.statusCode == 401 || failure?.code == "unauthorized"
+      let guidance = failure?.manageUrl.map { " " + $0 } ?? ""
+      throw ChangeError(
+        status: http.statusCode,
+        message: signedOut
+          ? "Sign in to \(Brand.name) again, then try again."
+          : (failure?.message ?? "Your \(Brand.name) account could not make that change. Try again.") + guidance,
         // A server error can come after the change was saved, or from a proxy
         // in front of the account: the change may have happened.
-        throw ChangeError(
-          status: http.statusCode,
-          message: message ?? "Your \(Brand.name) account could not make that change. Try again.",
-          unconfirmed: http.statusCode >= 500
-        )
-      }
+        unconfirmed: http.statusCode >= 500,
+        code: failure?.code,
+        manageUrl: failure?.manageUrl,
+        githubNewUrl: failure?.githubNewUrl,
+        fallback: failure?.fallback
+      )
     }
     do {
       return try JSONDecoder().decode(Response.self, from: data)
@@ -586,6 +612,13 @@ final class AccountProjectStore: ObservableObject {
   /// about, so one unpublished folder does not cause a read on every rebuild.
   private var askedUnknownIdentities = Set<String>()
   private let client = AccountProjectsClient()
+  /// The request id of each private project whose create has no final answer
+  /// yet, by account and name. It outlives the sheet, so opening the sheet
+  /// again cannot make a second project. Sign-out drops it.
+  private var hostedRequestIds: [String: String] = [:]
+  /// Repositories the phone began to make on GitHub that are not on the
+  /// account yet, by account, owner and name. Sign-out drops them.
+  @Published private var unfinishedRepositories: [String: UnfinishedRepository] = [:]
   /// Cache writes and deletes run in order, off the main thread.
   private nonisolated static let cacheQueue = DispatchQueue(label: "com.ade.ios.account-projects-cache", qos: .utility)
   private let fileManager = FileManager.default
@@ -651,6 +684,8 @@ final class AccountProjectStore: ObservableObject {
     inFlight = nil
     lastSuccessStartedAt = nil
     pendingChanges = [:]
+    hostedRequestIds = [:]
+    unfinishedRepositories = [:]
     if let ownerId { deleteCache(userId: ownerId) }
     userId = nil
     lastAttemptAt = nil
@@ -855,23 +890,71 @@ final class AccountProjectStore: ObservableObject {
 
   @discardableResult
   func publishDirect(projectId: String, owner: String? = nil, name: String, description: String? = nil,
-                     isPrivate: Bool) async throws -> MobilePublishProjectResult {
+                     isPrivate: Bool, existingEmptyRepo: Bool = false) async throws -> MobilePublishProjectResult {
     let response = try await performChange { client, baseURL, token, refresh in
       try await client.publishDirect(baseURL: baseURL, token: token, projectId: projectId, owner: owner,
-                                     name: name, description: description, isPrivate: isPrivate, refreshToken: refresh)
+                                     name: name, description: description, isPrivate: isPrivate,
+                                     existingEmptyRepo: existingEmptyRepo, refreshToken: refresh)
     }
     applyChanged(response.project, cursor: response.cursor)
     Task { await refresh(after: response.cursor) }
     return response.result
   }
 
-  func createHosted(name: String) async throws -> AccountProject {
+  func createHosted(name: String, requestId: String? = nil) async throws -> AccountProject {
     let response = try await performChange { client, baseURL, token, refresh in
-      try await client.createHosted(baseURL: baseURL, token: token, name: name, refreshToken: refresh)
+      try await client.createHosted(baseURL: baseURL, token: token, name: name, requestId: requestId, refreshToken: refresh)
     }
     applyChanged(response.project, cursor: response.cursor)
     Task { await refresh(after: response.cursor) }
     return response.project
+  }
+
+  /// Makes a private project once per name: a try after a lost answer sends
+  /// the first try's id, so the server answers with the project it made. The
+  /// id goes when the server gave a final answer.
+  func createHostedOnce(name: String) async throws -> AccountProject {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+    let key = "\(userId ?? "")\n\(trimmed)"
+    let requestId = hostedRequestIds[key] ?? UUID().uuidString
+    hostedRequestIds[key] = requestId
+    do {
+      let project = try await createHosted(name: trimmed, requestId: requestId)
+      hostedRequestIds[key] = nil
+      return project
+    } catch {
+      // A sign-in, timeout or rate refusal says nothing about an earlier try.
+      if let status = (error as? AccountProjectsClient.ChangeError)?.status,
+         (400..<500).contains(status), ![401, 408, 429].contains(status) {
+        hostedRequestIds[key] = nil
+      }
+      throw error
+    }
+  }
+
+  /// Where making a GitHub repository stopped.
+  enum UnfinishedRepository: Equatable {
+    /// GitHub's answer was lost: it may exist.
+    case unconfirmed
+    /// Unconfirmed, then GitHub did not show it: the person may create it.
+    case notFound
+    /// It exists, but the account does not list it yet.
+    case created(GitHubDirectClient.CreatedProjectRepository)
+  }
+
+  func unfinishedRepository(owner: String, name: String) -> UnfinishedRepository? {
+    unfinishedRepositories[repositoryKey(owner: owner, name: name)]
+  }
+
+  /// `account`: who was signed in when the work began. A result that arrives
+  /// after a sign-out or a switch is not the next account's.
+  func setUnfinishedRepository(_ next: UnfinishedRepository?, owner: String, name: String, account: String?) {
+    guard let account, account == userId else { return }
+    unfinishedRepositories[repositoryKey(owner: owner, name: name)] = next
+  }
+
+  private func repositoryKey(owner: String, name: String) -> String {
+    "\(userId ?? "")\n\(owner)/\(name)".lowercased()
   }
 
   func add(_ identity: AccountProjectIdentity) async throws -> AccountProjectAddResponse {
@@ -1002,12 +1085,23 @@ final class AccountProjectStore: ObservableObject {
   private func readCache(userId: String) -> (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)? {
     guard let url = cacheURL(userId: userId),
           let data = try? Data(contentsOf: url) else { return nil }
-    guard let file = try? JSONDecoder().decode(CacheFile.self, from: data),
-          file.version == 2, file.userId == userId else {
+    guard let cached = Self.decodeCache(data, userId: userId) else {
       accountProjectsLog.notice("account_projects.cache_unreadable")
       try? fileManager.removeItem(at: url)
       return nil
     }
+    return cached
+  }
+
+  /// A version 1 file is from before the projects DAEX hosts. Its rows still
+  /// show offline; without its cursor the next read gets the whole list.
+  nonisolated static func decodeCache(
+    _ data: Data,
+    userId: String
+  ) -> (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)? {
+    guard var file = try? JSONDecoder().decode(CacheFile.self, from: data),
+          (1...2).contains(file.version), file.userId == userId else { return nil }
+    if file.version == 1 { file.state.cursor = nil }
     return (file.state, file.display, file.fetchedAt)
   }
 

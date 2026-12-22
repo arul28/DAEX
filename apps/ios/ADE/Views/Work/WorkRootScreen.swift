@@ -2802,7 +2802,19 @@ struct WorkRootListScreen: View, Equatable {
         if WorkRootPreviewFixture.active != nil { return }
         #endif
         applyWorkViewStateScope()
-        resetWorkProjectionForProjectChange(scope.projectId, keepOpenPage: scope.keepsOpenPage(from: previous) {
+        // A new-chat page whose own picker changed the project stays, alone:
+        // a chat under it belongs to the project just left.
+        let compose = pushedComposeRoute.flatMap {
+          $0.id == WorkNewChatPoseCarry.shared.projectChangePageId ? $0 : nil
+        }
+        if let compose, path.count > 1 {
+          adeWithoutAnimation {
+            var fresh = NavigationPath()
+            fresh.append(compose)
+            path = fresh
+          }
+        }
+        resetWorkProjectionForProjectChange(scope.projectId, keepOpenPage: compose != nil || scope.keepsOpenPage(from: previous) {
           syncService.accountProjectForActiveProject()?.id
         })
         // A live stream belongs to a lane of the project just left.
