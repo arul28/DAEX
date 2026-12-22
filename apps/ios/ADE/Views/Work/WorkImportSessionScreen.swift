@@ -9,8 +9,10 @@ private let workImportAllLanesFilter = "__all_lanes__"
 private let workImportBrowseLimitPerProvider = 50
 /// How long "Continue anyway" stays armed after the first tap (desktop: 4 s).
 private let workImportLiveConfirmNanos: UInt64 = 4_000_000_000
-/// Every provider failing at once is a host that is still starting; wait and
-/// scan once more before showing the error (desktop: 2.5 s).
+/// A provider that fails gets one more try before the screen says so: a host
+/// that is still starting, or a store read for the first time, answers the
+/// second scan (desktop: 2.5 s).
+private let workImportScanAttempts = 2
 private let workImportScanRetryNanos: UInt64 = 2_500_000_000
 /// From this width the list and the preview sit side by side (desktop's
 /// browser); below it the preview is a step after the list.
@@ -90,15 +92,20 @@ struct WorkImportSessionScreen: View {
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.workImportClaimsFullWidth) private var claimsFullWidth
 
+  /// The lane the prompt box is set to. The list opens on its sessions.
   let lane: LaneSummary
+  /// The focused machine's lanes.
   let lanes: [LaneSummary]
+  /// The machine `lane` is on. Nil: the focused one.
+  let machineKey: String?
   let onCliImported: @MainActor (TerminalSessionSummary) async -> Void
   let onChatImported: @MainActor (AgentChatSessionSummary) async -> Void
 
   @State private var sessions: [ExternalSessionSummary] = []
   @State private var providerFilter = workImportAllProvidersFilter
   @State private var scope = "project"
-  @State private var laneFilter = workImportAllLanesFilter
+  /// The lane filter the user picked. Nil: the lane the prompt box is set to.
+  @State private var laneFilterChoice: String?
   /// Providers whose scan has not answered yet.
   @State private var pendingProviders: Set<String> = []
   /// Providers the host refused by name (an older host): not offered.
@@ -130,11 +137,16 @@ struct WorkImportSessionScreen: View {
   init(
     lane: LaneSummary,
     lanes: [LaneSummary],
+    machineKey: String? = nil,
+    machineLanes: [LaneSummary] = [],
     onCliImported: @escaping @MainActor (TerminalSessionSummary) async -> Void,
     onChatImported: @escaping @MainActor (AgentChatSessionSummary) async -> Void
   ) {
     self.lane = lane
     self.lanes = lanes
+    self.machineKey = machineKey
+    _sourceKey = State(initialValue: machineKey)
+    _remoteLanes = State(initialValue: machineKey == nil ? [] : machineLanes)
     self.onCliImported = onCliImported
     self.onChatImported = onChatImported
   }
@@ -178,10 +190,15 @@ struct WorkImportSessionScreen: View {
     sourceKey == nil ? lanes : remoteLanes
   }
 
-  /// The lane the scan is asked about: the page's lane here, the primary lane
-  /// of another machine (its id carries the machine, which routes the scan).
+  /// The prompt box's lane, while its own machine is the one being browsed.
+  private var openedLaneId: String? {
+    sourceKey == machineKey ? lane.id : nil
+  }
+
+  /// The lane the scan is asked about: the prompt box's lane, or the primary
+  /// lane of another machine (its id carries the machine, which routes the scan).
   private var originLaneId: String? {
-    sourceKey == nil ? lane.id : workNewChatPrimaryLane(remoteLanes)?.id
+    openedLaneId ?? workNewChatPrimaryLane(activeLanes)?.id
   }
 
   private var scanTaskKey: String {
@@ -202,6 +219,18 @@ struct WorkImportSessionScreen: View {
     Set(activeLanes.map(\.id))
   }
 
+  /// The prompt box's lane while the scan may still find its sessions; all
+  /// lanes once the scan shows it has none.
+  private var laneFilter: String {
+    if let laneFilterChoice { return laneFilterChoice }
+    guard let openedLaneId, scope == "project" else { return workImportAllLanesFilter }
+    let ids = liveLaneIds
+    let hasSessions = sessions.contains {
+      $0.importLaneBucket(liveLaneIds: ids, originLaneId: openedLaneId) == openedLaneId
+    }
+    return hasSessions || loading ? openedLaneId : workImportAllLanesFilter
+  }
+
   private func laneName(_ laneId: String) -> String? {
     activeLanes.first(where: { $0.id == laneId })?.name
   }
@@ -211,10 +240,11 @@ struct WorkImportSessionScreen: View {
   }
 
   private var inLane: [ExternalSessionSummary] {
-    guard laneFilter != workImportAllLanesFilter else { return sessions }
+    let filter = laneFilter
+    guard filter != workImportAllLanesFilter else { return sessions }
     let ids = liveLaneIds
     let origin = originLaneId ?? lane.id
-    return sessions.filter { $0.importLaneBucket(liveLaneIds: ids, originLaneId: origin) == laneFilter }
+    return sessions.filter { $0.importLaneBucket(liveLaneIds: ids, originLaneId: origin) == filter }
   }
 
   /// Every agent the machine was asked about gets a chip, so the filter
@@ -271,14 +301,15 @@ struct WorkImportSessionScreen: View {
     let names = scanProviders
       .filter { failedProviders.contains($0) }
       .map(workExternalSessionProviderName)
-      .joined(separator: ", ")
-    return "\(names) couldn't be scanned."
+      .formatted(.list(type: .and))
+    return "\(names) couldn't be scanned"
   }
 
   private var emptyScanDetail: String {
     let place = scope == "project" ? "in this project" : "in every folder"
-    let summary = "Checked \(selectedMachine.name) \(place)."
-    return [summary, failedNotice].compactMap { $0 }.joined(separator: " ")
+    return failedNotice == nil
+      ? "Checked \(selectedMachine.name) \(place)."
+      : "The other agents have no sessions \(place) on \(selectedMachine.name)."
   }
 
   /// The row the preview shows: the chosen one, else the newest.
@@ -524,7 +555,7 @@ struct WorkImportSessionScreen: View {
       scanKeys: keys,
       counts: counts,
       totalCount: total,
-      selection: $laneFilter
+      selection: Binding(get: { laneFilter }, set: { laneFilterChoice = $0 })
     )
   }
 
@@ -617,13 +648,13 @@ struct WorkImportSessionScreen: View {
       .scrollBounceBehavior(.basedOnSize)
     } else if sessions.isEmpty {
       WorkImportCenterState(
-        systemImage: "tray",
-        tint: ADEColor.accent,
-        title: "No sessions found",
+        systemImage: failedNotice == nil ? "tray" : "exclamationmark.triangle",
+        tint: failedNotice == nil ? ADEColor.accent : ADEColor.warning,
+        title: failedNotice ?? "No sessions found",
         detail: emptyScanDetail,
-        actionTitle: scope == "project" ? "Look in all folders" : "Scan again",
+        actionTitle: scope == "project" && failedNotice == nil ? "Look in all folders" : "Scan again",
         action: {
-          if scope == "project" { scope = "all" } else { Task { await loadSessions() } }
+          if scope == "project" && failedNotice == nil { scope = "all" } else { Task { await loadSessions() } }
         }
       )
     } else if visible.isEmpty {
@@ -631,6 +662,20 @@ struct WorkImportSessionScreen: View {
     } else {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 0) {
+          // First, not last: under a long list nobody learns it is incomplete.
+          if let failedNotice {
+            HStack(spacing: 10) {
+              Label(failedNotice, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(ADEColor.warningText)
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer(minLength: 0)
+              Button("Scan again") { Task { await loadSessions() } }
+                .buttonStyle(ADEKitButtonStyle())
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+          }
           ForEach(visibleGroups(in: visible)) { group in
             Text(group.label)
               .font(.footnote.weight(.semibold))
@@ -656,14 +701,6 @@ struct WorkImportSessionScreen: View {
               .padding(.horizontal, 6)
             }
           }
-          if let failedNotice {
-            Label(failedNotice, systemImage: "exclamationmark.triangle")
-              .font(.caption)
-              .foregroundStyle(ADEColor.warningText)
-              .fixedSize(horizontal: false, vertical: true)
-              .padding(.horizontal, 16)
-              .padding(.vertical, 12)
-          }
         }
         .padding(.bottom, 32)
       }
@@ -683,7 +720,7 @@ struct WorkImportSessionScreen: View {
       WorkImportCenterState(
         systemImage: "line.3.horizontal.decrease", tint: ADEColor.accent, title: title, detail: "",
         actionTitle: "Show all lanes",
-        action: { laneFilter = workImportAllLanesFilter }
+        action: { laneFilterChoice = workImportAllLanesFilter }
       )
     } else if scope == "project" {
       WorkImportCenterState(
@@ -846,7 +883,7 @@ struct WorkImportSessionScreen: View {
     selectedKey = nil
     showsDetail = false
     targetChoices = [:]
-    laneFilter = workImportAllLanesFilter
+    laneFilterChoice = nil
     providerFilter = workImportAllProvidersFilter
     confirmingKey = nil
     importError = nil
@@ -898,7 +935,7 @@ struct WorkImportSessionScreen: View {
   /// can show counts. A refresh swaps each provider's rows in place, so the
   /// list never blanks; a scope or machine change starts from an empty list.
   @MainActor
-  private func loadSessions(resetting: Bool = false, attempt: Int = 0) async {
+  private func loadSessions(resetting: Bool = false) async {
     loadSeq += 1
     let seq = loadSeq
     let requestedScope = scope
@@ -912,56 +949,60 @@ struct WorkImportSessionScreen: View {
     loadError = nil
     failedProviders = []
     pendingProviders = Set(providers)
-    var failures = 0
+    var left = providers
     var lastError: String?
 
-    await withTaskGroup(of: (String, [ExternalSessionSummary]?, Error?).self) { group in
-      for provider in providers {
-        group.addTask {
-          do {
-            // A lane of another machine carries its machine in its id, so
-            // this scan goes to that machine.
-            let rows = try await syncService.listExternalSessions(
-              providers: [provider],
-              laneId: scanLaneId,
-              scope: requestedScope,
-              limit: workImportBrowseLimitPerProvider
-            )
-            return (provider, rows, nil)
-          } catch {
-            return (provider, nil, error)
+    for attempt in 0..<workImportScanAttempts where !left.isEmpty {
+      if attempt > 0 {
+        try? await Task.sleep(nanoseconds: workImportScanRetryNanos)
+        guard seq == loadSeq, !Task.isCancelled else { return }
+      }
+      var failed: Set<String> = []
+      await withTaskGroup(of: (String, [ExternalSessionSummary]?, Error?).self) { group in
+        for provider in left {
+          group.addTask {
+            do {
+              // A lane of another machine carries its machine in its id, so
+              // this scan goes to that machine.
+              let rows = try await syncService.listExternalSessions(
+                providers: [provider],
+                laneId: scanLaneId,
+                scope: requestedScope,
+                limit: workImportBrowseLimitPerProvider
+              )
+              return (provider, rows, nil)
+            } catch {
+              return (provider, nil, error)
+            }
+          }
+        }
+        for await (provider, rows, error) in group {
+          guard seq == loadSeq else { continue }
+          if let rows {
+            pendingProviders.remove(provider)
+            let kept = rows.filter(workImportHasPrompts)
+            sessions = sessions.filter { workExternalSessionProviderKey($0.provider) != provider } + kept
+          } else if let error, !(error is CancellationError) {
+            // An older host that does not know this provider refuses it by
+            // name; that is "not supported here", not a failed scan.
+            if error.localizedDescription.contains("requires a valid provider") {
+              pendingProviders.remove(provider)
+              unsupportedProviders.insert(provider)
+              continue
+            }
+            lastError = error.localizedDescription
+            failed.insert(provider)
           }
         }
       }
-      for await (provider, rows, error) in group {
-        guard seq == loadSeq else { continue }
-        pendingProviders.remove(provider)
-        if let rows {
-          let kept = rows.filter(workImportHasPrompts)
-          sessions = sessions.filter { workExternalSessionProviderKey($0.provider) != provider } + kept
-        } else if let error, !(error is CancellationError) {
-          // An older host that does not know this provider refuses it by
-          // name; that is "not supported here", not a failed scan.
-          if error.localizedDescription.contains("requires a valid provider") {
-            unsupportedProviders.insert(provider)
-            continue
-          }
-          failures += 1
-          lastError = error.localizedDescription
-          failedProviders.append(provider)
-        }
-      }
+      guard seq == loadSeq, !Task.isCancelled else { return }
+      left = left.filter { failed.contains($0) }
     }
 
-    guard seq == loadSeq, !Task.isCancelled else { return }
-    if failures == providers.count && attempt == 0 {
-      try? await Task.sleep(nanoseconds: workImportScanRetryNanos)
-      guard seq == loadSeq, !Task.isCancelled else { return }
-      await loadSessions(attempt: 1)
-      return
-    }
+    pendingProviders = []
+    failedProviders = left
     scanDone = true
-    if failures == providers.count {
+    if left.count == providers.count {
       loadError = lastError ?? "\(selectedMachine.name) didn't answer. Check that it has this project open, then try again."
     }
   }

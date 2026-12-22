@@ -1,10 +1,13 @@
 import path from "node:path";
+import type { TerminalResumeLaunchConfig } from "../../../shared/types/sessions";
 import { kimiCodeConfigHome } from "../shared/providerConfigHomes";
 import {
   asEpochMs,
   asRecord,
   asString,
   cleanSessionTitle,
+  createBatchYielder,
+  createFileRecordCache,
   cwdIsInScope,
   extractText,
   normalizeExternalSessionLimit,
@@ -34,10 +37,10 @@ import {
 /**
  * Kimi Code (written against 0.39.1; layout re-checked on 2.3.1 and 2.8.1).
  *
- * The layout below was read from the shipped `kimi` bundle and, on 2.3.1 and
- * 2.8.1, from no-prompt sessions in a scratch home; no real prompted session
- * was available. Every read is defensive — any missing or unexpected piece
- * yields a thinner row or no row, never a throw.
+ * The layout below was read from the shipped `kimi` bundle, from no-prompt
+ * sessions (2.3.1, 2.8.1) and from prompted ones (2.5.3). Every read is
+ * defensive — any missing or unexpected piece yields a thinner row or no row,
+ * never a throw.
  *
  * Layout (`KIMI_CODE_HOME`, default `~/.kimi-code`):
  *
@@ -186,24 +189,26 @@ function kimiHistoryFile(sessionDir: string): { filePath: string; stat: NonNulla
   return null;
 }
 
-function listKimiCandidates(
+async function listKimiCandidates(
   args: ExternalSessionDiscoveryArgs,
   home: string,
   lookupId: string | null,
-): KimiCandidate[] {
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<KimiCandidate[]> {
   const sessionsDir = path.join(home, "sessions");
   const workspaceRoots = readKimiWorkspaceRoots(home);
   const candidates: KimiCandidate[] = [];
   for (const workspaceEntry of safeReadDir(sessionsDir)) {
     if (!workspaceEntry.isDirectory()) continue;
     const workspaceRoot = workspaceRoots.get(workspaceEntry.name) ?? null;
-    // A bucket is one workspace root; its sessions run there or below it.
     if (workspaceRoot && !cwdIsInScope(workspaceRoot, args.scopeRoots)) continue;
     const workspaceDir = path.join(sessionsDir, workspaceEntry.name);
     const ids = lookupId
       ? [lookupId]
       : safeReadDir(workspaceDir).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
     for (const id of ids) {
+      const y = yielder.maybeYield();
+      if (y) await y;
       const sessionDir = path.join(workspaceDir, id);
       const history = kimiHistoryFile(sessionDir);
       if (!history) continue;
@@ -220,17 +225,50 @@ function listKimiCandidates(
   return candidates;
 }
 
-function kimiRecordFromCandidate(
+/**
+ * The model and thinking level in use last. Kimi writes both in the log when
+ * it opens a session and with each model call; older logs name neither.
+ */
+function kimiLaunch(records: readonly unknown[], fallbackModel: string | null): TerminalResumeLaunchConfig | null {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = asRecord(records[index]);
+    const model = asString(record?.modelAlias);
+    if (!model) continue;
+    const effort = asString(record?.thinkingEffort);
+    return { model, ...(effort && effort !== "off" ? { reasoningEffort: effort } : {}) };
+  }
+  return fallbackModel ? { model: fallbackModel } : null;
+}
+
+type CachedKimiSession = {
+  skip: boolean;
+  isAdeGuided: boolean;
+  cwd: string | null;
+  title: string | null;
+  preview: string | null;
+  messages: ReturnType<typeof summarizeNeutralRecords>["messages"];
+  createdAt: number | null;
+  updatedAt: number | null;
+  messageCount: number | null;
+  launch: TerminalResumeLaunchConfig | null;
+};
+
+const kimiSessionCache = createFileRecordCache<CachedKimiSession>(4_000);
+
+function readKimiSessionCached(
   candidate: KimiCandidate,
   indexWorkDirs: Map<string, string>,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned = false,
-): ExternalSessionDiscoveryRecord | null {
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): CachedKimiSession {
+  const hit = kimiSessionCache.get(candidate.historyPath, candidate.size, candidate.mtimeMs);
+  if (hit) return hit;
+
+  if (scanStats) scanStats.filesRead += 1;
   const state = readSmallJson(path.join(candidate.sessionDir, "state.json"));
-  if (state?.archived === true) return null;
   const custom = asRecord(state?.custom);
-  // Child sessions are subagent runs, not something the user resumes.
-  if (asString(custom?.child_session_kind) === "child" || asString(custom?.parent_session_id)) return null;
+  const skip = state?.archived === true
+    || asString(custom?.child_session_kind) === "child"
+    || Boolean(asString(custom?.parent_session_id));
   const cwd = normalizeProviderCwd(
     asString(state?.workDir)
       ?? asString(state?.cwd)
@@ -238,31 +276,45 @@ function kimiRecordFromCandidate(
       ?? indexWorkDirs.get(candidate.id)
       ?? candidate.workspaceRoot,
   );
-  if (!cwdIsInScope(cwd, scopeRoots)) return null;
+  if (skip) {
+    const entry: CachedKimiSession = {
+      skip: true, isAdeGuided: false, cwd, title: null, preview: null,
+      messages: [], createdAt: null, updatedAt: null, messageCount: null, launch: null,
+    };
+    kimiSessionCache.set(candidate.historyPath, candidate.size, candidate.mtimeMs, entry);
+    return entry;
+  }
 
-  const window = readJsonlWindow(candidate.historyPath, candidate.size);
-  const head = neutralKimiRecords(window.head);
-  // Kimi's ACP server cannot be told apart by any file marker, so ADE's own
-  // chats are recognised the same way as Qwen's: by the ADE guidance block
-  // that opens their first prompt.
+  let window = readJsonlWindow(candidate.historyPath, candidate.size);
+  let head = neutralKimiRecords(window.head);
+  // Kimi's opening system/tool records can exceed 64 KiB; grow the head once
+  // (bounded to 512 KiB) only when no user turn appeared in the initial window.
+  if (!window.all && !head.some((record) => record.type === "user") && candidate.size > 64 * 1024) {
+    window = readJsonlWindow(candidate.historyPath, candidate.size, 512 * 1024, 64 * 1024);
+    head = neutralKimiRecords(window.head);
+  }
   const firstUser = head.find((record) => record.type === "user");
-  if (!includeAdeOwned && startsWithAdeGuidance(firstUser?.message.content)) return null;
-
+  const isAdeGuided = startsWithAdeGuidance(firstUser?.message.content);
   const summary = summarizeNeutralRecords("kimi", {
     head,
     tail: neutralKimiRecords(window.tail),
     all: window.all ? neutralKimiRecords(window.all) : null,
   });
-  if (!summary.hasPrompt) return null;
+  if (!summary.hasPrompt) {
+    const entry: CachedKimiSession = {
+      skip: true, isAdeGuided, cwd, title: null, preview: null,
+      messages: [], createdAt: null, updatedAt: null, messageCount: null, launch: null,
+    };
+    kimiSessionCache.set(candidate.historyPath, candidate.size, candidate.mtimeMs, entry);
+    return entry;
+  }
 
   const times = [...window.head, ...window.tail]
     .map((record) => asEpochMs(recordTime(record)))
     .filter((value): value is number => value != null);
-  const model = asString(state?.model) ?? asString(custom?.model);
-
-  return acpDiscoveryRecord({
-    provider: "kimi",
-    id: candidate.id,
+  const entry: CachedKimiSession = {
+    skip: false,
+    isAdeGuided,
     cwd,
     title: cleanSessionTitle(kimiTitle(state)),
     preview: summary.preview,
@@ -270,7 +322,35 @@ function kimiRecordFromCandidate(
     createdAt: asEpochMs(state?.createdAt) ?? (times.length ? Math.min(...times) : null),
     updatedAt: Math.max(asEpochMs(state?.updatedAt) ?? 0, times.length ? Math.max(...times) : 0, candidate.mtimeMs) || null,
     messageCount: summary.messageCount,
-    launch: model ? { model } : null,
+    launch: kimiLaunch([...window.head, ...window.tail], asString(state?.model) ?? asString(custom?.model)),
+  };
+  kimiSessionCache.set(candidate.historyPath, candidate.size, candidate.mtimeMs, entry);
+  return entry;
+}
+
+function kimiRecordFromCandidate(
+  candidate: KimiCandidate,
+  indexWorkDirs: Map<string, string>,
+  scopeRoots: readonly string[] | null | undefined,
+  includeAdeOwned: boolean,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): ExternalSessionDiscoveryRecord | null {
+  const parsed = readKimiSessionCached(candidate, indexWorkDirs, scanStats);
+  if (parsed.skip) return null;
+  if (!includeAdeOwned && parsed.isAdeGuided) return null;
+  if (!cwdIsInScope(parsed.cwd, scopeRoots)) return null;
+
+  return acpDiscoveryRecord({
+    provider: "kimi",
+    id: candidate.id,
+    cwd: parsed.cwd,
+    title: parsed.title,
+    preview: parsed.preview,
+    messages: parsed.messages,
+    createdAt: parsed.createdAt,
+    updatedAt: parsed.updatedAt,
+    messageCount: parsed.messageCount,
+    launch: parsed.launch,
     filePath: candidate.historyPath,
     sourceMtimeMs: candidate.mtimeMs,
     sizeBytes: candidate.size,
@@ -283,11 +363,11 @@ export async function discoverKimiSessions(
 ): Promise<ExternalSessionDiscoveryRecord[]> {
   const lookupId = safeLookupId(args.sessionId);
   if (lookupId === false) return [];
+  const yielder = createBatchYielder(args.scanStats);
   const candidates: KimiHomeCandidate[] = [];
   for (const { home, configHome } of kimiHomes(args)) {
     if (!safeStat(path.join(home, "sessions"))?.isDirectory()) continue;
-    // Listed first, so a home with no Kimi session never has its index read.
-    const found = listKimiCandidates(args, home, lookupId);
+    const found = await listKimiCandidates(args, home, lookupId, yielder);
     if (!found.length) continue;
     const index = readSessionIndex(home);
     for (const candidate of found) {
@@ -295,12 +375,20 @@ export async function discoverKimiSessions(
       candidates.push({ ...candidate, indexWorkDirs: index.workDirs, configHome });
     }
   }
+  yielder.finish();
   return collectNewestSessions({
     candidates,
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
+    scanStats: args.scanStats,
     read: (candidate) => {
-      const record = kimiRecordFromCandidate(candidate, candidate.indexWorkDirs, args.scopeRoots, args.includeAdeOwned === true);
+      const record = kimiRecordFromCandidate(
+        candidate,
+        candidate.indexWorkDirs,
+        args.scopeRoots,
+        args.includeAdeOwned === true,
+        args.scanStats,
+      );
       // The ADE home the session lives in, so an import resumes it there.
       if (record && candidate.configHome) record.configHome = candidate.configHome;
       return record;

@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
 import type { AgentChatEventEnvelope } from "../../../../shared/types";
 
 /**
@@ -60,6 +62,54 @@ export type JsonlWindow = {
   skippedLine?: true;
 };
 
+/** A compressed log longer than this once inflated is not read. */
+const MAX_INFLATED_BYTES = 512 * 1024 * 1024;
+
+type ByteSource = {
+  size: number;
+  read: (start: number, length: number) => Promise<Buffer>;
+  close: () => Promise<void>;
+};
+
+/**
+ * Codex compresses its older rollouts (`.jsonl.zst`). A zstd frame has no way
+ * in but its start, so such a file is inflated whole and offsets count its
+ * inflated bytes.
+ */
+async function openByteSource(filePath: string): Promise<ByteSource> {
+  if (filePath.toLowerCase().endsWith(".zst")) {
+    const inflated = await promisify(zlib.zstdDecompress)(await fs.promises.readFile(filePath), {
+      maxOutputLength: MAX_INFLATED_BYTES,
+    });
+    // zstd ends a cut-off frame without an error and without output.
+    if (!inflated.length) throw new Error("The compressed log is cut off or empty.");
+    return {
+      size: inflated.length,
+      read: async (start, length) => inflated.subarray(start, start + length),
+      close: async () => undefined,
+    };
+  }
+  const handle = await fs.promises.open(filePath, "r");
+  const size = await handle.stat().then((stat) => stat.size, async (error) => {
+    await handle.close().catch(() => undefined);
+    throw error;
+  });
+  return {
+    size,
+    read: async (start, length) => {
+      const buffer = Buffer.allocUnsafe(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await handle.read(buffer, filled, length - filled, start + filled);
+        if (bytesRead <= 0) break;
+        filled += bytesRead;
+      }
+      return buffer.subarray(0, filled);
+    },
+    close: () => handle.close(),
+  };
+}
+
 /**
  * The whole lines in `[end - maxBytes, end)` of a JSONL file (`end` defaults
  * to the file size). A partial line at either edge is left out: the leading
@@ -70,10 +120,10 @@ export async function readJsonlWindow(
   filePath: string,
   args: { end?: number | null; maxBytes: number },
 ): Promise<JsonlWindow | null> {
-  let handle: fs.promises.FileHandle | null = null;
+  let source: ByteSource | null = null;
   try {
-    handle = await fs.promises.open(filePath, "r");
-    const size = (await handle.stat()).size;
+    source = await openByteSource(filePath);
+    const size = source.size;
     const end = Math.min(size, Math.max(0, args.end ?? size));
     const windowStart = Math.max(0, end - Math.max(1, Math.floor(args.maxBytes)));
     if (end - windowStart <= 0) return { records: [], offsets: [], start: 0, end: 0, readEnd: end };
@@ -81,14 +131,7 @@ export async function readJsonlWindow(
     // first line is whole and is kept.
     const readStart = windowStart > 0 ? windowStart - 1 : 0;
     const length = end - readStart;
-    const buffer = Buffer.allocUnsafe(length);
-    let filled = 0;
-    while (filled < length) {
-      const { bytesRead } = await handle.read(buffer, filled, length - filled, readStart + filled);
-      if (bytesRead <= 0) break;
-      filled += bytesRead;
-    }
-    const bytes = buffer.subarray(0, filled);
+    const bytes = await source.read(readStart, length);
     let first = 0;
     if (readStart > 0 || windowStart > 0) {
       const newline = bytes.indexOf(0x0a);
@@ -121,7 +164,7 @@ export async function readJsonlWindow(
   } catch {
     return null;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await source?.close().catch(() => undefined);
   }
 }
 

@@ -18932,7 +18932,8 @@ final class SyncService: ObservableObject {
     cwd: String? = nil,
     scope: String = "project",
     limit: Int? = nil,
-    sessionId: String? = nil
+    sessionId: String? = nil,
+    ranInTerminal: Bool = false
   ) async throws -> [ExternalSessionSummary] {
     var args: [String: Any] = ["scope": scope]
     if let providers, !providers.isEmpty {
@@ -18950,6 +18951,7 @@ final class SyncService: ObservableObject {
     if let sessionId, !sessionId.isEmpty {
       args["sessionId"] = sessionId
     }
+    if ranInTerminal { args["ranInTerminal"] = true }
     let result = try await sendDecodableCommand(
       action: "work.listExternalSessions",
       args: args,

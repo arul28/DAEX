@@ -1,17 +1,40 @@
-import { EnvelopeSink, isRecord, str, textOf, toIso, type JsonlConverter } from "./common";
+import { leftBranchEntries } from "../../chat/sessionEntryChain";
+import { EnvelopeSink, isRecord, str, textOf, toIso, type JsonRecord, type JsonlConverter } from "./common";
 
 /**
  * Pi session JSONL (`~/.pi/agent/sessions/--<cwd slug>--/<ts>_<id>.jsonl`).
  * Conversation rows are `{ type: "message", id, timestamp, message }` where
  * `message.role` is `user` (text blocks), `assistant` (`text`, `thinking`,
  * `toolCall { id, name, arguments }` blocks) or `toolResult`
- * (`toolCallId`, `toolName`, `content`, `isError`). Other row types (model and
- * thinking changes, compaction, custom) carry no conversation.
+ * (`toolCallId`, `toolName`, `content`, `isError`), or `bashExecution` (a `!`
+ * command the person ran). `compaction` and `branch_summary` rows carry the
+ * summary Pi went on from, and `custom_message` rows what an extension said.
+ *
+ * Rows form a tree (`id`, `parentId`); the turns of a branch the person left
+ * stay in the file and are not part of the conversation.
  */
 export const piRecordsToEvents: JsonlConverter = (records, ctx) => {
   const sink = new EnvelopeSink(ctx.options);
+  const left = leftBranchEntries(
+    records.filter((record): record is JsonRecord => isRecord(record) && str(record.id) !== null && record.type !== "session"),
+    (record) => record.id as string,
+    (record) => str(record.parentId),
+  );
   records.forEach((record, index) => {
-    if (!isRecord(record) || str(record.type) !== "message" || !isRecord(record.message)) return;
+    if (!isRecord(record) || left.has(record)) return;
+    if (record.type !== "message") {
+      const id = str(record.id) ?? `pi:${ctx.lineKeys[index] ?? index}`;
+      const at = toIso(record.timestamp, ctx.fallbackMs(index));
+      if (record.type === "compaction") {
+        sink.compaction(at, id, { id, preTokens: record.tokensBefore, summary: record.summary });
+      } else if (record.type === "branch_summary") {
+        sink.notice("Pi summarized the branch you left", at, id, str(record.summary));
+      } else if (record.type === "custom_message" && record.display !== false) {
+        sink.notice(textOf(record.content), at, id);
+      }
+      return;
+    }
+    if (!isRecord(record.message)) return;
     const message = record.message;
     const role = str(message.role);
     const rowId = str(record.id) ?? `pi:${ctx.lineKeys[index] ?? index}`;
@@ -39,6 +62,12 @@ export const piRecordsToEvents: JsonlConverter = (records, ctx) => {
           sink.text(str(block.text) ?? "", timestamp, `${rowId}:text:${blockIndex}`);
         }
       });
+      return;
+    }
+    if (role === "bashExecution") {
+      sink.toolCall("bash", { command: str(message.command) ?? "" }, timestamp, rowId);
+      const failed = message.cancelled === true || (typeof message.exitCode === "number" && message.exitCode !== 0);
+      sink.toolResult("bash", str(message.output) ?? "", timestamp, rowId, failed);
       return;
     }
     if (role === "toolResult") {

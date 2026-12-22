@@ -7,26 +7,34 @@ import {
   asString,
   cleanSessionTitle,
   clipExternalSessionText,
-  countJsonlUserMessagesCheap,
+  countExternalSessionUserMessages,
+  createBatchYielder,
+  createFileRecordCache,
   cwdIsInScope,
   firstUserTextFromRecords,
   moreCompleteFileCandidate,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
-  readJsonlRecords,
+  parseJsonlTextRecords,
   recordWithFile,
   resolveHomeDir,
+  safeParseJson,
   safeReadDir,
   sessionFileCandidate,
   slugMatchesScopeRoots,
   sortDiscoveryRecords,
-  EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
-  type ExternalSessionFileCandidate,
   type ExternalSessionDiscoveryRecord,
+  type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { adeHarnessConfigHomes, uniqueByPath } from "./adeConfigHomes";
+
+const DROID_HEADER_BYTES = 4 * 1024;
+const DROID_HEAD_BYTES = 64 * 1024;
+const DROID_TAIL_BYTES = 64 * 1024;
+const DROID_ASYNC_BATCH_SIZE = 256;
+const DROID_ASYNC_CONCURRENCY = 24;
 
 /**
  * Name of the per-project directory Droid creates under `~/.factory/sessions`.
@@ -36,11 +44,6 @@ import { adeHarnessConfigHomes, uniqueByPath } from "./adeConfigHomes";
  *
  *   posix  /Users/dev/ADE   -> "-Users-dev-ADE"
  *   win32  C:\Users\dev\ADE -> "-C-Users-dev-ADE"   (drive colon dropped)
- *
- * A generic separator swap happens to match the posix form, which is why
- * macOS worked, but on Windows it yields "C:-Users-dev-ADE" — a name
- * that can never exist on NTFS (`:` is reserved) — so every Droid project
- * directory failed the scope filter and no CLI sessions were imported.
  */
 export function droidProjectSlugForCwd(cwd: string): string {
   const absolutePath = path.resolve(cwd);
@@ -54,21 +57,28 @@ export function droidProjectSlugForCwd(cwd: string): string {
   const slug = process.platform === "win32"
     ? `-${normalized.replace(/^([A-Za-z]):/u, "$1").replace(/[\\/]+/gu, "-")}`
     : `-${normalized.replace(/^\/+/u, "").replace(/\/+/gu, "-")}`;
-  // Windows paths are case-insensitive; the on-disk directory can differ in
-  // case from the scope root ADE hands us (drive letter especially).
   return process.platform === "win32" ? slug.toLowerCase() : slug;
 }
 
-/**
- * A session directory is the slash-escaped cwd, which for an absolute path always
- * begins with the escaped separator. Anything else is a shape ADE cannot map back
- * to a path, so only the file's own `session_start` row can place it.
- */
 type DroidCandidate = ExternalSessionFileCandidate<{
   inRequestedScope: boolean;
-  /** Set for a session in one of ADE's own homes; null in Droid's default home. */
   configHome: ExternalSessionConfigHome | null;
 }>;
+
+type DroidParsedFile =
+  | { kind: "skip" }
+  | { kind: "empty" }
+  | {
+      kind: "session";
+      id: string;
+      cwd: string | null;
+      title: string | null;
+      preview: string | null;
+      createdAt: number | null;
+      messageCount: number | null;
+    };
+
+const droidFileCache = createFileRecordCache<DroidParsedFile>(8_000);
 
 function droidDirectoryNamesAPath(directoryName: string): boolean {
   return directoryName.startsWith("-");
@@ -85,11 +95,6 @@ function droidSlugForComparison(slug: string): string {
   return process.platform === "win32" ? slug.toLowerCase() : slug;
 }
 
-/**
- * Every `sessions` folder Droid can be writing to: the default home, then each
- * preset, route and API-key home ADE runs Droid on. `FACTORY_HOME_OVERRIDE`
- * replaces HOME, so an ADE home holds its sessions under `<home>/.factory`.
- */
 function droidSessionStores(
   args: ExternalSessionDiscoveryArgs,
 ): Array<{ sessionsDir: string; configHome: ExternalSessionConfigHome | null }> {
@@ -103,84 +108,87 @@ function droidSessionStores(
   return uniqueByPath(stores, (store) => store.sessionsDir);
 }
 
-export async function discoverDroidSessions(
-  args: ExternalSessionDiscoveryArgs = {},
-): Promise<ExternalSessionDiscoveryRecord[]> {
-  const limit = normalizeExternalSessionLimit(args.limit);
-  const lookupId = args.sessionId?.trim() || null;
-  // A session id can be written under more than one escaped cwd; keeping one
-  // candidate per id stops duplicates from spending the read budget twice and
-  // from reaching the caller as two rows for one session.
-  const candidatesById = new Map<string, DroidCandidate>();
+async function readDroidFileCached(
+  candidate: DroidCandidate,
+  lookupId: string | null,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<DroidParsedFile> {
+  const hit = droidFileCache.get(candidate.filePath, candidate.size, candidate.mtimeMs);
+  if (hit && !(lookupId && hit.kind === "empty")) return hit;
 
-  for (const { sessionsDir, configHome } of droidSessionStores(args)) {
-    for (const projectEntry of safeReadDir(sessionsDir)) {
-      if (!projectEntry.isDirectory()) continue;
-      const namesAPath = droidDirectoryNamesAPath(projectEntry.name);
-      // Must use droidProjectSlugForCwd, not slashEscapedCwd: the latter yields
-      // "C:-Users-..." on Windows, a name NTFS can never hold, so every project
-      // directory failed this filter and no Droid session was ever importable.
-      // Verified byte-exact against droid v0.186.0's own on-disk directory names.
-      const inRequestedScope = slugMatchesScopeRoots(
-        droidSlugForComparison(projectEntry.name),
-        args.scopeRoots,
-        droidProjectSlugForCwd,
-      );
-      // Out-of-project directories are ruled out here, before the mtime cut that
-      // would otherwise let heavy usage elsewhere crowd in-project sessions out.
-      if (namesAPath && !inRequestedScope) continue;
-      const projectDir = path.join(sessionsDir, projectEntry.name);
-      const fileNames = lookupId
-        ? [`${lookupId}.jsonl`]
-        : safeReadDir(projectDir)
-          .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
-          .map((entry) => entry.name);
-      for (const fileName of fileNames) {
-        const id = path.basename(fileName, ".jsonl");
-        if (!id) continue;
-        const candidate = sessionFileCandidate(path.join(projectDir, fileName), {
-          inRequestedScope: namesAPath && inRequestedScope,
-          configHome,
-        });
-        if (!candidate) continue;
-        const existing = candidatesById.get(id);
-        candidatesById.set(id, existing ? moreCompleteDroidCandidate(existing, candidate) : candidate);
-      }
+  if (scanStats) scanStats.filesRead += 1;
+  let result: DroidParsedFile = { kind: "skip" };
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    if (candidate.size <= 0) {
+      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
+      return result;
     }
-  }
 
-  // Sessions already placed in the project are read first, so ones that only
-  // their own contents can place cannot displace a confirmed match.
-  const ordered = Array.from(candidatesById.values())
-    .sort((left, right) => {
-      if (left.inRequestedScope !== right.inRequestedScope) return left.inRequestedScope ? -1 : 1;
-      if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
-      return left.filePath.localeCompare(right.filePath);
-    })
-    .slice(0, Math.max(limit * EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER, limit));
+    let headText: string;
+    let coveredWholeFile = false;
 
-  const recordsById = new Map<string, ExternalSessionDiscoveryRecord>();
-  for (const candidate of ordered) {
-    const jsonl = readJsonlRecords(candidate.filePath);
-    const first = asRecord(jsonl[0]);
-    if (!first || asString(first.type) !== "session_start") continue;
-    // A session a Droid Task tool started for another session (`callingSessionId`)
-    // is that session's subagent, not a conversation of the user's: on
-    // 2026-09-23 they were 149 of 247 listed rows.
-    if (asString(first.callingSessionId)) continue;
-    // Workers a Droid mission spawned for its features (`decompSessionType:
-    // "worker"`, 318 files on 2026-09-23) belong to that mission, not to the user.
-    if (asString(first.decompSessionType) === "worker") continue;
+    if (candidate.size <= DROID_HEADER_BYTES) {
+      const rawBuf = await fs.promises.readFile(candidate.filePath);
+      // Fast path for browse lists: a single-line file has only `session_start`
+      // and zero messages, so skip UTF-8 decode and JSON.parse completely.
+      if (!lookupId) {
+        const nl = rawBuf.indexOf(0x0a);
+        if (nl < 0 || nl >= rawBuf.length - 2) {
+          const empty: DroidParsedFile = { kind: "empty" };
+          droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, empty);
+          return empty;
+        }
+      }
+      headText = rawBuf.toString("utf8");
+      coveredWholeFile = true;
+    } else {
+      handle = await fs.promises.open(candidate.filePath, "r");
+      const headerBuf = Buffer.allocUnsafe(DROID_HEADER_BYTES);
+      const { bytesRead } = await handle.read(headerBuf, 0, DROID_HEADER_BYTES, 0);
+      headText = bytesRead > 0 ? headerBuf.subarray(0, bytesRead).toString("utf8") : "";
+    }
+
+    const y = yielder.maybeYield();
+    if (y) await y;
+
+    const firstNewline = headText.indexOf("\n");
+    const firstLine = (firstNewline >= 0 ? headText.slice(0, firstNewline) : headText).trim();
+    const first = asRecord(safeParseJson(firstLine));
+    if (!first || asString(first.type) !== "session_start") {
+      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
+      return result;
+    }
+    // Reject subagents and mission workers before reading past line 1.
+    if (asString(first.callingSessionId) || asString(first.decompSessionType) === "worker") {
+      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
+      return result;
+    }
+
     const id = asString(first.id) ?? path.basename(candidate.filePath, ".jsonl");
-    if (!id || (lookupId && id !== lookupId)) continue;
-    // The recorded id can differ from the file name; candidates arrive best-first,
-    // so an earlier claim on the same id is the one worth keeping.
-    if (recordsById.has(id)) continue;
-    // `session_start.cwd` is whatever droid was launched with; on Windows that
-    // can be the `\\?\` extended-length spelling, which no path comparison
-    // downstream understands. See `normalizeProviderCwd`.
+    if (!id) {
+      droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
+      return result;
+    }
     const cwd = normalizeProviderCwd(asString(first.cwd));
-    if (!cwdIsInScope(cwd, args.scopeRoots)) continue;
+
+    // Read bounded head (whole file when <= 128 KiB, else 64 KiB head).
+    const wholeThreshold = DROID_HEAD_BYTES + DROID_TAIL_BYTES;
+    if (!coveredWholeFile && handle) {
+      const targetLen = candidate.size <= wholeThreshold
+        ? candidate.size
+        : Math.min(candidate.size, DROID_HEAD_BYTES);
+      const extraLen = targetLen - Buffer.byteLength(headText);
+      if (extraLen > 0) {
+        const extraBuf = Buffer.allocUnsafe(extraLen);
+        const { bytesRead } = await handle.read(extraBuf, 0, extraLen, Buffer.byteLength(headText));
+        if (bytesRead > 0) headText += extraBuf.subarray(0, bytesRead).toString("utf8");
+      }
+      coveredWholeFile = candidate.size <= wholeThreshold;
+    }
+
+    const jsonl = parseJsonlTextRecords(headText);
     const firstUserText = firstUserTextFromRecords(jsonl);
     const firstMessageTimestamp = jsonl
       .map((row) => asRecord(row))
@@ -188,29 +196,122 @@ export async function discoverDroidSessions(
         asEpochMs(row?.timestamp) != null
         || asEpochMs(asRecord(row?.message)?.timestamp) != null
       ));
-    const record = recordWithFile({
-      provider: "droid",
+    result = {
+      kind: "session",
       id,
       cwd,
-      // `sessionTitle` is Droid's own summary title; `title` is the first
-      // prompt cut at ~150 characters, so it is only the fallback.
-      // `title` is only the prompt, so it goes through the prompt cleaner:
-      // ADE's own launch text must never become a heading.
       title: cleanSessionTitle(asString(first.sessionTitle))
         ?? cleanSessionTitle(clipExternalSessionText(asString(first.title))),
       preview: firstUserText,
       createdAt: asEpochMs(first.timestamp)
         ?? asEpochMs(firstMessageTimestamp?.timestamp)
         ?? asEpochMs(asRecord(firstMessageTimestamp?.message)?.timestamp),
-      messageCount: countJsonlUserMessagesCheap(candidate.filePath, "droid"),
-      filePath: candidate.filePath,
-      sourceMtimeMs: candidate.mtimeMs,
-    });
-    record.sizeBytes = candidate.size;
-    // The ADE home the session lives in, so an import resumes it there.
-    if (candidate.configHome) record.configHome = candidate.configHome;
-    recordsById.set(id, record);
+      messageCount: coveredWholeFile ? countExternalSessionUserMessages(jsonl, "droid") : null,
+    };
+    droidFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, result);
+    return result;
+  } catch {
+    return result;
+  } finally {
+    await handle?.close().catch(() => {});
   }
+}
 
-  return sortDiscoveryRecords(Array.from(recordsById.values()), limit);
+export async function discoverDroidSessions(
+  args: ExternalSessionDiscoveryArgs = {},
+): Promise<ExternalSessionDiscoveryRecord[]> {
+  const limit = normalizeExternalSessionLimit(args.limit);
+  const lookupId = args.sessionId?.trim() || null;
+  const yielder = createBatchYielder(args.scanStats);
+  try {
+    const candidatesById = new Map<string, DroidCandidate>();
+
+    for (const { sessionsDir, configHome } of droidSessionStores(args)) {
+      for (const projectEntry of safeReadDir(sessionsDir)) {
+        if (!projectEntry.isDirectory()) continue;
+        const namesAPath = droidDirectoryNamesAPath(projectEntry.name);
+        const inRequestedScope = slugMatchesScopeRoots(
+          droidSlugForComparison(projectEntry.name),
+          args.scopeRoots,
+          droidProjectSlugForCwd,
+        );
+        if (namesAPath && !inRequestedScope) continue;
+        const projectDir = path.join(sessionsDir, projectEntry.name);
+        const fileNames = lookupId
+          ? [`${lookupId}.jsonl`]
+          : safeReadDir(projectDir)
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+            .map((entry) => entry.name);
+        for (const fileName of fileNames) {
+          const id = path.basename(fileName, ".jsonl");
+          if (!id) continue;
+          const candidate = sessionFileCandidate(path.join(projectDir, fileName), {
+            inRequestedScope: namesAPath && inRequestedScope,
+            configHome,
+          });
+          if (!candidate) continue;
+          const existing = candidatesById.get(id);
+          candidatesById.set(id, existing ? moreCompleteDroidCandidate(existing, candidate) : candidate);
+          const y = yielder.maybeYield();
+          if (y) await y;
+        }
+      }
+    }
+
+    // Sessions already placed in the project are read first; filter before capping
+    // so empty/subagent/out-of-scope files never crowd out real sessions.
+    const ordered = Array.from(candidatesById.values())
+      .sort((left, right) => {
+        if (left.inRequestedScope !== right.inRequestedScope) return left.inRequestedScope ? -1 : 1;
+        if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
+        return left.filePath.localeCompare(right.filePath);
+      });
+
+    const recordsById = new Map<string, ExternalSessionDiscoveryRecord>();
+    for (let batchStart = 0; batchStart < ordered.length; batchStart += DROID_ASYNC_BATCH_SIZE) {
+      if (!lookupId && recordsById.size >= limit) break;
+      const batch = ordered.slice(batchStart, batchStart + DROID_ASYNC_BATCH_SIZE);
+      const parsedBatch: DroidParsedFile[] = new Array(batch.length);
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(DROID_ASYNC_CONCURRENCY, batch.length) }, async () => {
+        while (cursor < batch.length) {
+          const idx = cursor++;
+          parsedBatch[idx] = await readDroidFileCached(batch[idx]!, lookupId, args.scanStats, yielder);
+        }
+      });
+      await Promise.all(workers);
+
+      for (let idx = 0; idx < batch.length; idx += 1) {
+        const candidate = batch[idx]!;
+        const parsed = parsedBatch[idx]!;
+        if (parsed.kind !== "session") continue;
+        if (lookupId && parsed.id !== lookupId) continue;
+        if (recordsById.has(parsed.id)) continue;
+        if (!cwdIsInScope(parsed.cwd, args.scopeRoots)) continue;
+        // Empty sessions must not consume the `limit` cap on browse lists.
+        if (!lookupId && parsed.messageCount === 0) continue;
+        const record = recordWithFile({
+          provider: "droid",
+          id: parsed.id,
+          cwd: parsed.cwd,
+          title: parsed.title,
+          preview: parsed.preview,
+          createdAt: parsed.createdAt,
+          messageCount: parsed.messageCount,
+          filePath: candidate.filePath,
+          sourceMtimeMs: candidate.mtimeMs,
+        });
+        record.sizeBytes = candidate.size;
+        if (candidate.configHome) record.configHome = candidate.configHome;
+        recordsById.set(parsed.id, record);
+        if (!lookupId && recordsById.size >= limit) break;
+      }
+      const y = yielder.maybeYield();
+      if (y) await y;
+    }
+
+    return sortDiscoveryRecords(Array.from(recordsById.values()), limit);
+  } finally {
+    yielder.finish();
+  }
 }

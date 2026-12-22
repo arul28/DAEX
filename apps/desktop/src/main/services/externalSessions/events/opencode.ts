@@ -7,7 +7,7 @@ import {
   readOpenCodeStoreMessages,
   type OpenCodeStoreMessageRow,
 } from "../openCodeStore";
-import { EnvelopeSink, isRecord, str, toIso } from "./common";
+import { attachmentLabel, EnvelopeSink, isRecord, str, toIso } from "./common";
 
 /** A long session with screenshots stores tens of MB; past this the oldest messages are dropped. */
 export const OPENCODE_TRANSCRIPT_MAX_BYTES = 96 * 1024 * 1024;
@@ -40,7 +40,8 @@ export function loadOpenCodeStoreEvents(args: {
       maxBytes: OPENCODE_TRANSCRIPT_MAX_BYTES,
     });
     if (!messages.length) return null;
-    const events = store.schema === "v2"
+    // Only a v1 row carries `parts`; one store can hold sessions of both formats.
+    const events = messages[0]?.parts === undefined
       ? openCodeV2MessagesToEvents(messages, args.options, args.fallbackBaseMs)
       : openCodeV1MessagesToEvents(messages, args.options, args.fallbackBaseMs);
     return { events, truncated };
@@ -55,8 +56,9 @@ export function loadOpenCodeStoreEvents(args: {
  * 1.x `message` rows (the role inside each message's JSON) with their `part`
  * rows as content events. User and assistant `text` parts, `reasoning` parts,
  * and `tool` parts (`callID`, `tool`, `state { status, input, output, error }`)
- * map one to one; step markers, patches, snapshots and synthetic user parts
- * are dropped.
+ * map one to one, a prompt's `file` parts are named, and an assistant message
+ * marked `summary` is a compaction; step markers, patches, snapshots and
+ * synthetic user parts are dropped.
  */
 export function openCodeV1MessagesToEvents(
   messages: readonly Pick<OpenCodeStoreMessageRow, "id" | "data" | "parts">[],
@@ -72,6 +74,16 @@ export function openCodeV1MessagesToEvents(
     const messageId = message.id;
     const created = isRecord(info.time) ? info.time.created : null;
     const userTexts: string[] = [];
+    if (role === "assistant" && info.summary === true) {
+      const summary = (message.parts ?? [])
+        .map((row) => parseJson(row.data))
+        .map((part) => (isRecord(part) && part.type === "text" ? str(part.text) ?? "" : ""))
+        .filter(Boolean)
+        .join("\n");
+      tick += 1;
+      sink.compaction(toIso(created, fallbackBaseMs + tick), messageId, { id: messageId, summary });
+      continue;
+    }
     (message.parts ?? []).forEach((row) => {
       tick += 1;
       const part = parseJson(row.data);
@@ -82,6 +94,7 @@ export function openCodeV1MessagesToEvents(
       const type = str(part.type);
       if (role === "user") {
         if (type === "text" && part.synthetic !== true && part.ignored !== true) userTexts.push(str(part.text) ?? "");
+        else if (type === "file" && part.synthetic !== true) userTexts.push(attachmentLabel(str(part.filename), str(part.mime)));
         return;
       }
       if (role !== "assistant") return;
@@ -137,8 +150,9 @@ function structuredErrorText(error: unknown): string {
 /**
  * 2.0 `session_message` rows as content events. `user` rows carry their text;
  * `assistant` rows carry ordered text, reasoning, and tool blocks; a `shell` row
- * is a command the user ran and reads as a shell tool call. Agent/model
- * switches, compaction, idle markers, and synthetic/system rows are dropped.
+ * is a command the user ran and reads as a shell tool call; a finished
+ * `compaction` row is a divider with its summary. Agent/model switches, idle
+ * markers, and synthetic/system rows are dropped.
  */
 export function openCodeV2MessagesToEvents(
   messages: readonly Pick<OpenCodeStoreMessageRow, "id" | "type" | "createdAt" | "data">[],
@@ -154,7 +168,19 @@ export function openCodeV2MessagesToEvents(
     const time = isRecord(data.time) ? data.time : {};
     const created = time.created ?? message.createdAt;
     if (message.type === "user") {
-      sink.user(str(data.text) ?? "", toIso(created, fallbackBaseMs + tick), message.id);
+      sink.user([
+        str(data.text) ?? "",
+        ...(Array.isArray(data.files) ? data.files : []).filter(isRecord).map((file) => attachmentLabel(str(file.name), str(file.mime))),
+      ].join("\n"), toIso(created, fallbackBaseMs + tick), message.id);
+      continue;
+    }
+    if (message.type === "compaction") {
+      if (data.status !== "completed") continue;
+      sink.compaction(toIso(created, fallbackBaseMs + tick), message.id, {
+        id: message.id,
+        manual: data.reason === "manual",
+        summary: data.summary,
+      });
       continue;
     }
     if (message.type === "shell") {

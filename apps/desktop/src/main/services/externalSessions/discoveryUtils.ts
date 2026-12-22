@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import type {
   ExternalSessionMessage,
@@ -16,6 +17,7 @@ import {
   commandArrayToLine as sharedCommandArrayToLine,
   resolveCanonicalCommandLineLaunch,
 } from "../../../shared/shell";
+import { readOnlyDatabaseTarget } from "../projects/readOnlySqlite";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 import { WORK_TAB_GUIDANCE_AFTER_PROMPT } from "../../../shared/cliLaunch";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
@@ -72,6 +74,11 @@ export type ExternalSessionDiscoveryRecord = Omit<
   recoveryOrigin?: { startedBy: ExternalSessionRecovery["startedBy"]; parentSessionId: string | null };
 };
 
+export type ExternalSessionDiscoveryStats = {
+  filesRead: number;
+  longestBlockMs: number;
+};
+
 export type ExternalSessionDiscoveryArgs = {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -118,6 +125,8 @@ export type ExternalSessionDiscoveryArgs = {
     warn?: (message: string, fields?: Record<string, unknown>) => void;
     info?: (message: string, fields?: Record<string, unknown>) => void;
   } | null;
+  /** Mutable counters populated during one scan for `external_sessions.scan` telemetry. */
+  scanStats?: ExternalSessionDiscoveryStats | null;
 };
 
 export type ExternalSessionFileCandidate<T extends Record<string, unknown> = Record<string, unknown>> = T & {
@@ -130,7 +139,6 @@ const DEFAULT_EXTERNAL_SESSION_LIMIT = 50;
 export const MAX_EXTERNAL_SESSION_LIMIT = 5000;
 const JSONL_SCAN_LINE_LIMIT = 80;
 export const JSONL_SCAN_BYTE_LIMIT = 512 * 1024;
-const MESSAGE_COUNT_MAX_BYTES = 768 * 1024;
 export const EXTERNAL_SESSION_PREVIEW_MAX_LENGTH = 240;
 export const EXTERNAL_SESSION_TITLE_MAX_LENGTH = 160;
 export const EXTERNAL_SESSION_MESSAGES_MAX_COUNT = 8;
@@ -222,12 +230,83 @@ function resolveDatabaseSync(): DatabaseSyncConstructor | null {
   return databaseSyncConstructor;
 }
 
+export type BatchYielder = {
+  /** Yields via `setImmediate` when the current sync slice exceeds the budget. */
+  maybeYield: () => Promise<void> | undefined;
+  /** Records the final slice duration into `scanStats.longestBlockMs`. */
+  finish: () => void;
+};
+
+/**
+ * Time-sliced cooperative yielder so discovery loops never hold the event loop
+ * past ~12 ms (well below the 30 ms budget) while avoiding per-item promises.
+ */
+export function createBatchYielder(
+  scanStats?: ExternalSessionDiscoveryStats | null,
+  budgetMs = 8,
+): BatchYielder {
+  let sliceStart = performance.now();
+  const recordSlice = (now: number): void => {
+    if (!scanStats) return;
+    const elapsed = now - sliceStart;
+    if (elapsed > scanStats.longestBlockMs) scanStats.longestBlockMs = elapsed;
+  };
+  return {
+    maybeYield: () => {
+      const now = performance.now();
+      if (now - sliceStart < budgetMs) return undefined;
+      recordSlice(now);
+      return new Promise<void>((resolve) => {
+        setImmediate(() => {
+          sliceStart = performance.now();
+          resolve();
+        });
+      });
+    },
+    finish: () => {
+      recordSlice(performance.now());
+    },
+  };
+}
+
+export type FileRecordCache<T> = {
+  get: (key: string, size: number, mtimeMs: number) => T | undefined;
+  set: (key: string, size: number, mtimeMs: number, value: T) => void;
+  delete: (key: string) => void;
+  clear: () => void;
+};
+
+/** Bounded in-memory cache keyed by file path + size + mtimeMs (FIFO/LRU eviction). */
+export function createFileRecordCache<T>(maxEntries = 4_000): FileRecordCache<T> {
+  const entries = new Map<string, { size: number; mtimeMs: number; value: T }>();
+  return {
+    get: (key, size, mtimeMs) => {
+      const hit = entries.get(key);
+      if (!hit || hit.size !== size || hit.mtimeMs !== mtimeMs) return undefined;
+      return hit.value;
+    },
+    set: (key, size, mtimeMs, value) => {
+      entries.delete(key);
+      entries.set(key, { size, mtimeMs, value });
+      if (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value;
+        if (oldest !== undefined) entries.delete(oldest);
+      }
+    },
+    delete: (key) => {
+      entries.delete(key);
+    },
+    clear: () => {
+      entries.clear();
+    },
+  };
+}
+
 /**
  * A handle on another tool's sqlite store — Codex's thread DB, a Cursor chat
- * store. Always read-only: the owning process may be writing right now, and
- * closing a read-write handle would checkpoint and rewrite its WAL underneath
- * it. A missing file, a WAL awaiting recovery, or a schema this build does not
- * understand all yield null so the caller can fall back to reading files.
+ * store, Antigravity's summary/conversation DBs. Always read-only: the owning
+ * process may be writing right now, and closing a read-write handle would
+ * checkpoint and rewrite its WAL underneath it.
  */
 export function openExternalSessionDb(
   dbPath: string,
@@ -243,7 +322,7 @@ export function openExternalSessionDb(
       });
       return null;
     }
-    return new DatabaseSync(dbPath, { readOnly: true });
+    return new DatabaseSync(readOnlyDatabaseTarget(dbPath), { readOnly: true });
   } catch (error) {
     logger?.warn?.("external_sessions.sqlite_db_unavailable", {
       dbPath,
@@ -370,16 +449,82 @@ export function readJsonlRecordsFromSuffix(
     .filter((record): record is Record<string, unknown> => record != null);
 }
 
-function jsonlRecordsForSemanticCount(filePath: string): unknown[] | null {
-  const stat = safeStat(filePath);
-  if (!stat || stat.size > MESSAGE_COUNT_MAX_BYTES) return null;
-  const text = readFilePrefix(filePath, MESSAGE_COUNT_MAX_BYTES + 1);
-  if (text == null) return [];
-  return text
-    .split(/\r?\n/u)
-    .filter((line) => line.trim().length > 0)
-    .map((line) => safeParseJson(line))
-    .filter((record): record is Record<string, unknown> => record != null);
+export function parseJsonlTextRecords(text: string, dropLeadingPartial = false): unknown[] {
+  if (!text) return [];
+  const lines = text.split(/\r?\n/u);
+  if (dropLeadingPartial && !text.startsWith("{")) lines.shift();
+  const out: unknown[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parsed = safeParseJson(trimmed);
+    if (parsed != null) out.push(parsed);
+  }
+  return out;
+}
+
+export type BoundedJsonlRead = {
+  headText: string;
+  tailText: string;
+  head: unknown[];
+  tail: unknown[];
+  /** Every parsed record when head+tail covered the whole file, else null. */
+  all: unknown[] | null;
+  coveredWholeFile: boolean;
+};
+
+/**
+ * Reads a JSONL file in one open handle: the whole file when it fits within
+ * `headBytes + tailBytes`, otherwise bounded head and tail windows.
+ */
+export function readBoundedJsonlFile(
+  filePath: string,
+  size: number,
+  headBytes = 64 * 1024,
+  tailBytes = 64 * 1024,
+): BoundedJsonlRead | null {
+  if (size <= 0) {
+    return { headText: "", tailText: "", head: [], tail: [], all: [], coveredWholeFile: true };
+  }
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    if (size <= headBytes + tailBytes) {
+      const buf = Buffer.allocUnsafe(size);
+      const n = fs.readSync(fd, buf, 0, size, 0);
+      const text = n > 0 ? buf.subarray(0, n).toString("utf8") : "";
+      const all = parseJsonlTextRecords(text);
+      return { headText: text, tailText: text, head: all, tail: all, all, coveredWholeFile: true };
+    }
+    const hLen = Math.min(headBytes, size);
+    const hBuf = Buffer.allocUnsafe(hLen);
+    const hRead = fs.readSync(fd, hBuf, 0, hLen, 0);
+    const headText = hRead > 0 ? hBuf.subarray(0, hRead).toString("utf8") : "";
+
+    const tLen = Math.min(tailBytes, size);
+    const tBuf = Buffer.allocUnsafe(tLen);
+    const tRead = fs.readSync(fd, tBuf, 0, tLen, size - tLen);
+    const tailText = tRead > 0 ? tBuf.subarray(0, tRead).toString("utf8") : "";
+
+    return {
+      headText,
+      tailText,
+      head: parseJsonlTextRecords(headText),
+      tail: parseJsonlTextRecords(tailText, true),
+      all: null,
+      coveredWholeFile: false,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // best effort close
+      }
+    }
+  }
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
@@ -546,10 +691,12 @@ export function isAdeContinuityPrompt(text: string | null | undefined): boolean 
   return CONTINUITY_CONTEXT_PREAMBLE.test(text ?? "");
 }
 
-const KNOWN_PRODUCT_PREAMBLE = new RegExp(String.raw`\[${PRODUCT_NAME_PATTERN} launch directive\]|## ${PRODUCT_NAME_PATTERN} CLI primer|## Project agent rules|${PRODUCT_NAME_PATTERN} session guidance|# AGENTS\.md instructions|## Computer Use\nYou have computer-use capabilities available`, "iu");
+const KNOWN_PRODUCT_PREAMBLE = new RegExp(String.raw`\[${PRODUCT_NAME_PATTERN} launch directive\]|## ${PRODUCT_NAME_PATTERN} CLI primer|(?:^|\r?\n)## ${PRODUCT_NAME_PATTERN}\r?\n|## Project agent rules|${PRODUCT_NAME_PATTERN} session guidance|# AGENTS\.md instructions|## Computer Use\r?\n(?:You have computer-use capabilities available|Before screen, app)`, "iu");
 const LAUNCH_DIRECTIVE_BLOCK = new RegExp(String.raw`\[${PRODUCT_NAME_PATTERN} launch directive\][\s\S]*?(?=\n\n|$)`, "giu");
-const CLI_PRIMER_BLOCK = new RegExp(String.raw`## ${PRODUCT_NAME_PATTERN} CLI primer[\s\S]*?(?=User request:|<\/user_query>|$)`, "giu");
-const SESSION_GUIDANCE_BLOCK = new RegExp(String.raw`${PRODUCT_NAME_PATTERN} session guidance[\s\S]*?(?=\n\n|$)`, "giu");
+const CLI_PRIMER_BLOCK = new RegExp(String.raw`## ${PRODUCT_NAME_PATTERN} CLI primer[\s\S]*?(?=User request:|User prompt:|<\/user_query>|$)`, "giu");
+const PRODUCT_GUIDANCE_BLOCK = new RegExp(String.raw`(?:^|\r?\n)## ${PRODUCT_NAME_PATTERN}\r?\n[\s\S]*?(?=User request:|User prompt:|<\/user_query>|$)`, "giu");
+// Stops at the prompt label too: with the `## DAEX` block already removed, no blank line is left before it.
+const SESSION_GUIDANCE_BLOCK = new RegExp(String.raw`${PRODUCT_NAME_PATTERN} session guidance[\s\S]*?(?=\n\n|User request:|User prompt:|$)`, "giu");
 
 /**
  * Remove provider/ADE transport markup while preserving the user's actual
@@ -579,11 +726,12 @@ export function cleanExternalSessionUserText(raw: string): string | null {
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/giu, " ")
     .replace(LAUNCH_DIRECTIVE_BLOCK, " ")
     .replace(CLI_PRIMER_BLOCK, " ")
-    .replace(/## Project agent rules[\s\S]*?(?=User request:|<\/user_query>|$)/giu, " ")
+    .replace(PRODUCT_GUIDANCE_BLOCK, " ")
+    .replace(/## Project agent rules[\s\S]*?(?=User request:|User prompt:|<\/user_query>|$)/giu, " ")
     .replace(SESSION_GUIDANCE_BLOCK, " ")
-    .replace(/# AGENTS\.md instructions[\s\S]*?(?=User request:|<\/user_query>|$)/giu, " ")
+    .replace(/# AGENTS\.md instructions[\s\S]*?(?=User request:|User prompt:|<\/user_query>|$)/giu, " ")
     // ADE's computer-use directive (`agentChatService` builds it) runs up to the request.
-    .replace(/## Computer Use\nYou have computer-use capabilities available[\s\S]*?(?=User request:|<\/user_query>|$)/giu, " ");
+    .replace(/## Computer Use\r?\n(?:You have computer-use capabilities available|Before screen, app)[\s\S]*?(?=User request:|User prompt:|<\/user_query>|$)/giu, " ");
 
   if (hasKnownAdePreamble) {
     const markers = ["User request:", "User prompt:"];
@@ -716,9 +864,8 @@ function externalSessionRecordShape(record: unknown): ExternalSessionRecordShape
 /** Single definition of "this record is a user turn", shared by both readers. */
 function isUserShape(shape: ExternalSessionRecordShape): boolean {
   const { explicitRole, topType, payloadType } = shape;
-  if (explicitRole === "user") return true;
-  if (explicitRole === "assistant" || explicitRole === "system"
-    || explicitRole === "tool" || explicitRole === "developer") return false;
+  // Any other role is not the person: Pi writes tool output as `toolResult`.
+  if (explicitRole) return explicitRole === "user";
   return topType === "user"
     || topType === "user_message"
     || payloadType === "user"
@@ -842,80 +989,6 @@ export function countExternalSessionUserMessages(
   );
 }
 
-/** Past this size a count is not worth one scan's time. */
-const MESSAGE_COUNT_STREAM_MAX_BYTES = 256 * 1024 * 1024;
-const MESSAGE_COUNT_CHUNK_BYTES = 1024 * 1024;
-const messageCountCache = new Map<string, { size: number; mtimeMs: number; count: number | null }>();
-
-/**
- * Only lines that can be a user turn are worth `JSON.parse`: a long agent
- * session is mostly tool output. Loose on purpose; the parsed record decides.
- */
-const USER_LINE_HINT = /"role"\s*:\s*"user"|"type"\s*:\s*"user|user_message|"user\.message"/u;
-
-/**
- * Streams a large JSONL file line by line and parses only candidate user
- * lines. Large sessions used to report no prompt count at all (the whole-file
- * parse stopped at 768 KB), which left most real sessions without one.
- */
-function countLargeJsonlUserMessages(filePath: string, provider: ExternalSessionProvider): number | null {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(filePath, "r");
-    const buffer = Buffer.alloc(MESSAGE_COUNT_CHUNK_BYTES);
-    const records: unknown[] = [];
-    let carry = "";
-    for (;;) {
-      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (read <= 0) break;
-      const text = carry + buffer.toString("utf8", 0, read);
-      const lines = text.split(/\r?\n/u);
-      carry = lines.pop() ?? "";
-      for (const line of lines) {
-        if (!USER_LINE_HINT.test(line)) continue;
-        const record = safeParseJson(line);
-        if (record != null) records.push(record);
-      }
-    }
-    if (carry && USER_LINE_HINT.test(carry)) {
-      const record = safeParseJson(carry);
-      if (record != null) records.push(record);
-    }
-    return countExternalSessionUserMessages(records, provider);
-  } catch {
-    return null;
-  } finally {
-    if (fd != null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Already closed.
-      }
-    }
-  }
-}
-
-export function countJsonlUserMessagesCheap(
-  filePath: string,
-  provider: ExternalSessionProvider,
-): number | null {
-  const stat = safeStat(filePath);
-  if (!stat) return null;
-  if (stat.size <= MESSAGE_COUNT_MAX_BYTES) {
-    const records = jsonlRecordsForSemanticCount(filePath);
-    return records == null ? null : countExternalSessionUserMessages(records, provider);
-  }
-  if (stat.size > MESSAGE_COUNT_STREAM_MAX_BYTES) return null;
-  // Keyed on size and mtime: a live session re-counts only when it grows.
-  const key = `${provider}:${filePath}`;
-  const cached = messageCountCache.get(key);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.count;
-  const count = countLargeJsonlUserMessages(filePath, provider);
-  if (messageCountCache.size > 4096) messageCountCache.clear();
-  messageCountCache.set(key, { size: stat.size, mtimeMs: stat.mtimeMs, count });
-  return count;
-}
-
 export function claudeProjectSlugForCwd(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/gu, "-");
 }
@@ -1016,48 +1089,6 @@ export function resolveExistingPath(candidate: string): string | null {
   }
 }
 
-function uniqueNames(names: string[]): string[] {
-  return names.filter((name, index) => name.length > 0 && names.indexOf(name) === index);
-}
-
-function cursorSlugMixedNames(parts: string[]): string[] {
-  if (parts.length <= 1 || parts.length > 8) return [];
-  const separatorSlots = parts.length - 1;
-  const names: string[] = [];
-  for (let mask = 0; mask < (1 << separatorSlots); mask += 1) {
-    let name = parts[0] ?? "";
-    for (let index = 1; index < parts.length; index += 1) {
-      name += ((mask & (1 << (index - 1))) ? "." : "-") + parts[index];
-    }
-    names.push(name);
-  }
-  return names;
-}
-
-function cursorSlugSegmentNames(parts: string[]): string[] {
-  const hyphen = parts.join("-");
-  const dotted = parts.join(".");
-  const underscored = parts.join("_");
-  const spaced = parts.join(" ");
-  const mixed = cursorSlugMixedNames(parts);
-  // Cursor slugs every non-alphanumeric character to `-`, so `_`, `.` and a
-  // space are all indistinguishable from a real hyphen by the time we read one
-  // back. Uniform joins for each cover the common cases; the `.`-prefixed forms
-  // recover a leading dot, which the vendor's trailing `^-+` trim erases
-  // entirely (`.ade` -> `ade`).
-  return uniqueNames([
-    hyphen,
-    dotted,
-    underscored,
-    spaced,
-    ...mixed,
-    `.${hyphen}`,
-    `.${dotted}`,
-    `.${underscored}`,
-    ...mixed.map((name) => `.${name}`),
-  ]);
-}
-
 /**
  * Windows drive roots that exist right now (`C:\`, `D:\`, …).
  *
@@ -1101,17 +1132,13 @@ function cursorSlugAnchors(parts: string[]): Array<{ root: string; index: number
 }
 
 /**
- * Subdirectory listings for one discovery call.
+ * Subdirectory listings indexed by Cursor slug, scoped to one discovery call.
  *
- * The greedy walk below tests every way the remaining slug parts can split
- * into a folder name; with one `stat` per guess, 103 slugs of deleted lane
- * folders cost ~1.9 s per scan (2026-09-23). Reading each directory once per
- * call turns those guesses into set lookups. Scoped to one call, never kept
- * across calls, so a folder created a moment ago is always seen. Keys fold
- * case on macOS and Windows, whose file systems resolve names
- * case-insensitively, as the `stat` did.
+ * Indexing each real subdirectory once by `cursorProjectSlug(name)` turns
+ * segment matching into O(1) map lookups instead of enumerating exponential
+ * separator permutations (`-`, `.`, `_`, ` `) per deleted lane folder.
  */
-export type SlugDirCache = Map<string, Map<string, string> | null>;
+export type SlugDirCache = Map<string, Map<string, string[]> | null>;
 
 export function createSlugDirCache(): SlugDirCache {
   return new Map();
@@ -1119,24 +1146,34 @@ export function createSlugDirCache(): SlugDirCache {
 
 const foldsCase = process.platform === "darwin" || process.platform === "win32";
 
-function subdirectoryNamed(cache: SlugDirCache, dir: string, name: string): string | null {
-  let names = cache.get(dir);
-  if (names === undefined) {
+function subdirectoryMatchingSlug(cache: SlugDirCache, dir: string, joinedSlug: string): string | null {
+  let bySlug = cache.get(dir);
+  if (bySlug === undefined) {
     try {
-      names = new Map();
+      bySlug = new Map();
       for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
         // A symlink may point at a directory; `stat` followed it, so check it.
         const isDir = dirent.isDirectory()
           || (dirent.isSymbolicLink() && safeStat(path.join(dir, dirent.name))?.isDirectory() === true);
-        if (isDir) names.set(foldsCase ? dirent.name.toLowerCase() : dirent.name, dirent.name);
+        if (!isDir) continue;
+        const slug = cursorProjectSlug(dirent.name);
+        if (!slug) continue;
+        const key = foldsCase ? slug.toLowerCase() : slug;
+        const existing = bySlug.get(key);
+        if (existing) existing.push(dirent.name);
+        else bySlug.set(key, [dirent.name]);
       }
     } catch {
-      names = null;
+      bySlug = null;
     }
-    cache.set(dir, names);
+    cache.set(dir, bySlug);
   }
-  const actual = names?.get(foldsCase ? name.toLowerCase() : name);
-  return actual ? path.join(dir, actual) : null;
+  if (!bySlug || !bySlug.size) return null;
+  const key = foldsCase ? joinedSlug.toLowerCase() : joinedSlug;
+  const matches = bySlug.get(key);
+  if (!matches?.length) return null;
+  const exact = matches.find((name) => (foldsCase ? name.toLowerCase() === key : name === key));
+  return path.join(dir, exact ?? matches[0]!);
 }
 
 function greedyCursorSlugCwdCandidateFrom(
@@ -1151,15 +1188,12 @@ function greedyCursorSlugCwdCandidateFrom(
   while (index < parts.length) {
     let matched: { dir: string; nextIndex: number } | null = null;
     for (let nextIndex = parts.length; nextIndex > index; nextIndex -= 1) {
-      const segmentParts = parts.slice(index, nextIndex);
-      for (const name of cursorSlugSegmentNames(segmentParts)) {
-        const candidate = subdirectoryNamed(cache, current, name);
-        if (candidate) {
-          matched = { dir: candidate, nextIndex };
-          break;
-        }
+      const joined = parts.slice(index, nextIndex).join("-");
+      const candidate = subdirectoryMatchingSlug(cache, current, joined);
+      if (candidate) {
+        matched = { dir: candidate, nextIndex };
+        break;
       }
-      if (matched) break;
     }
     if (!matched) return null;
     current = matched.dir;

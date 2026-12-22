@@ -1,34 +1,38 @@
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { resolveAdeOpenCodeStoreDir, resolveUserOpenCodeDataRoot } from "../../../shared/opencodeDataHome";
-import { hasTable } from "../projects/readOnlySqlite";
+import { hasColumn, hasTable } from "../projects/readOnlySqlite";
 import {
+  asRecord,
+  asString,
+  clipExternalSessionText,
   closeExternalSessionDb,
+  extractText,
   openExternalSessionDb,
   resolveHomeDir,
+  safeParseJson,
   type ExternalSessionDiscoveryArgs,
 } from "./discoveryUtils";
 
 /**
- * The user's own OpenCode store, read directly and read-only.
+ * The user's own OpenCode store (and ADE's managed store), read directly and read-only.
  *
- * ADE never starts OpenCode on this store: OpenCode 2.0 migrates a v1 database
- * in place when it opens one, and the user's own OpenCode may still be 1.x. A
- * direct read also avoids the CLI, whose piped stdout was cut at 64 KiB.
- *
- * Two schemas exist. A 1.x store keeps `session`, `message`, and `part` (1.18
- * also has a `session_message` preview table, so that name alone proves
- * nothing). A 2.0 store keeps `session_v2` and `session_message`; a migrated
- * store keeps the old tables too, but only `session_v2` has every session.
+ * ADE never starts OpenCode on the user's store: OpenCode 2.0 migrates a v1
+ * database in place when it opens one, and the user's own OpenCode may still be
+ * 1.x. A single database can contain BOTH schemas at once — 2.x creates
+ * `session_v2`/`session_message`, while 1.18 keeps writing to `session`/
+ * `message`/`part` — so both are queried and merged per session id (newest wins).
  */
 
 export type OpenCodeStoreSchema = "v1" | "v2";
 
 const V2_PAGE_ROWS = 200;
+const PREVIEW_JSON_MAX_CHARS = 8 * 1024;
 
 export type OpenCodeStoreHandle = {
   db: DatabaseSyncType;
-  schema: OpenCodeStoreSchema;
+  hasV2: boolean;
+  hasV1: boolean;
   close(): void;
 };
 
@@ -39,6 +43,8 @@ export type OpenCodeStoreSessionRow = {
   createdAt: number | null;
   updatedAt: number | null;
   userMessageCount: number | null;
+  /** Which schema table produced this row (used to fetch its preview cleanly). */
+  sourceSchema: OpenCodeStoreSchema;
 };
 
 /** One stored message: `data` is OpenCode's own JSON for it. */
@@ -79,16 +85,13 @@ export function openOpenCodeStoreAt(
   try {
     // A running OpenCode may hold the write lock; answer at once rather than wait.
     db.exec("PRAGMA busy_timeout = 0");
-    const schema: OpenCodeStoreSchema | null = hasTable(db, "session_v2")
-      ? "v2"
-      : hasTable(db, "session") && hasTable(db, "message") && hasTable(db, "part")
-        ? "v1"
-        : null;
-    if (!schema) {
+    const hasV2 = hasTable(db, "session_v2") && hasTable(db, "session_message");
+    const hasV1 = hasTable(db, "session") && hasTable(db, "message") && hasTable(db, "part");
+    if (!hasV2 && !hasV1) {
       closeExternalSessionDb(db);
       return null;
     }
-    return { db, schema, close: () => closeExternalSessionDb(db) };
+    return { db, hasV2, hasV1, close: () => closeExternalSessionDb(db) };
   } catch (error) {
     logger?.warn?.("external_sessions.opencode_store_unreadable", {
       dbPath,
@@ -121,34 +124,40 @@ function textOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-/**
- * Top-level, unarchived sessions, newest first. Child sessions are subagent
- * runs, not something a user picks to continue.
- */
-export function listOpenCodeStoreSessions(
-  store: OpenCodeStoreHandle,
-  args: { limit: number; sessionId?: string | null },
+function adeChatFilterSql(db: DatabaseSyncType, tableName: "session" | "session_v2", excludeAdeChat: boolean): string {
+  if (!excludeAdeChat || !hasColumn(db, tableName, "metadata")) return "";
+  return "AND (s.metadata IS NULL OR NOT (json_valid(s.metadata) AND json_extract(s.metadata, '$.adeSurface') = 'chat'))";
+}
+
+function querySchemaSessions(
+  db: DatabaseSyncType,
+  schema: OpenCodeStoreSchema,
+  args: { limit: number; sessionId?: string | null; excludeAdeChat: boolean; hasV2: boolean },
 ): OpenCodeStoreSessionRow[] {
   const idFilter = args.sessionId ? "AND s.id = ?" : "";
+  const chatFilter = adeChatFilterSql(db, schema === "v2" ? "session_v2" : "session", args.excludeAdeChat);
+  // A session the v2 table hides (archived, a subagent, a DAEX chat) must not come back as its old v1 row.
+  const hiddenInV2 = schema === "v1" && args.hasV2
+    ? `AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = s.id AND (v.parent_id IS NOT NULL OR v.time_archived IS NOT NULL
+         ${args.excludeAdeChat && hasColumn(db, "session_v2", "metadata") ? "OR (json_valid(v.metadata) AND json_extract(v.metadata, '$.adeSurface') = 'chat')" : ""}))`
+    : "";
   const params: Array<string | number> = [...(args.sessionId ? [args.sessionId] : []), Math.max(1, args.limit)];
-  // v1 stores the role inside each message's JSON, and counting it would parse
-  // every message of every listed session; the count stays unknown there.
-  const sql = store.schema === "v2"
+  const sql = schema === "v2"
     ? `SELECT s.id AS id, s.directory AS directory, s.title AS title,
               s.time_created AS createdAt, s.time_updated AS updatedAt,
               (SELECT count(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'user') AS userMessageCount
          FROM session_v2 s
-        WHERE s.parent_id IS NULL AND s.time_archived IS NULL ${idFilter}
+        WHERE s.parent_id IS NULL AND s.time_archived IS NULL ${chatFilter} ${idFilter}
         ORDER BY s.time_updated DESC
         LIMIT ?`
     : `SELECT s.id AS id, s.directory AS directory, s.title AS title,
               s.time_created AS createdAt, s.time_updated AS updatedAt,
               NULL AS userMessageCount
          FROM session s
-        WHERE s.parent_id IS NULL AND s.time_archived IS NULL ${idFilter}
+        WHERE s.parent_id IS NULL AND s.time_archived IS NULL ${chatFilter} ${hiddenInV2} ${idFilter}
         ORDER BY s.time_updated DESC
         LIMIT ?`;
-  const rows = store.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
   const out: OpenCodeStoreSessionRow[] = [];
   for (const row of rows) {
     const id = textOrNull(row.id);
@@ -160,9 +169,147 @@ export function listOpenCodeStoreSessions(
       createdAt: numberOrNull(row.createdAt),
       updatedAt: numberOrNull(row.updatedAt),
       userMessageCount: numberOrNull(row.userMessageCount),
+      sourceSchema: schema,
     });
   }
   return out;
+}
+
+/**
+ * Picks the better copy when the same session id exists in both v1 and v2.
+ * Newer `updatedAt` wins, unless the newer copy has 0 messages and the other
+ * still holds the conversation (a partial migration or 1.x write-back).
+ */
+function shouldReplaceSessionRow(
+  db: DatabaseSyncType,
+  existing: OpenCodeStoreSessionRow,
+  candidate: OpenCodeStoreSessionRow,
+): boolean {
+  // If v2 reports 0 messages for this session id while v1 has rows (partial migration
+  // or 1.x write-back), prefer the v1 copy so the session remains readable.
+  if (existing.sourceSchema === "v2" && existing.userMessageCount === 0 && candidate.sourceSchema === "v1") {
+    const v1HasMsg = db.prepare("SELECT 1 AS present FROM message WHERE session_id = ? LIMIT 1").get(candidate.id) != null;
+    if (v1HasMsg) return true;
+  }
+  const existingUpdated = existing.updatedAt ?? 0;
+  const candidateUpdated = candidate.updatedAt ?? 0;
+  if (candidateUpdated !== existingUpdated) return candidateUpdated > existingUpdated;
+  return candidate.sourceSchema === "v2";
+}
+
+/**
+ * Top-level, unarchived sessions, newest first. Child sessions are subagent
+ * runs, not something a user picks to continue. When both v1 and v2 tables
+ * exist, reads both and keeps the newer copy per session id.
+ */
+export function listOpenCodeStoreSessions(
+  store: OpenCodeStoreHandle,
+  args: { limit: number; sessionId?: string | null; excludeAdeChat?: boolean },
+): OpenCodeStoreSessionRow[] {
+  const excludeAdeChat = args.excludeAdeChat === true;
+  const queryArgs = { limit: args.limit, sessionId: args.sessionId, excludeAdeChat, hasV2: store.hasV2 };
+  const v2Rows = store.hasV2 ? querySchemaSessions(store.db, "v2", queryArgs) : [];
+  const v1Rows = store.hasV1 ? querySchemaSessions(store.db, "v1", queryArgs) : [];
+  if (!v1Rows.length) return v2Rows;
+  if (!v2Rows.length) return v1Rows;
+
+  const merged = new Map<string, OpenCodeStoreSessionRow>();
+  for (const row of v2Rows) merged.set(row.id, row);
+  for (const row of v1Rows) {
+    const existing = merged.get(row.id);
+    if (!existing || shouldReplaceSessionRow(store.db, existing, row)) {
+      merged.set(row.id, row);
+    }
+  }
+  return Array.from(merged.values())
+    .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
+    .slice(0, Math.max(1, args.limit));
+}
+
+/** Cheap per-session user message count for v1 rows (called only on surviving rows). */
+export function readOpenCodeV1UserMessageCount(
+  store: OpenCodeStoreHandle,
+  sessionId: string,
+): number | null {
+  if (!store.hasV1) return null;
+  try {
+    const row = store.db.prepare(`
+      SELECT count(*) AS c
+        FROM message
+       WHERE session_id = ?
+         AND substr(data, 1, 256) LIKE '%"role":"user"%'
+    `).get(sessionId) as { c?: unknown } | undefined;
+    return numberOrNull(row?.c);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * First user prompt preview for a single OpenCode session row, read from the
+ * schema that owns that row. Bounded to the first few user messages so large
+ * sessions stay cheap.
+ */
+export function readOpenCodeSessionPreview(
+  store: OpenCodeStoreHandle,
+  sessionId: string,
+  schema: OpenCodeStoreSchema,
+): string | null {
+  try {
+    if (schema === "v2" && store.hasV2) {
+      const rows = store.db.prepare(`
+        SELECT substr(data, 1, ?) AS data
+          FROM session_message
+         WHERE session_id = ? AND type = 'user'
+         ORDER BY seq ASC
+         LIMIT 5
+      `).all(PREVIEW_JSON_MAX_CHARS, sessionId) as Array<{ data?: unknown }>;
+      for (const row of rows) {
+        if (typeof row.data !== "string") continue;
+        const parsed = asRecord(safeParseJson(row.data));
+        const raw = asString(parsed?.text) ?? extractText(parsed);
+        const clipped = clipExternalSessionText(raw);
+        if (clipped) return clipped;
+      }
+      return null;
+    }
+    if (store.hasV1) {
+      const messageRows = store.db.prepare(`
+        SELECT id AS id, substr(data, 1, ?) AS data
+          FROM message
+         WHERE session_id = ?
+         ORDER BY time_created ASC, id ASC
+         LIMIT 12
+      `).all(PREVIEW_JSON_MAX_CHARS, sessionId) as Array<{ id?: unknown; data?: unknown }>;
+      const partsStmt = store.db.prepare(`
+        SELECT substr(data, 1, ?) AS data
+          FROM part
+         WHERE message_id = ?
+         ORDER BY id ASC
+         LIMIT 8
+      `);
+      for (const msg of messageRows) {
+        const msgId = textOrNull(msg.id);
+        if (!msgId || typeof msg.data !== "string") continue;
+        const parsed = asRecord(safeParseJson(msg.data));
+        if (asString(parsed?.role) !== "user") continue;
+        const parts = partsStmt.all(PREVIEW_JSON_MAX_CHARS, msgId) as Array<{ data?: unknown }>;
+        const texts: string[] = [];
+        for (const part of parts) {
+          if (typeof part.data !== "string") continue;
+          const partObj = asRecord(safeParseJson(part.data));
+          if (asString(partObj?.type) !== "text") continue;
+          const text = asString(partObj?.text);
+          if (text) texts.push(text);
+        }
+        const clipped = clipExternalSessionText(texts.join("\n") || extractText(parsed?.summary));
+        if (clipped) return clipped;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -190,69 +337,68 @@ function withPartRows(data: string, parts: ReadonlyArray<Record<string, unknown>
   }
 }
 
-/**
- * A session's messages, oldest first, newest kept when the byte budget runs
- * out: a long session with screenshots stores tens of MB, and the recent end is
- * what an import continues from.
- */
-export function readOpenCodeStoreMessages(
-  store: OpenCodeStoreHandle,
+function readOpenCodeMessagesV2(
+  db: DatabaseSyncType,
   args: { sessionId: string; maxBytes: number },
 ): { messages: OpenCodeStoreMessageRow[]; truncated: boolean } {
   const messages: OpenCodeStoreMessageRow[] = [];
   let bytes = 0;
   let truncated = false;
-  if (store.schema === "v2") {
-    // Newest first, a page at a time, so a huge session is never loaded whole.
-    const page = store.db.prepare(`
-      SELECT id AS id, type AS type, seq AS seq, time_created AS createdAt, data AS data
-        FROM session_message
-       WHERE session_id = ? AND seq < ?
-       ORDER BY seq DESC
-       LIMIT ${V2_PAGE_ROWS}
-    `);
-    // 2.4+ keeps each assistant part in its own `session_part` row and leaves
-    // the message's `content` empty. 2.0 stores have no such table.
-    const partsOf = hasTable(store.db, "session_part")
-      ? store.db.prepare(`
-          SELECT data AS data
-            FROM session_part
-           WHERE message_id = ?
-           ORDER BY ordinal ASC
-        `)
-      : null;
-    let beforeSeq = Number.MAX_SAFE_INTEGER;
-    pages: for (;;) {
-      const startSeq = beforeSeq;
-      const rows = page.all(args.sessionId, beforeSeq) as Array<Record<string, unknown>>;
-      for (const row of rows) {
-        const seq = numberOrNull(row.seq);
-        if (seq != null) beforeSeq = Math.min(beforeSeq, seq);
-        const id = textOrNull(row.id);
-        const type = textOrNull(row.type) ?? "unknown";
-        const stored = typeof row.data === "string" ? row.data : null;
-        if (!id || stored == null) continue;
-        const data = partsOf && type === "assistant" ? withPartRows(stored, partsOf.all(id) as Array<Record<string, unknown>>) : stored;
-        bytes += data.length;
-        if (bytes > args.maxBytes && messages.length) {
-          truncated = true;
-          break pages;
-        }
-        messages.push({ id, type, createdAt: numberOrNull(row.createdAt), data });
+  const page = db.prepare(`
+    SELECT id AS id, type AS type, seq AS seq, time_created AS createdAt, data AS data
+      FROM session_message
+     WHERE session_id = ? AND seq < ?
+     ORDER BY seq DESC
+     LIMIT ${V2_PAGE_ROWS}
+  `);
+  const partsOf = hasTable(db, "session_part")
+    ? db.prepare(`
+        SELECT data AS data
+          FROM session_part
+         WHERE message_id = ?
+         ORDER BY ordinal ASC
+      `)
+    : null;
+  let beforeSeq = Number.MAX_SAFE_INTEGER;
+  pages: for (;;) {
+    const startSeq = beforeSeq;
+    const rows = page.all(args.sessionId, beforeSeq) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const seq = numberOrNull(row.seq);
+      if (seq != null) beforeSeq = Math.min(beforeSeq, seq);
+      const id = textOrNull(row.id);
+      const type = textOrNull(row.type) ?? "unknown";
+      const stored = typeof row.data === "string" ? row.data : null;
+      if (!id || stored == null) continue;
+      const data = partsOf && type === "assistant"
+        ? withPartRows(stored, partsOf.all(id) as Array<Record<string, unknown>>)
+        : stored;
+      bytes += data.length;
+      if (bytes > args.maxBytes && messages.length) {
+        truncated = true;
+        break pages;
       }
-      // A page whose rows carry no usable `seq` cannot move the cursor; the same
-      // query would return it forever and block the main process.
-      if (rows.length < V2_PAGE_ROWS || beforeSeq >= startSeq) break;
+      messages.push({ id, type, createdAt: numberOrNull(row.createdAt), data });
     }
-    return { messages: messages.reverse(), truncated };
+    if (rows.length < V2_PAGE_ROWS || beforeSeq >= startSeq) break;
   }
-  const messageRows = store.db.prepare(`
+  return { messages: messages.reverse(), truncated };
+}
+
+function readOpenCodeMessagesV1(
+  db: DatabaseSyncType,
+  args: { sessionId: string; maxBytes: number },
+): { messages: OpenCodeStoreMessageRow[]; truncated: boolean } {
+  const messages: OpenCodeStoreMessageRow[] = [];
+  let bytes = 0;
+  let truncated = false;
+  const messageRows = db.prepare(`
     SELECT id AS id, time_created AS createdAt, data AS data
       FROM message
      WHERE session_id = ?
      ORDER BY time_created DESC, id DESC
   `).all(args.sessionId) as Array<Record<string, unknown>>;
-  const partsOf = store.db.prepare(`
+  const partsOf = db.prepare(`
     SELECT id AS id, data AS data
       FROM part
      WHERE message_id = ?
@@ -279,4 +425,35 @@ export function readOpenCodeStoreMessages(
     messages.push({ id, type: "message", createdAt: numberOrNull(row.createdAt), data, parts });
   }
   return { messages: messages.reverse(), truncated };
+}
+
+/**
+ * A session's messages, oldest first, newest kept when the byte budget runs
+ * out. When both v1 and v2 tables exist, picks the newer schema copy for this
+ * session id and falls back to the other if the chosen copy has no messages.
+ */
+export function readOpenCodeStoreMessages(
+  store: OpenCodeStoreHandle,
+  args: { sessionId: string; maxBytes: number },
+): { messages: OpenCodeStoreMessageRow[]; truncated: boolean } {
+  if (store.hasV2 && store.hasV1) {
+    const v2Updated = numberOrNull(
+      (store.db.prepare("SELECT time_updated AS u FROM session_v2 WHERE id = ?").get(args.sessionId) as { u?: unknown } | undefined)?.u,
+    );
+    const v1Updated = numberOrNull(
+      (store.db.prepare("SELECT time_updated AS u FROM session WHERE id = ?").get(args.sessionId) as { u?: unknown } | undefined)?.u,
+    );
+    const preferV1 = v1Updated != null && (v2Updated == null || v1Updated > v2Updated);
+    const first = preferV1
+      ? readOpenCodeMessagesV1(store.db, args)
+      : readOpenCodeMessagesV2(store.db, args);
+    if (first.messages.length > 0) return first;
+    const second = preferV1
+      ? readOpenCodeMessagesV2(store.db, args)
+      : readOpenCodeMessagesV1(store.db, args);
+    return second.messages.length > 0 ? second : first;
+  }
+  return store.hasV2
+    ? readOpenCodeMessagesV2(store.db, args)
+    : readOpenCodeMessagesV1(store.db, args);
 }

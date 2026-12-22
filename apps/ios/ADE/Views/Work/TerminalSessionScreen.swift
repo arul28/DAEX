@@ -460,6 +460,9 @@ struct TerminalSessionScreen: View {
         }
       }
       .padding(.horizontal, 12)
+      if isPlainShell, remoteTerminal == nil, linkLive {
+        WorkShellAgentSessions(shell: session)
+      }
     }
     .padding(.top, 8)
     .padding(.bottom, 8)
@@ -467,6 +470,11 @@ struct TerminalSessionScreen: View {
     .overlay(alignment: .top) {
       Rectangle().fill(ADEColor.glassBorder).frame(height: 0.5)
     }
+  }
+
+  private var isPlainShell: Bool {
+    let raw = session.toolType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    return raw.isEmpty || raw == "shell"
   }
 
   // MARK: - Message bar

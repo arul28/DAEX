@@ -6,7 +6,7 @@ import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGat
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
 import { STANDARD_EASE } from "../../lib/motion";
-import { previewRowsFromTranscript, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
+import { previewRowsFromTranscript, transcriptMovesCursor, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
 import {
   ArrowClockwise,
   ArrowUp,
@@ -30,7 +30,6 @@ import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type Work
 import { findGridSetForSession } from "../../lib/workGrid";
 import type { DropEdge } from "../ui/paneTreeOps";
 import { WorkGridView, SingleSessionGridDropZone } from "./WorkGridView";
-import { fgTint } from "../lanes/laneDesignTokens";
 
 const EMPTY_GRID_SETS: WorkGridSet[] = [];
 /** The new-chat page's own right-click entry, above the background's. */
@@ -41,7 +40,6 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
-import { ToolLogo } from "./ToolLogos";
 import { AgentChatPane, type AgentChatPaneComposerHandle, type AgentChatSessionCreatedOptions } from "../chat/AgentChatPane";
 const SavedTerminalCopyView = lazy(() =>
   import("./SavedTerminalCopy").then((m) => ({ default: m.SavedTerminalCopyView })),
@@ -67,7 +65,6 @@ import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chat
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
-import { SessionCloudLaneButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CliActionsScope, CliActionsSidePane, CliActionsToggle, CliPromptSlot } from "./CliAgentPane";
 import { CliSignInSlot } from "./CliSignInSlot";
 import { CliInputModeToggle, WorkCliInputBox } from "./WorkCliInputBox";
@@ -78,7 +75,7 @@ import {
   useCliInputMode,
 } from "./cliInputBoxState";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
-import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
+import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls } from "../../lib/sessions";
 import { memoWithLatestHandlers, sameMapContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import {
@@ -94,6 +91,7 @@ import type {
   ExternalSessionSource,
   ExternalSessionSummary,
 } from "./importSessions/contract";
+import { ShellAgentSessions, type ShellAgentSessionsProps } from "./importSessions/ShellAgentSessions";
 import { useWorkLaneContextMenu } from "./useWorkLaneContextMenu";
 import { copyLaunchPromptToClipboard } from "../../lib/launchPromptClipboard";
 import { useSentPromptHistory } from "../chat/chatPromptHistory";
@@ -301,14 +299,16 @@ function snapshotLooksLikeTui(rows: TerminalSnapshotRow[]): boolean {
 const ENDED_PREVIEW_MAX_ROWS = 400;
 
 /**
- * A full-screen CLI that exited left only the normal screen behind, and its
- * raw transcript is cursor moves with the spaces left out: play it into an
- * off-screen terminal to show the rows it drew.
+ * A CLI that exited can leave no useful screen behind, and its raw transcript
+ * is cursor moves with the spaces left out: play it into an off-screen
+ * terminal to show the rows it drew. Moves inside a plain shell need the
+ * shell's own size; at another width they write over each other.
  */
 function previewNeedsReplay(preview: ChatTerminalPreviewResult | null): boolean {
-  return preview != null
-    && !previewShowsSnapshot(preview)
-    && transcriptUsesAlternateScreen(preview.transcript ?? "");
+  if (preview == null || previewShowsSnapshot(preview)) return false;
+  const transcript = preview.transcript ?? "";
+  return transcriptUsesAlternateScreen(transcript)
+    || (Boolean(preview.snapshot?.cols) && transcriptMovesCursor(transcript));
 }
 
 /** Whether the ended pane shows the machine's stored screen rows. */
@@ -318,6 +318,19 @@ function previewShowsSnapshot(preview: ChatTerminalPreviewResult | null): boolea
     preview?.session?.status === "running"
     || !preview?.transcript
     || snapshotLooksLikeTui(rows)
+  );
+}
+
+/**
+ * The saved output of an ended terminal. It opens at its end, where the work
+ * stopped, and stays there when something below it appears: a reversed column
+ * keeps its scroll position from the bottom.
+ */
+function EndedOutput({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col-reverse overflow-auto rounded-md border border-fg/[0.06] bg-black/20 p-3 font-mono text-[11px] leading-relaxed text-fg/75">
+      <div className="mb-auto">{children}</div>
+    </div>
   );
 }
 
@@ -344,7 +357,7 @@ function TerminalSnapshotTranscript({ rows }: { rows: TerminalSnapshotRow[] }) {
   })), [rows]);
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto rounded-md border border-fg/[0.06] bg-black/20 p-3 font-mono text-[11px] leading-relaxed text-fg/75">
+    <EndedOutput>
       {renderedRows.map((row) => (
         <div key={row.key} className="min-h-[1.25em] whitespace-pre">
           {row.runs.map(({ item: run, key }) => (
@@ -354,7 +367,7 @@ function TerminalSnapshotTranscript({ rows }: { rows: TerminalSnapshotRow[] }) {
           ))}
         </div>
       ))}
-    </div>
+    </EndedOutput>
   );
 }
 
@@ -682,6 +695,8 @@ function ClosedCliSessionSurface({
   onContextMenu,
   onContinue,
   onResume,
+  onImportedSession,
+  onOpenExistingImportedSession,
   onToggleToolsPane,
   toolsPaneOpen,
   onOpenFullView,
@@ -690,6 +705,8 @@ function ClosedCliSessionSurface({
   lanes: LaneSummary[];
   runtimePin?: OpenProjectBinding | null;
   layoutVariant: "standard" | "grid-tile";
+  onImportedSession?: ShellAgentSessionsProps["onImported"];
+  onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onOpenFullView?: () => void;
   onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
@@ -811,9 +828,9 @@ function ClosedCliSessionSurface({
           // The rows are on their way: no flash of the raw transcript first.
           <div className="flex-1" />
         ) : (
-          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-md border border-fg/[0.06] bg-black/20 p-3 font-mono text-[11px] leading-relaxed text-fg/75">
-            {transcriptText}
-          </pre>
+          <EndedOutput>
+            <pre className="whitespace-pre-wrap break-words font-mono">{transcriptText}</pre>
+          </EndedOutput>
         )}
         {showComposer ? (
           <WorkCliContinuationComposer
@@ -821,6 +838,14 @@ function ClosedCliSessionSurface({
             session={session}
             runtimePin={runtimePin}
             onContinue={onContinue}
+          />
+        ) : null}
+        {!isAgentCliSession(session) && stableBinding && onImportedSession ? (
+          <ShellAgentSessions
+            shell={session}
+            runtimePin={stableBinding}
+            onImported={onImportedSession}
+            onOpenExisting={onOpenExistingImportedSession}
           />
         ) : null}
         {agentCli && layoutVariant !== "grid-tile" ? <CliActionsSidePane /> : null}
@@ -971,6 +996,8 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   onStopRunningSession,
   stopping = false,
   onOpenChatSession,
+  onImportedSession,
+  onOpenExistingImportedSession,
   onContinueCliSession,
   onResumeCliSession,
   onToggleToolsPane,
@@ -1000,6 +1027,8 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   stopping?: boolean;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
+  onImportedSession?: ShellAgentSessionsProps["onImported"];
+  onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onContinueCliSession?: (
     session: TerminalSessionSummary,
     text: string,
@@ -1116,79 +1145,23 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
     );
   }
 
-  if (isAgentCliSession(session)) {
-    return (
-      <ClosedCliSessionSurface
-        session={session}
-        lanes={lanes}
-        runtimePin={runtimePin}
-        layoutVariant={layoutVariant}
-        onInfoClick={onInfoClick}
-        onContextMenu={onContextMenu}
-        onContinue={onContinueCliSession}
-        onResume={onResumeCliSession}
-        onToggleToolsPane={onToggleToolsPane}
-        toolsPaneOpen={toolsPaneOpen}
-        onOpenFullView={onOpenFullView}
-      />
-    );
-  }
-
-  const label = primarySessionLabel(session);
-  const toolLabel = session.toolType ? formatToolTypeLabel(session.toolType) : null;
-  const rawSummary = session.summary?.trim() || session.goal?.trim() || null;
-  // Don't show summary if it just repeats the title
-  const summary = rawSummary && rawSummary !== label && !rawSummary.startsWith(label) ? rawSummary : null;
-  const endedTime = session.endedAt
-    ? new Date(session.endedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-    : null;
-  const exitLabel = terminalExitLabel(session.exitCode);
-
+  // An ended shell too: its saved output, and the agent sessions that ran in it.
   return (
-    <div
-      className="flex h-full w-full items-center justify-center px-6"
-      style={{
-        background: `radial-gradient(circle at top, ${fgTint(5)} 0%, transparent 42%), var(--color-card)`,
-      }}
-    >
-      <div className="ade-liquid-glass-menu flex w-full max-w-md flex-col gap-4 rounded-lg px-5 py-5">
-        {/* Header: tool logo + session name */}
-        <div className="flex items-start gap-3">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md" style={{ background: fgTint(5) }}>
-            <ToolLogo toolType={session.toolType} size={16} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium text-fg">{label}</div>
-            <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-fg/70">
-              {toolLabel && <span>{toolLabel}</span>}
-              {toolLabel && endedTime && <span>·</span>}
-              {endedTime && <span>Ended {endedTime}</span>}
-              {exitLabel && (
-                <>
-                  <span>·</span>
-                  <span className={stoppedBySignal(session.exitCode) ? "text-amber-300" : "text-red-400"}>{exitLabel}</span>
-                </>
-              )}
-            </div>
-          </div>
-          {/* The lane's cloud button, as a live session's header has it. */}
-          <SessionCloudLaneButton session={session} runtimePin={runtimePin ?? null} />
-        </div>
-
-        {/* Summary */}
-        {summary && (
-          <div className="text-[12px] leading-relaxed text-muted-fg">
-            {summary.length > 300 ? `${summary.slice(0, 300).trimEnd()}…` : summary}
-          </div>
-        )}
-
-        {/* Session ID */}
-        <div className="flex items-center gap-2 text-[10px] text-muted-fg/50">
-          <span className="font-mono">{session.id}</span>
-        </div>
-
-      </div>
-    </div>
+    <ClosedCliSessionSurface
+      session={session}
+      lanes={lanes}
+      runtimePin={runtimePin}
+      layoutVariant={layoutVariant}
+      onInfoClick={onInfoClick}
+      onContextMenu={onContextMenu}
+      onContinue={onContinueCliSession}
+      onResume={onResumeCliSession}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
+      onToggleToolsPane={onToggleToolsPane}
+      toolsPaneOpen={toolsPaneOpen}
+      onOpenFullView={onOpenFullView}
+    />
   );
 });
 
@@ -1314,6 +1287,8 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
   onContextMenu,
   onStopRunningSession,
   onOpenChatSession,
+  onImportedSession,
+  onOpenExistingImportedSession,
   onContinueCliSession,
   onResumeCliSession,
   onToggleTerminalPane,
@@ -1334,6 +1309,8 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
+  onImportedSession?: ShellAgentSessionsProps["onImported"];
+  onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onContinueCliSession?: (
     session: TerminalSessionSummary,
     text: string,
@@ -1363,6 +1340,8 @@ const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
       onStopRunningSession={onStopRunningSession}
       stopping={stopping}
       onOpenChatSession={onOpenChatSession}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
       onContinueCliSession={onContinueCliSession}
       onResumeCliSession={onResumeCliSession}
       onToggleToolsPane={hasWorkSidebarToggle ? handleToggleTools : undefined}
@@ -1723,6 +1702,8 @@ function WorkViewAreaUnmemoized({
       onContextMenu={onContextMenu}
       onStopRunningSession={onStopRunningSession}
       onOpenChatSession={onOpenChatSession}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
       onContinueCliSession={onContinueCliSession}
       onResumeCliSession={onResumeCliSession}
       onToggleTerminalPane={onToggleTerminalPane}
@@ -1818,6 +1799,8 @@ function WorkViewAreaUnmemoized({
         onStopRunningSession={onStopRunningSession}
         stopping={Boolean(singleLayerSession.ptyId && closingPtyIds.has(singleLayerSession.ptyId))}
         onOpenChatSession={onOpenChatSession}
+        onImportedSession={onImportedSession}
+        onOpenExistingImportedSession={onOpenExistingImportedSession}
         onContinueCliSession={onContinueCliSession}
         onResumeCliSession={onResumeCliSession}
         onToggleToolsPane={onToggleWorkSidebar}

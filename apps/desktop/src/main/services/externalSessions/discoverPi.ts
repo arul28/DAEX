@@ -4,18 +4,21 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
-  countJsonlUserMessagesCheap,
+  countExternalSessionUserMessages,
+  createBatchYielder,
+  createFileRecordCache,
   cwdIsInScope,
   externalSessionMessageFromRecord,
   firstUserTextFromRecords,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
-  readJsonlRecords,
+  readBoundedJsonlFile,
+  readFilePrefix,
   recordWithFile,
+  safeParseJson,
   safeReadDir,
   sessionFileCandidate,
   sortDiscoveryRecords,
-  EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
@@ -27,12 +30,10 @@ import { piSessionRootForEnvironment } from "../chat/piSessionStore";
 import { readPiSessionOwner } from "../chat/piSessionOwnership";
 import { startsWithAdeGuidance } from "./discoverAcpShared";
 
-/**
- * The default session tree, then the one under each preset and route home ADE
- * runs Pi on. `PI_CODING_AGENT_DIR` moves the agent folder; Pi's own rules
- * (`PI_CODING_AGENT_SESSION_DIR`, a `sessionDir` setting) still decide where
- * its sessions go inside it, so the same resolver answers for both.
- */
+const PI_HEADER_BYTES = 4 * 1024;
+const PI_HEAD_BYTES = 64 * 1024;
+const PI_TAIL_BYTES = 64 * 1024;
+
 function piSessionStores(args: ExternalSessionDiscoveryArgs): Array<{ root: string; configHome: ExternalSessionConfigHome | null }> {
   const env = args.env ?? process.env;
   return uniqueByPath([
@@ -73,23 +74,97 @@ function collectSessionFiles(root: string): string[] {
     const dir = pendingDirectories.pop();
     if (!dir) continue;
     for (const entry of safeReadDir(dir)) {
-      // Do not follow user-created symlinks while walking the native session
-      // tree. The header cwd is checked below, but avoiding traversal here
-      // also prevents a link from expanding discovery outside the configured
-      // Pi session root (or creating a directory cycle).
       if (entry.isSymbolicLink()) continue;
       const filePath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         pendingDirectories.push(filePath);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        // Pi includes the session id in the JSONL header; current releases
-        // prefix the filename with a timestamp, so basename === id is not a
-        // reliable lookup rule.
         files.push(filePath);
       }
     }
   }
   return files;
+}
+
+type PiParsedHeader =
+  | { kind: "skip" }
+  | {
+      kind: "session";
+      id: string;
+      cwd: string | null;
+      timestamp: number | null;
+      details?: {
+        title: string | null;
+        preview: string | null;
+        messages: ReturnType<typeof externalSessionMessageFromRecord>[];
+        messageCount: number | null;
+        launch: TerminalResumeLaunchConfig;
+      };
+    };
+
+const piFileCache = createFileRecordCache<PiParsedHeader>(4_000);
+
+function readPiHeaderCached(
+  filePath: string,
+  size: number,
+  mtimeMs: number,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): PiParsedHeader {
+  const hit = piFileCache.get(filePath, size, mtimeMs);
+  if (hit) return hit;
+
+  if (scanStats) scanStats.filesRead += 1;
+  const raw = readFilePrefix(filePath, Math.min(size, PI_HEADER_BYTES)) ?? "";
+  const firstLine = raw.split(/\r?\n/u, 1)[0]?.trim() ?? "";
+  const header = asRecord(safeParseJson(firstLine));
+  if (!header || header.type !== "session") {
+    const skipped: PiParsedHeader = { kind: "skip" };
+    piFileCache.set(filePath, size, mtimeMs, skipped);
+    return skipped;
+  }
+  const id = asString(header.id) ?? path.basename(filePath, ".jsonl");
+  if (!id) {
+    const skipped: PiParsedHeader = { kind: "skip" };
+    piFileCache.set(filePath, size, mtimeMs, skipped);
+    return skipped;
+  }
+  const entry: PiParsedHeader = {
+    kind: "session",
+    id,
+    cwd: normalizeProviderCwd(asString(header.cwd)),
+    timestamp: asEpochMs(header.timestamp),
+  };
+  piFileCache.set(filePath, size, mtimeMs, entry);
+  return entry;
+}
+
+function populatePiDetails(
+  filePath: string,
+  size: number,
+  mtimeMs: number,
+  entry: Extract<PiParsedHeader, { kind: "session" }>,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): NonNullable<Extract<PiParsedHeader, { kind: "session" }>["details"]> {
+  if (entry.details) return entry.details;
+  if (scanStats) scanStats.filesRead += 1;
+  const bounded = readBoundedJsonlFile(filePath, size, PI_HEAD_BYTES, PI_TAIL_BYTES);
+  const toRecords = (rows: unknown[]) => rows.map(asRecord).filter((record): record is Record<string, unknown> => record !== null);
+  const head = toRecords(bounded?.head ?? []);
+  const tail = bounded?.all ? head : toRecords(bounded?.tail ?? []);
+  const combined = bounded?.all ? head : [...head, ...tail];
+  const details = {
+    title: sessionTitle(combined),
+    preview: firstUserTextFromRecords(head),
+    messages: tail
+      .map(externalSessionMessageFromRecord)
+      .filter((message): message is NonNullable<typeof message> => message !== null)
+      .slice(-8),
+    messageCount: bounded?.all ? countExternalSessionUserMessages(bounded.all, "pi") : null,
+    launch: launchFor(combined),
+  };
+  entry.details = details;
+  piFileCache.set(filePath, size, mtimeMs, entry);
+  return details;
 }
 
 /** Discover Pi's native JSONL sessions without importing the user's Pi package. */
@@ -98,62 +173,52 @@ export async function discoverPiSessions(
 ): Promise<ExternalSessionDiscoveryRecord[]> {
   const limit = normalizeExternalSessionLimit(args.limit);
   const lookupId = args.sessionId?.trim() || null;
-  const candidates = piSessionStores(args)
-    .flatMap(({ root, configHome }) => collectSessionFiles(root)
-      .map((filePath) => sessionFileCandidate(filePath, { configHome })))
-    .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
-    .sort((left, right) => right.mtimeMs - left.mtimeMs);
-  // An exact lookup must search the whole tree: the requested native session
-  // may be older than the recent-session discovery budget.
-  const candidatesToRead = lookupId
-    ? candidates
-    : candidates.slice(0, Math.max(limit * EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER, limit));
-  const records: ExternalSessionDiscoveryRecord[] = [];
-  const seen = new Set<string>();
-  for (const candidate of candidatesToRead) {
-    const jsonl = readJsonlRecords(candidate.filePath, 512);
-    const header = asRecord(jsonl[0]);
-    if (!header || header.type !== "session") continue;
-    const id = asString(header.id) ?? path.basename(candidate.filePath, ".jsonl");
-    if (!id || (lookupId && id !== lookupId) || seen.has(id)) continue;
-    const cwd = normalizeProviderCwd(asString(header.cwd));
-    if (!cwdIsInScope(cwd, args.scopeRoots)) continue;
-    // ADE marks each Pi session its chats write (`.ade-owner`, owner "sdk"),
-    // and that marker outlives the chat. A CLI session in an ADE terminal is
-    // owner "cli" and stays listed.
-    if (!args.includeAdeOwned && readPiSessionOwner(candidate.filePath)?.owner === "sdk") continue;
-    const normalizedRecords = jsonl.map(asRecord).filter((record): record is Record<string, unknown> => record !== null);
-    const preview = firstUserTextFromRecords(normalizedRecords);
-    // ADE's Pi chats from before the owner marker open with its guidance
-    // block, as for Kimi, Qwen and Grok. A chat that is still open is also
-    // hidden by its chat ref.
-    if (!args.includeAdeOwned && startsWithAdeGuidance(preview)) continue;
-    const messages = normalizedRecords
-      .map(externalSessionMessageFromRecord)
-      .filter((message): message is NonNullable<typeof message> => message !== null)
-      .slice(-8);
-    const timestamp = asEpochMs(header.timestamp);
-    const record = recordWithFile({
-      provider: "pi",
-      id,
-      cwd,
-      title: sessionTitle(normalizedRecords),
-      preview,
-      messages,
-      createdAt: timestamp,
-      updatedAt: candidate.mtimeMs,
-      messageCount: countJsonlUserMessagesCheap(candidate.filePath, "pi"),
-      launch: launchFor(normalizedRecords),
-      filePath: candidate.filePath,
-      sourceMtimeMs: candidate.mtimeMs,
-    });
-    record.sizeBytes = candidate.size;
-    // The ADE home the session lives in, so an import resumes it there.
-    if (candidate.configHome) record.configHome = candidate.configHome;
-    records.push(record);
-    seen.add(id);
+  const yielder = createBatchYielder(args.scanStats);
+  try {
+    const candidates = piSessionStores(args)
+      .flatMap(({ root, configHome }) => collectSessionFiles(root)
+        .map((filePath) => sessionFileCandidate(filePath, { configHome })))
+      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
+      .sort((left, right) => right.mtimeMs - left.mtimeMs);
+
+    const records: ExternalSessionDiscoveryRecord[] = [];
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      if (!lookupId && records.length >= limit) break;
+      const y = yielder.maybeYield();
+      if (y) await y;
+      const header = readPiHeaderCached(candidate.filePath, candidate.size, candidate.mtimeMs, args.scanStats);
+      if (header.kind !== "session") continue;
+      if ((lookupId && header.id !== lookupId) || seen.has(header.id)) continue;
+      if (!cwdIsInScope(header.cwd, args.scopeRoots)) continue;
+      if (!args.includeAdeOwned && readPiSessionOwner(candidate.filePath)?.owner === "sdk") continue;
+
+      const details = populatePiDetails(candidate.filePath, candidate.size, candidate.mtimeMs, header, args.scanStats);
+      if (!args.includeAdeOwned && startsWithAdeGuidance(details.preview)) continue;
+
+      const record = recordWithFile({
+        provider: "pi",
+        id: header.id,
+        cwd: header.cwd,
+        title: details.title,
+        preview: details.preview,
+        messages: details.messages.filter((message): message is NonNullable<typeof message> => message !== null),
+        createdAt: header.timestamp,
+        updatedAt: candidate.mtimeMs,
+        messageCount: details.messageCount,
+        launch: details.launch,
+        filePath: candidate.filePath,
+        sourceMtimeMs: candidate.mtimeMs,
+      });
+      record.sizeBytes = candidate.size;
+      if (candidate.configHome) record.configHome = candidate.configHome;
+      records.push(record);
+      seen.add(header.id);
+    }
+    return sortDiscoveryRecords(records, limit);
+  } finally {
+    yielder.finish();
   }
-  return sortDiscoveryRecords(records, limit);
 }
 
 /** Build a direct Pi CLI resume line for callers that need a native session file. */

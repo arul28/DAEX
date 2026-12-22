@@ -429,7 +429,7 @@ function withLog<T>(file: string, read: (db: DatabaseSyncType) => T): T | undefi
   if (!stat.isFile()) return undefined;
   let db: DatabaseSyncType | null = null;
   try {
-    db = openReadOnlyDatabase(file);
+    db = openReadOnlyDatabase(file, { leaveNoFiles: true });
     db.exec("PRAGMA busy_timeout = 50");
     return hasTable(db, "steps") ? read(db) : undefined;
   } catch (error) {

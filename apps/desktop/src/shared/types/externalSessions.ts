@@ -159,21 +159,21 @@ export const EXTERNAL_SESSION_PROVIDER_CAPABILITIES: Record<ExternalSessionProvi
     resumeInDifferentCwd: false,
     fork: true,
     forkIntoDifferentCwd: false,
-    importToChat: false,
+    importToChat: true,
   },
   kimi: {
     resumeInPlace: true,
     resumeInDifferentCwd: false,
     fork: false,
     forkIntoDifferentCwd: false,
-    importToChat: false,
+    importToChat: true,
   },
   grok: {
     resumeInPlace: true,
     resumeInDifferentCwd: false,
     fork: true,
     forkIntoDifferentCwd: false,
-    importToChat: false,
+    importToChat: true,
   },
   copilot: {
     resumeInPlace: true,
@@ -189,7 +189,7 @@ export const EXTERNAL_SESSION_PROVIDER_CAPABILITIES: Record<ExternalSessionProvi
     resumeInDifferentCwd: false,
     fork: false,
     forkIntoDifferentCwd: false,
-    importToChat: false,
+    importToChat: true,
   },
   // Not listed by the importer (no reader for Devin's store); Recently deleted
   // reopens a Devin chat from DAEX's kept transcript.
@@ -292,6 +292,13 @@ export interface ExternalSessionSummary {
   accountId?: string | null;
   /** Set only on the rows of a `recover` list. */
   recovery?: ExternalSessionRecovery | null;
+  /**
+   * Set only on the rows of a `ranInTerminal` list: how the host knows.
+   * `output` is the shell's own saved output (the session's id or its first
+   * prompt); `time` is a session that began in the shell's folder while the
+   * shell was open.
+   */
+  ranInTerminal?: "output" | "time" | null;
 }
 
 export interface ExternalSessionListArgs {
@@ -310,6 +317,12 @@ export interface ExternalSessionListArgs {
   recover?: boolean;
   /** With `recover` and one provider: list the direct children of this provider session instead. */
   parentSessionId?: string | null;
+  /**
+   * `sessionId` names a plain DAEX shell: list the sessions the person ran in
+   * it by hand, the ones DAEX already holds included. The normal list has them
+   * too. An older host looks for a provider session with that id and finds none.
+   */
+  ranInTerminal?: boolean;
 }
 
 export interface ExternalSessionImportArgs {

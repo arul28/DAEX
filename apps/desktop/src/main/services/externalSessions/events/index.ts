@@ -125,8 +125,14 @@ export function jsonlSourceFor(provider: ExternalSessionProvider, record: Extern
     return fs.existsSync(candidate) ? candidate : null;
   };
   switch (provider) {
-    case "grok":
-      return inSessionFolder("chat_history.jsonl");
+    case "grok": {
+      const history = inSessionFolder("chat_history.jsonl");
+      if (!history) return null;
+      // Grok rewrites its history when it compacts; its update log keeps every turn.
+      const updates = path.join(path.dirname(history), "updates.jsonl");
+      const compacted = fs.existsSync(path.join(path.dirname(history), "compaction_checkpoints"));
+      return compacted && fs.existsSync(updates) ? updates : history;
+    }
     case "copilot":
       return inSessionFolder("events.jsonl");
     case "kimi":
@@ -134,7 +140,7 @@ export function jsonlSourceFor(provider: ExternalSessionProvider, record: Extern
     default:
       // Cursor sessions known only through `store.db` have no JSONL; see
       // `cursorStoreSourceFor`.
-      return sourcePath.toLowerCase().endsWith(".jsonl") ? sourcePath : null;
+      return /\.jsonl(?:\.zst)?$/iu.test(sourcePath) ? sourcePath : null;
   }
 }
 

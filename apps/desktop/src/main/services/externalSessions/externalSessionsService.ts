@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   buildTrackedCliResumeCommand,
   buildTrackedCliResumeLaunchCommand,
@@ -42,7 +43,14 @@ import { EXTERNAL_SESSION_DISCOVERERS } from "./discoverers";
 import { discoverRecoverableSessions } from "./discoverRecovery";
 import { parseClaudeChildSessionId, validateExternalSessionId, validateRecoverySessionId } from "./sessionIds";
 import { loadExternalSessionDetail } from "./externalSessionDetail";
+import { fillMissingPromptCounts } from "./promptCounts";
 import { createSessionHomeResolver, type SessionHomeLane, type SessionHomeResolver } from "./sessionHome";
+import {
+  comparableShellOutput,
+  SHELL_OUTPUT_MAX_BYTES,
+  shellSessionEvidence,
+  type ShellSessionEvidence,
+} from "./shellAgentSessions";
 import { importRejectionReason } from "../../../shared/externalSessionPolicy";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import {
@@ -80,6 +88,7 @@ import {
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
+  type ExternalSessionDiscoveryStats,
 } from "./discoveryUtils";
 import { ADE_HARNESS_HOME_ENV_KEY, isAdeHarnessHomeProvider, isAdeLaunchConfigHome } from "./adeConfigHomes";
 import { pathsEqual } from "../shared/pathCompare";
@@ -170,6 +179,7 @@ type SessionServiceLike = {
 type PtyServiceLike = {
   create: (args: PtyCreateArgs) => Promise<PtyCreateResult>;
   listLiveTrackedCliPids?: () => number[];
+  readTranscriptTail?: (args: { sessionId: string; maxBytes: number; raw?: boolean }) => Promise<string>;
 };
 
 type ExternalSessionsServiceArgs = {
@@ -1003,11 +1013,33 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       .slice(0, limit);
   };
 
+  /** A plain shell's lifetime, folder and output, for the sessions the person ran in it. Null for any other row. */
+  const loadShellRun = async (terminalId: string) => {
+    const session = args.sessionService.get?.(terminalId) ?? null;
+    const startedAt = Date.parse(session?.startedAt ?? "");
+    if (!session || !Number.isFinite(startedAt) || (session.toolType && session.toolType !== "shell")) return null;
+    const endedAt = Date.parse(session.endedAt ?? "");
+    let folder: string | null = null;
+    try {
+      folder = resolveLaneCwd(args.laneService, session.laneId);
+    } catch {
+      // The lane is gone; the output still names its sessions.
+    }
+    const raw = await args.ptyService.readTranscriptTail?.({ sessionId: terminalId, maxBytes: SHELL_OUTPUT_MAX_BYTES, raw: true });
+    return {
+      run: { startedAt, endedAt: Number.isFinite(endedAt) ? endedAt : null },
+      folder,
+      output: await comparableShellOutput(raw ?? ""),
+    };
+  };
+
   const list = async (rawArgs: ExternalSessionListArgs = {}): Promise<ExternalSessionSummary[]> => {
     if (rawArgs.recover === true) return listRecoverable(rawArgs);
+    const shell = rawArgs.ranInTerminal === true ? await loadShellRun(rawArgs.sessionId?.trim() ?? "") : null;
+    if (rawArgs.ranInTerminal === true && !shell) return [];
     if (rawArgs.parentSessionId) throw recoveryRefusal("`parentSessionId` needs `recover: true`.");
-    const hasRequestedSessionId = rawArgs.sessionId != null;
-    const requestedSessionId = rawArgs.sessionId?.trim() || null;
+    const hasRequestedSessionId = !shell && rawArgs.sessionId != null;
+    const requestedSessionId = hasRequestedSessionId ? rawArgs.sessionId?.trim() || null : null;
     if (hasRequestedSessionId && !requestedSessionId) return [];
     const limit = requestedSessionId ? 1 : normalizeExternalSessionLimit(rawArgs.limit);
     const projectScoped = rawArgs.scope !== "all";
@@ -1042,29 +1074,52 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       logger: args.logger,
     };
 
+    // The dialog scans each provider in its own call, and each call used to
+    // redo the same machine-wide work (every chat record, a `ps` + `lsof`
+    // sweep, the lane list): ten calls took ~11 s. Concurrent calls now share
+    // one in-flight load, begun beside the scan; an import drops it at once.
+    const listInputsLoad = sharedListInputs();
+    // Awaited below; a failed scan must not leave its rejection unhandled.
+    listInputsLoad.catch(() => {});
+    const scanScope = projectScoped ? "project" : "all";
     const settled = await Promise.all(providers.map(async (provider) => {
+      const startedAt = performance.now();
+      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, longestBlockMs: 0 };
       try {
         // OpenCode is the one provider with two stores: the user's own and
         // ADE's managed server. Both hold sessions the person expects to see.
-        return await EXTERNAL_SESSION_DISCOVERERS[provider]({
+        const rows = await EXTERNAL_SESSION_DISCOVERERS[provider]({
           ...discoveryArgs,
+          scanStats,
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
-      } catch (error) {
-        args.logger.warn("external_sessions.discovery_failed", {
+        await fillMissingPromptCounts(rows);
+        args.logger.info?.("external_sessions.scan", {
           provider,
-          error: error instanceof Error ? error.message : String(error),
+          scope: scanScope,
+          ms: Math.round(performance.now() - startedAt),
+          rows: rows.length,
+          filesRead: scanStats.filesRead,
+          longestBlockMs: Math.round(scanStats.longestBlockMs),
+        });
+        return rows;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        args.logger.warn("external_sessions.scan", {
+          provider,
+          scope: scanScope,
+          ms: Math.round(performance.now() - startedAt),
+          rows: 0,
+          filesRead: scanStats.filesRead,
+          longestBlockMs: Math.round(scanStats.longestBlockMs),
+          error: message,
         });
         if (providers.length === 1) throw error;
         return [] as ExternalSessionDiscoveryRecord[];
       }
     }));
 
-    // The dialog scans each provider in its own call, and each call used to
-    // redo the same machine-wide work (every chat record, a `ps` + `lsof`
-    // sweep, the lane list): ten calls took ~11 s. Concurrent calls now share
-    // one in-flight load; an import drops it at once.
-    const { imported, extraPids, liveHandles } = await sharedListInputs();
+    const { imported, extraPids, liveHandles } = await listInputsLoad;
     const liveClaudeIds = providers.includes("claude")
       ? liveClaudeSessionIds({ homeDir: args.homeDir, env: args.env })
       : null;
@@ -1099,13 +1154,26 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     ): boolean => session.messageCount === 0;
     // An exact lookup names the session the caller wants and must resolve even
     // when that session is ADE-tracked or empty.
+    const ranInShell = new Map<ExternalSessionDiscoveryRecord, ShellSessionEvidence>();
+    const candidates = !shell ? inScope : inScope.filter((session) => {
+      const evidence = shellSessionEvidence(session, {
+        run: shell.run,
+        output: shell.output,
+        inShellFolder: shell.folder !== null && cwdIsInScope(session.cwd, [shell.folder]),
+      });
+      // A session DAEX holds stays on its shell's list, and its row opens it.
+      // One DAEX started itself beside the shell only shares its time and folder.
+      if (!evidence || (evidence === "time" && isLiveAdeTracked(session))) return false;
+      ranInShell.set(session, evidence);
+      return true;
+    });
     const scoped = requestedSessionId
-      ? inScope
-      : inScope.filter((session) => (
+      ? candidates
+      : candidates.filter((session) => (
         // OpenCode rows stay visible even when ADE already tracks them: the
         // import dialog marks them "Already in ADE" and opens the existing
         // chat/terminal. The other providers keep the duplicate guard.
-        (!isLiveAdeTracked(session) || session.provider === "opencode")
+        (shell !== null || !isLiveAdeTracked(session) || session.provider === "opencode")
         && !isEmptyOfUserPrompts(session)
         && !isAdeContinuitySession(session)
         && !isAdeProbeSession(session)
@@ -1117,7 +1185,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // vanished from the list. An original with a copy receipt (a null ref: it
     // was imported as a copy, never continued) is looked up on its own again.
     // A folded ancestor the user *continued* has a live ref and stays folded.
-    if (!requestedSessionId) {
+    if (!requestedSessionId && !shell) {
       const listed = new Set(scoped.map((session) => `${session.provider}:${session.id}`));
       const rescued: Array<{ provider: ExternalSessionProvider; id: string }> = [];
       for (const session of inScope) {
@@ -1137,8 +1205,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           return null;
         }
       }));
-      for (const record of found) {
-        if (!record) continue;
+      const originals = found.filter((record) => record !== null);
+      await fillMissingPromptCounts(originals);
+      for (const record of originals) {
         if (projectScoped && !cwdIsInScope(record.cwd, scopeRoots)) continue;
         if (isLiveAdeTracked(record) || isEmptyOfUserPrompts(record)) continue;
         scoped.push(record);
@@ -1169,6 +1238,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           home: homeOf(session.cwd),
           sizeBytes: session.sizeBytes ?? null,
           accountId: session.configHome?.instanceId ?? null,
+          ...(shell ? { ranInTerminal: ranInShell.get(session) ?? null } : {}),
         };
       })
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
@@ -1818,6 +1888,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
         sourceModel: summary.launch?.model?.trim() || null,
         sourceReasoningEffort: summary.launch?.reasoningEffort?.trim() || null,
+        // An agent's import opens on the project's default access instead: the
+        // source may have run with more than the agent has.
+        ...(!enforceLaneScopeCwd && summary.launch?.permissionMode ? { sourcePermissionMode: summary.launch.permissionMode } : {}),
         // The chat resumes from its account's home, and the importer reads the
         // source transcript from the home it was discovered in. A session from
         // an account home defaults to that account, not ADE's own default.

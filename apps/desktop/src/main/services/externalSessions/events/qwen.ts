@@ -1,4 +1,5 @@
 import { EnvelopeSink, isRecord, str, toIso, type JsonRecord, type JsonlConverter } from "./common";
+import { leftBranchEntries } from "../../chat/sessionEntryChain";
 import { isQwenPromptRecord } from "../discoverQwen";
 
 /**
@@ -16,8 +17,14 @@ export const qwenRecordsToEvents: JsonlConverter = (records, ctx) => {
   const sink = new EnvelopeSink(ctx.options);
   // Calls without an id are paired with the next result of the same name.
   const pendingByName = new Map<string, string[]>();
+  // A rewind goes on from an older record; the turns it replaced stay in the file.
+  const rewound = leftBranchEntries(
+    records.filter((record): record is JsonRecord => isRecord(record) && str(record.uuid) !== null),
+    (record) => record.uuid as string,
+    (record) => str(record.parentUuid),
+  );
   records.forEach((record, index) => {
-    if (!isRecord(record)) return;
+    if (!isRecord(record) || rewound.has(record)) return;
     const type = str(record.type);
     if (type !== "user" && type !== "assistant" && type !== "tool_result") return;
     if (type === "user" && !isQwenPromptRecord(record)) return;

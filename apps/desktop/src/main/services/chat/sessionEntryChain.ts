@@ -31,3 +31,31 @@ export function sessionEntryChain<T>(
   }
   return chain.reverse();
 }
+
+/**
+ * The entries of branches the session left. An entry that hangs off the live
+ * chain but is not on it starts such a branch (when `startsBranch` accepts
+ * it), and what follows from it belongs to the branch too. An entry whose
+ * parent is unknown is kept, so a cut or damaged file shows too much rather
+ * than too little.
+ */
+export function leftBranchEntries<T>(
+  entries: readonly T[],
+  idOf: (entry: T) => string,
+  parentOf: (entry: T) => string | null,
+  options: { isLeaf?: (entry: T) => boolean; startsBranch?: (entry: T) => boolean } = {},
+): Set<T> {
+  const live = new Set(sessionEntryChain(entries, idOf, parentOf, options.isLeaf).map(idOf));
+  const leftIds = new Set<string>();
+  const left = new Set<T>();
+  // Parents are written before their children, so one pass follows each branch.
+  for (const entry of entries) {
+    const id = idOf(entry);
+    const parent = parentOf(entry);
+    if (live.has(id) || !parent) continue;
+    if (!leftIds.has(parent) && !(live.has(parent) && (options.startsBranch?.(entry) ?? true))) continue;
+    leftIds.add(id);
+    left.add(entry);
+  }
+  return left;
+}

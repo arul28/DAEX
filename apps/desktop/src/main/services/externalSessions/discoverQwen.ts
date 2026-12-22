@@ -5,6 +5,7 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
+  createFileRecordCache,
   cwdIsInScope,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
@@ -125,36 +126,57 @@ function runtimeWorkDir(sessionFile: string): string | null {
   return text ? asString(asRecord(safeParseJson(text))?.work_dir) : null;
 }
 
-function qwenRecordFromCandidate(
+type CachedQwenSession = {
+  skip: boolean;
+  isAdeChat: boolean;
+  id: string;
+  cwd: string | null;
+  title: string | null;
+  preview: string | null;
+  messages: ReturnType<typeof summarizeNeutralRecords>["messages"];
+  createdAt: number | null;
+  updatedAt: number | null;
+  messageCount: number | null;
+  model: string | null;
+};
+
+const qwenSessionCache = createFileRecordCache<CachedQwenSession>(4_000);
+
+function readQwenSessionCached(
   candidate: QwenCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned = false,
-): ExternalSessionDiscoveryRecord | null {
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): CachedQwenSession {
+  const hit = qwenSessionCache.get(candidate.filePath, candidate.size, candidate.mtimeMs);
+  if (hit) return hit;
+
+  if (scanStats) scanStats.filesRead += 1;
   const window = readJsonlWindow(candidate.filePath, candidate.size);
   const head = window.head;
   const tail = window.tail;
   const everything = window.all ?? [...head, ...tail];
 
-  // The folder slug is not reversible, so the records' own `cwd` is the truth.
   const recordCwd = [...tail].reverse().map((record) => asString(record.cwd)).find(Boolean)
     ?? head.map((record) => asString(record.cwd)).find(Boolean)
     ?? runtimeWorkDir(candidate.filePath);
   const cwd = normalizeProviderCwd(recordCwd);
-  if (!cwdIsInScope(cwd, scopeRoots)) return null;
 
-  // ADE's own ACP chats never write `attribution_snapshot` (the interactive TUI
-  // always does) and open with the ADE guidance block. Those belong to ADE's
-  // chat list, not to the importer.
   const hasAttribution = head.some((record) => systemSubtype(record) === "attribution_snapshot");
   const firstPrompt = head.find(isQwenPromptRecord);
-  if (!includeAdeOwned && !hasAttribution && startsWithAdeGuidance(qwenPartsText(asRecord(firstPrompt?.message)))) return null;
+  const isAdeChat = !hasAttribution && startsWithAdeGuidance(qwenPartsText(asRecord(firstPrompt?.message)));
 
   const summary = summarizeNeutralRecords("qwen", {
     head: compact(head.map(neutralQwenRecord)),
     tail: compact(tail.map(neutralQwenRecord)),
     all: window.all ? compact(window.all.map(neutralQwenRecord)) : null,
   });
-  if (!summary.hasPrompt) return null;
+  if (!summary.hasPrompt) {
+    const entry: CachedQwenSession = {
+      skip: true, isAdeChat, id: candidate.id, cwd, title: null, preview: null,
+      messages: [], createdAt: null, updatedAt: null, messageCount: null, model: null,
+    };
+    qwenSessionCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
+    return entry;
+  }
 
   const customTitle = everything
     .filter((record) => systemSubtype(record) === "custom_title")
@@ -171,8 +193,9 @@ function qwenRecordFromCandidate(
     .at(-1);
   const lastAt = [...tail].reverse().map((record) => asEpochMs(record.timestamp)).find((value) => value != null);
 
-  return acpDiscoveryRecord({
-    provider: "qwen",
+  const entry: CachedQwenSession = {
+    skip: false,
+    isAdeChat,
     id: asString(head[0]?.sessionId) ?? candidate.id,
     cwd,
     title: cleanSessionTitle(customTitle),
@@ -181,7 +204,34 @@ function qwenRecordFromCandidate(
     createdAt: head.map((record) => asEpochMs(record.timestamp)).find((value) => value != null) ?? null,
     updatedAt: Math.max(lastAt ?? 0, candidate.mtimeMs) || null,
     messageCount: summary.messageCount,
-    launch: model ? { model } : null,
+    model: model ?? null,
+  };
+  qwenSessionCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
+  return entry;
+}
+
+function qwenRecordFromCandidate(
+  candidate: QwenCandidate,
+  scopeRoots: readonly string[] | null | undefined,
+  includeAdeOwned: boolean,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): ExternalSessionDiscoveryRecord | null {
+  const parsed = readQwenSessionCached(candidate, scanStats);
+  if (parsed.skip) return null;
+  if (!cwdIsInScope(parsed.cwd, scopeRoots)) return null;
+  if (!includeAdeOwned && parsed.isAdeChat) return null;
+
+  return acpDiscoveryRecord({
+    provider: "qwen",
+    id: parsed.id,
+    cwd: parsed.cwd,
+    title: parsed.title,
+    preview: parsed.preview,
+    messages: parsed.messages,
+    createdAt: parsed.createdAt,
+    updatedAt: parsed.updatedAt,
+    messageCount: parsed.messageCount,
+    launch: parsed.model ? { model: parsed.model } : null,
     filePath: candidate.filePath,
     sourceMtimeMs: candidate.mtimeMs,
     sizeBytes: candidate.size,
@@ -199,6 +249,7 @@ export async function discoverQwenSessions(
     candidates: listQwenCandidates(projectsDir, args.scopeRoots, lookupId),
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
-    read: (candidate) => qwenRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true),
+    scanStats: args.scanStats,
+    read: (candidate) => qwenRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true, args.scanStats),
   });
 }

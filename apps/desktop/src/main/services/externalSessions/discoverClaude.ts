@@ -1,44 +1,64 @@
-import type fs from "node:fs";
+import fs from "node:fs";
 import path from "node:path";
+import { nativePermissionToCliMode } from "../../../shared/modelPermissions";
+import type { AgentChatPermissionMode } from "../../../shared/types/chat";
+import type { TerminalResumeLaunchConfig } from "../../../shared/types/sessions";
 import {
+  asEpochMs,
+  asRecord,
+  asString,
   claudeProjectSlugForCwd,
   cleanSessionTitle,
-  countJsonlUserMessagesCheap,
-  firstUserTextFromRecords,
+  countExternalSessionUserMessages,
+  createBatchYielder,
+  createFileRecordCache,
   cwdIsInScope,
+  firstUserTextFromRecords,
   isUuidLike,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
+  parseJsonlTextRecords,
+  readBoundedJsonlFile,
   readFileWindow,
-  readJsonlRecords,
-  readJsonlRecordsFromSuffix,
   recentExternalSessionMessagesFromRecords,
   recordWithFile,
   resolveHomeDir,
   safeReadDir,
+  safeStat,
   sessionFileCandidate,
   slugMatchesScopeRoots,
-  sortFileCandidatesByMtime,
   sortDiscoveryRecords,
-  asEpochMs,
-  asRecord,
-  asString,
-  JSONL_SCAN_BYTE_LIMIT,
+  sortFileCandidatesByMtime,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
-  type ExternalSessionFileCandidate,
   type ExternalSessionDiscoveryRecord,
+  type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { providerConfigHomeDirs } from "./adeConfigHomes";
 
-/** Window read when looking for the first or last record uuid, and when probing. */
-const CLAUDE_CHAIN_WINDOW_BYTES = JSONL_SCAN_BYTE_LIMIT;
-/**
- * How far into a transcript the walk for the first record uuid may go. One
- * pasted opening prompt can be hundreds of KB on its own, and roughly one
- * transcript in seven pushes its first uuid past a 64 KiB window.
- */
-const CLAUDE_CHAIN_HEAD_MAX_BYTES = 4 * JSONL_SCAN_BYTE_LIMIT;
+/** Small initial head read to classify SDK origin before doing any other work. */
+const CLAUDE_SDK_PROBE_BYTES = 16 * 1024;
+/** Window size for bounded probes when record 1 is oversized (e.g. a pasted image). */
+const CLAUDE_PROBE_CHUNK_BYTES = 32 * 1024;
+const CLAUDE_ENTRYPOINT_PROBE_OFFSETS = [
+  128 * 1024,
+  256 * 1024,
+  512 * 1024,
+  1024 * 1024,
+  2 * 1024 * 1024,
+  4 * 1024 * 1024,
+] as const;
+/** Initial head/tail windows for surviving sessions; files <= 128 KiB are read whole. */
+const CLAUDE_HEAD_INITIAL_BYTES = 64 * 1024;
+const CLAUDE_TAIL_INITIAL_BYTES = 64 * 1024;
+/** Bounded growth when a needed field sits past the initial window. */
+const CLAUDE_HEAD_GROW_SIZES = [512 * 1024, 2 * 1024 * 1024] as const;
+const CLAUDE_TAIL_GROW_BYTES = 256 * 1024;
+/** How far into a transcript the walk for the first record uuid may go. */
+const CLAUDE_CHAIN_HEAD_MAX_BYTES = 2 * 1024 * 1024;
+const CLAUDE_CHAIN_WINDOW_BYTES = 64 * 1024;
+/** Window for the pointers to earlier sessions, and for continuation prefix verification. */
+const CLAUDE_CHAIN_PROBE_WINDOW_BYTES = 512 * 1024;
 /** Overlap between successive windows so a uuid split across the seam is still seen. */
 const CLAUDE_CHAIN_WINDOW_OVERLAP_BYTES = 256;
 /** Window read from each side when sampling shared record uuids mid-file. */
@@ -46,6 +66,10 @@ const CLAUDE_CHAIN_SAMPLE_BYTES = 64 * 1024;
 const CLAUDE_CHAIN_SAMPLE_FRACTIONS = [0.25, 0.5, 0.75] as const;
 /** Entrypoint rows inspected at the head of a transcript to classify its origin. */
 const CLAUDE_ENTRYPOINT_SAMPLE_SIZE = 20;
+const CLAUDE_ENTRYPOINT_PATTERN = /"entrypoint"\s*:\s*"([^"]+)"/gu;
+const CLAUDE_CWD_PATTERN = /"cwd"\s*:\s*"((?:[^"\\]|\\.)+)"/u;
+const CLAUDE_UUID_PATTERN = /"uuid"\s*:\s*"([0-9a-fA-F-]{36})"/gu;
+const CLAUDE_ANCESTOR_PATTERN = /"session_id"\s*:\s*"([0-9a-fA-F-]{36})"/gu;
 
 type ClaudeSessionCandidate = ExternalSessionFileCandidate<{
   id: string;
@@ -60,6 +84,27 @@ type ClaudeChainSignature = {
   /** uuid of the last record that carries one. */
   lastUuid: string | null;
 };
+
+type ClaudeParsedDetails = {
+  cwd: string | null;
+  title: string | null;
+  preview: string | null;
+  messages: ReturnType<typeof recentExternalSessionMessagesFromRecords>;
+  createdAt: number | null;
+  messageCount: number | null;
+  launch: TerminalResumeLaunchConfig | null;
+  signature: ClaudeChainSignature;
+};
+
+type ClaudeCachedFile = {
+  isSdk: boolean;
+  /** Populated only when the file passed the origin filter and needed full parsing. */
+  details?: ClaudeParsedDetails;
+};
+
+const claudeFileCache = createFileRecordCache<ClaudeCachedFile>(4_000);
+const claudePrefixCheckCache = new Map<string, boolean>();
+const CLAUDE_PREFIX_CACHE_MAX = 1_000;
 
 type ClaudeChainMember = {
   candidate: ClaudeSessionCandidate;
@@ -114,8 +159,8 @@ export function claudeSessionPath(args: {
 }
 
 function explicitClaudeTitleFromRecords(records: unknown[]): string | null {
-  for (const item of records.slice().reverse()) {
-    const record = asRecord(item);
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = asRecord(records[index]);
     if (!record) continue;
     const title = cleanSessionTitle(asString(record.aiTitle))
       ?? cleanSessionTitle(asString(record.customTitle))
@@ -127,25 +172,82 @@ function explicitClaudeTitleFromRecords(records: unknown[]): string | null {
   return null;
 }
 
-export function claudeScanRecords(filePath: string): {
+export function claudeScanRecords(filePath: string, size?: number): {
   prefix: unknown[];
   suffix: unknown[];
   combined: unknown[];
+  all: unknown[] | null;
 } {
-  const prefix = readJsonlRecords(filePath);
-  const suffix = readJsonlRecordsFromSuffix(filePath);
-  return { prefix, suffix, combined: [...prefix, ...suffix] };
+  const fileSize = typeof size === "number" ? size : (safeStat(filePath)?.size ?? 0);
+  const bounded = readBoundedJsonlFile(filePath, fileSize, CLAUDE_HEAD_INITIAL_BYTES, CLAUDE_TAIL_INITIAL_BYTES);
+  if (!bounded) return { prefix: [], suffix: [], combined: [], all: null };
+  if (bounded.all) {
+    return { prefix: bounded.all, suffix: bounded.all, combined: bounded.all, all: bounded.all };
+  }
+  return {
+    prefix: bounded.head,
+    suffix: bounded.tail,
+    combined: [...bounded.head, ...bounded.tail],
+    all: null,
+  };
+}
+
+function isIgnoredClaudeLaunchRecord(record: Record<string, unknown>): boolean {
+  return record.isMeta === true || record.isSidechain === true;
 }
 
 export function latestClaudeModel(records: unknown[]): string | null {
-  for (const item of records.slice().reverse()) {
-    const message = asRecord(asRecord(item)?.message);
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = asRecord(records[index]);
+    if (!record || isIgnoredClaudeLaunchRecord(record)) continue;
+    const message = asRecord(record.message);
     if (asString(message?.role) !== "assistant") continue;
     const model = asString(message?.model);
     // `<synthetic>` marks a message Claude Code wrote itself (errors, limits).
     if (model && !model.startsWith("<")) return model;
   }
   return null;
+}
+
+function latestClaudeEffort(records: unknown[]): string | null {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = asRecord(records[index]);
+    if (!record || isIgnoredClaudeLaunchRecord(record)) continue;
+    const isAssistant = asString(record.type) === "assistant"
+      || asString(asRecord(record.message)?.role) === "assistant";
+    if (!isAssistant) continue;
+    const effort = asString(record.effort);
+    if (effort) return effort;
+  }
+  return null;
+}
+
+function latestClaudePermissionMode(records: unknown[]): AgentChatPermissionMode | null {
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = asRecord(records[index]);
+    if (!record || isIgnoredClaudeLaunchRecord(record)) continue;
+    if (asString(record.type) !== "permission-mode") continue;
+    const raw = asString(record.permissionMode);
+    if (!raw) continue;
+    const mapped = nativePermissionToCliMode("claude", raw);
+    if (mapped) return mapped as AgentChatPermissionMode;
+  }
+  return null;
+}
+
+function claudeLaunchFromWindows(
+  prefix: unknown[],
+  suffix: unknown[],
+): TerminalResumeLaunchConfig | null {
+  const model = latestClaudeModel(suffix) ?? latestClaudeModel(prefix);
+  const reasoningEffort = latestClaudeEffort(suffix) ?? latestClaudeEffort(prefix);
+  const permissionMode = latestClaudePermissionMode(suffix) ?? latestClaudePermissionMode(prefix);
+  if (!model && !reasoningEffort && !permissionMode) return null;
+  return {
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+  };
 }
 
 /**
@@ -160,17 +262,43 @@ export function latestClaudeModel(records: unknown[]): string | null {
  */
 function claudeSessionCwd(records: unknown[], projectDirName: string | null): string | null {
   let latest: string | null = null;
-  for (const item of records.slice().reverse()) {
-    // Normalized here rather than at the call site: this is where a transcript's
-    // own recorded cwd first becomes an ADE value, and a CLI that opened the
-    // workspace through a long-path handle writes the `\\?\` spelling.
-    const cwd = normalizeProviderCwd(asString(asRecord(item)?.cwd));
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const cwd = normalizeProviderCwd(asString(asRecord(records[index])?.cwd));
     if (!cwd) continue;
     if (!projectDirName) return cwd;
     if (claudeProjectSlugForCwd(cwd) === projectDirName) return cwd;
     latest ??= cwd;
   }
   return latest;
+}
+
+function fallbackCwdFromRawText(text: string): string | null {
+  const match = CLAUDE_CWD_PATTERN.exec(text);
+  if (!match?.[1]) return null;
+  try {
+    return normalizeProviderCwd(JSON.parse(`"${match[1]}"`) as string);
+  } catch {
+    return normalizeProviderCwd(match[1]);
+  }
+}
+
+/**
+ * Raw-text majority check over the first `CLAUDE_ENTRYPOINT_SAMPLE_SIZE`
+ * `"entrypoint":"..."` matches. Runs before JSON parsing so a huge record 1
+ * (e.g. a pasted image) never hides an SDK entrypoint.
+ */
+function classifyClaudeSdkOriginText(text: string): boolean | null {
+  const entrypoints: string[] = [];
+  CLAUDE_ENTRYPOINT_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CLAUDE_ENTRYPOINT_PATTERN.exec(text)) !== null) {
+    const value = match[1]?.trim().toLowerCase();
+    if (value) entrypoints.push(value);
+    if (entrypoints.length >= CLAUDE_ENTRYPOINT_SAMPLE_SIZE) break;
+  }
+  if (!entrypoints.length) return null;
+  const sdkCount = entrypoints.filter((entrypoint) => entrypoint.startsWith("sdk")).length;
+  return sdkCount * 2 > entrypoints.length;
 }
 
 /**
@@ -211,33 +339,273 @@ function claudeTopLevelSessionId(entry: fs.Dirent): string | null {
  */
 function scanUuidField(text: string | null, field: "uuid" | "session_id"): string[] {
   if (!text) return [];
-  const pattern = new RegExp(`"${field}"\\s*:\\s*"([0-9a-fA-F-]{36})"`, "gu");
-  return [...text.matchAll(pattern)].map((match) => match[1]!);
+  const pattern = field === "uuid" ? CLAUDE_UUID_PATTERN : CLAUDE_ANCESTOR_PATTERN;
+  pattern.lastIndex = 0;
+  const out: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match[1]) out.push(match[1]);
+  }
+  return out;
+}
+
+function readFdText(fd: number, offset: number, length: number): string {
+  if (length <= 0) return "";
+  const buf = Buffer.allocUnsafe(length);
+  const bytesRead = fs.readSync(fd, buf, 0, length, Math.max(0, offset));
+  return bytesRead > 0 ? buf.subarray(0, bytesRead).toString("utf8") : "";
 }
 
 /**
- * Chain identity for one transcript. The per-record camelCase `sessionId` is
- * always rewritten to match the filename, so it says nothing about ancestry; the
- * uuid of the first record survives every copy and separates chains exactly,
- * including chats whose opening text is identical because ADE injected the same
- * preamble. First-message text must never be used as the key.
+ * Chain identity from already-read head/tail text, scanning forward on the same
+ * open fd only if `chainKey` sat past the read head (oversized record 1).
  */
-function claudeChainSignature(candidate: ClaudeSessionCandidate): ClaudeChainSignature {
+function extractClaudeChainSignature(
+  candidate: ClaudeSessionCandidate,
+  fd: number | null,
+  headText: string,
+  headBytesRead: number,
+  tailText: string,
+): ClaudeChainSignature {
   const ancestorIds = new Set<string>();
-  let chainKey: string | null = null;
-  const headCeiling = Math.min(candidate.size, CLAUDE_CHAIN_HEAD_MAX_BYTES);
-  for (let offset = 0; offset < headCeiling; offset += CLAUDE_CHAIN_WINDOW_BYTES - CLAUDE_CHAIN_WINDOW_OVERLAP_BYTES) {
-    const window = readFileWindow(candidate.filePath, offset, CLAUDE_CHAIN_WINDOW_BYTES);
-    if (!window) break;
-    for (const ancestorId of scanUuidField(window, "session_id")) {
+  for (const ancestorId of scanUuidField(headText, "session_id")) {
+    if (ancestorId !== candidate.id && isUuidLike(ancestorId)) ancestorIds.add(ancestorId);
+  }
+  // A resumed session can name its parent well past the first records.
+  const ancestorCeiling = Math.min(candidate.size, CLAUDE_CHAIN_PROBE_WINDOW_BYTES);
+  if (fd !== null && headBytesRead < ancestorCeiling) {
+    const from = Math.max(0, headBytesRead - CLAUDE_CHAIN_WINDOW_OVERLAP_BYTES);
+    for (const ancestorId of scanUuidField(readFdText(fd, from, ancestorCeiling - from), "session_id")) {
       if (ancestorId !== candidate.id && isUuidLike(ancestorId)) ancestorIds.add(ancestorId);
     }
-    chainKey = scanUuidField(window, "uuid")[0] ?? null;
-    if (chainKey) break;
   }
-  const tailOffset = Math.max(0, candidate.size - CLAUDE_CHAIN_WINDOW_BYTES);
-  const tailUuids = scanUuidField(readFileWindow(candidate.filePath, tailOffset, CLAUDE_CHAIN_WINDOW_BYTES), "uuid");
+  let chainKey = scanUuidField(headText, "uuid")[0] ?? null;
+  if (!chainKey && fd !== null && headBytesRead < candidate.size) {
+    const headCeiling = Math.min(candidate.size, CLAUDE_CHAIN_HEAD_MAX_BYTES);
+    let offset = Math.max(0, headBytesRead - CLAUDE_CHAIN_WINDOW_OVERLAP_BYTES);
+    while (offset < headCeiling) {
+      const len = Math.min(CLAUDE_CHAIN_WINDOW_BYTES, headCeiling - offset);
+      const chunk = readFdText(fd, offset, len);
+      if (!chunk) break;
+      for (const ancestorId of scanUuidField(chunk, "session_id")) {
+        if (ancestorId !== candidate.id && isUuidLike(ancestorId)) ancestorIds.add(ancestorId);
+      }
+      chainKey = scanUuidField(chunk, "uuid")[0] ?? null;
+      if (chainKey) break;
+      if (offset + len >= headCeiling) break;
+      offset += len - CLAUDE_CHAIN_WINDOW_OVERLAP_BYTES;
+    }
+  }
+  const tailUuids = scanUuidField(tailText, "uuid");
   return { chainKey, ancestorIds: [...ancestorIds], lastUuid: tailUuids.at(-1) ?? null };
+}
+
+function claudeChainSignatureFromDisk(candidate: ClaudeSessionCandidate): ClaudeChainSignature {
+  const cached = claudeFileCache.get(candidate.filePath, candidate.size, candidate.mtimeMs);
+  if (cached?.details) return cached.details.signature;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(candidate.filePath, "r");
+    const headLen = Math.min(candidate.size, CLAUDE_CHAIN_WINDOW_BYTES);
+    const headText = readFdText(fd, 0, headLen);
+    const tailLen = Math.min(candidate.size, CLAUDE_CHAIN_WINDOW_BYTES);
+    const tailText = candidate.size <= headLen
+      ? headText
+      : readFdText(fd, Math.max(0, candidate.size - tailLen), tailLen);
+    return extractClaudeChainSignature(candidate, fd, headText, headLen, tailText);
+  } catch {
+    return { chainKey: null, ancestorIds: [], lastUuid: null };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // best effort close
+      }
+    }
+  }
+}
+
+/**
+ * Inspect one Claude transcript with one open fd and bounded reads:
+ * 1) Check cache keyed by path + size + mtimeMs.
+ * 2) Decide SDK origin from a 16 KiB raw head read (growing via bounded probes
+ *    only when a pasted image pushed `"entrypoint"` past 16 KiB) BEFORE any
+ *    tail read, JSON parsing, or chain-signature work.
+ * 3) Only for files that pass the origin filter, parse bounded head + tail
+ *    (reading whole when <= 128 KiB for an exact prompt count; else null).
+ */
+function inspectClaudeCandidate(
+  candidate: ClaudeSessionCandidate,
+  wantSdk: boolean | null,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): ClaudeCachedFile | null {
+  const cached = claudeFileCache.get(candidate.filePath, candidate.size, candidate.mtimeMs);
+  if (cached) {
+    if (wantSdk !== null && cached.isSdk !== wantSdk) return cached;
+    if (cached.details) return cached;
+  }
+
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(candidate.filePath, "r");
+    if (scanStats) scanStats.filesRead += 1;
+    const wholeThreshold = CLAUDE_HEAD_INITIAL_BYTES + CLAUDE_TAIL_INITIAL_BYTES;
+    const isSmallWhole = candidate.size <= wholeThreshold;
+
+    let headText = "";
+    let headBytesRead = 0;
+    let isSdk: boolean;
+
+    if (cached) {
+      isSdk = cached.isSdk;
+    } else {
+      const initLen = isSmallWhole ? candidate.size : Math.min(candidate.size, CLAUDE_SDK_PROBE_BYTES);
+      headText = readFdText(fd, 0, initLen);
+      headBytesRead = initLen;
+      let classified = classifyClaudeSdkOriginText(headText);
+      if (classified === null && candidate.size > initLen) {
+        let lastCheckedEnd = initLen;
+        for (const offset of CLAUDE_ENTRYPOINT_PROBE_OFFSETS) {
+          if (offset >= candidate.size) break;
+          const len = Math.min(CLAUDE_PROBE_CHUNK_BYTES, candidate.size - offset);
+          const chunk = readFdText(fd, offset, len);
+          lastCheckedEnd = offset + len;
+          classified = classifyClaudeSdkOriginText(chunk);
+          if (classified !== null) break;
+        }
+        if (classified === null && candidate.size > lastCheckedEnd) {
+          const tailStart = Math.max(0, candidate.size - CLAUDE_PROBE_CHUNK_BYTES);
+          classified = classifyClaudeSdkOriginText(readFdText(fd, tailStart, candidate.size - tailStart));
+        }
+      }
+      isSdk = classified === true;
+    }
+
+    if (wantSdk !== null && isSdk !== wantSdk) {
+      const entry: ClaudeCachedFile = cached ?? { isSdk };
+      claudeFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
+      return entry;
+    }
+
+    // Read head + tail (or full file when small) on the same open fd.
+    let coveredWholeFile = isSmallWhole;
+    if (isSmallWhole) {
+      if (headBytesRead < candidate.size) {
+        headText = readFdText(fd, 0, candidate.size);
+        headBytesRead = candidate.size;
+      }
+    } else if (headBytesRead < CLAUDE_HEAD_INITIAL_BYTES) {
+      const extraLen = Math.min(CLAUDE_HEAD_INITIAL_BYTES, candidate.size) - headBytesRead;
+      if (extraLen > 0) {
+        headText += readFdText(fd, headBytesRead, extraLen);
+        headBytesRead += extraLen;
+      }
+    }
+
+    let tailBytesRead = isSmallWhole ? candidate.size : Math.min(CLAUDE_TAIL_INITIAL_BYTES, candidate.size);
+    let tailText = isSmallWhole
+      ? headText
+      : readFdText(fd, Math.max(0, candidate.size - tailBytesRead), tailBytesRead);
+
+    let prefix = parseJsonlTextRecords(headText);
+    let suffix = isSmallWhole ? prefix : parseJsonlTextRecords(tailText, true);
+
+    const projectDirName = path.basename(path.dirname(candidate.filePath));
+
+    // Grow head window (bounded) only when a needed head field is missing.
+    if (!coveredWholeFile) {
+      let preview = firstUserTextFromRecords(prefix);
+      let cwd = claudeSessionCwd([...prefix, ...suffix], projectDirName);
+      if (!preview || !cwd) {
+        for (const targetSize of CLAUDE_HEAD_GROW_SIZES) {
+          if (headBytesRead >= candidate.size) break;
+          const nextEnd = Math.min(candidate.size, targetSize);
+          if (nextEnd <= headBytesRead) continue;
+          headText += readFdText(fd, headBytesRead, nextEnd - headBytesRead);
+          headBytesRead = nextEnd;
+          if (headBytesRead + tailBytesRead >= candidate.size) {
+            // Head now reaches into the tail; read full file cleanly once.
+            if (headBytesRead < candidate.size) {
+              headText += readFdText(fd, headBytesRead, candidate.size - headBytesRead);
+              headBytesRead = candidate.size;
+            }
+            tailText = headText;
+            tailBytesRead = candidate.size;
+            coveredWholeFile = true;
+            prefix = parseJsonlTextRecords(headText);
+            suffix = prefix;
+            break;
+          }
+          prefix = parseJsonlTextRecords(headText);
+          preview = firstUserTextFromRecords(prefix);
+          cwd = claudeSessionCwd([...prefix, ...suffix], projectDirName);
+          if (preview && cwd) break;
+        }
+      }
+    }
+
+    // Grow tail window once (bounded) if recent messages or model are missing.
+    if (!coveredWholeFile && tailBytesRead < CLAUDE_TAIL_GROW_BYTES) {
+      const hasMessages = recentExternalSessionMessagesFromRecords(suffix).length > 0;
+      const hasModel = latestClaudeModel(suffix) != null;
+      const hasLastUuid = scanUuidField(tailText, "uuid").length > 0;
+      if (!hasMessages || !hasModel || !hasLastUuid) {
+        const nextTailLen = Math.min(candidate.size, CLAUDE_TAIL_GROW_BYTES);
+        if (headBytesRead + nextTailLen >= candidate.size) {
+          if (headBytesRead < candidate.size) {
+            headText += readFdText(fd, headBytesRead, candidate.size - headBytesRead);
+            headBytesRead = candidate.size;
+          }
+          tailText = headText;
+          tailBytesRead = candidate.size;
+          coveredWholeFile = true;
+          prefix = parseJsonlTextRecords(headText);
+          suffix = prefix;
+        } else {
+          tailBytesRead = nextTailLen;
+          tailText = readFdText(fd, candidate.size - tailBytesRead, tailBytesRead);
+          suffix = parseJsonlTextRecords(tailText, true);
+        }
+      }
+    }
+
+    const combined = coveredWholeFile ? prefix : [...prefix, ...suffix];
+    const cwd = claudeSessionCwd(combined, projectDirName)
+      ?? fallbackCwdFromRawText(tailText)
+      ?? fallbackCwdFromRawText(headText);
+    let createdAt: number | null = null;
+    for (const item of combined) {
+      const record = asRecord(item);
+      if (!record) continue;
+      createdAt = asEpochMs(record.timestamp);
+      if (createdAt != null) break;
+    }
+
+    const details: ClaudeParsedDetails = {
+      cwd,
+      title: explicitClaudeTitleFromRecords(combined),
+      preview: firstUserTextFromRecords(prefix),
+      messages: recentExternalSessionMessagesFromRecords(suffix),
+      createdAt,
+      messageCount: coveredWholeFile ? countExternalSessionUserMessages(prefix, "claude") : null,
+      launch: claudeLaunchFromWindows(prefix, suffix),
+      signature: extractClaudeChainSignature(candidate, fd, headText, headBytesRead, tailText),
+    };
+    const entry: ClaudeCachedFile = { isSdk, details };
+    claudeFileCache.set(candidate.filePath, candidate.size, candidate.mtimeMs, entry);
+    return entry;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // best effort close
+      }
+    }
+  }
 }
 
 /**
@@ -257,22 +625,34 @@ function isClaudeContinuationPrefix(
   longer: ClaudeSessionCandidate,
 ): boolean {
   if (!shorterSignature.lastUuid || shorter.size > longer.size) return false;
-  const probeStart = Math.max(0, shorter.size - Math.floor(CLAUDE_CHAIN_WINDOW_BYTES / 2));
-  const probe = readFileWindow(longer.filePath, probeStart, CLAUDE_CHAIN_WINDOW_BYTES);
-  if (!probe?.includes(shorterSignature.lastUuid)) return false;
-  for (const fraction of CLAUDE_CHAIN_SAMPLE_FRACTIONS) {
-    const offset = Math.floor(shorter.size * fraction);
-    const sampled = scanUuidField(readFileWindow(shorter.filePath, offset, CLAUDE_CHAIN_SAMPLE_BYTES), "uuid");
-    const against = scanUuidField(readFileWindow(
-      longer.filePath,
-      Math.max(0, offset - CLAUDE_CHAIN_SAMPLE_BYTES),
-      CLAUDE_CHAIN_SAMPLE_BYTES * 3,
-    ), "uuid");
-    // One record can span the whole window; a sample with no uuid on either side says nothing.
-    if (!sampled.length || !against.length) continue;
-    if (!sampled.some((uuid) => against.includes(uuid))) return false;
+  const cacheKey = `${shorter.filePath}:${shorter.size}:${shorter.mtimeMs}->${longer.filePath}:${longer.size}:${longer.mtimeMs}`;
+  const cached = claudePrefixCheckCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let result = true;
+  const probeStart = Math.max(0, shorter.size - Math.floor(CLAUDE_CHAIN_PROBE_WINDOW_BYTES / 2));
+  const probe = readFileWindow(longer.filePath, probeStart, CLAUDE_CHAIN_PROBE_WINDOW_BYTES);
+  if (!probe?.includes(shorterSignature.lastUuid)) {
+    result = false;
+  } else {
+    for (const fraction of CLAUDE_CHAIN_SAMPLE_FRACTIONS) {
+      const offset = Math.floor(shorter.size * fraction);
+      const sampled = scanUuidField(readFileWindow(shorter.filePath, offset, CLAUDE_CHAIN_SAMPLE_BYTES), "uuid");
+      const against = scanUuidField(readFileWindow(
+        longer.filePath,
+        Math.max(0, offset - CLAUDE_CHAIN_SAMPLE_BYTES),
+        CLAUDE_CHAIN_SAMPLE_BYTES * 3,
+      ), "uuid");
+      // One record can span the whole window; a sample with no uuid on either side says nothing.
+      if (!sampled.length || !against.length) continue;
+      if (!sampled.some((uuid) => against.includes(uuid))) {
+        result = false;
+        break;
+      }
+    }
   }
-  return true;
+  if (claudePrefixCheckCache.size >= CLAUDE_PREFIX_CACHE_MAX) claudePrefixCheckCache.clear();
+  claudePrefixCheckCache.set(cacheKey, result);
+  return result;
 }
 
 function claudeChainKeys(candidate: ClaudeSessionCandidate, signature: ClaudeChainSignature): string[] {
@@ -332,163 +712,159 @@ export async function discoverClaudeSessions(
   const limit = normalizeExternalSessionLimit(args.limit);
   const lookupId = args.sessionId?.trim() || null;
   if (lookupId && !isUuidLike(lookupId)) return [];
-  const candidates: ClaudeSessionCandidate[] = [];
+  const yielder = createBatchYielder(args.scanStats);
+  try {
+    const candidates: ClaudeSessionCandidate[] = [];
 
-  // Every config home ADE can have run claude under, not just `~/.claude`:
-  // account, preset and API-key homes all hold their own transcripts.
-  for (const configHome of claudeProjectHomes(args)) {
-    const projectsDir = path.join(configHome.dir, "projects");
-    for (const projectEntry of safeReadDir(projectsDir)) {
-      if (!projectEntry.isDirectory()) continue;
-      if (!slugMatchesScopeRoots(projectEntry.name, args.scopeRoots, claudeProjectSlugForCwd)) continue;
-      const projectDir = path.join(projectsDir, projectEntry.name);
-      if (lookupId) {
-        const candidate = sessionFileCandidate(
-          path.join(projectDir, `${lookupId}.jsonl`),
-          { id: lookupId, configHome },
-        );
-        if (candidate) candidates.push(candidate);
-        continue;
-      }
-      for (const entry of safeReadDir(projectDir)) {
-        const id = claudeTopLevelSessionId(entry);
-        if (!id) continue;
-        const candidate = sessionFileCandidate(path.join(projectDir, entry.name), { id, configHome });
-        if (candidate) candidates.push(candidate);
+    // Every config home ADE can have run claude under, not just `~/.claude`:
+    // account, preset and API-key homes all hold their own transcripts.
+    for (const configHome of claudeProjectHomes(args)) {
+      const projectsDir = path.join(configHome.dir, "projects");
+      for (const projectEntry of safeReadDir(projectsDir)) {
+        if (!projectEntry.isDirectory()) continue;
+        if (!slugMatchesScopeRoots(projectEntry.name, args.scopeRoots, claudeProjectSlugForCwd)) continue;
+        const projectDir = path.join(projectsDir, projectEntry.name);
+        if (lookupId) {
+          const candidate = sessionFileCandidate(
+            path.join(projectDir, `${lookupId}.jsonl`),
+            { id: lookupId, configHome },
+          );
+          if (candidate) candidates.push(candidate);
+          continue;
+        }
+        for (const entry of safeReadDir(projectDir)) {
+          const id = claudeTopLevelSessionId(entry);
+          if (!id) continue;
+          const candidate = sessionFileCandidate(path.join(projectDir, entry.name), { id, configHome });
+          if (candidate) candidates.push(candidate);
+        }
+        const y = yielder.maybeYield();
+        if (y) await y;
       }
     }
-  }
 
-  const newestById = new Map<string, ClaudeSessionCandidate>();
-  for (const candidate of sortFileCandidatesByMtime(candidates, candidates.length)) {
-    if (!newestById.has(candidate.id)) newestById.set(candidate.id, candidate);
-  }
+    const newestById = new Map<string, ClaudeSessionCandidate>();
+    for (const candidate of sortFileCandidatesByMtime(candidates, candidates.length)) {
+      if (!newestById.has(candidate.id)) newestById.set(candidate.id, candidate);
+    }
 
-  const records: ExternalSessionDiscoveryRecord[] = [];
-  // Continuation chains cross project directories — a session moved with `/cd`
-  // lands in another slug — so chains are tracked globally, not per project dir.
-  const chainIndex = new Map<string, ClaudeChain>();
-  const processedCandidates: Array<{
-    candidate: ClaudeSessionCandidate;
-    signature: ClaudeChainSignature;
-    recordIndex: number;
-  }> = [];
-  const updatedSince = lookupId ? null : args.updatedSinceMs ?? null;
-  const orderedCandidates = [...newestById.values()];
-  for (let candidateIndex = 0; candidateIndex < orderedCandidates.length; candidateIndex += 1) {
-    const candidate = orderedCandidates[candidateIndex]!;
-    // Newest first, so the first file older than the hint ends the list.
-    if (updatedSince != null && candidate.mtimeMs < updatedSince) {
-      // Keep the cheap continuation metadata from older files even though their
-      // transcripts are outside the requested window. A recent leaf can be the
-      // only listed member while an older imported ancestor still needs to be
-      // recognized by the import ledger.
-      if (processedCandidates.length) {
-        // Bounded: an ancestor is never longer than its continuation, and only
-        // the newest older files can be the ancestors of a recent leaf worth
-        // the reads (each signature reads a few small windows of the file).
-        const largestRecent = Math.max(...processedCandidates.map((entry) => entry.candidate.size));
-        const olderCandidates = orderedCandidates
-          .slice(candidateIndex, candidateIndex + CLAUDE_OLDER_ANCESTOR_SCAN_LIMIT)
-          .filter((older) => older.size <= largestRecent);
-        for (const olderCandidate of olderCandidates) {
-          const olderSignature = claudeChainSignature(olderCandidate);
-          if (!olderSignature.chainKey) continue;
-          for (const recent of processedCandidates) {
-            if (
-              recent.signature.chainKey !== olderSignature.chainKey
-              || !isClaudeContinuationPrefix(olderCandidate, olderSignature, recent.candidate)
-            ) continue;
-            addClaudeLineage(records[recent.recordIndex]!, [olderCandidate.id, ...olderSignature.ancestorIds]);
+    const records: ExternalSessionDiscoveryRecord[] = [];
+    // Continuation chains cross project directories — a session moved with `/cd`
+    // lands in another slug — so chains are tracked globally, not per project dir.
+    const chainIndex = new Map<string, ClaudeChain>();
+    const processedCandidates: Array<{
+      candidate: ClaudeSessionCandidate;
+      signature: ClaudeChainSignature;
+      recordIndex: number;
+    }> = [];
+    const updatedSince = lookupId ? null : args.updatedSinceMs ?? null;
+    const orderedCandidates = [...newestById.values()];
+    const wantSdk: boolean | null = args.recovery
+      ? true
+      : args.includeAdeOwned ? null : false;
+
+    for (let candidateIndex = 0; candidateIndex < orderedCandidates.length; candidateIndex += 1) {
+      const candidate = orderedCandidates[candidateIndex]!;
+      const y = yielder.maybeYield();
+      if (y) await y;
+
+      // Newest first, so the first file older than the hint ends the list.
+      if (updatedSince != null && candidate.mtimeMs < updatedSince) {
+        if (processedCandidates.length) {
+          const largestRecent = Math.max(...processedCandidates.map((entry) => entry.candidate.size));
+          const olderCandidates = orderedCandidates
+            .slice(candidateIndex, candidateIndex + CLAUDE_OLDER_ANCESTOR_SCAN_LIMIT)
+            .filter((older) => older.size <= largestRecent);
+          for (const olderCandidate of olderCandidates) {
+            const oy = yielder.maybeYield();
+            if (oy) await oy;
+            const olderSignature = claudeChainSignatureFromDisk(olderCandidate);
+            if (!olderSignature.chainKey) continue;
+            for (const recent of processedCandidates) {
+              if (
+                recent.signature.chainKey !== olderSignature.chainKey
+                || !isClaudeContinuationPrefix(olderCandidate, olderSignature, recent.candidate)
+              ) continue;
+              addClaudeLineage(records[recent.recordIndex]!, [olderCandidate.id, ...olderSignature.ancestorIds]);
+            }
           }
         }
+        break;
       }
-      break;
-    }
-    // A recovery can go through a project's whole store.
-    if (args.recovery && candidateIndex % 16 === 15) await new Promise<void>((resolve) => setImmediate(resolve));
-    const scan = claudeScanRecords(candidate.filePath);
-    const jsonl = scan.combined;
-    // A recovery wants exactly the rows the normal list hides.
-    if (args.recovery ? !isClaudeSdkOriginTranscript(scan.prefix) : !args.includeAdeOwned && isClaudeSdkOriginTranscript(scan.prefix)) continue;
-    const cwd = claudeSessionCwd(jsonl, path.basename(path.dirname(candidate.filePath)));
-    let createdAt: number | null = null;
-    for (const item of jsonl) {
-      const record = asRecord(item);
-      if (!record) continue;
-      createdAt = createdAt ?? asEpochMs(record.timestamp);
-      if (createdAt) break;
-    }
-    if (!cwdIsInScope(cwd, args.scopeRoots)) continue;
-    const firstUserText = firstUserTextFromRecords(scan.prefix);
-    const record = recordWithFile({
-      provider: "claude",
-      id: candidate.id,
-      cwd,
-      title: explicitClaudeTitleFromRecords(jsonl),
-      preview: firstUserText,
-      messages: recentExternalSessionMessagesFromRecords(scan.suffix),
-      createdAt,
-      messageCount: args.recovery?.isHeld?.(candidate.id) ? null : countJsonlUserMessagesCheap(candidate.filePath, "claude"),
-      filePath: candidate.filePath,
-      sourceMtimeMs: candidate.mtimeMs,
-    });
-    record.sizeBytes = candidate.size;
-    // The home the transcript was found in, so an import launches the resume
-    // under the same account instead of the provider's default one.
-    record.configHome = candidate.configHome;
-    if (args.recovery) record.recoveryOrigin = { startedBy: "sdk", parentSessionId: null };
-    // The model of the newest assistant turn, so a continue keeps it instead
-    // of switching the session to ADE's default Claude model.
-    const lastModel = latestClaudeModel(scan.suffix) ?? latestClaudeModel(scan.prefix);
-    if (lastModel) record.launch = { model: lastModel };
 
-    // An exact lookup already names the session the caller wants; it must resolve
-    // even when that session is an ancestor of a newer continuation.
-    const signature = lookupId ? null : claudeChainSignature(candidate);
-    const chain = signature
-      ? claimClaudeChain(chainIndex, claudeChainKeys(candidate, signature))
-      : null;
-    if (chain && signature) {
-      const listedLeaf = chain.members.find(
-        (member) => isClaudeContinuationPrefix(candidate, signature, member.candidate),
-      );
-      if (listedLeaf) {
-        addClaudeLineage(records[listedLeaf.recordIndex]!, [candidate.id, ...signature.ancestorIds]);
-        continue;
-      }
-      const listedAncestor = chain.members.find(
-        (member) => isClaudeContinuationPrefix(member.candidate, member.signature, candidate),
-      );
-      if (listedAncestor) {
-        const superseded = records[listedAncestor.recordIndex]!;
-        addClaudeLineage(record, [
-          ...(superseded.lineageIds ?? []),
-          superseded.id,
-          ...signature.ancestorIds,
-        ]);
-        records[listedAncestor.recordIndex] = record;
-        listedAncestor.candidate = candidate;
-        listedAncestor.signature = signature;
-        const processed = processedCandidates.find((entry) => entry.recordIndex === listedAncestor.recordIndex);
-        if (processed) {
-          processed.candidate = candidate;
-          processed.signature = signature;
+      const inspected = inspectClaudeCandidate(candidate, wantSdk, args.scanStats);
+      if (!inspected?.details) continue;
+      const details = inspected.details;
+      if (!cwdIsInScope(details.cwd, args.scopeRoots)) continue;
+
+      const record = recordWithFile({
+        provider: "claude",
+        id: candidate.id,
+        cwd: details.cwd,
+        title: details.title,
+        preview: details.preview,
+        messages: details.messages,
+        createdAt: details.createdAt,
+        messageCount: args.recovery?.isHeld?.(candidate.id) ? null : details.messageCount,
+        launch: details.launch,
+        filePath: candidate.filePath,
+        sourceMtimeMs: candidate.mtimeMs,
+      });
+      record.sizeBytes = candidate.size;
+      // The home the transcript was found in, so an import launches the resume
+      // under the same account instead of the provider's default one.
+      record.configHome = candidate.configHome;
+      if (args.recovery) record.recoveryOrigin = { startedBy: "sdk", parentSessionId: null };
+
+      // An exact lookup already names the session the caller wants; it must resolve
+      // even when that session is an ancestor of a newer continuation.
+      const signature = lookupId ? null : details.signature;
+      const chain = signature
+        ? claimClaudeChain(chainIndex, claudeChainKeys(candidate, signature))
+        : null;
+      if (chain && signature) {
+        const listedLeaf = chain.members.find(
+          (member) => isClaudeContinuationPrefix(candidate, signature, member.candidate),
+        );
+        if (listedLeaf) {
+          addClaudeLineage(records[listedLeaf.recordIndex]!, [candidate.id, ...signature.ancestorIds]);
+          continue;
         }
-        continue;
+        const listedAncestor = chain.members.find(
+          (member) => isClaudeContinuationPrefix(member.candidate, member.signature, candidate),
+        );
+        if (listedAncestor) {
+          const superseded = records[listedAncestor.recordIndex]!;
+          addClaudeLineage(record, [
+            ...(superseded.lineageIds ?? []),
+            superseded.id,
+            ...signature.ancestorIds,
+          ]);
+          records[listedAncestor.recordIndex] = record;
+          listedAncestor.candidate = candidate;
+          listedAncestor.signature = signature;
+          const processed = processedCandidates.find((entry) => entry.recordIndex === listedAncestor.recordIndex);
+          if (processed) {
+            processed.candidate = candidate;
+            processed.signature = signature;
+          }
+          continue;
+        }
+        // Diverging members are real forks. Both stay listed.
       }
-      // Diverging members are real forks. Both stay listed.
+
+      if (signature) addClaudeLineage(record, signature.ancestorIds);
+      records.push(record);
+      if (signature) {
+        const recordIndex = records.length - 1;
+        processedCandidates.push({ candidate, signature, recordIndex });
+        if (chain) chain.members.push({ candidate, signature, recordIndex });
+      }
+      if (records.length >= limit) break;
     }
 
-    if (signature) addClaudeLineage(record, signature.ancestorIds);
-    records.push(record);
-    if (signature) {
-      const recordIndex = records.length - 1;
-      processedCandidates.push({ candidate, signature, recordIndex });
-      if (chain) chain.members.push({ candidate, signature, recordIndex });
-    }
-    if (records.length >= limit) break;
+    return sortDiscoveryRecords(records, limit);
+  } finally {
+    yielder.finish();
   }
-
-  return sortDiscoveryRecords(records, limit);
 }

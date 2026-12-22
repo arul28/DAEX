@@ -3,17 +3,16 @@ import type { ExternalSessionProvider } from "../../../shared/types/externalSess
 import {
   asRecord,
   countExternalSessionUserMessages,
+  createBatchYielder,
   firstUserTextFromRecords,
+  readBoundedJsonlFile,
   readFilePrefix,
-  readJsonlRecords,
-  readJsonlRecordsFromSuffix,
   recentExternalSessionMessagesFromRecords,
   recordWithFile,
   safeParseJson,
   sortDiscoveryRecords,
   type ExternalSessionDiscoveryRecord,
-  EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER,
-  JSONL_SCAN_BYTE_LIMIT,
+  type ExternalSessionDiscoveryStats,
 } from "./discoveryUtils";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -43,42 +42,35 @@ export function neutralRecord(
   return { type: role, timestamp: timestamp ?? null, message: { role, content: text } };
 }
 
-/**
- * Files at or under this size are read whole, so the prompt count is exact.
- * Larger files get a bounded head and tail, and a null count — the same
- * contract as `countJsonlUserMessagesCheap` in the other discoverers.
- */
-const WHOLE_FILE_MAX_BYTES = 768 * 1024;
-const HEAD_MAX_LINES = 20_000;
+const ACP_HEAD_BYTES = 64 * 1024;
+const ACP_TAIL_BYTES = 64 * 1024;
 
 export type JsonlWindow = {
   head: Record<string, unknown>[];
   tail: Record<string, unknown>[];
-  /** Every record, when the file was small enough to read whole. */
+  /** Every record, when head+tail covered the whole file. */
   all: Record<string, unknown>[] | null;
 };
 
-function parseJsonlText(text: string): Record<string, unknown>[] {
-  return text
-    .split(/\r?\n/u)
-    .filter((line) => line.trim().length > 0)
-    .map((line) => asRecord(safeParseJson(line)))
-    .filter((record): record is Record<string, unknown> => record != null);
-}
-
-/** A bounded read of a JSONL history: whole when small, head + tail when not. */
-export function readJsonlWindow(filePath: string, size: number): JsonlWindow {
-  if (size <= WHOLE_FILE_MAX_BYTES) {
-    const text = size > 0 ? readFilePrefix(filePath, size) : "";
-    const all = text ? parseJsonlText(text) : [];
-    return { head: all, tail: all, all };
-  }
+/** A bounded read of a JSONL history: whole when head+tail cover it, else head + tail. */
+export function readJsonlWindow(
+  filePath: string,
+  size: number,
+  headBytes = ACP_HEAD_BYTES,
+  tailBytes = ACP_TAIL_BYTES,
+): JsonlWindow {
+  const bounded = readBoundedJsonlFile(filePath, size, headBytes, tailBytes);
+  if (!bounded) return { head: [], tail: [], all: null };
   const toRecords = (rows: unknown[]) => rows
     .map(asRecord)
     .filter((record): record is Record<string, unknown> => record != null);
+  if (bounded.all) {
+    const all = toRecords(bounded.all);
+    return { head: all, tail: all, all };
+  }
   return {
-    head: toRecords(readJsonlRecords(filePath, HEAD_MAX_LINES)),
-    tail: toRecords(readJsonlRecordsFromSuffix(filePath, JSONL_SCAN_BYTE_LIMIT)),
+    head: toRecords(bounded.head),
+    tail: toRecords(bounded.tail),
     all: null,
   };
 }
@@ -146,35 +138,36 @@ export function acpDiscoveryRecord(
 /**
  * Read candidates newest-first until `limit` sessions survive.
  *
- * These stores are dominated by sessions the importer drops — ADE's own ACP
- * chats, subagents, sessions opened and closed without a prompt — so a fixed
- * `limit × 2` read budget could be spent entirely on rejects. Reading stops as
- * soon as enough rows exist, and never opens more than the hard cap. An exact
- * lookup reads every candidate: the session asked for may be older than any
- * recent-session budget.
+ * Filters run before capping: these stores can have hundreds of rejects
+ * (ADE's own chats, subagents, headless/empty runs, out-of-scope folders)
+ * ahead of real sessions, so cutting before filtering hides real work.
+ * Yields cooperatively so large stores never block the event loop.
  */
-export function collectNewestSessions<T extends { mtimeMs: number }>(args: {
+export async function collectNewestSessions<T extends { mtimeMs: number }>(args: {
   candidates: T[];
   limit: number;
   lookupId: string | null;
-  read: (candidate: T) => ExternalSessionDiscoveryRecord | null;
-}): ExternalSessionDiscoveryRecord[] {
+  read: (candidate: T) => ExternalSessionDiscoveryRecord | null | Promise<ExternalSessionDiscoveryRecord | null>;
+  scanStats?: ExternalSessionDiscoveryStats | null;
+}): Promise<ExternalSessionDiscoveryRecord[]> {
   const ordered = args.candidates.slice().sort((left, right) => right.mtimeMs - left.mtimeMs);
-  const readCap = args.lookupId
-    ? ordered.length
-    : Math.max(args.limit * EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER, ACP_MIN_READ_CAP);
   const recordsById = new Map<string, ExternalSessionDiscoveryRecord>();
-  for (const candidate of ordered.slice(0, readCap)) {
-    const record = args.read(candidate);
-    if (!record || recordsById.has(record.id)) continue;
-    if (args.lookupId && record.id !== args.lookupId) continue;
-    recordsById.set(record.id, record);
-    if (!args.lookupId && recordsById.size >= args.limit) break;
+  const yielder = createBatchYielder(args.scanStats);
+  try {
+    for (const candidate of ordered) {
+      const y = yielder.maybeYield();
+      if (y) await y;
+      const record = await args.read(candidate);
+      if (!record || recordsById.has(record.id)) continue;
+      if (args.lookupId && record.id !== args.lookupId) continue;
+      recordsById.set(record.id, record);
+      if (!args.lookupId && recordsById.size >= args.limit) break;
+    }
+  } finally {
+    yielder.finish();
   }
   return sortDiscoveryRecords(Array.from(recordsById.values()), args.limit);
 }
-
-const ACP_MIN_READ_CAP = 200;
 
 /** Rejects ids that would escape the directory they are joined onto. */
 export function safeLookupId(sessionId: string | null | undefined): string | null | false {

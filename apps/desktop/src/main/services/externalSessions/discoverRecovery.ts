@@ -14,7 +14,7 @@ import {
   asString,
   claudeProjectSlugForCwd,
   cleanSessionTitle,
-  countJsonlUserMessagesCheap,
+  countExternalSessionUserMessages,
   cwdIsInScope,
   firstUserTextFromRecords,
   normalizeExternalSessionLimit,
@@ -107,7 +107,7 @@ function discoverClaudeChildren(
   for (const candidate of sortFileCandidatesByMtime(candidates, candidates.length)) {
     if (records.size >= limit) break;
     if (records.has(candidate.agentId)) continue;
-    const scan = claudeScanRecords(candidate.filePath);
+    const scan = claudeScanRecords(candidate.filePath, candidate.size);
     const rows = scan.combined.map(asRecord).filter((row) => row != null);
     const sessionIds = new Set(rows.map((row) => asString(row.sessionId)).filter(Boolean));
     if (sessionIds.size !== 1 || !sessionIds.has(parentSessionId)) continue;
@@ -123,7 +123,7 @@ function discoverClaudeChildren(
       preview: firstUserTextFromRecords(scan.prefix),
       messages: recentExternalSessionMessagesFromRecords(scan.suffix),
       createdAt: rows.map((row) => asEpochMs(row.timestamp)).find((at) => at != null) ?? null,
-      messageCount: countJsonlUserMessagesCheap(candidate.filePath, "claude"),
+      messageCount: scan.all ? countExternalSessionUserMessages(scan.all, "claude") : null,
       launch: model ? { model } : null,
       filePath: candidate.filePath,
       sourceMtimeMs: candidate.mtimeMs,

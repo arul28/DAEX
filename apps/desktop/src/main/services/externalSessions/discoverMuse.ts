@@ -4,6 +4,7 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
+  createFileRecordCache,
   cwdIsInScope,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
@@ -300,43 +301,86 @@ export function findMuseSessionForCwd(args: {
   return best ? { id: best.candidate.id, logPath: best.candidate.logPath } : null;
 }
 
-function museRecordFromCandidate(
+type CachedMuseSession = {
+  skip: boolean;
+  isAdeClient: boolean;
+  cwd: string | null;
+  title: string | null;
+  preview: string | null;
+  messages: ReturnType<typeof summarizeNeutralRecords>["messages"];
+  updatedAt: number | null;
+  messageCount: number | null;
+};
+
+const museSessionCache = createFileRecordCache<CachedMuseSession>(2_000);
+
+function readMuseSessionCached(
   candidate: MuseSessionCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned = false,
-): ExternalSessionDiscoveryRecord | null {
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): CachedMuseSession {
+  const hit = museSessionCache.get(candidate.logPath, candidate.size, candidate.mtimeMs);
+  if (hit) return hit;
+
+  if (scanStats) scanStats.filesRead += 1;
   const window = readJsonlWindow(candidate.logPath, candidate.size);
   const headRecords = flattenMuseRecords(window.head);
   const allRecords = window.all ? flattenMuseRecords(window.all) : null;
   const header = headerFromRecords(allRecords ?? headRecords);
-  // ADE's own Muse chats are listed as chats already; importing one would
-  // fork ownership of a session the chat runtime is driving.
-  if (header.clientInfoName === "ade" && !includeAdeOwned) return null;
+  const isAdeClient = header.clientInfoName === "ade";
   const cwd = normalizeProviderCwd(header.workspaceRoot);
-  if (!cwdIsInScope(cwd, scopeRoots)) return null;
 
   const head = compact(headRecords.map(neutralMuseRecord));
   const tailRecords = flattenMuseRecords(window.tail);
-  // A tracked ADE terminal opens with ADE's guidance block; the shared text
-  // cleaner reduces it to the user's own prompt, as it does for Codex.
   const summary = summarizeNeutralRecords("muse", {
     head,
     tail: compact(tailRecords.map(neutralMuseRecord)),
     all: allRecords ? compact(allRecords.map(neutralMuseRecord)) : null,
   });
-  if (!summary.hasPrompt) return null;
+  if (!summary.hasPrompt) {
+    const entry: CachedMuseSession = {
+      skip: true, isAdeClient, cwd, title: null, preview: null,
+      messages: [], updatedAt: null, messageCount: null,
+    };
+    museSessionCache.set(candidate.logPath, candidate.size, candidate.mtimeMs, entry);
+    return entry;
+  }
 
   const tailTimes = compact(tailRecords.map(museRecordTimeMs));
-  return acpDiscoveryRecord({
-    provider: "muse",
-    id: candidate.id,
+  const entry: CachedMuseSession = {
+    skip: false,
+    isAdeClient,
     cwd,
     title: cleanSessionTitle(header.name),
     preview: summary.preview,
     messages: summary.messages,
-    createdAt: candidate.createdAtMs,
     updatedAt: Math.max(candidate.mtimeMs, tailTimes.length ? Math.max(...tailTimes) : 0) || null,
     messageCount: summary.messageCount,
+  };
+  museSessionCache.set(candidate.logPath, candidate.size, candidate.mtimeMs, entry);
+  return entry;
+}
+
+function museRecordFromCandidate(
+  candidate: MuseSessionCandidate,
+  scopeRoots: readonly string[] | null | undefined,
+  includeAdeOwned: boolean,
+  scanStats: ExternalSessionDiscoveryArgs["scanStats"],
+): ExternalSessionDiscoveryRecord | null {
+  const parsed = readMuseSessionCached(candidate, scanStats);
+  if (parsed.skip) return null;
+  if (parsed.isAdeClient && !includeAdeOwned) return null;
+  if (!cwdIsInScope(parsed.cwd, scopeRoots)) return null;
+
+  return acpDiscoveryRecord({
+    provider: "muse",
+    id: candidate.id,
+    cwd: parsed.cwd,
+    title: parsed.title,
+    preview: parsed.preview,
+    messages: parsed.messages,
+    createdAt: candidate.createdAtMs,
+    updatedAt: parsed.updatedAt,
+    messageCount: parsed.messageCount,
     launch: null,
     filePath: candidate.logPath,
     sourceMtimeMs: candidate.mtimeMs,
@@ -356,6 +400,7 @@ export async function discoverMuseSessions(
     candidates: listMuseSessionCandidates(root, lookupId ? lookupId.toLowerCase() : null),
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId: lookupId ? lookupId.toLowerCase() : null,
-    read: (candidate) => museRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true),
+    scanStats: args.scanStats,
+    read: (candidate) => museRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true, args.scanStats),
   });
 }
