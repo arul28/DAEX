@@ -494,19 +494,26 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
   };
 
   /**
-   * Finds `found` again after the screen moved. The caller's own query comes
-   * first: rows of one list often share a ref (one identifier for all of them),
-   * so the ref alone can answer with another row. The ref decides only when
-   * the query now selects something else.
+   * Finds `found` again after the screen moved. Neither the query nor the ref
+   * names it alone: rows of one list often share a ref (one identifier for all
+   * of them), and an index counts from another row once the first ones scroll
+   * away. So the ref and the label must both agree. An element whose words
+   * changed in place still counts when it is the query's only match; anything
+   * else is not found, rather than another row.
    */
   const findAgain = async (
     args: IosSimulatorFindElementArgs,
     found: IosSimulatorElementMatch,
   ): ReturnType<typeof findMatch> => {
     const next = await findMatch(args, { labelPrefix: true });
-    if (!next.match || !found.ref || found.ref.startsWith("pos:") || next.match.ref === found.ref) return next;
-    const byRef = await findMatch({ ...args, query: { ref: found.ref } });
-    return byRef.match ? byRef : next;
+    const sameLabel = next.match?.element.label === found.element.label;
+    if (next.match && sameLabel && next.match.ref === found.ref) return next;
+    if (found.ref && !found.ref.startsWith("pos:")) {
+      const byRef = await findMatch({ ...args, query: { ref: found.ref, label: found.element.label } });
+      if (byRef.match?.matchCount === 1) return byRef;
+    }
+    if (!next.match || sameLabel || next.match.matchCount === 1) return next;
+    return { ...next, match: null, choice: null };
   };
 
   /**
@@ -1455,11 +1462,11 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         effect: unsentEffect(scrolledClear || scrolledSteps > 0),
       });
       if (holdMs === null && deps.readElementAt) {
-        // Two matches with one ref (the third "Delete" of a list) can change
+        // Two matches with one ref and label (the third "Delete" of a list) can change
         // places in a scroll, so a covered one is refused where it is.
-        const foundRef = match.ref;
+        const found = match;
         const hasTwin = matchElements(snapshot.elements, args.query, { labelPrefix: true })
-          .matches.filter((element) => buildElementRef(element) === foundRef).length > 1;
+          .matches.filter((element) => element.label === found.element.label && buildElementRef(element) === found.ref).length > 1;
         let nudges = 0;
         let readTwice = false;
         let stuck = false;

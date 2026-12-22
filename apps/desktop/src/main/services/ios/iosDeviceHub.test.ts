@@ -1145,7 +1145,7 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     const at = (y: number, height: number) => ({ x: 16, y, width: 358, height });
     const row = makeElement({ id: "accessibility:0.4", role: "Button", label: "Item 5", frame: { x: 0, y: 380, width: 390, height: 80 } });
     const pinned = makeElement({ id: "accessibility:0.9", role: "Button", label: "Continue", frame: at(396, 50) });
-    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean, { answers = Infinity, others = [] as IosScreenElement[], index = 0 } = {}) => {
+    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean, { answers = Infinity, others = [] as IosScreenElement[], othersLeave = false, index = 0 } = {}) => {
       let reads = 0;
       let offset = 0;
       let scrolled = 0;
@@ -1157,7 +1157,7 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
         openSimulatorApp: () => {},
         resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
         resolveControlDeviceUdid: async () => UDID,
-        getScreenSnapshot: async () => makeSnapshot([...others, now(), over]),
+        getScreenSnapshot: async () => makeSnapshot([...(othersLeave && scrolled ? [] : others), now(), over]),
         screenshot: async () => SCREENSHOT,
         tap: async ({ y }) => { tapped.push(y); return { ok: true }; },
         longPress: async () => ({ ok: true }),
@@ -1191,8 +1191,11 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
       const shared = { ...row, identifier: "item-row" };
       const first = makeElement({ ...shared, id: "accessibility:0.1", label: "Item 1", frame: { ...row.frame, y: 100 } });
       expect((await run(shared, pinned, true, { others: [first] })).tapped).toEqual(cleared.tapped);
+      // The row above leaves the list in the scroll, so the index no longer counts to the target.
+      const above = { ...row, id: "accessibility:0.2", value: "sold", frame: { ...row.frame, y: 200 } };
+      expect((await run(row, pinned, true, { index: 1, others: [above], othersLeave: true })).tapped).toEqual(cleared.tapped);
       // Two of the same: after a scroll nothing tells them apart, so none is tapped.
-      expect(await run(row, pinned, true, { index: 1, others: [{ ...row, id: "accessibility:0.2", frame: { ...row.frame, y: 200 } }] }))
+      expect(await run(row, pinned, true, { index: 1, others: [{ ...above, value: row.value }] }))
         .toMatchObject({ ok: false, tapped: [], scrolled: 0 });
       // The second look gets no answer: the cover it just saw still counts.
       expect(await run(row, pinned, false, { answers: 1 })).toMatchObject({ ok: false, tapped: [] });
