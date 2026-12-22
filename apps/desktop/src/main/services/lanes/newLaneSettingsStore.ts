@@ -38,7 +38,7 @@ import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 import type { Logger } from "../logging/logger";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { createLaneTemplateSecrets, type LaneTemplateSecrets } from "./laneTemplateSecrets";
-import { readGitOriginUrl, readGitOriginUrlAsync } from "../projects/recentProjectSummary";
+import { readGitOriginUrlAsync, readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { pathKey } from "../shared/pathCompare";
 import { createFileVersionTracker, writeFileAtomic } from "../state/durableFile";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -96,7 +96,7 @@ export function createFileNewLaneAccountStore(filePath: string): NewLaneAccountS
       const next = { ...readAll(), [`${scope}|${key}`]: value };
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       const serialized = JSON.stringify(next, null, 2);
-      writeFileAtomic(filePath, serialized);
+      writeFileAtomic(filePath, serialized, { renameOnly: true });
       version.wrote(serialized);
       cached = next;
       return true;
@@ -704,14 +704,14 @@ function rememberSharedProjectOrigin(key: string, value: string | null, at: numb
 function refreshSharedProjectOriginAsync(projectRoot: string, key: string): Promise<void> {
   const existing = sharedProjectOriginRefreshes.get(key);
   if (existing) return existing;
-  const promise = readGitOriginUrlAsync(projectRoot)
+  const promise = readGitOriginUrlAsync(projectRoot, { throwOnTransient: true })
     .then((raw) => {
       rememberSharedProjectOrigin(key, canonicalGitOriginUrl(raw), Date.now());
     })
     .catch(() => {
-      // Keep the prior cached answer on transient failure; next stale read retries.
+      // Keep the prior cached answer on transient failure; back off retries for the TTL window.
       const current = sharedProjectOriginCache.get(key);
-      if (current) current.at = Date.now();
+      if (current && current.at > 0) current.at = Date.now();
     })
     .finally(() => {
       if (sharedProjectOriginRefreshes.get(key) === promise) {
@@ -729,7 +729,11 @@ function refreshSharedProjectOriginAsync(projectRoot: string, key: string): Prom
  *
  * When `readOriginUrl` is omitted (the Brain default), readers for the same
  * project share one stale-while-revalidate cache backed by `readGitOriginUrlAsync`
- * (never `spawnSync("git")`) and pre-warm it immediately on construction.
+ * and pre-warm it immediately on construction. If a synchronous call still
+ * arrives before the first async warm finishes, it resolves once via
+ * `readGitOriginUrlFromConfigOrGit` so repositories using `[include]` /
+ * `[includeIf]` / global remotes never read or write the wrong scope; every
+ * subsequent 60 s refresh stays strictly off the event loop.
  */
 export function createCachedProjectOriginReader(
   projectRoot: string,
@@ -761,12 +765,9 @@ export function createCachedProjectOriginReader(
       }
       return cached.value;
     }
-    // Cold miss before the initial async warm finishes: read only `.git/config`
-    // (never spawn `git` synchronously) while the off-thread refresh settles.
-    const seeded = readGitOriginUrl(projectRoot);
-    rememberSharedProjectOrigin(key, seeded, 0);
-    void refreshSharedProjectOriginAsync(projectRoot, key);
-    return seeded;
+    const resolved = canonicalGitOriginUrl(readGitOriginUrlFromConfigOrGit(projectRoot));
+    rememberSharedProjectOrigin(key, resolved, now);
+    return resolved;
   };
 }
 

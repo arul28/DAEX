@@ -355,8 +355,12 @@ export function startBrainHeartbeat(args: {
       writeInFlight = null;
       if (stopped) {
         // If `stop()` ran while a rename was already in the kernel, clean up
-        // so shutdown never leaves a stale heartbeat file behind.
-        await fs.promises.unlink(brainHeartbeatPath(args.runtimeDir)).catch(() => {});
+        // ONLY if the on-disk record still belongs to this instance so a
+        // replacement brain's freshly written heartbeat is never removed.
+        const onDisk = readBrainHeartbeat(args.runtimeDir);
+        if (onDisk && onDisk.pid === pid && onDisk.startedAt === startedAt) {
+          await fs.promises.unlink(brainHeartbeatPath(args.runtimeDir)).catch(() => {});
+        }
       }
     }
   };

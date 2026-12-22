@@ -1,7 +1,10 @@
 import type { DevToolStatus, DevToolsCheckResult } from "../../../shared/types/devTools";
 import type { Logger } from "../logging/logger";
 import { firstLine, spawnAsync, whichCommand } from "../shared/utils";
-import { resolveExecutableFromKnownLocationsAsync } from "../ai/cliExecutableResolver";
+import {
+  invalidateExecutableLookupCache,
+  resolveExecutableFromKnownLocationsAsync,
+} from "../ai/cliExecutableResolver";
 
 type ToolSpec = {
   id: "git";
@@ -53,6 +56,7 @@ export function createDevToolsService({ logger }: { logger: Logger }) {
       if (!force && cachedResult && now - cacheTimestamp < CACHE_TTL_MS) {
         return cachedResult;
       }
+      if (force) invalidateExecutableLookupCache();
 
       const tools = await Promise.all(TOOL_SPECS.map(detectOneTool));
 

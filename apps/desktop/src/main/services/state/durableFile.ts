@@ -298,7 +298,12 @@ async function renameRetryingOnWindowsAsync(
       if (process.platform !== "win32" || !code || !WINDOWS_TRANSIENT_RENAME_CODES.has(code)
         || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
       const waitMs = WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!;
-      if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+      if (waitMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, waitMs);
+          timer.unref?.();
+        });
+      }
     }
   }
 }

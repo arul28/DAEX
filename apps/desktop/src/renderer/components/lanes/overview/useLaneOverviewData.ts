@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { captureError } from "../../../../shared/sentry/capture";
 import type {
   AgentChatSessionSummary,
   GitCommitSummary,
@@ -689,14 +690,14 @@ export function useLanePrDetail(
         rememberPrDetail(key, { ...detail, token, at: Date.now() });
         if (!cancelled) setState({ key, detail, loaded: true });
       })
-      .catch(() => {
-        // Keep the last known PR detail if a transport/host call throws before settling.
+      .catch((error) => {
+        captureError(error, { fingerprint: ["lanes", "pr-detail-read"] });
       });
     return () => {
       cancelled = true;
     };
     // `readerPinKey` re-reads a GitHub-only PR once a reader copy is online.
-  }, [active, key, token, readerPinKey, readEpoch]);
+  }, [active, key, token, readPinKey, readerPinKey, readEpoch]);
 
   if (state.key !== key) {
     const cached = key ? prDetailCache.get(key) ?? null : null;

@@ -28,7 +28,6 @@ import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome, openCodeDataDirs } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { asRecord, finiteNumberOrNull, sha256Hex, toOptionalString } from "../shared/utils";
-import { resolveExecutableFromKnownLocationsAsync } from "../ai/cliExecutableResolver";
 import { runGhAuthTokenCommand } from "../github/ghCliAuth";
 import {
   parseCopilotIdentity,
@@ -1359,9 +1358,7 @@ async function spawnGhAuthToken(): Promise<{ token: string | null; expiresAtMs: 
   // lock wait ensures `gh` v2.108+ is never SIGKILL'd mid-refresh.
   // Always github.com: without --hostname, gh picks GH_HOST, so a person
   // signed in to a GitHub Enterprise host would hand ADE that host's token.
-  const resolved = await resolveExecutableFromKnownLocationsAsync("gh");
   const outcome = await runGhAuthTokenCommand({
-    resolvedPath: resolved?.path ?? null,
     maxBuffer: 64 * 1024,
   });
   if (!outcome.token) return { token: null, expiresAtMs: null };

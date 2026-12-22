@@ -81,7 +81,7 @@ export function isFetchTransportFailure(error: unknown): boolean {
 
 export type RemoteUpdateTransportFailureKind = "transient_network" | "tls_verification";
 
-const REMOTE_TLS_VERIFICATION_CODES = new Set([
+const REMOTE_TLS_VERIFICATION_CODE_LIST = [
   "ERR_TLS_CERT_ALTNAME_INVALID",
   "DEPTH_ZERO_SELF_SIGNED_CERT",
   "SELF_SIGNED_CERT_IN_CHAIN",
@@ -91,12 +91,22 @@ const REMOTE_TLS_VERIFICATION_CODES = new Set([
   "UNABLE_TO_GET_ISSUER_CERT",
   "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
   "ERR_TLS_CERT_SIGNATURE_ALGORITHM_UNSUPPORTED",
-]);
+] as const;
 
-const REMOTE_TLS_VERIFICATION_MESSAGE =
-  /\b(?:ERR_TLS_CERT_ALTNAME_INVALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|ERR_CERT_COMMON_NAME_INVALID|ERR_CERT_AUTHORITY_INVALID|ERR_CERT_DATE_INVALID)\b|Hostname\/IP does not match certificate's altnames/i;
+const REMOTE_TLS_VERIFICATION_MESSAGE_ONLY_CODES = [
+  "ERR_CERT_COMMON_NAME_INVALID",
+  "ERR_CERT_AUTHORITY_INVALID",
+  "ERR_CERT_DATE_INVALID",
+] as const;
 
-const REMOTE_TRANSIENT_NETWORK_CODES = new Set([
+const REMOTE_TLS_VERIFICATION_CODES = new Set<string>(REMOTE_TLS_VERIFICATION_CODE_LIST);
+
+const REMOTE_TLS_VERIFICATION_MESSAGE = new RegExp(
+  `\\b(?:${[...REMOTE_TLS_VERIFICATION_CODE_LIST, ...REMOTE_TLS_VERIFICATION_MESSAGE_ONLY_CODES].join("|")})\\b|Hostname\\/IP does not match certificate's altnames`,
+  "i",
+);
+
+const REMOTE_TRANSIENT_NETWORK_CODE_LIST = [
   "ECONNRESET",
   "ETIMEDOUT",
   "ENOTFOUND",
@@ -124,10 +134,26 @@ const REMOTE_TRANSIENT_NETWORK_CODES = new Set([
   "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
   "ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR",
   "ERR_SSL_EOF_IN_VIOLATION_OF_PROTOCOL",
-]);
+] as const;
 
-const REMOTE_TRANSIENT_NETWORK_MESSAGE =
-  /\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EPIPE|ECONNABORTED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_NETWORK_IO_SUSPENDED|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_ADDRESS_UNREACHABLE|ERR_SOCKET_NOT_CONNECTED|ERR_CONNECTION_ABORTED|ERR_SSL_PROTOCOL_ERROR|ERR_SSL_VERSION_OR_CIPHER_MISMATCH|ERR_SSL_HANDSHAKE_NOT_COMPLETED|ERR_SSL_CLOSED_WITHOUT_NOTICE|ERR_SSL_WRONG_VERSION_NUMBER|ERR_SSL_UNEXPECTED_EOF_WHILE_READING|ERR_SSL_BAD_RECORD_MAC|ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC|ERR_SSL_PACKET_LENGTH_TOO_LONG|ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE|ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR|ERR_SSL_EOF_IN_VIOLATION_OF_PROTOCOL)\b/;
+const REMOTE_TRANSIENT_NETWORK_MESSAGE_ONLY_CODES = [
+  "ERR_NETWORK_CHANGED",
+  "ERR_CONNECTION_RESET",
+  "ERR_TIMED_OUT",
+  "ERR_CONNECTION_CLOSED",
+  "ERR_CONNECTION_REFUSED",
+  "ERR_NAME_NOT_RESOLVED",
+  "ERR_INTERNET_DISCONNECTED",
+  "ERR_ADDRESS_UNREACHABLE",
+  "ERR_SOCKET_NOT_CONNECTED",
+  "ERR_CONNECTION_ABORTED",
+] as const;
+
+const REMOTE_TRANSIENT_NETWORK_CODES = new Set<string>(REMOTE_TRANSIENT_NETWORK_CODE_LIST);
+
+const REMOTE_TRANSIENT_NETWORK_MESSAGE = new RegExp(
+  `\\b(?:${[...REMOTE_TRANSIENT_NETWORK_CODE_LIST, ...REMOTE_TRANSIENT_NETWORK_MESSAGE_ONLY_CODES].join("|")})\\b`,
+);
 
 /** OpenSSL handshake/transport failure text when the connection drops or speaks non-TLS mid-handshake. */
 const REMOTE_SSL_HANDSHAKE_MESSAGE =
@@ -142,7 +168,7 @@ const REMOTE_REQUEST_TIMEOUT_MESSAGE = /\bRequest timed out\b|^Timed out downloa
 
 const HTTP_ERROR_STATUS_IN_MESSAGE = /\b(?:HTTP\s+[45]\d\d|status(?:\s+code)?\s*[=:]?\s*[45]\d\d)\b/i;
 
-const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|\s|^)(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost\.?|\[::1\]|::1)(?::\d+)?(?:\/|\s|$)|\\\\\.\\pipe\\|\S+\.sock\b/i;
+const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|[\s(\['",]|^)(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:[a-z0-9-]+\.)*localhost\.?|\[::1\]|::1)(?::\d+)?(?=[/\s)\]'":.,;]|$)|\\\\\.\\pipe\\|\S+\.sock\b/i;
 
 function isLoopbackUrl(targetUrl: string | null | undefined): boolean {
   if (!targetUrl || typeof targetUrl !== "string") return false;
@@ -223,8 +249,15 @@ export function classifyRemoteUpdateTransportFailure(
       return null;
     }
 
-    // Never classify JSON/payload parse failures as transport errors even if
-    // the malformed response body happens to quote an error code like ECONNRESET.
+    // Never classify malformed update manifests or JSON/YAML parse failures as
+    // transport errors even if the raw response body quotes "Request timed out"
+    // or an errno like ECONNRESET (e.g. electron-updater `ERR_UPDATER_INVALID_UPDATE_INFO`).
+    if (
+      rawCode === "ERR_UPDATER_INVALID_UPDATE_INFO"
+      || name === "YAMLException"
+    ) {
+      return null;
+    }
     if (next instanceof SyntaxError || name === "SyntaxError") {
       if (record.cause !== undefined) pending.push(record.cause);
       continue;

@@ -3,12 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  findLinkedLaneWorktreeRoot,
-  findLinkedLaneWorktreeRootAsync,
-  isRegisteredLinkedLanePath,
-  isRegisteredLinkedLanePathAsync,
-} from "./projectRoots";
+import { findLinkedLaneWorktreeRoot, isRegisteredLinkedLanePath } from "./projectRoots";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as {
@@ -97,11 +92,10 @@ describe("linked lane project roots", () => {
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
   });
 
-  it("matches sync results asynchronously and invalidates lane ownership when ade.db changes", async () => {
+  it("sees newly registered lanes immediately when ade.db changes within the same tick", () => {
     const fixture = makeLinkedWorktree({ ownDatabase: true, registered: false, absolutePointers: true });
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
-    await expect(isRegisteredLinkedLanePathAsync(fixture.nested)).resolves.toBe(false);
-    await expect(findLinkedLaneWorktreeRootAsync(fixture.nested)).resolves.toBeNull();
+    expect(findLinkedLaneWorktreeRoot(fixture.nested)).toBeNull();
 
     const db = new DatabaseSync(path.join(fixture.parent, ".ade", "ade.db"));
     db.prepare("insert into lanes (worktree_path, attached_root_path, archived_at) values (?, null, null)")
@@ -109,8 +103,7 @@ describe("linked lane project roots", () => {
     db.close();
 
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(true);
-    await expect(isRegisteredLinkedLanePathAsync(fixture.nested)).resolves.toBe(true);
-    await expect(findLinkedLaneWorktreeRootAsync(fixture.nested)).resolves.toEqual({
+    expect(findLinkedLaneWorktreeRoot(fixture.nested)).toEqual({
       projectRoot: fs.realpathSync.native(fixture.parent),
       workspaceRoot: fs.realpathSync.native(fixture.worktree),
     });

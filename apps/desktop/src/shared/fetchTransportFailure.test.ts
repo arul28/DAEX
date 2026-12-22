@@ -63,6 +63,9 @@ describe("classifyRemoteUpdateTransportFailure", () => {
       cause: new Error("connect 127.0.0.1:8443"),
     });
     expect(classifyRemoteUpdateTransportFailure(loopbackTlsCause)).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(new Error("connect ECONNREFUSED (127.0.0.1:8787)"))).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(new Error("connect ECONNREFUSED 0.0.0.0:8787."))).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(new Error("connect ECONNREFUSED app.localhost:8787"))).toBeNull();
 
     const http500 = new Error("HTTP 502 Bad Gateway");
     expect(classifyRemoteUpdateTransportFailure(http500, "https://api.daex.dev/updates/policy")).toBeNull();
@@ -75,5 +78,11 @@ describe("classifyRemoteUpdateTransportFailure", () => {
 
     const jsonError = new SyntaxError('Unexpected token "ECONNRESET" is not valid JSON');
     expect(classifyRemoteUpdateTransportFailure(jsonError, "https://api.daex.dev/updates/policy")).toBeNull();
+
+    const malformedFeed = Object.assign(
+      new Error("Cannot parse update info from latest.yml: Request timed out"),
+      { code: "ERR_UPDATER_INVALID_UPDATE_INFO" },
+    );
+    expect(classifyRemoteUpdateTransportFailure(malformedFeed, "https://github.com/releases/latest")).toBeNull();
   });
 });

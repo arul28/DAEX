@@ -94,7 +94,7 @@ export function createLaneTemplateSecrets(filePath: string): LaneTemplateSecrets
   const writeAll = (next: SecretsByTemplate): void => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const serialized = JSON.stringify(next, null, 2);
-    writeFileAtomic(filePath, serialized, { mode: 0o600 });
+    writeFileAtomic(filePath, serialized, { mode: 0o600, renameOnly: true });
     version.wrote(serialized);
     cached = next;
   };
@@ -131,8 +131,14 @@ export function createLaneTemplateSecrets(filePath: string): LaneTemplateSecrets
         const mine = here[template.id];
         if (mine?.[place] && mine[`replaced:${place}`] === value) return mine[place];
         // Saved by a version that still sent secrets to the account: keep it
-        // here, so it is not lost when a newer version saves the list.
+        // here, so it is not lost when a newer version saves the list. Clone
+        // before the first mutation so a failed write never poisons `cached`.
         if (mine?.[place] !== value) {
+          if (!learned) {
+            here = Object.fromEntries(
+              Object.entries(here).map(([id, entries]) => [id, { ...entries }]),
+            );
+          }
           (here[template.id] ??= {})[place] = value;
           delete here[template.id]![`replaced:${place}`];
           learned = true;

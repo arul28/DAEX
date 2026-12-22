@@ -40,6 +40,25 @@ function statStamp(stat: fs.Stats): string {
   return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
 }
 
+const DB_STAMP_SETTLE_MS = 2_000;
+
+function bigIntStatOrNull(filePath: string): fs.BigIntStats | null {
+  try {
+    return fs.statSync(filePath, { bigint: true, throwIfNoEntry: false }) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function dbFileStamp(stat: fs.BigIntStats): { stamp: string; changedAtMs: number } {
+  const mtimeMs = Number(stat.mtimeNs / 1_000_000n);
+  const ctimeMs = Number(stat.ctimeNs / 1_000_000n);
+  return {
+    stamp: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+    changedAtMs: Math.max(mtimeMs, ctimeMs),
+  };
+}
+
 export function realpathIfExists(value: string): string {
   const resolved = path.resolve(value);
   const key = pathKey(resolved);
@@ -57,36 +76,12 @@ export function realpathIfExists(value: string): string {
   } catch {
     return resolved;
   }
-  rememberRealpath(key, real);
-  return real;
-}
-
-function rememberRealpath(key: string, real: string): void {
   if (realpathMemo.size >= REALPATH_MEMO_LIMIT && !realpathMemo.has(key)) {
     const oldest = realpathMemo.keys().next().value;
     if (oldest !== undefined) realpathMemo.delete(oldest);
   }
   realpathMemo.set(key, { value: real, checkedAt: Date.now(), checking: false });
-}
-
-/** Async counterpart to {@link realpathIfExists}: resolves cold paths off the event loop. */
-export async function realpathIfExistsAsync(value: string): Promise<string> {
-  const resolved = path.resolve(value);
-  const key = pathKey(resolved);
-  const remembered = realpathMemo.get(key);
-  if (remembered) {
-    realpathMemo.delete(key);
-    realpathMemo.set(key, remembered);
-    recheckRealpath(key, resolved, remembered);
-    return remembered.value;
-  }
-  try {
-    const real = await fs.promises.realpath(resolved);
-    rememberRealpath(key, real);
-    return real;
-  } catch {
-    return resolved;
-  }
+  return real;
 }
 
 function recheckRealpath(key: string, resolved: string, entry: RealpathEntry): void {
@@ -116,7 +111,7 @@ export function findAdeManagedWorktreeRoot(startDir: string): ProjectRootResolut
   const segments = resolved.split(path.sep);
   for (let index = segments.length - 2; index >= 0; index -= 1) {
     // Either name: a moved project's `.ade/worktrees/x` resolves to `.daex/worktrees/x`.
-    if (!isAdeDirName(segments[index] ?? "") || segments[index + 1] !== "worktrees") continue;
+    if (!isAdeDirName(segments[index] ?? "") || !nameEquals(segments[index + 1] ?? "", "worktrees")) continue;
     const worktreeName = segments[index + 2];
     if (!worktreeName) continue;
     const projectRoot = segments.slice(0, index).join(path.sep) || path.sep;
@@ -151,6 +146,8 @@ type LinkedWorktreeGitCacheEntry = {
   gitFileStamp: string;
   adminGitdirPath: string | null;
   adminGitdirStamp: string | null;
+  adminCommondirPath: string | null;
+  adminCommondirStamp: string | null;
   value: LinkedWorktreeGitResult | null;
 };
 
@@ -198,7 +195,15 @@ function linkedWorktreeGit(worktreeRoot: string, preStatedGitFile?: fs.Stats): L
         adminStamp = null;
       }
     }
-    if (adminStamp === cached.adminGitdirStamp) {
+    let commondirStamp: string | null = null;
+    if (cached.adminCommondirPath) {
+      try {
+        commondirStamp = statStamp(fs.statSync(cached.adminCommondirPath));
+      } catch {
+        commondirStamp = null;
+      }
+    }
+    if (adminStamp === cached.adminGitdirStamp && commondirStamp === cached.adminCommondirStamp) {
       linkedWorktreeGitCache.delete(key);
       linkedWorktreeGitCache.set(key, cached);
       return cached.value;
@@ -212,10 +217,18 @@ function linkedWorktreeGit(worktreeRoot: string, preStatedGitFile?: fs.Stats): L
     return null;
   }
   if (!adminDir || !nameEquals(path.basename(path.dirname(adminDir)), "worktrees")) {
-    rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath: null, adminGitdirStamp: null, value: null });
+    rememberLinkedWorktreeGit(key, {
+      gitFileStamp,
+      adminGitdirPath: null,
+      adminGitdirStamp: null,
+      adminCommondirPath: null,
+      adminCommondirStamp: null,
+      value: null,
+    });
     return null;
   }
   const adminGitdirPath = path.join(adminDir, "gitdir");
+  const adminCommondirPath = path.join(adminDir, "commondir");
   let adminGitdirStamp: string | null = null;
   try {
     adminGitdirStamp = statStamp(fs.statSync(adminGitdirPath));
@@ -224,97 +237,37 @@ function linkedWorktreeGit(worktreeRoot: string, preStatedGitFile?: fs.Stats): L
       realpathIfExists(path.resolve(adminDir, back)),
       realpathIfExists(gitPath),
     )) {
-      rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath, adminGitdirStamp, value: null });
+      rememberLinkedWorktreeGit(key, {
+        gitFileStamp,
+        adminGitdirPath,
+        adminGitdirStamp,
+        adminCommondirPath: null,
+        adminCommondirStamp: null,
+        value: null,
+      });
       return null;
     }
   } catch {
     return null;
   }
   let commonGitDir = path.dirname(path.dirname(adminDir));
+  let adminCommondirStamp: string | null = null;
   try {
-    const common = fs.readFileSync(path.join(adminDir, "commondir"), "utf8").trim();
+    adminCommondirStamp = statStamp(fs.statSync(adminCommondirPath));
+    const common = fs.readFileSync(adminCommondirPath, "utf8").trim();
     if (common) commonGitDir = path.resolve(adminDir, common);
   } catch {
     // Older Git without `commondir`: the admin directory sits in `<common>/worktrees/`.
   }
   const value = { adminDir, commonGitDir };
-  rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath, adminGitdirStamp, value });
-  return value;
-}
-
-async function linkedWorktreeGitAsync(
-  worktreeRoot: string,
-  preStatedGitFile?: fs.Stats,
-): Promise<LinkedWorktreeGitResult | null> {
-  const gitPath = path.join(worktreeRoot, ".git");
-  let gitStat = preStatedGitFile ?? null;
-  if (!gitStat) {
-    try {
-      gitStat = await fs.promises.stat(gitPath);
-    } catch {
-      return null;
-    }
-  }
-  if (!gitStat.isFile()) return null;
-
-  const key = pathKey(worktreeRoot);
-  const gitFileStamp = statStamp(gitStat);
-  const cached = linkedWorktreeGitCache.get(key);
-  if (cached && cached.gitFileStamp === gitFileStamp) {
-    let adminStamp: string | null = null;
-    if (cached.adminGitdirPath) {
-      try {
-        adminStamp = statStamp(await fs.promises.stat(cached.adminGitdirPath));
-      } catch {
-        adminStamp = null;
-      }
-    }
-    if (adminStamp === cached.adminGitdirStamp) {
-      linkedWorktreeGitCache.delete(key);
-      linkedWorktreeGitCache.set(key, cached);
-      return cached.value;
-    }
-  }
-
-  let adminDir: string | null = null;
-  try {
-    adminDir = parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), worktreeRoot);
-  } catch {
-    return null;
-  }
-  if (!adminDir || !nameEquals(path.basename(path.dirname(adminDir)), "worktrees")) {
-    rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath: null, adminGitdirStamp: null, value: null });
-    return null;
-  }
-  const adminGitdirPath = path.join(adminDir, "gitdir");
-  let adminGitdirStamp: string | null = null;
-  try {
-    adminGitdirStamp = statStamp(await fs.promises.stat(adminGitdirPath));
-    const back = (await fs.promises.readFile(adminGitdirPath, "utf8")).trim();
-    if (!back) {
-      rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath, adminGitdirStamp, value: null });
-      return null;
-    }
-    const [resolvedBack, resolvedGitPath] = await Promise.all([
-      realpathIfExistsAsync(path.resolve(adminDir, back)),
-      realpathIfExistsAsync(gitPath),
-    ]);
-    if (!pathsEqual(resolvedBack, resolvedGitPath)) {
-      rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath, adminGitdirStamp, value: null });
-      return null;
-    }
-  } catch {
-    return null;
-  }
-  let commonGitDir = path.dirname(path.dirname(adminDir));
-  try {
-    const common = (await fs.promises.readFile(path.join(adminDir, "commondir"), "utf8")).trim();
-    if (common) commonGitDir = path.resolve(adminDir, common);
-  } catch {
-    // Older Git without `commondir`: the admin directory sits in `<common>/worktrees/`.
-  }
-  const value = { adminDir, commonGitDir };
-  rememberLinkedWorktreeGit(key, { gitFileStamp, adminGitdirPath, adminGitdirStamp, value });
+  rememberLinkedWorktreeGit(key, {
+    gitFileStamp,
+    adminGitdirPath,
+    adminGitdirStamp,
+    adminCommondirPath,
+    adminCommondirStamp,
+    value,
+  });
   return value;
 }
 
@@ -329,18 +282,6 @@ export function gitCommonDirOf(checkoutRoot: string): string | null {
   }
   if (stat.isDirectory()) return gitPath;
   return linkedWorktreeGit(checkoutRoot, stat)?.commonGitDir ?? null;
-}
-
-async function gitCommonDirOfAsync(checkoutRoot: string): Promise<string | null> {
-  const gitPath = path.join(checkoutRoot, ".git");
-  let stat: fs.Stats;
-  try {
-    stat = await fs.promises.stat(gitPath);
-  } catch {
-    return null;
-  }
-  if (stat.isDirectory()) return gitPath;
-  return (await linkedWorktreeGitAsync(checkoutRoot, stat))?.commonGitDir ?? null;
 }
 
 /**
@@ -377,43 +318,15 @@ function linkedWorktreeOf(startDir: string): { worktreeRoot: string; commonGitDi
   }
 }
 
-async function linkedWorktreeOfAsync(startDir: string): Promise<{ worktreeRoot: string; commonGitDir: string } | null> {
-  let cursor = startDir;
-  while (true) {
-    let stat: fs.Stats | null = null;
-    try {
-      stat = await fs.promises.stat(path.join(cursor, ".git"));
-    } catch {
-      stat = null;
-    }
-    if (stat?.isDirectory()) return null;
-    if (stat?.isFile()) {
-      const git = await linkedWorktreeGitAsync(cursor, stat);
-      return git ? { worktreeRoot: cursor, commonGitDir: git.commonGitDir } : null;
-    }
-    const parent = path.dirname(cursor);
-    if (parent === cursor) return null;
-    cursor = parent;
-  }
-}
-
 function hasAdeDatabase(root: string): boolean {
   return fs.existsSync(path.join(resolveProjectAdeDir(root), "ade.db"));
 }
 
-async function hasAdeDatabaseAsync(root: string): Promise<boolean> {
-  const adeDir = resolveProjectAdeDir(root);
-  try {
-    await fs.promises.access(path.join(adeDir, "ade.db"));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 type ProjectLanePathsCacheEntry = {
   fingerprint: string;
-  paths: Set<string>;
+  settled: boolean;
+  /** Raw resolved paths from SQLite; resolved through `realpathIfExists` on hit so newly created symlinks/junctions match immediately. */
+  candidates: string[];
 };
 
 const PROJECT_LANE_PATHS_CACHE_LIMIT = 256;
@@ -425,51 +338,36 @@ onForgetResolvedAdeDirs(() => {
   registeredProjectsCache = null;
 });
 
-function adeDatabaseFingerprint(dbPath: string): string | null {
-  let main: fs.Stats;
-  try {
-    main = fs.statSync(dbPath);
-  } catch {
-    return null;
-  }
-  let wal: fs.Stats | null = null;
-  try {
-    wal = fs.statSync(`${dbPath}-wal`);
-  } catch {
-    wal = null;
-  }
-  return `${main.mtimeMs}:${main.size}:${wal ? wal.mtimeMs : "-"}:${wal ? wal.size : "-"}`;
+function adeDatabaseFingerprint(dbPath: string): { fingerprint: string; settled: boolean } | null {
+  const mainStat = bigIntStatOrNull(dbPath);
+  if (!mainStat) return null;
+  const walStat = bigIntStatOrNull(`${dbPath}-wal`);
+  const main = dbFileStamp(mainStat);
+  const wal = walStat ? dbFileStamp(walStat) : null;
+  const latestChangedAtMs = wal ? Math.max(main.changedAtMs, wal.changedAtMs) : main.changedAtMs;
+  const settled = latestChangedAtMs <= Date.now() - DB_STAMP_SETTLE_MS;
+  return {
+    fingerprint: `${main.stamp}|${wal ? wal.stamp : "-"}`,
+    settled,
+  };
 }
 
-async function adeDatabaseFingerprintAsync(dbPath: string): Promise<string | null> {
-  let main: fs.Stats;
-  try {
-    main = await fs.promises.stat(dbPath);
-  } catch {
-    return null;
-  }
-  let wal: fs.Stats | null = null;
-  try {
-    wal = await fs.promises.stat(`${dbPath}-wal`);
-  } catch {
-    wal = null;
-  }
-  return `${main.mtimeMs}:${main.size}:${wal ? wal.mtimeMs : "-"}:${wal ? wal.size : "-"}`;
-}
-
-function readProjectLanePaths(projectRoot: string, dbPath: string, fingerprint: string): Set<string> | null {
+function readProjectLaneCandidates(projectRoot: string, dbPath: string, probe: { fingerprint: string; settled: boolean }): string[] | null {
   const key = pathKey(projectRoot);
   const cached = projectLanePathsMemo.get(key);
-  if (cached && cached.fingerprint === fingerprint) {
+  // Only trust a cached SQLite lane list once the DB + WAL timestamps have settled
+  // past DB_STAMP_SETTLE_MS, so same-tick in-place page rewrites and open NTFS
+  // WAL handles can never serve stale lane ownership.
+  if (cached && cached.fingerprint === probe.fingerprint && cached.settled && probe.settled) {
     projectLanePathsMemo.delete(key);
     projectLanePathsMemo.set(key, cached);
-    return cached.paths;
+    return cached.candidates;
   }
 
   let db: ReturnType<typeof openReadOnlyDatabase> | null = null;
   try {
     db = openReadOnlyDatabase(dbPath);
-    const paths = new Set<string>();
+    const candidates: string[] = [];
     if (hasTable(db, "lanes")) {
       const rows = db.prepare(
         "select worktree_path, attached_root_path from lanes where archived_at is null",
@@ -477,9 +375,7 @@ function readProjectLanePaths(projectRoot: string, dbPath: string, fingerprint: 
       for (const row of rows) {
         for (const candidate of [row.worktree_path, row.attached_root_path]) {
           if (typeof candidate !== "string" || !candidate.trim()) continue;
-          // Git and ADE can store `/var/...` while realpath resolves the same
-          // macOS checkout as `/private/var/...`; compare both in realpath space.
-          paths.add(pathKey(realpathIfExists(path.resolve(candidate))));
+          candidates.push(path.resolve(candidate));
         }
       }
     }
@@ -487,8 +383,8 @@ function readProjectLanePaths(projectRoot: string, dbPath: string, fingerprint: 
       const oldest = projectLanePathsMemo.keys().next().value;
       if (oldest !== undefined) projectLanePathsMemo.delete(oldest);
     }
-    projectLanePathsMemo.set(key, { fingerprint, paths });
-    return paths;
+    projectLanePathsMemo.set(key, { fingerprint: probe.fingerprint, settled: probe.settled, candidates });
+    return candidates;
   } catch {
     return null;
   } finally {
@@ -501,18 +397,14 @@ function projectHasLaneAt(projectRoot: string, worktreeRoot: string): boolean {
   const dbPath = path.join(resolveProjectAdeDir(projectRoot), "ade.db");
   // Take the fingerprint BEFORE opening SQLite so a concurrent write leaves the
   // cache keyed to the older state (one extra read, never a stale answer).
-  const fingerprint = adeDatabaseFingerprint(dbPath);
-  if (!fingerprint) return false;
-  const paths = readProjectLanePaths(projectRoot, dbPath, fingerprint);
-  return paths ? paths.has(pathKey(worktreeRoot)) : false;
-}
-
-async function projectHasLaneAtAsync(projectRoot: string, worktreeRoot: string): Promise<boolean> {
-  const dbPath = path.join(resolveProjectAdeDir(projectRoot), "ade.db");
-  const fingerprint = await adeDatabaseFingerprintAsync(dbPath);
-  if (!fingerprint) return false;
-  const paths = readProjectLanePaths(projectRoot, dbPath, fingerprint);
-  return paths ? paths.has(pathKey(worktreeRoot)) : false;
+  const probe = adeDatabaseFingerprint(dbPath);
+  if (!probe) return false;
+  const candidates = readProjectLaneCandidates(projectRoot, dbPath, probe);
+  if (!candidates) return false;
+  // Git and ADE can store `/var/...` while realpath resolves the same macOS
+  // checkout as `/private/var/...`; resolve via `realpathIfExists` (O(1) memo,
+  // never caches ENOENT) so newly created symlinks/junctions still match.
+  return candidates.some((candidate) => pathsEqual(realpathIfExists(candidate), worktreeRoot));
 }
 
 let registeredProjectsCache: { filePath: string; stamp: string; roots: string[] } | null = null;
@@ -542,21 +434,6 @@ function registeredProjectRoots(): string[] {
   }
 }
 
-async function registeredProjectRootsAsync(): Promise<string[]> {
-  const filePath = path.join(resolveMachineAdeDir(), "projects.json");
-  try {
-    const stamp = statStamp(await fs.promises.stat(filePath));
-    if (registeredProjectsCache && registeredProjectsCache.filePath === filePath && registeredProjectsCache.stamp === stamp) {
-      return registeredProjectsCache.roots;
-    }
-    const roots = parseRegisteredProjectRoots(await fs.promises.readFile(filePath, "utf8"));
-    registeredProjectsCache = { filePath, stamp, roots };
-    return roots;
-  } catch {
-    return [];
-  }
-}
-
 /**
  * The ADE projects a worktree of this repository could belong to: the main
  * checkout, then every registered project that shares the repository's Git
@@ -575,25 +452,6 @@ function candidateOwnerProjects(commonGitDir: string, worktreeRoot: string): str
   for (const root of registeredProjectRoots()) {
     const rootCommon = gitCommonDirOf(root);
     if (rootCommon && pathsEqual(realpathIfExists(rootCommon), common)) add(root);
-  }
-  return candidates;
-}
-
-async function candidateOwnerProjectsAsync(commonGitDir: string, worktreeRoot: string): Promise<string[]> {
-  const candidates: string[] = [];
-  const add = async (root: string) => {
-    const resolved = await realpathIfExistsAsync(root);
-    if (pathsEqual(resolved, worktreeRoot) || candidates.some((known) => pathsEqual(known, resolved))) return;
-    candidates.push(resolved);
-  };
-  if (nameEquals(path.basename(commonGitDir), ".git")) await add(path.dirname(commonGitDir));
-  const [common, registered] = await Promise.all([
-    realpathIfExistsAsync(commonGitDir),
-    registeredProjectRootsAsync(),
-  ]);
-  for (const root of registered) {
-    const rootCommon = await gitCommonDirOfAsync(root);
-    if (rootCommon && pathsEqual(await realpathIfExistsAsync(rootCommon), common)) await add(root);
   }
   return candidates;
 }
@@ -625,67 +483,12 @@ export function findLinkedLaneWorktreeRoot(startDir: string): ProjectRootResolut
   return mainProject ? { projectRoot: mainProject, workspaceRoot: worktreeRoot } : null;
 }
 
-export async function findAdeManagedWorktreeRootAsync(startDir: string): Promise<ProjectRootResolution | null> {
-  const resolved = await realpathIfExistsAsync(startDir);
-  const segments = resolved.split(path.sep);
-  for (let index = segments.length - 2; index >= 0; index -= 1) {
-    if (!isAdeDirName(segments[index] ?? "") || segments[index + 1] !== "worktrees") continue;
-    const worktreeName = segments[index + 2];
-    if (!worktreeName) continue;
-    const projectRoot = segments.slice(0, index).join(path.sep) || path.sep;
-    const workspaceRoot = segments.slice(0, index + 3).join(path.sep) || path.sep;
-    let hasAdeDir = false;
-    for (const dirName of ADE_DIR_NAMES) {
-      try {
-        await fs.promises.access(path.join(projectRoot, dirName));
-        hasAdeDir = true;
-        break;
-      } catch {
-        // try next
-      }
-    }
-    if (!hasAdeDir) continue;
-    const [realProject, realWorkspace] = await Promise.all([
-      realpathIfExistsAsync(projectRoot),
-      realpathIfExistsAsync(workspaceRoot),
-    ]);
-    return { projectRoot: realProject, workspaceRoot: realWorkspace };
-  }
-  return null;
-}
-
-export async function findLinkedLaneWorktreeRootAsync(startDir: string): Promise<ProjectRootResolution | null> {
-  const linked = await linkedWorktreeOfAsync(await realpathIfExistsAsync(startDir));
-  if (!linked) return null;
-  const worktreeRoot = await realpathIfExistsAsync(linked.worktreeRoot);
-  const rawCandidates = await candidateOwnerProjectsAsync(linked.commonGitDir, worktreeRoot);
-  const candidates: string[] = [];
-  for (const root of rawCandidates) {
-    if (await hasAdeDatabaseAsync(root)) candidates.push(root);
-  }
-  for (const root of candidates) {
-    if (await projectHasLaneAtAsync(root, worktreeRoot)) {
-      return { projectRoot: root, workspaceRoot: worktreeRoot };
-    }
-  }
-  if (await hasAdeDatabaseAsync(worktreeRoot)) return null;
-  const git = await linkedWorktreeGitAsync(worktreeRoot);
-  const main = git && nameEquals(path.basename(git.commonGitDir), ".git") ? path.dirname(git.commonGitDir) : null;
-  const mainReal = main ? await realpathIfExistsAsync(main) : null;
-  const mainProject = mainReal ? candidates.find((root) => pathsEqual(root, mainReal)) : undefined;
-  return mainProject ? { projectRoot: mainProject, workspaceRoot: worktreeRoot } : null;
-}
-
 /**
  * Whether `startDir` is inside a git linked worktree that its parent ADE
  * project lists as a live lane, wherever that worktree lives on disk.
  */
 export function isRegisteredLinkedLanePath(startDir: string): boolean {
   return registeredLinkedLaneOwner(startDir) !== null;
-}
-
-export async function isRegisteredLinkedLanePathAsync(startDir: string): Promise<boolean> {
-  return (await registeredLinkedLaneOwnerAsync(startDir)) !== null;
 }
 
 /** The project that lists the linked worktree at or above `startDir` as a live lane. */
@@ -695,19 +498,6 @@ function registeredLinkedLaneOwner(startDir: string): string | null {
   const worktreeRoot = realpathIfExists(linked.worktreeRoot);
   return candidateOwnerProjects(linked.commonGitDir, worktreeRoot)
     .find((root) => hasAdeDatabase(root) && projectHasLaneAt(root, worktreeRoot)) ?? null;
-}
-
-async function registeredLinkedLaneOwnerAsync(startDir: string): Promise<string | null> {
-  const linked = await linkedWorktreeOfAsync(await realpathIfExistsAsync(startDir));
-  if (!linked) return null;
-  const worktreeRoot = await realpathIfExistsAsync(linked.worktreeRoot);
-  const candidates = await candidateOwnerProjectsAsync(linked.commonGitDir, worktreeRoot);
-  for (const root of candidates) {
-    if ((await hasAdeDatabaseAsync(root)) && (await projectHasLaneAtAsync(root, worktreeRoot))) {
-      return root;
-    }
-  }
-  return null;
 }
 
 /**
@@ -720,13 +510,6 @@ export function normalizeProjectRootPath(rootPath: string): string {
   const managedWorktree = findAdeManagedWorktreeRoot(rootPath);
   if (managedWorktree) return managedWorktree.projectRoot;
   return registeredLinkedLaneOwner(rootPath) ?? realpathIfExists(rootPath);
-}
-
-/** Async counterpart to {@link normalizeProjectRootPath}. */
-export async function normalizeProjectRootPathAsync(rootPath: string): Promise<string> {
-  const managedWorktree = await findAdeManagedWorktreeRootAsync(rootPath);
-  if (managedWorktree) return managedWorktree.projectRoot;
-  return (await registeredLinkedLaneOwnerAsync(rootPath)) ?? (await realpathIfExistsAsync(rootPath));
 }
 
 /**

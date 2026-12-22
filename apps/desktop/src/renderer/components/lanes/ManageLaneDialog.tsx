@@ -1,4 +1,5 @@
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
+import { captureError } from "../../../shared/sentry/capture";
 import React, { useEffect, useRef, useState } from "react";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { requireLanePin } from "./laneMachines";
@@ -862,7 +863,9 @@ export function ManageLaneDialog({
                       onClick={() => {
                         void onArchive()
                           .then((archived) => (archived ? cancelLinkedIssueIfAsked() : undefined))
-                          .catch(() => undefined);
+                          .catch((error) => {
+                            captureError(error, { fingerprint: ["lanes", "archive-dialog"] });
+                          });
                       }}
                     >
                       {isBatch ? `Archive ${lanes.length} lanes` : "Archive and keep files"}
