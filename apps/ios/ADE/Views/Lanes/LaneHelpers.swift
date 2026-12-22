@@ -259,14 +259,14 @@ extension PrNavigationRequest {
   /// The pull request a lane tag names: its row when the tag or the sender
   /// (`prId`) knows one, and its GitHub address for a phone without that row.
   init(tag: LanePrTag, prId: String? = nil, laneId: String?) {
-    guard let row = tag.prId?.nonEmptyOrNil ?? prId?.nonEmptyOrNil else {
+    guard let row = nonEmptyTrimmed(tag.prId) ?? nonEmptyTrimmed(prId) else {
       self.init(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
       return
     }
     self.init(
       prId: row,
       prNumber: tag.githubPrNumber,
-      laneId: laneId?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil,
+      laneId: nonEmptyTrimmed(laneId),
       githubUrl: tag.githubUrl
     )
   }
