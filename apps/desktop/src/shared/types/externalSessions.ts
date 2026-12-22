@@ -335,6 +335,8 @@ export interface ExternalSessionImportArgs {
    * already holds the session, the result is that chat and nothing is created.
    */
   recover?: boolean;
+  /** Explicit recovery only. Omit digest to preview, pass the preview digest to apply. */
+  repairClippedMessages?: { chatSessionId: string; digest?: string };
 }
 
 /**
@@ -351,6 +353,7 @@ export type ExternalSessionImportResult =
       recovery?: {
         /** False when a chat already held the session, so nothing was created. */
         created: boolean;
+        repair?: { count: number; digest: string; applied: boolean };
         /** What came back, as in {@link ExternalSessionRecovery}. Null when nothing was created. */
         restored: "session" | "history" | null;
         /**

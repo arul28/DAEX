@@ -410,6 +410,7 @@ export function createProviderStatusService(options: {
 }
 
 export type MultiProjectRpcHandlerOptions = {
+  localProjectSocket?: boolean;
   serverVersion: string;
   /**
    * The paired device a sync-channel peer authenticated as, or null for a
@@ -2690,6 +2691,7 @@ export function createMultiProjectRpcRequestHandler(
       const scope = await scopeFor(projectId, requestedBy);
       const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
+        localProjectSocket: options.localProjectSocket && !options.peerDeviceId && !scope.machineScope,
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
       });

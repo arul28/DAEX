@@ -220,6 +220,25 @@ Rules:
 - **No report about the past.** The old turns are written before any link exists, and every recovered history ends with a finished turn (`withRecoveredHistoryEnd`). So the import, a link made now or later with `daex chat set-parent`, a restart, and a delete of the child tell the parent nothing. A CTO or scout that gets such a child is marked as told, so its stall check does not wake it.
 - **A child on another provider** (`daex new chat`, `chat.setParent`) is a top-level session to its provider: only DAEX's own record had the link. Recover it, then link it with `daex chat set-parent <child> --parent <chat>`: a subagent, or a `peer` with `--no-report`.
 
+### Restore a clipped Antigravity message
+
+From a local project terminal connected to the machine brain over its socket or named pipe, use the original `external-sessions.import` recovery request
+(`provider: "antigravity"`, `target: "chat"`, `mode: "fork"`, `recover: true`) and add
+`"repairClippedMessages": {"chatSessionId": "<existing DAEX chat id>"}`.
+The preview returns `recovery.repair.count` and `recovery.repair.digest`. To apply,
+repeat the request with that `digest` inside `repairClippedMessages`.
+
+DAEX requires an idle, unarchived chat with a single plain transcript and a
+matching original log. It reproduces the imported text from the same source, lane, role and step, including prompt cleanup. It saves a private `.repair.bak` alongside the transcript, then replaces
+the file under its write lock. It preserves event numbers and later turns.
+DAEX only extends verified prompts and answers. It preserves visible replay history
+and skips subagent reports, reasoning-only notices and steps larger than 1 MiB.
+Skipped notices remain visible and do not count as repairs. A damaged original
+or an ambiguous match stops the repair before the transcript changes.
+It leaves tool output, model context, queued replay and provider logs alone.
+It never sends a turn or creates a chat. If the source or target changed, stop
+and review the current history before another preview.
+
 ## CLI target
 
 1. Validate the id; resolve the target lane cwd and caller lane scope; find the summary; run the guard.

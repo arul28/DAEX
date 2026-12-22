@@ -7754,6 +7754,7 @@ export function registerIpc({
   const normalizeExternalSessionImportArgs = (arg: unknown): ExternalSessionImportArgs => {
     if (!isRecord(arg)) throw new Error("external session import expects an object payload.");
     const record = arg as Record<string, unknown>;
+    if ("repairClippedMessages" in record) throw new Error("Message repair requires a local project terminal.");
     const { provider, target, mode } = record;
     if (!isExternalSessionProvider(provider)) {
       throw new Error("external session import provider is invalid.");
