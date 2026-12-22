@@ -198,6 +198,68 @@ function overlapRatio(a: IosScreenElement["frame"], b: IosScreenElement["frame"]
   return smaller > 0 ? (width * height) / smaller : 0;
 }
 
+/** Controls that answer a tap themselves, wherever on them it falls. */
+const PRESS_ROLE_RE = /button|link|tabitem|menuitem|switch|toggle|checkbox|radio|segment|popup/iu;
+/** Other things a tap is meant for: a row can hold its own button, a field its own controls. */
+const TAP_TARGET_ROLE_RE = /cell|slider|stepper|combobox|textfield|searchfield|textarea|statictext|heading/iu;
+/** Bars and keyboard keys: they take the touch, and what is behind them does not. */
+const BAR_OR_KEY_ROLE_RE = /toolbar|tabbar|navigationbar|^(?:key|keyboard\w*)$/iu;
+const COVER_FRAME_SLACK = 2;
+
+const hasRole = (element: IosScreenElement, pattern: RegExp): boolean =>
+  [element.role, element.elementType].some((value) => Boolean(value && pattern.test(value.trim())));
+
+function frameHolds(outer: IosScreenElement["frame"], inner: IosScreenElement["frame"]): boolean {
+  return inner.x >= outer.x - COVER_FRAME_SLACK
+    && inner.y >= outer.y - COVER_FRAME_SLACK
+    && inner.x + inner.width <= outer.x + outer.width + COVER_FRAME_SLACK
+    && inner.y + inner.height <= outer.y + outer.height + COVER_FRAME_SLACK;
+}
+
+/**
+ * The element that takes a tap meant for `target` at `point`, or null when
+ * that is not certain. `hits` is the point read (what is on top there, then
+ * its children), already known not to name the target.
+ *
+ * A wrong answer here refuses a good tap, so only another named control, a bar
+ * or a key counts. A parent, a child and a control that shares the target's
+ * words are the target's own. When one frame holds the other, the two can be
+ * a row and its own button, so that counts only between two controls that each
+ * answer a tap themselves.
+ */
+function coveringElement(
+  target: IosScreenElement,
+  hits: IosScreenElement[],
+  point: { x: number; y: number },
+  elements: IosScreenElement[],
+): IosScreenElement | null {
+  const hit = hits[0];
+  if (!hit || target.source !== "accessibility" || isUnplacedElement(hit)) return null;
+  if (!frameHolds(hit.frame, { ...point, width: 0, height: 0 })) return null;
+  const targetPresses = hasRole(target, PRESS_ROLE_RE);
+  if (!targetPresses && !hasRole(target, TAP_TARGET_ROLE_RE)) return null;
+  const hitIsBarOrKey = hasRole(hit, BAR_OR_KEY_ROLE_RE);
+  const hitPresses = hasRole(hit, PRESS_ROLE_RE);
+  if (!hitIsBarOrKey && !hitPresses) return null;
+  const [targetLabel, hitLabel] = [target, hit].map((element) => normaliseTyped(element.label ?? ""));
+  if (!hitIsBarOrKey) {
+    if (!hitLabel && !hit.identifier?.trim()) return null;
+    // One letter is a keyboard key's label, not a shared word.
+    if (targetLabel && hitLabel.length > 1 && (hitLabel.includes(targetLabel) || targetLabel.includes(hitLabel))) return null;
+  }
+  // The ids of a point read are its own; the same element in the snapshot has the place in the tree.
+  const inTree = elements.find((element) =>
+    element.id !== target.id
+    && element.role === hit.role
+    && element.label === hit.label
+    && element.identifier === hit.identifier
+    && frameHolds(element.frame, hit.frame)
+    && frameHolds(hit.frame, element.frame));
+  if (inTree && (inTree.id.startsWith(`${target.id}.`) || target.id.startsWith(`${inTree.id}.`))) return null;
+  const nested = frameHolds(hit.frame, target.frame) || frameHolds(target.frame, hit.frame);
+  return !nested || targetPresses ? hit : null;
+}
+
 /** The element of a point read that is the field `target` was, or null. */
 function sameElement(target: IosScreenElement, read: IosScreenElement[]): IosScreenElement | null {
   const identifier = target.identifier?.trim();
@@ -1408,10 +1470,12 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           effect: unsentEffect(scrolledSteps > 0),
         };
       }
-      // Sticky-chrome occlusion guard: when the target lands near the top or
-      // bottom edge of the screen, verify via point hit-test (`ax-hit`) that a
-      // sticky header/footer isn't covering its center. If covered, nudge-scroll
-      // it toward the viewport center and re-acquire before tapping.
+      // Occlusion guard: a point hit-test (`ax-hit`) says what is on top where
+      // the tap would go. Near the top or bottom edge anything that is not the
+      // target counts, as sticky chrome lives there. Elsewhere (a pinned button
+      // the keyboard lifted, a snackbar) only a certain cover does
+      // (`coveringElement`). A covered target is scrolled into the clear; one
+      // still under a certain cover after that is refused, never tapped.
       const screenH = snapshot.screen?.height ?? 0;
       const inStickyEdgeZone = (y: number) => screenH > 0 && (y >= screenH * 0.72 || y <= screenH * 0.20);
       const hitMatchesTarget = (hits: IosScreenElement[] | null, el: IosScreenElement): boolean => {
@@ -1432,20 +1496,42 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       const hitIsScreenContainer = (hits: IosScreenElement[]): boolean =>
         hits.some((h) => h.frame.height >= screenH * 0.85 && h.frame.width >= (snapshot.screen?.width ?? 0) * 0.9);
       let scrolledClear = false;
-      if (holdMs === null && deps.readElementAt && deps.scroll && inStickyEdgeZone(point.y)) {
+      let coveredBy: IosScreenElement | null = null;
+      if (holdMs === null && deps.readElementAt) {
         const durableRef = match.ref && !match.ref.startsWith("pos:") ? match.ref : null;
-        for (let nudge = 0; nudge < 2 && inStickyEdgeZone(point.y); nudge += 1) {
+        let nudges = 0;
+        let readTwice = false;
+        let stuck = false;
+        for (;;) {
+          coveredBy = null;
           const hits = await deps.readElementAt(snapshot.deviceUdid, point.x, point.y).catch(() => null);
           if (!hits || hits.length === 0 || hitMatchesTarget(hits, match.element) || hitIsScreenContainer(hits)) break;
-          const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
-          const nudgeDir = point.y >= screenH * 0.72 ? "down" : "up";
-          await deps.scroll({
-            deviceUdid: snapshot.deviceUdid,
-            direction: nudgeDir,
-            amount: Math.round(160 * scale),
-            noRecord: args.noRecord,
-          });
-          scrolledClear = true;
+          coveredBy = coveringElement(match.element, hits, point, snapshot.elements);
+          const atEdge = inStickyEdgeZone(point.y);
+          if (stuck || nudges === 2 || (!coveredBy && !atEdge)) break;
+          // Away from the edges, look twice before scrolling the person's list:
+          // a sheet or a list still moving looks like a cover for a moment.
+          const nudge = Boolean(deps.scroll) && (atEdge || readTwice);
+          if (!nudge && (readTwice || !coveredBy)) break;
+          if (nudge && deps.scroll) {
+            const scale = snapshot.screen.scale > 0 ? snapshot.screen.scale : 1;
+            let direction: "up" | "down" = point.y >= screenH * 0.72 ? "down" : "up";
+            if (coveredBy && !atEdge) {
+              // Toward the side of the cover with more room, above the keyboard.
+              const keyboard = detectIosKeyboard(snapshot);
+              const roomBelow = (keyboard.visible ? keyboard.topY : screenH) - (coveredBy.frame.y + coveredBy.frame.height);
+              direction = coveredBy.frame.y >= roomBelow ? "down" : "up";
+            }
+            await deps.scroll({
+              deviceUdid: snapshot.deviceUdid,
+              direction,
+              amount: Math.round(160 * scale),
+              noRecord: args.noRecord,
+            });
+            nudges += 1;
+            scrolledClear = true;
+          }
+          readTwice = true;
           await pause(AUTO_SCROLL_SETTLE_MS);
           let next = durableRef
             ? await findMatch({ ...args, query: { ref: durableRef } }, { labelPrefix: true })
@@ -1457,9 +1543,9 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               action: "tap",
               match: null,
               matchCount: 0,
-              message: next.reason ?? `${describeElement(match.element)} disappeared after scrolling clear of sticky chrome.`,
+              message: next.reason ?? `${describeElement(match.element)} disappeared while another element covered it.`,
               waitedMs: null,
-              effect: unsentEffect(true),
+              effect: unsentEffect(scrolledClear || scrolledSteps > 0),
             };
           }
           const nextPoint = aim(next.match.element, next.snapshot.screen);
@@ -1471,16 +1557,30 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
               matchCount: next.match.matchCount,
               message: `${describeElement(next.match.element)} has no usable frame to tap after scrolling.`,
               waitedMs: null,
-              effect: unsentEffect(true),
+              effect: unsentEffect(scrolledClear || scrolledSteps > 0),
             };
           }
-          const moved = Math.abs(nextPoint.y - point.y) >= 4;
+          // At the end of its list it will not move again: one last look, then decide.
+          stuck = nudge && Math.abs(nextPoint.y - point.y) < 4;
           match = next.match;
           choice = next.choice;
           snapshot = next.snapshot;
           point = nextPoint;
-          if (!moved) break;
         }
+      }
+      if (coveredBy) {
+        return {
+          ok: false,
+          action: "tap",
+          match,
+          matchCount: match.matchCount,
+          message: `${describeElement(coveredBy)} covers ${describeElement(match.element)}, so the tap would press the covering element. `
+            + `Nothing was tapped${scrolledClear ? ", and scrolling did not clear it" : ""}. `
+            + "Close what covers it (a keyboard, a sheet, a banner) or scroll the target clear, then run the command again. "
+            + `To tap that point anyway: daex apple tap ${point.x} ${point.y}`,
+          waitedMs: null,
+          effect: unsentEffect(scrolledClear || scrolledSteps > 0),
+        };
       }
       let effect = APPLE_ACTION_EFFECT;
       let flipped: Awaited<ReturnType<typeof confirmSwitch>> | null = null;

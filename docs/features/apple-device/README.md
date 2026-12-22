@@ -775,6 +775,10 @@ for the next.
 
 - `fill-element` reads the field back with one `ax-hit` and answers `typed`:
   `verified`, `not-seen` or `unknown`.
+- `tap-element` reads the point first (`ax-hit`). When another control, a bar
+  or a keyboard key is on top there, at any height, it scrolls the target clear,
+  and refuses the tap when that does not help. It names both elements. The
+  target's own parts and unnamed layers never count (`coveringElement`).
 - When a Tab Bar exposes no items, tab slices are inferred from the lane's
   SwiftUI `TabView` sources (`metadata.synthetic`, shown `(inferred)`), and
   `tap-element` refuses them with the point to tap.

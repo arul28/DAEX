@@ -90,7 +90,9 @@ survive between runs. A new copy waits up to 20 s, else answers
 - **Background.** The shell is archived as soon as it starts, so no list there
   shows it; its owner chat still reads and stops it. Put all steps in one call.
 - **Git moves code.** The CLI sends the commit, its remote branch and the patch
-  (≤16 MiB). A commit not on origin is refused ("Push it first").
+  (≤16 MiB). A commit not on origin is refused with the
+  push command to run: a first `daex apple device-create --machine` needs it
+  too, because the new device belongs to the copy.
 - **Never lose work there.** Unpushed commits or uncommitted edits made in the
   copy refuse a sync and name the files. `--code as-is` runs in the copy as it
   is; `--code fresh` resets anyway (old names `--no-sync`, `--discard`).
