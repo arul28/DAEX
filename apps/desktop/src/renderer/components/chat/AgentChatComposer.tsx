@@ -336,6 +336,7 @@ import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../s
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import type { VoiceSurfaceKind } from "../../../shared/types";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
+import { hasPendingVoiceCall, subscribePendingVoiceCall, takePendingVoiceCall } from "./pendingVoiceCallRequests";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
@@ -4100,6 +4101,31 @@ function AgentChatComposerImpl({
     },
     onError: setVoiceError,
   });
+
+  const voiceBotId = chatPaneScope?.kind === "bot" && chatPaneScope.modelCatalogScopeKey.startsWith("bot:")
+    ? chatPaneScope.modelCatalogScopeKey.slice(4)
+    : null;
+  const codexVoiceStartRef = useRef(codexVoice.start);
+  codexVoiceStartRef.current = codexVoice.start;
+  useEffect(() => {
+    if (!voiceHostEligible || !codexVoice.canStart || codexVoice.phase !== "idle") return;
+    const tryStart = () => {
+      if (sessionId && hasPendingVoiceCall({ kind: "session", sessionId }) && takePendingVoiceCall({ kind: "session", sessionId })) {
+        codexVoiceStartRef.current();
+        return;
+      }
+      if (voiceBotId && hasPendingVoiceCall({ kind: "bot", botId: voiceBotId }) && takePendingVoiceCall({ kind: "bot", botId: voiceBotId })) {
+        codexVoiceStartRef.current();
+      }
+    };
+    tryStart();
+    const unsubs: Array<() => void> = [];
+    if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, tryStart));
+    if (voiceBotId) unsubs.push(subscribePendingVoiceCall({ kind: "bot", botId: voiceBotId }, tryStart));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [codexVoice.canStart, codexVoice.phase, sessionId, voiceBotId, voiceHostEligible]);
 
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {

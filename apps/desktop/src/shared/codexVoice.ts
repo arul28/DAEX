@@ -103,6 +103,41 @@ export const VOICE_ENGINES = ["daex", "codex"] as const;
 export type VoiceEngine = (typeof VOICE_ENGINES)[number];
 export const DEFAULT_VOICE_ENGINE: VoiceEngine = "daex";
 
+export const VOICE_ENGINE_PREFERENCES = ["auto", "daex", "codex"] as const;
+export type VoiceEnginePreference = (typeof VOICE_ENGINE_PREFERENCES)[number];
+export const DEFAULT_VOICE_ENGINE_PREFERENCE: VoiceEnginePreference = "auto";
+
+export type ResolvedVoiceEnginePlan = {
+  primary: VoiceEngine | null;
+  fallback: VoiceEngine | null;
+  /** True only when an explicit user override (`daex` or `codex`) could not be used. */
+  primaryIsExplicitFallback: boolean;
+};
+
+/**
+ * Resolves which concrete voice backend to connect first (and which to fall
+ * back to if startup fails) from the user's unified DAEX Voice preference.
+ */
+export function resolveVoiceEngine(
+  preference: VoiceEnginePreference,
+  availability: { daexReady: boolean; codexReady: boolean },
+): ResolvedVoiceEnginePlan {
+  const { daexReady, codexReady } = availability;
+  if (preference === "auto") {
+    if (daexReady) return { primary: "daex", fallback: codexReady ? "codex" : null, primaryIsExplicitFallback: false };
+    if (codexReady) return { primary: "codex", fallback: null, primaryIsExplicitFallback: false };
+    return { primary: null, fallback: null, primaryIsExplicitFallback: false };
+  }
+  if (preference === "daex") {
+    if (daexReady) return { primary: "daex", fallback: codexReady ? "codex" : null, primaryIsExplicitFallback: false };
+    if (codexReady) return { primary: "codex", fallback: null, primaryIsExplicitFallback: true };
+    return { primary: null, fallback: null, primaryIsExplicitFallback: false };
+  }
+  if (codexReady) return { primary: "codex", fallback: daexReady ? "daex" : null, primaryIsExplicitFallback: false };
+  if (daexReady) return { primary: "daex", fallback: null, primaryIsExplicitFallback: true };
+  return { primary: null, fallback: null, primaryIsExplicitFallback: false };
+}
+
 export const CODEX_VOICE_PERSONALITIES = ["playful", "calm", "focused", "coach", "custom"] as const;
 export type CodexVoicePersonality = (typeof CODEX_VOICE_PERSONALITIES)[number];
 
@@ -112,8 +147,8 @@ export type CodexVoiceUpdateLevel = (typeof CODEX_VOICE_UPDATE_LEVELS)[number];
 export type CodexVoicePreferences = {
   /** Shows the voice button in chat composers. */
   enabled: boolean;
-  /** Preferred voice engine (`daex` = Gemini Live 1, `codex` = Codex realtime). */
-  engine: VoiceEngine;
+  /** Preferred voice backend (`auto`, `daex` = Gemini Live 1, `codex` = ChatGPT/Codex GPT-Live-1.2). */
+  engine: VoiceEnginePreference;
   personality: CodexVoicePersonality;
   /** Used when `personality` is `custom`. */
   customPersonality: string;
@@ -134,7 +169,7 @@ export type CodexVoicePreferences = {
 
 export const DEFAULT_CODEX_VOICE_PREFERENCES: CodexVoicePreferences = {
   enabled: true,
-  engine: DEFAULT_VOICE_ENGINE,
+  engine: DEFAULT_VOICE_ENGINE_PREFERENCE,
   personality: "playful",
   customPersonality: "",
   voice: DEFAULT_CODEX_VOICE_NAME,
@@ -163,7 +198,7 @@ export function normalizeCodexVoicePreferences(value: unknown): CodexVoicePrefer
     : pick(record.voice, CODEX_VOICE_NAMES, DEFAULT_CODEX_VOICE_NAME);
   return {
     enabled: record.enabled !== false,
-    engine: pick(record.engine, VOICE_ENGINES, DEFAULT_VOICE_ENGINE),
+    engine: pick(record.engine, VOICE_ENGINE_PREFERENCES, DEFAULT_VOICE_ENGINE_PREFERENCE),
     personality: pick(record.personality, CODEX_VOICE_PERSONALITIES, DEFAULT_CODEX_VOICE_PREFERENCES.personality),
     customPersonality: text(record.customPersonality, TEXT_LIMIT),
     voice,

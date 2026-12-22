@@ -57,6 +57,7 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
@@ -2147,6 +2148,9 @@ function AppNavigationBridge() {
           const handled = await resolvePortableFallback("chat", target, options, cancelledForProject);
           if (handled) return true;
         }
+      }
+      if (target.startVoiceCall && target.sessionId) {
+        requestPendingVoiceCall({ kind: "session", sessionId: target.sessionId });
       }
       const params = new URLSearchParams();
       if (target.sessionId) params.set("sessionId", target.sessionId);

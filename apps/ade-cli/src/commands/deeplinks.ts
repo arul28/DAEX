@@ -91,6 +91,8 @@ const HELP_LINK = [
   "  daex link branch <owner/repo> <branch> [--pr <number>]",
   "  daex link pr <owner/repo> <number>",
   "  daex link linear-issue <ADE-123> [--branch <branch>]",
+  "  daex link call bot <scout-id>",
+  "  daex link call session <session-id> [--lane <lane-uuid>]",
   "  daex link <url>            # round-trip — parse + re-print canonical form",
   "",
   "Options:",
@@ -288,6 +290,7 @@ export async function runLinkCommandAsync(
     if (envelope) {
       if (target.kind === "lane") target = { ...target, envelope };
       if (target.kind === "session") target = { ...target, envelope };
+      if (target.kind === "call" && target.targetKind === "session") target = { ...target, envelope };
       if (target.kind === "commit") target = { ...target, envelope };
     }
   }
@@ -304,7 +307,9 @@ export async function runLinkCommandAsync(
       // never beside a pair the link carried before.
       if (!plan.noEnvelope || options.strictResolution) {
         const { ownership: _stale, ...unowned } = target;
-        if (ownership.kind === "machine" && unowned.kind === "session") target = { ...unowned, accountMachineKey: ownership.accountMachineKey };
+        if (ownership.kind === "machine" && (unowned.kind === "session" || (unowned.kind === "call" && unowned.targetKind === "session"))) {
+          target = { ...unowned, accountMachineKey: ownership.accountMachineKey };
+        }
         if (ownership.kind === "account-project") target = { ...unowned, accountProjectId: ownership.accountProjectId };
       }
     } else if (ownership) {
@@ -386,7 +391,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
   // A word past the verb's own arguments is a mistake (a misplaced flag value,
   // a second id): refused, never dropped while a link for the first is printed.
   const expectedPositionals: Readonly<Record<string, number>> = {
-    lane: 2, session: 2, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
+    lane: 2, session: 2, call: 3, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
   };
   const expected = verb ? expectedPositionals[verb] : undefined;
   if (expected !== undefined && positional.length > expected) {
@@ -409,6 +414,25 @@ function buildLinkPlan(args: string[]): LinkPlan {
       laneId ? { kind: "session", sessionId, laneId } : { kind: "session", sessionId },
       laneId ? { targetKind: "session", laneId, sessionId } : { targetKind: "session", sessionId },
     );
+  }
+  if (verb === "call") {
+    const subkind = positional[1]?.toLowerCase();
+    const targetId = positional[2];
+    if (subkind === "bot" && targetId) {
+      return plan({ kind: "call", targetKind: "bot", botId: targetId });
+    }
+    if (subkind === "session" && targetId) {
+      const laneId = flags.valued.get("lane");
+      return plan(
+        laneId
+          ? { kind: "call", targetKind: "session", sessionId: targetId, laneId }
+          : { kind: "call", targetKind: "session", sessionId: targetId },
+        laneId
+          ? { targetKind: "session", laneId, sessionId: targetId }
+          : { targetKind: "session", sessionId: targetId },
+      );
+    }
+    throw new CliDeeplinkUsageError("daex link call <bot|session> <id> [--lane <lane-uuid>]");
   }
   if (verb === "file") {
     const filePath = positional[1];

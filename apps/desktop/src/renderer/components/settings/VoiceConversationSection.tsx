@@ -12,9 +12,11 @@ import {
   type CodexVoiceUpdateLevel,
   type GeminiVoiceName,
   type VoiceEngine,
+  type VoiceEnginePreference,
 } from "../../../shared/codexVoice";
 import {
   beginDaexVoiceByoVerification,
+  isDaexVoiceReady,
   patchDaexVoiceByoStatus,
   setDaexVoiceByoVerification,
   useDaexVoiceByoVerification,
@@ -37,9 +39,22 @@ import {
   type VoiceCatalogOption,
 } from "./VoiceSampleAndPicker";
 
-const ENGINE_OPTIONS: readonly SegmentedOption<VoiceEngine>[] = [
-  { value: "daex", label: "DAEX Voice", hint: "Gemini Live 1 with fast workspace lookups and surface eyes" },
-  { value: "codex", label: "Codex", hint: "Uses your signed-in ChatGPT Plus or Pro account" },
+const ENGINE_OPTIONS: readonly SegmentedOption<VoiceEnginePreference>[] = [
+  {
+    value: "auto",
+    label: "Auto",
+    hint: "Uses DAEX (Gemini Live 1) on paid plans or with a Gemini key, and your ChatGPT sub on Free",
+  },
+  {
+    value: "daex",
+    label: "DAEX (Gemini)",
+    hint: "Gemini Live 1 — fast workspace lookups, UI control, and live preview watch",
+  },
+  {
+    value: "codex",
+    label: "ChatGPT (Codex)",
+    hint: "GPT-Live-1.2 via your signed-in ChatGPT Plus or Pro account ($0 DAEX usage)",
+  },
 ];
 
 const PERSONALITY_OPTIONS: readonly SegmentedOption<CodexVoicePersonality>[] = [
@@ -252,21 +267,31 @@ export function VoiceConversationSection() {
     stopSample();
   }, [preferences.engine, stopSample]);
 
-  // Fetch Codex voice catalog when Codex engine is active.
+  const daexReady = isDaexVoiceReady(daexStatus);
+  const isAuto = !web && preferences.engine === "auto";
+  const effectiveEngine: VoiceEngine = web
+    ? "daex"
+    : preferences.engine === "auto"
+      ? (daexReady ? "daex" : "codex")
+      : preferences.engine;
+  const isDaex = effectiveEngine === "daex";
+  const showGeminiKeyRow = !web && (preferences.engine === "daex" || preferences.engine === "auto");
+
+  // Fetch Codex voice catalog when the active backend uses ChatGPT/Codex.
   useEffect(() => {
-    if (!preferences.enabled || preferences.engine !== "codex") return;
+    if (web || !preferences.enabled || effectiveEngine !== "codex") return;
     let stale = false;
     void window.ade.agentChat.codex.listVoices?.().then((result) => {
       if (!stale) setCatalog(result);
     }).catch((error) => console.warn("[codex-voice] Using built-in voices", error));
     return () => { stale = true; };
-  }, [preferences.enabled, preferences.engine]);
+  }, [web, preferences.enabled, effectiveEngine]);
 
   // Quietly warm the disk/memory cache for the active Gemini voice when ready.
   useEffect(() => {
-    if (web || !preferences.enabled || preferences.engine !== "daex" || !canUseDaexSample) return;
+    if (web || !preferences.enabled || effectiveEngine !== "daex" || !canUseDaexSample) return;
     void window.ade?.voice?.sample(preferences.geminiVoice).catch(() => {});
-  }, [web, canUseDaexSample, preferences.enabled, preferences.engine, preferences.geminiVoice]);
+  }, [web, canUseDaexSample, preferences.enabled, effectiveEngine, preferences.geminiVoice]);
 
   const handleSaveByoKey = useCallback(async () => {
     const trimmed = byoDraft.trim();
@@ -341,7 +366,6 @@ export function VoiceConversationSection() {
     }
   }, []);
 
-  const isDaex = preferences.engine === "daex";
   const canPreviewVoice = isDaex && canUseDaexSample;
 
   const visibleGeminiVoices = useMemo<GeminiVoiceName[]>(() => {
@@ -375,10 +399,10 @@ export function VoiceConversationSection() {
   }, [codexPickerOptions, preferences.voice, preferences.voiceExplicit]);
 
   const statusDisplay = (() => {
-    if (!isDaex) {
+    if (!web && preferences.engine === "codex") {
       return {
         tone: "neutral" as const,
-        text: "Uses your ChatGPT Plus or Pro sign-in",
+        text: "GPT-Live-1.2 via your ChatGPT Plus or Pro sign-in · Chat handoff only (no workspace lookups or preview watch)",
         showUpgrade: false,
       };
     }
@@ -386,13 +410,15 @@ export function VoiceConversationSection() {
       if (byoVerified === "gemini_only") {
         return {
           tone: "amber" as const,
-          text: "Gemini key verified · Live 1 unconfirmed",
+          text: isAuto ? "Auto · Gemini key verified · Live 1 unconfirmed" : "Gemini key verified · Live 1 unconfirmed",
           showUpgrade: false,
         };
       }
       return {
         tone: "ready" as const,
-        text: byoVerified === "live" ? "Ready · Gemini key verified · Live 1" : "Ready on your Gemini key · Live 1",
+        text: byoVerified === "live"
+          ? `${isAuto ? "Auto · " : ""}Ready · Gemini key verified · Live 1`
+          : `${isAuto ? "Auto · " : ""}Ready on your Gemini key · Live 1`,
         showUpgrade: false,
       };
     }
@@ -400,14 +426,21 @@ export function VoiceConversationSection() {
       if (daexStatus.capped) {
         return {
           tone: "amber" as const,
-          text: web ? "Temporarily busy. Try again later." : "Temporarily busy — falls back to Codex or your key",
+          text: web ? "Temporarily busy. Try again later." : "Temporarily busy — uses ChatGPT (Codex) or your Gemini key",
           showUpgrade: false,
         };
       }
       return {
         tone: "ready" as const,
-        text: `Included on ${PLAN_LABELS[daexStatus.planId]} · Live 1`,
+        text: `${isAuto ? "Auto · " : ""}Included on ${PLAN_LABELS[daexStatus.planId]} · Gemini Live 1`,
         showUpgrade: false,
+      };
+    }
+    if (isAuto) {
+      return {
+        tone: "ready" as const,
+        text: "Auto · Uses your ChatGPT sub (GPT-Live-1.2) on Free — upgrade or add a Gemini key for workspace tools & preview watch",
+        showUpgrade: Boolean(daexStatus?.signedIn),
       };
     }
     if (daexStatus && !daexStatus.signedIn) {
@@ -420,7 +453,7 @@ export function VoiceConversationSection() {
     if (daexStatus && daexStatus.signedIn && !daexStatus.configured) {
       return {
         tone: "amber" as const,
-        text: web ? "Voice is currently unavailable" : "Server not live yet — add a Gemini key or switch to Codex",
+        text: web ? "Voice is currently unavailable" : "Server not live yet — add a Gemini key or switch to ChatGPT (Codex)",
         showUpgrade: false,
       };
     }
@@ -439,7 +472,7 @@ export function VoiceConversationSection() {
   ].filter(Boolean).join(" · ");
 
   const keyBusy = byoBusy !== "idle";
-  const showKeyInput = isDaex && (!daexStatus?.hasByoKey || byoEditing);
+  const showKeyInput = showGeminiKeyRow && (!daexStatus?.hasByoKey || byoEditing);
 
   const renderTile = ({
     id,
@@ -514,7 +547,7 @@ export function VoiceConversationSection() {
         >
           <div className="ade-voice-collapse-inner">
             <ModernRow
-              title="Engine"
+              title="Backend"
               hint={(
                 <span className="ade-voice-status">
                   <span className="ade-voice-status-dot" data-tone={statusDisplay.tone} aria-hidden />
@@ -533,7 +566,7 @@ export function VoiceConversationSection() {
               )}
               control={web ? <span>{BRAND.NAME} Voice</span> : (
                 <SegRadio
-                  ariaLabel="Voice call engine"
+                  ariaLabel="DAEX Voice backend"
                   value={preferences.engine}
                   options={ENGINE_OPTIONS}
                   onChange={(engine) => {
@@ -547,7 +580,7 @@ export function VoiceConversationSection() {
               )}
             />
 
-            {isDaex && !web ? (
+            {showGeminiKeyRow ? (
               <ModernRow
                 title="Gemini API key"
                 hint={
@@ -692,13 +725,13 @@ export function VoiceConversationSection() {
                   ? (canPreviewVoice
                     ? "Pick a voice. Press play to hear it."
                     : web ? "Sign in on a paid plan to preview voices." : "Pick a voice. Sign in on a paid plan or add a Gemini key to preview voices.")
-                  : "Codex speaks with your ChatGPT voice unless you pick one. Voice previews aren't available for Codex."
+                  : "Uses your ChatGPT voice unless you pick one. Voice previews aren't available on the ChatGPT backend."
               }
               control={(
                 <AllVoicesPopover
                   open={allVoicesOpen}
                   onOpenChange={setAllVoicesOpen}
-                  engine={preferences.engine}
+                  engine={effectiveEngine}
                   options={isDaex ? geminiPickerOptions : codexPickerOptions}
                   selectedId={isDaex ? preferences.geminiVoice : (preferences.voiceExplicit ? preferences.voice : "")}
                   canPreview={canPreviewVoice}
@@ -718,7 +751,7 @@ export function VoiceConversationSection() {
               <div
                 className="ade-voice-grid"
                 role="radiogroup"
-                aria-label={isDaex ? "DAEX Voice" : "Codex voice"}
+                aria-label={isDaex ? "DAEX Voice (Gemini)" : "DAEX Voice (ChatGPT)"}
                 onKeyDown={(event) => roveButtons(event, "radio")}
               >
                 {isDaex

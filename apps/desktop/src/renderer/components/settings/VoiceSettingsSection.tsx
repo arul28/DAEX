@@ -99,12 +99,21 @@ function DesktopVoiceSettings() {
 
   const callsStatus: CardStatus = (() => {
     if (!voice.enabled) return { tag: "Off", tone: "off", detail: "Talk live with any chat" };
-    if (voice.engine === "codex") return { tag: "On", tone: "ok", detail: "Codex · ChatGPT sign-in" };
+    if (voice.engine === "codex") return { tag: "On", tone: "ok", detail: "ChatGPT (Codex) · GPT-Live-1.2" };
     const ready = isDaexVoiceReady(daexStatus);
+    if (voice.engine === "auto") {
+      return {
+        tag: "On",
+        tone: "ok",
+        detail: ready
+          ? `Auto · Gemini Live 1 · ${voice.geminiVoice}`
+          : "Auto · ChatGPT (Codex) or Gemini",
+      };
+    }
     return {
       tag: ready || !daexStatus ? "On" : "Needs setup",
       tone: ready || !daexStatus ? "ok" : "warn",
-      detail: `DAEX Voice · ${voice.geminiVoice}`,
+      detail: `Gemini Live 1 · ${voice.geminiVoice}`,
     };
   })();
 
@@ -133,7 +142,7 @@ function DesktopVoiceSettings() {
             mode="calls"
             active={mode === "calls"}
             icon={<Waveform size={16} weight={mode === "calls" ? "bold" : "regular"} />}
-            title="Voice calls"
+            title="DAEX Voice"
             status={callsStatus}
             onSelect={setMode}
           />
