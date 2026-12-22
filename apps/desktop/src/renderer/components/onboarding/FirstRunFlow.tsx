@@ -456,6 +456,7 @@ export function FirstRunProjects({
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects ade-fr-choose" data-testid="first-run-projects">
       <header className="ade-fr-head ade-fr-project-head">
+        <AdeWordmark className="ade-fr-mark" alt={BRAND.NAME} draggable={false} />
         <div>
           <h1 className="ade-fr-title">Choose your projects</h1>
           <p className="ade-fr-sub">
@@ -543,9 +544,11 @@ export function FirstRunProjects({
           <T3ImportEntry onboarding disabled={busy}
             onImported={(roots) => setT3Roots((previous) => [...new Set([...previous, ...roots])])} />
         </div>
-        <FirstRunGithubStrip github={github} />
+        <div className="ade-fr-notes">
+          <FirstRunGithubStrip github={github} />
+          <p className="ade-fr-hint">A folder with no GitHub remote stays on this computer until you publish it.</p>
+        </div>
       </section>
-      <p className="ade-fr-hint">A folder with no GitHub remote stays on this computer until you publish it.</p>
 
       {error ? (
         <Banner

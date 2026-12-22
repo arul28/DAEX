@@ -2218,9 +2218,14 @@ function CommandPaletteBody({
 
   const openCreatedOrClonedProject = useCallback(
     async (
-      result: { rootPath: string; displayName: string; projectId?: string },
+      result: { rootPath: string; displayName: string; projectId?: string; alreadyOpened?: boolean },
       location: ProjectLocation,
     ) => {
+      if (result.alreadyOpened) {
+        navigate("/work");
+        onOpenChange(false);
+        return;
+      }
       writeStoredProjectRoute(
         location.kind === "remote" && result.projectId
           ? `remote:${location.targetId}:${result.projectId}`
@@ -2271,7 +2276,7 @@ function CommandPaletteBody({
   const handleProjectActionSuccess = useCallback(
     async (
       verb: "Created" | "Cloned",
-      result: { rootPath: string; displayName: string; projectId?: string },
+      result: { rootPath: string; displayName: string; projectId?: string; alreadyOpened?: boolean },
     ) => {
       if (verb === "Created") {
         await openCreatedOrClonedProject(result, activeProjectLocation);

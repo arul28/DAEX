@@ -1,5 +1,4 @@
 import { useMemo } from "react";
-import { ArrowRight, FolderSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import type { OnboardingProjectCandidate } from "../../../shared/types";
@@ -53,7 +52,6 @@ export function FirstRunAccountProjects({
     <section className="ade-fr-list ade-fr-cloud" aria-label={`In your ${BRAND.NAME} account`} data-testid="first-run-account-projects">
       <div className="ade-fr-list-head">
         <span>In your {BRAND.NAME} account</span>
-        <span>Copies here when you need it</span>
       </div>
       <div className="ade-fr-rows">
         {projects.map((project, index) => {
@@ -67,21 +65,20 @@ export function FirstRunAccountProjects({
                 disabled={disabled}
                 onClick={() => onOpen(project)}
               >
-                <span className="ade-fr-icon" aria-hidden="true">
+                <span className="ade-fr-icon" data-letter={project.iconDataUrl ? undefined : "true"} aria-hidden="true">
                   {project.iconDataUrl
                     ? <img src={project.iconDataUrl} alt="" draggable={false} />
-                    : <FolderSimple size={16} weight="duotone" />}
+                    : [...name][0]?.toUpperCase()}
                 </span>
                 <span className="ade-fr-name">
                   <span className="ade-fr-name-main">{name}</span>
-                  <span className="ade-fr-name-sub" data-plain={project.storageKind === "daex" ? "true" : undefined}>
-                    {project.storageKind === "daex" ? "Synced privately" : repositoryLabel(project)}
+                  <span className="ade-fr-name-sub">
+                    <span className="ade-fr-where">
+                      {project.storageKind === "daex" ? "Synced privately" : repositoryLabel(project)}
+                    </span>
                   </span>
                 </span>
-                <span className="ade-fr-open" aria-hidden="true">
-                  Open
-                  <ArrowRight size={12} weight="bold" />
-                </span>
+                <span className="ade-fr-open" aria-hidden="true">Open</span>
               </button>
             </div>
           );

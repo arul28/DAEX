@@ -10,7 +10,7 @@ import { useProjectCreation } from "./useProjectCreation";
 
 export type CreateProjectFormProps = {
   onCancel: () => void;
-  onCreated: (result: CreateProjectResult & { displayName: string; projectId?: string }) => Promise<void> | void;
+  onCreated: (result: CreateProjectResult & { displayName: string; projectId?: string; alreadyOpened?: boolean }) => Promise<void> | void;
   /** Machine display name when creating on a remote computer. */
   machineName?: string;
   /** Target machineId when creating on a remote computer, or null for local desktop. */

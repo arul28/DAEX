@@ -7,7 +7,8 @@ import { DAY, parseSurveysResponse, validateSurveyAnswers, type SurveyEvent } fr
 type Target = { host: string; token: string; distinctId: string };
 const init = (body: object) => ({
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
-  redirect: "error" as const,
+  // Workers throw on redirect: "error"; a 3xx falls through as !response.ok.
+  redirect: "manual" as const,
 });
 
 export async function surveyTarget(env: CloudEnv, userId: string): Promise<Target | null> {
@@ -26,8 +27,8 @@ export async function catalog({ host, token }: Target, now: number) {
   if (!cached || cached.host !== host || cached.token !== token || now >= cached.until) {
     const url = host + "/api/surveys";
     const query = "?token=" + encodeURIComponent(token);
-    let res = await fetch(url + "/" + query, { signal: AbortSignal.timeout(5000) });
-    if (res.status === 404) res = await fetch(url + query, { signal: AbortSignal.timeout(5000) });
+    let res = await fetch(url + "/" + query, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+    if (res.status === 404) res = await fetch(url + query, { redirect: "manual", signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error("Survey catalog unavailable");
     cached = { host, token, until: now + DAY, body: await res.json() };
   }

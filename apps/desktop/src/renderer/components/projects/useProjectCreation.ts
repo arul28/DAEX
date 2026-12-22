@@ -47,7 +47,7 @@ export type UseProjectCreationArgs = {
   unavailableReason?: string | null;
   getDefaultParentDir?: () => Promise<string>;
   createProject?: (input: CreateProjectInput) => Promise<CreateProjectResult & { projectId?: string }>;
-  onCreated: (result: CreateProjectResult & { displayName: string; projectId?: string }) => Promise<void> | void;
+  onCreated: (result: CreateProjectResult & { displayName: string; projectId?: string; alreadyOpened?: boolean }) => Promise<void> | void;
   onBusyChange?: (busy: boolean) => void;
 };
 
@@ -332,6 +332,7 @@ export function useProjectCreation({
             rootPath: cloudBinding.rootPath,
             displayName: answer.project.name || trimmedName,
             projectId: answer.project.id,
+            alreadyOpened: true,
           });
           return;
         }
@@ -370,6 +371,7 @@ export function useProjectCreation({
           rootPath: cloudBinding.rootPath,
           displayName: created.project.name || trimmedName,
           projectId: created.project.id,
+          alreadyOpened: true,
         });
         return;
       }

@@ -4,7 +4,7 @@
    a hairline parts them, so the project names are what stands out. */
 .ade-glass-card.ade-fr-choose {
   --choose-pad: 28px;
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 80%, #0d0a1c 14%);
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 80%, color-mix(in srgb, var(--gate-violet) 14%, black) 14%);
   padding: 28px var(--choose-pad) 0;
 }
 
@@ -15,12 +15,24 @@
 .ade-fr-project-head {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
-  gap: 24px;
   padding: 0;
 }
 
-.ade-fr-project-head > div { min-width: 0; }
+.ade-fr-project-head > div { flex: 1 1 auto; min-width: 0; }
+
+/* The DAEX mark fills the rows' tick and icon columns, so the title starts
+   where the project names do and the header gets no taller. */
+.ade-fr-mark {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 50px;
+  height: auto;
+  /* The picture has clear space around the glyph. */
+  margin: 0 27px 0 -5px;
+  user-select: none;
+}
+
+.ade-fr-project-head > .ade-fr-account { margin-left: 24px; }
 .ade-fr-project-head .ade-fr-title { margin: 0; font-size: 26px; line-height: 1.15; letter-spacing: -0.032em; }
 .ade-fr-project-head .ade-fr-sub { margin-top: 6px; }
 
@@ -34,20 +46,14 @@
 
 .ade-fr-project-head + .ade-fr-list { margin-top: 22px; }
 
-/* "In your DAEX account": the account's projects over this computer's. A row
-   opens its project, so it has no box to tick; two and a half rows show that
-   the list scrolls. */
-.ade-fr-cloud .ade-fr-rows {
-  max-height: 138px;
-}
-
-.ade-fr-cloud + .ade-fr-list {
-  margin-top: 12px;
-}
-
-.ade-fr-cloud + .ade-fr-list .ade-fr-rows {
-  max-height: min(224px, 30vh);
-}
+/* "In your DAEX account": the account's projects over this computer's, in the
+   same rows. One opens its project, so it has no box to tick: its icon and
+   name keep to the columns below. Two and a half rows show that it scrolls. */
+.ade-fr-cloud .ade-fr-rows { max-height: 138px; }
+.ade-fr-cloud + .ade-fr-list .ade-fr-rows { max-height: min(224px, 30vh); }
+.ade-fr-cloud .ade-fr-row { padding-right: var(--choose-pad); }
+.ade-fr-cloud .ade-fr-row-main { padding-left: calc(var(--choose-pad) + 18px); }
+.ade-fr-choose .ade-fr-cloud .ade-fr-row .ade-fr-name-main { color: inherit; }
 
 .ade-fr-row-main:disabled {
   opacity: 0.55;
@@ -56,36 +62,28 @@
 
 .ade-fr-open {
   flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 10px;
-  border: 1px solid var(--gate-rule);
-  border-radius: 8px;
-  background: var(--gate-chip-fill);
-  font-size: 11.5px;
-  font-weight: 550;
+  margin-left: 12px;
+  font-size: 12.5px;
   color: var(--gate-text-2);
 }
 
-.ade-fr-row-main:hover:enabled .ade-fr-open {
-  border-color: color-mix(in srgb, var(--gate-accent-text) 55%, transparent);
-  color: var(--color-fg);
-}
+.ade-fr-row-main:hover:enabled .ade-fr-open { color: var(--gate-accent-text); }
 
-/* Words, not an address. */
-.ade-fr-name-sub[data-plain="true"] {
-  font-family: var(--font-sans);
-  font-size: 11.5px;
+/* What is optional and what stays local, as one quiet block under the ways in. */
+.ade-fr-notes {
+  padding: 6px var(--choose-pad) 13px;
+  border-top: 1px solid var(--gate-rule);
 }
 
 .ade-fr-hint {
-  margin: 10px 4px 0;
-  font-size: 11.5px;
+  margin: 0;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--gate-text-3);
 }
+
+.ade-fr-hint:first-child { padding-top: 7px; }
+.ade-fr-github + .ade-fr-hint { padding-left: 23px; }
 
 .ade-fr-list-head {
   display: flex;
@@ -585,6 +583,9 @@
 
 @media (max-height: 680px) {
   .ade-fr-rows { max-height: min(180px, 26vh); }
+  /* Both lists: a row and a half over two and a half keep the footer in view. */
+  .ade-fr-cloud .ade-fr-rows { max-height: 75px; }
+  .ade-fr-cloud + .ade-fr-list .ade-fr-rows { max-height: 125px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -616,7 +617,8 @@ html[data-motion="reduced"] .ade-fr-picker-skeleton {
 
 @media (max-width: 660px) {
   .ade-glass-card.ade-fr-choose { --choose-pad: 18px; }
-  .ade-fr-project-head { gap: 12px; }
+  .ade-fr-mark { width: 40px; margin: 0 14px 0 -4px; }
+  .ade-fr-project-head > .ade-fr-account { margin-left: 12px; }
   .ade-fr-project-head .ade-fr-title { font-size: 21px; }
   .ade-fr-import-marks { display: none; }
 }

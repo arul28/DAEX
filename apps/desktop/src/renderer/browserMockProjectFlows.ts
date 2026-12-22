@@ -10,7 +10,10 @@
  *    - `choose`: two folders are there, so a send asks which one.
  *  - `?mockAccountProjects=1`: projects of the account that are not on this
  *    computer, a folder kept only on another computer, and made-up folders for
- *    first-run setup to find.
+ *    first-run setup to find. `=none`: the same folders, and no project in
+ *    the account.
+ *  - `?mockT3Import=1`: T3 Code is on this computer, so first-run setup offers
+ *    to import from it.
  *  - `?mockNoProjects=1`: no project is open, nothing is in recents (read in
  *    `browserMock.ts`), the account has none and there is no activity.
  *  - `?mockPublishCard=1`: every chat asks to publish its project.
@@ -58,7 +61,8 @@ function mockAccountProjects(ade: any, recents: any[]): void {
     accountProject("a1", { storageKind: "daex", owner: "p", name: "recipe-box", displayName: "Recipe Box", host: "git.ade-app.dev", addedAt: Date.now() - 2 * 3_600_000 }),
     accountProject("a2", { storageKind: "github", owner: "octo", name: "icon-library", addedAt: Date.now() - 6 * 3_600_000 }),
   ];
-  ade.project.accountList = async () => ({ state: "ready", projects });
+  const accountEmpty = params.get("mockAccountProjects") === "none";
+  ade.project.accountList = async () => ({ state: "ready", projects: accountEmpty ? [] : projects });
   const day = 24 * 3_600_000;
   const elsewhere = recents.find((entry) => entry.kind === "remote");
   if (elsewhere) {
@@ -199,6 +203,12 @@ export function applyBrowserMockProjectFlows(
     };
   }
   if (params.has("mockAccountProjects")) mockAccountProjects(ade, deps.recents);
+  if (params.has("mockT3Import")) {
+    ade.app.t3Import = async (request: { action: string }) => {
+      if (request.action === "detect") return { kind: "detected", found: true };
+      throw new Error("The preview has no T3 Code data to import.");
+    };
+  }
   if (copyCase) mockProjectCopy(ade, deps.recents, deps.openProject);
   if (params.has("mockPublishCard")) mockPublishCard(deps);
   if (params.has("mockPublishApproval")) {

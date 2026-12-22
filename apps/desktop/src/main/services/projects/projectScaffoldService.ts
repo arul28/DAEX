@@ -43,6 +43,7 @@ import { resolveGitMetadataDirectory } from "./worktreeParent";
 import { initializeOrRepairAdeProject } from "./adeProjectService";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
+import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
 import { BRAND } from "../../../shared/brand";
 import { GITHUB_NOT_CONNECTED_MESSAGE } from "../github/githubConnectMode";
 import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
@@ -543,8 +544,11 @@ export function createProjectScaffoldService({
       .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
     if (headCheck.exitCode === 0) return false;
 
-    const dataIgnore = path.relative(rootPath, path.join(resolveProjectAdeDir(rootPath), ".gitignore"));
-    const candidateFiles = ["README.md", ".gitignore", dataIgnore].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
+    const dataDir = resolveProjectAdeDir(rootPath);
+    const dataFiles = [".gitignore", ...ADE_TRACKED_PLACEHOLDER_PATHS].map((rel) =>
+      path.relative(rootPath, path.join(dataDir, ...rel.split("/"))),
+    );
+    const candidateFiles = ["README.md", ".gitignore", ...dataFiles].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
     if (candidateFiles.length > 0) {
       const addRes = await runGit(["add", "--", ...candidateFiles], { cwd: rootPath, timeoutMs: 15_000 });
       if (addRes.exitCode !== 0) {
@@ -745,7 +749,7 @@ export function createProjectScaffoldService({
         }
       }
 
-      initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
+      initializeOrRepairAdeProject(rootPath, { logger, mode: "auto" });
       await warmLocalDatabase(rootPath, "project_scaffold.clone_local_db_warm_failed");
 
       // Cloned with another computer's header: without a sign-in of its own,

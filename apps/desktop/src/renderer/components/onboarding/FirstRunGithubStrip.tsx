@@ -181,7 +181,7 @@ export function FirstRunGithubStrip({ github }: { github: FirstRunGithub }) {
     const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
     return (
       <div className="ade-fr-github" data-testid="first-run-github">
-        <CircleNotch size={13} weight="bold" className="animate-spin" />
+        <CircleNotch size={14} weight="bold" className="animate-spin" />
         <span className="ade-fr-github-text" role="status">
           {installing ? "Pick your repositories on GitHub." : "Finish on GitHub in your browser."}
         </span>
@@ -200,6 +200,7 @@ export function FirstRunGithubStrip({ github }: { github: FirstRunGithub }) {
   if (githubCliOnly || mode === "gh") {
     return (
       <div className="ade-fr-github" data-testid="first-run-github">
+        <BrandMark brand="github" size={14} />
         <span className="ade-fr-github-text">
           Run <code>gh auth login</code> in a terminal, then check again.
         </span>
@@ -222,6 +223,7 @@ export function FirstRunGithubStrip({ github }: { github: FirstRunGithub }) {
           void saveToken();
         }}
       >
+        <BrandMark brand="github" size={14} />
         <input
           type="password"
           className="ade-fr-github-token"
@@ -253,12 +255,13 @@ export function FirstRunGithubStrip({ github }: { github: FirstRunGithub }) {
   const pickReposOnly = !appOnly && github.signedUpWithGithub;
   return (
     <div className="ade-fr-github" data-testid="first-run-github">
+      <BrandMark brand="github" size={14} />
       <span className="ade-fr-github-text">
         {appOnly
           ? "GitHub works on this computer. Connect it for your other devices too."
           : pickReposOnly
             ? `Optional: choose the repositories ${BRAND.NAME} can use.`
-            : "Optional: connect GitHub to browse your repositories."}
+            : "Optional: browse your GitHub repositories."}
       </span>
       {appOnly ? null : (
         <>
@@ -272,7 +275,6 @@ export function FirstRunGithubStrip({ github }: { github: FirstRunGithub }) {
         data-accent="true"
         onClick={() => connectGithubForCloud("first_run")}
       >
-        <BrandMark brand="github" size={14} />
         Connect GitHub
       </button>
     </div>
