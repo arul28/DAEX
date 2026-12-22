@@ -52,8 +52,8 @@ export function useTerminalLinkOpener({ sessionId, runtimePin, readLaneId }: {
   return useLatestCallback((url: string, modifiers: LinkOpenModifiers) => {
     const openPage = () => openLinkFromUi(url, modifiers, { runtimePin });
     const pull = clickedPullRequest(url, modifiers);
+    const isLatest = startLinkOpen();
     if (!pull) {
-      startLinkOpen();
       openPage();
       return;
     }
@@ -63,8 +63,8 @@ export function useTerminalLinkOpener({ sessionId, runtimePin, readLaneId }: {
       const atClick = appStore.getState();
       const binding = runtimePin ?? atClick.projectBinding ?? null;
       const laneId = chat.sessionId ? null : await readLaneId();
-      // The person chose another session while the lane was read.
-      if (host && visitingPrHostOnScreen() !== host) return;
+      // The person clicked another link or chose another session while the lane was read.
+      if (!isLatest() || (host && visitingPrHostOnScreen() !== host)) return;
       const scope: PullRequestOpenScope = chat.sessionId ? chat : {
         sessionId: host ?? sessionId,
         laneId,
@@ -72,7 +72,7 @@ export function useTerminalLinkOpener({ sessionId, runtimePin, readLaneId }: {
         binding,
         rootPath: binding?.rootPath ?? null,
       };
-      await openPullRequest(pull, { scope, ...readMachineRowsForPin(appStore.getState(), scope.binding) }, openPage);
+      await openPullRequest(pull, { scope, ...readMachineRowsForPin(appStore.getState(), scope.binding) }, openPage, isLatest);
     })();
   });
 }

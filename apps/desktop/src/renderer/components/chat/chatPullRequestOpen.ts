@@ -91,9 +91,10 @@ export async function openPullRequest(
   context: PullRequestOpenContext,
   /** Where the PR opens when neither DAEX nor GitHub can show it here. */
   fallback: () => void,
+  /** The click's own mark, from a caller that waits before this call. */
+  isLatest: () => boolean = startLinkOpen(),
 ): Promise<void> {
   const { scope } = context;
-  const isLatest = startLinkOpen();
   const hostAtClick = visitingPrHostOnScreen();
   const [pr] = await findListedPrs(target, { pin: scope.pin, projectRoot: scope.rootPath }).catch((error: unknown) => {
     // The PR still opens (GitHub, or the caller's route); note why it skipped ADE.
