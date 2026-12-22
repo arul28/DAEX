@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { captureError } from "../../../shared/sentry/capture";
 import { useLaneBackgroundSetups } from "../../state/chatLaunchStore";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneDiffMode, OpenProjectBinding } from "../../../shared/types";
@@ -1604,7 +1605,9 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
             },
           });
         }
-      })();
+      })().catch((err) => {
+        setLaneActionError({ message: machineErrorText(err), kind: "failure" });
+      });
     }
     if (actionable.length === 0) return;
 
@@ -2366,7 +2369,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       .catch(async (error) => {
         // The answer was lost, not the delete: the row stays "deleting" while
         // that machine is checked, and a lane that left was deleted after all.
-        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id)) {
+        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id).catch((confirmError) => {
+          captureError(confirmError, { fingerprint: ["lanes", "confirm-foreign-delete"] });
+          return false;
+        })) {
           clearForeignSelection(target.key);
           return;
         }

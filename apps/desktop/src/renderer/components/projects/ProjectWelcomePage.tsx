@@ -582,7 +582,7 @@ export function ProjectWelcomePage() {
         cancelNewTab();
         return;
       }
-      void switchProjectToPath(rp.rootPath);
+      void switchProjectToPath(rp.rootPath).catch(() => undefined);
     },
     [
       cancelNewTab,
@@ -624,7 +624,7 @@ export function ProjectWelcomePage() {
         const path = window.ade.project.getDroppedPath(file);
         if (path) {
           setRowError(null);
-          void switchProjectToPath(path);
+          void switchProjectToPath(path).catch(() => undefined);
         }
       } catch (error) {
         setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that folder.`));
@@ -794,7 +794,7 @@ export function ProjectWelcomePage() {
         return;
       }
       if (target.kind === "local-folder") {
-        void switchProjectToPath(target.rootPath);
+        void switchProjectToPath(target.rootPath).catch(() => undefined);
         return;
       }
       handleOpen(target.row.rp);

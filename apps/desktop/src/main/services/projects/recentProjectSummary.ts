@@ -677,7 +677,10 @@ export function readGitOriginUrlFromConfigOrGit(projectRoot: string): string | n
  * `execFileAuto` (`execFileOffThread` on Windows, `execFile` on POSIX) instead
  * of `spawnSync`.
  */
-export async function readGitOriginUrlAsync(projectRoot: string): Promise<string | null> {
+export async function readGitOriginUrlAsync(
+  projectRoot: string,
+  options?: { throwOnTransient?: boolean },
+): Promise<string | null> {
   try {
     const config = await readCheckoutGitConfigAsync(projectRoot);
     if (!config) return null;
@@ -693,12 +696,18 @@ export async function readGitOriginUrlAsync(projectRoot: string): Promise<string
       encoding: "utf8",
       timeoutMs: 5_000,
     });
-    if (result.error || result.exitCode == null) return null;
+    if (result.error || result.exitCode == null) {
+      if (options?.throwOnTransient) {
+        throw result.error ?? new Error("git config exited without status");
+      }
+      return null;
+    }
     const value = result.exitCode === 0 ? result.stdout.trim() : "";
     const url = value || null;
     cacheGitOriginSpawnResult(projectRoot, signature, url);
     return url;
-  } catch {
+  } catch (error) {
+    if (options?.throwOnTransient) throw error;
     return null;
   }
 }
