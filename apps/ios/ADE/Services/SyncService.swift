@@ -18926,6 +18926,16 @@ final class SyncService: ObservableObject {
     return try await sendDecodableCommand(action: "work.resumeCliSession", args: args, as: StartCliSessionResult.self)
   }
 
+  #if DEBUG
+  private var previewExternalSessions: [ExternalSessionSummary]?
+
+  /// Fixture screens: the sessions of a connected host, with no machine behind it.
+  func seedPreviewExternalSessions(_ sessions: [ExternalSessionSummary]) {
+    previewExternalSessions = sessions
+    connectionState = .connected
+  }
+  #endif
+
   func listExternalSessions(
     providers: [String]? = nil,
     laneId: String? = nil,
@@ -18952,6 +18962,13 @@ final class SyncService: ObservableObject {
       args["sessionId"] = sessionId
     }
     if ranInTerminal { args["ranInTerminal"] = true }
+    #if DEBUG
+    if let previewExternalSessions {
+      return previewExternalSessions.filter { row in
+        (providers?.contains(row.provider) ?? true) && (!ranInTerminal || row.ranInTerminal != nil)
+      }
+    }
+    #endif
     let result = try await sendDecodableCommand(
       action: "work.listExternalSessions",
       args: args,

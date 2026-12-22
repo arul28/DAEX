@@ -29,6 +29,24 @@ struct WorkImportSessionSummaryRow: View {
     return nil
   }
 
+  private var facts: some View {
+    HStack(spacing: 4) {
+      if showsLane {
+        WorkImportLaneLabel(session: session, lanes: lanes)
+      }
+      if !metaParts.isEmpty {
+        if showsLane {
+          Text("·").accessibilityHidden(true)
+        }
+        // When and how long win over a long folder name, which
+        // truncates in the middle instead.
+        Text(metaParts.joined(separator: " · "))
+          .lineLimit(1)
+          .layoutPriority(1)
+      }
+    }
+  }
+
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
       WorkProviderBareLogo(
@@ -52,25 +70,25 @@ struct WorkImportSessionSummaryRow: View {
           }
         }
 
-        HStack(spacing: 4) {
-          if showsLane {
-            WorkImportLaneLabel(session: session, lanes: lanes)
-          }
-          if !metaParts.isEmpty {
-            if showsLane {
-              Text("·").accessibilityHidden(true)
-            }
-            // When and how long win over a long folder name, which
-            // truncates in the middle instead.
-            Text(metaParts.joined(separator: " · "))
-              .lineLimit(1)
-              .layoutPriority(1)
-          }
-          Spacer(minLength: 4)
+        Group {
           if let importState {
-            Text(importState)
+            let state = Text(importState)
               .foregroundStyle(session.alreadyImported ? ADEColor.success : ADEColor.textMuted)
               .fixedSize()
+            // The facts are never cut for the state: without room it gets its own line.
+            ViewThatFits(in: .horizontal) {
+              HStack(spacing: 4) {
+                facts
+                Spacer(minLength: 4)
+                state
+              }
+              VStack(alignment: .leading, spacing: 3) {
+                facts
+                state
+              }
+            }
+          } else {
+            facts
           }
         }
         .font(.caption)

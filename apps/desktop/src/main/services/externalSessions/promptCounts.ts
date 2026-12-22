@@ -23,7 +23,7 @@ const BUDGET_MS = 500;
 type PromptReader = {
   /** Text that every line with a prompt has, so the other lines are never decoded. */
   marker: string;
-  /** The record in the form the shared counter reads, or null when it is no turn. */
+  /** The record in the form the shared counter reads (a list when one line holds several), or null when it is no turn. */
   read: (record: Record<string, unknown>) => unknown;
   /**
    * For a provider that writes one prompt as two records: true on the record to
@@ -47,7 +47,7 @@ const PROMPT_READERS: Partial<Record<ExternalSessionProvider, PromptReader>> = {
   qwen: { marker: '"user', read: neutralQwenRecord },
   muse: {
     marker: "runtime.user_intent.accepted",
-    read: (record) => museMessagesFromLogLines([record]).find((message) => message.role === "user"),
+    read: (record) => museMessagesFromLogLines([record]).filter((message) => message.role === "user"),
   },
 };
 
@@ -69,7 +69,7 @@ async function countPromptsInFile(
     const record = asRecord(safeParseJson(line.toString("utf8")));
     const turn = record ? reader.read(record) : null;
     if (!record || !turn) return;
-    const prompts = countExternalSessionUserMessages([turn], provider);
+    const prompts = countExternalSessionUserMessages([turn].flat(), provider);
     if (reader.isPreferred?.(record)) {
       hasPreferred = true;
       preferred += prompts;
