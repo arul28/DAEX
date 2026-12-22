@@ -20,6 +20,8 @@ struct WorkGitHubLink: Equatable {
   let name: String
   let number: Int
   let url: URL
+  /// The tab the caller asked for, when the address does not name it.
+  var askedTab: PrDetailTab?
 
   init?(_ url: URL) {
     let address = url.absoluteString
@@ -37,6 +39,7 @@ struct WorkGitHubLink: Equatable {
 
   /// `/pull/12/files` and `/pull/12/checks` name a tab.
   var pullRequestTab: PrDetailTab {
+    if let askedTab { return askedTab }
     switch url.pathComponents.dropFirst(5).first {
     case "files", "changes": return .files
     case "checks": return .checks
@@ -72,24 +75,29 @@ private func workGitHubLinkReader(_ link: WorkGitHubLink, sync: SyncService) asy
 @MainActor private var workGitHubLinkOpening: (id: UUID, url: URL)?
 
 /// Opens a GitHub pull request or issue in the app. False for every other
-/// address: the caller opens it its usual way.
+/// address: the caller opens it its usual way. `tab` is the pull request tab
+/// to show when the address does not name one.
 @MainActor
-func workOpenGitHubLink(_ url: URL) -> Bool {
-  guard let link = WorkGitHubLink(url), let sync = SyncService.shared else { return false }
+func workOpenGitHubLink(_ url: URL, tab: PrDetailTab? = nil) -> Bool {
+  guard var link = WorkGitHubLink(url), let sync = SyncService.shared else { return false }
+  link.askedTab = tab
   guard workGitHubLinkOpening?.url != url else { return true }
   let id = UUID()
   workGitHubLinkOpening = (id, url)
   let isWanted: @MainActor () -> Bool = { workGitHubLinkOpening?.id == id }
-  let departure = workNavigationRequests(sync).first().sink {
+  let openChats = sync.visibleChatSessionIds
+  let departure = workNavigationRequests(sync, openChats: openChats).first().sink {
     if isWanted() { workGitHubLinkOpening = nil }
   }
-  Task { @MainActor in
+  Task { @MainActor [link] in
     defer {
       departure.cancel()
       if isWanted() { workGitHubLinkOpening = nil }
     }
     if let reader = await workGitHubLinkReader(link, sync: sync),
-       await WorkGitHubLinkController.present(link, reader: reader, sync: sync, isWanted: isWanted) { return }
+       await WorkGitHubLinkController.present(
+         link, reader: reader, sync: sync, openChats: openChats, isWanted: isWanted
+       ) { return }
     if isWanted() { _ = await UIApplication.shared.open(url) }
   }
   return true
@@ -112,6 +120,7 @@ private final class WorkGitHubLinkController: UIHostingController<AnyView> {
     _ link: WorkGitHubLink,
     reader: WorkGitHubLinkReader,
     sync: SyncService,
+    openChats: Set<String>,
     isWanted: @MainActor () -> Bool
   ) async -> Bool {
     // A long-press menu still closes when its action runs, and would take a
@@ -126,7 +135,7 @@ private final class WorkGitHubLinkController: UIHostingController<AnyView> {
         ))
         // The app's own light or dark choice is on the presenter, not the window.
         sheet.overrideUserInterfaceStyle = front.traitCollection.userInterfaceStyle
-        sheet.departures = workNavigationRequests(sync).sink { [weak sheet] in
+        sheet.departures = workNavigationRequests(sync, openChats: openChats).sink { [weak sheet] in
           sheet?.presentingViewController?.dismiss(animated: true)
         }
         front.present(sheet, animated: true)
@@ -150,22 +159,22 @@ private final class WorkGitHubLinkController: UIHostingController<AnyView> {
 
 /// Fires when something moves the app to another place ("Open lane" in the
 /// sheet, a notification tap): a sheet above it then goes, so that place shows.
-/// An outside link to the chat that is already on screen moves nothing. It can
-/// arrive seconds after that chat shows, while the person already taps a link.
+///
+/// `openChats`: chats already on screen. A request for one of them moves
+/// nothing. An outside link to a resting computer's chat asks again after 5
+/// seconds, when the person can already read that chat and tap a link in it.
 @MainActor
-func workNavigationRequests(_ sync: SyncService) -> AnyPublisher<Void, Never> {
+func workNavigationRequests(_ sync: SyncService, openChats: Set<String> = []) -> AnyPublisher<Void, Never> {
   func asked<Request>(
     _ request: Published<Request?>.Publisher,
-    unless isHere: @escaping (Request) -> Bool = { _ in false }
+    where moves: @escaping (Request) -> Bool = { _ in true }
   ) -> AnyPublisher<Void, Never> {
-    request.dropFirst().compactMap { $0 }.filter { !isHere($0) }.map { _ in () }.eraseToAnyPublisher()
+    request.dropFirst().compactMap { $0 }.filter(moves).map { _ in () }.eraseToAnyPublisher()
   }
   return Publishers.MergeMany([
     asked(sync.$requestedLaneNavigation),
     asked(sync.$requestedWorkLaneNavigation),
-    asked(sync.$requestedWorkSessionNavigation, unless: { [weak sync] request in
-      request.origin == .external && sync?.chatDestinationIsVisible(sessionId: request.sessionId) == true
-    }),
+    asked(sync.$requestedWorkSessionNavigation, where: { !openChats.contains($0.sessionId) }),
     asked(sync.$requestedFilesNavigation),
     asked(sync.$requestedPrNavigation),
     asked(sync.$requestedLinearIssueNavigation),

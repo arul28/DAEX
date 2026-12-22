@@ -1432,7 +1432,7 @@ struct PRsTabView: View, Equatable {
     if GitHubDirectRepoRef(owner: route.repoOwner, name: route.repoName)?.key == directRepo.key {
       openDirectPr(directRepo, number: route.githubPrNumber, tab: initialTab)
     } else if let url = prGitHubUrl(repoOwner: route.repoOwner, repoName: route.repoName, githubPrNumber: route.githubPrNumber) {
-      _ = workOpenGitHubLink(url)
+      _ = workOpenGitHubLink(url, tab: initialTab)
     }
   }
 

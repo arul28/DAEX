@@ -19235,6 +19235,8 @@ final class SyncService: ObservableObject {
     }
   }
 
+  var visibleChatSessionIds: Set<String> { Set(visibleChatDestinationCounts.keys) }
+
   func chatDestinationIsVisible(sessionId: String) -> Bool {
     (visibleChatDestinationCounts[sessionId] ?? 0) > 0
   }

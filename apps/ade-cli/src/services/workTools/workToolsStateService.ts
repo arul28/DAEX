@@ -747,6 +747,7 @@ export function createWorkToolsStateService(
     let status: BuiltInBrowserRuntimeStatus;
     try {
       status = await reader();
+      browserStatusRetryAtMs = 0;
     } catch (error) {
       // The bridge throws `DesktopBridgeUnavailableError` when no desktop is
       // listening on this machine, which is the normal headless state — not
