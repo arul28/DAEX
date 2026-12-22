@@ -22,6 +22,17 @@ export type PullRequestOpenContext = {
   sessions: TerminalSessionSummary[] | null;
 };
 
+let latestLinkOpen = 0;
+
+/**
+ * Marks a link click. The result tells whether it is still the last one: a slow
+ * lookup for an earlier click must not replace what a later click opened.
+ */
+export function startLinkOpen(): () => boolean {
+  const linkOpen = ++latestLinkOpen;
+  return () => linkOpen === latestLinkOpen;
+}
+
 /** Mod+Click and Shift+Click ask for the web page, in one browser or the other. */
 function asksForWebPage(modifiers: LinkOpenModifiers | null | undefined): boolean {
   return Boolean(modifiers?.metaKey || modifiers?.ctrlKey || modifiers?.shiftKey);
@@ -53,7 +64,10 @@ export function openChatWebLink(
   const openPage = () => openLinkFromUi(url, modifiers, { runtimePin });
   const pull = clickedPullRequest(url, modifiers);
   if (pull) void openPullRequest(pull, context, openPage);
-  else openPage();
+  else {
+    startLinkOpen();
+    openPage();
+  }
 }
 
 /** A popped-out chat's window has no Work page: a project window opens what it asks for (`RouteForwarder`). */
@@ -79,6 +93,7 @@ export async function openPullRequest(
   fallback: () => void,
 ): Promise<void> {
   const { scope } = context;
+  const isLatest = startLinkOpen();
   const hostAtClick = visitingPrHostOnScreen();
   const [pr] = await findListedPrs(target, { pin: scope.pin, projectRoot: scope.rootPath }).catch((error: unknown) => {
     // The PR still opens (GitHub, or the caller's route); note why it skipped ADE.
@@ -87,10 +102,10 @@ export async function openPullRequest(
   });
   // The person went to another chat in Work while the lookup ran: the PR must
   // not take them away from it.
-  if (hostAtClick && visitingPrHostOnScreen() !== hostAtClick) return;
+  if (!isLatest() || (hostAtClick && visitingPrHostOnScreen() !== hostAtClick)) return;
   if (!pr) {
     if (scope.sessionId && canHostVisitingPr(scope.sessionId)) {
-      if (await openPrFromElsewhere(scope.sessionId, target, scope)) return;
+      if (await openPrFromElsewhere(scope.sessionId, target, scope, isLatest)) return;
     } else if (target.owner && target.repo
       && openPrInFrontProject({ owner: target.owner, repo: target.repo }, target.number)) return;
     fallback();
@@ -146,14 +161,15 @@ async function openPrFromElsewhere(
   hostSessionId: string,
   target: PrLookupTarget,
   scope: PullRequestOpenScope,
+  isLatest: () => boolean,
 ): Promise<boolean> {
   const found = await findPrOnOtherMachines(target, scope.binding).catch((error: unknown) => {
     console.warn("[chips] PR lookup on other machines failed", error);
     return null;
   });
-  // The person may have moved to another chat while the lookup ran: that chat's
-  // tools are not this click's to change.
-  if (!canHostVisitingPr(hostSessionId)) return true;
+  // The person may have moved to another chat or clicked another link while the
+  // lookup ran: the tools on screen are not this click's to change.
+  if (!isLatest() || !canHostVisitingPr(hostSessionId)) return true;
   const owner = found?.laneChats[0] ?? null;
   const common = {
     prNumber: target.number,
@@ -184,7 +200,7 @@ async function openPrFromElsewhere(
     console.warn("[chips] GitHub read of the PR failed", error);
     return null;
   });
-  if (!canHostVisitingPr(hostSessionId)) return true;
+  if (!isLatest() || !canHostVisitingPr(hostSessionId)) return true;
   if (!facts) return false;
   openVisitingPr(hostSessionId, {
     ...common,

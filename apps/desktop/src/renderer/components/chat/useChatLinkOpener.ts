@@ -6,7 +6,7 @@ import { useAppStoreApi } from "../../state/appStore";
 import { readMachineRowsForPin } from "../../state/crossMachineLanes";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useScoutTranscriptLinks } from "./chatPrProjectOpen";
-import { clickedPullRequest, openChatWebLink, openPullRequest, type PullRequestOpenScope } from "./chatPullRequestOpen";
+import { clickedPullRequest, openChatWebLink, openPullRequest, startLinkOpen, type PullRequestOpenScope } from "./chatPullRequestOpen";
 import { visitingPrHostOnScreen } from "./chatVisitingPrs";
 
 export type ChatLinkOpener = (url: string | null | undefined, modifiers?: LinkOpenModifiers | null) => void;
@@ -53,6 +53,7 @@ export function useTerminalLinkOpener({ sessionId, runtimePin, readLaneId }: {
     const openPage = () => openLinkFromUi(url, modifiers, { runtimePin });
     const pull = clickedPullRequest(url, modifiers);
     if (!pull) {
+      startLinkOpen();
       openPage();
       return;
     }

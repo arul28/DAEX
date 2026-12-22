@@ -648,13 +648,18 @@ struct PrDirectDetailScreen: View {
   @State private var shownInitialTab = false
   @State private var toast: ADEToastMessage?
 
+  /// Nil while the part has nothing to show.
   private var initialSection: String? {
     switch initialTab {
     case .overview: return nil
-    case .files: return "files"
-    case .checks: return "checks"
-    case .activity: return reviews.isEmpty ? "comments" : "reviews"
+    case .files: return files.isEmpty ? nil : "files"
+    case .checks: return shownChecks == nil ? nil : "checks"
+    case .activity: return !reviews.isEmpty ? "reviews" : comments.isEmpty ? nil : "comments"
     }
+  }
+
+  private var shownChecks: GitHubDirectChecks? {
+    checks.flatMap { $0.runs.isEmpty && $0.statuses.isEmpty ? nil : $0 }
   }
 
   var body: some View {
@@ -662,7 +667,8 @@ struct PrDirectDetailScreen: View {
       page
         .onChange(of: loading) {
           guard !loading, detail != nil, !shownInitialTab else { return }
-          shownInitialTab = true
+          // A part that failed to load can still show after a refresh.
+          shownInitialTab = initialSection != nil || !partial
           if let initialSection { proxy.scrollTo(initialSection, anchor: .top) }
         }
     }
@@ -684,6 +690,11 @@ struct PrDirectDetailScreen: View {
               .font(.system(size: 12))
               .foregroundStyle(ADEColor.warning)
               .fixedSize(horizontal: false, vertical: true)
+          }
+          // The header has this button, and there is no header without a pull request.
+          if detail == nil, initialPull == nil,
+             let url = prGitHubUrl(repoOwner: repo.owner, repoName: repo.name, githubPrNumber: number) {
+            openOnGitHub(url)
           }
         }
         if let detail {
@@ -743,8 +754,8 @@ struct PrDirectDetailScreen: View {
           }
           .id("files")
         }
-        if let checks, !(checks.runs.isEmpty && checks.statuses.isEmpty) {
-          section("Checks") { checksList(checks) }
+        if let shownChecks {
+          section("Checks") { checksList(shownChecks) }
             .id("checks")
         }
         if !reviews.isEmpty {
@@ -832,15 +843,18 @@ struct PrDirectDetailScreen: View {
         }
       }
       if let url = current.htmlUrl.flatMap(URL.init(string:)) {
-        Button {
-          openURL(url)
-        } label: {
-          Label("Open on GitHub", systemImage: "arrow.up.right.square")
-        }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .padding(.top, 4)
+        openOnGitHub(url).padding(.top, 4)
       }
     }
+  }
+
+  private func openOnGitHub(_ url: URL) -> some View {
+    Button {
+      openURL(url)
+    } label: {
+      Label("Open on GitHub", systemImage: "arrow.up.right.square")
+    }
+    .buttonStyle(ADEKitButtonStyle(prominent: true))
   }
 
   private var footer: some View {

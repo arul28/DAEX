@@ -287,6 +287,10 @@ final class GitHubIssuesMenuAvailability {
 
 // MARK: - Store
 
+struct GitHubIssueComputerChangedError: LocalizedError {
+  var errorDescription: String? { "This phone is on another computer now. Try again." }
+}
+
 @MainActor
 final class GitHubIssuesPaneStore: ObservableObject {
   enum Phase: Equatable {
@@ -384,6 +388,15 @@ final class GitHubIssuesPaneStore: ObservableObject {
   /// For an open issue: asks when the answer is not there, or is another computer's.
   func ensureWriteAccess() async {
     if canWrite == nil || sync.focusedMachineKey != writeAccessMachineKey { await refreshWriteAccess() }
+  }
+
+  /// Call right before an edit goes out: it is made with the computer's GitHub
+  /// sign-in, so it stops when the phone moved to another computer since
+  /// `canWrite` was answered.
+  func requireWriteAccess() throws {
+    guard canWrite == true, sync.focusedMachineKey == writeAccessMachineKey else {
+      throw GitHubIssueComputerChangedError()
+    }
   }
 
   /// Keep the list in step with an issue the detail screen changed.

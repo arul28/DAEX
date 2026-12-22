@@ -535,6 +535,7 @@ struct GitHubIssueDetailScreen: View {
     busy = true
     defer { busy = false }
     do {
+      try store.requireWriteAccess()
       let updated = try await syncService.updateGitHubIssue(
         repo,
         number: issue.number,
@@ -554,6 +555,7 @@ struct GitHubIssueDetailScreen: View {
     busy = true
     defer { busy = false }
     do {
+      try store.requireWriteAccess()
       let comment = try await syncService.commentOnGitHubIssue(repo, number: issue.number, body: body)
       comments.append(comment)
       draft = ""
