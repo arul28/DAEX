@@ -232,7 +232,6 @@ export async function collectNewestSessions<T extends { mtimeMs: number }>(args:
         if (args.scanStats) args.scanStats.unreadable += 1;
         continue;
       }
-      if (args.scanStats) args.scanStats.readable += 1;
       if (!record || recordsById.has(record.id)) continue;
       if (args.lookupId ? record.id !== args.lookupId : isAdeProbeSession(record)) continue;
       recordsById.set(record.id, record);

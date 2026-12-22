@@ -57,10 +57,11 @@ Shared and other:
 
 `list` runs one discoverer per provider (each failure caught), filters to the
 project unless `scope: "all"`, and returns rows newest first. A session a live
-tracked DAEX PTY owns is not listed. When a provider has session files and DAEX
-can read none of them, its scan fails. The clients ask for one provider at a
-time, so they get an error and not an empty list: the desktop dialog tries one
-more time, then names the provider.
+tracked DAEX PTY owns is not listed. When the list of one provider is empty after
+the filters and one of its files could not be read, the scan fails: the wanted
+session can be in that file. The clients ask for one provider at a time, so they
+get an error and not an empty list. The desktop dialog tries one more time, then
+names the provider.
 
 A scan runs on the brain's thread, so it stays short:
 
@@ -311,7 +312,10 @@ a cloud computer does not raise its access later.
 
 Droid opens a saved session in the mode that the session saved, and the mode in
 `--settings` does not change that. `maxAutonomyLevel` in `--settings` does, so an
-agent's Droid launch carries it. It has no plan level: an agent with plan-only
+agent's Droid launch carries it. Droid saves the lower level only after it opens
+the session, so the terminal keeps it as `launch.droidPermissionCeiling` and each
+later start sends it. A new mode picked in DAEX moves it (`droidCeilingAfterPick`).
+It has no plan level: an agent with plan-only
 access cannot open a Droid session in a terminal, and imports it as a chat.
 
 History: Claude and Codex through `externalChatHistoryImport.ts` (last 32 MB,

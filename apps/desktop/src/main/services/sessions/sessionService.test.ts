@@ -287,12 +287,14 @@ describe("sessionService resume metadata", () => {
           provider: "droid",
           targetKind: "session",
           targetId: "1fb9028f-cfac-47b9-b6ec-bfa8fa986c68",
-          launch: { routeHomeId },
+          launch: { routeHomeId, droidPermissionCeiling: "auto-low" },
         },
       });
     }
     expect(service.get("session-route-home")?.resumeMetadata?.launch.routeHomeId).toBe("r0123456789abcdef");
     expect(service.get("session-route-escape")?.resumeMetadata?.launch).not.toHaveProperty("routeHomeId");
+    // An agent's Droid import stays held to its access on every later start.
+    expect(service.get("session-route-home")?.resumeMetadata?.launch.droidPermissionCeiling).toBe("auto-low");
 
     activeDisposers.push(async () => db.close());
   });

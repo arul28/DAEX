@@ -259,6 +259,12 @@ export type TerminalResumeTargetKind = "session" | "thread";
 export type TerminalResumeLaunchConfig = {
   permissionMode?: AgentChatPermissionMode | null;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  /**
+   * The highest mode a Droid session that an agent imported may run in. Droid
+   * opens a saved session in the mode saved with it, so each start sends this.
+   * A mode picked later replaces it.
+   */
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   musePermissionMode?: AgentChatMusePermissionMode | null;
 
   devinPermissionMode?: AgentChatDevinPermissionMode | null;

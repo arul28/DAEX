@@ -17,6 +17,7 @@ import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cl
 import { claudeProjectSlugForCwd } from "./discoveryUtils";
 import { droidProjectSlugForCwd } from "./discoverDroid";
 import { qwenProjectSlugForCwd } from "./discoverQwen";
+import { buildTrackedCliResumeLaunchCommand } from "../../../shared/cliLaunch";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
 
 const computerUseMocks = vi.hoisted(() => ({
@@ -669,6 +670,12 @@ describe("externalSessionsService ACP provider imports", () => {
         expect(capped.droidSettings).toMatchObject({ maxAutonomyLevel: "low" });
         expect(capped.startupCommand).toContain(`${flag} ${id}`);
         expect(capped.args?.join(" ")).toContain("maxAutonomyLevel");
+        // Droid saves the lower level only after it opens the session, so a later start holds it too.
+        const later = (permissionMode?: "default" | "edit" | "full-auto") =>
+          buildTrackedCliResumeLaunchCommand(capped.resumeMetadata!, permissionMode ? { permissionMode } : {}).droidSettings;
+        expect(later()).toMatchObject({ maxAutonomyLevel: "low" });
+        expect(later(capped.resumeMetadata!.launch.permissionMode as "default")).toMatchObject({ maxAutonomyLevel: "low" });
+        expect(later("full-auto")).not.toHaveProperty("maxAutonomyLevel");
         expect((await open("droid", mode, null)).startupCommand).toBe(`droid ${flag} ${id}`);
         await expect(open("droid", mode, "plan")).rejects.toThrow(/plan-only access/);
       }

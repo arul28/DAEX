@@ -282,10 +282,7 @@ async function readCodexRolloutCached(
   scanStats: ExternalSessionDiscoveryArgs["scanStats"],
 ): Promise<CodexParsedRollout | null> {
   const hit = codexRolloutCache.get(filePath, size, mtimeMs);
-  if (hit) {
-    if (scanStats) scanStats.readable += 1;
-    return hit;
-  }
+  if (hit) return hit;
 
   if (scanStats) scanStats.filesRead += 1;
   let parsed: CodexParsedRollout | null = null;
@@ -315,7 +312,6 @@ async function readCodexRolloutCached(
     parsed = buildParsedRollout(bounded.head, bounded.tail, bounded.all, true);
   }
   codexRolloutCache.set(filePath, size, mtimeMs, parsed);
-  if (scanStats) scanStats.readable += 1;
   return parsed;
 }
 

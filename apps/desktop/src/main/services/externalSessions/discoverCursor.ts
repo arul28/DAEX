@@ -333,10 +333,7 @@ function readCursorStoreCached(
   scanStats: ExternalSessionDiscoveryArgs["scanStats"],
 ): CachedCursorStore {
   const hit = cursorStoreCache.get(artifact.filePath, artifact.size, artifact.mtimeMs);
-  if (hit && (!needPrompts || hit.prompts !== undefined)) {
-    if (scanStats) scanStats.readable += 1;
-    return hit;
-  }
+  if (hit && (!needPrompts || hit.prompts !== undefined)) return hit;
 
   const db = openExternalSessionDb(artifact.filePath, logger);
   if (!db) {
@@ -358,7 +355,6 @@ function readCursorStoreCached(
     }
     const entry: CachedCursorStore = { meta, ...(prompts !== undefined ? { prompts } : {}) };
     cursorStoreCache.set(artifact.filePath, artifact.size, artifact.mtimeMs, entry);
-    if (scanStats) scanStats.readable += 1;
     return entry;
   } catch {
     // Not cached: Cursor can hold the store locked for a moment, so the next scan reads it again.
@@ -374,10 +370,7 @@ function readCursorTranscriptCached(
   scanStats: ExternalSessionDiscoveryArgs["scanStats"],
 ): CachedCursorTranscript {
   const hit = cursorTranscriptCache.get(artifact.filePath, artifact.size, artifact.mtimeMs);
-  if (hit) {
-    if (scanStats) scanStats.readable += 1;
-    return hit;
-  }
+  if (hit) return hit;
 
   if (scanStats) scanStats.filesRead += 1;
   const bounded = readBoundedJsonlFile(
@@ -394,7 +387,7 @@ function readCursorTranscriptCached(
     messageCount: bounded?.all ? countExternalSessionUserMessages(bounded.all, "cursor") : null,
   };
   if (bounded) cursorTranscriptCache.set(artifact.filePath, artifact.size, artifact.mtimeMs, entry);
-  if (scanStats) scanStats[bounded ? "readable" : "unreadable"] += 1;
+  else if (scanStats) scanStats.unreadable += 1;
   return entry;
 }
 

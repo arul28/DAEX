@@ -507,6 +507,7 @@ function metadataForImport(args: {
     ...(overrides.codexApprovalPolicy ? { codexApprovalPolicy: overrides.codexApprovalPolicy } : {}),
     ...(overrides.codexSandbox ? { codexSandbox: overrides.codexSandbox } : {}),
     ...(overrides.codexConfigSource ? { codexConfigSource: overrides.codexConfigSource } : {}),
+    ...(overrides.droidPermissionCeiling ? { droidPermissionCeiling: overrides.droidPermissionCeiling } : {}),
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
@@ -1090,9 +1091,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // Awaited below; a failed scan must not leave its rejection unhandled.
     listInputsLoad.catch(() => {});
     const scanScope = projectScoped ? "project" : "all";
+    let unreadableFiles = 0;
     const settled = await Promise.all(providers.map(async (provider) => {
       const startedAt = performance.now();
-      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, readable: 0, longestBlockMs: 0 };
+      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
       const scanFields = (rows: number) => ({
         provider,
         scope: scanScope,
@@ -1111,10 +1113,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
         await fillMissingPromptCounts(rows);
-        // No answer is not "no sessions": the dialog tries again and names the agent.
-        if (!rows.length && scanStats.unreadable > 0 && scanStats.readable === 0) {
-          throw new Error("None of the session files could be read.");
-        }
+        unreadableFiles += scanStats.unreadable;
         // Files that exist but give no session at all: the provider may have changed its format.
         if (!rows.length && scanStats.unreadable > 0) args.logger.warn("external_sessions.scan", scanFields(0));
         else args.logger.info?.("external_sessions.scan", scanFields(rows.length));
@@ -1258,6 +1257,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         };
       })
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    // The session the person wants can be in the file that gave no answer, so
+    // this is not "no sessions": the dialog tries again, then names the agent.
+    if (!summaries.length && unreadableFiles > 0 && providers.length === 1) {
+      throw new Error("Some session files could not be read, and no other session was found.");
+    }
     // Every provider discovers up to `discoveryLimit` of its own, so an unscoped
     // union would otherwise hand back `limit x providers` rows for a caller that
     // asked for `limit`.

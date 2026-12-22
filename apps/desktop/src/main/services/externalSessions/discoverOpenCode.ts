@@ -86,13 +86,11 @@ export async function discoverOpenCodeSessions(
     ): TaggedRow[] => {
       if (!store) return [];
       try {
-        const rows = listOpenCodeStoreSessions(store, {
+        return listOpenCodeStoreSessions(store, {
           limit: requestedLimit,
           sessionId: lookupId,
           excludeAdeChat,
         }).map((row) => ({ row, adeOwned, store }));
-        if (args.scanStats) args.scanStats.readable += 1;
-        return rows;
       } catch (error) {
         if (args.scanStats) args.scanStats.unreadable += 1;
         // One malformed or mid-migration store must not take the healthy

@@ -2826,6 +2826,20 @@ function permissionModeToCursorFlags(permissionMode: AgentChatPermissionMode | n
   return [];
 }
 
+/**
+ * The stored Droid ceiling, moved to `picked` when a start picks another mode.
+ * The stored mode sent again is no pick: the generic word can name a higher
+ * Droid mode than the ceiling. A session with no ceiling gets none.
+ */
+export function droidCeilingAfterPick(
+  launch: TerminalResumeMetadata["launch"] | null | undefined,
+  picked: AgentChatPermissionMode | null | undefined,
+): AgentChatDroidPermissionMode | null {
+  const stored = launch?.droidPermissionCeiling ?? null;
+  if (!stored || picked == null || picked === launch?.permissionMode) return stored;
+  return droidPermissionModeFromLegacyPermissionMode(picked) ?? stored;
+}
+
 /** Droid's highest autonomy level under each mode; none for the modes with every level. */
 const DROID_MAX_AUTONOMY: Partial<Record<AgentChatDroidPermissionMode, "off" | "low" | "medium">> = {
   "read-only": "off",
@@ -3428,7 +3442,8 @@ function buildProviderResumeLaunchCommand(
   }
 
   if (metadata.provider === "droid") {
-    const { droidPermissionCeiling } = overrides;
+    const droidPermissionCeiling = overrides.droidPermissionCeiling
+      ?? droidCeilingAfterPick(metadata.launch, overrides.permissionMode);
     if (permissionMode == null && droidPermissionMode == null && !droidPermissionCeiling && !normalizeCliFlagValue(model) && !normalizeCliFlagValue(reasoningEffort)) {
       const parts = ["droid", options.fork ? "--fork" : "--resume"];
       if (targetId) parts.push(targetId);
