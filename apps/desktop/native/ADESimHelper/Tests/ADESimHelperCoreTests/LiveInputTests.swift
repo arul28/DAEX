@@ -243,6 +243,97 @@ final class LiveTouchPlayerTests: XCTestCase {
         XCTAssertEqual(edge(0.5, 0.5), .none)
         XCTAssertEqual(edge(0.5, 0.96), .none, "32 pt is past the edge")
     }
+
+    /// When finger 1 lifts out of a two-finger hold, the lift mask must name
+    /// finger 1 (not the remaining finger 2). Out-of-range sample times must be
+    /// capped to `maxAheadNs`, wake immediately for `beginScript()`, and
+    /// non-monotonic batches must be refused at parse time.
+    func testTwoToOneLiftIdentifiesLeftFingerAndBoundedLookaheadWakesForScripts() async {
+        // 1. Parser rejects non-monotonic sample timestamps.
+        if case .success = SimHelperCommandParser.parse(
+            line: #"{"type":"touch-live","udid":"U1","g":1,"p":"move","s":[[20,0.5,0.5],[10,0.5,0.4]]}"#
+        ) {
+            XCTFail("Expected non-monotonic touch-live timestamps to fail parsing")
+        }
+
+        // 2. 2 -> 1 finger transition lifts the finger that actually left (first contact).
+        let time = FakeTime()
+        var (player, reports) = makePlayer(time)
+        let first = CGPoint(x: 0.2, y: 0.5)
+        let second = CGPoint(x: 0.8, y: 0.5)
+        let secondMoved = CGPoint(x: 0.81, y: 0.5)
+        let start = time.now
+        await player.accept(LiveTouchBatch(
+            gesture: 10,
+            phase: .begin,
+            screenID: nil,
+            samples: [LiveTouchSample(atMs: 0, points: [first, second])]
+        ), arrivedNs: start)
+        _ = await reports.next()
+
+        await player.accept(LiveTouchBatch(
+            gesture: 10,
+            phase: .move,
+            screenID: nil,
+            samples: [LiveTouchSample(atMs: 10, points: [secondMoved])]
+        ), arrivedNs: start + 10_000_000)
+        let transition = await reports.next()
+        XCTAssertEqual(transition?.points, [secondMoved])
+        XCTAssertEqual(transition?.lifted, [first])
+
+        // 3. Huge future atMs is capped to maxAheadNs (30 ms) and wakes immediately for beginScript().
+        final class CancelGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var cancelled = false
+            func wait(onEnter: @escaping () -> Void) async {
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        let resumeNow: Bool = lock.withLock {
+                            if cancelled { return true }
+                            continuation = cont
+                            return false
+                        }
+                        onEnter()
+                        if resumeNow { cont.resume() }
+                    }
+                } onCancel: {
+                    let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                        cancelled = true
+                        let pending = continuation
+                        continuation = nil
+                        return pending
+                    }
+                    cont?.resume()
+                }
+            }
+            var wasCancelled: Bool { lock.withLock { cancelled } }
+        }
+        let sleepEntered = XCTestExpectation(description: "pump entered sleep")
+        let gate = CancelGate()
+        let (scriptReports, scriptSink) = AsyncStream.makeStream(of: Report.self)
+        var scriptIter = scriptReports.makeAsyncIterator()
+        let realSleepClock = LiveTouchPlayer.Clock(
+            nowNs: { 100_000_000 },
+            sleepNs: { ns in
+                XCTAssertLessThanOrEqual(ns, LiveTouchPlayer.maxAheadNs)
+                await gate.wait { sleepEntered.fulfill() }
+            }
+        )
+        let scriptPlayer = LiveTouchPlayer(clock: realSleepClock) { _ in
+            LiveTouchTarget(pointWidth: 400, pointHeight: 800) { phase, points, lifted, edge, timestamp in
+                scriptSink.yield(Report(phase: phase, points: points, lifted: lifted, edge: edge, timestamp: timestamp))
+            }
+        }
+        await scriptPlayer.accept(batch(11, .begin, [(0, 0.5)]), arrivedNs: 100_000_000)
+        _ = await scriptIter.next()
+        await scriptPlayer.accept(batch(11, .move, [(500_000, 0.4)]), arrivedNs: 100_000_000)
+        await fulfillment(of: [sleepEntered], timeout: 1.0)
+        await scriptPlayer.beginScript()
+        XCTAssertTrue(gate.wasCancelled)
+        let liftedByScript = await scriptIter.next()
+        XCTAssertEqual(liftedByScript?.phase, .end)
+    }
 }
 
 /// An encoder that finishes a frame only when the test says so.

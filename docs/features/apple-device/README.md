@@ -697,9 +697,11 @@ Phone, web and other desktops get the stream through `appleStreamRelay.ts`: a
 single-use ticket over sync (`apple.streamTicket`, capture capped at
 `apple.remoteBitrateKbpsCap`, default 8000 kb/s, returning `viewerId` and
 `liveInput: true`), then a WebSocket carrying the helper's records (`profile: "remote"`,
-HEVC when supported, downscaled to `maxLongEdge: 1600`, no periodic keyframes). The
-ticket carries pixel and point size. A joiner gets the cached config and keyframe,
-then no deltas until a fresh keyframe.
+HEVC only when every attached/pending viewer on the lane requests `"hevc"`,
+downgrading in place to H.264 whenever an H.264-only viewer joins, downscaled to
+`maxLongEdge: 1600`, no periodic keyframes). The ticket carries pixel and point
+size. A joiner gets the cached config and keyframe, then no deltas until a fresh
+keyframe.
 
 A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): soft bitrate
 steps begin above 60 ms of sustained delay, and past `APPLE_STREAM_LAG_BUDGET_MS`
@@ -743,11 +745,12 @@ changes focus and ends control of the previous side. Done or folding to the
 cover dismisses the companion and keeps the original viewer mounted.
 
 - **Watching** is the default. The viewer fills the stage edge-to-edge with one
-  draggable, tuckable Floating Orb (`LiveStageMenuButton` -> `LiveStageOrbMenu`)
-  holding Take over, Placement (`Beside`, `Above`, `Full`), primary device tiles,
-  Fold pose / Source rows, `More`, and an explicit `Exit viewer` action. Hold the
-  picture to take over. Device tools include Build, Relaunch, inspection,
-  recording and a searchable log where the host allows them.
+  draggable, tuckable Floating Orb (`LiveStageMenuButton` -> `LiveStageOrbMenu`
+  in `LiveStageOrbMenu.swift`) holding Take over, Placement (`Beside`, `Above`,
+  `Full`), primary device tiles, Fold pose / Source rows, `More`, and an
+  explicit `Exit viewer` action. Hold the picture to take over. Device tools
+  include Build, Relaunch, inspection, recording and a searchable log where the
+  host allows them.
 - **Controlling** sends every touch (with timed coalesced samples and edge flags)
   to the simulator over the live stream WebSocket once `apple.controlGrant` is
   active (falling back to `apple.input` on older hosts) and defers system edge
@@ -757,9 +760,10 @@ cover dismisses the companion and keeps the original viewer mounted.
   the lane's own, or another chat claimed it.
 - **Fold mirroring & glass pin.** An iPhone Duo controlling a Duo simulator in
   full screen streams live hinge angles (`{t:"hinge"}` -> `HingeServo`) and
-  physical orientation directly over the stream WebSocket while pinning the raw
-  panel framebuffer 1:1 to the physical glass and keeping the window locked to
-  the simulator's guest orientation.
+  physical orientation directly over the stream WebSocket while
+  `LiveStageGlass` (`LiveStageGlassOrientation.swift`) pins the raw panel
+  framebuffer 1:1 to the physical glass and locks the window to the simulator's
+  guest orientation.
 - **Input** follows `useAppleDeviceInput`: a fraction of the drawn picture,
   turned back, times the helper's point metrics from the stream config. With
   `liveTouch: true` the finger streams as `apple.input` `touch` begin/move/end

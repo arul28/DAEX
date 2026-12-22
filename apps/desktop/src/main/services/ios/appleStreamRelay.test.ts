@@ -1066,6 +1066,37 @@ describe("createAppleStreamRelay forwarding", () => {
     expect(relay.viewerCount("lane-a")).toBe(3);
   });
 
+  it("never stomps an H.264 viewer with HEVC and downgrades an active HEVC stream cleanly when H.264 joins", async () => {
+    const requestKeyframe = vi.fn(() => true);
+    const { relay, upstream, openSource } = harness({ requestKeyframe });
+
+    // First viewer requests HEVC -> lane opens on HEVC.
+    expect(relay.resolveRemoteCodec("lane-a", "hevc")).toBe("hevc");
+    const hevcTicket = relay.issue({ laneId: "lane-a", preferredCodec: "hevc" });
+    const hevcSocket = fakeSocket();
+    await relay.attach(hevcSocket, { ticket: hevcTicket.ticket, token: hevcTicket.token });
+    expect(openSource).toHaveBeenCalledWith({ laneId: "lane-a", preferredCodec: "hevc" });
+    upstream.push(configRecord);
+    upstream.push(keyframeRecord);
+    hevcSocket.sent.length = 0;
+
+    // Legacy / web H.264 viewer requests a ticket -> resolveRemoteCodec picks H.264,
+    // attaching downgrades upstream in place, clears the cached HEVC keyframe so the
+    // H.264 viewer never decodes it, and requests a fresh H.264 IDR.
+    expect(relay.resolveRemoteCodec("lane-a", "h264")).toBe("h264");
+    const h264Ticket = relay.issue({ laneId: "lane-a", preferredCodec: "h264" });
+    const h264Socket = fakeSocket();
+    await relay.attach(h264Socket, { ticket: h264Ticket.ticket, token: h264Ticket.token });
+    expect(openSource).toHaveBeenLastCalledWith({ laneId: "lane-a", preferredCodec: "h264" });
+    expect(requestKeyframe).toHaveBeenCalledWith({ laneId: "lane-a" });
+    // Config record is codec-independent, cached HEVC keyframe was dropped.
+    expect(h264Socket.sent).toEqual([configRecord]);
+
+    // While the H.264 viewer is attached, another HEVC viewer must stay on H.264.
+    expect(relay.resolveRemoteCodec("lane-a", "hevc")).toBe("h264");
+    relay.dispose();
+  });
+
   it("stops forwarding on hidden and resumes on visible", async () => {
     const { relay, upstream, openSource } = harness();
     const ticket = relay.issue({ laneId: "lane-a" });

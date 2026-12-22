@@ -1742,6 +1742,49 @@ describe("iosSimulatorService boot contract", () => {
       expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
       await expect(service.requestStreamKeyframe({ laneId: "lane-a", profile: "remote" })).resolves.toEqual({ applied: false });
       expect(helper.sent.at(-1)).toMatchObject({ type: "force-keyframe", profile: "remote" });
+
+      // Remote-only stopStream must still resolve remoteStream.deviceUdid before clearing it.
+      await service.stopStream({ laneId: "lane-a" });
+      expect(helper.sent.at(-1)).toMatchObject({ type: "capture-stop", udid: "device-1" });
+      expect(service.getStreamStatus({ laneId: "lane-a", profile: "remote" }).running).toBe(false);
+      // Capping a stopped remote profile must report stopped rather than falling through to local.
+      const cappedStopped = await service.capLiveStream({ laneId: "lane-a", profile: "remote", bitrateKbps: 2000 });
+      expect(cappedStopped?.running).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("compensates with capture-stop if remote stream stops while capLiveStream is in flight", async () => {
+    const capGate: { finish: (() => void) | null } = { finish: null };
+    const { service, helper, dispose } = setup({
+      helperCapabilities: ["streamProfiles", "hevc"],
+      helperAnswer: (command) => {
+        if (command.type === "capture-start" && command.profile === "remote" && command.bitrateKbps === 1800) {
+          return new Promise((resolve) => {
+            capGate.finish = () => resolve({ type: "capture-started", url: "http://127.0.0.1:1/stream", token: "t" });
+          });
+        }
+        return undefined;
+      },
+    });
+    try {
+      await service.startStream({
+        deviceUdid: "device-1",
+        laneId: "lane-a",
+        profile: "remote",
+        preferredCodec: "hevc",
+        maxLongEdge: 1600,
+        bitrateKbps: 4000,
+      });
+      const capping = service.capLiveStream({ laneId: "lane-a", profile: "remote", bitrateKbps: 1800 });
+      await vi.waitFor(() => expect(capGate.finish).not.toBeNull());
+      // Stop remote while capLiveStream's capture-start is still pending.
+      await service.stopStream({ laneId: "lane-a", profile: "remote" });
+      capGate.finish?.();
+      const result = await capping;
+      expect(result?.running).toBe(false);
+      expect(helper.sent.filter((cmd) => cmd.type === "capture-stop" && cmd.profile === "remote")).toHaveLength(2);
     } finally {
       dispose();
     }
