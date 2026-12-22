@@ -223,6 +223,8 @@ History reads provider-owned files in place and never copies or rewrites them.
 - **Lifetime stats survive lane deletion**: deleting a lane writes one
   aggregate `lane_usage_tombstones` row first
   ([Lanes](../lanes/README.md#what-a-deleted-lane-leaves-behind)).
+- **A chat copied from T3 Code is not use of DAEX.** It keeps its old dates, so
+  every count, active day and streak leaves it out (`RAN_IN_DAEX_SQL`).
 
 ## Where a token price comes from
 

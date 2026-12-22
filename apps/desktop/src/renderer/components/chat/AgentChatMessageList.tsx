@@ -3310,6 +3310,14 @@ function renderEvent(
   }
 ) {
   const event = envelope.event;
+  // Keep imported text inert in a continuation as well as in the source
+  // reader. In particular, never hydrate scenes or fetch embedded images.
+  if ((event.type === "user_message" || event.type === "text") && event.messageId?.startsWith("t3-history:")) {
+    return <div className="whitespace-pre-wrap break-words py-2">
+      <div className="text-xs opacity-60">{event.type === "user_message" ? "You" : "Assistant"} · T3 Code</div>
+      {event.text}
+    </div>;
+  }
   // False only for a row the view opened with (no entrance on a switch).
   const playEntrance = options?.playEntrance !== false;
 

@@ -12090,6 +12090,20 @@ export function createAdeRpcRequestHandler(args: {
       return brainPingReply(nowIso());
     }
 
+    if (method === "desktop.importT3History" || method === "desktop.forkT3History") {
+      if (!mayUseThisDesktopOnlyActions(session) || session.identity.remoteMcpConnectionId || !runtime.agentChatService) {
+        throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "Chat import requires the local desktop.");
+      }
+      if (method === "desktop.forkT3History") {
+        return runtime.agentChatService.forkT3History(
+          params.fork as Parameters<typeof runtime.agentChatService.forkT3History>[0],
+        );
+      }
+      return runtime.agentChatService.importT3History(
+        params.histories as Parameters<typeof runtime.agentChatService.importT3History>[0],
+      );
+    }
+
     if (method.startsWith("sync.")) {
       const syncService = runtime.syncService;
       if (!syncService) {

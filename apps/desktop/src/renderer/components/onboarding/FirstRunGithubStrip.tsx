@@ -202,12 +202,10 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
         aria-label="Sign in with GitHub CLI"
         data-testid="first-run-github"
       >
-        <span className="ade-fr-device-glyph">
-          <GithubLogo size={20} weight="fill" />
-        </span>
-        <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Sign in with GitHub CLI</span>
-          <span className="ade-fr-device-sub ade-fr-github-sub">
+        <GithubLogo size={20} weight="fill" className="ade-fr-github-mark" aria-hidden />
+        <span className="ade-fr-github-text">
+          <span className="ade-fr-github-title">Sign in with GitHub CLI</span>
+          <span className="ade-fr-github-sub">
             Run <code>gh auth login</code> in a terminal, then check again.
           </span>
           {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
@@ -228,12 +226,12 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
   const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
   const pickReposOnly = !appOnly && github.signedUpWithGithub;
   const title = appOnly
-    ? `Unlock free ${BRAND.CLOUD_NAME} & mobile access`
+    ? `${BRAND.CLOUD_NAME} and iPhone access`
     : pickReposOnly
       ? "Pick your repositories"
       : "Connect GitHub";
   const sub = appOnly
-    ? "Your local GitHub is ready. Connect once for free cloud computers, free models, and iPhone access."
+    ? "Connect once for free cloud computers and free models."
     : pickReposOnly
       ? `Signed in with GitHub. Choose which repos ${BRAND.NAME} can access.`
       : `Access your repos and free ${BRAND.CLOUD_NAME} computers.`;
@@ -258,12 +256,10 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
       aria-label={title}
       data-testid="first-run-github"
     >
-      <span className="ade-fr-device-glyph">
-        <GithubLogo size={20} weight="fill" />
-      </span>
-      <span className="ade-fr-device-text">
-        <span className="ade-fr-device-title">{title}</span>
-        <span className="ade-fr-device-sub ade-fr-github-sub">{sub}</span>
+      <GithubLogo size={20} weight="fill" className="ade-fr-github-mark" aria-hidden />
+      <span className="ade-fr-github-text">
+        <span className="ade-fr-github-title">{title}</span>
+        <span className="ade-fr-github-sub">{sub}</span>
         {account.connecting ? (
           <span className="ade-fr-github-panel" role="status">
             <span>{installing ? "Pick your repos and authorize in your browser." : "Finish signing in to GitHub in your browser."}</span>

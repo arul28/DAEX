@@ -922,6 +922,7 @@ export function createSessionService({
       "claude-orchestrated",
       "codex-orchestrated",
       "opencode-orchestrated",
+      "t3-chat",
       "codex-chat",
       "claude-chat",
       "opencode-chat",
@@ -1326,9 +1327,11 @@ export function createSessionService({
             end,
             d.path || c.id || ',',
             d.depth + 1
+          -- Keep the parent lookup ahead of the lane predicate. Otherwise
+          -- SQLite can scan an entire busy lane for every root on the page.
           from descendants d
-          join session_spawn_lineage sl on sl.orchestration_parent_session_id = d.session_id
-          join terminal_sessions c on c.id = sl.session_id
+          cross join session_spawn_lineage sl on sl.orchestration_parent_session_id = d.session_id
+          cross join terminal_sessions c on c.id = sl.session_id
           where d.is_chat = 1
             and sl.spawn_kind = 'subagent'
             and coalesce(sl.is_hidden, 0) = 0
@@ -2894,6 +2897,8 @@ export function createSessionService({
       ptyId,
       title,
       startedAt,
+      lastActivityAt,
+      importedHistory,
       transcriptPath,
       tracked,
       toolType,
@@ -2910,6 +2915,8 @@ export function createSessionService({
       tracked: boolean;
       title: string;
       startedAt: string;
+      lastActivityAt?: string | null;
+      importedHistory?: { preview: string; pinned: boolean; settledAt: string | null; snoozedUntil: string | null };
       transcriptPath: string;
       toolType?: TerminalToolType | null;
       resumeCommand?: string | null;
@@ -2936,8 +2943,9 @@ export function createSessionService({
         `
           insert into terminal_sessions(
             id, lane_id, pty_id, tracked, title, started_at, ended_at, exit_code, transcript_path,
-            head_sha_start, head_sha_end, status, last_output_preview, last_output_at, summary, tool_type, resume_command, resume_metadata_json, chat_session_id, owner_pid, owner_process_started_at, goal
-          ) values (?, ?, ?, ?, ?, ?, null, null, ?, null, null, 'running', null, null, null, ?, ?, ?, ?, ?, ?, ?)
+            head_sha_start, head_sha_end, status, last_output_preview, last_output_at, summary, tool_type, resume_command, resume_metadata_json, chat_session_id, owner_pid, owner_process_started_at, goal,
+            pinned, settled_at, settle_override, snoozed_until, snoozed_at
+          ) values (?, ?, ?, ?, ?, ?, ?, null, ?, null, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         [
           sessionId,
@@ -2946,7 +2954,11 @@ export function createSessionService({
           tracked ? 1 : 0,
           title,
           startedAt,
+          importedHistory ? lastActivityAt ?? startedAt : null,
           transcriptPath,
+          importedHistory ? "completed" : "running",
+          importedHistory?.preview ?? null,
+          normalizeIsoTimestamp(lastActivityAt),
           normalizedToolType,
           normalizedResumeCommand ?? null,
           // The launcher's lineage is stored even when the provider has no
@@ -2956,6 +2968,11 @@ export function createSessionService({
           normalizedOwnerPid,
           normalizedOwnerProcessStartedAt,
           normalizedGoal,
+          importedHistory?.pinned ? 1 : 0,
+          importedHistory?.settledAt ?? null,
+          importedHistory ? (importedHistory.settledAt ? "settled" : "active") : null,
+          importedHistory?.snoozedUntil ?? null,
+          importedHistory?.snoozedUntil ? lastActivityAt ?? startedAt : null,
         ]
       );
       const createdLineage = normalizeSpawnLineage(resumeMetadata);
@@ -2972,6 +2989,33 @@ export function createSessionService({
         spawnLineageBackfillComplete = false;
       }
       emitChanged({ sessionId, reason: "created" });
+    },
+
+    /** Initial import only. A historical preview is not new activity or a wake. */
+    setImportedTimestamps(sessionId: string, timestamps: {
+      startedAt?: string | null;
+      lastActivityAt?: string | null;
+      lastOutputPreview?: string | null;
+    }): void {
+      const startedAt = normalizeIsoTimestamp(timestamps.startedAt);
+      const activityAt = normalizeIsoTimestamp(timestamps.lastActivityAt);
+      const sets: string[] = [];
+      const values: (string | null)[] = [];
+      if (startedAt) {
+        sets.push("started_at = ?");
+        values.push(startedAt);
+      }
+      if (activityAt) {
+        sets.push("last_output_at = ?");
+        values.push(activityAt);
+      }
+      if (timestamps.lastOutputPreview !== undefined) {
+        sets.push("last_output_preview = ?");
+        values.push(timestamps.lastOutputPreview);
+      }
+      if (sets.length && db.runChanged(
+        `update terminal_sessions set ${sets.join(", ")} where id = ?`, [...values, sessionId],
+      )) emitChanged({ sessionId, reason: "meta-updated" });
     },
 
     setChatSessionId(sessionId: string, chatSessionId: string | null): void {

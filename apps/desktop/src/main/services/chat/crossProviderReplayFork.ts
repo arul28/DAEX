@@ -629,13 +629,16 @@ export function fitTranscriptReplayToBudget(
   // sending it anyway would overflow the target context window. With a pin the
   // first turn is left to it.
   const fitNewest = (lead: TranscriptReplayTurn[]): TranscriptReplayTurn[] => {
-    const fitted: TranscriptReplayTurn[] = [];
-    for (let index = document.turns.length - 1; index >= (lead.length ? 1 : 0); index -= 1) {
-      const turn = document.turns[index]!;
-      if (renderReplayDocument(document.header, [...lead, turn, ...fitted]).length > budget) break;
-      fitted.unshift(turn);
+    // Each turn adds one blank line and its text. Rebuilding the whole
+    // string for each candidate was quadratic on long imported chats.
+    let chars = renderReplayDocument(document.header, lead).length;
+    let start = document.turns.length;
+    while (start > (lead.length ? 1 : 0)) {
+      chars += 2 + document.turns[start - 1]!.text.length;
+      if (chars > budget) break;
+      start--;
     }
-    return fitted;
+    return document.turns.slice(start);
   };
   let kept = fitNewest(pin ? [pin] : []);
   // The newest turn outranks the pin: when only it fits, the pin goes.

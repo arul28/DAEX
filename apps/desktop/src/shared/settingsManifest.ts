@@ -563,6 +563,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Privacy",
   },
   {
+    id: "advanced.import-apps",
+    label: "Import from another app",
+    keywords: ["import", "migrate", "switch", "move", "transfer", "t3", "t3 code", "chats", "projects", "history"],
+    tab: "advanced",
+    anchor: "import-apps",
+    scope: "machine",
+    // Reads another desktop app's files on this computer.
+    web: "hidden",
+    group: "Import from another app",
+  },
+  {
     id: "advanced.database-copies",
     label: "Database copies",
     keywords: ["database", "backup", "copy", "snapshot", "restore", "go back", "downgrade", "previous version", "bak", "data"],

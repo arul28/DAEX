@@ -28,6 +28,7 @@ import {
   captureSecretRequestedAnalytics,
   captureAgentCardAnalytics,
   captureSessionImportAnalytics,
+  captureT3ImportAnalytics,
   captureWebhookUrlCreatedAnalytics,
   captureAutomationRunOnChangedAnalytics,
   captureAutomationTestAnalytics,
@@ -313,13 +314,15 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["quiet turn restart failed", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "restart_resume", outcome: "failed", provider: "codex" }), "chat", "turn_restarted", "failed", "codex"],
     ["quiet turn kept waiting", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "wait", outcome: "completed", provider: "cursor" }), "chat", "turn_kept_waiting", "completed", "cursor"],
     ["stalled Codex turn nudged", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "nudge", outcome: "completed", provider: "codex" }), "chat", "turn_nudged", "completed", "codex"],
+    ["T3 Code import completed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "completed", copied: 40 }), "projects", "t3_import", "completed", undefined, { count_bucket: "6_plus" }],
+    ["T3 Code import failed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "failed", copied: 0 }), "projects", "t3_import", "failed", undefined, { count_bucket: "0" }],
     ["stalled Codex turn retried", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "retry_same_runtime", outcome: "completed", provider: "codex" }), "chat", "turn_retried", "completed", "codex"],
-  ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string) => {
+  ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string, extra?: Record<string, string>) => {
     const { analytics, captured } = recorder();
     capture(analytics);
     expect(captured).toHaveLength(1);
     const properties = (captured[0] as { properties: Record<string, unknown> }).properties;
-    expect(properties).toEqual({ feature, action, outcome, ...(provider ? { provider } : {}) });
+    expect(properties).toEqual({ feature, action, outcome, ...(provider ? { provider } : {}), ...extra });
     expect(sanitizeProductAnalyticsProperties("ade_feature_used", properties as never)).toEqual(properties);
   });
 });

@@ -223,6 +223,9 @@ describe("home widgets IPC", () => {
     await invoke(HOME_WIDGETS_IPC.clipboardPresence, shown.event, "shown");
     await invoke(HOME_WIDGETS_IPC.clipboardPresence, hidden.event, "hidden");
     await copy("while shown");
+    // Fake timers don't wait for the read behind a poll, and a poll still
+    // reading skips the next tick: allow more than one.
+    await vi.waitFor(async () => expect(await texts()).toEqual(["while shown"]), { timeout: 5_000 });
     // The window that showed it closes; the other still hides it.
     shown.wc.emit("destroyed");
     await vi.advanceTimersByTimeAsync(0);
@@ -233,7 +236,7 @@ describe("home widgets IPC", () => {
     hidden.wc.emit("did-navigate");
     await vi.advanceTimersByTimeAsync(0);
     await copy("watched again");
-    expect(await texts()).toEqual(["watched again", "while shown"]);
+    await vi.waitFor(async () => expect(await texts()).toEqual(["watched again", "while shown"]), { timeout: 5_000 });
   });
 });
 

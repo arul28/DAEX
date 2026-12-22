@@ -603,68 +603,23 @@ describe("multi-project RPC server", () => {
     }
   });
 
-  it("rejects cto-only account actions for a session-bound caller under a cto runtime", async () => {
+  it.each([
+    ["for a session-bound caller under a cto runtime", "cto", { identity: { callerId: "chat-1", role: "cto", chatSessionId: "chat-1" } }],
+    ["when the caller sends no identity", undefined, {}],
+  ] as const)("rejects cto-only account actions %s", async (_name, defaultRole, params) => {
     const { registry } = createRegistry();
     const accountAuthService = makeAccountAuthServiceMock();
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    process.env.ADE_DEFAULT_ROLE = "cto";
+    restoreEnvVar("ADE_DEFAULT_ROLE", defaultRole);
     try {
       const handler = createMultiProjectRpcRequestHandler({
         serverVersion: "test",
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {
-          identity: {
-            callerId: "chat-1",
-            role: "cto",
-            chatSessionId: "chat-1",
-          },
-        },
-      });
+      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params });
       await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
-      ).rejects.toThrow(/requires the cto role/);
-      expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
-      handler.dispose();
-    } finally {
-      restoreEnvVar("ADE_DEFAULT_ROLE", previousDefaultRole);
-    }
-  });
-
-  it("rejects cto-only account actions when the caller sends no identity", async () => {
-    const { registry } = createRegistry();
-    const accountAuthService = makeAccountAuthServiceMock();
-    const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    delete process.env.ADE_DEFAULT_ROLE;
-    try {
-      const handler = createMultiProjectRpcRequestHandler({
-        serverVersion: "test",
-        projectRegistry: registry,
-        accountAuthService,
-      });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {},
-      });
-      await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
+        handler({ jsonrpc: "2.0", id: 2, method: "account.call", params: { action: "getToken" } }),
       ).rejects.toThrow(/requires the cto role/);
       expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
       handler.dispose();
@@ -1730,6 +1685,25 @@ describe("calls from another machine's agents", () => {
     const desktopCallers = desktop.runtime.agentChatService.getSessionSummary.mock.calls.map((call) => call[0]);
     expect(desktopCallers.some((caller) => String(caller).startsWith("remote:"))).toBe(false);
     desktop.handler.dispose();
+  });
+
+  it("routes history writes only from this desktop, even if a paired client claims its name", async () => {
+    for (const [peerDeviceId, chatSessionId] of [[null, null], ["device-a", null], [null, "agent-1"]] as const) {
+      const target = makeTarget({
+        peerDeviceId, initialize: { clientName: DESKTOP_CLIENT_NAMES.local, identity: { role: "cto", chatSessionId } },
+      });
+      await target.init;
+      for (const name of ["importT3History", "forkT3History"] as const) {
+        const run = target.runtime.agentChatService[name] = vi.fn(async () => name);
+        const call = target.handler({
+          jsonrpc: "2.0", id: 1, method: `desktop.${name}`, params: { projectId: target.project.projectId, histories: [], fork: {} },
+        });
+        if (peerDeviceId || chatSessionId) await expect(call).rejects.toThrow(/local desktop/);
+        else await expect(call).resolves.toBe(name);
+        expect(run).toHaveBeenCalledTimes(peerDeviceId || chatSessionId ? 0 : 1);
+      }
+      target.handler.dispose();
+    }
   });
 
   it("maps only the paired caller's own wait to its remote chat identity", async () => {
