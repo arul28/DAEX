@@ -610,6 +610,16 @@ export type TerminalSessionSummary = {
   parentIdentityKey?: string | null;
   /** The scout whose chat started this one (`parentIdentityKey` is then `cto`); absent for a project's CTO. */
   parentBotId?: string | null;
+  /**
+   * What the chat itself is, when it is not a Work chat: a CTO's or scout's
+   * chat (`identityKey`, and `botId` for a scout) or a side chat. A terminal
+   * such a chat opened carries its chat's. A session list leaves these rows
+   * out; a read by id still answers, so it carries this and the reader can tell
+   * (`isHiddenFromWork`). Absent on every Work row.
+   */
+  identityKey?: string | null;
+  botId?: string | null;
+  sideChatParentSessionId?: string | null;
   /** Cursor Cloud agent id when this chat is a live view of a cloud agent. */
   cursorCloudAgentId?: string | null;
   /**
@@ -698,6 +708,17 @@ export function isTerminalSessionDone(
 ): boolean {
   return Boolean(row.settledAt) || Boolean(row.archivedAt)
     || row.status === "completed" || row.status === "failed" || row.status === "disposed";
+}
+
+/**
+ * A chat with a place of its own, never a Work row: a CTO's or scout's chat
+ * (its own page) or a side chat (inside its main chat). Also a terminal one of
+ * them opened, which may be an open tab but is never a row.
+ */
+export function isHiddenFromWork(
+  row: { identityKey?: string | null; sideChatParentSessionId?: string | null },
+): boolean {
+  return Boolean(row.identityKey || row.sideChatParentSessionId);
 }
 
 /**

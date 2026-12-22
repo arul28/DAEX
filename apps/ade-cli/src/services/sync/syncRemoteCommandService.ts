@@ -10,7 +10,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenChatMarker, hiddenChatMarkerWithoutSummary, hiddenOwnerMarker, listSessionsWithChatProjection, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -2836,6 +2836,10 @@ function projectChatLineage(
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    // A chat the CTO or a scout started links to that page, never to a chat row.
+    ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
+    ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),
+    ...hiddenChatMarker(chat),
   };
 }
 
@@ -2908,17 +2912,24 @@ async function getRemoteWorkSession(
   // Runtime fields are projected for running rows only; a closed row must not
   // borrow a live `runtimeState` (or a leftover pending input) from its summary.
   let projected = false;
-  if (enriched.status === "running" && isChatToolType(enriched.toolType)) {
+  if (isChatToolType(enriched.toolType)) {
+    let chat: AgentChatSessionSummary | null = null;
     try {
-      const chat = await args.agentChatService?.getSessionSummary(enriched.id);
-      if (chat) {
-        enriched = projectChatOntoSession(enriched, chat);
-        projected = true;
-      }
+      chat = await args.agentChatService?.getSessionSummary(enriched.id) ?? null;
     } catch {
       // Detail reads should still return the persisted session if chat state
       // hydration fails during runtime restart/recovery.
     }
+    if (!chat) {
+      enriched = { ...enriched, ...await hiddenChatMarkerWithoutSummary(args.agentChatService, enriched.id, args.logger) };
+    } else if (enriched.status === "running") {
+      enriched = projectChatOntoSession(enriched, chat);
+      projected = true;
+    } else {
+      enriched = projectChatLineage(enriched, chat);
+    }
+  } else {
+    enriched = { ...enriched, ...await hiddenOwnerMarker(args.agentChatService, enriched, args.logger) };
   }
   // A chat row's stored `status: "running"` is not turn liveness. With no
   // summary to project, a row that carries a failure marker is read as resting
@@ -4411,7 +4422,7 @@ async function buildLaneListSnapshots(
   options: ListLanesArgs = {},
 ): Promise<LaneListSnapshot[]> {
   const [rawSessions, chatSessions, stateSnapshots, batchAssessment] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ limit: 500 })),
+    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ limit: 500 }))),
     args.agentChatService?.listSessions(undefined, { includeAutomation: true }).catch(() => [])
       ?? Promise.resolve([]),
     Promise.resolve(args.laneService.listStateSnapshots()),
@@ -4475,7 +4486,7 @@ async function buildLaneDetailPayload(
     overlaps,
     envInitProgress,
   ] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ laneId, limit: 200 })),
+    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ laneId, limit: 200 }))),
     args.agentChatService?.listSessions(laneId, { includeAutomation: true }).catch(() => []) ?? Promise.resolve([]),
     Promise.resolve(args.laneService.getStateSnapshot(laneId)),
     args.gitService?.listRecentCommits({ laneId, limit: 20 }) ?? Promise.resolve([]),

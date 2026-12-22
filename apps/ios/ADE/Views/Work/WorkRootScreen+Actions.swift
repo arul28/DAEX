@@ -111,6 +111,7 @@ extension WorkRootListScreen {
       activeLaunches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : [],
       sideChatPointerOverrides: syncService.sideChatPointerOverrides,
       knownSideChatSessionIds: syncService.knownSideChatSessionIds,
+      knownIdentitySessionIds: syncService.knownIdentitySessionIds,
       deletingLaneIds: syncService.pendingLaneDeletionIds,
       focusedRosterLive: localProjectionIsCurrent && focusedListed && activeRoster != nil
         && syncService.connectionState == .connected && syncService.rosterLiveOnConnection,
@@ -1832,6 +1833,7 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var activeLaunches: [ChatLaunchEntry]
   var sideChatPointerOverrides: [String: SyncSideChatPointer]
   var knownSideChatSessionIds: Set<String>
+  var knownIdentitySessionIds: Set<String> = []
   var deletingLaneIds: Set<String>
   var focusedRosterLive: Bool
   var pullRequests: [PullRequestListItem]
@@ -1870,7 +1872,8 @@ func workPrepareAndBuildRootSessionPresentation(
 ) -> WorkRootPreparedPresentationResult {
   var chatSummariesSnapshot = input.localChatSummaries
   let knownChatSummaries = input.syncChatSummaryCache.merging(chatSummariesSnapshot) { _, current in current }
-  var identitySessionIds = Set<String>(knownChatSummaries.compactMap { sessionId, summary in
+  var identitySessionIds = input.knownIdentitySessionIds
+  identitySessionIds.formUnion(knownChatSummaries.compactMap { sessionId, summary in
     guard let identityKey = summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines),
           !identityKey.isEmpty else { return nil }
     return sessionId

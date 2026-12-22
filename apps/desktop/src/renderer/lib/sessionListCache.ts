@@ -1,5 +1,7 @@
 import type { ListSessionsArgs, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import { normalizeSettledCursor } from "../../shared/sessionPagination";
+import { isChatToolType } from "../../shared/sessionSpawnNesting";
+import { isHiddenFromWork } from "../../shared/types/sessions";
 import {
   selectActiveProjectRoot,
   selectActiveProjectStateKey,
@@ -217,6 +219,10 @@ export function invalidateSessionListCache(scope?: SessionListCacheScope): void 
  * The coalescing key is cleared on the immediately following microtask so any
  * later `sessions.onChanged` arriving on a subsequent IPC turn ALWAYS starts a
  * fresh authoritative read instead of riding a pre-mutation in-flight promise.
+ *
+ * It reads rows for lists, so a chat no list shows (`isHiddenFromWork`) answers
+ * null, like a deleted one: a list that somehow holds it drops it. A terminal
+ * such a chat opened still answers, for the tab it may be open in.
  */
 export function getSessionAuthoritativeCoalesced(
   sessionId: string,
@@ -230,7 +236,7 @@ export function getSessionAuthoritativeCoalesced(
   if (existing) return existing;
   const request = Promise.resolve(
     window.ade.sessions.get(sessionId, pin, { authoritative: true }),
-  ).finally(() => {
+  ).then((row) => (row && isHiddenFromWork(row) && isChatToolType(row.toolType) ? null : row)).finally(() => {
     if (inFlightSessionGet.get(key) === request) {
       inFlightSessionGet.delete(key);
     }

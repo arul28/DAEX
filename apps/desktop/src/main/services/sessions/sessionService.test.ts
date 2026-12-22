@@ -8,7 +8,7 @@ import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import type { createPtyService } from "../pty/ptyService";
 import { createSessionService } from "./sessionService";
-import { listSessionsWithChatProjection } from "./chatSessionProjection";
+import { getSessionWithChatProjection, listSessionsWithChatProjection, withoutHiddenChats } from "./chatSessionProjection";
 import { deleteTerminalSessionWithRuntimeCleanup } from "./deleteTerminalSession";
 import { writeCarriesTypedInput } from "./agentShellCleanup";
 
@@ -1054,6 +1054,7 @@ describe("sessionService resume metadata", () => {
     seedChat("orphan-sub", "lane-1", "2026-03-17T07:10:00.000Z", "2026-03-17T10:01:00.000Z");
     // Hidden CTO parent on lane-1: its settled subagent must stay visible (never hidden under an invisible parent)
     seedChat("cto-hidden", "lane-1", "2026-03-17T05:00:00.000Z", null);
+    service.create({ sessionId: "cto-shell", laneId: "lane-1", ptyId: null, tracked: true, toolType: "shell", title: "cto-shell", startedAt: "2026-03-17T05:01:00.000Z", transcriptPath: "/tmp/cto-shell.log", chatSessionId: "cto-hidden" });
     seedChat("cto-child-settled", "lane-1", "2026-03-17T06:30:00.000Z", "2026-03-17T09:30:00.000Z");
     // Hidden settled side chat must be excluded BEFORE SQL LIMIT so it never steals a page slot or triggers a short page.
     seedChat("side-chat-hidden", "lane-1", "2026-03-17T09:50:00.000Z", "2026-03-17T10:04:00.000Z");
@@ -1077,9 +1078,9 @@ describe("sessionService resume metadata", () => {
       agentChatService: {
         listSessions: async () => [],
         getSessionSummary: async () => null,
-        getSessionIdentityKey: async () => null,
-        getSessionSideChatParentId: async () => null,
-        isSessionHiddenFromList: async () => false,
+        getSessionIdentityKey: async (id: string) => id === "cto-hidden" ? "cto" as const : null,
+        getSessionSideChatParentId: async (id: string) => id === "side-chat-hidden" ? "parent-a" : null,
+        isSessionHiddenFromList: async (id: string) => id === "cto-hidden",
         readSpawnLineage: (ids: readonly string[]) => ids.map((id) => ({
           sessionId: id,
           orchestrationParentSessionId: lineageById.get(id)?.orchestrationParentSessionId ?? null,
@@ -1104,6 +1105,12 @@ describe("sessionService resume metadata", () => {
     expect(page1Ids).toContain("cross-lane-sub");
     expect(page1Ids).not.toContain("side-chat-hidden");
     expect(page1Ids).not.toContain("cto-hidden");
+    expect(page1Ids).not.toContain("cto-shell");
+    expect(withoutHiddenChats(chatServices, service.list({})).filter((row) => /hidden|cto-shell/.test(row.id))).toEqual([]);
+    // A read by id still answers for them, so the row says what it is. #3488 kept one in Work.
+    expect(await getSessionWithChatProjection(chatServices, "cto-hidden")).toMatchObject({ identityKey: "cto" });
+    expect(await getSessionWithChatProjection(chatServices, "cto-shell")).toMatchObject({ identityKey: "cto" });
+    expect(await getSessionWithChatProjection(chatServices, "side-chat-hidden")).toMatchObject({ sideChatParentSessionId: "parent-a" });
     expect(page1Ids).not.toContain("sub-a1");
     expect(page1Ids).not.toContain("sub-a2");
     expect(page1Ids).not.toContain("grandchild-a1");

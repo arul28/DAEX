@@ -843,7 +843,9 @@ vendor that provider serves may name the chat:
   the agent's own `daex chat note`; the automatic status line, the auto title,
   and CLI auto titles are skipped. A rename the user asks for still runs.
 - DAEX chats wait ~8 s for a native title, then name a still-default one. Cursor
-  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles.
+  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles. A CTO's
+  or scout's chat is never named from a message, its runtime or
+  `generate-names`; only a rename sets its title.
   `daex chat generate-names` regenerates.
 
 ## One-shot utility tasks

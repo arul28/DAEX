@@ -3534,6 +3534,13 @@ describe("laneService - branchSwitch", () => {
            values (?, ?, ?, ?, ?, ?, ?)`,
           ["term-1", "lane-src", 1, "shell", BSW_NOW, "running", path.join(repoRoot, "t.log")],
         );
+        // The CTO's chat never ends: counting it would ask before every switch.
+        db.run(
+          `insert into terminal_sessions(id, lane_id, tracked, title, started_at, status, transcript_path, tool_type)
+           values ('cto-chat', 'lane-src', 1, 'CTO', ?, 'running', '/tmp/cto.log', 'claude-chat')`,
+          [BSW_NOW],
+        );
+        db.run("insert into session_spawn_lineage(session_id, is_hidden) values ('cto-chat', 1)");
 
         vi.mocked(runGit).mockImplementation(makeRunGitResponder((args, opts) => {
           if (args[0] === "show-ref" && args[1] === "--verify" && args[2] === "--quiet") {
@@ -3552,8 +3559,7 @@ describe("laneService - branchSwitch", () => {
         expect(preview.dirty).toBe(true);
         expect(preview.duplicateLaneId).toBe("lane-other");
         expect(preview.duplicateLaneName).toBe("Other Lane");
-        expect(preview.activeWork.length).toBeGreaterThanOrEqual(1);
-        expect(preview.activeWork.some((w) => w.kind === "terminal")).toBe(true);
+        expect(preview.activeWork.map((w) => [w.kind, w.id])).toEqual([["terminal", "term-1"]]);
         expect(preview.targetBranchRef).toBe("feature/target");
         expect(preview.mode).toBe("existing");
       } finally {

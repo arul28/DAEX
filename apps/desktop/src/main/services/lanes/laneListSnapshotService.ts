@@ -17,6 +17,7 @@ import {
   fallbackUnprojectedChatSession,
   isChatToolType,
   projectChatOntoSession,
+  withoutHiddenChats,
 } from "../sessions/chatSessionProjection";
 import { serializeLaneCacheKeyFields } from "./laneCacheKey";
 
@@ -32,25 +33,25 @@ type LaneListSnapshotServices = {
   laneService: {
     listStateSnapshots: () => Promise<LaneStateSnapshotSummary[]> | LaneStateSnapshotSummary[];
   };
-  sessionService: {
+  sessionService: Parameters<typeof withoutHiddenChats>[0]["sessionService"] & {
     list: (args: Record<string, unknown>) => TerminalSessionSummary[];
   };
   ptyService: {
     enrichSessions: <T extends TerminalSessionSummary>(rows: T[]) => T[];
   };
-  agentChatService?: {
+  agentChatService?: (NonNullable<Parameters<typeof withoutHiddenChats>[0]["agentChatService"]> & {
     listSessions: (
       laneId?: string,
-      options?: { includeIdentity?: boolean; includeAutomation?: boolean },
+      options?: { includeAutomation?: boolean },
     ) => Promise<AgentChatSessionSummary[]> | AgentChatSessionSummary[];
-  } | null;
+  }) | null;
   conflictService?: {
     getBatchAssessment: (args: { lanes: LaneSummary[] }) =>
       | Promise<{ lanes?: Array<NonNullable<LaneListSnapshot["conflictStatus"]>> } | null>
       | { lanes?: Array<NonNullable<LaneListSnapshot["conflictStatus"]>> } | null;
   } | null;
   syncService?: LanePresenceSyncService | null;
-  logger: Pick<Logger, "info">;
+  logger: Pick<Logger, "info" | "warn">;
 };
 
 type OptionalLaneListEnrichment = { lanes?: Array<NonNullable<LaneListSnapshot["conflictStatus"]>> } | null;
@@ -162,27 +163,15 @@ export function decorateLaneSummariesWithPresence(
 }
 
 async function enrichSessionsForLaneList(
-  args: Pick<LaneListSnapshotServices, "sessionService" | "ptyService" | "agentChatService">,
+  args: Pick<LaneListSnapshotServices, "sessionService" | "ptyService" | "agentChatService" | "logger">,
 ): Promise<TerminalSessionSummary[]> {
-  let sessions = args.ptyService.enrichSessions(args.sessionService.list({}));
-  let allChats: AgentChatSessionSummary[] = [];
+  const sessions = args.ptyService.enrichSessions(withoutHiddenChats(args, args.sessionService.list({})));
+  let chats: AgentChatSessionSummary[] = [];
   try {
-    allChats = await (args.agentChatService?.listSessions(undefined, {
-      includeIdentity: true,
-      includeAutomation: true,
-    }) ?? []);
+    chats = await (args.agentChatService?.listSessions(undefined, { includeAutomation: true }) ?? []);
   } catch {
-    allChats = [];
+    chats = [];
   }
-  const identitySessionIds = new Set(
-    allChats
-      .filter((chat) => Boolean(chat.identityKey))
-      .map((chat) => chat.sessionId),
-  );
-  if (identitySessionIds.size > 0) {
-    sessions = sessions.filter((session) => !identitySessionIds.has(session.id));
-  }
-  const chats = allChats.filter((chat) => !chat.identityKey);
   const chatSummaryBySessionId = new Map(chats.map((chat) => [chat.sessionId, chat] as const));
   return sessions.map((session) => {
     if (!isChatToolType(session.toolType)) return session;

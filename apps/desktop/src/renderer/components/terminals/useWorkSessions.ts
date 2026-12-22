@@ -11,7 +11,11 @@ import {
   oldestSettledSessionCursor,
   settledRoomFor,
 } from "../../../shared/sessionPagination";
+import { isHiddenFromWork } from "../../../shared/types/sessions";
+import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { focusWorkSession } from "../../lib/workSessionRequests";
+import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
 import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
@@ -848,6 +852,9 @@ type StoppedRuntimeSession = {
   expiresAtMs: number;
 };
 
+/** What a row that is never listed says of itself (`isHiddenFromWork`). */
+type HiddenChat = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+
 type UseWorkSessionsOptions = {
   active?: boolean;
   scoutOpen?: boolean;
@@ -1094,6 +1101,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, []);
   /** Tracks which `(projectStateKey, sessionId)` URL deeplinks already attempted on-demand hydration. */
   const attemptedUrlHydrationKeyRef = useRef<string | null>(null);
+  // The `?sessionId=` whose chat lives on another page, which is opening.
+  const redirectedUrlSessionIdRef = useRef<string | null>(null);
   const stoppedRuntimeSessionsRef = useRef<Map<string, StoppedRuntimeSession>>(new Map());
   // Pins shown before the owning machine confirms them. A read that started
   // before the write must not flip the row back.
@@ -1133,6 +1142,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hostSessionsKeyRef = useRef<string | null>(null);
   const laneRecoveryRefreshKeyRef = useRef<string | null>(null);
   const isWorkRoute = active && (location.pathname === "/work" || location.pathname.startsWith("/work/"));
+  // Read by a request that answers later (`hiddenChatRedirect`).
+  const shownRef = useRef(active);
+  shownRef.current = active;
+  const locationRef = useRef(location);
+  locationRef.current = location;
   // Held under CTO or History, the list is on screen in the sidebar even though
   // Work is not.
   const sidebarHeld = useProjectSidebarHeld();
@@ -2338,7 +2352,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           // Bump per-session generation so an older out-of-order verify read
           // can never overwrite a newer verify or delete result.
           const verifyGen = bumpSessionHydrationGen(verifyId);
-          void Promise.resolve(window.ade.sessions.get(verifyId, verifyPin, { authoritative: true }))
+          void getSessionAuthoritativeCoalesced(verifyId, verifyPin)
             .then((fresh) => {
               if (
                 projectStateKeyRef.current !== requestedStateKey
@@ -2460,10 +2474,55 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, []);
 
   /**
+   * Take a request for a chat Work never lists to where that chat lives: the
+   * CTO's page, the scout's, or a side chat's main chat. Call it before the
+   * request opens a tab, and the function it returns once the chat is known:
+   * that closes the tab, selects again what it replaced and goes there, unless
+   * the person has opened something else or left Work since.
+   */
+  const hiddenChatRedirect = useCallback((sessionId: string) => {
+    const stateKey = projectStateKeyRef.current;
+    const askedWhileShown = shownRef.current;
+    const before = stateKey ? appStore.getState().workViewByProject[stateKey] : undefined;
+    return (chat: HiddenChat, foreignPin: OpenProjectBinding | null): void => {
+      if (!stateKey) return;
+      const inUrl = shownRef.current
+        && new URLSearchParams(locationRef.current.search).get("sessionId")?.trim() === sessionId;
+      const asked = inUrl || appStore.getState().workViewByProject[stateKey]?.selectedItemId === sessionId;
+      appStore.getState().setWorkViewState(stateKey, (prev) => {
+        const openItemIds = prev.openItemIds.filter((id) => id !== sessionId);
+        const putBack = (current: string | null, previous: string | null | undefined): string | null => {
+          if (current !== sessionId) return current;
+          return previous === sessionId ? openItemIds[0] ?? null : previous ?? null;
+        };
+        return {
+          ...prev,
+          openItemIds,
+          activeItemId: putBack(prev.activeItemId, before?.activeItemId),
+          selectedItemId: putBack(prev.selectedItemId, before?.selectedItemId),
+        };
+      });
+      const stillHere = shownRef.current
+        || (!askedWhileShown && selectActiveProjectStateKey(rootAppStoreApi.getState()) === stateKey);
+      if (!asked || !stillHere) return;
+      if (chat.sideChatParentSessionId) {
+        focusWorkSession(chat.sideChatParentSessionId, null, foreignPin);
+        return;
+      }
+      if (inUrl) redirectedUrlSessionIdRef.current = sessionId;
+      navigate(chat.botId ? scoutRoute(chat.botId) : "/cto", { replace: inUrl });
+    };
+  }, [appStore, navigate]);
+
+  /**
    * Fetch a single session by id when a navigation target (Lanes tab chat row,
    * "Open parent thread", or deeplink) falls outside the bounded list window.
    * Marks the id as hydrating synchronously so the open-tab pruner waits for
    * the answer instead of bouncing selection to `openItemIds[0]`.
+   *
+   * This read finds the chats the list leaves out too. Those never become a
+   * row here (every later refresh would keep it): the request goes to the
+   * chat's own page instead, and the answer is null.
    */
   const ensureSessionLoaded = useCallback((
     rawSessionId: string,
@@ -2476,6 +2535,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (existing) return Promise.resolve(existing);
     const inFlight = inFlightHydrationRef.current.get(sessionId);
     if (inFlight) return inFlight;
+    const redirect = hiddenChatRedirect(sessionId);
+    // A chat the CTO or a scout started names what its parent is, so that
+    // parent needs no read. It also covers a machine whose build answers the
+    // read without saying so.
+    const child = [...sessionsByIdRef.current.values()].find((row) => (
+      row.parentIdentityKey && parentChatRowId(row.orchestrationParentSessionId) === sessionId
+    ));
+    if (child) {
+      return Promise.resolve().then(() => {
+        redirect({ identityKey: child.parentIdentityKey, botId: child.parentBotId }, null);
+        return null;
+      });
+    }
     const getSession = window.ade?.sessions?.get;
     if (typeof getSession !== "function") return Promise.resolve(null);
 
@@ -2562,6 +2634,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ) {
           return null;
         }
+        // A terminal such a chat opened does get its tab: the chat's own page
+        // opens it here. It is no sidebar row (`buildWorkNesting`).
+        if (isHiddenFromWork(found.detail) && isChatToolType(found.detail.toolType)) {
+          redirect(found.detail, found.foreign ? found.ownerPin : null);
+          return null;
+        }
         if (found.foreign) {
           retainCrossMachineHydratedSession(found.detail, found.ownerPin);
         } else {
@@ -2586,7 +2664,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     inFlightHydrationRef.current.set(sessionId, request);
     return request;
-  }, [machineRouter]);
+  }, [hiddenChatRedirect, machineRouter]);
 
   const scheduleBackgroundRefresh = useCallback((delayMs = 450) => {
     if (!listShown) return;
@@ -2814,8 +2892,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, [hostSessions]);
 
   useEffect(() => {
+    const sessionParam = isWorkRoute ? (searchParams.get("sessionId") ?? "").trim() : "";
+    // One lookup per request, not per id: a chat that lives elsewhere never gets
+    // a row, so a later link to it has to be looked up again.
+    if (!sessionParam) {
+      attemptedUrlHydrationKeyRef.current = null;
+      redirectedUrlSessionIdRef.current = null;
+    }
     if (!isWorkRoute) return;
-    const sessionParam = (searchParams.get("sessionId") ?? "").trim();
+    // A render from before the new page has the old address: tidying it up here
+    // would come back to Work over the page that is opening.
+    if (sessionParam && redirectedUrlSessionIdRef.current === sessionParam) return;
     const laneParam = (searchParams.get("laneId") ?? searchParams.get("lane") ?? "").trim();
     const statusParam = (searchParams.get("status") ?? "").trim();
     if (pendingProjectSwitchRef.current != null) return;

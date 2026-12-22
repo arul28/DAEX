@@ -1542,6 +1542,17 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("says when a chat's parent is the CTO, whose chat no session list returns", async () => {
+      const { service } = createService();
+      const chat = { laneId: "lane-1", provider: "claude", model: "sonnet" } as const;
+      const cto = await service.createSession({ ...chat, identityKey: "cto" });
+      const child = await service.createSession({ ...chat, orchestrationParentSessionId: cto.id, spawnKind: "subagent" });
+
+      expect((await service.getSessionSummary(child.id))?.parentIdentityKey).toBe("cto");
+      // After a restart the parent is only on disk.
+      expect((await createService().service.getSessionSummary(child.id))?.parentIdentityKey).toBe("cto");
+    });
+
     it("converts an orphaned subagent to a peer when the parent is gone", async () => {
       const { service } = createService();
       const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });

@@ -1212,7 +1212,11 @@ maximum context; the running thread's reported limit is authoritative. See
   (`session.list` and the phone and web `work.listSessions`) check each chat
   row by id (`chatRowsHiddenAfterFailedRead`). A row stays listed unless its
   check finds an identity session or a side chat; a row whose check fails
-  also stays.
+  also stays. A read by id (`sessions.get`, `work.getSession`) still answers
+  for both, so that row carries `identityKey`, `botId` or
+  `sideChatParentSessionId`. Code that builds a list from by-id reads must drop
+  such a row (`isHiddenFromWork`); Work opens the chat's own page instead
+  (`hiddenChatRedirect`).
 
 ### Audio, video and PDF attachments
 
@@ -2144,7 +2148,8 @@ Rules:
   restrictions, host policies and the ceiling still apply.
 - **Decisions** go to the parent in the closing summary. A child's own
   `daex chat ask` is reported with `daex chat ask --clear --session <child>`.
-- `parentIdentityKey` (`"cto"`) is host-stamped on summaries.
+- `parentIdentityKey` (`"cto"`), and `parentBotId` for a scout, are host-stamped
+  on summaries and rows. A link to such a parent opens its page, never its chat.
 - **Work list:** same-lane `subagent` chats and tracked CLI subagents are filed
   under their parent row; peers stay top-level. `daex chat list` stays flat. See
   [Session sidebar](../terminals-and-sessions/ui-surfaces.md#session-sidebar-sessionlistpanetsx).

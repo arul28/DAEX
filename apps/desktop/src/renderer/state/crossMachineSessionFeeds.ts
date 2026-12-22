@@ -1,5 +1,5 @@
 import type { OpenProjectBinding, RemoteRuntimeConnectionStatus, TerminalSessionSummary } from "../../shared/types";
-import type { TerminalSessionChangedEvent } from "../../shared/types/sessions";
+import { isHiddenFromWork, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { isSameLiveConnection } from "../../shared/remoteConnectionPhase";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { shouldRefreshSessionListForChatEvent } from "../lib/chatSessionEvents";
@@ -117,8 +117,10 @@ function patchSessions(
   const unlistedChats: TerminalSessionSummary[] = [];
   const droppedIds: string[] = [];
   for (const [sessionId, session] of read) {
-    const keep = session && !session.archivedAt ? session : null;
-    if (!keep) droppedIds.push(sessionId);
+    const hidden = session != null && isHiddenFromWork(session);
+    const keep = session && !session.archivedAt && !hidden ? session : null;
+    // A terminal the CTO or a scout opened is no row, but its open tab stays.
+    if (!session || session.archivedAt || (hidden && isChatToolType(session.toolType))) droppedIds.push(sessionId);
     if (keep && !currentIds.has(sessionId) && isChatToolType(keep.toolType)) {
       unlistedChats.push(keep);
       continue;

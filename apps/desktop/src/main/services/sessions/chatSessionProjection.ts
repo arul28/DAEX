@@ -25,6 +25,7 @@ type ChatProjectionServices = {
     list(args?: ListSessionsArgs): TerminalSessionSummary[];
     get(sessionId: string): TerminalSessionSummary | null;
     listMissingSpawnLineageSessionIds?(options?: { includeArchived?: boolean }): string[];
+    listHiddenChatIds?(): string[];
     upsertSpawnLineage?(entries: ReadonlyArray<{
       sessionId: string;
       orchestrationParentSessionId?: string | null;
@@ -171,6 +172,64 @@ export function projectActiveGoal(chat: AgentChatSessionSummary): SessionActiveG
   return { provider: chat.provider, objective: goal.objective, status: goal.status };
 }
 
+/** What a by-id read says of a chat that is never a Work row (`isHiddenFromWork`). */
+type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+
+/** The marker a chat's own summary gives its row; empty for a Work chat. */
+export function hiddenChatMarker(chat: AgentChatSessionSummary): HiddenChatMarker {
+  return {
+    ...(chat.identityKey ? { identityKey: chat.identityKey } : {}),
+    ...(chat.identityKey && chat.botId ? { botId: chat.botId } : {}),
+    ...(chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : {}),
+  };
+}
+
+/**
+ * The same marker for a chat whose summary could not be read, from the two
+ * by-id checks the list falls back to. When these fail too the row carries no
+ * marker, which is logged: the reader then takes it for a Work chat.
+ */
+export async function hiddenChatMarkerWithoutSummary(
+  agentChatService: Pick<
+    NonNullable<ChatProjectionServices["agentChatService"]>,
+    "getSessionIdentityKey" | "getSessionSideChatParentId"
+  > | null | undefined,
+  sessionId: string,
+  logger: ChatProjectionServices["logger"],
+): Promise<HiddenChatMarker> {
+  if (!agentChatService) return {};
+  try {
+    const identityKey = await agentChatService.getSessionIdentityKey(sessionId);
+    if (identityKey) return { identityKey };
+    const sideChatParentSessionId = await agentChatService.getSessionSideChatParentId(sessionId);
+    return sideChatParentSessionId ? { sideChatParentSessionId } : {};
+  } catch (error) {
+    logger.warn("sessions.chat_visibility_check_failed", { sessionId, uncheckedRows: 1, error: getErrorMessage(error) });
+    return {};
+  }
+}
+
+/**
+ * The marker of the hidden chat that opened this terminal, so a list built from
+ * by-id reads leaves the terminal out with its chat. Empty for any other one.
+ */
+export async function hiddenOwnerMarker(
+  agentChatService: ChatProjectionServices["agentChatService"],
+  terminal: Pick<TerminalSessionSummary, "id" | "chatSessionId">,
+  logger: ChatProjectionServices["logger"],
+): Promise<HiddenChatMarker> {
+  const ownerId = terminal.chatSessionId?.trim();
+  if (!ownerId || !agentChatService) return {};
+  try {
+    if (!(await isChatSessionHidden(agentChatService, ownerId))) return {};
+    const owner = await agentChatService.getSessionSummary(ownerId);
+    return owner ? hiddenChatMarker(owner) : await hiddenChatMarkerWithoutSummary(agentChatService, ownerId, logger);
+  } catch (error) {
+    logger.warn("sessions.chat_visibility_check_failed", { sessionId: terminal.id, uncheckedRows: 1, error: getErrorMessage(error) });
+    return {};
+  }
+}
+
 /**
  * Project chat runtime state and spawn lineage onto its terminal row.
  * All desktop surfaces use this mapping so list, detail, and lane summaries do
@@ -244,7 +303,10 @@ export function projectChatOntoSession(
     ...(chat.orchestrationParentSessionId && (parentIdentityKey ?? chat.parentIdentityKey)
       ? { parentIdentityKey: parentIdentityKey ?? chat.parentIdentityKey }
       : {}),
-    ...(chat.orchestrationParentSessionId && parentBotId ? { parentBotId } : {}),
+    ...(chat.orchestrationParentSessionId && (parentBotId ?? chat.parentBotId)
+      ? { parentBotId: parentBotId ?? chat.parentBotId }
+      : {}),
+    ...hiddenChatMarker(chat),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
     ...(chat.sideChatSessionId ? { sideChatSessionId: chat.sideChatSessionId } : {}),
     ...(chat.sideChatSessionId && chat.sideChatTurnsBehind ? { sideChatTurnsBehind: chat.sideChatTurnsBehind } : {}),
@@ -616,6 +678,24 @@ export function ensureSpawnLineageIndexed(
   }
 }
 
+/**
+ * A lane's rows without the chats that have a place of their own
+ * (`isHiddenFromWork`) and the terminals those chats opened: none of it is the
+ * lane's work. Read from the index, so it holds for a chat older than the
+ * newest-500 chat list and when that list cannot be read.
+ */
+export function withoutHiddenChats<T extends Pick<TerminalSessionSummary, "id" | "chatSessionId">>(
+  services: Parameters<typeof ensureSpawnLineageIndexed>[0] & {
+    sessionService: Pick<ChatProjectionServices["sessionService"], "listHiddenChatIds">;
+  },
+  rows: T[],
+): T[] {
+  ensureSpawnLineageIndexed(services);
+  const hidden = new Set(services.sessionService.listHiddenChatIds?.() ?? []);
+  if (!hidden.size) return rows;
+  return rows.filter((row) => !hidden.has(row.id) && !hidden.has(row.chatSessionId ?? ""));
+}
+
 export async function listSessionsWithChatProjection(
   services: ChatProjectionServices,
   args: ListSessionsArgs = {},
@@ -759,6 +839,12 @@ function withCliCrossMachineMoves(
   });
 }
 
+/**
+ * One row by id. It answers for a CTO's, a scout's or a side chat too, and for
+ * a terminal one of them opened, which no Work list returns: such a row carries
+ * its marker (`isHiddenFromWork`), and a caller that builds a list from by-id
+ * reads must leave it out.
+ */
 export async function getSessionWithChatProjection(
   services: ChatProjectionServices,
   sessionId: string,
@@ -779,10 +865,19 @@ export async function getSessionWithChatProjection(
   }
   const session = services.ptyService?.enrichSessions([persisted])[0] ?? persisted;
   const one = (row: TerminalSessionDetail): TerminalSessionDetail => withSessionToolUse(services, [row])[0] ?? row;
-  if (!isChatToolType(session.toolType)) return one(withCliCrossMachineMoves(services, [session])[0] ?? session);
+  if (!isChatToolType(session.toolType)) {
+    return one({
+      ...(withCliCrossMachineMoves(services, [session])[0] ?? session),
+      ...await hiddenOwnerMarker(services.agentChatService, session, services.logger),
+    });
+  }
+  const unprojected = async (): Promise<TerminalSessionDetail> => one({
+    ...fallbackUnprojectedChatSession(session),
+    ...await hiddenChatMarkerWithoutSummary(services.agentChatService, sessionId, services.logger),
+  });
   try {
     const chat = await services.agentChatService?.getSessionSummary(sessionId);
-    if (!chat) return one(fallbackUnprojectedChatSession(session));
+    if (!chat) return await unprojected();
     // Same fact, same source, one row at a time: the detail path has no roster
     // to index, so it asks the host for the parent directly rather than letting
     // the caller supply an answer the list path derived.
@@ -798,6 +893,6 @@ export async function getSessionWithChatProjection(
       sessionId,
       error: getErrorMessage(error),
     });
-    return one(fallbackUnprojectedChatSession(session));
+    return await unprojected();
   }
 }

@@ -639,8 +639,14 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       status: "running",
       runtimeState: "running"
     )
+    // No summary is loaded (a launch, or its computer is asleep), so only the
+    // remembered id says this chat is a scout's. Its terminal goes with it.
+    let scout = makeSession(id: "scout-chat", laneId: "lane-1", title: "Scout")
+    var scoutShell = makeSession(id: "scout-shell", laneId: "lane-1", title: "npm test")
+    scoutShell.toolType = "shell"
+    scoutShell.chatSessionId = "scout-chat"
     let input = WorkRootPresentationBuildInput(
-      localSessions: [session],
+      localSessions: [session, scout, scoutShell],
       localLanes: [lane],
       localArchivedLanes: [],
       localChatSummaries: [:],
@@ -651,6 +657,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       activeLaunches: [],
       sideChatPointerOverrides: [:],
       knownSideChatSessionIds: [],
+      knownIdentitySessionIds: ["scout-chat"],
       deletingLaneIds: [],
       focusedRosterLive: false,
       pullRequests: [],
