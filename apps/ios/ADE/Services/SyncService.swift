@@ -18972,6 +18972,7 @@ final class SyncService: ObservableObject {
     let result = try await sendDecodableCommand(
       action: "work.listExternalSessions",
       args: args,
+      queueWhenOffline: false,
       as: ExternalSessionListResult.self
     )
     return result.sessions
@@ -19002,6 +19003,7 @@ final class SyncService: ObservableObject {
     return try await sendDecodableCommand(
       action: "work.getExternalSessionDetail",
       args: args,
+      queueWhenOffline: false,
       as: ExternalSessionDetail.self
     )
   }
