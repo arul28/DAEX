@@ -275,9 +275,20 @@ export function botsSnapshot(): Snapshot {
   return snapshot;
 }
 
-/** The scout behind each scout's own chat, by chat id: read first when the scouts have not been. */
+/** An account request can stall with no end of its own, and a chat waits on this one to open. */
+const FIRST_READ_WAIT_MS = 3_000;
+
+/**
+ * The scout behind each scout's own chat, by chat id. When the scouts have not
+ * been read yet it waits for that, for a short time: after it, a scout not known
+ * yet is missing here, and its chat reads as any other until the next refresh.
+ */
 export async function scoutsByChatId(): Promise<ReadonlyMap<string, BotId>> {
-  if (snapshot.load === "idle" || snapshot.load === "loading") await refreshBots();
+  if (snapshot.load === "idle" || snapshot.load === "loading") {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([refreshBots(), new Promise<void>((resolve) => { timer = setTimeout(resolve, FIRST_READ_WAIT_MS); })]);
+    clearTimeout(timer);
+  }
   return new Map([...snapshot.byId.values()].flatMap((bot) => (
     bot.status?.sessionId ? [[bot.status.sessionId, bot.id] as const] : []
   )));
