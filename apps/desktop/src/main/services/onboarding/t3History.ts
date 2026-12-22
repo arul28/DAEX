@@ -47,19 +47,25 @@ function validate(history: T3History) {
  * that draws it, an older phone app included.
  */
 function inert(text: string): string {
-  return text.replace(/(`{3,}|~{3,})([ \t]*)scene\b/gi, "$1$2text");
+  // Looks back for the fence: matching it would re-read a long run of
+  // backticks from each one.
+  return text.replace(/(?<=`{3}|~{3})([ \t]*)scene\b/gi, "$1text");
 }
 
 const writing = new Set<string>();
 
-/** True for a file this import wrote for `sessionId`: each line starts with that chat's own id. */
+/**
+ * True for a file this import wrote for `sessionId`: each line starts with that
+ * chat's own id. Where a disk has no links, a stop can leave only part of that
+ * start, or an empty file.
+ */
 async function isOwnCopy(target: string, sessionId: string): Promise<boolean> {
   if (!(await fs.lstat(target)).isFile()) return false;
   const start = Buffer.from(JSON.stringify({ sessionId }).slice(0, -1) + ",");
   const file = await fs.open(target, "r");
   try {
     const { buffer, bytesRead } = await file.read(Buffer.alloc(start.length), 0, start.length, 0);
-    return bytesRead === start.length && buffer.equals(start);
+    return buffer.subarray(0, bytesRead).equals(start.subarray(0, bytesRead));
   } finally {
     await file.close();
   }

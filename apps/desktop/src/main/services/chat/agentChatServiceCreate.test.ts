@@ -134,6 +134,8 @@ describe("createAgentChatService", () => {
       expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 0, skipped: 0, failed: interrupted });
       expect(sessions.list()).toHaveLength(0);
       db.run("drop trigger fail_import");
+      // Only the first bytes got written, as on a disk without links.
+      fs.truncateSync(path.join(tmpRoot, ".ade", "transcripts", "chat", `${page.histories[0].id}.jsonl`), 5);
       // The stopped copy is rewritten when T3 has added messages since, and a
       // batch that fails later still reports the chats it already saved.
       const [first] = page.histories;
