@@ -2528,7 +2528,8 @@ failures on a dedicated exponential backoff timer starting at 5 s (capped at
 computer is put to sleep before it could report has not failed: it is put off
 (`update_state = 'deferred'`, shown to no client), and the next wake tries it
 again or any healthy boot settles it. It fails, with an alert, once the computer
-was awake 10 minutes with no report or came up and stopped by itself.
+was awake 10 minutes with no report, came up and stopped by itself, or was
+updated on three wakes in a row with no report.
 Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as

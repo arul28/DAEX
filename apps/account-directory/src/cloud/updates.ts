@@ -1052,20 +1052,32 @@ function expectsBootReport(computer: ComputerRow, targets: CloudUpdateTargets): 
   return automaticTemplate(targets, channelOfComputer(computer)) === failed;
 }
 
-/** A rest nobody asked for: the server only saw it, or the brain never checked in. */
-const UNASKED_REST_REASONS = new Set(["seen_by_tick", "seen", "no_check_in"]);
+/**
+ * A rest nobody asked for: the tick only saw it, or the brain never checked in.
+ * A client's read (`seen`) is not one: it can log a person's Sleep before the Sleep does.
+ */
+const UNASKED_REST_REASONS = new Set(["seen_by_tick", "no_check_in"]);
 /** Awake this long with no report, an image has failed whoever ended it (the cron calls a computer with no check-in dead after as long). */
 const UNREPORTED_AWAKE_FAILED_MS = 10 * 60_000;
+/** This many wake updates in a row with no report have failed, however each one ended. */
+const UNREPORTED_WAKE_UPDATES_MAX = 3;
 
 /**
  * Whether a resting computer had its chance on the new image: it was awake long
  * enough to report, or it came up and stopped with nobody asking. One put to
  * sleep sooner, or never started, says nothing about the image. The update's
  * own boot (`updating` to `running`) logs no wake, so a stop later than the
- * provider's update can take also means it had come up.
+ * provider's update can take also means it had come up. Tries in a row are
+ * limited, so an image that never reports can't be put off forever.
  */
 async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
   const startedAt = computer.update_started_at!;
+  const tries = await env.DB.prepare(`
+    select count(*) as count from cloud_power_log
+    where instance_id = ?1 and action = 'update' and reason = 'update_wake' and created_at > ?2
+      and id > coalesce((select max(id) from cloud_power_log where instance_id = ?1 and action = 'update' and reason = 'update_rollback'), 0)
+  `).bind(computer.instance_id, computer.updated_at ?? 0).first<{ count: number }>();
+  if ((tries?.count ?? 0) >= UNREPORTED_WAKE_UPDATES_MAX) return true;
   const { results = [] } = await env.DB.prepare(`
     select action, reason, created_at from cloud_power_log
     where instance_id = ? and created_at >= ? and action in ('wake', 'start', 'sleep', 'stop')
@@ -1327,12 +1339,12 @@ export async function runCloudAutoUpdates(
           where user_id = ? and deleted_at is null and ${AWAKE_CAP_COUNT_SQL}
         `).bind(computer.user_id, now - PENDING_TIMEOUT_MS).first<{ awake: number }>();
         if ((awakeRow?.awake ?? 0) >= AWAKE_COMPUTER_CAP) continue;
-        // Observed transitions (`update`, `seen_by_tick`, `seen`) reflect a provider leaving
+        // Observed transitions (`update`, `seen_by_tick`) reflect a provider leaving
         // the updated box asleep; any other stop/sleep is intentional (user, block,
         // out_of_hours, idle_request) and must not be undone here.
         const stoppedAfter = await env.DB.prepare(`
           select 1 as one from cloud_power_log
-          where instance_id = ? and action in ('stop', 'sleep') and coalesce(reason, '') not in ('update', 'seen_by_tick', 'seen') and created_at >= ?
+          where instance_id = ? and action in ('stop', 'sleep') and coalesce(reason, '') not in ('update', 'seen_by_tick') and created_at >= ?
           limit 1
         `).bind(computer.instance_id, computer.update_started_at!).first<{ one: number }>();
         if (stoppedAfter) continue;

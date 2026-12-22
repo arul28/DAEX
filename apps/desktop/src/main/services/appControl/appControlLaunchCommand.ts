@@ -142,6 +142,11 @@ function takeLeadingEnv(input: string): { env: Record<string, string>; rest: str
   return { env, rest };
 }
 
+/** Typed text only its shell can read: a variable or an escape. A package script's own text is not typed. */
+function usesShellExpansion(typed: string): boolean {
+  return /[$`]|%[^%\s]+%/.test(typed);
+}
+
 type ElectronArgv = { env: Record<string, string>; launcher: string[]; appArgs: string[] };
 
 function parseElectronArgv(command: string, platform: NodeJS.Platform): ElectronArgv | null {
@@ -181,7 +186,7 @@ export function resolveDirectElectronLaunch(
 ): AppControlDirectLaunch | null {
   const platform = options.platform ?? process.platform;
   const parsed = parseElectronArgv(command, platform);
-  if (!parsed) return null;
+  if (!parsed || usesShellExpansion(takeLeadingEnv(command).rest)) return null;
   const [first, ...launcherArgs] = parsed.launcher;
   const executable = platform === "win32" ? windowsNpxPath(first!) : first!;
   const args = [...launcherArgs, ...debugFlags, ...parsed.appArgs];
@@ -238,24 +243,25 @@ export function resolvePackageScriptElectronLaunch(
 ): AppControlPackageLaunch | null {
   const parsed = parsePackageScriptCommand(command);
   const found = parsed && readPackageScript(parsed, fallbackCwd);
-  if (!found) return null;
+  if (!found || usesShellExpansion(parsed.scriptArgs ?? "")) return null;
   const platform = options.platform ?? process.platform;
   const electron = parseElectronArgv([found.script, parsed.scriptArgs].filter(Boolean).join(" "), platform);
   if (!electron) return null;
 
-  // `node node_modules/electron/cli.js` keeps its Node and Node's flags; every other launcher is the package's own Electron.
-  const viaNode = /cli\.js$/i.test(electron.launcher.at(-1)!);
-  const executable = viaNode ? electron.launcher[0]! : localElectronPath(found.packageDir, platform);
-  const args = [...(viaNode ? electron.launcher.slice(1) : []), ...debugFlags, ...electron.appArgs];
+  // A launcher named by its path is used as written; a bare `electron` is the package's own.
+  const [executable, ...launcherArgs] = /[\\/]/.test(electron.launcher.at(-1)!)
+    ? electron.launcher
+    : [localElectronPath(found.packageDir, platform)];
+  const args = [...launcherArgs, ...debugFlags, ...electron.appArgs];
   const env = {
     ...takeLeadingEnv(parsed.env).env,
     ...electron.env,
   };
   return {
-    command: executable,
+    command: executable!,
     args,
     cwd: found.packageDir,
-    commandForDisplay: commandArrayToLine([executable, ...args], { platform }),
+    commandForDisplay: commandArrayToLine([executable!, ...args], { platform }),
     ...(Object.keys(env).length ? { env } : {}),
   };
 }
@@ -341,14 +347,15 @@ function rewriteParsedPackageScript(
   // Added last: the script's own `&&` is rewritten below, one inside an argument is not.
   const withArgs = (line: string) => (scriptArgs ? `${line} ${scriptArgs}` : line);
   const platform = options.platform ?? process.platform;
-  const packageBinPath = path.dirname(localElectronPath(packageDir, platform));
+  // The package's own tools first, then the workspace root's Electron when it is installed there.
+  const binDirs = [...new Set([path.join(packageDir, "node_modules", ".bin"), path.dirname(localElectronPath(packageDir, platform))])];
   if (platform === "win32") {
     const parsedEnv = takeLeadingEnv(envPrefix).env;
     const shell = options.shell ?? "powershell";
     if (shell === "cmd") {
       const assignments = [
         `cd /d "${quoteCmdSetValue(packageDir)}"`,
-        `set "PATH=${quoteCmdSetValue(packageBinPath)};%PATH%"`,
+        `set "PATH=${quoteCmdSetValue(binDirs.join(";"))};%PATH%"`,
         ...Object.entries(parsedEnv).map(
           ([key, value]) => `set "${key}=${quoteCmdSetValue(value)}"`,
         ),
@@ -358,7 +365,7 @@ function rewriteParsedPackageScript(
 
     if (shell === "git-bash") {
       const expandedEnvPrefix = [
-        `PATH=${shellQuote(gitBashPath(packageBinPath))}:$PATH`,
+        `PATH=${shellQuote(binDirs.map(gitBashPath).join(":"))}:$PATH`,
         ...Object.entries(parsedEnv).map(([key, value]) => `${key}=${shellQuote(value)}`),
       ].join(" ");
       return withArgs(`cd -- ${shellQuote(gitBashPath(packageDir))} && ${prependEnvToShellSegments(flaggedScript, expandedEnvPrefix)}`);
@@ -366,7 +373,7 @@ function rewriteParsedPackageScript(
 
     const assignments = [
       `Set-Location -LiteralPath ${quotePowerShellLiteral(packageDir)}`,
-      `$env:PATH = ${quotePowerShellLiteral(`${packageBinPath};`)} + $env:PATH`,
+      `$env:PATH = ${quotePowerShellLiteral(`${binDirs.join(";")};`)} + $env:PATH`,
       ...Object.entries(parsedEnv).map(
         ([key, value]) => `$env:${key} = ${quotePowerShellLiteral(value)}`,
       ),
@@ -377,6 +384,6 @@ function rewriteParsedPackageScript(
     return withArgs(`${assignments.join("; ")}; ${powershellScript}`);
   }
 
-  const expandedEnvPrefix = [`PATH=${shellQuote(packageBinPath)}:$PATH`, envPrefix].filter(Boolean).join(" ");
+  const expandedEnvPrefix = [`PATH=${shellQuote(binDirs.join(":"))}:$PATH`, envPrefix].filter(Boolean).join(" ");
   return withArgs(`${prefix}${prependEnvToShellSegments(flaggedScript, expandedEnvPrefix)}`);
 }

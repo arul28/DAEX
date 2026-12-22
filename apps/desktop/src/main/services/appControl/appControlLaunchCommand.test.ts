@@ -167,7 +167,9 @@ describe("appControlLaunchCommand", () => {
       command: "C:\\Program Files\\nodejs\\node.exe",
       args: ["C:\\my app\\node_modules\\electron\\cli.js", ...DEBUG_FLAGS, ".", "--flag"],
     });
-    expect(resolveDirectElectronLaunch("electron .; echo hi", DEBUG_FLAGS, { platform: "win32" })).toBeNull();
+    for (const command of ["electron .; echo hi", "node node_modules/electron/cli.js \"$env:APPDATA/MyApp\"", "electron %APPDATA%"]) {
+      expect(resolveDirectElectronLaunch(command, DEBUG_FLAGS, { platform: "win32" })).toBeNull();
+    }
   });
 
   it.each([
@@ -203,6 +205,7 @@ describe("appControlLaunchCommand", () => {
           wrapped: "cross-env X=1 electron .",
           own: "electron . $ADE_APP_CONTROL_DEBUG_FLAGS",
           test: "vitest run",
+          pinned: "../runtime/node_modules/.bin/electron.cmd .",
         },
       }), "utf8");
 
@@ -218,6 +221,10 @@ describe("appControlLaunchCommand", () => {
         command: path.join(projectRoot, "node_modules", ".bin", "electron.cmd"),
         args: [F, ".", "--flag", "a b"],
       });
+
+      expect(resolvePackageScriptElectronLaunch("npm start -- \"$env:APPDATA/x\"", DEBUG_FLAGS, projectRoot, { platform: "win32" })).toBeNull();
+      expect(resolvePackageScriptElectronLaunch("npm run pinned", DEBUG_FLAGS, projectRoot, { platform: "win32" }))
+        .toMatchObject({ command: "../runtime/node_modules/.bin/electron.cmd", args: [F, "."] });
 
       // Electron reads no switch after a second `--`, so the flags join the arguments that are there.
       expect(rewrite("npm run wrapped -- --flag")).toBe(`npm run wrapped -- ${F} --flag`);
@@ -265,6 +272,13 @@ describe("appControlLaunchCommand", () => {
         { platform: "linux" },
       ))
         .toBe(`cd apps/desktop && PATH=${shellQuote(path.join(appDir, "node_modules", ".bin"))}:$PATH electron --remote-debugging-port=9222 .`);
+
+      // A workspace holds Electron at its root: the app's own tools stay first on PATH.
+      const rootBin = path.join(projectRoot, "node_modules", ".bin");
+      fs.mkdirSync(rootBin, { recursive: true });
+      fs.writeFileSync(path.join(rootBin, "electron"), "");
+      expect(rewritePackageScriptElectronLaunch("cd apps/desktop && npm run dev", DEBUG_FLAGS, projectRoot, { platform: "linux" }))
+        .toContain(`PATH=${shellQuote(`${path.join(appDir, "node_modules", ".bin")}:${rootBin}`)}:$PATH electron `);
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });
     }

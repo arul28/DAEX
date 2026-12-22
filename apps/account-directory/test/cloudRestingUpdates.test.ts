@@ -90,8 +90,21 @@ describe("a wake update whose computer went to rest", () => {
     expect(said("cloud.update_failed_rolling_back")).toBe(true);
   });
 
+  it("stops putting off an image that three wakes in a row never heard from", async () => {
+    for (const start of [NOW, NOW + 30 * MINUTE, NOW + 60 * MINUTE]) {
+      expect(said("cloud.update_failed_while_resting")).toBe(false);
+      await wake(start);
+      // A client's read may log a person's Sleep first, so this alone proves nothing about the image.
+      await setStatus("sleeping", start + 2 * MINUTE, "seen");
+      await tick(start + 21 * MINUTE);
+    }
+    expect(await computer()).toMatchObject({ update_state: "failed", update_failed_template: "ade@70" });
+    expect(said("cloud.update_failed_while_resting")).toBe(true);
+    expect(await wake(NOW + 90 * MINUTE)).toBeNull();
+  });
+
   it.each<[string, Array<[string, number, string]>]>([
-    ["woken on it, then seen stopped", [["stopped", 2, "seen_by_tick"], ["running", 3, "wake"], ["stopped", 5, "seen"]]],
+    ["woken on it, then seen stopped", [["stopped", 2, "seen_by_tick"], ["running", 3, "wake"], ["stopped", 5, "seen_by_tick"]]],
     ["booted by the update itself, then seen stopped", [["running", 1, "seen_by_tick"], ["stopped", 8, "seen_by_tick"]]],
     ["awake long enough to report before someone slept it", [["running", 1, "seen_by_tick"], ["sleeping", 14, "user"]]],
   ])("fails with an alert when the computer had its chance: %s", async (_label, steps) => {
