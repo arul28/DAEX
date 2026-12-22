@@ -5609,16 +5609,11 @@ final class SyncService: ObservableObject {
   /// Every side chat id this phone has seen. A side chat is never a Work row,
   /// even after its main chat's pointer is gone from every cache.
   var knownSideChatSessionIds: Set<String> = []
-  /// Every CTO or scout chat this phone knows: each has its own page and is
-  /// never a Work row, a Hub row or a widget agent. The account's list of scouts
-  /// names the chat of each, seen here before or not.
-  var knownIdentitySessionIds: Set<String> {
-    seenIdentitySessionIds.union(BotsStore.shared.bots.compactMap { $0.status?.sessionId })
-  }
-  /// The ones a chat summary named. A synced row does not say what it is and
-  /// summaries last only as long as the app runs, so the ids are saved: a
-  /// launch, a project switch or a sleeping computer must hide it too.
-  private var seenIdentitySessionIds =
+  /// Every CTO or scout chat this phone knows, from chat summaries and from the
+  /// account's list of scouts: each has its own page and is never a Work row, a
+  /// Hub row or a widget agent. A synced row does not say what it is, so the ids
+  /// are saved: a launch, a project switch or a sleeping computer must hide it too.
+  @Published private(set) var knownIdentitySessionIds =
     Set(UserDefaults.standard.stringArray(forKey: SyncService.knownIdentitySessionIdsDefaultsKey) ?? [])
   static let knownIdentitySessionIdsDefaultsKey = "ade.sync.knownIdentitySessionIds"
   /// What this phone heard live of each main chat's side chat while it runs
@@ -13991,7 +13986,7 @@ final class SyncService: ObservableObject {
     UserDefaults.standard.removeObject(forKey: Self.cloudMachineFleetKeysDefaultsKey)
     // After the clear: its didSet records the keys it removed.
     UserDefaults.standard.removeObject(forKey: Self.seenCloudFleetKeysDefaultsKey)
-    seenIdentitySessionIds = []
+    knownIdentitySessionIds = []
     UserDefaults.standard.removeObject(forKey: Self.knownIdentitySessionIdsDefaultsKey)
     // Per-project view state, archive marks, pinned lanes and the plan seen.
     for key in ["ade.work.viewStateByScope.v1", "ade.work.newSessionModeByProject.v1"] {
@@ -33155,9 +33150,18 @@ extension SyncService {
   }
 
   private func noteIdentityChat(_ summary: AgentChatSessionSummary) {
-    guard Self.isIdentityChatSummaryValue(summary),
-          seenIdentitySessionIds.insert(summary.sessionId).inserted else { return }
-    UserDefaults.standard.set(seenIdentitySessionIds.sorted(), forKey: Self.knownIdentitySessionIdsDefaultsKey)
+    if Self.isIdentityChatSummaryValue(summary) { noteIdentityChats([summary.sessionId]) }
+  }
+
+  /// Remembers chats as the CTO's or a scout's. A list that already shows one
+  /// is built again without it.
+  func noteIdentityChats(_ sessionIds: [String]) {
+    let known = knownIdentitySessionIds.union(sessionIds)
+    guard known.count != knownIdentitySessionIds.count else { return }
+    knownIdentitySessionIds = known
+    UserDefaults.standard.set(known.sorted(), forKey: Self.knownIdentitySessionIdsDefaultsKey)
+    machineFleet?.schedulePublish()
+    scheduleActiveSessionsAndSnapshotRefresh()
   }
 
   func cacheChatSummary(_ summary: AgentChatSessionSummary) {

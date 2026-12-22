@@ -1473,7 +1473,11 @@ struct HeldFirstMessage: Codable, Equatable {
 final class BotsStore: ObservableObject {
   static let shared = BotsStore()
 
-  @Published private(set) var registry = BotRegistryParse()
+  @Published private(set) var registry = BotRegistryParse() {
+    didSet { if isMade { noteScoutChats() } }
+  }
+  /// False while `init` restores the cache: nothing may reach `shared` then.
+  private var isMade = false
   @Published private(set) var loaded = false
   @Published private(set) var loading = false
   @Published private(set) var lastError: String?
@@ -1497,6 +1501,14 @@ final class BotsStore: ObservableObject {
 
   init() {
     restoreCache()
+    isMade = true
+    // On the next turn, when the sync service exists too.
+    Task { noteScoutChats() }
+  }
+
+  /// Every list leaves out the scouts' own chats (`knownIdentitySessionIds`).
+  private func noteScoutChats() {
+    SyncService.shared?.noteIdentityChats(registry.bots.compactMap { $0.status?.sessionId })
   }
 
   var bots: [BotSummary] { registry.bots }

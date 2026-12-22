@@ -647,6 +647,7 @@ final class ADETests: XCTestCase {
       BotsStore.shared.loadFixtureRows([])
       BotsStore.shared.requestOpen(botId: nil)
       BotsStore.shared.openRequest = nil
+      UserDefaults.standard.removeObject(forKey: SyncService.knownIdentitySessionIdsDefaultsKey)
     }
     let scout = BotsPreviewData.bot(BotsPreviewData.ctoId)
     let scoutChatId = try XCTUnwrap(scout.status?.sessionId)
