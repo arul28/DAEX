@@ -114,10 +114,13 @@ Diagnostics:
   (`collectMachineDiagnosticSources`), `storageEnvironmentProbe.ts`,
   `autoDiagnosticsSender.ts` (brain).
 - `apps/desktop/src/main/services/diagnostics/diagnosticReportService.ts`,
+  `remoteDiagnosticsCollector.ts` (privacy-safe remote/cloud metadata + live
+  `machine.diagnostics` RPC over already-connected links without waking
+  sleeping cloud boxes),
   `autoDiagnosticsStore.ts` (consent and budgets ledger),
   `autoDiagnosticsSend.ts` (the one policy), `autoDiagnosticsService.ts`.
 - `apps/desktop/src/shared/diagnosticsUpload.ts` (the one upload client),
-  `publicIssueLink.ts`, `types/diagnostics.ts`.
+  `remoteDiagnostics.ts`, `publicIssueLink.ts`, `types/diagnostics.ts`.
 - UI: `ReportIssueButton.tsx`, `ReportIssueDialog.tsx`, `reportDraft.ts`,
   `ReportIssueFooter.tsx`, `settings/DiagnosticsSharingSection.tsx`,
   `toast/useAutoDiagnosticsToast.ts`; web `webclient/adapter/diagnostics.ts`.
@@ -632,10 +635,18 @@ The report describes this computer, so no call takes a pin.
   collected.
 - **Private upload**: `POST /diagnostics/upload` on the account directory
   (`apps/account-directory/src/diagnostics.ts`), one client
-  (`diagnosticsUpload.ts`) returning a closed failure set. The desktop uploads
-  from main, anonymously; `daex report-issue --send` sends a Clerk token when
-  signed in, needs no brain and saves a copy under
-  `~/.ade/diagnostic-reports/` first. Five uploads per identity per UTC day.
+  (`diagnosticsUpload.ts`) returning a closed failure set. Both desktop main
+  and `daex report-issue --send` attach the signed-in Clerk token so reports
+  file under `u-<userId>/` in R2, retrying once anonymously if the server
+  rejects a stale token with `401`. `daex report-issue --send` needs no brain
+  and saves a copy under `~/.ade/diagnostic-reports/` first. Five uploads per
+  identity per UTC day.
+- **Remote / DAEX Cloud context**: desktop reports include privacy-safe
+  remote/cloud machine metadata (connection state, route, version, cloud
+  status, resources, auto-sleep, template) and, when the primary remote/cloud
+  machine is already connected, pull its compact, already-redacted
+  `machine.diagnostics` report (capped so combined uploads always fit under
+  512 KB). Sleeping cloud computers are never woken.
 - **Web client**: a smaller report as Sentry User Feedback; **Copy report** when
   Sentry is off.
 

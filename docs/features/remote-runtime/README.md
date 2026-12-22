@@ -128,7 +128,9 @@ See also [internal architecture](internal-architecture.md) and
 - `apps/ade-cli/src/multiProjectRpcServer.ts` — `projects.*` (list with icons,
   `inspectRemoval` / `removeCopy`, handoff storage preflight), `sync.*`,
   `runtimeEvents.*`, `machine.updateAndRestart`, `machine.bootIdentity` (which
-  brain answers and since when, for `daex doctor --machine`).
+  brain answers and since when, for `daex doctor --machine`),
+  `machine.diagnostics` (owner-only compact redacted diagnostic report for
+  remote/cloud bug reporting).
 - `apps/ade-cli/src/backgroundActionJobs.ts`, `connectionLinkSummary.ts`,
   `lib/brainConnectionLoss.ts` — long actions by id, link summaries,
   `brain_connection_lost`.

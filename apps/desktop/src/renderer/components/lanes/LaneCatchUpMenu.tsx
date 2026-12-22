@@ -94,6 +94,8 @@ export function LaneCatchUpMenu({
   const laneId = target.ok ? target.laneId : null;
   const pin = target.ok ? target.pin : null;
   const pinKey = pin?.key ?? null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const machineId = target.ok ? target.machineId : null;
   const key = laneId ? laneCatchUpKey(laneId, pin) : null;
   const { busy } = useLaneCatchUpState(key);
@@ -115,9 +117,13 @@ export function LaneCatchUpMenu({
     setSyncPushed(null);
     setChats(null);
     setConflict({ state: "checking" });
-    void readLaneCatchUpConflict(laneId, pin).then((next) => {
-      if (!cancelled) setConflict(next);
-    });
+    void readLaneCatchUpConflict(laneId, pin)
+      .then((next) => {
+        if (!cancelled) setConflict(next);
+      })
+      .catch(() => {
+        if (!cancelled) setConflict({ state: "failed" });
+      });
     void window.ade.git.getSyncStatus({ laneId }, pin)
       .then((status) => { if (!cancelled) setSyncPushed(status ? status.hasUpstream : null); })
       .catch((error) => console.warn("lane_catch_up.sync_status_failed", error));
@@ -157,18 +163,19 @@ export function LaneCatchUpMenu({
 
   const runDirect = useCallback(async (action: "rebase" | "merge") => {
     if (!laneId) return;
+    const currentPin = pinRef.current;
     setOpen(false);
     const outcome = await runLaneCatchUpDirect({
       action,
       laneId,
-      pin,
+      pin: currentPin,
       machineId,
       laneName: lane.name,
       baseBranch: line.baseBranch,
       prompt: promptInput,
       refreshLanes,
     });
-    if (outcome && !outcome.ok && !laneCatchUpHasInlineHost(laneCatchUpKey(laneId, pin))) {
+    if (outcome && !outcome.ok && !laneCatchUpHasInlineHost(laneCatchUpKey(laneId, currentPin))) {
       // The lane's overview shows a failure inline; from anywhere else, a toast.
       const failure = outcome.failure;
       showToast({
@@ -179,14 +186,14 @@ export function LaneCatchUpMenu({
         actions: [{
           label: "Ask an agent",
           onClick: () => {
-            patchLaneCatchUp(laneCatchUpKey(laneId, pin), { failure: null });
+            patchLaneCatchUp(laneCatchUpKey(laneId, currentPin), { failure: null });
             void askAgentIn(laneId, buildLaneCatchUpPrompt(failure.prompt));
           },
         }],
       });
     }
     onFinished?.();
-  }, [askAgentIn, lane.name, laneId, line.baseBranch, machineId, onFinished, pin, promptInput, refreshLanes]);
+  }, [askAgentIn, lane.name, laneId, line.baseBranch, machineId, onFinished, pinKey, promptInput, refreshLanes]);
 
   const toggle = useCallback(() => {
     if (!target.ok) {

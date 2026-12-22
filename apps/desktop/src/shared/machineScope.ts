@@ -168,8 +168,9 @@ const MACHINE_SCOPE_ACTIONS: Readonly<Record<string, MachineScopeRule>> = {
   // A provider's sign-in terminal, in the machine scope's own workspace.
   pty: { all: true, except: [] },
   lane: { only: ["list"] },
-  // `getTurnUsageSummary` reads this computer's whole turn ledger, no project's.
-  usage: { only: ["getAdeUsageStats", "getUsageSnapshot", "getTurnUsageSummary"] },
+  // `getTurnUsageSummary` reads this computer's whole turn ledger, and `consumeResetCredit`
+  // spends against this machine's usage tracking service — neither needs a project.
+  usage: { only: ["getAdeUsageStats", "getUsageSnapshot", "getTurnUsageSummary", "consumeResetCredit"] },
   chat: { only: ["listCodexPlugins", "listCodexHooks"] },
   machine_stats: { only: ["get", "getMemoryPressure", "listMemoryHogs", "stopProcessGroup"] },
   keep_awake: { only: ["getSnapshot", "setLevel", "migrateLegacyPreference", "fixSystemSleep"] },

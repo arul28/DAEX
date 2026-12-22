@@ -414,6 +414,7 @@ export function createProviderStatusService(options: {
 }
 
 export type MultiProjectRpcHandlerOptions = {
+  localProjectSocket?: boolean;
   serverVersion: string;
   /**
    * The paired device a sync-channel peer authenticated as, or null for a
@@ -1082,6 +1083,7 @@ const RUNTIME_METHODS = new Set([
   "botsRegistry.call",
   "machineInfo.get",
   "machine.bootIdentity",
+  "machine.diagnostics",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
   "machine.reportPowerTransition",
@@ -2679,6 +2681,7 @@ export function createMultiProjectRpcRequestHandler(
       const scope = await scopeFor(projectId, requestedBy);
       const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
+        localProjectSocket: options.localProjectSocket && !options.peerDeviceId && !scope.machineScope,
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
       });
@@ -4085,6 +4088,38 @@ export function createMultiProjectRpcRequestHandler(
         platform: process.platform,
         readAt: Date.now(),
       };
+    }
+
+    // Compact, already-redacted diagnostic report from this brain for another
+    // machine's "Report this error to DAEX…" / Settings report. Owner-only
+    // (`cto` role, non-agent, non-remote-brain caller); `projectId` is resolved
+    // strictly through `projectRegistry` so callers can never read arbitrary paths.
+    if (method === "machine.diagnostics") {
+      if (
+        !callerHasRoleAtLeast(callerRole(), "cto")
+        || callerIdentityIsAgent(callerIdentity())
+        || isRemoteBrainCallerClientName(callerClientName())
+      ) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "machine.diagnostics requires the cto role.",
+        );
+      }
+      const params = safeParams(request.params);
+      const projectId = typeof params.projectId === "string" && params.projectId.trim()
+        ? params.projectId.trim()
+        : null;
+      const projectRecord = projectId ? projectRegistry.getFollowingMoves(projectId) : null;
+      const openBlocked = projectRecord ? scopeRegistry.isOpenBlocked(projectRecord.projectId) : false;
+      const projectRoot = projectRecord && !openBlocked ? projectRecord.rootPath : null;
+      const { buildRemoteDiagnosticReportResponse } = await import("./commands/reportIssue");
+      return await buildRemoteDiagnosticReportResponse({
+        serverVersion: options.serverVersion,
+        projectRoot,
+        skipProjectFallback: openBlocked,
+        surface: params.surface,
+        maxBytes: params.maxBytes,
+      });
     }
 
     if (method === "runtime/info" || method === "machineInfo.get") {
@@ -6519,6 +6554,12 @@ export function createMultiProjectRpcRequestHandler(
         JsonRpcErrorCode.invalidParams,
         `Method ${method} requires params.projectId.`,
       );
+    }
+    // Check the transport before opening a project. A paired client cannot
+    // become this desktop by sending its name in the initialize request.
+    if ((method === "desktop.importT3History" || method === "desktop.forkT3History") && (options.peerDeviceId || callerClientName() !== DESKTOP_CLIENT_NAMES.local
+        || callerIdentityIsAgent(callerIdentity()) || callerIdentity()?.remoteMcpConnectionId)) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "Chat import requires the local desktop.");
     }
     if (projectId === MACHINE_SCOPE_PROJECT_ID) return await routeMachineScopeCall(request, params);
     if (projectId === BOTS_SCOPE_PROJECT_ID) return await routeBotsScopeCall(request, params);

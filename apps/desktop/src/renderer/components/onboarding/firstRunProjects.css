@@ -1,28 +1,38 @@
 /* "Bring your projects in" (`FirstRunProjects`) and its chat picker (`FirstRunChatPicker`). Shared frame and motion: `firstRun.css`. */
 
+/* One sheet: the card is the only container. Its sections run edge to edge and
+   a hairline parts them, so the project names are what stands out. */
+.ade-glass-card.ade-fr-choose {
+  --choose-pad: 28px;
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 80%, #0d0a1c 14%);
+  padding: 28px var(--choose-pad) 0;
+}
+
+[data-theme="light"] .ade-glass-card.ade-fr-choose {
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 90%, transparent);
+}
+
 .ade-fr-project-head {
   display: flex;
-  align-items: center;
-  gap: 18px;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 0;
 }
 
-.ade-fr-project-head .ade-glass-mark { --mark-height: 35px; }
 .ade-fr-project-head > div { min-width: 0; }
-.ade-fr-project-head .ade-fr-title { margin: 0; letter-spacing: -.03em; }
-.ade-fr-project-head .ade-fr-sub { margin-top: 5px; }
-.ade-fr-add svg { color: var(--gate-accent-text); }
+.ade-fr-project-head .ade-fr-title { margin: 0; font-size: 26px; line-height: 1.15; letter-spacing: -0.032em; }
+.ade-fr-project-head .ade-fr-sub { margin-top: 6px; }
 
-@media (max-width: 560px) {
-  .ade-fr-project-head { gap: 12px; align-items: flex-start; }
-  .ade-fr-project-head .ade-glass-mark { --mark-height: 24px; }
-  .ade-fr-project-head .ade-fr-title { font-size: 20px; }
+.ade-fr-choose .ade-fr-list {
+  margin: 0 calc(-1 * var(--choose-pad));
+  border: 0;
+  border-top: 1px solid var(--gate-rule);
+  border-radius: 0;
+  background: none;
 }
 
-.ade-fr-rows {
-  max-height: min(304px, 38vh);
-  overflow-y: auto;
-  padding: 4px;
-}
+.ade-fr-project-head + .ade-fr-list { margin-top: 22px; }
 
 /* "In your DAEX account": the account's projects over this computer's. A row
    opens its project, so it has no box to tick; two and a half rows show that
@@ -77,36 +87,71 @@
   color: var(--gate-text-3);
 }
 
-/* A row is two buttons: the project (tick to add) and, when it has recent
-   chats, its import pill. The row carries the hover so both read as one. */
-.ade-fr-row {
+.ade-fr-list-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
+  height: 40px;
+  padding: 0 var(--choose-pad);
+  font-size: 12px;
+  color: var(--gate-text-3);
+}
+
+.ade-fr-list-head .ade-fr-text-btn {
+  margin-right: -6px;
+  font-size: 12px;
+}
+
+.ade-fr-choose .ade-fr-foot {
+  margin: 0 calc(-1 * var(--choose-pad));
+  padding: 14px var(--choose-pad);
+  background: color-mix(in srgb, var(--color-bg) 36%, transparent);
+}
+
+.ade-fr-choose .ade-fr-foot > .ade-glass-link { margin-left: -10px; }
+
+.ade-fr-rows {
+  max-height: min(312px, 40vh);
+  overflow-y: auto;
+}
+
+/* A row is the project (tick to add) and, when it has recent chats, whether
+   they come too. The row carries the hover so both read as one. */
+.ade-fr-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
-  min-height: 52px;
-  padding-right: 8px;
-  border-radius: 11px;
-  background: transparent;
+  min-height: 56px;
+  padding-right: calc(var(--choose-pad) - 7px);
   color: var(--color-fg);
   animation: ade-fr-row-in 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
   -webkit-app-region: no-drag;
 }
 
-.ade-fr-row:hover {
-  background: var(--gate-chip-fill);
+/* Hairlines start at the names, so the ticks and icons read as one column. */
+.ade-fr-row + .ade-fr-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(var(--choose-pad) + 72px);
+  right: var(--choose-pad);
+  height: 1px;
+  background: var(--gate-rule);
 }
+
+.ade-fr-row:hover { background: color-mix(in srgb, var(--color-fg) 4%, transparent); }
 
 .ade-fr-row-main {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 12px;
   align-self: stretch;
-  padding: 8px 4px 8px 10px;
+  padding: 8px 0 8px var(--choose-pad);
   border: 0;
-  border-radius: 11px;
   background: transparent;
   color: inherit;
   font-family: var(--font-sans);
@@ -121,42 +166,21 @@
   outline-offset: -2px;
 }
 
-/* A project's "Import N chats?" choice. Off it is a quiet outlined question
-   with an empty box; on it fills violet, the box ticks and the words turn to
-   "Importing", so it reads as a yes/no setting and never as a button that
-   imports right away. It is two targets in one pill: the box and marks
-   toggle the import, the count (with its caret) opens the chat picker. */
+/* Whether a project's recent chats come too: words with a plus, or a tick in
+   the accent once on. The caret beside them opens the chat picker. No box:
+   the row already has one. */
 .ade-fr-import {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: stretch;
-  height: 28px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 16%, transparent);
-  background: transparent;
+  height: 30px;
   color: var(--gate-text-2);
-  font-size: 11.5px;
-  font-weight: 550;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.ade-fr-import:hover,
-.ade-fr-import[data-open="true"] {
-  border-color: color-mix(in srgb, var(--gate-accent-text) 55%, transparent);
-  background: color-mix(in srgb, var(--gate-violet) 8%, transparent);
-  color: var(--color-fg);
-}
-
-.ade-fr-import[data-on="true"] {
-  border-color: color-mix(in srgb, var(--gate-accent-text) 70%, transparent);
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--gate-violet) 30%, transparent),
-    color-mix(in srgb, var(--gate-accent-text) 14%, transparent)
-  );
-  color: var(--color-fg);
-}
+.ade-fr-import[data-on="true"] { color: var(--gate-accent-text); font-weight: 550; }
 
 .ade-fr-import-toggle,
 .ade-fr-import-pick {
@@ -164,57 +188,27 @@
   align-items: center;
   border: 0;
   margin: 0;
+  border-radius: 8px;
   background: transparent;
   color: inherit;
   font: inherit;
   cursor: pointer;
 }
 
-.ade-fr-import-toggle {
-  gap: 6px;
-  padding: 0 6px 0 7px;
-  border-radius: 999px 0 0 999px;
-}
-
-/* The count: its own target, set off from the box by a hairline. */
-.ade-fr-import-pick {
-  position: relative;
-  gap: 5px;
-  padding: 0 9px 0 8px;
-  border-radius: 0 999px 999px 0;
-}
-
-.ade-fr-import-pick::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 7px;
-  bottom: 7px;
-  width: 1px;
-  background: color-mix(in srgb, var(--color-fg) 16%, transparent);
-}
-
-.ade-fr-import[data-on="true"] .ade-fr-import-pick::before {
-  background: color-mix(in srgb, var(--gate-accent-text) 55%, transparent);
-}
+.ade-fr-import-toggle { gap: 8px; padding: 0 8px; }
+.ade-fr-import-pick { justify-content: center; width: 26px; padding: 0; color: var(--gate-text-3); }
 
 .ade-fr-import-toggle:hover,
 .ade-fr-import-pick:hover,
 .ade-fr-import[data-open="true"] .ade-fr-import-pick {
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  background: var(--gate-chip-fill);
+  color: var(--color-fg);
 }
 
-.ade-fr-import-caret {
-  opacity: 0.7;
-  transition: transform 160ms ease;
-}
+.ade-fr-import-caret { transition: transform 160ms ease; }
+.ade-fr-import[data-open="true"] .ade-fr-import-caret { transform: rotate(180deg); }
 
-.ade-fr-import[data-open="true"] .ade-fr-import-caret {
-  transform: rotate(180deg);
-}
-
-/* The checkbox inside the pill: the affordance that makes it a toggle. */
-.ade-fr-import-box,
+/* The picker's own ticks. */
 .ade-fr-chat-box {
   flex: 0 0 auto;
   display: inline-flex;
@@ -227,40 +221,23 @@
   color: transparent;
 }
 
-.ade-fr-import-toggle:hover .ade-fr-import-box,
 .ade-fr-chat:hover .ade-fr-chat-box {
   border-color: color-mix(in srgb, var(--gate-accent-text) 80%, transparent);
 }
 
-.ade-fr-import[data-on="true"] .ade-fr-import-box,
 .ade-fr-chat[data-on="true"] .ade-fr-chat-box {
   border-color: var(--gate-violet);
   background: var(--gate-violet);
   color: white;
 }
 
-/* Some chats left out in the picker: the box shows a dash, not a tick. */
-.ade-fr-import-dash {
-  width: 7px;
-  height: 1.5px;
-  border-radius: 1px;
-  background: currentColor;
-}
-
 .ade-fr-import-marks {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
 }
 
-.ade-fr-import:not([data-on="true"]) .ade-fr-import-marks {
-  opacity: 0.8;
-}
-
-.ade-fr-import-label {
-  display: inline-flex;
-  align-items: center;
-}
+.ade-fr-import:not([data-on="true"]) .ade-fr-import-marks { opacity: 0.75; }
 
 /* ── The chat picker ─────────────────────────────────────────
    Portalled into the gate (outside the card), so it carries the card's
@@ -441,10 +418,15 @@
   color: var(--gate-text-3);
 }
 
-.ade-fr-row--skeleton {
-  cursor: default;
-  background: var(--gate-chip-fill);
-  animation: ade-fr-skeleton 1.4s ease-in-out 3;
+/* Looking for projects: the shape of a row, not a block. */
+.ade-fr-row--skeleton { gap: 0; padding-left: var(--choose-pad); animation: ade-fr-skeleton 1.4s ease-in-out 3; }
+.ade-fr-row--skeleton:hover { background: none; }
+.ade-fr-row--skeleton::after {
+  content: "";
+  height: 10px;
+  width: 34%;
+  border-radius: 5px;
+  background: var(--gate-chip-hover);
 }
 
 .ade-fr-check {
@@ -454,9 +436,8 @@
   justify-content: center;
   width: 18px;
   height: 18px;
-  border-radius: 6px;
-  border: 1.5px solid color-mix(in srgb, var(--color-fg) 28%, transparent);
-  color: var(--color-bg);
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--color-fg) 34%, transparent);
 }
 
 .ade-fr-row[data-checked="true"] .ade-fr-check {
@@ -465,24 +446,30 @@
   color: white;
 }
 
+/* The project's own icon as it is. Without one, its first letter. */
 .ade-fr-icon {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 26px;
+  height: 26px;
+  margin: 0 14px;
+  border-radius: 7px;
   overflow: hidden;
-  border: 1px solid var(--gate-glass-edge);
-  background: var(--gate-chip-fill);
+}
+
+.ade-fr-icon[data-letter] {
+  background: var(--gate-chip-hover);
   color: var(--gate-text-2);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .ade-fr-icon img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 .ade-fr-name {
@@ -494,32 +481,33 @@
 }
 
 .ade-fr-name-main {
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: -0.005em;
+  font-size: 14px;
+  line-height: 1.35;
+  font-weight: 550;
+  letter-spacing: -0.01em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+/* A long path gives way before the lane count does. */
 .ade-fr-name-sub {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  display: flex;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
   color: var(--gate-text-3);
   white-space: nowrap;
+}
+
+.ade-fr-where {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.ade-fr-meta {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--gate-text-2);
-  font-variant-numeric: tabular-nums;
-}
+.ade-fr-meta { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.ade-fr-meta::before { content: "·"; margin: 0 0.28em; }
 
 .ade-fr-marks-more {
   font-size: 10.5px;
@@ -531,40 +519,31 @@
   cursor: default;
 }
 
+/* Nothing to decide, so a plain tick instead of a box. */
 .ade-fr-row[data-in-ade="true"] .ade-fr-check {
-  border-color: color-mix(in srgb, var(--color-fg) 30%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 30%, transparent);
-  color: var(--color-bg);
+  border-color: transparent;
+  background: none;
+  color: var(--gate-text-3);
 }
 
-.ade-fr-in-ade {
-  flex: 0 0 auto;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--gate-glass-edge);
-  background: var(--gate-chip-fill);
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--gate-text-2);
-}
-
-.ade-fr-row:not([data-checked="true"]) .ade-fr-meta,
-.ade-fr-row:not([data-checked="true"]) .ade-fr-import,
-.ade-fr-list:not(.ade-fr-cloud) .ade-fr-row:not([data-checked="true"]) .ade-fr-name-main {
-  opacity: 0.72;
-}
+.ade-fr-row:not([data-checked="true"]) .ade-fr-name-main { color: var(--gate-text-2); }
 
 .ade-fr-empty {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 18px 12px;
+  padding: 10px var(--choose-pad) 22px;
   font-size: 12.5px;
   color: var(--gate-text-2);
 }
 
+/* Other ways to bring a project in. Import from another app sits at the end. */
 .ade-fr-adds {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 7px calc(var(--choose-pad) - 10px);
   border-top: 1px solid var(--gate-rule);
 }
 
@@ -572,9 +551,10 @@
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 38px;
-  padding: 0 16px;
+  height: 32px;
+  padding: 0 10px;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--gate-text-2);
   font-family: var(--font-sans);
@@ -583,30 +563,28 @@
   -webkit-app-region: no-drag;
 }
 
+.ade-fr-add svg { color: var(--gate-text-3); }
+.ade-fr-add:hover:not(:disabled) svg { color: inherit; }
+.ade-fr-add:disabled { opacity: 0.55; cursor: default; }
+.ade-fr-add--end { margin-left: auto; }
+
 .ade-fr-add:hover:not(:disabled) {
   color: var(--color-fg);
   background: var(--gate-chip-fill);
 }
 
 @media (max-height: 760px) {
-  .ade-fr-rows {
-    max-height: min(272px, 38vh);
-  }
-
-  .ade-fr-row {
-    min-height: 46px;
-  }
-
-  .ade-fr-row-main {
-    padding-top: 6px;
-    padding-bottom: 6px;
-  }
+  .ade-glass-card.ade-fr-choose { padding: 22px var(--choose-pad) 0; }
+  .ade-fr-project-head .ade-fr-title { font-size: 22px; }
+  .ade-fr-project-head + .ade-fr-list { margin-top: 16px; }
+  .ade-fr-rows { max-height: min(272px, 38vh); }
+  .ade-fr-row { min-height: 50px; }
+  .ade-fr-row-main { padding-block: 6px; }
+  .ade-fr-choose .ade-fr-foot { padding-block: 11px; }
 }
 
 @media (max-height: 680px) {
-  .ade-fr-rows {
-    max-height: min(180px, 26vh);
-  }
+  .ade-fr-rows { max-height: min(180px, 26vh); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -625,24 +603,10 @@ html[data-motion="reduced"] .ade-fr-picker-skeleton {
   animation: none;
 }
 
-.ade-fr-rows:has(.ade-fr-row--skeleton) { height: 290px; }
-
-.ade-fr-row[data-checked]:not([data-in-ade]) {
-  background-color: color-mix(in srgb, var(--gate-violet) 12%, transparent);
-}
-.ade-fr-row[data-checked]:not([data-in-ade]):hover {
-  background-color: color-mix(in srgb, var(--gate-violet) 20%, transparent);
-}
-.ade-fr-row + .ade-fr-row { margin-top: 2px; }
-.ade-fr-adds { flex-wrap: wrap; }
-
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) :is(.ade-fr-row[data-checked]:not([data-in-ade]) .ade-fr-check, .ade-fr-import[data-on="true"] .ade-fr-import-box, .ade-fr-chat[data-on="true"] .ade-fr-chat-box) {
+  html:not([data-motion="reduced"]) :is(.ade-fr-row[data-checked]:not([data-in-ade]) .ade-fr-check, .ade-fr-chat[data-on="true"] .ade-fr-chat-box) {
     animation: ade-fr-tick 230ms ease-out;
   }
-  .ade-fr-icon { transition: transform 180ms cubic-bezier(.2, .9, .4, 1); }
-  html:not([data-motion="reduced"]) .ade-fr-row-main:not([aria-disabled]):hover .ade-fr-icon { transform: translateY(-1px); }
-  html:not([data-motion="reduced"]) .ade-fr-row-main:not([aria-disabled]):active .ade-fr-icon { transform: scale(.92); }
 }
 
 @keyframes ade-fr-tick {
@@ -651,9 +615,15 @@ html[data-motion="reduced"] .ade-fr-picker-skeleton {
 }
 
 @media (max-width: 660px) {
-  .ade-fr-meta { display: none; }
-  .ade-fr-row { flex-wrap: wrap; gap: 0; }
-  .ade-fr-row-main { min-width: min(100%, 176px); gap: 8px; }
-  .ade-fr-import { margin: 0 0 6px 36px; }
-  .ade-fr-add { padding-inline: 10px; }
+  .ade-glass-card.ade-fr-choose { --choose-pad: 18px; }
+  .ade-fr-project-head { gap: 12px; }
+  .ade-fr-project-head .ade-fr-title { font-size: 21px; }
+  .ade-fr-import-marks { display: none; }
+}
+
+@media (max-width: 520px) {
+  .ade-fr-row { flex-wrap: wrap; gap: 0; padding-bottom: 6px; }
+  .ade-fr-row-main { flex-basis: 100%; padding-bottom: 2px; }
+  .ade-fr-import { margin-left: calc(var(--choose-pad) + 64px); }
+  .ade-fr-add--end { margin-left: 0; }
 }

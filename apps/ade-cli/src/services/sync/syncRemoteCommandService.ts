@@ -2724,6 +2724,7 @@ function parseListExternalSessionsArgs(value: Record<string, unknown>): SyncList
 }
 
 function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImportExternalSessionArgs {
+  if ("repairClippedMessages" in value) throw new Error("Message repair requires a local project terminal.");
   const provider = parseExternalSessionProvider(value.provider, "work.importExternalSession");
   const sessionId = requireString(value.sessionId, "work.importExternalSession requires sessionId.");
   const laneId = requireString(value.laneId, "work.importExternalSession requires laneId.");

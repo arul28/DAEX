@@ -73,7 +73,7 @@ import {
 } from "../../../shared/githubApiPath";
 import { codedError } from "../../../shared/codedError";
 import { githubConditionalRequestKey, sharedGithubConditionalRequestCache } from "./githubConditionalRequestStore";
-import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
+import { resolveExecutableFromKnownLocationsAsync } from "../ai/cliExecutableResolver";
 import { fetchAppInstallationStatusForRepo, type GitHubRelaySecretReader } from "./githubRelayConfig";
 import { createGitHubAppUserAuthService } from "./githubAppUserAuthService";
 import {
@@ -375,7 +375,7 @@ async function readGitHubCliAuthToken(): Promise<GitHubCliAuthResult> {
     return { token: hostsToken, ghCliPath: null, ghAuthError: null };
   }
 
-  const resolved = resolveExecutableFromKnownLocations("gh");
+  const resolved = await resolveExecutableFromKnownLocationsAsync("gh");
   if (!resolved?.path) {
     return {
       token: null,
@@ -2561,7 +2561,7 @@ export function createGithubService({
     readCredentialCandidates: async () => (await readCredentialInventory()).candidates,
     logger,
     runGh: async (ghArgs, options) => {
-      const resolved = resolveExecutableFromKnownLocations("gh");
+      const resolved = await resolveExecutableFromKnownLocationsAsync("gh");
       if (!resolved?.path) throw new Error("GitHub CLI was not found. Install gh, or remove the pictures.");
       return await runReapedCommandStdout(resolved.path, ghArgs, {
         cwd: options.cwd,

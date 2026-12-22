@@ -12,6 +12,7 @@ import {
   invalidateExecutableLookupCache,
   refreshWindowsPersistedPathDirs,
   setPathEnvValue,
+  warmExecutableDirCacheAsync,
 } from "./cliExecutableResolver";
 import { getLocalProviderDefaultEndpoint, type LocalProviderFamily } from "../../../shared/modelRegistry";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
@@ -1420,6 +1421,7 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
   // Cached for 30 s, so a non-forced pass usually costs nothing. Provider CLIs
   // themselves are never looked up on the PATH: ADE runs its own copies.
   await refreshWindowsPersistedPathDirs({ force: options?.force === true });
+  await warmExecutableDirCacheAsync();
   // The login-shell PATH read starts a shell and blocks until it answers, so
   // a status read never pays for it; only a check that spawns the CLIs does.
   if ((options?.force && !skipAuthProbe) || process.platform === "win32") {

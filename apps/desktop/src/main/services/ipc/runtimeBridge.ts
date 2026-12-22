@@ -656,6 +656,8 @@ export type RuntimeBridgeRegistration = {
    * budget.
    */
   isTargetConnected(targetId: string): boolean;
+  /** The local project folder this window may reach at `rootPath`, as its runtime calls are checked. */
+  authorizedLocalRoot(windowId: number | null, rootPath: string): string | null;
   /** Display name for the paired machine, for user-facing failure copy. */
   resolveTargetNameForMachineKey(machineKey: string): string | null;
   /**
@@ -695,6 +697,13 @@ export type RuntimeBridgeRegistration = {
     params?: Record<string, unknown>,
     options?: { timeoutMs?: number },
   ): Promise<T>;
+  /** Opportunistic machine RPC over an already-open link; never dials or wakes a sleeping cloud box. */
+  callConnectedMachineMethod<T>(
+    targetId: string,
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeoutMs?: number },
+  ): Promise<{ connected: true; value: T } | { connected: false }>;
   openRemoteProjectForWindow(args: {
     targetId: string;
     projectId: string;
@@ -1054,6 +1063,8 @@ export function registerRuntimeBridge({
     resolveTargetIdForMachineKey: (machineKey) =>
       targetForMachineKey(machineKey)?.id ?? null,
     isTargetConnected: (targetId) => remoteConnectionService.isConnected(targetId),
+    authorizedLocalRoot: (windowId, rootPath) =>
+      resolveAuthorizedLocalRuntimeRootPath(getWindowSession?.(windowId), rootPath, authorizeLocalRuntimeRoot),
     resolveTargetNameForMachineKey: (machineKey) => {
       const target = targetForMachineKey(machineKey);
       return target?.name?.trim() || target?.hostname?.trim() || null;
@@ -1114,6 +1125,12 @@ export function registerRuntimeBridge({
       params?: Record<string, unknown>,
       options?: { timeoutMs?: number },
     ) => remoteConnectionService.callMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
+    callConnectedMachineMethod: <T,>(
+      targetId: string,
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { timeoutMs?: number },
+    ) => remoteConnectionService.callConnectedMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
     openRemoteProjectForWindow: async ({ targetId, projectId, rootPath, windowId }) => {
       const binding = await openRemoteProjectForRead(targetId, projectId, rootPath);
       bindRemoteProject?.(windowId, binding);

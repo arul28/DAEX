@@ -1101,7 +1101,7 @@ import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ad
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -1160,7 +1160,9 @@ import {
 } from "../builtInBrowser/loginImport";
 import { ipcHandlerTimeoutMs, PROJECT_ACCOUNT_LIST_TIMEOUT_MS, readRuntimeActionRequest } from "./ipcTimeouts";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, reorderRecentProjects, setRecentProjectPinned, recentProjectKey, addRecentProjectsWithoutEviction } from "../state/globalState";
-import { discoverOnboardingProjects, listOnboardingProjectChats } from "../onboarding/onboardingDiscoveryClient";
+import { createT3Import } from "../onboarding/t3Import";
+import type { T3Fork, T3ForkResult, T3Request } from "../../../shared/t3Import";
+import { discoverOnboardingProjects, listOnboardingProjectChats, readT3InChild } from "../onboarding/onboardingDiscoveryClient";
 import { resolveOnboardingFolder } from "../onboarding/onboardingProjectDiscovery";
 import type { RecentProject } from "../state/globalState";
 import type { createKeybindingsService } from "../keybindings/keybindingsService";
@@ -1216,6 +1218,7 @@ import type { LocalRuntimeConnectionPool } from "../localRuntime/localRuntimeCon
 import {
   LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
   LOCAL_RUNTIME_SYNC_TIMEOUT_MS,
+  T3_HISTORY_CALL_TIMEOUT_MS,
   localRuntimeActionTimeoutMs,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { createProjectRecoveryService, ProjectRecoveryService, restartBrainForRepair } from "../runtime/projectRecoveryService";
@@ -1293,6 +1296,8 @@ import {
   resolveRevealableDiagnosticReport,
 } from "../diagnostics/diagnosticReportService";
 import type { AutoDiagnosticsService } from "../diagnostics/autoDiagnosticsService";
+import type { DiagnosticsRemoteReaders } from "../diagnostics/diagnosticReportService";
+import { collectRemoteDiagnostics } from "../diagnostics/remoteDiagnosticsCollector";
 import {
   MAX_AUTO_DIAGNOSTICS_PER_WINDOW,
   MAX_MANUAL_DIAGNOSTICS_PER_WINDOW,
@@ -2028,6 +2033,7 @@ export function registerIpc({
   surveyService,
   productAnalyticsService,
   autoDiagnosticsService,
+  onDiagnosticsRemoteReadersReady,
   updateCaptureGestureSettings,
   getCaptureGestureHealth,
   retryCaptureGesture,
@@ -2122,6 +2128,8 @@ export function registerIpc({
    * tests and in runtime modes that never built one; every call site guards.
    */
   autoDiagnosticsService?: AutoDiagnosticsService;
+  /** Hands remote/cloud diagnostics readers back to main once `runtimeBridge` and `cloudMachines` exist. */
+  onDiagnosticsRemoteReadersReady?: (readers: DiagnosticsRemoteReaders) => void;
   /**
    * The global capture gesture supervisor, absent in runtime modes that never
    * built one (tests, the headless brain). Every handler below guards, and the
@@ -5101,9 +5109,7 @@ export function registerIpc({
     },
   );
 
-  handle(
-    IPC.appAddOnboardingProjects,
-    async (_event, arg: { rootPaths?: unknown } = {}): Promise<RecentProjectSummary[]> => {
+  const addOnboardingProjects = async (arg: { rootPaths?: unknown } = {}): Promise<RecentProjectSummary[]> => {
       const roots = (Array.isArray(arg?.rootPaths) ? arg.rootPaths : [])
         .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
         .map((value) => path.resolve(value.trim()))
@@ -5127,8 +5133,53 @@ export function registerIpc({
         clearRecentProjectSummaryCache();
       }
       return listRecentProjectSummaries({ force: true });
+  };
+  handle(IPC.appAddOnboardingProjects, (_event, arg) => addOnboardingProjects(arg));
+  /** Runs a T3 Code step in the brain that owns a local project, or in this process when it runs projects itself. */
+  const onLocalT3Project = async <T>(
+    root: string,
+    method: "desktop.importT3History" | "desktop.forkT3History",
+    args: Record<string, unknown>,
+    here: (chat: ReturnType<typeof createAgentChatService>) => Promise<T>,
+  ): Promise<T> => {
+    if (localRuntimeConnectionPool) {
+      return localRuntimeConnectionPool.callSyncForRoot<T>(root, method, args, { timeoutMs: T3_HISTORY_CALL_TIMEOUT_MS });
+    }
+    const chat = getProjectContext?.(root)?.agentChatService;
+    if (!chat) throw new Error("Project unavailable");
+    return here(chat);
+  };
+  const t3Import = createT3Import({
+    warn: (event, details) => getCtx().logger.warn(event, details),
+    ended: (outcome, copied) => captureT3ImportAnalytics({ analytics: productAnalyticsService, outcome, copied }),
+    knownRoots: localRecentRoots,
+    read: readT3InChild,
+    add: async (roots) => {
+      for (let i = 0; i < roots.length; i += 40) await addOnboardingProjects({ rootPaths: roots.slice(i, i + 40) });
     },
-  );
+    save: (root, histories) => onLocalT3Project(
+      root, "desktop.importT3History", { histories }, (chat) => chat.importT3History(histories),
+    ),
+  });
+  handle(IPC.appT3Import, (event, request: T3Request) => t3Import(event.sender.id, request, async save => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    if (!parent) throw new Error("Window unavailable.");
+    const filters = [{ name: "T3 Code preferences", extensions: ["json"] }];
+    if (save) {
+      const result = await dialog.showSaveDialog(parent, { filters, defaultPath: "t3-preferences.json" });
+      return result.canceled ? undefined : result.filePath;
+    }
+    const result = await dialog.showOpenDialog(parent, { filters, properties: ["openFile"] });
+    return result.canceled ? undefined : result.filePaths[0];
+  }));
+  // Pin the new chat to the local project that displayed the copy, even
+  // when the foreground project changed while the person was composing.
+  handle(IPC.appT3Fork, async (event, root: string, fork: T3Fork): Promise<T3ForkResult> => {
+    // The same check that let this window read the copy.
+    const known = typeof root === "string" && root.trim() && runtimeBridge.authorizedLocalRoot(BrowserWindow.fromWebContents(event.sender)?.id ?? null, root);
+    if (!known) throw new Error("Reopen the local project to continue.");
+    return onLocalT3Project(known, "desktop.forkT3History", { fork }, (chat) => chat.forkT3History(fork));
+  });
 
   handle(
     IPC.projectFindForRepo,
@@ -5887,7 +5938,16 @@ export function registerIpc({
    * trust boundary, so every field is type-checked and length-capped, and the
    * project root is only ever one main itself recognises.
    */
-  const readDiagnosticReportContext = (arg: DiagnosticReportRequestPayload | undefined) => {
+  const boundedRemoteToken = (value: unknown): string | null => {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed ? trimmed.slice(0, 128) : null;
+  };
+
+  const readDiagnosticReportContext = (
+    arg: DiagnosticReportRequestPayload | undefined,
+    windowId: number | null,
+  ) => {
     const surface = typeof arg?.surface === "string" && arg.surface.trim() ? arg.surface.trim() : "unknown";
     const requestedRoot = typeof arg?.projectRoot === "string" ? arg.projectRoot.trim() : "";
     const resolvedRoot = requestedRoot ? resolveRequestedProjectRoot(requestedRoot) : null;
@@ -5897,12 +5957,27 @@ export function registerIpc({
     // report about this failure. Reporting stays possible either way — the
     // report degrades to machine-level state and says so.
     const rootWasRejected = Boolean(requestedRoot) && !resolvedRoot;
+    const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
+    const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
+    const remoteMachineKey = boundedRemoteToken(arg?.remoteMachineKey);
+    const explicitLocalOnly = arg?.localOnly === true || (arg?.remoteTargetId === null && !remoteMachineKey);
+    const remoteTargetId = explicitLocalOnly
+      ? null
+      : (boundedRemoteToken(arg?.remoteTargetId) ?? (remoteMachineKey ? null : windowRemote?.targetId ?? null));
+    const remoteProjectId = explicitLocalOnly
+      ? null
+      : (boundedRemoteToken(arg?.remoteProjectId)
+        ?? (!remoteMachineKey && remoteTargetId === windowRemote?.targetId ? windowRemote?.projectId ?? null : null));
     return {
       surface,
       headline: typeof arg?.headline === "string" ? arg.headline.slice(0, 300) : null,
       code: typeof arg?.code === "string" ? arg.code.slice(0, 120) : null,
       technicalDetail: typeof arg?.technicalDetail === "string" ? arg.technicalDetail.slice(0, 16_000) : null,
       projectRoot: rootWasRejected ? null : resolvedRoot ?? openProjectRootOrNull(),
+      remoteTargetId,
+      remoteMachineKey,
+      remoteProjectId,
+      ...(explicitLocalOnly ? { localOnly: true } : {}),
       extraNotes: rootWasRejected
         ? ["requested project root was not recognised; machine-level state only"]
         : undefined,
@@ -5924,9 +5999,12 @@ export function registerIpc({
    */
   handle(
     IPC.diagnosticsAutoReport,
-    async (_event, arg: DiagnosticReportRequestPayload | undefined): Promise<void> => {
+    async (event, arg: DiagnosticReportRequestPayload | undefined): Promise<void> => {
       const code = typeof arg?.code === "string" ? arg.code : "";
       if (!autoDiagnosticsService || !code.trim()) return;
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
+      const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
       await autoDiagnosticsService.report({
         failureCode: code,
         surface: typeof arg?.surface === "string" && arg.surface.trim() ? arg.surface.trim() : "unknown",
@@ -5935,6 +6013,9 @@ export function registerIpc({
           ? arg.technicalDetail.slice(0, 16_000)
           : null,
         projectRoot: getCtx().project?.rootPath ?? null,
+        remoteTargetId: windowRemote?.targetId ?? null,
+        remoteProjectId: windowRemote?.projectId ?? null,
+        ...(!windowRemote ? { localOnly: true } : {}),
       });
     },
   );
@@ -5956,8 +6037,11 @@ export function registerIpc({
    */
   handle(
     IPC.diagnosticsPrepareReport,
-    async (_event, arg: DiagnosticReportRequestPayload | undefined): Promise<DiagnosticsPrepareResult> => {
-      const context = arg && typeof arg === "object" ? readDiagnosticReportContext(arg) : undefined;
+    async (event, arg: DiagnosticReportRequestPayload | undefined): Promise<DiagnosticsPrepareResult> => {
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const context = arg && typeof arg === "object"
+        ? readDiagnosticReportContext(arg, windowId)
+        : readDiagnosticReportContext({ surface: "settings_manual" }, windowId);
       return (await autoDiagnosticsService?.prepareManual(context)) ?? { ok: false, reason: "failed" };
     },
   );
@@ -7792,6 +7876,7 @@ export function registerIpc({
   const normalizeExternalSessionImportArgs = (arg: unknown): ExternalSessionImportArgs => {
     if (!isRecord(arg)) throw new Error("external session import expects an object payload.");
     const record = arg as Record<string, unknown>;
+    if ("repairClippedMessages" in record) throw new Error("Message repair requires a local project terminal.");
     const { provider, target, mode } = record;
     if (!isExternalSessionProvider(provider)) {
       throw new Error("external session import provider is invalid.");
@@ -14093,6 +14178,32 @@ export function registerIpc({
     logger: { info: (event, meta) => getCtx().logger.info(event, meta), warn: (event, meta) => getCtx().logger.warn(event, meta) },
   });
   cloudWakeForPair = cloudWakeForPairFn;
+  onDiagnosticsRemoteReadersReady?.({
+    getSnapshot: () => runtimeBridge.snapshot(),
+    collectRemote: (hint) => collectRemoteDiagnostics(
+      {
+        getSnapshot: () => runtimeBridge.snapshot(),
+        getCachedCloudInstances: () => cloudMachines.recentInstances(30 * 60_000),
+        isKnownCloudMachineKey: (machineKey) => cloudMachines.isKnownCloudMachineKey(machineKey),
+        readCloudInstance: async (instanceId) => {
+          try {
+            const provider = await cloudClient();
+            return provider ? await provider.getInstance(instanceId) : null;
+          } catch (error) {
+            getCtx().logger.warn("diagnostics.remote_cloud_instance_read_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return null;
+          }
+        },
+        callConnectedMachine: (targetId, method, params, options) =>
+          runtimeBridge.callConnectedMachineMethod(targetId, method, params, options),
+        getLinkRoundTripMs: (targetId) => runtimeBridge.remoteLinkRoundTripMs(targetId),
+        logger: getCtx().logger,
+      },
+      hint,
+    ),
+  });
   // DAEX Scouts: a send to a scout whose cloud computer rests goes to the
   // account's queue; a cloud home this computer never saved is paired (and
   // woken) by its account key. Both go to that machine only.

@@ -100,7 +100,10 @@ import {
   type RunCommand,
 } from "./providerSessionHandles";
 
+import type { ImportedMessageRepair, repairImportedMessages } from "../chat/repairImportedMessages";
+
 export interface ExternalChatImporter {
+  repairRecoveredMessages?(request: ImportedMessageRepair): ReturnType<typeof repairImportedMessages>;
   /**
    * Any importer provider. A continue keeps the provider session; a fork is
    * a native fork (same family) or a full-transcript replay into `model`.
@@ -115,7 +118,7 @@ export interface ExternalChatImporter {
     args: AgentChatImportExternalSessionArgs,
     source: ExternalChatRecoverySource,
   ): Promise<AgentChatImportExternalSessionResult & { historyPartial: ExternalSessionHistoryLoss | null }>;
-  getSessionSummary?(sessionId: string): Promise<AgentChatSessionSummary | null>;
+  getSessionSummary?(sessionId: string, options?: { readOnly?: boolean }): Promise<AgentChatSessionSummary | null>;
   /** The provider sessions Recently deleted holds, `removed` ones the person took off that list. */
   listDeletedChatSessionRefs?(): DeletedChatSessionRef[];
 }
@@ -1459,12 +1462,21 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       }
     };
     try {
+      if (importArgs.repairClippedMessages !== undefined) {
+        if (importArgs.recover !== true || importArgs.provider !== "antigravity" || importArgs.target !== "chat"
+          || importArgs.mode !== "fork" || importArgs.enforceLaneScopeCwd !== undefined
+          || !importArgs.repairClippedMessages?.chatSessionId) {
+          throw recoveryRefusal("Use a project terminal and an existing Antigravity recovery chat to repair messages.");
+        }
+        // This action never creates a chat and should not count as a new import.
+        return await runImport(importArgs);
+      }
       const result = await runImport(importArgs);
       report("completed");
       markFeatureFound("import-chats");
       return result;
     } catch (error) {
-      report("failed");
+      if (importArgs.repairClippedMessages === undefined) report("failed");
       throw error;
     } finally {
       dropListSnapshot();
@@ -1543,14 +1555,29 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     });
     const recovery = recoveryOf(record, imported, homeOf(record.cwd));
     const { ref } = resolveImportedRef(imported, record);
+    const request = importArgs.repairClippedMessages;
+    if (request && (ref?.kind !== "chat" || ref.sessionId !== request.chatSessionId)) {
+      throw recoveryRefusal("The original session is no longer linked to the specified chat.");
+    }
     if (ref) {
-      const chatSummary = ref.kind === "chat" ? await importer.getSessionSummary?.(ref.sessionId) ?? null : null;
+      const chatSummary = ref.kind === "chat" ? await importer.getSessionSummary?.(ref.sessionId, { readOnly: !!request }) ?? null : null;
       // A caller bound to one lane learns only that the session is taken.
       if (enforceLaneScopeCwd && chatSummary?.laneId !== laneId) {
         throw recoveryRefusal(`This session is already open in ${BRAND.NAME}, in another lane.`);
       }
       if (!chatSummary) {
         throw recoveryRefusal(`This session is already open in ${BRAND.NAME} as ${ref.kind === "cli" ? "terminal" : "chat"} '${ref.sessionId}'.`);
+      }
+      let repair;
+      if (request) {
+        if (!importer.repairRecoveredMessages || !record.sourcePath || chatSummary.laneId !== laneId
+          || chatSummary.botId || chatSummary.identityKey === "cto") {
+          throw recoveryRefusal("This chat cannot be repaired from the selected source.");
+        }
+        repair = await importer.repairRecoveredMessages({
+          chatSessionId: ref.sessionId, laneId, sourceSessionId: sessionId,
+          sourcePath: record.sourcePath, digest: request.digest,
+        });
       }
       return {
         kind: "chat",
@@ -1559,6 +1586,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         chatSummary,
         recovery: {
           created: false,
+          ...(repair ? { repair } : {}),
           restored: null,
           partial: null,
           parentSessionId: chatSummary.orchestrationParentSessionId ?? null,
@@ -1797,6 +1825,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ? { instanceId: requestedAccount?.id ?? sourceConfigHome?.instanceId }
           : {}),
         ...(sourceConfigHome?.dir ? { configHome: sourceConfigHome.dir } : {}),
+        ...(summary.createdAt != null ? { sourceCreatedAt: summary.createdAt } : {}),
+        // For Claude this is only when the file last changed, which a copy or a
+        // title written later moves: the importer reads the dates inside.
+        ...(summary.updatedAt != null && provider !== "claude" ? { sourceLastActivityAt: summary.updatedAt } : {}),
       });
       // A fork import binds the chat to a provider id that did not exist when
       // the user picked the row; both ids have to be marked, or the fork lists

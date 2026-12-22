@@ -125,7 +125,7 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
   const wake = async () => {
     setPressed(true);
     try {
-      await noteCloudPersonStart(lane?.instanceId);
+      await noteCloudPersonStart(lane?.instanceId).catch(() => undefined);
       if (!laneWake.wake()) wakeRestingCloudMachine({ ...machine, machineName: `your ${noun}` });
     } finally {
       setPressed(false);

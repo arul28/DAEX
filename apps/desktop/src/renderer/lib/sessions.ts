@@ -209,6 +209,7 @@ export function defaultSessionLabel(toolType: string | null | undefined): string
   if (toolType === "codex-orchestrated") return "Codex worker";
   if (toolType === "opencode-orchestrated") return "OpenCode worker";
   if (toolType === "claude-chat") return "Claude chat";
+  if (toolType === "t3-chat") return "T3 Code history";
   if (toolType === "codex-chat") return "Codex chat";
   if (toolType === "opencode-chat") return "OpenCode chat";
   if (toolType === "pi-chat") return "Pi chat";
@@ -335,6 +336,7 @@ export function formatToolTypeLabel(toolType: string | null | undefined): string
   if (toolType === "codex-orchestrated") return "Codex worker runtime";
   if (toolType === "opencode-orchestrated") return "OpenCode worker runtime";
   if (toolType === "claude-chat") return "Claude chat";
+  if (toolType === "t3-chat") return "T3 Code history";
   if (toolType === "codex-chat") return "Codex chat";
   if (toolType === "opencode-chat") return "OpenCode chat";
   if (toolType === "muse-chat") return "Muse chat";

@@ -1517,6 +1517,9 @@ declare global {
         markWelcomeVideoSeen: (
           reason: "completed" | "dismissed",
         ) => Promise<AppWelcomeVideoState>;
+        t3Import?: (request: import("../shared/t3Import").T3Request) => Promise<import("../shared/t3Import").T3Result>;
+        /** Continues an imported chat in a new one, in the local project at `root`. */
+        t3Fork?: (root: string, fork: import("../shared/t3Import").T3Fork) => Promise<import("../shared/t3Import").T3ForkResult>;
         /** First-run setup: git projects Claude Code and Codex used on this computer. Desktop only. */
         discoverOnboardingProjects?: () => Promise<OnboardingProjectDiscovery>;
         /** First-run setup: add these checkouts as project tabs without opening them. Desktop only. */

@@ -113,13 +113,14 @@ async function launchImageAppliesControls(env: CloudEnv, onMac: boolean): Promis
   // A Linux image holds its DAEX (an update moves a computer to another image): any computer on the beta image that
   // reported the feature from that image speaks for it. A continue launch is made on the beta channel
   // (`sendThroughLaunch`). An update moves `template_version` before the new image boots, so a report older than the
-  // computer's last update start came from the image it left.
+  // computer's last update start came from the image it left, and a deferred update's image has sent none.
   const template = channelTemplate(await readUpdateTargets(env), "beta");
   if (!template) return false;
   const known = await env.DB.prepare(`
     select 1 as known from cloud_computers
     where template_version = ? and instr(',' || coalesce(ade_features, '') || ',', ',${CONTROLS_FEATURE},') > 0
       and ade_version_at is not null and (update_started_at is null or ade_version_at > update_started_at)
+      and coalesce(update_state, '') <> 'deferred'
     limit 1
   `).bind(template).first<{ known: number }>();
   return known != null;

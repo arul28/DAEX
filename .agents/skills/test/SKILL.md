@@ -547,10 +547,29 @@ Step 4: Apply required iOS updates
 - For mobile-host compatibility, include tests for both a legacy host that omits
   `mobileCompatibility` and a host/action path that is explicitly unsupported.
 
-Step 5: Validate what you touched
-- At minimum: `xcrun swiftc -parse <changed swift files>` when a full Xcode
-  build/test run is unavailable.
-- Prefer an iOS build/test when the local simulator/runtime environment supports it.
+Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or test iOS)
+- GitHub Actions PR CI has zero iOS jobs (only `ios-testflight.yml` archives
+  asynchronously after desktop betas). Green PR CI proves nothing about Swift
+  changes, and `xcrun swiftc -parse` is syntax-only and NEVER counts as
+  validation.
+- Whenever the branch touches `apps/ios/`, compile the iOS app with Xcode on a
+  Mac (`daex apple` or `xcodebuild build-for-testing` with `-derivedDataPath`
+  on `/Volumes/Dev` or the lane's simulator cache) and confirm the build
+  succeeds.
+- Whenever the diff touches non-UI iOS logic (`Models/`, `Services/`, sync,
+  CRR/SQLite, auth/pairing, wire decoding, or `ADETests/`), find and run the
+  existing `ADETests` suites that cover the changed logic (not only modified
+  test files — e.g. changing `MobileUsageQuotaSnapshot` requires running
+  `UsageQuotaAccountDecodingTests`) via `-only-testing:ADETests/<Suite>` with
+  `-parallel-testing-enabled NO`, and confirm every required suite **passes**.
+  If changed logic spans multiple areas or no narrower suite can be reliably
+  identified, run the full `ADETests` target and note any uncovered area in the
+  report.
+- On Windows or Linux, follow **Another machine before "unverified"**: list
+  machines (`daex machines list --projects --text`), ask once (`daex chat ask`,
+  naming the Mac and why), and run the Xcode build and relevant `ADETests`
+  there with `--machine`. If no Mac is reachable, report Mobile validation as
+  `blocked — iOS changes not compiled on a Mac`, never PASS.
 
 Step 6: Judge the screen, then prove it (required for every new or changed
 iPhone screen, sheet, menu, card or dialog on this branch)
@@ -581,10 +600,17 @@ Report:
 - Validation run and any environment limitations
 ```
 
-**Proof gate.** `/test` does not report Mobile as PASS while a changed iPhone
-or web screen has no screenshot in the proof drawer. "NOT PROVEN" rows go to
-the summary as **blocked**, and `/ship` does not merge over them unless the
-user accepts each one by name.
+**Proof & Mac-build gate.** `/test` does not report Mobile as PASS while:
+- any `apps/ios/` edit has not passed an Xcode build on a Mac (plus passing
+  `ADETests` suites covering any changed non-UI logic, falling back to full
+  `ADETests` when no narrower suite can be identified) — GitHub PR CI does not
+  build or test iOS; or
+- a changed iPhone or web screen has no screenshot in the proof drawer.
+
+Uncompiled `apps/ios/` changes and failing required `ADETests` stay **blocked**
+and `/ship` never merges over them. "NOT PROVEN" screens also go to the summary
+as **blocked**, and `/ship` does not merge over them unless the user accepts
+each one by name.
 
 ---
 

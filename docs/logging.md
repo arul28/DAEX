@@ -382,6 +382,22 @@ agent team) records `ade_feature_used` with `feature: "work"`, `action:
 the chat, a member or a post. A per-kind 24-hour dedupe holds it to at most 2 a
 day per installation, under the existing `ade_feature_used` budget.
 
+**T3 Code import.** Desktop main records one content-free fact when an import
+from T3 Code ends (`createT3Import` in `main/services/onboarding/t3Import.ts`,
+through `captureT3ImportAnalytics`): `ade_feature_used` with `feature:
+"projects"`, `action: "t3_import"`, `outcome` `completed`, `cancelled` (Stop)
+or `failed`, and how many chats it copied as `count_bucket` (`0`, `1`, `2_5`,
+`6_plus`). Never a project, folder, chat, model or preference; batches, reviews
+and polls are not counted. A one-hour dedupe per outcome and bucket holds it to
+at most 12 an hour, each a person's click, under the existing
+`ade_feature_used` budget. Continuing a copy is an ordinary new chat
+(`ade_work_session_started`). Chats left out are one warn line per import.
+Sentry issues are fingerprinted `["t3_import", "stopped", step]` (an import
+that paused), `["t3_import", "unknown_format"]` (T3 Code changed how it
+keeps chats, so a review offers none) and `["t3_import", "continue_cleanup"]`.
+An expired review, a wrong preferences file and a filename already taken are
+expected answers, never issues.
+
 **Popped-out chats.** A person who pops a chat or a Scout out into its own
 window records `ade_feature_used` with `feature: "work"`, `action:
 "chat_popped_out"` and `outcome` `popout_chat` or `popout_scout`, from the

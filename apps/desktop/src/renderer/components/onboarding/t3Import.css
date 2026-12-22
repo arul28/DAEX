@@ -1,0 +1,126 @@
+.t3-dialog, .t3-reader {
+  --t3-muted: color-mix(in srgb, var(--color-fg) 69%, transparent);
+  --t3-edge: color-mix(in srgb, var(--color-fg) 12%, transparent);
+  --t3-hover: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  --t3-accent: var(--color-accent, #a88df9);
+  --t3-tint: color-mix(in srgb, var(--t3-accent) 11%, transparent);
+  --t3-paper: color-mix(in srgb, var(--color-bg) 96%, var(--color-fg));
+  color: var(--color-fg);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-app-region: no-drag;
+}
+
+/* The frame, scrim and footer are the app's own `Dialog`. */
+.t3-dialog {
+  --t3-action: var(--color-accent-text, var(--t3-accent));
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.t3-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 21px 20px 10px; color: var(--color-fg); font-size: 13px; }
+.t3-body p, .t3-compose p { margin: 0; color: var(--t3-muted); }
+.t3-body strong, .t3-total strong { font-weight: 560; }
+.t3-body section + section { margin-top: 20px; }
+.t3-section, .t3-section strong, .t3-bulk, .t3-pref, .t3-summary li, .t3-name,
+.t3-project, .t3-project-name, .t3-value, .t3-total span, .t3-portable summary,
+.t3-reader header, .t3-controls, .t3-compose p { display: flex; align-items: center; gap: 10px; }
+.t3-section { justify-content: space-between; flex-wrap: wrap; gap: 5px; margin: 0 0 9px; }
+.t3-section h3 { font-size: 14px; font-weight: 620; margin: 0; letter-spacing: -.015em; }
+.t3-pref:hover, .t3-project:hover { background-color: var(--t3-hover); }
+.t3-body :focus-visible { outline: 2px solid var(--t3-accent); outline-offset: 2px; }
+.t3-bulk { gap: 12px; flex-wrap: wrap; }
+.t3-list { border: 1px solid var(--t3-edge); border-radius: 15px; background: color-mix(in srgb,var(--color-bg) 30%,transparent); }
+.t3-projects { max-height: min(268px, 34vh); overflow-y: auto; }
+.t3-project { padding: 0 14px; gap: 13px; }
+.t3-project + .t3-project, .t3-pref + .t3-pref { border-top: 1px solid var(--t3-edge); }
+.t3-project[data-selected=true] { background: var(--t3-tint); }
+.t3-project-name { flex: 1; min-width: 0; position: relative; gap: 12px; padding: 11px 0; cursor: pointer; }
+.t3-project-name:has(:disabled) { cursor: default; }
+.t3-project-name input {
+  appearance: none; cursor: pointer; border: 1px solid color-mix(in srgb,var(--color-fg) 35%,transparent);
+  width: 17px; height: 17px; margin: 0; border-radius: 5px; flex: none; transition: background .15s;
+}
+.t3-project-name input:checked { background: var(--t3-accent); border-color: transparent; }
+.t3-project-name input:disabled { background: var(--t3-edge); cursor: default; }
+.t3-project-name input + svg { pointer-events: none; position: absolute; left: 2px; width: 13px; height: 13px; color: var(--color-accent-fg, white); opacity: 0; }
+.t3-project-name input:checked + svg { opacity: 1; }
+.t3-project-name input:disabled + svg { color: var(--t3-muted); }
+.t3-folder { color: var(--t3-action); flex: none; }
+.t3-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.t3-name { gap: 7px; }
+.t3-name strong, .t3-path { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t3-name small { padding: 1px 6px; border-radius: 5px; background: var(--t3-hover); color: var(--t3-muted); font-size: 11px; flex: none; }
+.t3-path, .t3-models, .t3-none, .t3-section > span { font-size: 12px; color: var(--t3-muted); }
+.t3-models { display: block; }
+.t3-copy {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 5px 10px; min-width: 127px; border: 1px solid var(--t3-edge); border-radius: 999px;
+  color: var(--t3-action); font: inherit; font-weight: 550; font-size: 12px;
+  background-color: var(--t3-hover); flex-shrink: 0; cursor: pointer; transition: background-color .14s;
+}
+.t3-copy:hover { background-color: var(--t3-tint); border-color: var(--t3-accent); }
+.t3-copy[aria-pressed=true] { background-color: var(--t3-accent); color: var(--color-accent-fg, white); border-color: transparent; }
+.t3-body .t3-guide { display: flex; align-items: flex-start; gap: 8px; color: var(--t3-muted); margin: 11px 2px 0; font-size: 12px; line-height: 1.55; }
+.t3-body .t3-guide strong { color: var(--color-fg); }
+.t3-guide svg, .t3-pref svg { flex: none; }
+.t3-body > [data-banner-id] + *, .t3-body > * + [data-banner-id] { margin-top: 11px; }
+.t3-prefs { margin: -5px -8px 0; }
+.t3-pref { padding: 9px 8px; gap: 12px; cursor: pointer; }
+.t3-pref > svg, .t3-value { color: var(--t3-muted); }
+.t3-pref strong { font-weight: 500; }
+.t3-value { gap: 7px; font-size: 12px; }
+.t3-value b { font-weight: 520; color: var(--color-fg); }
+.t3-portable { margin-top: 10px; font-size: 12px; color: var(--t3-muted); }
+.t3-portable summary { cursor: pointer; gap: 7px; width: fit-content; }
+.t3-portable summary:hover { color: var(--color-fg); }
+.t3-portable[open] summary svg:last-child { transform: rotate(90deg); }
+.t3-portable p, .t3-portable > div { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 8px; }
+.t3-total { font-size: 12px; }
+.t3-total span { gap: 5px; font-size: 11.5px; color: var(--t3-muted); }
+.t3-total strong:not(:empty) { display: block; margin-bottom: 3px; }
+.t3-section strong { min-width: 0; overflow-wrap: anywhere; }
+.t3-summary { margin: 0; padding: 0; list-style: none; }
+.t3-summary li { gap: 11px; padding: 9px 0; }
+.t3-summary li svg { font-size: 19px; color: var(--t3-action); }
+.t3-summary li svg + svg { margin-left: auto; color: var(--color-success, #42b989); }
+.t3-dialog progress { appearance: none; display: block; width: 100%; height: 6px; margin: 12px 0 15px; border-radius: 6px; overflow: hidden; }
+.t3-dialog progress::-webkit-progress-bar { background: var(--t3-edge); }
+.t3-dialog progress::-webkit-progress-value { background: var(--t3-accent); border-radius: 6px; }
+.t3-skeleton div { display: flex; gap: 14px; padding: 13px 0; align-items: center; }
+.t3-skeleton i { width: 32px; height: 32px; border-radius: 7px; background: linear-gradient(100deg, var(--t3-hover) 30%,var(--t3-edge),var(--t3-hover) 68%) 0 0/250% 100%; animation: t3-sweep 1.25s infinite linear; }
+.t3-skeleton i:nth-child(2) { width: 47%; height: 16px; }
+.t3-skeleton i:nth-child(3) { width: 18%; height: 16px; margin-left: auto; }
+.t3-spin { animation: t3-spin .9s linear infinite; }
+@keyframes t3-spin { to { transform: rotate(360deg); } }
+@keyframes t3-sweep { to { background-position-x: -170%; } }
+@media (prefers-reduced-motion: reduce) { .t3-dialog *, .t3-reader * { animation: none !important; transition: none !important; } }
+html[data-motion="reduced"] :is(.t3-dialog, .t3-reader) * { animation: none !important; transition: none !important; }
+@media (max-width: 550px), (max-height: 580px) {
+  .t3-body { padding: 14px 16px; }
+  .t3-project { padding: 0 9px; gap: 6px; }
+  .t3-project-name { gap: 8px; }
+  .t3-name { flex-wrap: wrap; gap: 3px; }
+  .t3-folder { display: none; }
+  .t3-copy { min-width: 0; }
+  .t3-projects { max-height: 42vh; }
+}
+.t3-reader { display: flex; flex-direction: column; height: 100%; min-height: 0; width: 100%; }
+.t3-reader header { border-bottom: 1px solid var(--t3-edge); padding: 14px 20px; gap: 12px; }
+.t3-eyebrow { font-size: 12px; color: var(--t3-muted); }
+.t3-reader h2 { margin: 0; font-size: 15px; font-weight: 580; overflow-wrap: anywhere; }
+.t3-scroll { flex: 1; overflow: auto; padding: 24px max(20px, (100% - 740px)/2); user-select: text; }
+.t3-scroll article { padding: 14px 18px; border-radius: 14px; margin-bottom: 12px; content-visibility: auto; contain-intrinsic-size: auto 150px; }
+.t3-scroll article div { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; }
+.t3-scroll time, .t3-end { color: var(--t3-muted); margin-left: 10px; font-size: 12px; }
+.t3-question { background: var(--t3-hover); }
+.t3-end { text-align: center; margin: 20px auto; }
+.t3-compose { width: min(760px, 95%); margin: 0 auto 20px; }
+.t3-compose-fields { background: var(--t3-paper); padding: 14px; border-radius: 18px; border: 1px solid var(--t3-edge); box-shadow: 0 8px 26px #0001; }
+.t3-compose-fields:focus-within { border-color: var(--t3-accent); }
+.t3-compose textarea { display: block; resize: vertical; max-height: 22vh; width: 100%; background: transparent; font: inherit; font-size: 14px; color: inherit; border: none; }
+.t3-compose textarea:focus-visible { outline: none; }
+.t3-controls { margin-top: 10px; flex-wrap: wrap; }
+.t3-controls > :last-child { margin-left: auto; }
+.t3-compose p { color: var(--t3-muted); font-size: 12px; gap: 6px; }
+.t3-compose-fields + * { margin-top: 9px !important; }
+.t3-compose svg { flex-shrink: 0; }

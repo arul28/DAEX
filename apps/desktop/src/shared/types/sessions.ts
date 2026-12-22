@@ -105,6 +105,7 @@ export type TerminalToolType =
   | "claude-orchestrated"
   | "codex-orchestrated"
   | "opencode-orchestrated"
+  | "t3-chat"
   | "codex-chat"
   | "claude-chat"
   | "opencode-chat"

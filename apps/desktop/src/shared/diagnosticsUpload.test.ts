@@ -96,6 +96,44 @@ describe("uploadDiagnosticReport", () => {
     expect(sentBody(anonymous.calls[0]!.init)).toEqual({ report: REPORT });
   });
 
+  it("retries once anonymously when an account token is rejected with 401", async () => {
+    const calls: Array<{ auth: string | null }> = [];
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("authorization");
+      calls.push({ auth });
+      return auth
+        ? new Response(JSON.stringify({ error: "invalid token" }), { status: 401 })
+        : ok("11111111-2222-4333-8444-555555555555");
+    }) as unknown as typeof fetch;
+
+    const result = await uploadDiagnosticReport({
+      report: REPORT,
+      baseUrl: BASE_URL,
+      token: "expired-clerk-token",
+      fetchImpl,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      id: "11111111-2222-4333-8444-555555555555",
+      reference: "11111111",
+    });
+    expect(calls).toEqual([
+      { auth: "Bearer expired-clerk-token" },
+      { auth: null },
+    ]);
+
+    // Never send a Bearer token to an untrusted non-HTTPS / non-loopback baseUrl.
+    const untrusted = capture(ok());
+    await expect(uploadDiagnosticReport({
+      report: REPORT,
+      baseUrl: "http://evil.example",
+      token: "clerk-token",
+      fetchImpl: untrusted.fetchImpl,
+    })).resolves.toEqual({ ok: false, reason: "rejected" });
+    expect(untrusted.calls).toHaveLength(0);
+  });
+
   it("refuses an oversized report locally instead of burning a daily upload", async () => {
     const { calls, fetchImpl } = capture(ok());
     await expect(uploadDiagnosticReport({

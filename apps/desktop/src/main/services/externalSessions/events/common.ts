@@ -89,6 +89,10 @@ export function dedentUserText(text: string): string {
   return lines.map((line) => line.slice(Math.min(indent!, line.length - line.trimStart().length))).join("\n");
 }
 
+export function importedUserText(rawText: string): string {
+  return dedentUserText(cleanExternalSessionUserText(rawText) ?? "");
+}
+
 export class EnvelopeSink {
   readonly out: AgentChatEventEnvelope[] = [];
 
@@ -99,7 +103,7 @@ export class EnvelopeSink {
   }
 
   user(rawText: string, timestamp: string, messageId: string): void {
-    const text = dedentUserText(cleanExternalSessionUserText(rawText) ?? "");
+    const text = importedUserText(rawText);
     if (!text.trim().length) return;
     this.push({ type: "user_message", text, messageId }, timestamp, messageId);
   }

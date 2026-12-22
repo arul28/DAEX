@@ -2217,7 +2217,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         "Import an outside provider CLI session into a DAEX lane as a CLI terminal or chat. With `recover: true`, bring "
         + "back a session that a `recover` list returned, as a chat: a session a chat already holds returns that chat, a "
         + "subagent links to its parent's chat, and mode `fork` never changes the original log.",
-      input: "object { provider, sessionId, laneId, target: \"cli\" | \"chat\", mode: \"resume\" | \"fork\", model?, permissionMode?, accountId?, recover?: boolean }",
+      input: "object { provider, sessionId, laneId, target: \"cli\" | \"chat\", mode: \"resume\" | \"fork\", model?, permissionMode?, accountId?, recover?: boolean, repairClippedMessages?: { chatSessionId, digest? } }",
       example: "daex actions run external-sessions.import --input-json '{\"provider\":\"codex\",\"sessionId\":\"thread-id\",\"laneId\":\"lane-1\",\"target\":\"cli\",\"mode\":\"resume\"}' --text",
     },
     getDetail: {

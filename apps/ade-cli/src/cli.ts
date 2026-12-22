@@ -39721,8 +39721,9 @@ async function runServe(
       return remoteWork ? await remoteWorkHold.run(() => handler(request), { holdAwake: useKind === "work" }) : await handler(request);
     }, handler);
   };
-  const createHandler = (context?: { peerDeviceId: string | null; peerDeviceName?: string | null }) =>
+  const createHandler = (context?: { peerDeviceId: string | null; peerDeviceName?: string | null }, localProjectSocket = false) =>
     withLinkSummary(withRemoteUseNoted(context?.peerDeviceId ?? null, createMultiProjectRpcRequestHandler({
+      localProjectSocket,
       holdCloudWork,
       getAccountUserId: brainAccountUserId,
       remoteProviderSignIn,
@@ -40526,7 +40527,8 @@ async function runServe(
   // come after it (`serveSocketAliases`), with the same contract: a name another
   // brain holds ends this one, so two brains never split one ADE home.
   for (const target of [socketPath, ...serveSocketAliases]) {
-    const targetState = createHeadlessRpcServer(createHandler);
+    // Only this local socket / named pipe listener admits project-terminal repairs.
+    const targetState = createHeadlessRpcServer(() => createHandler(undefined, true));
     states.push(targetState);
     try {
       await listen(targetState.server, target);

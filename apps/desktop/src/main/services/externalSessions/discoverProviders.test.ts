@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearOpenCodeBinaryCache } from "../opencode/openCodeBinaryManager";
+import { repairImportedMessages } from "../chat/repairImportedMessages";
 import { discoverAntigravitySessions } from "./discoverAntigravity";
 import { discoverClaudeSessions } from "./discoverClaude";
 import { discoverCodexSessions } from "./discoverCodex";
@@ -375,6 +376,68 @@ describe("external session provider discovery", () => {
       expect.objectContaining({ id: child, recoveryOrigin: { startedBy: "daex", parentSessionId: lead } }),
     ]);
     await expect(recover(terminal)).resolves.toEqual([]);
+  });
+
+  it("repairs only a verified clipped message and retains later turns and sequence numbers", async () => {
+    const sourceSessionId = "99999999-1111-4111-8111-111111111111";
+    const original = "a".repeat(32_000) + " final paragraph";
+    const answer = "b".repeat(32_000) + " after tool planning";
+    const tool = agyField(7, agyField(1, utf8("call")), agyField(2, utf8("read")), agyField(3, utf8("{}")));
+    const long = "c".repeat(270_000);
+    const sourcePath = writeAgyConversation(root, root, sourceSessionId, [], [
+      agyUserStep("    " + original + "<system-reminder>private guidance</system-reminder>"),
+      [15, agyField(20, agyField(1, utf8(answer)), tool)],
+      [101, agyField(114, agyField(2, agyField(10, agyField(1, utf8(long)))))],
+      [15, agyField(20, agyField(3, utf8(long)))],
+      [15, agyField(20, agyField(1, utf8(long)))],
+    ]);
+    const request = { chatSessionId: "chat", laneId: "lane", sourceSessionId, sourcePath };
+    const history = await loadWholeExternalSessionHistory({
+      provider: "antigravity", sessionId: sourceSessionId, chatSessionId: "chat", laneId: "lane",
+      record: { provider: "antigravity", id: sourceSessionId, cwd: root, title: null, preview: null,
+        messages: null, createdAt: 1_780_000_000_000, updatedAt: null, messageCount: null, sourcePath },
+    });
+    const file = path.join(root, "chat.jsonl");
+    writeJsonl(file, history.events.map((row, sequence) => ({ ...row, sequence })));
+    const before = fs.readFileSync(file, "utf8");
+    const idle = () => {};
+    const preview = await repairImportedMessages(file, request, idle);
+    expect(preview).toMatchObject({ count: 3, applied: false });
+    await expect(repairImportedMessages(file, { ...request, digest: "stale" }, idle)).rejects.toThrow(/Preview/);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+
+    const later = JSON.stringify({ sessionId: "chat", sequence: 99, event: { type: "text", text: "later" } });
+    fs.appendFileSync(file, later + "\n");
+    const apply = { ...request, digest: preview.digest };
+    expect((await repairImportedMessages(file, apply, idle)).applied).toBe(true);
+    const result = fs.readFileSync(file, "utf8");
+    expect(result).toContain(original);
+    expect(result).not.toContain("private guidance");
+    expect(result).toContain(answer);
+    expect(result).toContain(long);
+    for (const id of ["agy-tool:call", "agy:2:message", "agy:2:clipped", "agy:3:clipped"]) {
+      const line = before.split("\n").find((entry) => entry.includes(`"${id}"`));
+      expect(line).toBeDefined();
+      expect(result).toContain(line);
+    }
+    expect(result.endsWith(later + "\n")).toBe(true);
+    expect(result.split("\n").map((line) => line && JSON.parse(line).sequence))
+      .toEqual((before + later + "\n").split("\n").map((line) => line && JSON.parse(line).sequence));
+    const backup = fs.readdirSync(root).find((name) => name.endsWith(".repair.bak"))!;
+    expect(fs.readFileSync(path.join(root, backup), "utf8")).toBe(before + later + "\n");
+    expect((await repairImportedMessages(file, apply, idle)).applied).toBe(false);
+
+    // A partial protobuf can still produce the same preview text. Never promote it to a full message.
+    const db = new DatabaseSync(sourcePath);
+    try {
+      db.prepare("UPDATE steps SET step_payload = ? WHERE idx = 0")
+        .run(agyField(19, agyField(2, utf8("    " + original)).subarray(0, -1)));
+    } finally {
+      db.close();
+    }
+    const saved = path.join(root, backup);
+    await expect(repairImportedMessages(saved, request, idle)).rejects.toThrow(/could not be verified/);
+    expect(fs.readFileSync(saved, "utf8")).toBe(before + later + "\n");
   });
 
   it("reads a long history across every page, and says what it could not keep whole", async () => {

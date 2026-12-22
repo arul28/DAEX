@@ -603,68 +603,23 @@ describe("multi-project RPC server", () => {
     }
   });
 
-  it("rejects cto-only account actions for a session-bound caller under a cto runtime", async () => {
+  it.each([
+    ["for a session-bound caller under a cto runtime", "cto", { identity: { callerId: "chat-1", role: "cto", chatSessionId: "chat-1" } }],
+    ["when the caller sends no identity", undefined, {}],
+  ] as const)("rejects cto-only account actions %s", async (_name, defaultRole, params) => {
     const { registry } = createRegistry();
     const accountAuthService = makeAccountAuthServiceMock();
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    process.env.ADE_DEFAULT_ROLE = "cto";
+    restoreEnvVar("ADE_DEFAULT_ROLE", defaultRole);
     try {
       const handler = createMultiProjectRpcRequestHandler({
         serverVersion: "test",
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {
-          identity: {
-            callerId: "chat-1",
-            role: "cto",
-            chatSessionId: "chat-1",
-          },
-        },
-      });
+      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params });
       await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
-      ).rejects.toThrow(/requires the cto role/);
-      expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
-      handler.dispose();
-    } finally {
-      restoreEnvVar("ADE_DEFAULT_ROLE", previousDefaultRole);
-    }
-  });
-
-  it("rejects cto-only account actions when the caller sends no identity", async () => {
-    const { registry } = createRegistry();
-    const accountAuthService = makeAccountAuthServiceMock();
-    const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    delete process.env.ADE_DEFAULT_ROLE;
-    try {
-      const handler = createMultiProjectRpcRequestHandler({
-        serverVersion: "test",
-        projectRegistry: registry,
-        accountAuthService,
-      });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {},
-      });
-      await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
+        handler({ jsonrpc: "2.0", id: 2, method: "account.call", params: { action: "getToken" } }),
       ).rejects.toThrow(/requires the cto role/);
       expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
       handler.dispose();
@@ -1470,6 +1425,32 @@ describe("machine.updateAndRestart", () => {
     }
   });
 
+  it("machine.diagnostics gates on cto role, blocks agents/remote brains, and returns a bounded report", async () => {
+    const prev = process.env.ADE_DEFAULT_ROLE;
+    process.env.ADE_DEFAULT_ROLE = "cto";
+    const mk = () => createMultiProjectRpcRequestHandler({ serverVersion: "1.2.151-beta.3", projectRegistry: createRegistry().registry });
+    const req = (id: number, params: Record<string, unknown> = {}) => ({ jsonrpc: "2.0" as const, id, method: "machine.diagnostics", params });
+    try {
+      for (const initParams of [
+        { identity: { role: "agent" } },
+        { identity: { role: "cto", runId: "run-1" } },
+        { clientInfo: { name: "ade-cto-remote", version: "test" }, identity: { role: "cto" } },
+      ]) {
+        const denied = mk();
+        await denied({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: initParams });
+        await expect(denied(req(10))).rejects.toThrow(/requires the cto role/);
+        denied.dispose();
+      }
+      const cto = mk();
+      await initialize(cto, "cto");
+      const res = await cto(req(12, { surface: "remote_test", maxBytes: 16 * 1024 })) as { report: string; appVersion: string };
+      expect(res.appVersion).toBe("1.2.151-beta.3");
+      expect(res.report).toContain("# DAEX diagnostic report");
+      expect(Buffer.byteLength(res.report, "utf8")).toBeLessThanOrEqual(16 * 1024);
+      cto.dispose();
+    } finally { restoreEnvVar("ADE_DEFAULT_ROLE", prev); }
+  });
+
   it("runs once when two callers overlap, and hands both the same result", async () => {
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
     process.env.ADE_DEFAULT_ROLE = "cto";
@@ -1727,6 +1708,25 @@ describe("calls from another machine's agents", () => {
     const desktopCallers = desktop.runtime.agentChatService.getSessionSummary.mock.calls.map((call) => call[0]);
     expect(desktopCallers.some((caller) => String(caller).startsWith("remote:"))).toBe(false);
     desktop.handler.dispose();
+  });
+
+  it("routes history writes only from this desktop, even if a paired client claims its name", async () => {
+    for (const [peerDeviceId, chatSessionId] of [[null, null], ["device-a", null], [null, "agent-1"]] as const) {
+      const target = makeTarget({
+        peerDeviceId, initialize: { clientName: DESKTOP_CLIENT_NAMES.local, identity: { role: "cto", chatSessionId } },
+      });
+      await target.init;
+      for (const name of ["importT3History", "forkT3History"] as const) {
+        const run = target.runtime.agentChatService[name] = vi.fn(async () => name);
+        const call = target.handler({
+          jsonrpc: "2.0", id: 1, method: `desktop.${name}`, params: { projectId: target.project.projectId, histories: [], fork: {} },
+        });
+        if (peerDeviceId || chatSessionId) await expect(call).rejects.toThrow(/local desktop/);
+        else await expect(call).resolves.toBe(name);
+        expect(run).toHaveBeenCalledTimes(peerDeviceId || chatSessionId ? 0 : 1);
+      }
+      target.handler.dispose();
+    }
   });
 
   it("maps only the paired caller's own wait to its remote chat identity", async () => {
