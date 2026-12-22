@@ -64,15 +64,28 @@ actor FoldableInput {
         keyboard = services.keyboard
     }
 
-    /// Points are 0…1 of the panel.
-    func touch(phase: TouchPhase, screenID: UInt32, points: [CGPoint]) async throws {
+    /// Points are 0…1 of the panel. `edge` is a `ScreenEdge` raw value, the same
+    /// one from a gesture's begin to its end. `timestamp` is when the finger was
+    /// there, in Mach absolute ticks; 0 is now. `liftedPoints` are contacts that
+    /// leave the glass in this report while `points` stay on it.
+    func touch(
+        phase: TouchPhase,
+        screenID: UInt32,
+        points: [CGPoint],
+        edge: UInt32 = 0,
+        timestamp: UInt64 = 0,
+        liftedPoints: [CGPoint] = []
+    ) async throws {
         try await setup()
         guard let digitizer else { return }
         if phase == .begin || gestureService == nil { gestureService = 0x100 + screenID }
         let service = gestureService ?? (0x100 + screenID)
-        let contacts = points.map { SSCoreDeviceTouch(x: Double($0.x), y: Double($0.y)) }
+        let contacts = (points + liftedPoints).map { SSCoreDeviceTouch(x: Double($0.x), y: Double($0.y)) }
+        let touching: UInt8 = phase == .end ? 0 : UInt8(truncatingIfNeeded: (1 << points.count) - 1)
         let sent = contacts.withUnsafeBufferPointer {
-            SSCoreDeviceSendTouches(digitizer.storage, service, $0.baseAddress, UInt8($0.count), phase != .end, 0)
+            SSCoreDeviceSendTouchesAt(
+                digitizer.storage, service, $0.baseAddress, UInt8($0.count), touching, edge, timestamp
+            )
         }
         if phase == .end { gestureService = nil }
         if !sent { fputs("[hid] CoreDevice touch delivery failed for service \(service)\n", stderr) }

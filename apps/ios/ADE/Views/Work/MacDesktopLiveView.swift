@@ -52,7 +52,13 @@ final class MacDesktopLiveSession: ObservableObject {
   @Published private(set) var pictureWidth: Int?
   @Published private(set) var pictureHeight: Int?
 
+  /// Decodes on its own queue, so a scroll or a layout never holds a frame
+  /// back. The feeder is only touched there.
+  private let decodeQueue = DispatchQueue(label: "com.ade.ios.mac-desktop-decode", qos: .userInteractive)
   private let feeder = H264SampleBufferFeeder()
+  /// The last outcome that reached the main actor, and when. Only on
+  /// `decodeQueue`.
+  private let reports = MacDesktopFrameReports()
   private var isStarting = false
   /// Bumped by every stop so a subscribe still in flight cannot land its reply
   /// on a session that was torn down while it waited.
@@ -283,7 +289,10 @@ final class MacDesktopLiveSession: ObservableObject {
     subscriptionRequested = false
     self.phase = phase
     hasFrame = false
-    feeder.reset()
+    decodeQueue.async { [feeder, reports] in
+      feeder.reset()
+      reports.reset()
+    }
   }
 
   /// Drops the subscription and the decoder's state. Safe to call twice, and
@@ -311,11 +320,14 @@ final class MacDesktopLiveSession: ObservableObject {
   func attach(_ layer: AVSampleBufferDisplayLayer) {
     layer.videoGravity = .resizeAspect
     layer.backgroundColor = UIColor.clear.cgColor
-    feeder.attach(layer)
+    // The feeder only takes its renderer, which any one thread may use.
+    nonisolated(unsafe) let layer = layer
+    decodeQueue.async { [feeder] in feeder.attach(layer) }
   }
 
   func detach(_ layer: AVSampleBufferDisplayLayer) {
-    feeder.detach(layer)
+    nonisolated(unsafe) let layer = layer
+    decodeQueue.async { [feeder] in feeder.detach(layer) }
   }
 
   func consume(_ record: MacDesktopStreamRecord) {
@@ -371,7 +383,23 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   private func noteFrame(_ record: MacDesktopStreamRecord) {
-    switch feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq) {
+    let id = subscriptionId
+    decodeQueue.async { [weak self, feeder, reports] in
+      let outcome = feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq)
+      guard reports.isNews(outcome, at: Date()) else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          // A reset gives the session a new id: an outcome of the stream
+          // before it says nothing about this one.
+          guard let self, self.subscriptionId == id else { return }
+          self.noteOutcome(outcome)
+        }
+      }
+    }
+  }
+
+  private func noteOutcome(_ outcome: H264SampleBufferFeeder.Outcome) {
+    switch outcome {
     case .enqueued:
       retryPolicy.frameDecoded(at: Date())
       if !hasFrame {
@@ -396,6 +424,26 @@ final class MacDesktopLiveSession: ObservableObject {
       return "Live video isn't available from this machine."
     }
     return macDesktopVisibleMessage(for: error)
+  }
+}
+
+/// Which decode outcomes the main actor has to hear: each change, and a steady
+/// picture four times a second. A phase can change under a steady picture (a
+/// reconnect keeps the last frame), so silence would leave it "Connecting".
+private final class MacDesktopFrameReports: @unchecked Sendable {
+  private var last: H264SampleBufferFeeder.Outcome?
+  private var at = Date.distantPast
+
+  func isNews(_ outcome: H264SampleBufferFeeder.Outcome, at now: Date) -> Bool {
+    guard outcome != .held, outcome != last || now.timeIntervalSince(at) >= 0.25 else { return false }
+    last = outcome
+    at = now
+    return true
+  }
+
+  func reset() {
+    last = nil
+    at = .distantPast
   }
 }
 

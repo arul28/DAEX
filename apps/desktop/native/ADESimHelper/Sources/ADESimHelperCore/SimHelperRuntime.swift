@@ -41,6 +41,9 @@ public actor SimHelperRuntime {
     private static let displayContextHeadlessTTL: Duration = .milliseconds(150)
     private static let treeCacheTTL: Duration = .milliseconds(1500)
     private let postureWatchers = DevicePostureWatchers()
+    private nonisolated let live = LiveInput()
+    /// The panels as last read, per device.
+    private var newestPanels: [String: (displays: [DevicePosture.Display], readAt: ContinuousClock.Instant)] = [:]
     private let emit: @Sendable (SimHelperEvent) -> Void
     /// How a new session learns its device's geometry. Injected so a test can
     /// build sessions without CoreSimulator; production always asks it.
@@ -83,6 +86,54 @@ public actor SimHelperRuntime {
         }
     }
 
+    // MARK: - Live input
+
+    /// Hand a live hinge or finger to its device. Called on the control
+    /// channel's thread: it returns at once and keeps the order of its calls.
+    public nonisolated func submitLive(_ command: SimHelperCommand) {
+        switch command {
+        case let .hingeLive(id, udid, angle, orientationValue, pose):
+            servo(for: udid).submit(angle: angle, orientationValue: orientationValue, pose: pose)
+            if !id.isEmpty { emit(.ok(id: id, payload: [:])) }
+        case let .touchLive(id, udid, batch):
+            player(for: udid).submit(batch)
+            if !id.isEmpty { emit(.ok(id: id, payload: [:])) }
+        default:
+            break
+        }
+    }
+
+    private nonisolated func servo(for udid: String) -> HingeServo {
+        live.servo(for: udid) {
+            HingeServo(driver: CoreDeviceHingeDriver(udid: udid)) { [weak self] state in
+                await self?.hingeMoved(udid: udid, state: state)
+            }
+        }
+    }
+
+    private nonisolated func player(for udid: String) -> LiveTouchPlayer {
+        live.player(for: udid) {
+            LiveTouchPlayer { [weak self] screenID in await self?.liveTouchTarget(udid: udid, screenID: screenID) }
+        }
+    }
+
+    /// The servo saw the panels change while it moved the hinge.
+    private func hingeMoved(udid: String, state: DevicePosture.State) async {
+        await postureChanged(udid: udid, state: state)
+        // Beside the servo, whose next panel read waits for this to return.
+        Task { await watchPostureIfStreaming(udid: udid) }
+    }
+
+    private func liveTouchTarget(udid: String, screenID: UInt32?) async -> LiveTouchTarget? {
+        trees[udid] = nil
+        do {
+            return try await session(for: udid).liveTouchTarget(screenID: screenID)
+        } catch {
+            fputs("[hid] Live touch has no target: \(message(for: error))\n", stderr)
+            return nil
+        }
+    }
+
     /// Follow a foldable's pose: the session's capture and input track the
     /// active panel, and ADE hears every change (with the panel's new size when
     /// it changed) as `posture-changed`. A no-op for a device with no hinge.
@@ -92,6 +143,7 @@ public actor SimHelperRuntime {
             guard let self else { return }
             Task { await self.postureChanged(udid: udid, state: state) }
         }
+        if started { await session?.followPosture() }
         // Always apply the current pose, also when the watcher already ran: a
         // capture that restarted (the last viewer left and one came back) has
         // a fresh engine that knows nothing about the active panel.
@@ -111,6 +163,15 @@ public actor SimHelperRuntime {
     }
 
     private func postureChanged(udid: String, state: DevicePosture.State) async {
+        // The watcher and the servo both read the panels. A slow read that began
+        // before the fold must not put the old panel back; its angle still counts.
+        var state = state
+        if let newest = newestPanels[udid], state.readAt < newest.readAt {
+            state.displays = newest.displays
+        } else {
+            newestPanels[udid] = (state.displays, state.readAt)
+        }
+        await live.existingServo(for: udid)?.note(state)
         displayContexts[udid] = CachedDisplayContext(
             isFoldable: state.supported,
             displays: state.displays,
@@ -119,6 +180,7 @@ public actor SimHelperRuntime {
         trees[udid] = nil
         var payload = state.payload
         if let session = sessions[udid] {
+            await session.updateDisplayPosture(displays: state.displays, readAt: state.readAt)
             _ = await session.applyActiveScreen(state.activeScreenID)
             // After the panel, the turn: a recording follows both, and a
             // device turned without folding changes only the second.
@@ -133,6 +195,7 @@ public actor SimHelperRuntime {
     }
 
     public func shutdown() async {
+        await live.removeAll()
         await postureWatchers.stopAll()
         let all = Array(sessions.values)
         sessions.removeAll()
@@ -156,6 +219,9 @@ public actor SimHelperRuntime {
         // CoreDevice's capability handles (the Duo's digitizer and keyboard
         // services) belong to one boot too; the next session must look them up
         // again rather than reuse a dead boot's.
+        // The live finger first: it is lifted through those handles.
+        await live.remove(udid: udid)
+        newestPanels[udid] = nil
         await CoreDeviceBridge.shared.resetForNewCapture(udid: udid)
         // A new boot numbers its windows anew.
         WindowPlacement.forget(udid: udid)
@@ -210,7 +276,7 @@ public actor SimHelperRuntime {
         guard let metrics = metricsLookup(udid) else {
             throw RuntimeError.unknownDevice(udid)
         }
-        let session = DeviceSession(udid: udid, metrics: metrics)
+        let session = DeviceSession(udid: udid, metrics: metrics, livePlayer: player(for: udid))
         sessions[udid] = session
         return session
     }
@@ -222,10 +288,17 @@ public actor SimHelperRuntime {
             case .listDevices:
                 emit(.ok(id: id, payload: ["devices": SimDeviceLookup.list().map(\.payload)]))
 
-            case let .captureStart(_, udid, fps, scale, bitrateKbps):
+            case let .captureStart(_, udid, fps, scale, bitrateKbps, profile, codec, maxLongEdge):
                 displayContexts[udid] = nil
                 let session = try session(for: udid)
-                let started = try await session.startCapture(fps: fps, scale: scale, bitrateKbps: bitrateKbps)
+                let started = try await session.startCapture(
+                    fps: fps,
+                    scale: scale,
+                    bitrateKbps: bitrateKbps,
+                    profile: profile,
+                    codec: codec,
+                    maxLongEdge: maxLongEdge
+                )
                 // A foldable streams its active panel, so pick it before the
                 // first metrics go out and keep following it after.
                 if await session.isFoldable() { _ = await watchPosture(udid: udid) }
@@ -242,16 +315,23 @@ public actor SimHelperRuntime {
                     scale: metrics.scale
                 ))
 
-            case let .captureStop(_, udid):
+            case let .captureStop(_, udid, profile):
                 trees[udid] = nil
                 var stopped = true
                 if let session = sessions[udid] {
-                    stopped = await session.stopCaptureUnlessRecording()
+                    stopped = await session.stopCaptureUnlessRecording(profile: profile)
                 }
                 emit(.ok(id: id, payload: ["stopped": stopped]))
                 if stopped {
                     emit(.captureStopped(udid: udid, reason: "requested"))
                 }
+
+            case let .forceKeyframe(_, udid, profile):
+                var applied = false
+                if let session = sessions[udid] {
+                    applied = await session.forceKeyframe(profile: profile)
+                }
+                emit(.ok(id: id, payload: ["applied": applied]))
 
             case let .touch(_, udid, phase, point):
                 if phase == .end { trees[udid] = nil }
@@ -354,7 +434,7 @@ public actor SimHelperRuntime {
                 let applied: Bool
                 // The session caches the answer, a "no" included.
                 if try await session(for: udid).isFoldable() {
-                    applied = await DevicePosture.setOrientation(udid: udid, value: value)
+                    applied = await DevicePosture.setOrientation(through: servo(for: udid), value: value)
                     if applied { await watchPostureIfStreaming(udid: udid) }
                 } else {
                     applied = try await session(for: udid).orientation(value)
@@ -364,13 +444,26 @@ public actor SimHelperRuntime {
                 // state ADE should show, not an error it should retry.
                 emit(.ok(id: id, payload: ["applied": applied]))
 
-            case let .posture(_, udid, pose, angle):
+            case let .posture(_, udid, pose, angle, orientationValue):
                 trees[udid] = nil
                 displayContexts[udid] = nil
-                let applied = await DevicePosture.apply(udid: udid, pose: pose, angle: angle)
+                let result = await DevicePosture.apply(
+                    through: servo(for: udid),
+                    pose: pose,
+                    angle: angle,
+                    orientationValue: orientationValue
+                )
                 // Reported, not thrown: "this device has no hinge" is a state.
-                emit(.ok(id: id, payload: ["applied": applied]))
-                if applied { await watchPostureIfStreaming(udid: udid) }
+                emit(.ok(id: id, payload: [
+                    "applied": result.applied,
+                    "orientationApplied": result.orientationApplied,
+                ]))
+                if result.applied { await watchPostureIfStreaming(udid: udid) }
+
+            case .hingeLive, .touchLive:
+                // From a caller without the fast path; the helper's own reader
+                // submits these before a command reaches here.
+                submitLive(command)
 
             case let .postureGet(_, udid):
                 let state = await DevicePosture.read(udid: udid)

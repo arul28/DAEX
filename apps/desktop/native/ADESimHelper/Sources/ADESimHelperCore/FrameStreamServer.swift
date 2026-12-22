@@ -138,12 +138,21 @@ public final class FrameStreamServer {
         }
     }
 
-    /// Broadcast one Annex-B access unit.
-    public func broadcast(accessUnit: Data, keyframe: Bool) {
+    /// Broadcast one Annex-B access unit, optionally stamping per-frame
+    /// rotation and screen id directly into the 12-byte header so clients
+    /// never pair Frame N with Posture N-1.
+    public func broadcast(
+        accessUnit: Data,
+        keyframe: Bool,
+        rotationQuarterTurns: UInt8? = nil,
+        screenID: UInt8? = nil
+    ) {
         let record = VideoRecord.encode(
             type: VideoRecord.typeAccessUnit,
             payload: accessUnit,
-            keyframe: keyframe
+            keyframe: keyframe,
+            rotationQuarterTurns: rotationQuarterTurns,
+            screenID: screenID
         )
         queue.async { [weak self] in
             guard let self else { return }

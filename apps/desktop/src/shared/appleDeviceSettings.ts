@@ -30,7 +30,11 @@ export const DEFAULT_APPLE_AUTO_RECORD_AGENT_INPUT = true;
 export const DEFAULT_APPLE_REALISTIC_BODY = true;
 export const DEFAULT_APPLE_TAP_RINGS = true;
 export const DEFAULT_APPLE_KEY_BADGES = true;
-export const DEFAULT_APPLE_REMOTE_BITRATE_KBPS = 2500;
+/**
+ * A scroll on a phone needs 5000 to 8000 kbit/s to hold 60 fps. At 2500 the
+ * encoder dropped to 34 fps, with gaps of 73 ms. Pacing lowers it on a slow link.
+ */
+export const DEFAULT_APPLE_REMOTE_BITRATE_KBPS = 8000;
 export const DEFAULT_APPLE_RECORDINGS_WARN_BYTES = 5 * GIB;
 
 export const APPLE_REMOTE_BITRATE_KBPS_MIN = 100;

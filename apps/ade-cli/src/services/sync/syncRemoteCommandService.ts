@@ -8097,7 +8097,10 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, never from the payload: it ties a stream
+    // ticket and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 

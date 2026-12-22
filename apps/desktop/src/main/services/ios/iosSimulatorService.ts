@@ -47,6 +47,7 @@ import type {
   AppleWindowLayoutResult,
   AppleDeviceListResult,
   AppleDeviceOrientation,
+  AppleDevicePose,
   AppleFrameArgs,
   AppleFrameResult,
   AppleSettleArgs,
@@ -266,7 +267,7 @@ import type { AppleLaneBusyReason, AppleShutdownResult, AppleTestRunOutcome } fr
 import { createAppleDuoService, parseHelperPosture } from "./appleDuoService";
 import { createDeviceLeases } from "../device/deviceLease";
 import { normalizeBuildConfiguration, normalizeLaunchArguments } from "./iosLaunchArgs";
-import { appleDeviceTypeSupportsDuo, appleOrientationFamily, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
+import { APPLE_HELPER_ORIENTATION_VALUE, appleDeviceTypeSupportsDuo, appleOrientationFamily, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
 import { createSimulatorPower } from "./simulatorPower";
 import type { AppleRemoteViewerProbe } from "./appleStreamRelayForService";
 import { SIMCTL_MISSING } from "../../../shared/xcodeToolchain";
@@ -316,12 +317,7 @@ const SCREENSHOT_KEEP_COUNT = 20;
  * UIInterfaceOrientation constants (landscape-right=3, landscape-left=4),
  * not UIDeviceOrientation, which swaps the two landscapes.
  */
-const HELPER_ORIENTATION_VALUE: Record<AppleDeviceOrientation, number> = {
-  portrait: 1,
-  "portrait-upside-down": 2,
-  "landscape-right": 3,
-  "landscape-left": 4,
-};
+const HELPER_ORIENTATION_VALUE = APPLE_HELPER_ORIENTATION_VALUE;
 
 function isAppleHardwareButtonName(value: string): value is AppleHardwareButtonName {
   return (APPLE_HARDWARE_BUTTONS as readonly string[]).includes(value);
@@ -3187,6 +3183,25 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     activeSession: IosSimulatorSession | null;
     activeLaunchId: string | null;
     streamStatus: IosSimulatorStreamStatus;
+    /**
+     * Isolated remote stream endpoint (`profile: "remote"`) when the helper
+     * supports multi-profile capture. Kept separate from `streamStatus` so remote
+     * HEVC/downscale/bitrate adaptations never degrade or interrupt local Mac views.
+     */
+    remoteStream: {
+      deviceUdid: string;
+      url: string;
+      port: number;
+      token: string;
+      bitrateKbps: number | null;
+      preferredCodec: "h264" | "hevc" | null;
+      maxLongEdge: number | null;
+      width: number | null;
+      height: number | null;
+      pointWidth: number | null;
+      pointHeight: number | null;
+      helperPid: number | null;
+    } | null;
     streamRequestContext: Pick<IosSimulatorStreamStatus, "requestedBackend" | "fallbackReason" | "degradationReason">;
     hub: IosDeviceHub | null;
     cachedStatus: { value: IosSimulatorStatus; computedAt: number; inflight: Promise<IosSimulatorStatus> | null };
@@ -3214,6 +3229,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     activeSession: null,
     activeLaunchId: null,
     streamStatus: emptyStreamStatus(),
+    remoteStream: null,
     streamRequestContext: { requestedBackend: null, fallbackReason: null, degradationReason: null },
     hub: null,
     deviceLifecycleQueue: Promise.resolve(),
@@ -3589,6 +3605,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const runtimeStreamingUdid = (udid: string): LaneRuntime | null => {
     for (const runtime of runtimes.values()) {
       if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid) return runtime;
+      if (runtime.remoteStream?.deviceUdid === udid) return runtime;
     }
     return null;
   };
@@ -3600,6 +3617,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const markStreamGone = (runtime: LaneRuntime): void => {
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    runtime.remoteStream = null;
     const status = setStreamStopped(runtime, null);
     emit({ type: "stream-stopped", status });
   };
@@ -3620,10 +3638,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const deadPid = typeof event.pid === "number" ? event.pid : null;
     let stopped = 0;
     for (const runtime of runtimes.values()) {
-      if (!runtime.streamStatus.running) continue;
+      if (!runtime.streamStatus.running && !runtime.remoteStream) continue;
       markStreamGone(runtime);
       stopped += 1;
     }
+    forgetSocketTouches();
     // A lane that was not streaming can still carry a viewer mark from a
     // renderer; with no capture behind it the mark describes nothing.
     localViewerLanes.clear();
@@ -3678,6 +3697,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const posture = parseHelperPosture(event);
     duo.notePosture(udid, posture);
     const runtime = runtimeStreamingUdid(udid);
+    if (runtime?.remoteStream && runtime.remoteStream.deviceUdid === udid) {
+      if (typeof event.pixelWidth === "number") runtime.remoteStream.width = event.pixelWidth;
+      if (typeof event.pixelHeight === "number") runtime.remoteStream.height = event.pixelHeight;
+      if (typeof event.pointWidth === "number") runtime.remoteStream.pointWidth = event.pointWidth;
+      if (typeof event.pointHeight === "number") runtime.remoteStream.pointHeight = event.pointHeight;
+    }
     const transport = runtime?.streamStatus.transport;
     if (runtime && transport) {
       const width = typeof event.pixelWidth === "number" ? event.pixelWidth : transport.width;
@@ -3729,6 +3754,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const client = helperClient;
     if (!client || client.pid() == null) return;
     lastScreenshotByUdid.delete(udid);
+    forgetSocketTouches(udid);
     await client.send({ type: "device-reset", udid }).catch((error: unknown) => {
       args.logger.debug("apple.helper_device_reset_failed", {
         udid,
@@ -7443,22 +7469,61 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   /** Ask the helper to stop capturing, tolerating a helper that is already gone. */
-  const stopCapture = async (runtime: LaneRuntime): Promise<void> => {
-    const udid = runtime.streamStatus.deviceUdid;
+  const stopCapture = async (runtime: LaneRuntime, profile?: "local" | "remote"): Promise<void> => {
+    // A helper without profiles has one capture, the local one: it would read
+    // this stop as a stop of that.
+    if (profile === "remote" && !helperClient?.hasCapability?.("streamProfiles")) return;
+    const udid = profile === "remote"
+      ? (runtime.remoteStream?.deviceUdid ?? runtime.streamStatus.deviceUdid)
+      : (runtime.streamStatus.deviceUdid ?? runtime.remoteStream?.deviceUdid);
     if (!udid || !helperClient) return;
-    await helperClient.send({ type: "capture-stop", udid }).catch((error: unknown) => {
+    await helperClient.send({
+      type: "capture-stop",
+      udid,
+      ...(profile && helperClient.hasCapability?.("streamProfiles") ? { profile } : {}),
+    }).catch((error: unknown) => {
       args.logger.debug("apple.capture_stop_failed", {
         udid,
+        profile: profile ?? "all",
         error: error instanceof Error ? error.message : String(error),
       });
       return {};
     });
   };
 
+  /** Stop only the isolated remote encoder. The Mac's own view keeps running. */
+  const stopRemoteProfile = async (runtime: LaneRuntime): Promise<void> => {
+    if (!runtime.remoteStream) return;
+    // Forgotten as the stop goes out, not when it is answered: a start in
+    // between would get the address of the encoder that is ending.
+    const stopping = stopCapture(runtime, "remote");
+    runtime.remoteStream = null;
+    await stopping;
+  };
+
+  /** Stop only the local encoder and publish it stopped. A remote viewer keeps its own. */
+  const stopLocalProfile = async (runtime: LaneRuntime): Promise<IosSimulatorStreamStatus> => {
+    if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    const stopping = stopCapture(runtime, "local");
+    const next = setStreamStopped(runtime, null);
+    emit({ type: "stream-stopped", status: next });
+    await stopping;
+    return next;
+  };
+
   const stopStream = async (
-    streamArgs: { laneId?: string | null; chatSessionId?: string | null; localViewer?: boolean } = {},
+    streamArgs: { laneId?: string | null; chatSessionId?: string | null; localViewer?: boolean; profile?: "local" | "remote" | null } = {},
   ): Promise<IosSimulatorStreamStatus> => {
     const runtime = resolveRuntime(streamArgs);
+    const hasIsolatedProfiles = helperClient?.hasCapability?.("streamProfiles") === true;
+    // Stopping only the isolated remote profile leaves any local Mac viewer untouched.
+    if (streamArgs.profile === "remote") {
+      await stopRemoteProfile(runtime);
+      return runtime.streamStatus;
+    }
+    if (streamArgs.profile === "local" && hasIsolatedProfiles && runtime.remoteStream) {
+      return stopLocalProfile(runtime);
+    }
     /*
      * The last viewer on THIS machine left, and a phone or web tab is still
      * reading the same capture through the relay. Stopping it would cut them
@@ -7469,6 +7534,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (streamArgs.localViewer && runtime.laneId && runtime.streamStatus.running
       && remoteViewers?.watching(runtime.laneId)) {
       localViewerLanes.delete(runtime.laneId);
+      if (hasIsolatedProfiles && runtime.remoteStream) {
+        // With isolated profiles, drop only the local encoder while remote keeps running.
+        return stopLocalProfile(runtime);
+      }
       remoteViewers.adopt(runtime.laneId);
       args.logger.info("apple.stream_kept_for_remote_viewer", { laneId: runtime.laneId });
       return runtime.streamStatus;
@@ -7482,6 +7551,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // renderer's own, the relay's, and the internal one that swaps devices —
     // so the flag cannot outlive the capture it described.
     if (runtime.laneId) localViewerLanes.delete(runtime.laneId);
+    runtime.remoteStream = null;
     // Marked stopped as the stop goes out, not when it is answered: a start in
     // between joined the capture that was ending and got its dead address. The
     // helper takes commands in order, so that start opens a new capture.
@@ -7694,6 +7764,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const requestedFps = clampStreamFps(streamArgs.fps);
     const scale = clampStreamRatio(streamArgs.scaleFactor) ?? 1;
     const bitrateKbps = clampStreamBitrateKbps(streamArgs.bitrateKbps);
+    const wantsRemoteProfile = streamArgs.profile === "remote";
+    const preferredCodec: "h264" | "hevc" | null = streamArgs.preferredCodec === "hevc"
+      ? "hevc"
+      : streamArgs.preferredCodec === "h264"
+        ? "h264"
+        : null;
+    const maxLongEdge = typeof streamArgs.maxLongEdge === "number"
+      && Number.isFinite(streamArgs.maxLongEdge)
+      && streamArgs.maxLongEdge >= 320
+      && streamArgs.maxLongEdge <= 4096
+      ? Math.round(streamArgs.maxLongEdge)
+      : null;
     const wantsBoot = streamArgs.boot === true;
     if (isDeviceOff(device)) {
       // A capture "running" on a device that is off is left over from before
@@ -7702,11 +7784,114 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (runtime.streamStatus.running && runtime.streamStatus.deviceUdid === device.udid) {
         markStreamGone(runtime);
       }
+      if (runtime.remoteStream?.deviceUdid === device.udid) {
+        runtime.remoteStream = null;
+      }
       // Watching never boots. The owner's 2026-09-23 report: reopening the
       // tools pane after a restart booted the simulator instead of showing
       // "{name} is off." Checked before any other lane stream is stopped, so
       // a refused viewer changes nothing.
       if (!wantsBoot) throw new AppleDeviceOffError(device);
+    }
+
+    // Isolated remote stream profile: runs its own hardware-scaled HEVC/H.264
+    // encoder on the same zero-copy CaptureEngine so remote bitrate pacing and
+    // keyframe recovery never interrupt or degrade a local Mac desktop viewer.
+    //
+    // The capabilities come with the helper's `ready` line. Read before it, they
+    // are all missing, and the first viewer after a helper restart got the full
+    // size local capture instead.
+    if (wantsRemoteProfile) await helper().waitUntilReady();
+    if (wantsRemoteProfile && helper().hasCapability?.("streamProfiles")) {
+      if (wantsBoot) await ensureDeviceBooted(device, runtime.laneId);
+      else if (device.state === "Booting") await waitForSimulatorBootStatus(device);
+      const effectiveCodec = preferredCodec === "hevc" && helper().hasCapability?.("hevc") ? "hevc" : "h264";
+      const existingRemote = runtime.remoteStream;
+      if (
+        existingRemote
+        && existingRemote.deviceUdid === device.udid
+        && existingRemote.helperPid === (helperClient?.pid() ?? null)
+        && existingRemote.preferredCodec === effectiveCodec
+        && (maxLongEdge == null || existingRemote.maxLongEdge === maxLongEdge)
+        && (bitrateKbps == null || existingRemote.bitrateKbps === bitrateKbps)
+      ) {
+        return {
+          ...runtime.streamStatus,
+          deviceUdid: device.udid,
+          running: true,
+          profile: "remote",
+          backend: IOS_SIMULATOR_STREAM_BACKEND,
+          bitrateKbps: existingRemote.bitrateKbps,
+          streamUrl: existingRemote.url,
+          transport: {
+            url: existingRemote.url,
+            port: existingRemote.port,
+            token: existingRemote.token,
+            codec: null,
+            width: existingRemote.width,
+            height: existingRemote.height,
+            pointWidth: existingRemote.pointWidth,
+            pointHeight: existingRemote.pointHeight,
+          },
+        };
+      }
+      if (existingRemote && existingRemote.deviceUdid !== device.udid) await stopRemoteProfile(runtime);
+      const payload = await helper().send({
+        type: "capture-start",
+        udid: device.udid,
+        fps: requestedFps,
+        scale,
+        profile: "remote",
+        codec: effectiveCodec,
+        ...(maxLongEdge != null ? { maxLongEdge } : {}),
+        ...(bitrateKbps != null ? { bitrateKbps } : {}),
+      });
+      const url = typeof payload.url === "string" ? payload.url : null;
+      const token = typeof payload.token === "string" ? payload.token : null;
+      if (!url || !token) {
+        throw new Error("The simulator helper started a remote capture but reported no stream address.");
+      }
+      const port = Number(new URL(url).port) || 0;
+      const pixelWidth = typeof payload.pixelWidth === "number" ? payload.pixelWidth : null;
+      const pixelHeight = typeof payload.pixelHeight === "number" ? payload.pixelHeight : null;
+      const pointWidth = typeof payload.pointWidth === "number" ? payload.pointWidth : null;
+      const pointHeight = typeof payload.pointHeight === "number" ? payload.pointHeight : null;
+      runtime.remoteStream = {
+        deviceUdid: device.udid,
+        url,
+        port,
+        token,
+        bitrateKbps,
+        preferredCodec: effectiveCodec,
+        maxLongEdge,
+        width: pixelWidth,
+        height: pixelHeight,
+        pointWidth,
+        pointHeight,
+        helperPid: helperClient?.pid() ?? null,
+      };
+      return {
+        ...runtime.streamStatus,
+        deviceUdid: device.udid,
+        running: true,
+        profile: "remote",
+        backend: IOS_SIMULATOR_STREAM_BACKEND,
+        requestedBackend: IOS_SIMULATOR_STREAM_BACKEND,
+        bitrateKbps,
+        streamUrl: url,
+        helperPid: helperClient?.pid() ?? null,
+        inputBackend: "helper",
+        transport: {
+          url,
+          port,
+          token,
+          codec: null,
+          width: pixelWidth,
+          height: pixelHeight,
+          pointWidth,
+          pointHeight,
+        },
+      };
     }
     if (
       runtime.streamStatus.running
@@ -7885,14 +8070,34 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const capLiveStream = async (capArgs: {
     laneId: string;
     bitrateKbps: number;
+    profile?: "local" | "remote";
   }): Promise<IosSimulatorStreamStatus | null> => {
     const lane = laneKey(capArgs.laneId);
     const runtime = lane ? runtimes.get(lane) : null;
     if (!runtime) return null;
+    const bitrateKbps = clampStreamBitrateKbps(capArgs.bitrateKbps);
+    if (capArgs.profile === "remote" && runtime.remoteStream && helperClient?.hasCapability?.("streamProfiles")) {
+      const remote = runtime.remoteStream;
+      if (remote.helperPid !== (helperClient.pid() ?? null)) return runtime.streamStatus;
+      if (bitrateKbps == null || remote.bitrateKbps === bitrateKbps) {
+        return { ...runtime.streamStatus, running: true, bitrateKbps: remote.bitrateKbps };
+      }
+      await helper().send({
+        type: "capture-start",
+        udid: remote.deviceUdid,
+        fps: 60,
+        scale: 1,
+        profile: "remote",
+        bitrateKbps,
+      });
+      if (runtime.remoteStream === remote) {
+        remote.bitrateKbps = bitrateKbps;
+      }
+      return { ...runtime.streamStatus, running: true, bitrateKbps };
+    }
     const status = runtime.streamStatus;
     if (!status.running || !status.deviceUdid) return status;
     if (status.helperPid !== (helperClient?.pid() ?? null)) return status;
-    const bitrateKbps = clampStreamBitrateKbps(capArgs.bitrateKbps);
     if (bitrateKbps == null || (status.bitrateKbps ?? null) === bitrateKbps) return status;
     return applyLiveBitrateCap(runtime, {
       udid: status.deviceUdid,
@@ -7900,6 +8105,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       scale: 1,
       bitrateKbps,
     }, nextCapGeneration(runtime));
+  };
+
+  /** Ask the helper's active encoder for an immediate IDR without tearing down VTCompressionSession. */
+  const requestStreamKeyframe = async (reqArgs: {
+    laneId: string;
+    profile?: "local" | "remote";
+  }): Promise<{ applied: boolean }> => {
+    const lane = laneKey(reqArgs.laneId);
+    const runtime = lane ? runtimes.get(lane) : null;
+    if (!runtime || !helperClient?.hasCapability?.("forceKeyframe")) return { applied: false };
+    const useRemote = reqArgs.profile === "remote" && runtime.remoteStream != null;
+    const udid = useRemote ? runtime.remoteStream?.deviceUdid : runtime.streamStatus.deviceUdid;
+    const pid = useRemote ? runtime.remoteStream?.helperPid : runtime.streamStatus.helperPid;
+    if (!udid || pid !== (helperClient.pid() ?? null)) return { applied: false };
+    const payload = await helperClient.send({
+      type: "force-keyframe",
+      udid,
+      ...(useRemote ? { profile: "remote" } : reqArgs.profile ? { profile: reqArgs.profile } : {}),
+    });
+    return { applied: payload.applied === true };
   };
 
   /**
@@ -7915,10 +8140,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const lane = laneKey(liftArgs.laneId);
     const runtime = lane ? runtimes.get(lane) : null;
     if (!runtime) return null;
+    if (remoteViewers?.watching(lane)) return runtime.streamStatus;
+    if (runtime.remoteStream && helperClient?.hasCapability?.("streamProfiles")) {
+      await stopRemoteProfile(runtime);
+      return runtime.streamStatus;
+    }
     const status = runtime.streamStatus;
     if (!status.running || !status.deviceUdid || (status.bitrateKbps ?? null) === null) return status;
     if (status.helperPid !== (helperClient?.pid() ?? null)) return status;
-    if (remoteViewers?.watching(lane)) return status;
     // Cleared before the helper call: a remote viewer that rejoins meanwhile
     // then sees no cap and sends its own, which the helper applies after this.
     runtime.streamStatus = { ...status, bitrateKbps: null };
@@ -9006,6 +9235,136 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       noteInput(runtime, { udid: held.udid, kind: moved ? "drag" : "tap", x, y, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
       return { ok: true, dispatchMs: Math.max(0, Math.round(performance.now() - startedAt)), droppedMoves: 0 };
     });
+  };
+
+  /* Live input from a stream socket. The relay has checked the viewer's grant
+   * and the device; this only passes it on, past the control queue, so a slow
+   * command (a screenshot, a launch) never holds a finger back. */
+
+  /** The gesture each device holds from a stream socket, and the timer that lifts it. */
+  type SocketTouch = {
+    g: number;
+    scr: number | null;
+    start: number[];
+    last: number[];
+    release: ReturnType<typeof setTimeout>;
+  };
+  const socketTouches = new Map<string, SocketTouch>();
+
+  /** The helper or the device that held the fingers is gone: nothing is left to lift. */
+  const forgetSocketTouches = (deviceUdid?: string): void => {
+    for (const [udid, held] of socketTouches) {
+      if (deviceUdid !== undefined && udid !== deviceUdid) continue;
+      clearTimeout(held.release);
+      socketTouches.delete(udid);
+    }
+  };
+
+  const liveInputHelper = (...capabilities: string[]): SimHelperClient | null =>
+    !disposed && helperClient && capabilities.some((name) => helperClient?.hasCapability?.(name)) ? helperClient : null;
+
+  /** Whether the running helper takes live input. False before its `ready` line. */
+  const supportsLiveInput = (): boolean => liveInputHelper("liveTouch", "liveHinge") != null;
+
+  /**
+   * Move a foldable's hinge, or turn it, now. The helper keeps only the newest
+   * target. False when the helper cannot, and the caller uses `setPosture`.
+   */
+  const sendLiveHinge = (
+    deviceUdid: string,
+    input: { angle?: number | null; pose?: AppleDevicePose | null; orientation?: AppleDeviceOrientation | null },
+  ): boolean => {
+    const client = liveInputHelper("liveHinge");
+    if (!client) return false;
+    lastScreenshotByUdid.delete(deviceUdid);
+    return client.post({
+      type: "hinge-live",
+      udid: deviceUdid,
+      ...(input.angle != null ? { angle: input.angle } : {}),
+      ...(input.pose != null ? { pose: input.pose } : {}),
+      ...(input.orientation != null ? { orientationValue: APPLE_HELPER_ORIENTATION_VALUE[input.orientation] } : {}),
+    });
+  };
+
+  const postSocketTouch = (
+    udid: string,
+    touchArgs: { g: number; p: "begin" | "move" | "end" | "cancel"; scr: number | null; s: number[][] },
+  ): boolean => {
+    const { g, p, scr, s } = touchArgs;
+    return helperClient?.post({ type: "touch-live", udid, g, p, ...(scr != null ? { scr } : {}), s }) === true;
+  };
+
+  /** Lift the finger a stream socket holds on this device. With `g`, only that gesture's. */
+  const releaseLiveTouch = (deviceUdid: string, g?: number): boolean => {
+    const held = socketTouches.get(deviceUdid);
+    if (!held || (g !== undefined && held.g !== g)) return false;
+    clearTimeout(held.release);
+    socketTouches.delete(deviceUdid);
+    // No sample: the helper lifts the finger where it is.
+    return postSocketTouch(deviceUdid, { g: held.g, p: "end", scr: held.scr, s: [] });
+  };
+
+  const armSocketTouchRelease = (udid: string, g: number): ReturnType<typeof setTimeout> => {
+    const timer = setTimeout(() => {
+      if (disposed || socketTouches.get(udid)?.release !== timer) return;
+      args.logger.warn("apple.live_touch_released", { laneId: laneIdHoldingUdid(udid), reason: "idle" });
+      releaseLiveTouch(udid, g);
+    }, LIVE_TOUCH_IDLE_RELEASE_MS);
+    timer.unref?.();
+    return timer;
+  };
+
+  /** Put a person's finished gesture on a recording that runs. It never starts one. */
+  const noteSocketTouch = (udid: string, held: SocketTouch): void => {
+    const laneId = laneIdHoldingUdid(udid);
+    const runtime = laneId ? runtimes.get(laneId) : null;
+    const size = runtime?.remoteStream?.deviceUdid === udid ? runtime.remoteStream : runtime?.streamStatus.transport;
+    if (!runtime || !size?.pointWidth || !size.pointHeight) return;
+    const x = held.last[1]! * size.pointWidth;
+    const y = held.last[2]! * size.pointHeight;
+    const moved = held.last.length > 3
+      || Math.hypot(x - held.start[1]! * size.pointWidth, y - held.start[2]! * size.pointHeight) > 10;
+    noteInput(runtime, { udid, kind: moved ? "drag" : "tap", x, y, source: "user" });
+  };
+
+  /**
+   * One part of a live gesture. `s` rows are `[ms, x, y]` or
+   * `[ms, x, y, x2, y2]`: the time since the gesture's begin, and the points as
+   * fractions of the raw frame.
+   */
+  const sendLiveTouch = (
+    deviceUdid: string,
+    input: { g: number; p: "begin" | "move" | "end" | "cancel"; scr?: number | null; s: number[][] },
+  ): boolean => {
+    if (!liveInputHelper("liveTouch", "liveHinge")) return false;
+    const { g, p, s } = input;
+    const last = s.at(-1);
+    if (p === "begin") {
+      if (!last) return false;
+      // One finger set per device: a second viewer's gesture ends the first.
+      releaseLiveTouch(deviceUdid);
+      const scr = input.scr ?? null;
+      if (!postSocketTouch(deviceUdid, { g, p, scr, s })) return false;
+      socketTouches.set(deviceUdid, {
+        g,
+        scr,
+        start: s[0]!,
+        last,
+        release: armSocketTouchRelease(deviceUdid, g),
+      });
+      return true;
+    }
+    const held = socketTouches.get(deviceUdid);
+    if (!held || held.g !== g) return false;
+    clearTimeout(held.release);
+    if (last) held.last = last;
+    if (p === "move") {
+      held.release = armSocketTouchRelease(deviceUdid, g);
+      return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s });
+    }
+    socketTouches.delete(deviceUdid);
+    if (p === "end") noteSocketTouch(deviceUdid, held);
+    return postSocketTouch(deviceUdid, { g, p, scr: held.scr, s });
   };
 
   const selectPoint = async (point: IosSimulatorPoint & { agentCaller?: boolean }): Promise<IosSimulatorSelectResult> => {
@@ -10377,6 +10736,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** The relay's last remote viewer left; a local one still watches. */
     liftStreamBitrateCap,
     capLiveStream,
+    requestStreamKeyframe,
+    /** Live input for the stream relay only: no action, IPC or CLI name reaches these. */
+    supportsLiveInput,
+    sendLiveHinge,
+    sendLiveTouch,
+    releaseLiveTouch,
     frame,
     settle,
     watchFrame,
@@ -11113,6 +11478,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       runtimeManagerInstance?.dispose();
       for (const held of liveTouches.values()) clearTimeout(held.release);
       liveTouches.clear();
+      for (const udid of [...socketTouches.keys()]) releaseLiveTouch(udid);
       for (const runtime of runtimes.values()) {
         runtime.hub?.dispose();
         runtime.hub = null;

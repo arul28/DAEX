@@ -231,7 +231,7 @@ struct LiveStageMenuButton<Panel: View>: View {
           .accessibilityHidden(true)
         panel()
           .frame(
-            maxWidth: max(0, min(300, container.width - insets.leading - insets.trailing - 16)),
+            maxWidth: max(0, min(308, container.width - insets.leading - insets.trailing - 16)),
             maxHeight: max(180, container.height - insets.top - insets.bottom - 20)
           )
           .onGeometryChange(for: CGSize.self) { $0.size } action: { panelSize = $0 }
@@ -532,8 +532,8 @@ struct LiveStageMenuPanel<Content: View>: View {
       }
       .scrollBounceBehavior(.basedOnSize)
     }
-    .frame(maxWidth: 280)
-    .background(Color(white: 0.09).opacity(0.88), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .frame(maxWidth: 296)
+    .background(Color(white: 0.09).opacity(0.90), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .overlay {
       RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -803,6 +803,500 @@ struct LiveStagePlacementMenu: View {
   }
 }
 
+// MARK: - Unified 6-Slot Floating Orb Menu
+
+/// Status dot tint in the Floating Orb menu header.
+enum LiveStageOrbStatusTone: Equatable {
+  case live
+  case controlling
+  case attention
+  case neutral
+
+  var color: Color {
+    switch self {
+    case .live: return ADEColor.success
+    case .controlling: return ADEColor.warning
+    case .attention: return ADEColor.danger
+    case .neutral: return Color.white.opacity(0.45)
+    }
+  }
+}
+
+/// Slot 2 of `LiveStageOrbMenu`: the single unmistakable primary CTA
+/// (`Take over` / `Stop control` / `Return to agent` / `Start` / `Reconnect` /
+/// `Keep on`, or an inline watch-only notice).
+enum LiveStageOrbHero {
+  case primary(
+    title: String,
+    symbol: String,
+    tint: Color = ADEColor.accentBright,
+    busy: Bool = false,
+    disabled: Bool = false,
+    identifier: String? = nil,
+    hint: String = "",
+    action: () -> Void
+  )
+  case controlling(
+    title: String,
+    symbol: String,
+    busy: Bool = false,
+    identifier: String? = nil,
+    hint: String = "",
+    action: () -> Void
+  )
+  case notice(String)
+  case none
+}
+
+/// One primary action tile in Slot 4 of `LiveStageOrbMenu`.
+struct LiveStageOrbTile: Identifiable {
+  let id: String
+  let title: String
+  let systemImage: String
+  var isOn = false
+  var busy = false
+  var dimmed = false
+  var tint: Color = .white
+  var dismissesMenu = true
+  var identifier: String? = nil
+  var hint: String = ""
+  let action: () -> Void
+}
+
+/// Slot 3 of `LiveStageOrbMenu`: 1-tap `Beside · Above · Full` segmented pill,
+/// always visible on Duo inner displays and iPads (never buried in More).
+struct LiveStagePlacementStrip: View {
+  let context: LiveStageContext
+  let onPick: () -> Void
+  @ObservedObject private var placements = LiveStagePlacements.shared
+  @Environment(\.liveStagePresentation) private var presentation
+  @Environment(\.liveStageCanDock) private var canDock
+  @Environment(\.liveStageClose) private var stageClose
+  @Environment(\.liveComparing) private var comparing
+
+  private var choices: [LiveStageArrangement] {
+    guard stageClose != nil, !comparing, canDock, context.choices.count > 1 else { return [] }
+    return context.choices
+  }
+
+  var body: some View {
+    if !choices.isEmpty {
+      let preferred = placements.arrangement(for: context)
+      let current = presentation.effectiveArrangement(fallback: preferred)
+      HStack(spacing: 3) {
+        ForEach(choices) { choice in
+          let selected = choice == current
+          Button {
+            ADEHaptics.light()
+            onPick()
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+              LiveStage.shared.setPlacement(choice, for: context)
+            }
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: choice.symbolName)
+                .font(.system(size: 11, weight: .semibold))
+              Text(choice.shortTitle)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+            }
+            .foregroundStyle(selected ? Color.white : Color.white.opacity(0.64))
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(
+              selected ? Color.white.opacity(0.18) : Color.clear,
+              in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(choice.title)
+          .accessibilityAddTraits(selected ? .isSelected : [])
+          .accessibilityIdentifier("LiveStage.Placement.\(choice.rawValue)")
+        }
+      }
+      .padding(3)
+      .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+      }
+      .accessibilityElement(children: .contain)
+      .accessibilityLabel("Placement")
+      .accessibilityIdentifier("LiveStage.Placement")
+    }
+  }
+}
+
+/// Cohesive rounded row label for Slot 5 context pickers (`Fold pose`, `Source`,
+/// `Display mode`, `Displays`, `Window`, `Page size`) and Slot 6 (`More`).
+struct LiveStageOrbRowLabel: View {
+  let title: String
+  let systemImage: String
+  var detail: String? = nil
+  var tint: Color = .white
+  var chevron: String = "chevron.up.chevron.down"
+  var badge = false
+
+  var body: some View {
+    HStack(spacing: 9) {
+      Image(systemName: systemImage)
+        .font(.system(size: 13.5, weight: .semibold))
+        .foregroundStyle(tint)
+        .frame(width: 20)
+      Text(title)
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(tint == .white ? Color.white : tint)
+        .lineLimit(1)
+      Spacer(minLength: 6)
+      if let detail, !detail.isEmpty {
+        Text(detail)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.white.opacity(0.58))
+          .lineLimit(1)
+      }
+      if badge {
+        Circle()
+          .fill(ADEColor.danger)
+          .frame(width: 7, height: 7)
+      }
+      if !chevron.isEmpty {
+        Image(systemName: chevron)
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(.white.opacity(0.45))
+      }
+    }
+    .padding(.horizontal, 11)
+    .frame(minHeight: 40)
+    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 11, style: .continuous)
+        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+    }
+    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+  }
+}
+
+/// Isolated 4 Hz telemetry leaf for Slot 1's subtitle so live fps/ms updates
+/// inside the open orb card never invalidate the parent viewer body.
+private struct LiveStageOrbSpeedSubtitle: View {
+  let base: String
+  @ObservedObject var store: AppleStreamSpeedStore
+  let isStreaming: Bool
+
+  var body: some View {
+    let text: String = {
+      guard isStreaming else { return base }
+      var parts = [base]
+      if let fps = store.speed.fps { parts.append("\(fps) fps") }
+      if let rtt = store.speed.rttMs { parts.append("\(Int(rtt.rounded())) ms") }
+      return parts.joined(separator: " · ")
+    }()
+    Text(text)
+      .font(.caption)
+      .foregroundStyle(.white.opacity(0.64))
+      .lineLimit(1)
+      .truncationMode(.tail)
+  }
+}
+
+/// The unified 6-slot Floating Orb menu card shared across all live streams:
+/// 1. Header (real target name, status dot + subtitle, top-right × Close)
+/// 2. Hero CTA (`Take over` / `Stop control` / `Start` / `Reconnect` / `Keep on`)
+/// 3. Always-on Placement segmented strip (`Beside · Above · Full`)
+/// 4. 3–4 Contextual Primary Action Tiles
+/// 5. 0–2 Active Context Rows (native iOS stacked `ADEMenu` pickers)
+/// 6. Native iOS stacked `More` menu (and/or optional footer action)
+struct LiveStageOrbMenu<ContextRows: View, MoreMenu: View, Footer: View>: View {
+  let title: String
+  let subtitle: String
+  var statusTone: LiveStageOrbStatusTone = .live
+  var recording = false
+  var speedStore: AppleStreamSpeedStore? = nil
+  var isStreaming = false
+  let hero: LiveStageOrbHero
+  var statusHint: String? = nil
+  let placementContext: LiveStageContext
+  let tiles: [LiveStageOrbTile]
+  var hasMoreBadge = false
+  var showsMore = true
+  let closeID: String
+  let closeLabel: String
+  let onDismiss: () -> Void
+  let onClose: () -> Void
+  @ViewBuilder let contextRows: () -> ContextRows
+  @ViewBuilder let more: () -> MoreMenu
+  @ViewBuilder let footer: () -> Footer
+
+  init(
+    title: String,
+    subtitle: String,
+    statusTone: LiveStageOrbStatusTone = .live,
+    recording: Bool = false,
+    speedStore: AppleStreamSpeedStore? = nil,
+    isStreaming: Bool = false,
+    hero: LiveStageOrbHero,
+    statusHint: String? = nil,
+    placementContext: LiveStageContext,
+    tiles: [LiveStageOrbTile],
+    hasMoreBadge: Bool = false,
+    showsMore: Bool = true,
+    closeID: String,
+    closeLabel: String = "Exit viewer",
+    onDismiss: @escaping () -> Void,
+    onClose: @escaping () -> Void,
+    @ViewBuilder contextRows: @escaping () -> ContextRows,
+    @ViewBuilder more: @escaping () -> MoreMenu,
+    @ViewBuilder footer: @escaping () -> Footer = { EmptyView() }
+  ) {
+    self.title = title
+    self.subtitle = subtitle
+    self.statusTone = statusTone
+    self.recording = recording
+    self.speedStore = speedStore
+    self.isStreaming = isStreaming
+    self.hero = hero
+    self.statusHint = statusHint
+    self.placementContext = placementContext
+    self.tiles = tiles
+    self.hasMoreBadge = hasMoreBadge
+    self.showsMore = showsMore
+    self.closeID = closeID
+    self.closeLabel = closeLabel
+    self.onDismiss = onDismiss
+    self.onClose = onClose
+    self.contextRows = contextRows
+    self.more = more
+    self.footer = footer
+  }
+
+  var body: some View {
+    LiveStageMenuPanel {
+      VStack(alignment: .leading, spacing: 9) {
+        headerSlot
+        heroSlot
+        if let statusHint, !statusHint.isEmpty {
+          Text(statusHint)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.white.opacity(0.84))
+            .lineLimit(2)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        LiveStagePlacementStrip(context: placementContext, onPick: onDismiss)
+        if !tiles.isEmpty {
+          tilesSlot
+        }
+        contextRows()
+        if showsMore {
+          ADEMenu {
+            more()
+          } label: {
+            LiveStageOrbRowLabel(
+              title: "More",
+              systemImage: "ellipsis",
+              tint: .white.opacity(0.86),
+              chevron: "chevron.right",
+              badge: recording || hasMoreBadge
+            )
+          }
+          .menuOrder(.fixed)
+          .accessibilityLabel("More")
+          .accessibilityIdentifier("LiveStage.Orb.More")
+        }
+        footer()
+        Divider()
+          .overlay(Color.white.opacity(0.10))
+          .padding(.vertical, 1)
+        exitSlot
+      }
+      .padding(2)
+    }
+  }
+
+  private var headerSlot: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      HStack(spacing: 6) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.white)
+          .lineLimit(1)
+        if recording {
+          Image(systemName: "record.circle")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(ADEColor.danger)
+            .accessibilityLabel("Recording")
+        }
+      }
+      HStack(spacing: 5) {
+        Circle()
+          .fill(recording ? ADEColor.danger : statusTone.color)
+          .frame(width: 6, height: 6)
+        if let speedStore {
+          LiveStageOrbSpeedSubtitle(base: subtitle, store: speedStore, isStreaming: isStreaming)
+        } else {
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(.white.opacity(0.64))
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 4)
+    .padding(.top, 2)
+  }
+
+  private var exitSlot: some View {
+    Button {
+      ADEHaptics.light()
+      onDismiss()
+      onClose()
+    } label: {
+      HStack(spacing: 8) {
+        Image(systemName: "rectangle.portrait.and.arrow.right")
+          .font(.system(size: 13.5, weight: .semibold))
+          .frame(width: 18)
+        Text(closeLabel)
+          .font(.subheadline.weight(.semibold))
+          .lineLimit(1)
+        Spacer(minLength: 4)
+      }
+      .foregroundStyle(ADEColor.danger)
+      .padding(.horizontal, 12)
+      .frame(maxWidth: .infinity, minHeight: 40)
+      .background(ADEColor.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
+          .strokeBorder(ADEColor.danger.opacity(0.24), lineWidth: 1)
+      }
+      .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(closeLabel)
+    .accessibilityIdentifier(closeID)
+  }
+
+  @ViewBuilder
+  private var heroSlot: some View {
+    switch hero {
+    case .primary(let title, let symbol, let tint, let busy, let disabled, let identifier, let hint, let action):
+      Button {
+        ADEHaptics.light()
+        onDismiss()
+        action()
+      } label: {
+        HStack(spacing: 7) {
+          if busy {
+            ProgressView().controlSize(.small).tint(.black)
+          } else {
+            Image(systemName: symbol).font(.system(size: 13.5, weight: .semibold))
+          }
+          Text(title)
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(.black)
+        .frame(maxWidth: .infinity, minHeight: 42)
+        .background(tint, in: Capsule())
+      }
+      .buttonStyle(.plain)
+      .disabled(busy || disabled)
+      .opacity(disabled ? 0.42 : 1)
+      .accessibilityLabel(title)
+      .accessibilityHint(hint)
+      .accessibilityIdentifier(identifier ?? "LiveStage.Orb.Hero")
+
+    case .controlling(let title, let symbol, let busy, let identifier, let hint, let action):
+      Button {
+        ADEHaptics.light()
+        onDismiss()
+        action()
+      } label: {
+        HStack(spacing: 7) {
+          if busy {
+            ProgressView().controlSize(.small).tint(ADEColor.warning)
+          } else {
+            Image(systemName: symbol).font(.system(size: 13.5, weight: .semibold))
+          }
+          Text(title)
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(ADEColor.warning)
+        .frame(maxWidth: .infinity, minHeight: 42)
+        .background(ADEColor.warning.opacity(0.18), in: Capsule())
+        .overlay {
+          Capsule().strokeBorder(ADEColor.warning.opacity(0.58), lineWidth: 1.4)
+        }
+      }
+      .buttonStyle(.plain)
+      .disabled(busy)
+      .accessibilityLabel(title)
+      .accessibilityHint(hint)
+      .accessibilityIdentifier(identifier ?? "LiveStage.Orb.StopControl")
+
+    case .notice(let blocker):
+      LiveStageWatchOnlyNotice(blocker: blocker)
+
+    case .none:
+      EmptyView()
+    }
+  }
+
+  private var tilesSlot: some View {
+    HStack(spacing: 6) {
+      ForEach(tiles) { tile in
+        Button {
+          ADEHaptics.light()
+          if tile.dismissesMenu { onDismiss() }
+          tile.action()
+        } label: {
+          VStack(spacing: 4) {
+            if tile.busy {
+              ProgressView()
+                .controlSize(.small)
+                .tint(tile.isOn ? .black : .white)
+                .frame(height: 18)
+            } else {
+              Image(systemName: tile.systemImage)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(height: 18)
+            }
+            Text(tile.title)
+              .font(.system(size: 10.5, weight: .semibold))
+              .lineLimit(1)
+              .minimumScaleFactor(0.75)
+          }
+          .foregroundStyle(tile.isOn ? Color.black : tile.tint)
+          .frame(maxWidth: .infinity)
+          .frame(height: 54)
+          .background(
+            tile.isOn ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+          )
+          .overlay {
+            if !tile.isOn {
+              RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+            }
+          }
+          .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(tile.busy)
+        .opacity(tile.dimmed ? 0.38 : 1)
+        .accessibilityLabel(tile.title)
+        .accessibilityHint(tile.hint)
+        .accessibilityAddTraits(tile.isOn ? .isSelected : [])
+        .accessibilityIdentifier(tile.identifier ?? "LiveStage.Orb.Tile.\(tile.id)")
+      }
+    }
+  }
+}
+
 /// The stage's backdrop in the app's own colours (the viewer above it is
 /// drawn dark).
 private struct LiveStageTransparentBackdropKey: EnvironmentKey {
@@ -997,7 +1491,7 @@ struct LiveStageTouch {
     model.beginControl()
     if model.mode == .controlling {
       menuOpen = false
-      flashHint("You have control. The orange button returns it.", haptic: nil)
+      flashHint("You have control. Tap the orange orb to stop.", haptic: nil)
     }
   }
 

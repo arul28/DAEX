@@ -157,6 +157,20 @@ struct MacDesktopTouchSample: Equatable {
   var location: CGPoint
 }
 
+/// One touch with the moment the screen took it (`UITouch.timestamp`).
+struct MacDesktopTimedTouch: Equatable {
+  var id: Int
+  var location: CGPoint
+  var timestamp: TimeInterval
+}
+
+enum MacDesktopTimedTouchPhase {
+  case began
+  case moved
+  case ended
+  case cancelled
+}
+
 /// The trackpad's gesture rules, with time handed in so they are pure.
 ///
 /// One finger moves the pointer; a tap clicks; each tap sends just one click;
@@ -744,6 +758,9 @@ final class MacDesktopTouchView: UIView {
   var onCancelled: (() -> Void)?
   /// The hardware keyboard's held modifiers as a touch lands (⌘-tap).
   var onModifiers: ((UIKeyModifierFlags) -> Void)?
+  /// Every sample with its own time, the lift's included. A view that sets it
+  /// hears this instead of the callbacks above.
+  var onTimed: ((MacDesktopTimedTouchPhase, [MacDesktopTimedTouch]) -> Void)?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -760,12 +777,26 @@ final class MacDesktopTouchView: UIView {
     touches.map { MacDesktopTouchSample(id: ObjectIdentifier($0).hashValue, location: $0.location(in: self)) }
   }
 
+  /// The samples in the order the screen took them, both fingers together.
+  private func timed(_ touches: Set<UITouch>, with event: UIEvent?) -> [MacDesktopTimedTouch] {
+    touches.flatMap { touch -> [MacDesktopTimedTouch] in
+      let id = ObjectIdentifier(touch).hashValue
+      let taken = event?.coalescedTouches(for: touch) ?? []
+      return (taken.isEmpty ? [touch] : taken).map {
+        MacDesktopTimedTouch(id: id, location: $0.location(in: self), timestamp: $0.timestamp)
+      }
+    }
+    .sorted { $0.timestamp < $1.timestamp }
+  }
+
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+    if let onTimed { return onTimed(.began, timed(touches, with: event)) }
     onModifiers?(event?.modifierFlags ?? [])
     onBegan?(samples(touches), event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
   }
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    if let onTimed { return onTimed(.moved, timed(touches, with: event)) }
     // Coalesced touches give the stroke at the screen's full sample rate,
     // which is what makes a slow stroke land on the point it was aimed at.
     // Only the last sample of each finger is applied, after the earlier
@@ -784,11 +815,13 @@ final class MacDesktopTouchView: UIView {
   }
 
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+    if let onTimed { return onTimed(.ended, timed(touches, with: event)) }
     onEnded?(touches.map { ObjectIdentifier($0).hashValue }, event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
     onModifiers?([])
   }
 
   override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+    if let onTimed { return onTimed(.cancelled, timed(touches, with: event)) }
     onModifiers?([])
     onCancelled?()
   }
@@ -817,6 +850,21 @@ struct MacDesktopTouchSurface: UIViewRepresentable {
     view.onEnded = onEnded
     view.onCancelled = onCancelled
     view.onModifiers = onModifiers
+  }
+}
+
+/// The same view for a picture that needs each sample's own time.
+struct MacDesktopTimedTouchSurface: UIViewRepresentable {
+  var onTouches: (MacDesktopTimedTouchPhase, [MacDesktopTimedTouch]) -> Void
+
+  func makeUIView(context: Context) -> MacDesktopTouchView {
+    let view = MacDesktopTouchView()
+    view.onTimed = onTouches
+    return view
+  }
+
+  func updateUIView(_ uiView: MacDesktopTouchView, context: Context) {
+    uiView.onTimed = onTouches
   }
 }
 

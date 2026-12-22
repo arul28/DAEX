@@ -18,6 +18,19 @@ export function isAppleDeviceOrientation(value: string): value is AppleDeviceOri
 }
 
 /**
+ * Helper `orientation` wire values (matching `HIDInjector`'s UIInterfaceOrientation
+ * constants: landscape-right = 3, landscape-left = 4). Shared by `iosSimulatorService`
+ * and `appleDuoService` so atomic `setPosture` + `orientation` and standalone `rotate`
+ * never drift.
+ */
+export const APPLE_HELPER_ORIENTATION_VALUE: Record<AppleDeviceOrientation, number> = {
+  portrait: 1,
+  "portrait-upside-down": 2,
+  "landscape-right": 3,
+  "landscape-left": 4,
+};
+
+/**
  * Portrait and upside-down are one axis; the two landscapes are the other.
  * A 180-degree turn inside one axis keeps the pixel geometry, so the axis is
  * all a framebuffer can tell.

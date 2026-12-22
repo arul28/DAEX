@@ -134,9 +134,12 @@ function fakeSimHelper(overrides: {
   onSend?: (command: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
   /** The live helper's pid, read on every call so a test can "restart" it. */
   pid?: () => number | null;
+  /** The capabilities the `ready` line carried. Before `waitUntilReady` answers, there are none. */
+  capabilities?: string[];
 } = {}): { client: SimHelperClient; sent: Array<Record<string, unknown>>; emit: (event: { type: string } & Record<string, unknown>) => void } {
   const sent: Array<Record<string, unknown>> = [];
   const listeners = new Set<(event: { type: string } & Record<string, unknown>) => void>();
+  let ready = false;
   const client: SimHelperClient = {
     binaryPath: "/tmp/ade-sim-helper",
     send: async (command) => {
@@ -165,7 +168,18 @@ function fakeSimHelper(overrides: {
       return () => { listeners.delete(listener); };
     },
     sendGesture: (gesture) => gesture((command) => client.send(command)),
+    post: (command) => {
+      sent.push(command);
+      return true;
+    },
     isReady: () => true,
+    waitUntilReady: async () => {
+      ready = true;
+      return true;
+    },
+    ...(overrides.capabilities
+      ? { hasCapability: (name: string) => ready && overrides.capabilities!.includes(name) }
+      : {}),
     pid: overrides.pid ?? (() => 4321),
     protocolVersion: () => 1,
     refusedProtocol: () => null,
@@ -1336,6 +1350,7 @@ describe("iosSimulatorService boot contract", () => {
     onShutdown?: (udid: string) => void;
     onBoot?: (udid: string) => void;
     helperPid?: () => number | null;
+    helperCapabilities?: string[];
     /** Answer a helper command; `undefined` falls through to the fake's default answer. */
     helperAnswer?: (command: Record<string, unknown>) => Promise<Record<string, unknown>> | undefined;
   } = {}) {
@@ -1355,6 +1370,7 @@ describe("iosSimulatorService boot contract", () => {
         },
       } : {}),
       ...(options.helperPid ? { pid: options.helperPid } : {}),
+      ...(options.helperCapabilities ? { capabilities: options.helperCapabilities } : {}),
     });
     const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
     const events: IosSimulatorEventPayload[] = [];
@@ -1696,6 +1712,72 @@ describe("iosSimulatorService boot contract", () => {
       expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
       relay.dispose();
     } finally {
+      dispose();
+    }
+  });
+
+  it("gives the first phone after a helper start its own encoder, and stops only that one when it leaves", async () => {
+    // Before the helper's `ready` line there are no capabilities, and the first
+    // phone got the Mac's full size local capture, which nobody then stopped.
+    const { service, helper, dispose } = setup({ helperCapabilities: ["streamProfiles", "hevc", "forceKeyframe"] });
+    try {
+      const phone = { deviceUdid: "device-1", laneId: "lane-a", profile: "remote", preferredCodec: "hevc", maxLongEdge: 1600 } as const;
+      const started = await service.startStream(phone);
+      expect(started.profile).toBe("remote");
+      expect(helper.sent.filter((command) => command.type === "capture-start")).toEqual([
+        expect.objectContaining({ udid: "device-1", profile: "remote", codec: "hevc", maxLongEdge: 1600 }),
+      ]);
+
+      await service.startStream({ deviceUdid: "device-1", laneId: "lane-a", localViewer: true });
+      await service.stopStream({ laneId: "lane-a", profile: "remote" });
+      expect(helper.sent.filter((command) => command.type === "capture-stop")).toEqual([
+        expect.objectContaining({ udid: "device-1", profile: "remote" }),
+      ]);
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
+
+      // And the other way round: the phone's encoder outlives the Mac's.
+      await service.startStream(phone);
+      await service.stopStream({ laneId: "lane-a", profile: "local" });
+      expect(helper.sent.at(-1)).toMatchObject({ type: "capture-stop", profile: "local" });
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
+      await expect(service.requestStreamKeyframe({ laneId: "lane-a", profile: "remote" })).resolves.toEqual({ applied: false });
+      expect(helper.sent.at(-1)).toMatchObject({ type: "force-keyframe", profile: "remote" });
+    } finally {
+      dispose();
+    }
+  });
+
+  it("never leaves a live finger down: it lifts one that goes quiet, is replaced or is let go", async () => {
+    const { service, helper, dispose } = setup({ helperCapabilities: ["streamProfiles", "liveHinge", "liveTouch"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const at = (x: number) => [[0, x, 0.5]];
+      const live = () => helper.sent.filter((command) => command.type === "touch-live").map(({ g, p, s }) => [g, p, s]);
+      // Nothing goes to a helper that has not said it can take it.
+      expect(service.sendLiveTouch("device-1", { g: 1, p: "begin", s: at(0.1) })).toBe(false);
+      await service.startStream({ deviceUdid: "device-1", laneId: "lane-a", profile: "remote" });
+
+      expect(service.sendLiveTouch("device-1", { g: 1, p: "begin", s: at(0.1) })).toBe(true);
+      service.sendLiveTouch("device-1", { g: 1, p: "move", s: at(0.2) });
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(live()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      // No sample means "where the finger is": an old time would run backwards.
+      expect(live().at(-1)).toEqual([1, "end", []]);
+      expect(service.sendLiveTouch("device-1", { g: 1, p: "move", s: at(0.3) })).toBe(false);
+
+      service.sendLiveTouch("device-1", { g: 2, p: "begin", s: at(0.4) });
+      service.sendLiveTouch("device-1", { g: 3, p: "begin", s: at(0.5) });
+      expect(live().slice(-3).map(([g, p]) => [g, p])).toEqual([[2, "begin"], [2, "end"], [3, "begin"]]);
+      // The first viewer's late close must not lift the second one's finger.
+      expect(service.releaseLiveTouch("device-1", 2)).toBe(false);
+      expect(service.releaseLiveTouch("device-1", 3)).toBe(true);
+      expect(live().at(-1)).toEqual([3, "end", []]);
+
+      expect(service.sendLiveHinge("device-1", { angle: 0, orientation: "landscape-left" })).toBe(true);
+      expect(helper.sent.at(-1)).toEqual({ type: "hinge-live", udid: "device-1", angle: 0, orientationValue: 4 });
+    } finally {
+      vi.useRealTimers();
       dispose();
     }
   });

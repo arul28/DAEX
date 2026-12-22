@@ -1,5 +1,8 @@
 import CoreGraphics
+import CoreMotion
 import Foundation
+import SwiftUI
+import UIKit
 
 // MARK: - Modes
 
@@ -123,20 +126,53 @@ enum AppleDisplayRotation: Int, Equatable {
     default: return .upright
     }
   }
+
+  /// How far a tall raw frame turns to sit on the phone's glass the way the
+  /// panel itself scans, from where the glass's own "down" points in the
+  /// window. Drawn so, the frame does not move on the glass when the window
+  /// turns under it.
+  static func glassTurn(down: CGVector) -> AppleDisplayRotation {
+    if abs(down.dx) > abs(down.dy) { return down.dx < 0 ? .clockwise : .counterclockwise }
+    return down.dy < 0 ? .upsideDown : .upright
+  }
+
+  /// The window orientation that stands the same way up as the guest's
+  /// picture. A raw frame that already arrives wide is a landscape picture
+  /// with no turn to read a side from, so either landscape fits it.
+  func windowMask(framePixels: CGSize) -> UIInterfaceOrientationMask {
+    guard framePixels.height >= framePixels.width else { return .landscape }
+    switch self {
+    case .upright: return .portrait
+    case .clockwise: return .landscapeLeft
+    case .upsideDown: return .portraitUpsideDown
+    case .counterclockwise: return .landscapeRight
+    }
+  }
 }
 
 enum AppleDeviceTouchMapping {
+  /// A picture this close to its container's shape fills it: the difference is
+  /// rounding in the encoder's size, and would show as a sliver of black.
+  static let snapTolerance: CGFloat = 0.015
+
   /// The aspect-fit rect a `content`-sized picture takes inside `container`,
-  /// once it is turned by `rotation`. This is the box the person sees.
+  /// once it is turned by `rotation`. This is the box the person sees. With
+  /// `snapsToFill`, a picture within `snapTolerance` of the container's shape
+  /// takes all of it.
   static func pictureRect(
     container: CGSize,
     content: CGSize,
-    rotation: AppleDisplayRotation
+    rotation: AppleDisplayRotation,
+    snapsToFill: Bool = false
   ) -> CGRect? {
     guard container.width > 0, container.height > 0 else { return nil }
     guard content.width > 0, content.height > 0 else { return nil }
     let drawn = rotation.isSideways ? CGSize(width: content.height, height: content.width) : content
-    return LiveStageFit.rect(aspect: drawn.width / drawn.height, in: container)
+    let aspect = drawn.width / drawn.height
+    if snapsToFill, abs(aspect * container.height / container.width - 1) < snapTolerance {
+      return CGRect(origin: .zero, size: container)
+    }
+    return LiveStageFit.rect(aspect: aspect, in: container)
   }
 
   /// A point inside the drawn picture, back to the same point on the RAW
@@ -199,56 +235,570 @@ enum AppleDeviceTouchMapping {
   }
 }
 
+// MARK: - Physical orientation, the glass and the window
+
+/// 4-way physical orientation of the phone chassis, named in DAEX's wire
+/// vocabulary (`portrait`, `portrait-upside-down`, `landscape-left`, `landscape-right`).
+enum ApplePhysicalOrientation: String, Equatable {
+  case portrait = "portrait"
+  case portraitUpsideDown = "portrait-upside-down"
+  case landscapeLeft = "landscape-left"
+  case landscapeRight = "landscape-right"
+
+  var isLandscape: Bool { self == .landscapeLeft || self == .landscapeRight }
+
+  /// Converts UIKit's current scene interface orientation back to physical
+  /// chassis orientation. The Duo's inner display is mounted a quarter turn from
+  /// the cover, matching desktop `APPLE_DUO_INNER_ORIENTATION`.
+  static func from(interfaceOrientation: UIInterfaceOrientation, isInnerDisplay: Bool) -> ApplePhysicalOrientation {
+    if isInnerDisplay {
+      switch interfaceOrientation {
+      case .landscapeLeft: return .portrait
+      case .portraitUpsideDown: return .landscapeLeft
+      case .landscapeRight: return .portraitUpsideDown
+      case .portrait: return .landscapeRight
+      default: return .portrait
+      }
+    }
+    switch interfaceOrientation {
+    case .portraitUpsideDown: return .portraitUpsideDown
+    case .landscapeLeft: return .landscapeLeft
+    case .landscapeRight: return .landscapeRight
+    default: return .portrait
+    }
+  }
+
+  /// Classifies a normalized CoreMotion gravity vector `(gx, gy, gz)` with
+  /// hysteresis so flat placement (`|gz| > 0.80`) or shallow tilts never flap.
+  static func from(
+    gravityX gx: Double,
+    gravityY gy: Double,
+    gravityZ gz: Double,
+    current: ApplePhysicalOrientation?
+  ) -> ApplePhysicalOrientation? {
+    // Lying flat on a table: keep the last known orientation.
+    if abs(gz) > 0.80 { return current }
+    let threshold = 0.68
+    if gy <= -threshold { return .portrait }
+    if gy >= threshold { return .portraitUpsideDown }
+    if gx >= threshold { return .landscapeLeft }
+    if gx <= -threshold { return .landscapeRight }
+    return current
+  }
+}
+
+/// Turns the active `UIWindowScene`, whatever Orientation Lock says, via
+/// `ADEOrientationLock.mask` + `requestGeometryUpdate`.
+@MainActor
+enum LiveStageSceneOrientation {
+  static func currentInterfaceOrientation() -> UIInterfaceOrientation {
+    activeScene()?.effectiveGeometry.interfaceOrientation ?? .portrait
+  }
+
+  fileprivate static func apply(_ mask: UIInterfaceOrientationMask) {
+    // SwiftUI's controllers do not list upside down on a phone, and UIKit
+    // raises an exception when the app and a controller share no orientation.
+    // Portrait stays allowed beside it; a window that then stays upright is
+    // still drawn right, because the picture is pinned to the glass.
+    ADEOrientationLock.mask = mask == .portraitUpsideDown ? [.portrait, .portraitUpsideDown] : mask
+    guard let scene = activeScene() else { return }
+    refreshControllers(of: scene)
+    let preferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
+    // A refused turn leaves the window where it is. There is nothing to show.
+    scene.requestGeometryUpdate(preferences, errorHandler: { _ in })
+  }
+
+  fileprivate static func restore() {
+    ADEOrientationLock.mask = .all
+    if let scene = activeScene() { refreshControllers(of: scene) }
+  }
+
+  private static func refreshControllers(of scene: UIWindowScene) {
+    for window in scene.windows {
+      var controller = window.rootViewController
+      while let current = controller {
+        current.setNeedsUpdateOfSupportedInterfaceOrientations()
+        controller = current.presentedViewController
+      }
+    }
+  }
+
+  private static func activeScene() -> UIWindowScene? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+  }
+}
+
+/// One viewer's stage as it sits in the hand: where the physical glass is
+/// under the window, and which way the window must stand while the phone drives
+/// the simulator. It puts the window back only when it turned it itself, so it
+/// never clears another viewer's lock.
+@MainActor
+final class LiveStageGlass: ObservableObject {
+  /// The last turn seen. Published because a half turn of the window resizes
+  /// nothing, and so redraws nothing by itself.
+  @Published private var seen: AppleDisplayRotation = .upright
+  /// The picture is pinned to the glass, so a turning window must not animate:
+  /// the picture would swing with it and swing back.
+  var pinned = false
+  fileprivate weak var window: UIWindow?
+  private var windowMask: UIInterfaceOrientationMask?
+
+  /// How far a tall raw frame turns now to sit on the glass 1:1. Read live: the
+  /// layout that a rotation causes must already use the new value.
+  var turn: AppleDisplayRotation {
+    guard let window, let glass = window.windowScene?.screen.fixedCoordinateSpace else { return seen }
+    let origin = glass.convert(CGPoint.zero, to: window)
+    let down = glass.convert(CGPoint(x: 0, y: 1), to: window)
+    return .glassTurn(down: CGVector(dx: down.x - origin.x, dy: down.y - origin.y))
+  }
+
+  /// Redraws the stage if the window turned since the last look.
+  func look() {
+    let next = turn
+    if next != seen { seen = next }
+  }
+
+  /// Holds the window at `mask`; nil gives it back to the phone.
+  func holdWindow(_ mask: UIInterfaceOrientationMask?) {
+    guard mask != windowMask else { return }
+    windowMask = mask
+    if let mask {
+      LiveStageSceneOrientation.apply(mask)
+    } else {
+      LiveStageSceneOrientation.restore()
+    }
+  }
+}
+
+/// Tells `LiveStageGlass` which window the stage is in and when it turns.
+struct LiveStageGlassProbe: UIViewControllerRepresentable {
+  let glass: LiveStageGlass
+
+  func makeUIViewController(context: Context) -> LiveStageGlassProbeController {
+    LiveStageGlassProbeController(glass: glass)
+  }
+
+  func updateUIViewController(_ controller: LiveStageGlassProbeController, context: Context) {}
+}
+
+final class LiveStageGlassProbeController: UIViewController {
+  /// Animations come back after this long even if the turn never reports its
+  /// end: nothing else in the app may stay without them.
+  private static let turnLimit: TimeInterval = 0.8
+
+  private let glass: LiveStageGlass
+  private var animationsHeld = false
+  /// A half turn changes no size, so nothing below lays out for it.
+  private var geometry: NSKeyValueObservation?
+  private weak var followed: UIWindowScene?
+
+  init(glass: LiveStageGlass) {
+    self.glass = glass
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .clear
+    view.isUserInteractionEnabled = false
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    noteWindow()
+  }
+
+  override func viewSafeAreaInsetsDidChange() {
+    super.viewSafeAreaInsetsDidChange()
+    noteWindow()
+  }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    releaseAnimations()
+  }
+
+  override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+    let window = view.window?.bounds.size ?? .zero
+    let turns = abs(size.width - window.height) < 1 && abs(size.height - window.width) < 1
+    // Without the animation the window and the picture both take their new
+    // places in one frame, which on the glass is no movement at all.
+    if glass.pinned, turns, UIView.areAnimationsEnabled {
+      animationsHeld = true
+      UIView.setAnimationsEnabled(false)
+      DispatchQueue.main.asyncAfter(deadline: .now() + Self.turnLimit) { [self] in releaseAnimations() }
+    }
+    super.viewWillTransition(to: size, with: coordinator)
+    coordinator.animate(alongsideTransition: nil) { [self] _ in
+      releaseAnimations()
+      noteWindow()
+    }
+  }
+
+  private func releaseAnimations() {
+    guard animationsHeld else { return }
+    animationsHeld = false
+    UIView.setAnimationsEnabled(true)
+  }
+
+  private func noteWindow() {
+    if let window = view.window {
+      glass.window = window
+      if let scene = window.windowScene, scene !== followed {
+        followed = scene
+        geometry = scene.observe(\.effectiveGeometry) { [weak glass] _, _ in
+          DispatchQueue.main.async { glass?.look() }
+        }
+      }
+    }
+    // Not in place: this runs inside a layout pass, which must not publish.
+    DispatchQueue.main.async { [glass] in glass.look() }
+  }
+}
+
+/// Reads how the phone is held, 4 ways, from CoreMotion while a viewer is full
+/// screen, whatever Orientation Lock says.
+///
+/// A sensor only. The simulator is told how the phone is held, its guest
+/// decides whether to turn, and the window follows the guest
+/// (`LiveStageGlass`). A window that followed gravity instead would turn under
+/// an app that stays portrait, and letterbox it.
+@MainActor
+final class LiveStageGravityOrientationObserver: ObservableObject {
+  @Published private(set) var orientation: ApplePhysicalOrientation?
+
+  private let motion = CMMotionManager()
+  private var active = false
+
+  func update(active: Bool, isInnerDisplay: Bool) {
+    guard active != self.active else { return }
+    if active {
+      start(isInnerDisplay: isInnerDisplay)
+    } else {
+      stop()
+    }
+  }
+
+  func stop() {
+    active = false
+    if motion.isDeviceMotionActive {
+      motion.stopDeviceMotionUpdates()
+    }
+  }
+
+  private func start(isInnerDisplay: Bool) {
+    active = true
+    if orientation == nil {
+      orientation = ApplePhysicalOrientation.from(
+        interfaceOrientation: LiveStageSceneOrientation.currentInterfaceOrientation(),
+        isInnerDisplay: isInnerDisplay
+      )
+    }
+    guard motion.isDeviceMotionAvailable else { return }
+    motion.deviceMotionUpdateInterval = 0.1
+    motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+      guard let self, let gravity = data?.gravity else { return }
+      Task { @MainActor [weak self] in
+        self?.handleGravity(x: gravity.x, y: gravity.y, z: gravity.z)
+      }
+    }
+  }
+
+  private func handleGravity(x: Double, y: Double, z: Double) {
+    guard active else { return }
+    guard let next = ApplePhysicalOrientation.from(gravityX: x, gravityY: y, gravityZ: z, current: orientation),
+          next != orientation else { return }
+    orientation = next
+  }
+
+  deinit {
+    if motion.isDeviceMotionActive {
+      motion.stopDeviceMotionUpdates()
+    }
+  }
+}
+
 // MARK: - Fold mirroring
 
 /// Where a Duo simulator should be folded to match the phone in the person's
 /// hand, while they control it: closed, tent, or open at the phone's hinge
-/// angle, turned so its inner picture runs the way the phone's does.
+/// angle, turned so its live picture runs the way the phone's does.
 struct AppleFoldTarget: Equatable {
   /// A Device Hub pose (`tent`), or nil for a raw angle.
   var pose: String?
   /// The hinge, in degrees, when there is no pose.
   var angle: Double?
-  /// The orientation to send `rotate` while the inner display is on. The
-  /// Duo's inner panel is mounted a quarter turn from the phone, so this is a
-  /// quarter turn from how the phone is held: a phone on its side asks for
-  /// `portrait`, an upright one for `landscape-left`. The desktop owns the same
-  /// rule as `appleDuoPanelOrientation`.
+  /// The 4-way physical orientation to send atomically alongside the fold.
   var askedOrientation: String?
+  /// Which panel this target expects to light (`"inner"` or `"cover"`).
+  var expectedScreen: String?
 
-  /// The inner picture this asks for runs wide: a `portrait` ask (the phone
-  /// on its side) gives a wide picture, a `landscape-left` ask a tall one.
-  var wantsWidePicture: Bool? {
-    guard let askedOrientation else { return nil }
-    return askedOrientation == "portrait"
+  /// True for intermediate hinge angles or Tent (debounced so fast open/close
+  /// motions commit cleanly to 0° or 180° without triggering intermediate poses).
+  var isPartialOrTent: Bool {
+    if pose == "tent" { return true }
+    if let angle { return angle > 0 && angle < 180 }
+    return false
   }
 
-  /// The target for the phone's layout, or nil on a phone that does not fold.
-  ///
-  /// The inner display keeps the simulator open at no less than 70°: below
-  /// about 60° the simulator moves to its front screen while the phone still
-  /// shows its inner one. On the front screen, a hinge open past 25° (or a
-  /// phone held on its side when the hinge is not reported) is Tent, which
-  /// lives on the front screen held sideways; otherwise the phone is closed.
+  /// Whether the live panel's picture runs wider than tall for this target.
+  var wantsWidePicture: Bool? {
+    guard let askedOrientation else { return nil }
+    let chassisPortrait = askedOrientation == "portrait" || askedOrientation == "portrait-upside-down"
+    if expectedScreen == "cover" { return !chassisPortrait }
+    // Inner panel is mounted 90° from the chassis: upright chassis is wide.
+    return chassisPortrait
+  }
+
+  /// Intent-based fold target using full 4-way physical orientation:
+  /// - Inner display: >= 160° snaps cleanly to flat 180° (eliminating 5° hand-hold
+  ///   network spam); partial angles quantize to 15° steps in 75°...150°.
+  /// - Cover display: only 50°...125° requests Tent; holding a closed cover sideways
+  ///   or closing past 25° stays cleanly closed (`angle: 0`) with 4-way rotation.
+  static func mirroring(
+    isInnerDisplay: Bool,
+    physicalOrientation: ApplePhysicalOrientation,
+    hingeAngle: Double?,
+    phoneFolds: Bool
+  ) -> AppleFoldTarget? {
+    guard phoneFolds else { return nil }
+    if isInnerDisplay {
+      let resolvedAngle: Double
+      if let hingeAngle, hingeAngle < 160 {
+        let clamped = min(150, max(75, hingeAngle))
+        resolvedAngle = (clamped / 15).rounded() * 15
+      } else {
+        resolvedAngle = 180
+      }
+      return AppleFoldTarget(
+        pose: nil,
+        angle: resolvedAngle,
+        askedOrientation: physicalOrientation.rawValue,
+        expectedScreen: "inner"
+      )
+    }
+    if let hingeAngle, (50...125).contains(hingeAngle) {
+      return AppleFoldTarget(pose: "tent", angle: nil, askedOrientation: nil, expectedScreen: "cover")
+    }
+    return AppleFoldTarget(
+      pose: nil,
+      angle: 0,
+      askedOrientation: physicalOrientation.rawValue,
+      expectedScreen: "cover"
+    )
+  }
+
+  /// Backwards-compatible overload when only `isLandscape` is known.
   static func mirroring(
     isInnerDisplay: Bool,
     isLandscape: Bool,
     hingeAngle: Double?,
     phoneFolds: Bool
   ) -> AppleFoldTarget? {
-    guard phoneFolds else { return nil }
-    if isInnerDisplay {
-      let angle = min(180, max(70, hingeAngle ?? 180))
-      return AppleFoldTarget(pose: nil, angle: angle, askedOrientation: isLandscape ? "portrait" : "landscape-left")
-    }
-    if let hingeAngle {
-      return hingeAngle >= 25 ? AppleFoldTarget(pose: "tent") : AppleFoldTarget(angle: 0)
-    }
-    return isLandscape ? AppleFoldTarget(pose: "tent") : AppleFoldTarget(angle: 0)
+    let physical: ApplePhysicalOrientation = isInnerDisplay
+      ? (isLandscape ? .portrait : .landscapeLeft)
+      : (isLandscape ? .landscapeLeft : .portrait)
+    return mirroring(
+      isInnerDisplay: isInnerDisplay,
+      physicalOrientation: physical,
+      hingeAngle: hingeAngle,
+      phoneFolds: phoneFolds
+    )
   }
 
   /// The fold half alone, to tell whether a new target moves the hinge.
-  var fold: AppleFoldTarget { AppleFoldTarget(pose: pose, angle: angle, askedOrientation: nil) }
+  var fold: AppleFoldTarget { AppleFoldTarget(pose: pose, angle: angle, askedOrientation: nil, expectedScreen: expectedScreen) }
+}
+
+/// How the phone in the hand is folded and held.
+struct ApplePhoneHold: Equatable {
+  /// The hinge as the sensor reads it. Nil where the phone does not say, which
+  /// on the cover screen means closed.
+  var angle: Double?
+  /// The inner display is the one that is on.
+  var inner = false
+  /// How the phone is held (`ApplePhysicalOrientation`).
+  var orientation: String?
+
+  var panel: String { inner ? "inner" : "cover" }
+  /// Where the hinge ends up on this panel.
+  var end: Double { inner ? 180 : 0 }
+  /// The hinge, inside what the host takes.
+  var degrees: Double { min(180, max(0, angle ?? end)) }
+}
+
+/// Moves a Duo simulator's hinge with the phone's own, as it moves: the raw
+/// angle goes out on the video socket, with no debounce and no steps.
+///
+/// Two things happen only once the hinge rests. The cover screen propped
+/// between 50 and 125 degrees is a tent, a pose of its own and not an angle.
+/// And the two hinges change panel at slightly different angles, so a phone
+/// that stops between them could leave the simulator on its other panel; that
+/// one is folded all the way, by a command that answers.
+@MainActor
+final class AppleLiveHingeMirror {
+  /// Sensor noise, in degrees. A hand never holds a hinge perfectly still.
+  static let noise = 0.2
+  /// How far a resting hinge may drift and still rest.
+  static let steady = 2.0
+  /// How far it must then move to be moving again.
+  static let release = 6.0
+  static let tentRange = 50.0...125.0
+  static let tentAfter: TimeInterval = 0.32
+  static let checkAfter: TimeInterval = 0.4
+  /// A commanded fold takes this long to show in the stream.
+  static let commitWait: TimeInterval = 1.5
+  static let maxCommits = 3
+
+  struct Output {
+    var send: (_ angle: Double?, _ panel: String, _ orientation: String?, _ pose: String?) -> Void
+    /// Folds with a command, all the way to the phone's end.
+    var commit: (AppleFoldTarget) -> Void
+    /// The panel that the stream shows now.
+    var shownPanel: () -> String?
+    /// The person moved the hinge, past any noise.
+    var moved: () -> Void
+  }
+
+  /// What the simulator holds instead of the raw angle, until the hinge moves
+  /// `release` degrees from where it rested.
+  private enum Rest {
+    case tent(at: Double)
+    case end(at: Double)
+
+    var angle: Double {
+      switch self {
+      case .tent(let angle), .end(let angle): return angle
+      }
+    }
+  }
+
+  private let output: Output
+  private(set) var isRunning = false
+  private var hold = ApplePhoneHold()
+  /// The last angle that the sensor gave, for the moments when it gives none.
+  private var lastAngle: Double?
+  private var sent: ApplePhoneHold?
+  private var rest: Rest?
+  /// Where the hinge last really moved to, and when.
+  private var anchor = 0.0
+  private var movedAt: TimeInterval = 0
+  private var commits = 0
+  private var restTask: Task<Void, Never>?
+  /// `restTask` waits for the simulator to fold, not for the hinge to rest.
+  private var awaitsFold = false
+
+  init(output: Output) {
+    self.output = output
+  }
+
+  func start() {
+    guard !isRunning else { return }
+    isRunning = true
+    noteMoved()
+    stream()
+  }
+
+  func stop() {
+    isRunning = false
+    restTask?.cancel()
+    restTask = nil
+    awaitsFold = false
+    rest = nil
+    sent = nil
+  }
+
+  func update(_ next: ApplePhoneHold) {
+    var next = next
+    if let angle = next.angle {
+      lastAngle = angle
+    } else if next.inner, let lastAngle, lastAngle < 90 {
+      // Folded shut, and the window has not moved to the cover screen yet.
+      // Without this the simulator would swing open for that moment.
+      next.angle = 0
+    }
+    let panelChanged = next.inner != hold.inner
+    hold = next
+    guard isRunning else { return }
+    if panelChanged || abs(hold.degrees - anchor) > Self.steady { noteMoved() }
+    if let held = rest {
+      var letsGo = panelChanged || abs(hold.degrees - held.angle) > Self.release
+      if case .tent = held, !Self.tentRange.contains(hold.degrees) { letsGo = true }
+      if letsGo { rest = nil }
+    }
+    stream()
+  }
+
+  private func stream() {
+    var next = hold
+    switch rest {
+    // Any raw angle would end the tent.
+    case .tent: return
+    case .end: next.angle = hold.end
+    case nil: next.angle = hold.degrees
+    }
+    if let sent, sent.inner == next.inner, sent.orientation == next.orientation {
+      let moved = abs(next.degrees - sent.degrees)
+      let arrived = moved > 0 && (next.degrees == 0 || next.degrees == 180)
+      guard moved >= Self.noise || arrived else { return }
+    }
+    sent = next
+    output.send(next.angle, next.panel, next.orientation, nil)
+  }
+
+  private func noteMoved() {
+    anchor = hold.degrees
+    movedAt = ProcessInfo.processInfo.systemUptime
+    commits = 0
+    if isRunning { output.moved() }
+    guard restTask == nil || awaitsFold else { return }
+    restTask?.cancel()
+    awaitsFold = false
+    restTask = Task { [weak self] in
+      while !Task.isCancelled, let wait = self?.checkRest() {
+        try? await Task.sleep(for: .seconds(wait))
+      }
+    }
+  }
+
+  /// One look at the hinge: how long until the next, or nil when it rests and
+  /// the simulator agrees with it.
+  private func checkRest() -> TimeInterval? {
+    let still = ProcessInfo.processInfo.systemUptime - movedAt
+    if still < Self.tentAfter { return Self.tentAfter - still }
+    if rest == nil, !hold.inner, let angle = hold.angle, Self.tentRange.contains(angle) {
+      rest = .tent(at: angle)
+      sent = nil
+      output.send(angle, hold.panel, nil, "tent")
+      // The tent itself lights the cover. Look only after it had the time to,
+      // or the check below would fold it shut.
+      awaitsFold = true
+      return Self.commitWait
+    }
+    if still < Self.checkAfter { return Self.checkAfter - still }
+    if let shown = output.shownPanel(), shown != hold.panel, commits < Self.maxCommits {
+      commits += 1
+      rest = .end(at: hold.degrees)
+      sent = nil
+      output.commit(AppleFoldTarget(
+        pose: nil,
+        angle: hold.end,
+        askedOrientation: hold.orientation,
+        expectedScreen: hold.panel
+      ))
+      awaitsFold = true
+      return Self.commitWait
+    }
+    awaitsFold = false
+    restTask = nil
+    return nil
+  }
 }
 
 // MARK: - Gestures
@@ -365,7 +915,7 @@ enum PhoneInHand {
   @MainActor static var folds = false
 }
 
-/// A live finger, sent as it moves, one call in flight at a time.
+/// A live finger, sent as commands as it moves.
 ///
 /// `begin` and `end` are never dropped and never reordered; a `move` that has
 /// not left yet is replaced by the newer one, because a finger is where it is
@@ -381,13 +931,19 @@ final class AppleLiveTouchSender {
   static let heartbeat: Duration = .milliseconds(500)
 
   private var pending: [(phase: AppleTouchPhase, point: CGPoint, second: CGPoint?)] = []
-  private var busy = false
+  private var inFlight = 0
   private var heldPoint: CGPoint?
   private var heldSecond: CGPoint?
   private var heartbeatTask: Task<Void, Never>?
+  private let movesInFlight: Int
   private let send: (AppleTouchPhase, CGPoint, CGPoint?) async -> Void
 
-  init(send: @escaping (AppleTouchPhase, CGPoint, CGPoint?) async -> Void) {
+  /// `movesInFlight` is how many moves may wait for their answer at once. More
+  /// than one needs a host that handles input in arrival order; there, only a
+  /// move ever waits, and never one with a lift behind it. With one, each call
+  /// waits for the answer to the one before it.
+  init(movesInFlight: Int = 1, send: @escaping (AppleTouchPhase, CGPoint, CGPoint?) async -> Void) {
+    self.movesInFlight = movesInFlight
     self.send = send
   }
 
@@ -413,9 +969,7 @@ final class AppleLiveTouchSender {
     } else {
       pending.append((phase, point, second))
     }
-    guard !busy else { return }
-    busy = true
-    Task { await drain() }
+    drain()
   }
 
   private func startHeartbeat() {
@@ -424,17 +978,138 @@ final class AppleLiveTouchSender {
       while !Task.isCancelled {
         try? await Task.sleep(for: Self.heartbeat)
         guard !Task.isCancelled, let self, let point = self.heldPoint else { return }
-        self.enqueue(.move, at: point, second: heldSecond)
+        self.enqueue(.move, at: point, second: self.heldSecond)
       }
     }
   }
 
-  private func drain() async {
-    while !pending.isEmpty {
+  private var mustWait: Bool {
+    guard inFlight >= movesInFlight else { return false }
+    return movesInFlight == 1 || (pending.count == 1 && pending[0].phase == .move)
+  }
+
+  private func drain() {
+    while !pending.isEmpty, !mustWait {
       let next = pending.removeFirst()
-      await send(next.phase, next.point, next.second)
+      inFlight += 1
+      Task {
+        await send(next.phase, next.point, next.second)
+        inFlight -= 1
+        drain()
+      }
     }
-    busy = false
+  }
+}
+
+/// Where one or two fingers were at one moment, as fractions of the raw frame.
+struct AppleLiveTouchSample: Equatable {
+  /// The clock of `UITouch.timestamp`.
+  var at: TimeInterval
+  var first: CGPoint
+  var second: CGPoint?
+}
+
+/// One gesture on the video socket: every sample the screen took, with the time
+/// it took it, so the simulator can replay the finger's real speed. A flick is
+/// its last few samples; sent as bare points, it arrives as a slow drag.
+///
+/// Nothing here waits for an answer. A finger held still repeats its point, for
+/// the same reason as `AppleLiveTouchSender`.
+@MainActor
+final class AppleLiveGestureSender {
+  /// The most samples in one message.
+  static let maxSamples = 16
+
+  private struct Gesture {
+    let id: Int
+    let startedAt: TimeInterval
+    let screenID: Int?
+    var last: AppleLiveTouchSample
+    var lastMs = 0.0
+  }
+
+  private var gesture: Gesture?
+  private var count = 0
+  private var heartbeatTask: Task<Void, Never>?
+  private let send: (_ gestureId: Int, _ phase: String, _ screenId: Int?, _ samples: [[Double]]) -> Void
+
+  init(send: @escaping (_ gestureId: Int, _ phase: String, _ screenId: Int?, _ samples: [[Double]]) -> Void) {
+    self.send = send
+  }
+
+  func begin(_ sample: AppleLiveTouchSample, screenID: Int?) {
+    cancel()
+    count += 1
+    gesture = Gesture(id: count, startedAt: sample.at, screenID: screenID, last: sample)
+    post("begin", [sample])
+    heartbeatTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: AppleLiveTouchSender.heartbeat)
+        guard !Task.isCancelled, let self else { return }
+        self.repeatIfStill()
+      }
+    }
+  }
+
+  func move(_ samples: [AppleLiveTouchSample]) {
+    guard gesture != nil, !samples.isEmpty else { return }
+    post("move", samples)
+  }
+
+  /// The finger lifted; `samples` end where it did.
+  func end(_ samples: [AppleLiveTouchSample]) {
+    guard let gesture else { return }
+    post("end", samples.isEmpty ? [gesture.last] : samples)
+    forget()
+  }
+
+  /// Lifts the finger without a tap or a flick.
+  func cancel() {
+    guard let gesture else { return }
+    post("cancel", [gesture.last])
+    forget()
+  }
+
+  /// The socket the gesture was on is gone, and the host lifted its finger
+  /// with it. The rest of the gesture means nothing to the next one.
+  func forget() {
+    gesture = nil
+    heartbeatTask?.cancel()
+    heartbeatTask = nil
+  }
+
+  private func repeatIfStill() {
+    guard var sample = gesture?.last else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - sample.at >= 0.4 else { return }
+    sample.at = now
+    post("move", [sample])
+  }
+
+  private func post(_ phase: String, _ samples: [AppleLiveTouchSample]) {
+    guard var current = gesture else { return }
+    var rows: [[Double]] = []
+    for sample in samples {
+      current.lastMs = max(current.lastMs, (sample.at - current.startedAt) * 1_000)
+      current.last = sample
+      var row = [Self.round(current.lastMs, 100), Self.round(sample.first.x, 100_000), Self.round(sample.first.y, 100_000)]
+      if let second = sample.second {
+        row += [Self.round(second.x, 100_000), Self.round(second.y, 100_000)]
+      }
+      rows.append(row)
+    }
+    gesture = current
+    // Everything before the last message of a long batch is movement. A
+    // `begin` is one sample, so it is never split.
+    while rows.count > Self.maxSamples {
+      send(current.id, "move", current.screenID, Array(rows.prefix(Self.maxSamples)))
+      rows.removeFirst(Self.maxSamples)
+    }
+    send(current.id, phase, current.screenID, rows)
+  }
+
+  private static func round(_ value: Double, _ steps: Double) -> Double {
+    (value * steps).rounded() / steps
   }
 }
 

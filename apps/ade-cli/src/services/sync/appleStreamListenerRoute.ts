@@ -26,6 +26,7 @@ export type AppleStreamSocketRouter = {
     socket: {
       send(data: Uint8Array): void;
       close(code?: number, reason?: string): void;
+      readonly bufferedAmount?: number;
       on(event: "message", listener: (data: unknown, isBinary?: boolean) => void): void;
       on(event: "close" | "error", listener: (...args: unknown[]) => void): void;
     },
@@ -119,6 +120,7 @@ export function tryRouteAppleStreamSocket(
   ws: {
     send(data: Uint8Array, options?: { compress?: boolean }): void;
     close(code?: number, reason?: string): void;
+    readonly bufferedAmount?: number;
     on(event: string, listener: (...args: never[]) => void): void;
   },
   request: { url?: string | null; headers?: Record<string, unknown> },
@@ -132,6 +134,11 @@ export function tryRouteAppleStreamSocket(
   const socket = {
     send: (data: Uint8Array) => ws.send(data, { compress: false }),
     close: (code?: number, reason?: string) => ws.close(code, reason),
+    // Read on each use. A direct socket and a pipe this process holds both
+    // report it, and pacing reads it beside the viewer's acks.
+    get bufferedAmount() {
+      return ws.bufferedAmount ?? 0;
+    },
     on: (event: string, listener: (...args: never[]) => void) => ws.on(event, listener),
   } as Parameters<AppleStreamSocketRouter["attach"]>[0];
   void router.attach(socket, { ticket, token }).catch(() => {

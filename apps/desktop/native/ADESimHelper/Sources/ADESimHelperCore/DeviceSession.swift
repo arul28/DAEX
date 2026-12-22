@@ -26,6 +26,9 @@ public actor DeviceSession {
     private var foldableCheckedAt: ContinuousClock.Instant?
     private static let foldableRecheckInterval: Duration = .seconds(10)
     private var activeScreenID: UInt32?
+    /// Per-panel guest orientation (`portrait`, `landscape_left`, …) updated from
+    /// CoreDevice posture events so each encoded frame carries its own exact panel rotation.
+    private var displayOrientationsByScreen: [UInt32: String] = [:]
     /// Each panel's metrics, measured from its framebuffer while streaming or
     /// read once from `simctl io enumerate` for input without a stream.
     private var panelMetrics: [UInt32: DeviceMetrics] = [:]
@@ -33,21 +36,36 @@ public actor DeviceSession {
     /// Persistent headless IOSurface capture for fast `inputFrameHash` polling
     /// when no live video stream is running (avoids re-wiring IO ports every 16ms).
     private var stillCapture: FrameCapture?
-    private var server: FrameStreamServer?
-    private var unsubscribeAVCC: (@Sendable () async -> Void)?
-    private var parameterSets: AnnexB.ParameterSets?
-    /// The encoder bitrate the live stream asked for, in kbps, if any. Kept so
-    /// an encoder rebuild keeps the same cap rather than silently reverting to
-    /// the default.
-    private var streamBitrateKbps: Int?
+    private struct StreamEndpoint {
+        let server: FrameStreamServer
+        var handle: CaptureEngine.VideoConsumerHandle
+        var codec: H264Encoder.VideoCodec
+        var fps: Int
+        var scale: Double
+        var maxLongEdge: Int?
+        var bitrateKbps: Int?
+        var parameterSetsAnnexB: Data?
+        var codecString: String?
+    }
+    private var streams: [StreamProfile: StreamEndpoint] = [:]
     private var recording: RecordingSession?
     /// True when capture exists only because a recording asked for it, so
     /// `record-stop` can put the device back the way it found it.
     private var captureOwnedByRecording = false
+    /// The person's finger on this device. A scripted gesture takes the glass
+    /// from it for as long as it runs.
+    private let livePlayer: LiveTouchPlayer?
+    /// A `touch` or `multi-touch` that began and has not ended.
+    private var scriptedFingerDown = false
 
-    public init(udid: String, metrics: DeviceMetrics) {
+    init(udid: String, metrics: DeviceMetrics, livePlayer: LiveTouchPlayer?) {
         self.udid = udid
         self.metrics = metrics
+        self.livePlayer = livePlayer
+    }
+
+    public init(udid: String, metrics: DeviceMetrics) {
+        self.init(udid: udid, metrics: metrics, livePlayer: nil)
     }
 
     /// Bring up HID lazily, and only once.
@@ -69,70 +87,105 @@ public actor DeviceSession {
         public let metrics: DeviceMetrics
     }
 
-    public func startCapture(fps: Int, scale: Double, bitrateKbps: Int? = nil) async throws -> StartedCapture {
-        if let server, engine != nil {
-            // Idempotent: a second `capture-start` for a live device returns the
-            // endpoint it already has rather than orphaning a listener. Every
-            // reader stays attached: a phone that joins the Mac's own view must
-            // not end the Mac's stream (the owner's 2026-09-23 report).
-            //
-            // A new cap still applies. A remote viewer joins with a cap and the
-            // Mac's own view has none; rebuilding the encoder (not the server)
-            // applies it, and the rebuild starts with a keyframe every reader
-            // can decode. No cap means "keep what runs", so a local viewer never
-            // lifts a remote viewer's cap. A cap of 0 lifts it: ADE sends that
-            // when the last remote viewer leaves.
-            if let bitrateKbps {
+    public func startCapture(
+        fps: Int,
+        scale: Double,
+        bitrateKbps: Int? = nil,
+        profile: StreamProfile = .local,
+        codec requestedCodecName: String? = nil,
+        maxLongEdge: Int? = nil
+    ) async throws -> StartedCapture {
+        let desiredCodec: H264Encoder.VideoCodec = requestedCodecName?.lowercased() == "hevc" ? .hevc : .h264
+
+        if var existing = streams[profile], let engine {
+            // Idempotent: a second `capture-start` for the same profile keeps its
+            // server and connected readers alive. Bitrate updates apply live in
+            // VideoToolbox without tearing down VTCompressionSession; only a
+            // codec/geometry change swaps the consumer for this profile alone.
+            let geometryChanged = (requestedCodecName != nil && existing.codec != desiredCodec)
+                || (maxLongEdge != nil && existing.maxLongEdge != maxLongEdge)
+                || (abs(existing.scale - scale) > 0.01 && scale < 1)
+            if geometryChanged {
+                let nextBitrate = bitrateKbps.map(Self.streamCap) ?? existing.bitrateKbps
+                let nextCodec = requestedCodecName != nil ? desiredCodec : existing.codec
+                let nextMaxEdge = maxLongEdge ?? existing.maxLongEdge
+                await existing.handle.stop()
+                existing.codec = nextCodec
+                existing.fps = fps
+                existing.scale = scale
+                existing.maxLongEdge = nextMaxEdge
+                existing.bitrateKbps = nextBitrate
+                existing.parameterSetsAnnexB = nil
+                existing.codecString = nil
+                existing.handle = await makeConsumer(
+                    engine: engine,
+                    profile: profile,
+                    codec: nextCodec,
+                    fps: fps,
+                    scale: scale,
+                    maxLongEdge: nextMaxEdge,
+                    bitrateKbps: nextBitrate
+                )
+                streams[profile] = existing
+            } else if let bitrateKbps {
                 let cap = Self.streamCap(bitrateKbps)
-                if cap != streamBitrateKbps {
-                    streamBitrateKbps = cap
-                    await rebuildEncoder()
+                if cap != existing.bitrateKbps {
+                    existing.bitrateKbps = cap
+                    streams[profile] = existing
+                    await existing.handle.setBitrateKbps(cap)
                 }
             }
-            return StartedCapture(url: server.url, token: server.token, metrics: metrics)
+            return StartedCapture(url: existing.server.url, token: existing.server.token, metrics: metrics)
         }
-        streamBitrateKbps = bitrateKbps.flatMap(Self.streamCap)
 
-        if let existing = engine {
-            // Capture is running for a recording, with no stream server: the
-            // last viewer left and `stopCaptureUnlessRecording` dropped the
-            // H.264 fan-out. Building a second `CaptureEngine` here would
-            // orphan this one *and* the recording's frame subscription with
-            // it, so re-attach a server to the engine that already exists.
-            let server = try FrameStreamServer()
-            _ = try server.start()
-            self.server = server
-            server.onReaderAttached = { [weak self] in
-                guard let self else { return }
-                Task { await self.rebuildEncoder() }
-            }
-            await subscribe(engine: existing, server: server)
+        let initialCap = bitrateKbps.flatMap(Self.streamCap)
+        let activeEngine: CaptureEngine
+        if let existingEngine = engine {
+            activeEngine = existingEngine
             captureOwnedByRecording = false
-            return StartedCapture(url: server.url, token: server.token, metrics: metrics)
+        } else {
+            // Live video capture owns its own IOSurface wiring; drop any headless
+            // stillCapture so we do not keep duplicate framebuffer descriptors open.
+            await closeStillCapture()
+            let newEngine = CaptureEngine(deviceUDID: udid)
+            try await newEngine.start()
+            self.engine = newEngine
+            activeScreenID = nil
+            activeEngine = newEngine
         }
 
-        // Live video capture owns its own IOSurface wiring; drop any headless
-        // stillCapture so we do not keep duplicate framebuffer descriptors open.
-        await closeStillCapture()
-        let engine = CaptureEngine(deviceUDID: udid)
-        try await engine.start()
-        self.engine = engine
-        activeScreenID = nil
-
-        let server = try FrameStreamServer()
+        let path = profile == .remote ? "/ios-simulator-video-remote" : "/ios-simulator-video"
+        let server = try FrameStreamServer(path: path)
         _ = try server.start()
-        self.server = server
         server.onReaderAttached = { [weak self] in
             guard let self else { return }
-            Task { await self.rebuildEncoder() }
+            Task { _ = await self.forceKeyframe(profile: profile) }
         }
-
-        await subscribe(engine: engine, server: server)
+        let handle = await makeConsumer(
+            engine: activeEngine,
+            profile: profile,
+            codec: desiredCodec,
+            fps: fps,
+            scale: scale,
+            maxLongEdge: maxLongEdge,
+            bitrateKbps: initialCap
+        )
+        streams[profile] = StreamEndpoint(
+            server: server,
+            handle: handle,
+            codec: desiredCodec,
+            fps: fps,
+            scale: scale,
+            maxLongEdge: maxLongEdge,
+            bitrateKbps: initialCap,
+            parameterSetsAnnexB: nil,
+            codecString: nil
+        )
 
         // The framebuffer is authoritative about pixels; CoreSimulator is
         // authoritative about points. Prefer the device type's answer and fall
         // back to the framebuffer only when it had none.
-        let size = await engine.screenSize
+        let size = await activeEngine.screenSize
         if size.width > 0, size.height > 0, metrics.pointWidth <= 0 {
             metrics = DeviceMetrics.fromPixels(
                 width: size.width,
@@ -140,10 +193,23 @@ public actor DeviceSession {
                 assumedScale: metrics.scale
             )
         }
-        _ = fps
-        _ = scale
 
         return StartedCapture(url: server.url, token: server.token, metrics: metrics)
+    }
+
+    /// Ask one (or all) active stream profile encoders to emit a keyframe immediately
+    /// without destroying `VTCompressionSession` or disrupting other viewers.
+    public func forceKeyframe(profile: StreamProfile? = nil) async -> Bool {
+        if let profile {
+            guard let endpoint = streams[profile] else { return false }
+            await endpoint.handle.requestKeyframe()
+            return true
+        }
+        guard !streams.isEmpty else { return false }
+        for endpoint in streams.values {
+            await endpoint.handle.requestKeyframe()
+        }
+        return true
     }
 
     /// 0 on the wire means "no cap": the encoder's own default.
@@ -151,82 +217,128 @@ public actor DeviceSession {
         bitrateKbps == 0 ? nil : bitrateKbps
     }
 
-    private func subscribe(engine: CaptureEngine, server: FrameStreamServer) async {
-        unsubscribeAVCC = await engine.addAVCCConsumer(
-            onFrame: { [weak self] _, data, flags in
-                await self?.handleEncoded(data: data, flags: flags, server: server)
-            },
-            bitrateKbps: streamBitrateKbps,
+    private func makeConsumer(
+        engine: CaptureEngine,
+        profile: StreamProfile,
+        codec: H264Encoder.VideoCodec,
+        fps: Int,
+        scale: Double,
+        maxLongEdge: Int?,
+        bitrateKbps: Int?
+    ) async -> CaptureEngine.VideoConsumerHandle {
+        await engine.addVideoConsumer(
+            codec: codec,
+            fps: fps,
+            scale: scale,
+            maxLongEdge: maxLongEdge,
+            bitrateKbps: bitrateKbps,
+            // A keyframe holds a slow link for as long as many small frames do.
+            // A remote viewer gets one when it joins, when the panel changes and
+            // when the relay asks, and none on a timer.
+            periodicKeyframes: profile != .remote,
+            onFrame: { [weak self] dimensions, encoded, frameScreenID in
+                await self?.handleEncoded(
+                    profile: profile,
+                    dimensions: dimensions,
+                    encoded: encoded,
+                    frameScreenID: frameScreenID
+                )
+            }
         )
     }
 
-    /// Build a new encoder, which starts with a keyframe. A reader that just
-    /// attached needs that keyframe; a new bitrate cap needs the new encoder.
-    ///
-    /// The vendored `AVCCEncoder` forces a keyframe exactly once, when it is
-    /// constructed, and then relies on `MaxKeyFrameInterval` (fps × 5 frames).
-    /// On an idle simulator the capture layer runs at its 5 fps floor, so the
-    /// "5 second" interval is really a minute — far too long for a reader that
-    /// just attached and has nothing to decode. Dropping the consumer and adding
-    /// a new one builds a new encoder, which starts with `forceKeyframe = true`.
-    ///
-    /// Done this way because `CaptureEngine.addConsumer` is private, so there is
-    /// no supported way to ask the existing encoder for an IDR without editing
-    /// vendored code.
-    private func rebuildEncoder() async {
-        guard let engine, let server else { return }
-        await unsubscribeAVCC?()
-        unsubscribeAVCC = nil
-        parameterSets = nil
-        await subscribe(engine: engine, server: server)
-    }
+    private func handleEncoded(
+        profile: StreamProfile,
+        dimensions: Dimensions,
+        encoded: H264Encoder.Encoded,
+        frameScreenID: UInt32?
+    ) {
+        guard var endpoint = streams[profile] else { return }
+        // The live panel measures itself if the switch to it could not.
+        if let frameScreenID, frameScreenID == activeScreenID, foldable != nil, panelMetrics[frameScreenID] == nil {
+            _ = measure(frameScreenID, as: dimensions)
+        }
 
-    private func handleEncoded(data: Data, flags: Int32, server: FrameStreamServer) {
-        let flagDescription: Int32 = 1 << 0
-        let flagKeyframe: Int32 = 1 << 1
-
-        guard let payload = AnnexB.unwrapEnvelope(data) else { return }
-
-        if flags & flagDescription != 0 {
-            guard let sets = AnnexB.parseAVCC(payload) else { return }
-            parameterSets = sets
-            server.setConfiguration(
-                codec: sets.codec,
-                width: metrics.pixelWidth,
-                height: metrics.pixelHeight
+        if let paramSets = encoded.parameterSetsAnnexB, let codecStr = encoded.codecString {
+            endpoint.parameterSetsAnnexB = paramSets
+            endpoint.codecString = codecStr
+            streams[profile] = endpoint
+            // Report authoritative framebuffer metrics (not downscaled encode size)
+            // so touch point mapping (`configPixels * ticketPoints / ticketPixels`)
+            // stays exact at any encode scale. Fall back to the frame's actual
+            // IOSurface dimensions (never the previous panel's `metrics`) when a
+            // panel switch lands before `applyActiveScreen` populates `panelMetrics`.
+            let panelSize = frameScreenID.flatMap { panelMetrics[$0] }
+                ?? (dimensions.width > 0 && dimensions.height > 0
+                    ? DeviceMetrics.fromPixels(width: dimensions.width, height: dimensions.height, assumedScale: metrics.scale)
+                    : metrics)
+            endpoint.server.setConfiguration(
+                codec: codecStr,
+                width: panelSize.pixelWidth,
+                height: panelSize.pixelHeight
             )
-            return
         }
 
-        let keyframe = flags & flagKeyframe != 0
-        guard var unit = AnnexB.fromAVCC(payload) else { return }
-        if keyframe, let sets = parameterSets {
-            // VideoToolbox keeps SPS/PPS in the format description, not inline,
-            // so an IDR on its own is undecodable by a decoder configured
-            // without a `description` — which is exactly how ADE's renderer
-            // configures. Prefixing them to every keyframe also means a reader
-            // that reconnects mid-stream needs nothing replayed.
-            unit = sets.annexB + unit
+        let keyframe = encoded.kind == .keyframe
+        guard var unit = AnnexB.fromAVCC(encoded.avcc) else { return }
+        if keyframe, let paramSets = endpoint.parameterSetsAnnexB {
+            // Prefix VPS/SPS/PPS inline to every keyframe so decoders configured
+            // without a `description` (web + iOS) can always start or recover immediately.
+            unit = paramSets + unit
         }
-        server.broadcast(accessUnit: unit, keyframe: keyframe)
+
+        // Stamp per-frame rotation + screenID atomically into header bytes 6..7.
+        // Using the frame's own `frameScreenID` guarantees a frame from panel A
+        // finishing in VideoToolbox never inherits panel B's orientation.
+        let resolvedScreenID = frameScreenID ?? activeScreenID
+        let orientation = resolvedScreenID.flatMap { displayOrientationsByScreen[$0] }
+        let rotationTurns: UInt8?
+        let wireScreenID: UInt8?
+        if foldable != nil || resolvedScreenID != nil {
+            let turns = Self.rotationTurns(
+                orientation: orientation,
+                width: dimensions.width,
+                height: dimensions.height
+            )
+            rotationTurns = UInt8(turns & 0x03)
+            wireScreenID = resolvedScreenID.map { UInt8(min($0, 255)) } ?? 0
+        } else {
+            rotationTurns = nil
+            wireScreenID = nil
+        }
+
+        endpoint.server.broadcast(
+            accessUnit: unit,
+            keyframe: keyframe,
+            rotationQuarterTurns: rotationTurns,
+            screenID: wireScreenID
+        )
     }
 
-    /// Tear capture down, unless a recording still needs the frames.
-    ///
-    /// `capture-stop` means "the last viewer went away", and a recording is not
-    /// a viewer. Honouring it literally would end every auto recording the
-    /// moment the user closed the Apple column — which is the exact moment an
-    /// agent is most likely to still be driving the device.
-    public func stopCaptureUnlessRecording() async -> Bool {
+    /// Tear down one stream profile (or all when `profile == nil`), keeping the
+    /// shared `CaptureEngine` alive while another profile or a recording still needs it.
+    public func stopCaptureUnlessRecording(profile: StreamProfile? = nil) async -> Bool {
+        if let profile {
+            if let endpoint = streams.removeValue(forKey: profile) {
+                await endpoint.handle.stop()
+                endpoint.server.stop()
+            }
+            if !streams.isEmpty { return false }
+            if recording != nil {
+                captureOwnedByRecording = true
+                return false
+            }
+            await stopCapture()
+            return true
+        }
         if recording != nil {
             captureOwnedByRecording = true
-            // Drop the H.264 fan-out so an unwatched device is not paying for
-            // a stream nobody reads; the recorder's MJPEG consumer stays.
-            await unsubscribeAVCC?()
-            unsubscribeAVCC = nil
-            parameterSets = nil
-            server?.stop()
-            server = nil
+            let all = streams
+            streams.removeAll()
+            for endpoint in all.values {
+                await endpoint.handle.stop()
+                endpoint.server.stop()
+            }
             return false
         }
         await stopCapture()
@@ -242,11 +354,12 @@ public actor DeviceSession {
     }
 
     public func stopCapture() async {
-        await unsubscribeAVCC?()
-        unsubscribeAVCC = nil
-        parameterSets = nil
-        server?.stop()
-        server = nil
+        let all = streams
+        streams.removeAll()
+        for endpoint in all.values {
+            await endpoint.handle.stop()
+            endpoint.server.stop()
+        }
         await engine?.stop()
         engine = nil
         await closeStillCapture()
@@ -257,7 +370,9 @@ public actor DeviceSession {
 
     public var isCapturing: Bool { engine != nil }
 
-    public var readerCount: Int { server?.readerCount ?? 0 }
+    public var readerCount: Int {
+        streams.values.reduce(0) { $0 + $1.server.readerCount }
+    }
 
     // MARK: - Recording
 
@@ -331,7 +446,7 @@ public actor DeviceSession {
         captureOwnedByRecording = false
         // A viewer may have attached while the recording ran; tearing capture
         // down under it would blank the live column for no reason.
-        guard recording == nil, (server?.readerCount ?? 0) == 0 else { return }
+        guard recording == nil, readerCount == 0 else { return }
         await stopCapture()
     }
 
@@ -407,25 +522,75 @@ public actor DeviceSession {
         await recording.setScreenTurns(await readScreenTurns(nil))
     }
 
+    /// Update per-panel guest orientations from CoreDevice posture reads so
+    /// in-band frame headers stamp each panel's exact rotation at encode time.
+    func updateDisplayPosture(displays: [DevicePosture.Display], readAt: ContinuousClock.Instant) {
+        // Reads overlap; one that began earlier knows less.
+        if let panelsReadAt, readAt < panelsReadAt { return }
+        panelsReadAt = readAt
+        // Newer than any hint a command left behind.
+        hintedOrientation = nil
+        hintedOrientationAt = nil
+        for display in displays {
+            if let orientation = display.orientation {
+                displayOrientationsByScreen[display.screenID] = orientation
+            }
+        }
+    }
+
+    private var panelsReadAt: ContinuousClock.Instant?
+
+    /// A watcher reports every fold and turn of this device from now on, so what
+    /// the session knows about its panels stays true without asking.
+    func followPosture() { postureFollowed = true }
+
+    private var postureFollowed = false
+
+    /// Record a panel's size, and make it the session's when it is the live one.
+    /// Returns the metrics when the session's changed.
+    private func measure(_ screenID: UInt32, as size: Dimensions) -> DeviceMetrics? {
+        let measured = DeviceMetrics.fromPixels(width: size.width, height: size.height, assumedScale: metrics.scale)
+        panelMetrics[screenID] = measured
+        guard screenID == activeScreenID, measured != metrics else { return nil }
+        metrics = measured
+        return measured
+    }
+
     /// The panel CoreDevice reports active: capture it, route input to it, and
     /// measure it. Returns the panel's metrics when they changed, else nil.
     public func applyActiveScreen(_ screenID: UInt32?) async -> DeviceMetrics? {
         guard let screenID, screenID != activeScreenID else { return nil }
         activeScreenID = screenID
-        guard let engine else { return nil }
-        await engine.setPreferredScreen(screenID)
-        // The engine measures the panel on its next frame; the switch forces one.
-        for _ in 0..<20 {
-            try? await Task.sleep(nanoseconds: 25_000_000)
-            let size = await engine.screenSize
-            if size.width > 0, size.height > 0,
-               size.width != metrics.pixelWidth || size.height != metrics.pixelHeight {
-                metrics = DeviceMetrics.fromPixels(width: size.width, height: size.height, assumedScale: metrics.scale)
-                panelMetrics[screenID] = metrics
-                return metrics
+        guard let engine else {
+            if let known = panelMetrics[screenID] { metrics = known }
+            return nil
+        }
+        // Both panels usually keep a surface, so the first look answers. A panel
+        // that is only now lighting up gets half a second.
+        var size = await engine.frameCapture.panelSize(screenID: screenID)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(500)
+        while size == nil, clock.now < deadline {
+            try? await clock.sleep(for: .milliseconds(5))
+            // Folded again meanwhile: the newer call owns the panel.
+            guard activeScreenID == screenID else { return nil }
+            size = await engine.frameCapture.panelSize(screenID: screenID)
+        }
+        guard activeScreenID == screenID else { return nil }
+        let changed = size.flatMap { measure(screenID, as: $0) }
+        if let size {
+            // Before the switch, so the new panel's first keyframe already goes
+            // out under its own configuration and no second one is needed.
+            for endpoint in streams.values {
+                guard let codecString = endpoint.codecString else { continue }
+                endpoint.server.setConfiguration(codec: codecString, width: size.width, height: size.height)
             }
         }
-        return nil
+        for endpoint in streams.values { await endpoint.handle.armKeyframe() }
+        guard activeScreenID == screenID else { return nil }
+        // Emits the new panel's frame at once.
+        await engine.setPreferredScreen(screenID)
+        return changed
     }
 
     /// Pre-seed panel metrics and active display from already-observed IOSurface
@@ -443,25 +608,31 @@ public actor DeviceSession {
         if let orientation {
             hintedOrientation = orientation
             hintedOrientationAt = .now
+            if let screenID { displayOrientationsByScreen[screenID] = orientation }
         }
     }
 
     private var hintedOrientation: String?
     private var hintedOrientationAt: ContinuousClock.Instant?
 
+    private var hintIsFresh: Bool {
+        hintedOrientationAt.map { ContinuousClock.now - $0 < .milliseconds(500) } ?? false
+    }
+
     /**
-     * Input without a stream (a caller that only taps): nothing has told the
-     * session which panel is on, or measured it. Prefer the live IOSurface's
-     * own dimensions (~2 ms) before falling back to `simctl io enumerate`.
+     * Which panel a gesture is on, from what the session knows. Asks CoreDevice
+     * only when nothing keeps that current: input without a stream (a caller
+     * that only taps), where no watcher follows the device. Prefer the live
+     * IOSurface's own dimensions (~2 ms) before falling back to `simctl io
+     * enumerate`.
      */
     private func resolvePanelForInput() async -> [DevicePosture.Display]? {
-        if let active = activeScreenID, panelMetrics[active] != nil,
-           let hintedAt = hintedOrientationAt, ContinuousClock.now - hintedAt < .milliseconds(500) {
+        if let active = activeScreenID, panelMetrics[active] != nil, postureFollowed || hintIsFresh {
             if engine == nil, let measured = panelMetrics[active] { metrics = measured }
             return nil
         }
         if engine != nil, activeScreenID != nil { return nil }
-        let displays = await DevicePosture.displays(udid: udid)
+        let displays = await readDisplays()
         guard let active = displays.first(where: \.active)?.screenID else { return displays }
         activeScreenID = active
         if panelMetrics[active] == nil {
@@ -479,6 +650,14 @@ public actor DeviceSession {
         return displays
     }
 
+    /// Ask CoreDevice about the panels, and keep a foldable's answer.
+    private func readDisplays() async -> [DevicePosture.Display] {
+        let readAt = ContinuousClock.now
+        let displays = await DevicePosture.displays(udid: udid)
+        if foldable != nil { updateDisplayPosture(displays: displays, readAt: readAt) }
+        return displays
+    }
+
     /// The live screen's picture, in quarter turns clockwise on its
     /// framebuffer (the pane's `appleScreenRotation`). Read when a
     /// screen-space gesture begins and kept until its end, so a turn or a fold
@@ -492,10 +671,15 @@ public actor DeviceSession {
         if let known {
             let live = known.first(where: \.active) ?? known.first(where: { $0.screenID == 1 })
             orientation = live?.orientation
-        } else if let hintedAt = hintedOrientationAt, ContinuousClock.now - hintedAt < .milliseconds(500) {
+        } else if hintIsFresh {
             orientation = hintedOrientation
+        } else if postureFollowed, let active = activeScreenID, let followed = displayOrientationsByScreen[active] {
+            orientation = followed
+            // An app can turn its own picture with the phone still, which no
+            // watcher reports. Learn it beside this gesture, for the next one.
+            Task { _ = await readDisplays() }
         } else {
-            let displays = await DevicePosture.displays(udid: udid)
+            let displays = await readDisplays()
             let live = displays.first(where: \.active) ?? displays.first(where: { $0.screenID == 1 })
             orientation = live?.orientation
         }
@@ -549,7 +733,100 @@ public actor DeviceSession {
 
     // MARK: - Input
 
+    /// Where a live gesture goes, from what the session already knows: a finger
+    /// that touches down does not wait for CoreDevice to describe the panels.
+    func liveTouchTarget(screenID requested: UInt32?) async throws -> LiveTouchTarget {
+        if let foldable = await foldableInput() {
+            _ = await resolvePanelForInput()
+            // The panel the person was looking at, unless there is no such panel.
+            let known = [DuoScreen.cover, DuoScreen.inner]
+            let screenID = requested.flatMap { known.contains($0) || panelMetrics[$0] != nil ? $0 : nil }
+                ?? activeScreenID ?? DuoScreen.cover
+            let panel = panelMetrics[screenID] ?? metrics
+            return LiveTouchTarget(
+                pointWidth: panel.pointWidth,
+                pointHeight: panel.pointHeight
+            ) { phase, points, lifted, edge, timestamp in
+                do {
+                    try await foldable.touch(
+                        phase: phase,
+                        screenID: screenID,
+                        points: points,
+                        edge: edge.rawValue,
+                        timestamp: timestamp,
+                        liftedPoints: lifted
+                    )
+                } catch {
+                    fputs("[hid] Live touch \(phase.rawValue) failed: \(error)\n", stderr)
+                }
+            }
+        }
+        try await ensureHID()
+        let (hid, metrics) = (hid, metrics)
+        return LiveTouchTarget(
+            pointWidth: metrics.pointWidth,
+            pointHeight: metrics.pointHeight
+        ) { phase, points, lifted, edge, _ in
+            func send(_ phase: TouchPhase, _ points: [CGPoint]) async {
+                if points.count > 1 {
+                    await hid.sendMultiTouch(
+                        type: phase.hidType,
+                        x1: points[0].x, y1: points[0].y, x2: points[1].x, y2: points[1].y,
+                        screenWidth: metrics.pixelWidth, screenHeight: metrics.pixelHeight
+                    )
+                } else if let point = points.first {
+                    await hid.sendTouch(
+                        type: phase.hidType, x: point.x, y: point.y,
+                        screenWidth: metrics.pixelWidth, screenHeight: metrics.pixelHeight,
+                        edge: edge.rawValue
+                    )
+                }
+            }
+            // This path has no way to lift one finger of two: the pair lifts and
+            // the one that stays touches down again.
+            if !lifted.isEmpty {
+                await send(.end, points + lifted)
+                if phase != .end { await send(.begin, points) }
+            } else {
+                await send(phase, points)
+            }
+        }
+    }
+
+    /// Run a scripted gesture with the live finger off the glass.
+    private func withGlass<T>(_ body: () async throws -> T) async throws -> T {
+        await livePlayer?.beginScript()
+        do {
+            let result = try await body()
+            await livePlayer?.endScript()
+            return result
+        } catch {
+            await livePlayer?.endScript()
+            throw error
+        }
+    }
+
+    /// The same for a gesture sent one phase at a time: the glass is taken at its
+    /// begin and given back at its end, or when a phase fails.
+    private func withGlass(_ phase: TouchPhase, _ body: () async throws -> Void) async throws {
+        if phase == .begin, !scriptedFingerDown {
+            scriptedFingerDown = true
+            await livePlayer?.beginScript()
+        }
+        var failure: Error?
+        do { try await body() } catch { failure = error }
+        if phase == .end || failure != nil, scriptedFingerDown {
+            scriptedFingerDown = false
+            await livePlayer?.endScript()
+        }
+        if let failure { throw failure }
+    }
+
     public func touch(phase: TouchPhase, point: DevicePoint) async throws {
+        try await withGlass(phase) { try await sendScriptedTouch(phase: phase, point: point) }
+    }
+
+    private func sendScriptedTouch(phase: TouchPhase, point: DevicePoint) async throws {
         let point = await framePoints(phase, [point])[0]
         if try await foldableTouch(phase, [point]) { return }
         try await ensureHID()
@@ -564,6 +841,10 @@ public actor DeviceSession {
     }
 
     public func multiTouch(phase: TouchPhase, first: DevicePoint, second: DevicePoint) async throws {
+        try await withGlass(phase) { try await sendScriptedMultiTouch(phase: phase, first: first, second: second) }
+    }
+
+    private func sendScriptedMultiTouch(phase: TouchPhase, first: DevicePoint, second: DevicePoint) async throws {
         let points = await framePoints(phase, [first, second])
         let (first, second) = (points[0], points[1])
         if try await foldableTouch(phase, [first, second]) { return }
@@ -581,13 +862,13 @@ public actor DeviceSession {
     /// Single-IPC native paced swipe (60–120Hz stepping, crisp release velocity).
     public func swipe(start: DevicePoint, end: DevicePoint, durationMs: Int) async throws -> (dispatchMs: Int, droppedMoves: Int, pointCount: Int) {
         let scheduled = SwipePacer.planSwipe(start: start, end: end, durationMs: durationMs)
-        return try await runScheduledPath(scheduled, space: start.space)
+        return try await withGlass { try await runScheduledPath(scheduled, space: start.space) }
     }
 
     /// Bounded multi-point continuous touch path with guaranteed touch-up.
     public func touchPath(points: [TouchPathPoint], space: PointSpace, durationMs: Int?) async throws -> (dispatchMs: Int, droppedMoves: Int, pointCount: Int) {
         let scheduled = SwipePacer.schedulePath(points, durationMs: durationMs)
-        return try await runScheduledPath(scheduled, space: space)
+        return try await withGlass { try await runScheduledPath(scheduled, space: space) }
     }
 
     private func runScheduledPath(_ scheduled: [ScheduledTouchPoint], space: PointSpace) async throws -> (dispatchMs: Int, droppedMoves: Int, pointCount: Int) {
@@ -726,6 +1007,10 @@ public actor DeviceSession {
     }
 
     public func scroll(deltaX: Double, deltaY: Double, anchor: DevicePoint?, space: PointSpace = .frame) async throws {
+        try await withGlass { try await sendScroll(deltaX: deltaX, deltaY: deltaY, anchor: anchor, space: space) }
+    }
+
+    private func sendScroll(deltaX: Double, deltaY: Double, anchor: DevicePoint?, space: PointSpace) async throws {
         // A screen-space scroll is turned onto the frame first, its direction
         // included.
         var deltaX = deltaX

@@ -695,18 +695,29 @@ timeout is 5 s.
 
 Phone, web and other desktops get the stream through `appleStreamRelay.ts`: a
 single-use ticket over sync (`apple.streamTicket`, capture capped at
-`apple.remoteBitrateKbpsCap`, default 2500 kb/s), then a WebSocket carrying the
-helper's records. The ticket carries pixel and point size. A joiner gets the
-cached config and keyframe, then no deltas until a fresh keyframe.
+`apple.remoteBitrateKbpsCap`, default 8000 kb/s, returning `viewerId` and
+`liveInput: true`), then a WebSocket carrying the helper's records (`profile: "remote"`,
+HEVC when supported, downscaled to `maxLongEdge: 1600`, no periodic keyframes). The
+ticket carries pixel and point size. A joiner gets the cached config and keyframe,
+then no deltas until a fresh keyframe.
 
-A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): past
-`APPLE_STREAM_LAG_BUDGET_MS` (250 ms) it stops getting deltas and resumes at a
-keyframe. The relay samples acknowledged bytes during sustained backlogs.
-It uses this rate to lower the encoder cap through `capLiveStream` on weak
-links (floor 200 kb/s), falling back to a 40% reduction without an estimate.
-The cap can recover once the viewers have caught up. The relay sends `{t:"stats"}` about
-once a second. Non-acking viewers get every record. See the "Apple stream relay"
-row in [the performance baseline](../../perf/macos-baseline.md#brain-and-services).
+A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): soft bitrate
+steps begin above 60 ms of sustained delay, and past `APPLE_STREAM_LAG_BUDGET_MS`
+(120 ms; 250 ms briefly after a keyframe) it stops getting deltas and resumes at a
+keyframe requested on a 250 ms cooldown (400 ms lost-request retry). Clients may
+also send `{t:"keyframe"}` after a decoder flush. The relay samples acknowledged
+bytes during sustained backlogs. It uses this rate to lower the encoder cap through
+`capLiveStream` on weak links (floor 200 kb/s), falling back to a 40% reduction
+without an estimate. The cap can recover once the viewers have caught up. The relay
+sends `{t:"stats"}` about once a second. Non-acking viewers get every record. See
+the "Apple stream relay" row in
+[the performance baseline](../../perf/macos-baseline.md#brain-and-services).
+
+Controller-granted viewers (`apple.controlGrant`, 30 s renewable TTL) can also send
+live `{t:"hinge"}` and timed `{t:"touch"}` packets directly on the stream WebSocket,
+which the host forwards fire-and-forget to the helper's `hinge-live` (`HingeServo`)
+and `touch-live` (`LiveTouchPlayer`) fast paths, lifting any held finger on socket
+close or grant expiry.
 
 Over the tunnel relay the Mac's config and keyframe can arrive before the
 brain's `{t:"ready"}`; the relay buffers them (up to 4 MiB per pipe). The phone
@@ -731,20 +742,24 @@ reverse action. Only the focused side accepts input. A tap on the other side
 changes focus and ends control of the previous side. Done or folding to the
 cover dismisses the companion and keeps the original viewer mounted.
 
-- **Watching** is the default. Tap the picture to hide the controls or
-  show them again. Hold the picture to take over. The simulator and Android
-  viewers put their controls below or beside the picture, with less frequent
-  actions in More. A half-folded Duo puts controls on the free half. Hide
-  expands the picture across the whole display. Device tools include Build,
-  Relaunch, inspection, recording and a searchable log where the host allows them.
-- **Controlling** sends every touch to the simulator and defers system edge
+- **Watching** is the default. The viewer fills the stage edge-to-edge with one
+  draggable, tuckable Floating Orb (`LiveStageMenuButton` -> `LiveStageOrbMenu`)
+  holding Take over, Placement (`Beside`, `Above`, `Full`), primary device tiles,
+  Fold pose / Source rows, `More`, and an explicit `Exit viewer` action. Hold the
+  picture to take over. Device tools include Build, Relaunch, inspection,
+  recording and a searchable log where the host allows them.
+- **Controlling** sends every touch (with timed coalesced samples and edge flags)
+  to the simulator over the live stream WebSocket once `apple.controlGrant` is
+  active (falling back to `apple.input` on older hosts) and defers system edge
   gestures. It ends on background, a lost picture, another chat's claim, a
   different device, a refused gesture, or 5 minutes idle. It is not offered when
   the host lacks `apple.input`/`apple.invoke` or point size, the device is not
   the lane's own, or another chat claimed it.
-- **Fold mirroring.** An iPhone Duo controlling a Duo simulator folds it to the
-  phone's hinge angle (`mirrorFold`, `setPosture` with `follow: true`, one in
-  flight).
+- **Fold mirroring & glass pin.** An iPhone Duo controlling a Duo simulator in
+  full screen streams live hinge angles (`{t:"hinge"}` -> `HingeServo`) and
+  physical orientation directly over the stream WebSocket while pinning the raw
+  panel framebuffer 1:1 to the physical glass and keeping the window locked to
+  the simulator's guest orientation.
 - **Input** follows `useAppleDeviceInput`: a fraction of the drawn picture,
   turned back, times the helper's point metrics from the stream config. With
   `liveTouch: true` the finger streams as `apple.input` `touch` begin/move/end

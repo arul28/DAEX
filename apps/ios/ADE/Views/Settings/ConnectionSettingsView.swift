@@ -688,9 +688,35 @@ private struct SettingsPairingSheetHost: ViewModifier {
       )
       if reconnected {
         ADEHaptics.medium()
-      } else {
-        pinPreset.wrappedValue = .qr(payload)
+        return
       }
+      // If the scanned computer is already online on the signed-in DAEX account,
+      // adopt it directly (which supports Relay) instead of falling into the
+      // LAN/Tailscale-only PIN sheet.
+      if let authorization = AccountService.shared.currentPairingAuthorization {
+        let wantedDeviceId = payload.hostIdentity.deviceId
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+          .lowercased()
+        if !wantedDeviceId.isEmpty {
+          var matchingMachine = AccountService.shared.machines.first { machine in
+            machine.online
+              && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
+          }
+          if matchingMachine == nil && (directCandidates.isEmpty || AccountService.shared.machines.isEmpty) {
+            await AccountService.shared.loadMachines(debounced: true)
+            matchingMachine = AccountService.shared.machines.first { machine in
+              machine.online
+                && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
+            }
+          }
+          if let matchingMachine,
+             await syncService.pairWithAccountMachine(matchingMachine, authorization: authorization) {
+            ADEHaptics.medium()
+            return
+          }
+        }
+      }
+      pinPreset.wrappedValue = .qr(payload)
     }
   }
 }

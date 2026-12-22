@@ -143,7 +143,7 @@ export function KeyBadgesArt() {
 const BITRATE_PRESETS: { label: string; kbps: number; bars: number }[] = [
   { label: "Light", kbps: 800, bars: 1 },
   { label: "Balanced", kbps: 2500, bars: 2 },
-  { label: "Sharp", kbps: 6000, bars: 3 },
+  { label: "Sharp", kbps: 8000, bars: 3 },
   { label: "Max", kbps: 12000, bars: 4 },
 ];
 

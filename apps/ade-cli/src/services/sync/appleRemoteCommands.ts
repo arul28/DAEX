@@ -25,6 +25,11 @@ import { getSharedExpoMetroTunnelHost } from "./expoMetroTunnelHost";
  *   controllers and may drive a device nobody claimed; a desktop pairing may
  *   not. Every gesture here comes from someone looking at the screen, so it is
  *   stamped `source: "user"` and never starts an agent's auto-recording.
+ * - **A stream ticket is a viewer's, control of its socket is not.** Touch and
+ *   hinge messages may come over the video socket, past this file. The relay
+ *   takes them only while `apple.controlGrant` holds for that viewer, and that
+ *   command passes the same checks as `apple.input`: controller only, the claim,
+ *   and the lane's own device. The relay checks the last two again per message.
  * - **Status carries no secret.** The stream address and token exist only
  *   inside `apple.streamTicket`, which mints a fresh single-use pair per
  *   viewer. `apple.status` is polled into transcripts and must stay printable.
@@ -41,7 +46,12 @@ export type AppleDeviceRemoteService = {
     laneId?: string | null;
     chatSessionId?: string | null;
     bitrateKbps?: number | null;
+    profile?: "local" | "remote" | null;
+    preferredCodec?: "h264" | "hevc" | null;
+    maxLongEdge?: number | null;
   }): Promise<unknown>;
+  /** Whether the lane's shared capture runs now. Absent from runtimes that predate it. */
+  getStreamStatus?(args: { laneId?: string | null }): { running: boolean };
   stopStream(args: { laneId?: string | null }): Promise<unknown>;
   tap(args: {
     deviceUdid?: string | null;
@@ -134,10 +144,16 @@ export type AppleStreamTicketIssuer = {
   issue(args: {
     laneId: string;
     codec?: string | null;
+    preferredCodec?: "h264" | "hevc" | null;
+    maxLongEdge?: number | null;
     width?: number | null;
     height?: number | null;
     pointWidth?: number | null;
     pointHeight?: number | null;
+    /** The asking device, as the host knows it. Never from the payload. */
+    peerId?: string | null;
+    /** The encoder this ticket's own `startStream` brought up. */
+    startedProfile?: "local" | "remote" | null;
   }): {
     url: string | null;
     path: string;
@@ -148,8 +164,19 @@ export type AppleStreamTicketIssuer = {
     height: number | null;
     pointWidth: number | null;
     pointHeight: number | null;
+    viewerId?: string;
     expiresAt: string;
   };
+  /** Live input on the stream socket. Absent from relays that predate it. */
+  liveInputAvailable?(): boolean;
+  grantControl?(args: {
+    viewerId: string;
+    laneId: string;
+    deviceUdid: string;
+    chatSessionId?: string | null;
+    peerId?: string | null;
+  }): { ok: true; expiresInMs: number };
+  revokeControl?(args: { viewerId: string; laneId: string; peerId?: string | null }): { ok: true; expiresInMs: number };
 };
 
 export const APPLE_OWNED_BY_OTHER_SESSION_CODE = "APPLE_OWNED_BY_OTHER_SESSION" as const;
@@ -196,6 +223,7 @@ export type AppleStatusPayload = {
   device: {
     udid: string;
     name: string;
+    modelName?: string | null;
     family: "iphone" | "ipad" | "watch";
     runtime: string | null;
     origin: AppleLaneDeviceOrigin | null;
@@ -286,6 +314,16 @@ function requireFiniteNumber(value: unknown, field: string): number {
   return parsed;
 }
 
+/** Turn a CoreSimulator deviceTypeIdentifier (`...SimDeviceType.iPhone-Duo`) into a concise label (`iPhone Duo`). */
+function appleModelNameFromDeviceType(deviceType: string | null): string | null {
+  if (!deviceType) return null;
+  const tail = deviceType.includes("SimDeviceType.")
+    ? deviceType.slice(deviceType.lastIndexOf("SimDeviceType.") + "SimDeviceType.".length)
+    : deviceType;
+  const cleaned = tail.replace(/-/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned || null;
+}
+
 /** iPad/Watch are named in the device type; everything else reads as iPhone. */
 export function appleDeviceFamily(name: string | null): "iphone" | "ipad" | "watch" {
   const lower = (name ?? "").toLowerCase();
@@ -319,6 +357,9 @@ export function buildAppleStatusPayload(
     ?? asString(activeSession?.deviceUdid)
     ?? asString(deviceSession?.deviceUdid);
   const name = asString(activeDevice?.name) ?? asString(laneDevice?.name);
+  const modelName = appleModelNameFromDeviceType(
+    asString(activeDevice?.deviceTypeIdentifier) ?? asString(laneDevice?.deviceType),
+  );
   const origin = asString(laneDevice?.origin);
   // A chat can hold the device through either an app session or a bare device
   // session (`open-device`); an owner that only read `activeSession` reported a
@@ -334,7 +375,8 @@ export function buildAppleStatusPayload(
       ? {
         udid,
         name: name ?? udid,
-        family: appleDeviceFamily(asString(laneDevice?.family) ?? name),
+        ...(modelName ? { modelName } : {}),
+        family: appleDeviceFamily(asString(laneDevice?.family) ?? modelName ?? name),
         runtime: asString(activeDevice?.runtime) ?? asString(laneDevice?.runtime),
         origin: isAppleLaneDeviceOrigin(origin) ? origin : null,
         state: asString(activeDevice?.state),
@@ -472,7 +514,13 @@ const APPLE_UNGUARDED_METHODS: ReadonlySet<string> = new Set([
   "getPreviewCapability",
 ]);
 
-export type AppleRemoteCommandHandler = (payload: Record<string, unknown>) => Promise<unknown>;
+/** What the host knows about the asker, which a payload could only claim. */
+export type AppleRemoteCommandContext = { peerId?: string | null };
+
+export type AppleRemoteCommandHandler = (
+  payload: Record<string, unknown>,
+  context?: AppleRemoteCommandContext,
+) => Promise<unknown>;
 
 export type AppleRemoteCommandEntry = {
   action: SyncRemoteCommandAction;
@@ -593,7 +641,7 @@ export function createAppleRemoteCommandHandlers(deps: {
     {
       action: "apple.streamTicket" as SyncRemoteCommandAction,
       policy: { viewerAllowed: true },
-      handler: async (payload) => {
+      handler: async (payload, context) => {
         const laneId = laneOf(payload, "apple.streamTicket");
         if (!streamRelay) {
           throw new Error("The Apple device stream relay is not available in this runtime.");
@@ -605,25 +653,85 @@ export function createAppleRemoteCommandHandlers(deps: {
         // watching never powers the Mac's simulator on. A device that is off
         // rejects with `APPLE_DEVICE_OFF`, which the viewer shows as
         // "{name} is off on your Mac."
+        const rawCodec = asString(payload.preferredCodec)?.toLowerCase() ?? null;
+        const preferredCodec: "h264" | "hevc" | null = rawCodec === "hevc"
+          ? "hevc"
+          : rawCodec === "h264"
+            ? "h264"
+            : null;
+        const rawLongEdge = asNumber(payload.maxLongEdge);
+        const maxLongEdge = rawLongEdge != null && rawLongEdge >= 320 && rawLongEdge <= 4096
+          ? Math.round(rawLongEdge)
+          : null;
+        // Unknown reads as running: the relay then never stops a capture that
+        // somebody else may have started.
+        const wasRunning = service.getStreamStatus?.({ laneId }).running ?? true;
         const started = await service.startStream({
           laneId,
           chatSessionId: asString(payload.chatSessionId),
           bitrateKbps: deps.remoteBitrateKbpsCap?.() ?? null,
+          profile: "remote",
+          ...(preferredCodec ? { preferredCodec } : {}),
+          ...(maxLongEdge != null ? { maxLongEdge } : {}),
         });
         const transport = isRecord(started) && isRecord(started.transport) ? started.transport : {};
+        const startedProfile = isRecord(started) && started.profile === "remote"
+          ? "remote"
+          : wasRunning ? null : "local";
         const ticket = streamRelay.issue({
           laneId,
           codec: asString(transport.codec),
+          ...(preferredCodec ? { preferredCodec } : {}),
+          ...(maxLongEdge != null ? { maxLongEdge } : {}),
           width: asNumber(transport.width),
           height: asNumber(transport.height),
           // Points per pixel is what turns a touch on the picture into a tap.
           pointWidth: asNumber(transport.pointWidth),
           pointHeight: asNumber(transport.pointHeight),
+          peerId: context?.peerId ?? null,
+          startedProfile,
         });
         // Says the viewer may send a live finger (`apple.input` kind `touch`)
         // rather than a tap or a drag replayed once the finger lifts.
         markFeatureFound("simulator-on-phone");
-        return { ...ticket, liveTouch: typeof service.touch === "function", multiTouch: typeof service.touch === "function" };
+        return {
+          ...ticket,
+          liveTouch: typeof service.touch === "function",
+          multiTouch: typeof service.touch === "function",
+          // Says the socket can take touch and hinge messages, not that this
+          // viewer may send them: that needs `apple.controlGrant`.
+          liveInput: Boolean(ticket.viewerId && streamRelay.grantControl && streamRelay.liveInputAvailable?.()),
+        };
+      },
+    },
+    {
+      // Lets one viewer's stream socket carry live input for a short time. The
+      // policy and the two checks are `apple.input`'s own, because the grant
+      // stands in for it. Never queued: a grant replayed later would open
+      // control nobody asks for any more.
+      action: "apple.controlGrant" as SyncRemoteCommandAction,
+      policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+      handler: async (payload, context) => {
+        const viewerId = requireString(payload.viewerId, "apple.controlGrant requires a viewerId.");
+        const peerId = context?.peerId ?? null;
+        if (!streamRelay?.grantControl || !streamRelay.revokeControl) {
+          throw new Error("Live input is not available in this runtime.");
+        }
+        // Giving control back is always allowed, also when another chat has
+        // claimed the device since.
+        if (payload.revoke === true) {
+          return streamRelay.revokeControl({ viewerId, laneId: laneOf(payload, "apple.controlGrant"), peerId });
+        }
+        const { laneId, chatSessionId } = guarded(payload, "apple.controlGrant");
+        const deviceUdid = laneDeviceFor(laneId);
+        const wanted = asString(payload.deviceUdid);
+        if (wanted && wanted !== deviceUdid) {
+          throw Object.assign(
+            new Error(`${APPLE_NO_LANE_DEVICE_CODE}: that simulator is not this lane's own, so it cannot be controlled from here.`),
+            { code: APPLE_NO_LANE_DEVICE_CODE },
+          );
+        }
+        return streamRelay.grantControl({ viewerId, laneId, deviceUdid, chatSessionId, peerId });
       },
     },
     {
@@ -850,6 +958,7 @@ export const APPLE_REMOTE_COMMAND_ACTIONS = [
   "apple.previewLink",
   "apple.sendPreviewToPhone",
   "apple.streamTicket",
+  "apple.controlGrant",
   "apple.input",
   "apple.invoke",
   "apple.deviceList",

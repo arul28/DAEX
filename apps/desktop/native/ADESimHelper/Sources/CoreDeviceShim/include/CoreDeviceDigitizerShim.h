@@ -9,3 +9,11 @@ bool SSCoreDeviceDigitizerAvailable(void);
 bool SSCoreDeviceSendTouches(void *capability, uint32_t serviceID,
                              const struct SSCoreDeviceTouch *contacts,
                              uint8_t count, bool touching, uint32_t edge);
+// ADE patch: the same report with the time the finger was really there
+// (mach_absolute_time ticks; 0 means now) and which contacts are down (bit i is
+// contacts[i]). UIKit reads fling velocity from the reports' times, so a live
+// finger's samples must carry their own rather than the moment they were sent.
+bool SSCoreDeviceSendTouchesAt(void *capability, uint32_t serviceID,
+                               const struct SSCoreDeviceTouch *contacts,
+                               uint8_t count, uint8_t touchingMask, uint32_t edge,
+                               uint64_t timestamp);

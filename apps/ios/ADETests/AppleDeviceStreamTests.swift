@@ -822,6 +822,104 @@ final class AppleDeviceStreamTests: XCTestCase {
     XCTAssertNil(AppleDeviceTouchMapping.pointMetrics(configPixels: pixels, ticketPixels: pixels, ticketPoints: nil))
   }
 
+  // MARK: - In-band frame metadata, HEVC & intent-based Duo mirroring
+
+  func testParsesInBandFrameMetadataWithoutBreakingLegacyRecords() throws {
+    var parser = AppleStreamRecordParser()
+    let payload = Data([0, 0, 0, 1, 0x65, 0x88])
+    var framed = Data()
+    var magic = AppleStreamRecordParser.magic.bigEndian
+    withUnsafeBytes(of: &magic) { framed.append(contentsOf: $0) }
+    framed.append(AppleStreamRecordParser.typeAccessUnit)
+    framed.append(AppleStreamRecordParser.flagKeyframe | AppleStreamRecordParser.flagHasFrameMeta)
+    framed.append(1) // 90° clockwise
+    framed.append(3) // Duo inner screen
+    var len = UInt32(payload.count).bigEndian
+    withUnsafeBytes(of: &len) { framed.append(contentsOf: $0) }
+    framed.append(payload)
+
+    let records = try parser.push(framed)
+    XCTAssertEqual(records, [.accessUnit(keyframe: true, bytes: payload, rotation: .clockwise, screenID: 3)])
+  }
+
+  func testDetectsHEVCCodecAndExtractsParameterSetsFromAnnexB() throws {
+    XCTAssertEqual(LiveVideoCodec.detect(fromConfigCodec: "hvc1.1.6.L120.90"), .hevc)
+    XCTAssertEqual(LiveVideoCodec.detect(fromConfigCodec: "hev1.1.6.L93.B0"), .hevc)
+    XCTAssertEqual(LiveVideoCodec.detect(fromConfigCodec: "avc1.640032"), .h264)
+
+    // Minimal HEVC Annex-B access unit: VPS (32 -> 0x40), SPS (33 -> 0x42), PPS (34 -> 0x44), IDR (19 -> 0x26).
+    let vps: [UInt8] = [0x40, 0x01, 0xAA]
+    let sps: [UInt8] = [0x42, 0x01, 0xBB, 0xCC]
+    let pps: [UInt8] = [0x44, 0x01, 0xDD]
+    let idr: [UInt8] = [0x26, 0x01, 0x11, 0x22, 0x33]
+    let start: [UInt8] = [0, 0, 0, 1]
+    let annexB = Data(start + vps + start + sps + start + pps + start + idr)
+    let units = H264AnnexB.nalUnits(in: annexB)
+    let sets = try XCTUnwrap(H264AnnexB.hevcParameterSets(in: units))
+    XCTAssertEqual(sets.vps, vps)
+    XCTAssertEqual(sets.sps, sps)
+    XCTAssertEqual(sets.pps, pps)
+
+    let hvcc = H264AnnexB.hvccAccessUnit(from: units)
+    XCTAssertEqual([UInt8](hvcc), [0, 0, 0, UInt8(idr.count)] + idr)
+  }
+
+  func testDuoMirroringAvoidsAccidentalTentAndSnapsOpenDeadband() {
+    // Inner display >= 160° snaps cleanly to flat 180° (no 5° jitter spam).
+    let flat = AppleFoldTarget.mirroring(
+      isInnerDisplay: true,
+      physicalOrientation: .portrait,
+      hingeAngle: 165,
+      phoneFolds: true
+    )
+    XCTAssertEqual(flat, AppleFoldTarget(pose: nil, angle: 180, askedOrientation: "portrait", expectedScreen: "inner"))
+    XCTAssertEqual(flat?.isPartialOrTent, false)
+
+    // Cover screen held sideways or closing through 30° stays closed (NEVER Tent!).
+    let sidewaysClosed = AppleFoldTarget.mirroring(
+      isInnerDisplay: false,
+      physicalOrientation: .landscapeRight,
+      hingeAngle: 30,
+      phoneFolds: true
+    )
+    XCTAssertEqual(sidewaysClosed, AppleFoldTarget(pose: nil, angle: 0, askedOrientation: "landscape-right", expectedScreen: "cover"))
+    XCTAssertEqual(sidewaysClosed?.isPartialOrTent, false)
+
+    // Genuine Tent (cover screen propped at 80°) still triggers Tent and is debounced.
+    let tent = AppleFoldTarget.mirroring(
+      isInnerDisplay: false,
+      physicalOrientation: .landscapeLeft,
+      hingeAngle: 80,
+      phoneFolds: true
+    )
+    XCTAssertEqual(tent, AppleFoldTarget(pose: "tent", angle: nil, askedOrientation: nil, expectedScreen: "cover"))
+    XCTAssertEqual(tent?.isPartialOrTent, true)
+  }
+
+  func testDeviceDisplayNamePrefersModelNameAndNeverLeaksLaneTitle() {
+    let laneNamed = AppleDeviceStatus(
+      device: AppleDeviceStatusDevice(
+        udid: "U1",
+        name: "DAEX · App Audit and Release Prep",
+        modelName: "iPhone Duo",
+        family: "iphone"
+      )
+    )
+    XCTAssertEqual(appleDeviceDisplayName(laneNamed, folds: true), "iPhone Duo")
+
+    // Older host with no `modelName`: still never leaks the lane title.
+    let legacyLaneNamed = AppleDeviceStatus(
+      device: AppleDeviceStatusDevice(
+        udid: "U2",
+        name: "DAEX · App Audit and Release Prep",
+        modelName: nil,
+        family: "iphone"
+      )
+    )
+    XCTAssertEqual(appleDeviceDisplayName(legacyLaneNamed, folds: true), "iPhone Duo")
+    XCTAssertEqual(appleDeviceDisplayName(legacyLaneNamed, folds: false), "iPhone")
+  }
+
   // MARK: - Helpers
 
   private static func descriptor(_ action: String) -> [String: Any] {

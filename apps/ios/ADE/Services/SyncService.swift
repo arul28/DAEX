@@ -13600,7 +13600,10 @@ final class SyncService: ObservableObject {
       connectionState = .error
       setDomainStatus(SyncDomain.allCases, phase: .failed, error: friendlyMessage)
       ProductAnalytics.shared.capturePairingOutcome(lastPairingFailure?.analyticsOutcome ?? .failed)
-      if !syncConnectFailureIsUnreachableMachine(error) {
+      if !syncConnectFailureIsUnreachableMachine(error)
+        && !syncConnectFailureIsExplainedRefusal(error)
+        && !(error is SyncRelayAuthorizationRequirement)
+      {
         CrashReporting.capture(error, context: ["area": "pairing", "step": "relay_connect"])
       }
       ProductAnalytics.shared.captureError(.pairing)

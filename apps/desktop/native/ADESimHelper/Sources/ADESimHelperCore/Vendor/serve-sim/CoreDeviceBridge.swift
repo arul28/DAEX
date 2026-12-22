@@ -41,6 +41,9 @@ actor CoreDeviceBridge {
     private let deviceStateConsumer: DeviceStateConsumer?
     let hingeClock: @Sendable () -> Double
     private let reconnectDelay: Duration
+    /// Serial queue for synchronous C HID control / barrier calls so they never
+    /// starve `CoreDeviceBridge` actor lookups (`remoteDevice`, `displayInfo`).
+    private let hidSendQueue = DispatchQueue(label: "ade.coredevice.hid-send", qos: .userInteractive)
 
     init(deviceStateConsumer: DeviceStateConsumer? = nil,
          hingeClock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
@@ -275,12 +278,12 @@ actor CoreDeviceBridge {
         return capability
     }
 
-    func setHingeAngle(udid: String, angle: Double) async -> Bool {
+    func setHingeAngle(udid: String, angle: Double, barrier: Bool = true) async -> Bool {
         guard angle.isFinite, (0...180).contains(angle) else { return false }
         guard let rawData = SSCoreDeviceHingeData(angle) else { return false }
         let data = Unmanaged<NSData>.fromOpaque(rawData).takeRetainedValue() as Data
         let generation = hingeResetGenerations[udid, default: 0]
-        let sent = await sendControl(udid: udid, data: data) { sentAt in
+        let sent = await sendControl(udid: udid, data: data, barrier: barrier) { sentAt in
             self.recordHingeControl(udid: udid, angle: angle, sentAt: sentAt, generation: generation)
         }
         guard hingeResetGenerations[udid, default: 0] == generation else { return false }
@@ -354,12 +357,12 @@ actor CoreDeviceBridge {
         }
     }
 
-    func setPhysicalOrientation(udid: String, value: String) async -> Bool {
+    func setPhysicalOrientation(udid: String, value: String, barrier: Bool = false) async -> Bool {
         guard ["portrait", "pud", "landscape-left", "landscape-right", "faceup", "facedown"].contains(value) else { return false }
         guard let rawData = value.withCString({ SSCoreDeviceOrientationData($0) }) else { return false }
         let data = Unmanaged<NSData>.fromOpaque(rawData).takeRetainedValue() as Data
         let generation = hingeResetGenerations[udid, default: 0]
-        let sent = await sendControl(udid: udid, data: data) { sentAt in
+        let sent = await sendControl(udid: udid, data: data, barrier: barrier) { sentAt in
             self.recordHingeControl(udid: udid, orientation: value, sentAt: sentAt, generation: generation)
         }
         guard hingeResetGenerations[udid, default: 0] == generation else { return false }
@@ -374,17 +377,25 @@ actor CoreDeviceBridge {
         return await setPhysicalOrientation(udid: udid, value: value)
     }
 
-    private func sendControl(udid: String, data: Data, onSent: (Double) -> Void) async -> Bool {
+    private func sendControl(udid: String, data: Data, barrier: Bool = true, onSent: (Double) -> Void) async -> Bool {
         do {
             let capability = try await capability(
                 udid: udid,
                 metadataSymbol: "$s10CoreDevice26VendorDefinedHIDCapabilityVN",
                 witnessSymbol: "$s10CoreDevice26VendorDefinedHIDCapabilityVAA0B10CapabilityAAWP"
             )
-            let words = unsafeBitCast(data, to: (UInt64, UInt64).self)
             let sentAt = hingeClock()
-            let sent = withExtendedLifetime(data) {
-                SSCoreDeviceSendControl(capability.storage, words.0, words.1)
+            let queue = hidSendQueue
+            let sent: Bool = await withCheckedContinuation { continuation in
+                queue.async {
+                    let words = unsafeBitCast(data, to: (UInt64, UInt64).self)
+                    let ok = withExtendedLifetime(data) {
+                        withExtendedLifetime(capability) {
+                            SSCoreDeviceSendControlWithBarrier(capability.storage, words.0, words.1, barrier)
+                        }
+                    }
+                    continuation.resume(returning: ok)
+                }
             }
             if sent { onSent(sentAt) }
             if !sent { capabilities.removeValue(forKey: "\(udid):$s10CoreDevice26VendorDefinedHIDCapabilityVN") }
@@ -479,7 +490,7 @@ class CoreDeviceRemoteDevice {
     final func displayInfo(_ result: UnsafeMutableRawPointer) async throws
 }
 
-final class CoreDeviceCapabilityObject {
+final class CoreDeviceCapabilityObject: @unchecked Sendable {
     let storage = UnsafeMutableRawPointer.allocate(byteCount: MemoryLayout<any CoreDeviceOpaqueCapability>.size, alignment: MemoryLayout<any CoreDeviceOpaqueCapability>.alignment)
     var initialized = false
 

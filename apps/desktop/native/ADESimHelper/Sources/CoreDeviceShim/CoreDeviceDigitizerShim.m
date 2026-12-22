@@ -84,6 +84,13 @@ bool SSCoreDeviceDigitizerAvailable(void) {
 bool SSCoreDeviceSendTouches(void *capability, uint32_t serviceID,
                              const struct SSCoreDeviceTouch *contacts,
                              uint8_t count, bool touching, uint32_t edge) {
+    return SSCoreDeviceSendTouchesAt(capability, serviceID, contacts, count, touching ? 0xFF : 0, edge, 0);
+}
+
+bool SSCoreDeviceSendTouchesAt(void *capability, uint32_t serviceID,
+                               const struct SSCoreDeviceTouch *contacts,
+                               uint8_t count, uint8_t touchingMask, uint32_t edge,
+                               uint64_t timestamp) {
     if (!capability || !contacts || count < 1 || count > 2 || edge > 4 ||
         !SSCoreDeviceDigitizerAvailable()) return false;
     for (uint8_t i = 0; i < count; i++) {
@@ -99,6 +106,7 @@ bool SSCoreDeviceSendTouches(void *capability, uint32_t serviceID,
     initReport(&report, reportMetadata, descriptorWitness, reportWitness);
     setCount(count, &report);
     for (uint8_t i = 0; i < count; i++) {
+        bool touching = (touchingMask >> i) & 1;
         struct DataWords contact = initContact();
         setIndex(i + 1, &contact);
         setX(fmin(1, fmax(0, contacts[i].x)), &contact);
@@ -116,7 +124,7 @@ bool SSCoreDeviceSendTouches(void *capability, uint32_t serviceID,
             setSwipe[edge](true, i, &report);
         }
     }
-    setTime(mach_absolute_time(), false, &report);
+    setTime(timestamp ? timestamp : mach_absolute_time(), false, &report);
     // HIDServiceID is resilient: pass its address, not its integer value.
     uint64_t service = serviceID;
     void *errorFlag = NULL;

@@ -2,6 +2,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import OSLog
+import UIKit
 
 private let appleViewerLog = Logger(subsystem: "com.ade.ios", category: "apple-stream")
 
@@ -12,6 +13,16 @@ struct AppleViewerSpeed: Equatable {
   var rttMs: Double?
   var tapToFrameMs: Double?
   var skipped: Int?
+}
+
+/// How this viewer's touches and folds reach the simulator.
+enum AppleLiveInput {
+  /// As sync commands: an older host, or one that refused.
+  case unavailable
+  /// The host was asked and has not answered. Touches are commands until then.
+  case asking
+  /// On the video socket.
+  case active
 }
 
 // MARK: - Model
@@ -27,8 +38,17 @@ final class AppleDeviceViewerModel: ObservableObject {
     didSet {
       guard mode != oldValue, let syncService else { return }
       agentHold.set(mode == .controlling, chatSessionId: chatSessionId, noun: "simulator", using: syncService)
+      if mode == .controlling { startLease() } else { endLease() }
     }
   }
+  /// Whether touches and the hinge go out on the video socket. An older host
+  /// does not take them there and gets commands, as before.
+  @Published private(set) var liveInput: AppleLiveInput = .unavailable {
+    didSet { followPhone() }
+  }
+  private var leaseTask: Task<Void, Never>?
+  /// Whose lease `leaseTask` asks for. The host names each socket anew.
+  private var leaseViewerId: String?
   private let agentHold = DeviceAgentHold()
   /// A sentence the view flashes once (control ended, a gesture refused).
   @Published private(set) var notice: String?
@@ -44,14 +64,14 @@ final class AppleDeviceViewerModel: ObservableObject {
   @Published private(set) var starting = false
 
   /// The socket, decoder, health clock, speed and redials, shared with the
-  /// emulator's model. The config record's size is the helper's metrics in
-  /// pixels.
-  private let stream = AppleStreamSession(
+  /// emulator's model. Replaced seamlessly on warm re-entry for the same lane.
+  private var stream = AppleStreamSession(
     log: appleViewerLog,
     undecodableMessage: "This Mac is sending video this phone can't decode.",
     watchesFrameStalls: true,
     logsTapToFrame: true
   )
+  private var adoptedWarmStream = false
   private weak var syncService: SyncService?
   private var laneId: String = ""
   private var chatSessionId: String?
@@ -62,9 +82,36 @@ final class AppleDeviceViewerModel: ObservableObject {
   }
   /// When the person last touched the picture while controlling.
   private var lastControlActivity = Date()
-  private lazy var liveTouch = AppleLiveTouchSender { [weak self] phase, point, second in
+  /// A few moves at once: the host takes input in arrival order, and one that
+  /// waited for each answer moved the finger once per round trip.
+  private lazy var liveTouch = AppleLiveTouchSender(movesInFlight: 4) { [weak self] phase, point, second in
     await self?.sendNow(.touch(phase: phase, at: point, second: second))
   }
+  private lazy var liveGesture = AppleLiveGestureSender { [weak self] gestureId, phase, screenId, samples in
+    self?.stream.socket.sendLiveTouch(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples)
+  }
+  /// The gesture under the finger went out on the socket. It ends the way it
+  /// began, whatever happens to the lease meanwhile.
+  private var gestureIsLive = false
+  /// The phone's own fold. Not published: it changes with every sensor reading
+  /// and nothing on screen draws it.
+  private var phoneHold = ApplePhoneHold()
+  private var mirrorsPhone = false
+  /// `phoneHold.angle` came from the sensor since the phone began to lead.
+  private var readHinge = false
+  private lazy var hingeMirror = AppleLiveHingeMirror(output: .init(
+    send: { [weak self] angle, panel, orientation, pose in
+      self?.stream.socket.sendLiveHinge(angle: angle, panel: panel, orientation: orientation, pose: pose)
+    },
+    commit: { [weak self] target in
+      // The last commanded fold is not where the simulator is any more: the
+      // socket moved it since.
+      self?.lastFold = nil
+      self?.mirrorFold(target)
+    },
+    shownPanel: { [weak self] in self?.activeScreenName },
+    moved: { [weak self] in self?.noteControlActivity() }
+  ))
   /// Fold mirroring: one fold in flight, the newest target waiting behind it.
   private lazy var folds = LatestOnlySender<AppleFoldTarget> { [weak self] target in
     await self?.sendFold(target) ?? false
@@ -80,8 +127,14 @@ final class AppleDeviceViewerModel: ObservableObject {
   var decoder: AppleStreamDecoder { stream.decoder }
 
   init() {
+    bindStreamCallbacks()
+  }
+
+  private func bindStreamCallbacks() {
     stream.onWillChange = { [weak self] in self?.objectWillChange.send() }
     stream.dial = { [weak self] in await self?.connect() }
+    // The host knows this socket by a new id, which holds no lease yet.
+    stream.onSocketOpen = { [weak self] in self?.startLease() }
   }
 
   #if DEBUG
@@ -105,9 +158,17 @@ final class AppleDeviceViewerModel: ObservableObject {
     self.syncService = syncService
     self.laneId = laneId
     self.chatSessionId = chatSessionId
-    if self.status == nil { self.status = status }
+    if let warm = AppleWarmStreamCache.shared.take(laneId: laneId) {
+      stream = warm.stream
+      adoptedWarmStream = true
+      bindStreamCallbacks()
+      if let cachedStatus = warm.status { self.status = cachedStatus }
+      if let cachedPosture = warm.posture { self.posture = cachedPosture }
+    } else if self.status == nil {
+      self.status = status
+    }
     machineName = syncService.laneMachineName(laneId: laneId)
-    if let size = Self.initialPixelSize(status: status, ticket: nil) {
+    if !adoptedWarmStream, let size = Self.initialPixelSize(status: status, ticket: nil) {
       stream.contentPixelSize = size
     }
     stream.socket.onPosture = { [weak self] posture in
@@ -116,21 +177,33 @@ final class AppleDeviceViewerModel: ObservableObject {
     }
     stream.socket.onError = { [weak self] failure in
       guard let self else { return }
-      self.endControl()
       // The simulator powered off mid-stream: show the clean Start state.
       if appleMessageIsDeviceOff(failure.message) {
+        self.endControl()
         self.deviceOff = true
         self.stream.health.reset()
         return
       }
-      // A transient drop is redialed quietly a few times first. A refusal, or
-      // a drop once the budget is spent, offers Reconnect with its reason.
-      if self.stream.scheduleAutoRetry(transient: failure.transient) { return }
+      self.suspendLease()
+      // A transient drop while streaming keeps the last picture and Control mode
+      // alive through the soft recovery grace window instead of kicking the user out.
+      if self.stream.scheduleAutoRetry(transient: failure.transient, keepPicture: self.stream.health.sawFrame) {
+        return
+      }
+      self.endControl()
       self.stream.health.fail(appleSanitizedErrorMessage(failure.message))
     }
   }
 
   func start() async {
+    if adoptedWarmStream {
+      adoptedWarmStream = false
+      if stream.health.phase == .streaming {
+        objectWillChange.send()
+        Task { await refreshStatus() }
+        return
+      }
+    }
     guard !stream.started else { return }
     stream.started = true
     if status == nil { await refreshStatus() }
@@ -174,21 +247,48 @@ final class AppleDeviceViewerModel: ObservableObject {
     }
   }
 
-  func stop() {
+  func stop(allowWarmPark: Bool = false) {
     mode = .watching
+    folds.cancel()
+    if allowWarmPark, !laneId.isEmpty, !deviceOff, stream.health.phase == .streaming {
+      // Detach callbacks bound to this dying model and keep the live stream warm
+      // for 15 seconds so reopening from chat shows the picture in 0 ms.
+      stream.onWillChange = nil
+      stream.dial = nil
+      stream.onSocketOpen = nil
+      stream.socket.onPosture = nil
+      stream.socket.onError = nil
+      AppleWarmStreamCache.shared.park(
+        laneId: laneId,
+        stream: stream,
+        status: status,
+        posture: posture
+      )
+      return
+    }
     stream.stop()
     posture = nil
-    folds.cancel()
   }
 
-  /// How far the picture turns to read upright before the person's own turn:
-  /// a Duo's live panel as the guest says it sits, nothing for other devices.
+  /// How far the picture turns to read upright: prefers per-frame in-band
+  /// rotation stamped inside header byte 6 by newer helpers, falling back to
+  /// out-of-band `{t:"posture"}` notes for older hosts.
   var guestRotation: AppleDisplayRotation {
-    AppleDisplayRotation.guestTurn(displayOrientation: posture?.displayOrientation, framePixels: contentPixelSize)
+    if let inBand = stream.frameRotation { return inBand }
+    return AppleDisplayRotation.guestTurn(displayOrientation: posture?.displayOrientation, framePixels: contentPixelSize)
+  }
+
+  /// Live panel name (`"cover"` or `"inner"`), preferring in-band header byte 7.
+  var activeScreenName: String? {
+    switch stream.frameScreenID {
+    case 1: return "cover"
+    case 3: return "inner"
+    default: return posture?.screen
+    }
   }
 
   /// The simulator folds (it is a Duo whose stream says so).
-  var deviceFolds: Bool { posture != nil }
+  var deviceFolds: Bool { posture != nil || stream.frameScreenID == 1 || stream.frameScreenID == 3 }
 
   /// The Reconnect action: the person asked, so the automatic budget refills.
   func reconnect() async {
@@ -211,10 +311,11 @@ final class AppleDeviceViewerModel: ObservableObject {
 
   func tick() {
     let now = Date()
-    // A socket that opened and never drew a frame is the relay race's other
-    // face. Redial it quietly, unless the Mac has said why its capture failed.
+    // A socket that opened without a first frame, OR a live stream that went
+    // quiet past the watchdog: redial quietly keeping the last frame visible,
+    // unless the Mac already reported a capture error.
     if stream.tickHealth(now: now), (status?.stream?.lastError ?? "").isEmpty {
-      _ = stream.scheduleAutoRetry(transient: true)
+      _ = stream.scheduleAutoRetry(transient: true, keepPicture: stream.health.sawFrame)
     }
     if mode == .controlling,
        let notice = stream.controlEndNotice(now: now, lastControlActivity: lastControlActivity, idleTimeout: Self.controlIdleTimeout) {
@@ -327,6 +428,104 @@ final class AppleDeviceViewerModel: ObservableObject {
     lastControlActivity = Date()
   }
 
+  // MARK: Live input
+
+  /// Asks the host to take this viewer's touches and folds on the video
+  /// socket, and asks again every `leaseRenewal` while the person controls.
+  private func startLease() {
+    leaseTask?.cancel()
+    leaseTask = nil
+    guard mode == .controlling, let syncService, let ticket = stream.ticket,
+          ticket.liveInput == true, let viewerId = ticket.viewerId, !viewerId.isEmpty
+    else {
+      dropLiveInput(to: .unavailable)
+      return
+    }
+    if leaseViewerId != viewerId || liveInput != .active { dropLiveInput(to: .asking) }
+    leaseViewerId = viewerId
+    leaseTask = Task { [weak self] in
+      let clock = ContinuousClock()
+      var ends: ContinuousClock.Instant?
+      while !Task.isCancelled {
+        // Counted from before the question, so the phone's idea of the end is
+        // never later than the host's.
+        let asked = clock.now
+        let granted = await self?.askLease(viewerId, using: syncService) ?? false
+        guard !Task.isCancelled, let self else { return }
+        if granted {
+          ends = asked + Self.leaseLength
+          if liveInput != .active { liveInput = .active }
+        } else if ends.map({ clock.now + Self.leaseRetry >= $0 }) ?? true {
+          ends = nil
+          dropLiveInput(to: .unavailable)
+        }
+        try? await Task.sleep(for: granted || ends == nil ? Self.leaseRenewal : Self.leaseRetry)
+      }
+    }
+  }
+
+  /// The socket is gone, and the lease with it. The next one asks again.
+  private func suspendLease() {
+    leaseTask?.cancel()
+    leaseTask = nil
+    if liveInput == .active { dropLiveInput(to: .asking) }
+  }
+
+  /// Gives the lease back: the host lifts a finger that is still down.
+  private func endLease() {
+    leaseTask?.cancel()
+    leaseTask = nil
+    dropLiveInput(to: .unavailable)
+    guard let viewerId = leaseViewerId, let syncService else { return }
+    leaseViewerId = nil
+    Task { _ = await askLease(viewerId, revoke: true, using: syncService) }
+  }
+
+  private func askLease(_ viewerId: String, revoke: Bool = false, using syncService: SyncService) async -> Bool {
+    await syncService.grantAppleControl(
+      laneId: laneId,
+      viewerId: viewerId,
+      deviceUdid: status?.device?.udid,
+      chatSessionId: inputChatSessionId,
+      revoke: revoke
+    )
+  }
+
+  private func dropLiveInput(to next: AppleLiveInput) {
+    liveGesture.cancel()
+    // Also stops the hinge.
+    if liveInput != next { liveInput = next }
+  }
+
+  /// The host forgets a lease after `leaseLength`. Two renewals fit in it.
+  private static let leaseLength: Duration = .seconds(30)
+  private static let leaseRenewal: Duration = .seconds(15)
+  private static let leaseRetry: Duration = .seconds(3)
+
+  /// The phone's hinge at the sensor's own rate. Publishes nothing.
+  func phoneHinge(_ angle: Double?) {
+    readHinge = true
+    phoneHold.angle = angle
+    hingeMirror.update(phoneHold)
+  }
+
+  /// Which display of the phone is on and how it is held, and whether the
+  /// simulator follows it live. The sensor reports changes only, so
+  /// `roundedAngle` stands in for the hinge until its first reading.
+  func phoneHeld(inner: Bool, orientation: String?, roundedAngle: Double?, mirrors: Bool) {
+    if !mirrors { readHinge = false }
+    if !readHinge { phoneHold.angle = roundedAngle }
+    phoneHold.inner = inner
+    phoneHold.orientation = orientation
+    mirrorsPhone = mirrors
+    hingeMirror.update(phoneHold)
+    followPhone()
+  }
+
+  private func followPhone() {
+    if mirrorsPhone, liveInput == .active { hingeMirror.start() } else { hingeMirror.stop() }
+  }
+
   func beginControl() {
     if let blocker = controlBlocker {
       notice = blocker
@@ -346,6 +545,7 @@ final class AppleDeviceViewerModel: ObservableObject {
   func endControl(notice: String? = nil) {
     guard mode == .controlling else { return }
     folds.cancel()
+    // Also gives the lease back.
     mode = .watching
     if let notice { self.notice = notice }
     appleViewerLog.notice("control off lane=\(self.laneId, privacy: .public)")
@@ -364,6 +564,49 @@ final class AppleDeviceViewerModel: ObservableObject {
   var usesLiveTouch: Bool { stream.ticket?.liveTouch == true }
 
   var usesMultiTouch: Bool { usesLiveTouch && stream.ticket?.multiTouch == true }
+
+  /// Whether the picture takes raw touches: for a second finger, or for the
+  /// time of each sample.
+  var usesTouchSurface: Bool { usesMultiTouch || (usesLiveTouch && stream.ticket?.liveInput == true) }
+
+  /// A finger, or a pair, lands on the picture.
+  func beginTouch(_ sample: AppleLiveTouchSample) {
+    guard mode == .controlling else { return }
+    gestureIsLive = liveInput == .active
+    guard gestureIsLive else { return command(.begin, sample) }
+    let now = Date()
+    lastControlActivity = now
+    stream.latency.gestureSent(at: now)
+    liveGesture.begin(sample, screenID: stream.frameScreenID.map(Int.init))
+  }
+
+  /// Every point that the screen took since the last call, oldest first.
+  func moveTouch(_ samples: [AppleLiveTouchSample]) {
+    guard mode == .controlling, let last = samples.last else { return }
+    guard gestureIsLive else { return command(.move, last) }
+    lastControlActivity = Date()
+    liveGesture.move(samples)
+  }
+
+  /// The finger lifts. `samples` end where it did; a gesture the phone took
+  /// back (`cancelled`) lifts without a tap or a flick.
+  func endTouch(_ samples: [AppleLiveTouchSample], cancelled: Bool) {
+    guard gestureIsLive else {
+      if let last = samples.last { command(.end, last) }
+      return
+    }
+    if cancelled { liveGesture.cancel() } else { liveGesture.end(samples) }
+  }
+
+  /// The same finger as an `apple.input` command, in device points.
+  private func command(_ phase: AppleTouchPhase, _ sample: AppleLiveTouchSample) {
+    guard let metrics = pointMetrics else { return }
+    touch(
+      phase,
+      at: AppleDeviceTouchMapping.devicePoint(frameFraction: sample.first, metrics: metrics),
+      second: sample.second.map { AppleDeviceTouchMapping.devicePoint(frameFraction: $0, metrics: metrics) }
+    )
+  }
 
   /// A live finger on the picture. The latency clock starts when it lands.
   /// An `end` always goes out, so a finger is never left down.
@@ -399,13 +642,21 @@ final class AppleDeviceViewerModel: ObservableObject {
     folds.push(target)
   }
 
-  /// Sends one fold target; false stops the sender.
+  /// Sends one fold target (carrying physical orientation atomically when the
+  /// host supports it, falling back to a separate rotate on older hosts).
   private func sendFold(_ next: AppleFoldTarget) async -> Bool {
     guard mode == .controlling, let syncService else { return false }
     lastControlActivity = Date()
+    var orientationAppliedAtomically = false
     if next.fold != lastFold {
       do {
-        try await syncService.foldAppleDevice(laneId: laneId, chatSessionId: inputChatSessionId, pose: next.pose, angle: next.angle)
+        orientationAppliedAtomically = try await syncService.foldAppleDevice(
+          laneId: laneId,
+          chatSessionId: inputChatSessionId,
+          pose: next.pose,
+          angle: next.angle,
+          orientation: next.askedOrientation
+        )
         lastFold = next.fold
       } catch {
         appleViewerLog.error("fold mirror failed: \((error as NSError).localizedDescription, privacy: .public)")
@@ -413,13 +664,12 @@ final class AppleDeviceViewerModel: ObservableObject {
         return false
       }
     }
-    // On the front screen the hold is the pose's own (Tent turns it); the
-    // inner display gets its turn again when the phone opens.
-    if next.askedOrientation == nil { lastAskedOrientation = nil }
-    // Held the other way: turn it, unless the picture already runs that way.
-    // Remembered only once it took, so the next target tries again.
-    if let asked = next.askedOrientation, asked != lastAskedOrientation {
-      let alreadyThere = posture?.screen == "inner" && posture?.pictureIsWide == next.wantsWidePicture
+    if next.askedOrientation == nil {
+      lastAskedOrientation = nil
+    } else if orientationAppliedAtomically {
+      lastAskedOrientation = next.askedOrientation
+    } else if let asked = next.askedOrientation, asked != lastAskedOrientation {
+      let alreadyThere = activeScreenName == next.expectedScreen && posture?.pictureIsWide == next.wantsWidePicture
       if !alreadyThere {
         do {
           try await syncService.rotateAppleDevice(laneId: laneId, chatSessionId: inputChatSessionId, orientation: asked)
@@ -484,14 +734,23 @@ final class AppleDeviceViewerModel: ObservableObject {
   private func connect() async {
     guard stream.started else { return }
     guard let syncService else { return }
+    suspendLease()
     guard syncService.supportsAppleDeviceStream(laneId: laneId) else {
       stream.health.markUnsupported()
       return
     }
-    stream.health.requestTicket()
+    let keepPicture = stream.health.sawFrame
+    if !keepPicture { stream.health.requestTicket() }
     let ticket: AppleStreamTicket
     do {
-      ticket = try await syncService.requestAppleStreamTicket(laneId: laneId)
+      // Request hardware HEVC + 1600px long-edge cap for remote phone viewing:
+      // slashes Duo inner pixel count >3x and cuts WAN bitrate ~45% with zero
+      // impact on local Mac viewers. Older hosts ignore these hints cleanly.
+      ticket = try await syncService.requestAppleStreamTicket(
+        laneId: laneId,
+        preferredCodec: "hevc",
+        maxLongEdge: 1600
+      )
     } catch {
       guard stream.started else { return }
       if appleErrorIsDeviceOff(error) {
@@ -509,7 +768,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     guard stream.started, !Task.isCancelled else { return }
     deviceOff = false
     stream.ticket = ticket
-    if let size = Self.initialPixelSize(status: status, ticket: ticket) {
+    if !keepPicture, let size = Self.initialPixelSize(status: status, ticket: ticket) {
       stream.contentPixelSize = size
     }
     // The machine that minted the ticket is the one to dial: a lane on another
@@ -517,8 +776,73 @@ final class AppleDeviceViewerModel: ObservableObject {
     stream.openSocket(
       ticket,
       endpoint: syncService.appleStreamEndpoint(laneId: laneId),
-      unreachableMessage: "Your Mac sent an address this phone can't reach."
+      unreachableMessage: "Your Mac sent an address this phone can't reach.",
+      keepPicture: keepPicture
     )
+  }
+}
+
+/// Keeps the most recently closed live simulator stream warm for 15 seconds so
+/// closing to chat and tapping back in renders instantaneously without a cold
+/// "Connecting..." round-trip. Always evicts immediately when the app enters
+/// the background or when a different lane opens.
+@MainActor
+final class AppleWarmStreamCache {
+  static let shared = AppleWarmStreamCache()
+  static let keepalive: Duration = .seconds(15)
+
+  struct Entry {
+    let laneId: String
+    let stream: AppleStreamSession
+    let status: AppleDeviceStatus?
+    let posture: AppleStreamPosture?
+  }
+
+  private var entry: Entry?
+  private var expiryTask: Task<Void, Never>?
+  private var backgroundObserver: NSObjectProtocol?
+
+  private init() {
+    backgroundObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.evict()
+      }
+    }
+  }
+
+  func park(laneId: String, stream: AppleStreamSession, status: AppleDeviceStatus?, posture: AppleStreamPosture?) {
+    evict()
+    entry = Entry(laneId: laneId, stream: stream, status: status, posture: posture)
+    expiryTask = Task { [weak self] in
+      try? await Task.sleep(for: Self.keepalive)
+      guard !Task.isCancelled else { return }
+      self?.evict()
+    }
+  }
+
+  func take(laneId: String) -> Entry? {
+    guard let existing = entry else { return nil }
+    guard existing.laneId == laneId else {
+      evict()
+      return nil
+    }
+    expiryTask?.cancel()
+    expiryTask = nil
+    entry = nil
+    return existing
+  }
+
+  func evict() {
+    expiryTask?.cancel()
+    expiryTask = nil
+    if let existing = entry {
+      entry = nil
+      existing.stream.stop()
+    }
   }
 }
 

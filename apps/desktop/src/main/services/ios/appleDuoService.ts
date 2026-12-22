@@ -28,6 +28,7 @@ import {
   type AppleRotateResult,
 } from "../../../shared/types";
 import {
+  APPLE_HELPER_ORIENTATION_VALUE,
   appleDuoPanelOrientation,
   appleDuoPhysicalOrientation,
   appleDuoPictureShape,
@@ -194,17 +195,21 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
     return posture;
   };
 
-  /** Send a fold to the helper: true when the hinge took it. */
+  /** Send a fold (plus optional atomic physical orientation) to the helper. */
   const sendFold = async (
     deviceUdid: string,
-    target: { pose?: AppleDevicePose | null; angle?: number | null },
-  ): Promise<boolean> => {
+    target: { pose?: AppleDevicePose | null; angle?: number | null; orientationValue?: number | null },
+  ): Promise<{ applied: boolean; orientationApplied: boolean }> => {
     const payload = await deps.helperSend({
       type: "posture",
       udid: deviceUdid,
       ...(target.pose ? { pose: target.pose } : { angle: target.angle }),
+      ...(target.orientationValue != null ? { orientationValue: target.orientationValue } : {}),
     });
-    return payload.applied === true;
+    return {
+      applied: payload.applied === true,
+      orientationApplied: payload.orientationApplied === true,
+    };
   };
 
   /**
@@ -215,10 +220,10 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
    */
   const foldAndSettle = async (
     deviceUdid: string,
-    target: { pose?: AppleDevicePose | null; angle?: number | null },
+    target: { pose?: AppleDevicePose | null; angle?: number | null; orientationValue?: number | null },
     settleMs = FOLD_SETTLE_MS,
   ): Promise<AppleSetPostureResult> => {
-    const applied = await sendFold(deviceUdid, target);
+    const { applied, orientationApplied } = await sendFold(deviceUdid, target);
     const expected = expectedScreenFor(target);
     const expectedShape = target.pose ? POSE_INNER_PICTURE_SHAPE[target.pose] ?? null : null;
     /*
@@ -257,7 +262,7 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
     if (applied && expected?.screenId != null && typeof posture.activeScreenId !== "number") {
       notePosture(deviceUdid, { ...posture, supported: true, activeScreenId: expected.screenId });
     }
-    return { applied, posture, settled: !stillTurning };
+    return { applied, posture, settled: !stillTurning, ...(orientationApplied ? { orientationApplied: true } : {}) };
   };
 
   /**
@@ -276,14 +281,27 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
     if (!pose && (angle === null || angle < 0 || angle > 180)) {
       throw new Error("Give a pose, or an angle between 0 and 180 degrees.");
     }
+    const rawOrientation = typeof postureArgs.orientation === "string"
+      ? postureArgs.orientation.trim().toLowerCase()
+      : null;
+    if (rawOrientation && !isAppleDeviceOrientation(rawOrientation)) {
+      throw new Error("orientation must be portrait, portrait-upside-down, landscape-left, or landscape-right.");
+    }
+    const orientationValue = rawOrientation && isAppleDeviceOrientation(rawOrientation)
+      ? APPLE_HELPER_ORIENTATION_VALUE[rawOrientation]
+      : null;
     const runtime = deps.resolveRuntime(postureArgs);
     const deviceUdid = await deps.resolveControlDeviceUdid(postureArgs.deviceUdid, runtime);
     if (postureArgs.follow === true) {
-      return deps.enqueueControl("posture", () => foldAndFollow(deviceUdid, { pose, angle }), FOLD_CONTROL_TIMEOUT_MS);
+      return deps.enqueueControl(
+        "posture",
+        () => foldAndFollow(deviceUdid, { pose, angle, orientationValue }),
+        FOLD_CONTROL_TIMEOUT_MS,
+      );
     }
     const result = await deps.enqueueControl(
       "posture",
-      () => foldAndSettle(deviceUdid, { pose, angle }),
+      () => foldAndSettle(deviceUdid, { pose, angle, orientationValue }),
       FOLD_CONTROL_TIMEOUT_MS,
     );
     if (result.applied) deps.captureAnalytics("duo_folded");
@@ -292,20 +310,21 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
 
   /**
    * A fold that does not wait for the guest: the hinge sweep alone (about
-   * 16 ms per 10°), answered with the last pose the watcher reported. A phone
+   * 12 ms per 20°), answered with the last pose the watcher reported. A phone
    * mirroring its own hinge sends these as the hinge moves; settling each one
    * (600 ms, then reads until two agree) put the simulator seconds behind the
    * hand. The posture watcher's events say where it landed.
    */
   const foldAndFollow = async (
     deviceUdid: string,
-    target: { pose?: AppleDevicePose | null; angle?: number | null },
+    target: { pose?: AppleDevicePose | null; angle?: number | null; orientationValue?: number | null },
   ): Promise<AppleSetPostureResult> => {
-    const applied = await sendFold(deviceUdid, target);
+    const { applied, orientationApplied } = await sendFold(deviceUdid, target);
     const last = lastPanelPosture.get(deviceUdid);
     const angle = expectedScreenFor(target)?.angle ?? null;
     return {
       applied,
+      ...(orientationApplied ? { orientationApplied: true } : {}),
       posture: last
         ? { ...last, angle: applied ? angle : last.angle }
         : { supported: applied, angle, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null },
