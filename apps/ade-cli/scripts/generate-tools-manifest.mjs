@@ -484,7 +484,8 @@ if (process.argv.includes("--check")) {
   } catch {
     fail(`${outputPath} is missing. Run: npm run tools:manifest`);
   }
-  if (current !== serialized) {
+  // A Windows checkout holds the file with CRLF (`* text=auto`); only line endings may differ.
+  if (current.replaceAll("\r\n", "\n") !== serialized) {
     fail(`${outputPath} is out of date with package-lock.json, muse-release.json or scripts/pins/*.json. Run: npm run tools:manifest`);
   }
   process.stdout.write("tools manifest is up to date\n");

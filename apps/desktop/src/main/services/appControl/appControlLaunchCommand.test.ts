@@ -24,7 +24,8 @@ describe("appControlLaunchCommand", () => {
       DEBUG_FLAGS,
       { platform: "win32" },
     )).toEqual({
-      command: "npx",
+      // The full path of npx when this host has it: npm's npx.cmd fails when spawned by its bare name.
+      command: expect.stringMatching(/npx(?:\.cmd)?$/i),
       args: ["electron", ...DEBUG_FLAGS, "C:\\Program Files\\My & App café"],
       env: { ADE_TEST: value },
       commandForDisplay: expect.any(String),
@@ -141,6 +142,88 @@ describe("appControlLaunchCommand", () => {
 
     expect(insertDebugFlagsIntoDirectElectronCommand("FOO=bar npx electron .", DEBUG_FLAGS))
       .toBe("FOO=bar npx electron --remote-debugging-port=9222 .");
+  });
+
+  it.each([
+    ["node ./node_modules/electron/cli.js .", "node ./node_modules/electron/cli.js <flags> ."],
+    ["node.exe --inspect .\\node_modules\\electron\\cli.js .", "node.exe --inspect .\\node_modules\\electron\\cli.js <flags> ."],
+    ["& \"C:\\Program Files\\nodejs\\node.exe\" \"C:\\my app\\node_modules\\electron\\cli.js\" .", "& \"C:\\Program Files\\nodejs\\node.exe\" \"C:\\my app\\node_modules\\electron\\cli.js\" <flags> ."],
+    ["NODE_OPTIONS=--trace-warnings npx.cmd --yes electron . --flag", "NODE_OPTIONS=--trace-warnings npx.cmd --yes electron <flags> . --flag"],
+    ["./node_modules/.bin/electron .", "./node_modules/.bin/electron <flags> ."],
+  ])("puts the debug flags before the app path: %s", (command, expected) => {
+    expect(commandLooksLikeDirectElectronLaunch(command)).toBe(true);
+    expect(insertDebugFlagsIntoDirectElectronCommand(command, DEBUG_FLAGS)).toBe(expected.replace("<flags>", DEBUG_FLAGS[0]!));
+  });
+
+  it("spawns Electron's cli.js directly on Windows, and leaves shell syntax to the shell", () => {
+    expect(resolveDirectElectronLaunch(
+      "\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\my app\\node_modules\\electron\\cli.js\" . --flag",
+      DEBUG_FLAGS,
+      { platform: "win32" },
+    )).toMatchObject({
+      command: "C:\\Program Files\\nodejs\\node.exe",
+      args: ["C:\\my app\\node_modules\\electron\\cli.js", ...DEBUG_FLAGS, ".", "--flag"],
+    });
+    expect(resolveDirectElectronLaunch("electron .; echo hi", DEBUG_FLAGS, { platform: "win32" })).toBeNull();
+  });
+
+  it.each([
+    "node server.js",
+    "node build-electron.js",
+    "node tools/electron/cli.js",
+    "node node_modules/electron/cli.js.bak",
+    "node node_modules/electron-builder/cli.js",
+    "npx electron-builder",
+    "electron-vite dev",
+    "npm install electron",
+    "npm ci",
+    "pnpm add electron",
+    "yarn add electron",
+    "npm run dev --silent",
+  ])("never takes another command for a launch: %s", (command) => {
+    expect(commandLooksLikeDirectElectronLaunch(command)).toBe(false);
+    expect(commandLooksLikePackageScriptLaunch(command)).toBe(false);
+    expect(insertDebugFlagsIntoDirectElectronCommand(command, DEBUG_FLAGS)).toBe(command);
+    expect(resolveDirectElectronLaunch(command, DEBUG_FLAGS, { platform: "win32" })).toBeNull();
+  });
+
+  it("carries a package script's extra arguments to Electron after the app path", () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-app-control-launch-"));
+    const F = DEBUG_FLAGS[0]!;
+    const binPath = `PATH=${shellQuote(path.join(projectRoot, "node_modules", ".bin"))}:$PATH`;
+    const rewrite = (command: string) =>
+      rewritePackageScriptElectronLaunch(command, DEBUG_FLAGS, projectRoot, { platform: "linux" });
+    try {
+      fs.writeFileSync(path.join(projectRoot, "package.json"), JSON.stringify({
+        scripts: {
+          start: "electron .",
+          wrapped: "cross-env X=1 electron .",
+          own: "electron . $ADE_APP_CONTROL_DEBUG_FLAGS",
+          test: "vitest run",
+        },
+      }), "utf8");
+
+      expect(rewrite("npm start -- --flag \"a b\"")).toBe(`${binPath} electron ${F} . --flag "a b"`);
+      expect(rewrite("yarn start --flag")).toBe(`${binPath} electron ${F} . --flag`);
+      expect(resolvePackageScriptElectronLaunch(
+        "npm.cmd start -- --flag \"a b\"",
+        DEBUG_FLAGS,
+        projectRoot,
+        { platform: "win32" },
+      )).toMatchObject({
+        command: path.join(projectRoot, "node_modules", ".bin", "electron.cmd"),
+        args: [F, ".", "--flag", "a b"],
+      });
+
+      // Electron reads no switch after a second `--`, so the flags join the arguments that are there.
+      expect(rewrite("npm run wrapped -- --flag")).toBe(`npm run wrapped -- ${F} --flag`);
+      expect(rewrite("pnpm wrapped --flag")).toBe(`pnpm wrapped ${F} --flag`);
+      // Never null here: the caller would add its own `-- <flags>` to the command.
+      expect(rewrite("npm run own -- --flag")).toBe("npm run own -- --flag");
+      expect(rewrite("npm test -- electron")).toBe("npm test -- electron");
+    } finally {
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 
   it("detects package script launches and rewrites direct Electron scripts", () => {
