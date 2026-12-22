@@ -449,6 +449,8 @@ const PREFERRED_STARTER_MODELS = [
   "minimax-m3",
   "gpt-6.1-sol",
   "gpt-6-sol",
+  "claude-sonnet-5-6",
+  "claude-opus-5-6",
   "claude-sonnet-5-5",
   "claude-opus-5-5",
   "gpt-5.6-luna",

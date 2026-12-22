@@ -1941,6 +1941,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var provider: String
   var model: String
   var modelId: String?
+  /// The model Claude moved this chat to when the one asked for was not
+  /// available. While the chat is still on it, the newer-version strip hides.
+  var fellBackToModelId: String? = nil
   var sessionProfile: String?
   /// Which Claude/Codex provider account this chat runs as. Absent means the
   /// provider's default, which is also what every older host reports.
@@ -2366,6 +2369,8 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   /// Nil with `reasoningEffortWasCleared` means the model's default effort.
   var reasoningEffort: String?
   var reasoningEffortWasCleared: Bool = false
+  /// Sent with the model group; nil when the chat did not fall back.
+  var fellBackToModelId: String?
 
   private enum CodingKeys: String, CodingKey {
     case permissionMode
@@ -2394,6 +2399,7 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     case model
     case modelId
     case reasoningEffort
+    case fellBackToModelId
   }
 
   init(from decoder: Decoder) throws {
@@ -2478,6 +2484,7 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       reasoningEffort = Self.nonEmpty(try c.decodeIfPresent(String.self, forKey: .reasoningEffort))
       reasoningEffortWasCleared = reasoningEffort == nil
     }
+    fellBackToModelId = Self.nonEmpty(try c.decodeIfPresent(String.self, forKey: .fellBackToModelId))
   }
 
   private static func nonEmpty(_ value: String?) -> String? {
@@ -2495,7 +2502,8 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       modelId: modelId,
       modelIdWasCleared: modelIdWasCleared,
       reasoningEffort: reasoningEffort,
-      reasoningEffortWasCleared: reasoningEffortWasCleared
+      reasoningEffortWasCleared: reasoningEffortWasCleared,
+      fellBackToModelId: fellBackToModelId
     )
   }
 
@@ -2544,6 +2552,8 @@ struct AgentChatModelChange: Equatable {
   var modelIdWasCleared: Bool
   var reasoningEffort: String?
   var reasoningEffortWasCleared: Bool
+  /// Always sent with the model group by a host that has it, so applied as is.
+  var fellBackToModelId: String? = nil
   /// Set by `SyncService` when it keeps the change; 0 until then.
   var stamp: Int = 0
 }
@@ -2629,6 +2639,7 @@ extension AgentChatSessionSummary {
     model = change.model
     if change.modelId != nil || change.modelIdWasCleared { modelId = change.modelId }
     if change.reasoningEffort != nil || change.reasoningEffortWasCleared { reasoningEffort = change.reasoningEffort }
+    fellBackToModelId = change.fellBackToModelId
   }
 
   /// Overlay the mode fields from another summary (used to fold a cache-side
@@ -4203,6 +4214,10 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   case hostAsleep = "host_asleep"
   /// Resumed half of the same chip.
   case hostAwake = "host_awake"
+  /// A Claude fallback moved the chat to an older model (`status:
+  /// "model_fallback"`). Promoted from `status` so the turn fold keeps it in
+  /// view, as desktop does (`classifySystemNotice`).
+  case modelFallback = "model_fallback"
   /// Provider handoff divider. Synthesized locally from the `model_handoff`
   /// event — see `workModelHandoffNoticeDetail`.
   case modelHandoff = "model_handoff"
@@ -4286,6 +4301,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.claudeKeychainRetry.rawValue: return .claudeKeychainRetry
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
+  case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
   default: return nil
   }
 }

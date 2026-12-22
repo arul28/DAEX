@@ -247,8 +247,8 @@ function isDaexOwnClaudeMcpServer(server: string, mcpServer: ClaudeMcpServerInfo
  * normalized form. Every other tool asks there, including a built-in the
  * pinned CLI adds later: an unknown tool is not assumed harmless.
  *
- * Built from the tools the pinned CLI exposes (CLI 2.1.332, Agent SDK
- * 0.3.332: the `init` message's tool list plus `sdk-tools.d.ts`). Each entry
+ * Built from the tools the pinned CLI exposes (CLI 2.1.354, Agent SDK
+ * 0.3.354: the `init` message's tool list plus `sdk-tools.d.ts`). Each entry
  * only reads, or only changes Claude's own in-session state. Exact names
  * only, never substrings, and an MCP tool keeps its `mcp_<server>_` prefix
  * when normalized, so none can match one. Re-check it when the SDK pin moves.

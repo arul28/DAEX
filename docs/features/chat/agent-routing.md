@@ -405,13 +405,14 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   `FAST_MODE_DISABLED_MESSAGE` (automations run Standard); a live chat loses
   Fast at its next turn start.
 - The chip shows when `modelSupportsFastMode(descriptor)`. A model switch keeps
-  Fast only if the new model has a tier (`sessionModelSupportsFastMode`).
+  Fast only if the new model has a tier (`sessionModelSupportsFastMode`); the
+  newer-version strip ends "without Fast" when switching would drop it.
 
 | Provider | How Fast is sent |
 |---|---|
 | Codex | `serviceTier: "fast"` / `"ultrafast"` on every turn and thread start; explicit `null` when off (beats `config.toml`). `/fast` handled inline. |
 | Cursor | `fastMode: false` whenever off (the catalog default can be Fast); CLI uses `*-fast` aliases. |
-| Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`. |
+| Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`; Opus 5.6 has none (Anthropic runs it fast only on Google Cloud, and Claude Code 2.1.354 sends it at standard speed). |
 | OpenCode | A models.dev fast mode becomes a `<id>-fast` sibling (`resolveOpenCodeFastEffortSelection`); if no route keeps both effort and Fast, effort wins and the chip says why. |
 | Droid | Factory's fast model ids; fast-capable Anthropic rows get the toggle. |
 

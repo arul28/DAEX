@@ -2173,9 +2173,10 @@ struct WorkEventCardView: View, Equatable {
 
   private var ribbonBody: some View {
     // The restart line names its clock time, as on the desktop, and has room
-    // for its whole sentence.
+    // for its whole sentence; so does a model fallback's.
     let restart = card.kind == "notice" && workIsRestartInterruptedNotice(card.title)
-    return HStack(alignment: restart ? .firstTextBaseline : .center, spacing: 8) {
+    let wholeSentence = restart || card.noticeKind == AgentChatNoticeKind.modelFallback.rawValue
+    return HStack(alignment: wholeSentence ? .firstTextBaseline : .center, spacing: 8) {
       Image(systemName: card.icon)
         .font(.caption.weight(.semibold))
         .foregroundStyle(card.tint.color)
@@ -2183,8 +2184,8 @@ struct WorkEventCardView: View, Equatable {
       Text(ribbonText)
         .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(restart ? nil : 2)
-        .fixedSize(horizontal: false, vertical: restart)
+        .lineLimit(wholeSentence ? nil : 2)
+        .fixedSize(horizontal: false, vertical: wholeSentence)
       Spacer(minLength: 8)
       Text(restart ? (workParsedDate(card.timestamp).map(workUsageLimitClockLabel) ?? relativeTimestamp(card.timestamp)) : relativeTimestamp(card.timestamp))
         .font(.caption2)

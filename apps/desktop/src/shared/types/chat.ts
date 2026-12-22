@@ -3172,6 +3172,8 @@ export type AgentChatEvent =
       modelId?: ModelId | null;
       presetId?: string | null;
       reasoningEffort?: string | null;
+      /** Sent with the five above (`AgentChatSession.fellBackToModelId`); null when none. */
+      fellBackToModelId?: string | null;
       // Permission/interaction mode fields — emitted when a client (e.g. iOS)
       // changes the mode via updateSession so other renderers patch their
       // composer state without waiting for a turn-lifecycle event. All optional
@@ -3843,6 +3845,12 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   modelId?: ModelId;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
+  /**
+   * The model Claude moved this chat to when the one asked for was not
+   * available or refused. While the chat is still on it, clients hide the
+   * newer-version offer: it would name the model that just failed.
+   */
+  fellBackToModelId?: string | null;
   sessionProfile?: AgentChatSessionProfile;
   goal?: string | null;
   reasoningEffort?: string | null;
@@ -4116,6 +4124,12 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   modelId?: ModelId;
   /** Completed model/provider transitions, oldest first. */
   modelHandoffHistory?: AgentChatModelHandoff[];
+  /**
+   * The model Claude moved this chat to when the one asked for was not
+   * available or refused. While the chat is still on it, clients hide the
+   * newer-version offer: it would name the model that just failed.
+   */
+  fellBackToModelId?: string | null;
   /** This chat's latest move to another machine, if any. */
   crossMachineHandoff?: AgentChatCrossMachineHandoffRecord | null;
   /** A batch move waiting for the person to approve it in this caller chat. */

@@ -14202,6 +14202,7 @@ function AgentChatPaneContent({
         if (meta.modelId !== undefined) summaryPatch.modelId = meta.modelId ?? undefined;
         if (meta.presetId !== undefined) summaryPatch.presetId = meta.presetId ?? undefined;
         if (meta.reasoningEffort !== undefined) summaryPatch.reasoningEffort = meta.reasoningEffort;
+        if (meta.fellBackToModelId !== undefined) summaryPatch.fellBackToModelId = meta.fellBackToModelId;
         if (Object.keys(summaryPatch).length > 0) {
           patchSessionSummary(envelope.sessionId, summaryPatch);
         }
@@ -14229,6 +14230,7 @@ function AgentChatPaneContent({
           && key !== "modelId"
           && key !== "presetId"
           && key !== "reasoningEffort"
+          && key !== "fellBackToModelId"
         );
         if (
           modeChanged
@@ -24463,12 +24465,14 @@ function AgentChatPaneContent({
   // A newer version of the composer's model (ADE-300): offered, never applied
   // by ADE. Only a model this composer can pick on the chat's machine.
   // Not a parallel or Devin Cloud draft: they launch their slots' models or
-  // Devin's version pick, not `modelId`.
+  // Devin's version pick, not `modelId`. Not on the model a fallback moved
+  // the chat to: the newer one just failed.
   const { suggestion: modelUpgrade, notePicked: noteModelPicked } = useModelUpgradeSuggestion({
     modelId,
     availableModelIds: composerAvailableModelIds,
     canSwitch: !composerModelLocked && !hideModelControls && !isPersistentIdentitySurface
-      && !activeHarnessPresetId && !parallelDraftActive && !devinCloudMode,
+      && !activeHarnessPresetId && !parallelDraftActive && !devinCloudMode
+      && !(selectedSession?.fellBackToModelId && selectedSession.fellBackToModelId === modelId),
     personModelChangeRef,
   });
   // Held while the suggestion holds: a fresh element each render would
@@ -24478,8 +24482,9 @@ function AgentChatPaneContent({
       key={`${modelUpgrade.fromModelId}>${modelUpgrade.toModelId}`}
       upgrade={modelUpgrade}
       catalogScopeKey={composerModelCatalogScopeKey}
+      fastOn={fastMode}
     />
-  ) : null), [composerModelCatalogScopeKey, modelUpgrade]);
+  ) : null), [composerModelCatalogScopeKey, fastMode, modelUpgrade]);
   // The chat's fallback chain (`shared/chatFallbackChain.ts`). Read from the
   // session summary (kept live by `session_meta_updated`); the editor reads the
   // host's view only when it opens. Every call goes to the rendered chat's own

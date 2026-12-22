@@ -329,11 +329,10 @@ private func workModelRefsLookFastCapable(_ rawRefs: [String?]) -> Bool {
     "fable", "fable-5.1", "fable-5-1", "claude-fable-5-1", "anthropic/claude-fable-5-1",
     "opencode/anthropic/claude-fable-5-1",
     "claude-fable-5", "anthropic/claude-fable-5", "opencode/anthropic/claude-fable-5",
-    "opus", "opus-5", "opus-5.0", "opus-5-0", "claude-opus-5",
+    "opus-5", "opus-5.0", "opus-5-0", "claude-opus-5",
     "anthropic/claude-opus-5", "anthropic/claude-opus-5-api", "opencode/anthropic/claude-opus-5",
     "opus-4-7", "claude-opus-4-7", "anthropic/claude-opus-4-7",
     "anthropic/claude-opus-4-7-api", "opencode/anthropic/claude-opus-4-7",
-    "opencode/anthropic/opus",
     "opus-1m", "opus[1m]", "claude-opus-4-7-1m", "anthropic/claude-opus-4-7-1m",
     "opus-4.8", "opus-4-8", "claude-opus-4-8", "anthropic/claude-opus-4-8",
     "anthropic/claude-opus-4-8-api",
@@ -642,10 +641,15 @@ struct WorkPendingSettingsChip: View {
 /// twin of the desktop's `ModelUpgradeStrip`: the provider sign-in strip's
 /// shape (`providerSignInSlot.css`), a tab on the box in the newer model's
 /// tint, with Switch and ×. Only a suggestion: ADE never changes the model
-/// itself.
+/// itself. With Fast on and no Fast on the newer model (Opus 5.5 to 5.6), the
+/// sentence ends "without Fast", since switching turns it off.
 struct WorkModelUpgradeStrip: View {
   let upgrade: WorkModelUpgrade
   var isBusy = false
+  /// The composer has Fast on now.
+  var fastOn = false
+  /// The chat's provider, for the Fast lookups.
+  var provider = ""
   let onSwitch: () -> Void
   let onDismiss: () -> Void
 
@@ -653,6 +657,12 @@ struct WorkModelUpgradeStrip: View {
   static let height: CGFloat = 34
 
   private var tint: Color { providerTint(upgrade.brand) }
+
+  private var losesFast: Bool {
+    fastOn
+      && workComposerSupportsFastMode(modelId: upgrade.fromModelId, provider: provider)
+      && !workComposerSupportsFastMode(modelId: upgrade.toModelId, provider: provider)
+  }
 
   var body: some View {
     HStack(spacing: 8) {
@@ -668,9 +678,9 @@ struct WorkModelUpgradeStrip: View {
         HStack(spacing: 0) {
           Text("A newer version is out: ").foregroundStyle(ADEColor.textSecondary)
           Text(upgrade.toName).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
-          Text(".").foregroundStyle(ADEColor.textSecondary)
+          Text(losesFast ? ", without Fast." : ".").foregroundStyle(ADEColor.textSecondary)
         }
-        Text("\(upgrade.toName) is out")
+        Text("\(upgrade.toName) is out\(losesFast ? ", without Fast" : "")")
           .foregroundStyle(ADEColor.textSecondary)
           .truncationMode(.tail)
       }

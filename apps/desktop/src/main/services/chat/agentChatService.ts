@@ -1556,6 +1556,7 @@ import { buildCodingAgentSystemPrompt } from "../ai/tools/systemPrompt";
 import { buildMacDesktopDirective } from "../ai/tools/macDesktopPrompt";
 import type { MacDesktopRuntimeService } from "../macDesktop/macDesktopService";
 import { resolveClaudeCliModel } from "../ai/claudeModelUtils";
+import { claudeReplacedModelFallback } from "../../../shared/claudeCliModels";
 import {
   isExecutablePath,
   resolveClaudeCodeExecutable,
@@ -2649,7 +2650,7 @@ function resolveClaudeAgentSdkVersion(): string {
   } catch {
     // The package metadata can be unavailable in partial development installs.
   }
-  return "0.3.287";
+  return "0.3.354";
 }
 
 const CLAUDE_AGENT_SDK_VERSION = resolveClaudeAgentSdkVersion();
@@ -3492,6 +3493,7 @@ type PersistedChatState = {
   completion?: AgentChatCompletionReport | null;
   codexGoal?: CodexThreadGoal | null;
   claudeGoal?: ClaudeActiveGoal | null;
+  fellBackToModelId?: string | null;
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
@@ -11497,6 +11499,17 @@ function parseJsonLine(raw: string): JsonRpcEnvelope | null {
   }
 }
 
+/**
+ * A Claude model id as the picker names it, without "Claude" ("Opus 5.5"),
+ * for notices; the id itself when DAEX doesn't know it.
+ */
+function claudeModelLabel(value: unknown, otherwise: string): string {
+  if (typeof value !== "string" || !value.trim()) return otherwise;
+  const id = resolveClaudeCliModelIdFromRuntimeValue(value);
+  const name = id ? getModelById(id)?.displayName : undefined;
+  return name ? name.replace(/^Claude\s+/, "") : value.trim();
+}
+
 function resolveClaudeCliModelIdFromRuntimeValue(model: string): string | undefined {
   const normalized = model.trim().toLowerCase();
   if (!normalized.length) return undefined;
@@ -15289,6 +15302,8 @@ export function createAgentChatService(args: {
   }) => void;
   /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
   onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
+  /** Content-free hook: Claude answered on its fallback model; the chat moved to it or kept its own. */
+  onModelFallback?: (event: { provider: AgentChatProvider; outcome: "completed" | "kept" }) => void;
   /**
    * Content-free hook: a turn-health card's action (Restart, Keep waiting,
    * Codex's nudge or retry) went through or failed. Resume reports through
@@ -15422,6 +15437,7 @@ export function createAgentChatService(args: {
     onAccountSwitched,
     onFallbackChainOutcome,
     onTurnResumed,
+    onModelFallback,
     onTurnRecovered,
     onUsageLimitAutoResumed,
     onGoalEnded,
@@ -27011,6 +27027,7 @@ export function createAgentChatService(args: {
     session.modelId ?? null,
     session.presetId ?? null,
     session.reasoningEffort ?? null,
+    session.fellBackToModelId ?? null,
   ]);
 
   /**
@@ -27035,6 +27052,7 @@ export function createAgentChatService(args: {
       modelId: session.modelId ?? null,
       presetId: session.presetId ?? null,
       reasoningEffort: session.reasoningEffort ?? null,
+      fellBackToModelId: session.fellBackToModelId ?? null,
     });
   };
 
@@ -27332,6 +27350,7 @@ export function createAgentChatService(args: {
       ...(managed.session.completion ? { completion: managed.session.completion } : {}),
       ...(managed.session.codexGoal ? { codexGoal: normalizeAdeCodexGoal(managed.session.codexGoal, managed.codexGoalBudgetHeld === true) } : {}),
       ...(managed.session.claudeGoal ? { claudeGoal: managed.session.claudeGoal } : {}),
+      ...(managed.session.fellBackToModelId ? { fellBackToModelId: managed.session.fellBackToModelId } : {}),
       ...(chatGoalIsLive(managed.session.chatGoal) ? { chatGoal: managed.session.chatGoal } : {}),
       ...(managed.session.codexTokenUsage ? { codexTokenUsage: managed.session.codexTokenUsage } : {}),
       ...(managed.session.protocolCapabilities
@@ -27958,6 +27977,9 @@ export function createAgentChatService(args: {
             updatedAt: numberOrNull(asRecord(record.claudeGoal)?.updatedAt) ?? Date.now(),
           }
         : null;
+      const fellBackToModelId = typeof record.fellBackToModelId === "string" && record.fellBackToModelId.trim()
+        ? record.fellBackToModelId.trim()
+        : null;
       const chatGoal = normalizeChatGoal(record.chatGoal);
       const protocolCapabilities = normalizeProtocolCapabilities(record.protocolCapabilities);
       const codexTokenUsageRecord = asRecord(record.codexTokenUsage);
@@ -28222,6 +28244,7 @@ export function createAgentChatService(args: {
         ...(completion ? { completion } : {}),
         ...(codexGoal ? { codexGoal } : {}),
         ...(claudeGoal ? { claudeGoal } : {}),
+        ...(fellBackToModelId ? { fellBackToModelId } : {}),
         ...(chatGoalIsLive(chatGoal) ? { chatGoal } : {}),
         ...(codexTokenUsage ? { codexTokenUsage } : {}),
         ...(protocolCapabilities.length ? { protocolCapabilities } : {}),
@@ -39223,6 +39246,7 @@ export function createAgentChatService(args: {
         completion: persisted?.completion ?? null,
         codexGoal: persisted?.codexGoal ?? null,
         claudeGoal: persisted?.claudeGoal ?? null,
+        ...(persisted?.fellBackToModelId ? { fellBackToModelId: persisted.fellBackToModelId } : {}),
         chatGoal: persisted?.chatGoal ?? null,
         codexTokenUsage: persisted?.codexTokenUsage ?? null,
         ...(persisted?.protocolCapabilities
@@ -41973,6 +41997,11 @@ export function createAgentChatService(args: {
       return;
     }
 
+    if (msg.type === "system" && record.subtype === "model_fallback") {
+      handleClaudeModelFallback(managed, runtime, record, state.turnId ?? undefined);
+      return;
+    }
+
     if (msg.type === "system" && record.subtype === "notification") {
       const text = compactString(record.text);
       if (!text || isClaudePromptOpenedNotice(text)) return;
@@ -43801,8 +43830,8 @@ export function createAgentChatService(args: {
         // system:model_refusal_fallback — Claude retried the turn on a fallback model.
         if (msg.type === "system" && (msg as any).subtype === "model_refusal_fallback") {
           const fallbackMsg = msg as any;
-          const original = typeof fallbackMsg.original_model === "string" ? fallbackMsg.original_model : "the selected model";
-          const fallback = typeof fallbackMsg.fallback_model === "string" ? fallbackMsg.fallback_model : "a fallback model";
+          const original = claudeModelLabel(fallbackMsg.original_model, "the selected model");
+          const fallback = claudeModelLabel(fallbackMsg.fallback_model, "a fallback model");
           const retractedUuids = Array.isArray(fallbackMsg.retracted_message_uuids)
             ? fallbackMsg.retracted_message_uuids
               .filter((uuid: unknown): uuid is string => typeof uuid === "string" && uuid.trim().length > 0)
@@ -43837,10 +43866,15 @@ export function createAgentChatService(args: {
             // an older CLI) means Claude Code now runs this chat on the
             // fallback, so the picker, the next resume and pricing follow it.
             if (fallbackMsg.scope !== "local" && typeof fallbackMsg.fallback_model === "string") {
-              followClaudeRefusalFallbackModel(managed, fallbackMsg.fallback_model);
+              followClaudeFallbackModel(managed, fallbackMsg.fallback_model, "refusal");
             }
             continue;
           }
+
+        if (msg.type === "system" && (msg as any).subtype === "model_fallback") {
+          handleClaudeModelFallback(managed, runtime, msg as unknown as Record<string, unknown>, turnId);
+          continue;
+        }
 
         // system:informational — loop banners such as hook block feedback.
         if (msg.type === "system" && (msg as any).subtype === "informational") {
@@ -60152,32 +60186,92 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Point the chat at the model Claude Code switched it to after a refusal.
-   * The live query is already on it, so nothing is sent to the CLI; this only
-   * makes ADE's record agree. A preset or credential route keeps its model:
-   * moving off it would change the endpoint, which Claude did not do.
+   * Point the chat at the model Claude Code switched it to: after a refusal
+   * (the live query is already on it), or after the model asked for was not
+   * available (the caller moves the live query too). This makes DAEX's record
+   * agree. A preset or credential route keeps its model: moving off it would
+   * change the endpoint, which Claude did not do. True when the chat now names
+   * the fallback.
    */
-  const followClaudeRefusalFallbackModel = (managed: ManagedChatSession, fallbackModel: string): void => {
+  const followClaudeFallbackModel = (
+    managed: ManagedChatSession,
+    fallbackModel: string,
+    cause: "refusal" | "unavailable",
+  ): boolean => {
     const modelId = resolveClaudeCliModelIdFromRuntimeValue(fallbackModel);
-    const skip = (reason: string): void => {
-      logger.info("agent_chat.claude_refusal_fallback_model_kept", {
+    const skip = (reason: string): false => {
+      logger.info("agent_chat.claude_fallback_model_kept", {
         sessionId: managed.session.id,
         fallbackModel,
+        cause,
         reason,
       });
+      return false;
     };
     if (!modelId) return skip("unknown_model");
-    if (managed.session.modelId === modelId) return;
+    if (managed.session.modelId === modelId) return true;
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return skip("launch_route");
     const previousModelId = managed.session.modelId ?? managed.session.model;
     managed.session.modelId = modelId;
     managed.session.model = modelId;
+    managed.session.fellBackToModelId = modelId;
     // The save tells the open copies (`announceSessionModelIfChanged`).
     persistChatState(managed);
-    logger.info("agent_chat.claude_refusal_fallback_model_followed", {
+    logger.info("agent_chat.claude_fallback_model_followed", {
       sessionId: managed.session.id,
       fromModelId: previousModelId,
       toModelId: modelId,
+      cause,
+    });
+    return true;
+  };
+
+  /**
+   * `system:model_fallback`, from a turn or an idle reader: the query's
+   * fallback model answered because the model asked for failed (read in the
+   * CLI 2.1.354, not in the SDK types: recheck on a bump). `last_resort` is an
+   * error retrying won't fix (no access to a new model, e.g. data retention
+   * off). Claude Code tries the first model again every turn, so the chat and
+   * its live query move to the fallback; a later fallback means that move
+   * failed, so it is tried again.
+   */
+  const handleClaudeModelFallback = (
+    managed: ManagedChatSession,
+    runtime: ClaudeRuntime,
+    record: Record<string, unknown>,
+    turnId: string | undefined,
+  ): void => {
+    const fallbackModel = compactString(record.fallback_model);
+    const followed = record.trigger === "last_resort"
+      && Boolean(fallbackModel)
+      && followClaudeFallbackModel(managed, fallbackModel!, "unavailable");
+    if (followed && typeof runtime.query?.setModel === "function") {
+      void runtime.query.setModel(fallbackModel!).catch((err: unknown) => {
+        logger.warn("agent_chat.claude_set_model_failed", { sessionId: managed.session.id, error: String(err) });
+      });
+    }
+    onModelFallback?.({ provider: "claude", outcome: followed ? "completed" : "kept" });
+    const fallbackName = claudeModelLabel(fallbackModel, "an older model");
+    const originalName = claudeModelLabel(record.original_model, "");
+    const original = originalName || "The model you picked";
+    const content = compactString(record.content);
+    // Opus 5.6 and Sonnet 5.6 refuse an organization with data retention off.
+    const retention = /data retention/i.test(content ?? "");
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "warning",
+      severity: "warning",
+      status: "model_fallback",
+      // One sentence says what happened and why: the phone shows only it.
+      message: !followed
+        ? `${original} isn't available right now, so ${fallbackName} answered.`
+        : retention
+          ? `${original} needs data retention turned on, so this chat switched to ${fallbackName}.`
+          : `${original} isn't available on this account, so this chat switched to ${fallbackName}.`,
+      detail: retention
+        ? `Once data retention is on for your organization, pick ${originalName || "it"} again from the model menu.`
+        : content,
+      ...(turnId ? { turnId } : {}),
     });
   };
 
@@ -60376,7 +60470,7 @@ export function createAgentChatService(args: {
       // ADE renders MCP Apps. With this the CLI declares the
       // `io.modelcontextprotocol/ui` extension to each MCP server, so a server
       // that asks before it registers a tool with a page is told so. Read in
-      // the CLI (2.1.293, re-checked 2.1.332 — SDK 0.3.332), not documented:
+      // the CLI (2.1.293, re-checked 2.1.354 — SDK 0.3.354), not documented:
       // recheck on a bump. Without it apps still work for servers that do not
       // ask.
       CLAUDE_CODE_MCP_APPS_HOST: "1",
@@ -60384,7 +60478,7 @@ export function createAgentChatService(args: {
       // two minutes, and the agent is told when it finishes. Not for a chat an
       // automation created: its run ends at the first result and would miss the
       // answer. A run in a person's own bound chat says what is still going.
-      // Read in the CLI (2.1.319, re-checked 2.1.332), not documented: recheck on a bump.
+      // Read in the CLI (2.1.319, re-checked 2.1.354), not documented: recheck on a bump.
       ...(!lightweight && !managed.session.automationRunId ? { CLAUDE_AUTO_BACKGROUND_TASKS: "1" } : {}),
       // The person allowed full access as root on this machine
       // (`claudeRootFullAccess.ts`): Claude is told it runs in a sandbox.
@@ -60426,6 +60520,18 @@ export function createAgentChatService(args: {
     // argv delivery because its version is unknown.
     const claudePluginDelivery = claudePluginDeliveryForSource(claudeExecutable.source);
     const claudeDescriptor = resolveSessionModelDescriptor(managed.session);
+    // A preset states its model in the endpoint's own spelling — an
+    // OpenRouter id, a gateway's alias — so it must reach the harness
+    // unrewritten. `resolveClaudeCliModel` is ADE's substring alias table,
+    // which is right for ADE's catalog and would silently repoint a preset.
+    const claudeQueryModel = claudePresetPlan?.model?.trim()
+      || resolveClaudeCliModel(claudeDescriptor?.providerModelId ?? managed.session.model ?? defaultClaudeModel());
+    // Some accounts cannot run a 5.6 model (zero data retention without the
+    // 30-day setting, or Enterprise before an admin turns it on). Claude Code
+    // then answers on the 5.5 model it replaced and says so
+    // (`system:model_fallback`). A preset's or stored key's route names its
+    // own models, and its chat never follows a fallback, so it gets none.
+    const claudeQueryFallbackModel = claudePresetPlan ? null : claudeReplacedModelFallback(claudeQueryModel);
     const opts: ClaudeSDKOptions = {
       cwd: managed.laneWorktreePath,
       env: withDaexEnvAliases({ ...claudeEnv }),
@@ -60494,12 +60600,8 @@ export function createAgentChatService(args: {
       enableFileCheckpointing: true,
       skills: "all",
       maxBudgetUsd: chatConfig.sessionBudgetUsd ?? undefined,
-      // A preset states its model in the endpoint's own spelling — an
-      // OpenRouter id, a gateway's alias — so it must reach the harness
-      // unrewritten. `resolveClaudeCliModel` is ADE's substring alias table,
-      // which is right for ADE's catalog and would silently repoint a preset.
-      model: claudePresetPlan?.model?.trim()
-        || resolveClaudeCliModel(claudeDescriptor?.providerModelId ?? managed.session.model ?? defaultClaudeModel()),
+      model: claudeQueryModel,
+      fallbackModel: claudeQueryFallbackModel ?? undefined,
       spawnClaudeCodeProcess: (spawnOptions) => claudeSubprocessReaper.spawnClaudeCodeProcess(spawnOptions, {
         sessionId: managed.session.id,
         sdkSessionId: runtime.sdkSessionId,
@@ -90936,6 +91038,9 @@ export function createAgentChatService(args: {
         : {}),
       ...((liveSession?.instanceId ?? persisted?.instanceId) ? { instanceId: liveSession?.instanceId ?? persisted?.instanceId } : {}),
       ...((liveSession?.presetId ?? persisted?.presetId) ? { presetId: liveSession?.presetId ?? persisted?.presetId } : {}),
+      ...((liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId)
+        ? { fellBackToModelId: liveSession?.fellBackToModelId ?? persisted?.fellBackToModelId }
+        : {}),
       ...((liveSession?.credentialId ?? persisted?.credentialId) ? { credentialId: liveSession?.credentialId ?? persisted?.credentialId } : {}),
       ...((liveSession?.piProfileId ?? persisted?.piProfileId) ? { piProfileId: liveSession?.piProfileId ?? persisted?.piProfileId } : {}),
       ...((liveSession?.piProviderId ?? persisted?.piProviderId) ? { piProviderId: liveSession?.piProviderId ?? persisted?.piProviderId } : {}),

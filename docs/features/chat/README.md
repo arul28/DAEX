@@ -1160,7 +1160,7 @@ maximum context; the running thread's reported limit is authoritative. See
 
 ### Claude Agent SDK pipeline
 
-- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.346 in
+- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.354 in
   `apps/desktop/package.json` and `apps/ade-cli/package.json`). Each chat owns a
   `ClaudeQuery` fed by a `ClaudeInputPump` (`claudeInputPump.ts`) into
   `query.streamInput`; warmup uses `startup()`.
@@ -2574,14 +2574,32 @@ its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
 has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
-### Refusal fallback follows the model
+### The chat follows Claude's fallback model
 
 When Claude Code retries a refused turn on its fallback model with session scope
 (`system/model_refusal_fallback`), DAEX writes the fallback model to the session
-(`followClaudeRefusalFallbackModel`); the save sends the model notice
+(`followClaudeFallbackModel`); the save sends the model notice
 (`session_meta_updated`).
 `scope: "local"` changes nothing; presets and stored credentials keep their
 model.
+
+A query on a 5.6 model names the 5.5 model it replaced as its fallback model
+(`claudeReplacedModelFallback`), for accounts that can't run 5.6 (zero data
+retention without the 30-day setting). Chats and one-shot tasks
+(`providerTaskRunner`) pass it; presets, stored keys, `--bg` runs and terminal
+launches do not. Claude Code answers on 5.5 and sends `system/model_fallback`
+(read in the CLI, not in the SDK types). DAEX shows a warning and, for
+`trigger: "last_resort"`, follows the fallback the same way and moves the live
+query onto it, so later turns don't fail over again. A model switch starts a new
+Claude runtime, so its fallback always matches its model.
+
+Both follows also record the model as `fellBackToModelId` (saved, in the
+summary, and in `session_meta_updated` with the model group). While the chat is
+on that model, desktop and iPhone hide the "newer version" strip, which would
+offer back the model that just failed. The warning says in one sentence what
+changed and why, and stays in view when the turn folds (`classifySystemNotice`;
+iPhone `workTurnFoldNoticeRole`). For the data-retention error its detail says
+how to get the newer model back.
 
 ### Title refinement
 

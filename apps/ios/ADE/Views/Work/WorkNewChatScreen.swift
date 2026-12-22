@@ -1204,6 +1204,8 @@ struct WorkNewChatScreen: View {
             WorkModelUpgradeStrip(
               upgrade: upgrade,
               isBusy: busy,
+              fastOn: codexFastMode,
+              provider: provider,
               onSwitch: { switchToNewerModelVersion(upgrade) },
               onDismiss: {
                 WorkModelUpgradeMemory.dismiss(upgrade)

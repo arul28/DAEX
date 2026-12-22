@@ -190,6 +190,9 @@ enum ADEColor {
   /// Keys cover both the registry id ("anthropic/claude-sonnet-5") and shortId ("sonnet").
   private static let modelColors: [String: UInt32] = [
     // Anthropic
+    "anthropic/claude-opus-5-6": 0xD97706,
+    "anthropic/claude-opus-5-6-api": 0xD97706,
+    "claude-opus-5-6": 0xD97706,
     "anthropic/claude-opus-5-5": 0xD97706,
     "anthropic/claude-opus-5-5-api": 0xD97706,
     "claude-opus-5-5": 0xD97706,
@@ -208,6 +211,8 @@ enum ADEColor {
     "claude-opus-5": 0xD97706,
     "anthropic/claude-opus-4-8": 0xD97706,
     "claude-opus-4-8": 0xD97706,
+    "anthropic/claude-sonnet-5-6": 0x8B5CF6,
+    "claude-sonnet-5-6": 0x8B5CF6,
     "anthropic/claude-sonnet-5-5": 0x8B5CF6,
     "claude-sonnet-5-5": 0x8B5CF6,
     "anthropic/claude-sonnet-5": 0x8B5CF6,
@@ -318,13 +323,19 @@ enum ADEColor {
     case "gpt-5.4-mini", "gpt-5.4-mini-codex", "openai/gpt-5.4-mini", "openai/gpt-5.4-mini-codex":
       append("openai/gpt-5.4-mini")
       append("gpt-5.4-mini")
-    case "opus", "opus-5.5", "opus-5-5",
+    case "opus", "opus-5.6", "opus-5-6",
+         "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6-api", "claude-opus-5-6",
+         "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-6":
+      append("anthropic/claude-opus-5-6")
+      append("claude-opus-5-6")
+      append("opencode/anthropic/claude-opus-5-6")
+      append("opus")
+    case "opus-5.5", "opus-5-5",
          "anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5-api", "claude-opus-5-5",
-         "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-5":
+         "opencode/anthropic/claude-opus-5-5":
       append("anthropic/claude-opus-5-5")
       append("claude-opus-5-5")
       append("opencode/anthropic/claude-opus-5-5")
-      append("opus")
     case "anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-api",
          "claude-fable-5-2", "opencode/anthropic/claude-fable-5-2":
       append("anthropic/claude-fable-5-2")
@@ -364,12 +375,17 @@ enum ADEColor {
     case "opus[1m]", "opus-1m", "anthropic/claude-opus-4-7-1m", "claude-opus-4-7-1m", "claude-opus-4-7[1m]":
       append("anthropic/claude-opus-5")
       append("claude-opus-5")
-    case "sonnet", "sonnet-5.5", "sonnet-5-5", "anthropic/claude-sonnet-5-5",
+    case "sonnet", "sonnet-5.6", "sonnet-5-6", "anthropic/claude-sonnet-5-6",
+         "claude-sonnet-5-6", "opencode/anthropic/claude-sonnet-5-6":
+      append("anthropic/claude-sonnet-5-6")
+      append("claude-sonnet-5-6")
+      append("opencode/anthropic/claude-sonnet-5-6")
+      append("sonnet")
+    case "sonnet-5.5", "sonnet-5-5", "anthropic/claude-sonnet-5-5",
          "claude-sonnet-5-5", "opencode/anthropic/claude-sonnet-5-5":
       append("anthropic/claude-sonnet-5-5")
       append("claude-sonnet-5-5")
       append("opencode/anthropic/claude-sonnet-5-5")
-      append("sonnet")
     case "anthropic/claude-sonnet-5", "claude-sonnet-5", "sonnet-5",
          "anthropic/claude-sonnet-4-6", "claude-sonnet-4-6",
          "opencode/anthropic/claude-sonnet-5":
@@ -430,6 +446,9 @@ enum ADEColor {
   /// the same effort actions as desktop.
   private static let modelReasoningTiers: [String: [String]] = [
     // Claude
+    "anthropic/claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
+    "anthropic/claude-opus-5-6-api": ["low", "medium", "high", "xhigh", "max"],
+    "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
     "anthropic/claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
     "anthropic/claude-opus-5-5-api": ["low", "medium", "high", "xhigh", "max"],
     "claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
@@ -448,6 +467,8 @@ enum ADEColor {
     "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],
     "anthropic/claude-opus-4-8": ["low", "medium", "high", "xhigh", "max"],
     "claude-opus-4-8": ["low", "medium", "high", "xhigh", "max"],
+    "anthropic/claude-sonnet-5-6": ["low", "medium", "high", "xhigh", "max"],
+    "claude-sonnet-5-6": ["low", "medium", "high", "xhigh", "max"],
     "anthropic/claude-sonnet-5-5": ["low", "medium", "high", "xhigh", "max"],
     "claude-sonnet-5-5": ["low", "medium", "high", "xhigh", "max"],
     "anthropic/claude-haiku-5-5": ["low", "medium", "high", "xhigh", "max"],
