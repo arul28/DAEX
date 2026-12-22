@@ -44,6 +44,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../apple/applePlanSimulatorLine.ts` | The Apple plan card's "Simulator: <model> · Change" line: option matching, installed model list, and saving an explicit pick to `sim_model`. |
 | `.../apple/applePhysicalDevice.ts` | `devicectl` discovery; `summarizePhysicalDeliveryReadiness` is the one verdict `apple devices --physical`, status and the planner share. A paired phone with no USB or Wi-Fi link is never ready and says how to connect it. |
 | `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client that supervises the helper. |
+| `.../ios/iosTapCover.ts` | Whether another element would take a tap meant for the target. |
 | `.../ios/appleStreamRelay.ts`, `appleStreamRelayForService.ts`, `appleStreamPacing.ts`, `appleLocalViewers.ts` | Remote stream forwarding, per-viewer pacing and adaptive cap, which lanes have a local viewer. |
 | `.../ios/recording/simRecordingService.ts`, `appleRecordingsStore.ts` | Recording rules (auto-record, caps, orphans, proof filing); the on-disk layout. |
 | `.../ios/appleDuoService.ts`, `apps/desktop/src/shared/appleOrientation.ts` | The foldable (Duo): posture, live panel, Apple's model and skill, App Store shots, render broker; shared orientation facts. |
@@ -775,6 +776,10 @@ for the next.
 
 - `fill-element` reads the field back with one `ax-hit` and answers `typed`:
   `verified`, `not-seen` or `unknown`.
+- `tap-element` reads the point first (`ax-hit`). When another control, a bar
+  or a keyboard key is on top there, at any height, it scrolls the target clear,
+  and refuses the tap when that does not help. It names both elements. The
+  target's own parts and unnamed layers never count (`coveringElement`).
 - When a Tab Bar exposes no items, tab slices are inferred from the lane's
   SwiftUI `TabView` sources (`metadata.synthetic`, shown `(inferred)`), and
   `tap-element` refuses them with the point to tap.

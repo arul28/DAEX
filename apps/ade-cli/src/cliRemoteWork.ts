@@ -494,7 +494,8 @@ function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean } = {
   if (!remoteRefs.length) {
     throw new CliUsageError(
       `Commit ${head.slice(0, 12)} is not on origin as far as this checkout knows, so the other machine cannot check it out. `
-      + "Push it (git push), or fetch if it was pushed from elsewhere (git fetch origin); uncommitted changes travel by themselves.",
+      + "Shells, devices and builds there belong to a copy of your code at that commit. "
+      + `Run git push ${branch ? "-u origin HEAD" : "origin HEAD:refs/heads/<new-branch>"} (or git fetch origin if it was pushed from elsewhere), then run the same command again; uncommitted changes travel by themselves.`,
     );
   }
   const fetchRef = (remoteRefs.find((ref) => ref === `origin/${branch}`) ?? remoteRefs[0]!).slice("origin/".length);
