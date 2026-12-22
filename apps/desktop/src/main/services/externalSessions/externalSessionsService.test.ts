@@ -243,8 +243,9 @@ describe("externalSessionsService", () => {
       cwd: laneCwd,
       fork: false,
       sourceCreatedAt: Date.parse("2025-11-01T09:00:00.000Z"),
-      sourceLastActivityAt: Date.parse("2025-11-01T10:30:00.000Z"),
     }));
+    // The file's own date is not the chat's: a copied file has a new one.
+    expect(chatImporter.importExternalChatSession.mock.lastCall?.[0]).not.toHaveProperty("sourceLastActivityAt");
   });
 
   it("rejects invalid external session ids before import", async () => {

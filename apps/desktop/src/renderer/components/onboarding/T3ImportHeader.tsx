@@ -1,6 +1,7 @@
 import React from "react";
 import { Check, Warning, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
+import { DialogTitle } from "../ui/dialog";
 import { T3Mark } from "./T3Mark";
 import "./t3ImportHeader.css";
 
@@ -26,7 +27,7 @@ export function T3ImportHeader({ title, subtitle, state, onClose }: T3ImportHead
     <div className="t3-hero-sky" aria-hidden="true" />
     <div className="t3-hero-copy">
       <p className="t3-hero-status"><span className="t3-hero-dot" aria-hidden="true" />{STATE_LABEL[state]}</p>
-      <h2 id="t3-title" className="t3-hero-title">{title}</h2>
+      <DialogTitle className="t3-hero-title">{title}</DialogTitle>
       <p className="t3-hero-subtitle">{subtitle}</p>
     </div>
     <div className="t3-hero-route" role="img" aria-label={`T3 Code to ${BRAND.NAME}`}>
@@ -40,6 +41,6 @@ export function T3ImportHeader({ title, subtitle, state, onClose }: T3ImportHead
         {state === "warning" && <span className="t3-hero-badge" aria-hidden="true"><Warning weight="fill" /></span>}
       </span>
     </div>
-    {onClose && <button type="button" className="t3-hero-close" aria-label="Close" onClick={onClose}><X weight="bold" /></button>}
+    {onClose && <button type="button" className="t3-hero-close" aria-label="Close" onClick={onClose}><X weight="bold" aria-hidden /></button>}
   </header>;
 }

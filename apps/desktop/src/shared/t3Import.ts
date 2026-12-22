@@ -47,7 +47,6 @@ export type T3ForkResult =
   | { kind: "shortened"; kept: number; total: number };
 
 export type T3Request =
-  | { action: "fork"; root: string; fork: T3Fork }
   | { action: "detect" }
   | { action: "savePreferences" | "pickPreferences"; token: string }
   | { action: "preview" }
@@ -55,7 +54,8 @@ export type T3Request =
   | { action: "progress" | "stop"; token: string };
 
 export type T3Result =
-  | T3ForkResult
+  /** An import is still copying, so there is nothing to review yet. */
+  | { kind: "running" }
   | { kind: "file"; preferences?: T3Preferences; saved?: boolean }
   | { kind: "detected"; found: boolean }
   | { kind: "review"; review: T3Review }

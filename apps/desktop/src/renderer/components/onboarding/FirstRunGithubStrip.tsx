@@ -202,12 +202,10 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
         aria-label="Sign in with GitHub CLI"
         data-testid="first-run-github"
       >
-        <span className="ade-fr-device-glyph">
-          <GithubLogo size={20} weight="fill" />
-        </span>
-        <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Sign in with GitHub CLI</span>
-          <span className="ade-fr-device-sub ade-fr-github-sub">
+        <GithubLogo size={20} weight="fill" className="ade-fr-github-mark" aria-hidden />
+        <span className="ade-fr-github-text">
+          <span className="ade-fr-github-title">Sign in with GitHub CLI</span>
+          <span className="ade-fr-github-sub">
             Run <code>gh auth login</code> in a terminal, then check again.
           </span>
           {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
@@ -258,12 +256,10 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
       aria-label={title}
       data-testid="first-run-github"
     >
-      <span className="ade-fr-device-glyph">
-        <GithubLogo size={20} weight="fill" />
-      </span>
-      <span className="ade-fr-device-text">
-        <span className="ade-fr-device-title">{title}</span>
-        <span className="ade-fr-device-sub ade-fr-github-sub">{sub}</span>
+      <GithubLogo size={20} weight="fill" className="ade-fr-github-mark" aria-hidden />
+      <span className="ade-fr-github-text">
+        <span className="ade-fr-github-title">{title}</span>
+        <span className="ade-fr-github-sub">{sub}</span>
         {account.connecting ? (
           <span className="ade-fr-github-panel" role="status">
             <span>{installing ? "Pick your repos and authorize in your browser." : "Finish signing in to GitHub in your browser."}</span>

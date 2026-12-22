@@ -324,13 +324,19 @@ const useFavoritesStore = create<FavoritesState>((set, get) => {
   };
 });
 
-/** Recheck at apply time. An import may add stars, never toggle existing ones off. */
-export function addModelFavorites(ids: string[]): void {
+/**
+ * Recheck at apply time. An import may add stars, never toggle existing ones
+ * off. Throws when the account refuses them; offline, they wait their turn.
+ */
+export async function addModelFavorites(ids: string[]): Promise<void> {
   const next = [...new Set(ids)].filter(id => !useFavoritesStore.getState().favorites.includes(id));
   if (next.length + useFavoritesStore.getState().favorites.length > ACCOUNT_MODEL_FAVORITES_MAX) {
     throw new Error("Too many favorite models.");
   }
   for (const id of next) useFavoritesStore.getState().toggleFavorite(id);
+  await useFavoritesStore.getState().sync({ force: true });
+  const kept = useFavoritesStore.getState().favorites;
+  if (!next.every(id => kept.includes(id))) throw new Error("The account refused these favorites.");
 }
 
 export function useModelFavorites(): {

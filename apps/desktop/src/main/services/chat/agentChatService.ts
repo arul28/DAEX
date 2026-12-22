@@ -610,8 +610,8 @@ import {
   claudeWebToolSourceRefs,
   codexMemoryCitationSourceRefs,
 } from "./chatSourceAdapters";
-import { isT3History, type T3Fork, type T3ForkResult } from "../../../shared/t3Import";
-import { writeT3History } from "../onboarding/t3History";
+import { isT3History } from "../../../shared/t3Import";
+import { createT3Fork, writeT3History } from "../onboarding/t3History";
 import type { createSessionService } from "../sessions/sessionService";
 import type { SubagentLink } from "../sessions/settleWiring";
 import { STALE_RUNNING_SESSION_RESCAN_DELAY_MS } from "../sessions/sessionService";
@@ -1447,7 +1447,6 @@ import {
   extractExternalImportTimestampRangeFromClaudeLines,
   extractExternalImportTimestampRangeFromCodexTurns,
   extractExternalImportTimestampRangeFromEnvelopes,
-  hasCompleteExternalImportSourceTimestamps,
   isExternalImportNotice,
   MAX_IMPORT_TRANSCRIPT_BYTES,
   readTailLines,
@@ -20348,6 +20347,10 @@ export function createAgentChatService(args: {
         };
       }
     }
+    if (sessionService.get(sessionId)?.toolType === "t3-chat") {
+      const envelopes = await readRecentTranscriptEnvelopesForSessionIdAsync(sessionId, signal);
+      return boundedTranscriptFromEnvelopes(sessionId, envelopes, normalizedLimit, normalizedMaxChars);
+    }
     const managed = ensureManagedSession(sessionId);
     // Flush any pending buffered text and command output so the transcript
     // includes all content.
@@ -20505,9 +20508,12 @@ export function createAgentChatService(args: {
           + `Read it with \`daex chat read ${sessionId.trim()}\` (latest report) or \`daex terminal read ${sessionId.trim()}\` (full output).`,
       );
     }
-    const managed = ensureManagedSession(sessionId);
-    flushBufferedText(managed);
-    flushBufferedCommandOutput(managed);
+    // A T3 Code copy has no runtime, so nothing of it is still buffered.
+    if (sessionService.get(sessionId)?.toolType !== "t3-chat") {
+      const managed = ensureManagedSession(sessionId);
+      flushBufferedText(managed);
+      flushBufferedCommandOutput(managed);
+    }
     const transcriptPath = await resolveTranscriptPathForSessionId(sessionId, signal);
     if (!transcriptPath) {
       return {
@@ -21865,7 +21871,7 @@ export function createAgentChatService(args: {
     const trimmedId = sessionId.trim();
     if (!trimmedId.length) return missingChatEventHistorySnapshot(trimmedId);
     const row = sessionService.get(trimmedId);
-    if (!row || !isChatToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+    if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
     // A brain restart detaches the durable session row but cannot emit the
     // terminal events for a turn that was in flight when the process died.
     // Hydrate that selected chat once so the transcript is repaired before it
@@ -21983,7 +21989,7 @@ export function createAgentChatService(args: {
     const trimmedId = sessionId.trim();
     if (!trimmedId.length) return null;
     const row = sessionService.get(trimmedId);
-    if (!row || !isChatToolType(row.toolType)) return null;
+    if (!row || !isChatRowToolType(row.toolType)) return null;
     await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${trimmedId}.jsonl`));
     const resolved = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
     if (!resolved) return null;
@@ -22006,7 +22012,7 @@ export function createAgentChatService(args: {
       };
     }
     const row = sessionService.get(trimmedId);
-    if (!row || !isChatToolType(row.toolType)) return null;
+    if (!row || !isChatRowToolType(row.toolType)) return null;
     // A copy: the cached fact is shared by every later read.
     return { ...chatLogStateFacts.read(metadataPathFor(trimmedId), () => {
       let persisted: PersistedChatState | null = null;
@@ -32446,9 +32452,13 @@ export function createAgentChatService(args: {
     // A steer that went nowhere is not activity: the chat did nothing new.
     if (!(liveEvent.type === "user_message" && isDroppedSteerDeliveryState(liveEvent.deliveryState))) {
       const activityIso = nowIso();
-      managed.session.lastActivityAt = activityIso;
+      // A rename or a notice from DAEX is not work: an imported chat keeps its
+      // own date until someone writes in it.
+      const keepsImportedDate = managed.preservedImportedActivityAt != null
+        && (liveEvent.type === "session_meta_updated" || liveEvent.type === "system_notice");
+      if (!keepsImportedDate) managed.session.lastActivityAt = activityIso;
       managed.lastLiveActivityAt = activityIso;
-      if (managed.preservedImportedActivityAt && liveEvent.type !== "session_meta_updated") {
+      if (managed.preservedImportedActivityAt && !keepsImportedDate) {
         managed.preservedImportedActivityAt = null;
         sessionService.touchSessionActivity?.(managed.session.id, activityIso, { clearSettled: false });
         sessionService.notifyChanged?.(managed.session.id);
@@ -68215,75 +68225,21 @@ export function createAgentChatService(args: {
     );
   };
 
-  // Make a regular Work fork only after a person submits their first prompt.
-  // No source credentials, provider resume ids, permission flags or commands
-  // can enter this path. The ordinary pinned send consumes the replay once.
-  const t3Forks = new Set<string>();
-  const forkT3History = async (args: T3Fork): Promise<T3ForkResult> => {
-    if (!isT3History(args?.sourceId) || typeof args.requestId !== "string" || !/^[a-f0-9-]{36}$/.test(args.requestId)) {
-      throw new Error("Invalid T3 Code request.");
-    }
-    const source = sessionService.get(args.sourceId);
-    if (!source || source.archivedAt || source.toolType !== "t3-chat") throw new Error("This copy is unavailable.");
-    const model = MODEL_REGISTRY.find(row => row.id === args.modelId && !row.deprecated);
-    if (!model || (model.providerRoute !== "codex-cli" && model.providerRoute !== "claude-cli") ||
-        (args.effort !== undefined && (args.effort === "ultracode" || !model.reasoningTiers?.includes(args.effort)))) {
-      throw new Error("Choose an available model and reasoning effort.");
-    }
-    const provider = model.providerRoute === "codex-cli" ? "codex" : "claude";
-    const idempotencyKey = "t3:" + args.sourceId + ":" + args.requestId;
-    const id = deterministicChatSessionId(idempotencyKey);
-    if (t3Forks.has(id) || sessionService.get(id)) throw new Error("Check Work for the existing continuation.");
-    t3Forks.add(id);
-    let createdId: string | undefined;
-    try {
-      const history = readFullTranscriptEnvelopesForSessionId(source.id);
-      // Reconstruct plain text even on reopened/synced copies. A source row
-      // must never supply attachments, executable cards or provider metadata.
-      let size = 0;
-      const rows = history.map(({ event, timestamp, sequence }, index): AgentChatEventEnvelope => {
-        if ((event.type !== "user_message" && event.type !== "text") || typeof event.text !== "string" ||
-            sequence !== index + 1 || index >= 10_000 || (size += Buffer.byteLength(event.text)) > 4 * 1024 * 1024) {
-          throw new Error("Incomplete T3 Code transcript.");
-        }
-        const messageId = "t3-history:" + index;
-        return {
-          sessionId: id, timestamp,
-          event: event.type === "user_message" ? { type: "user_message", text: event.text, messageId }
-            : { type: "text", text: event.text, messageId, itemId: messageId },
-          provenance: { providerOrigin: "handoff_fork", sourceSessionId: source.id, targetKind: "external_import" },
-        };
-      });
-      const transcript = buildTranscriptReplayDocument(rows, { detail: "compact" });
-      // Consent for a shorter replay covers only the newest complete turns.
-      // Ordinary handoffs may pin a much older opening question as well.
-      const fit = fitTranscriptReplayToBudget(
-        { ...transcript, firstUserEntry: null },
-        Math.min(replayBudgetChars(model.contextWindow), replayMaxCharsForProvider(provider) ?? Infinity),
-      );
-      if (!fit.keptTurnCount || (fit.truncated && args.acceptedTurnCount !== fit.keptTurnCount)) {
-        return { kind: "shortened", kept: fit.keptTurnCount, total: fit.turnCount };
-      }
-      const created = await createSessionInternal({
-        deferProviderWarmup: true, rememberLaunchDefaults: false,
-        idempotencyKey, laneId: source.laneId, provider, model: model.providerModelId, modelId: model.id,
-        reasoningEffort: args.effort, permissionMode: "default", fastMode: false,
-        surface: "work", title: source.title || "T3 Code conversation",
-      });
-      createdId = created.id;
-      if (created.id !== id || created.modelId !== model.id || created.provider !== provider) throw new Error("Model unavailable.");
-      const managed = ensureManagedSession(created.id);
-      await appendImportedChatEvents(managed, rows);
-      managed.pendingTranscriptReplay = fit.text;
+  const forkT3History = createT3Fork({
+    source: (id) => sessionService.get(id),
+    exists: (id) => sessionService.get(id) != null,
+    readTranscript: readFullTranscriptEnvelopesForSessionId,
+    sessionIdFor: deterministicChatSessionId,
+    create: createSessionInternal,
+    async seed(id, rows, replay) {
+      const managed = ensureManagedSession(id);
+      managed.pendingTranscriptReplay = replay;
       persistChatState(managed);
-      return { kind: "ready", session: created };
-    } catch (error) {
-      if (createdId) await deleteSession({ sessionId: createdId }).catch(() => undefined);
-      throw error;
-    } finally {
-      t3Forks.delete(id);
-    }
-  };
+      await appendImportedChatEvents(managed, rows);
+      persistChatState(managed);
+    },
+    remove: (sessionId) => deleteSession({ sessionId }),
+  });
 
   const handoffSession = async (args: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {
     const cliSource = sessionService.get(typeof args.sourceSessionId === "string" ? args.sourceSessionId.trim() : "");
@@ -73056,6 +73012,12 @@ export function createAgentChatService(args: {
     }
   };
 
+  /** The dates in a Claude transcript's lines, else when its file last changed. */
+  const claudeTranscriptDates = (transcriptPath: string, lines: readonly string[], importedAt: number) => {
+    const range = extractExternalImportTimestampRangeFromClaudeLines(lines, importedAt);
+    return range.latestMs == null ? { ...range, latestMs: safeFileMtimeMs(transcriptPath) } : range;
+  };
+
   const importedCreateTimestampFields = (
     timestamps: ResolvedExternalImportTimestamps | null,
   ): Partial<Pick<AgentChatCreateInternalArgs, "importedStartedAt" | "importedLastActivityAt" | "preservedImportedActivityAt">> => (
@@ -73189,26 +73151,12 @@ export function createAgentChatService(args: {
     }
 
     const importedTimestamps = preserveSourceTimestamps
-      ? (() => {
-          const skipContentScan = hasCompleteExternalImportSourceTimestamps(
-            args.sourceCreatedAt,
-            args.sourceLastActivityAt,
-            importedAt,
-          );
-          const range = skipContentScan
-            ? { earliestMs: null, latestMs: null }
-            : extractExternalImportTimestampRangeFromClaudeLines(sourceRead.lines, importedAt);
-          const fallbackMtimeMs = !skipContentScan && args.sourceLastActivityAt == null && range.latestMs == null
-            ? safeFileMtimeMs(source.transcriptPath)
-            : null;
-          return resolveExternalImportTimestamps({
-            importedAtMs: importedAt,
-            sourceCreatedAt: args.sourceCreatedAt,
-            sourceLastActivityAt: args.sourceLastActivityAt ?? fallbackMtimeMs,
-            contentEarliestMs: range.earliestMs,
-            contentLatestMs: range.latestMs,
-          });
-        })()
+      ? resolveExternalImportTimestamps({
+          importedAtMs: importedAt,
+          sourceCreatedAt: args.sourceCreatedAt,
+          sourceLastActivityAt: args.sourceLastActivityAt,
+          readContentRange: () => claudeTranscriptDates(source.transcriptPath, sourceRead.lines, importedAt),
+        })
       : null;
 
     let targetClaudeSessionId = externalSessionId;
@@ -73496,20 +73444,12 @@ export function createAgentChatService(args: {
       sessionService.setResumeCommand(managed.session.id, `chat:codex:${targetThreadId}`);
       const timestampSource = sourceThreadMeta ?? readThread;
       const importedTimestamps = preserveSourceTimestamps
-        ? (() => {
-            const sourceCreated = args.sourceCreatedAt ?? timestampSource.createdAt;
-            const sourceLast = args.sourceLastActivityAt ?? timestampSource.updatedAt;
-            const range = hasCompleteExternalImportSourceTimestamps(sourceCreated, sourceLast, importedAt)
-              ? { earliestMs: null, latestMs: null }
-              : extractExternalImportTimestampRangeFromCodexTurns(timestampSource.turns, importedAt);
-            return resolveExternalImportTimestamps({
-              importedAtMs: importedAt,
-              sourceCreatedAt: sourceCreated,
-              sourceLastActivityAt: sourceLast,
-              contentEarliestMs: range.earliestMs,
-              contentLatestMs: range.latestMs,
-            });
-          })()
+        ? resolveExternalImportTimestamps({
+            importedAtMs: importedAt,
+            sourceCreatedAt: args.sourceCreatedAt ?? timestampSource.createdAt,
+            sourceLastActivityAt: args.sourceLastActivityAt ?? timestampSource.updatedAt,
+            readContentRange: () => extractExternalImportTimestampRangeFromCodexTurns(timestampSource.turns, importedAt),
+          })
         : null;
       if (importedTimestamps) {
         managed.session.createdAt = importedTimestamps.startedAt;
@@ -73704,12 +73644,8 @@ export function createAgentChatService(args: {
     const externalSessionId = args.externalSessionId.trim();
     const preserveSourceTimestamps = !reopen && options.preserveSourceTimestamps !== false;
     let envelopes: AgentChatEventEnvelope[] = [];
-    let discoveredCreatedAt: unknown = null;
-    let discoveredLastActivityAt: unknown = null;
-    let contentRange: { earliestMs: number | null; latestMs: number | null } = {
-      earliestMs: null,
-      latestMs: null,
-    };
+    // The source's own dates, and how to read the ones inside its history.
+    let sourceDates: Pick<Parameters<typeof resolveExternalImportTimestamps>[0], "sourceCreatedAt" | "sourceLastActivityAt" | "readContentRange"> = {};
     if (options.envelopes) {
       envelopes = options.envelopes;
     } else if (reopen?.replayKept && reopen.keptTranscript) {
@@ -73726,12 +73662,9 @@ export function createAgentChatService(args: {
         );
       }
       const sourceRead = readTailLines(source.transcriptPath, MAX_IMPORT_TRANSCRIPT_BYTES);
-      if (preserveSourceTimestamps && !hasCompleteExternalImportSourceTimestamps(args.sourceCreatedAt, args.sourceLastActivityAt, options.importedAt)) {
-        contentRange = extractExternalImportTimestampRangeFromClaudeLines(sourceRead.lines, options.importedAt);
-        if (args.sourceLastActivityAt == null && contentRange.latestMs == null) {
-          discoveredLastActivityAt = safeFileMtimeMs(source.transcriptPath);
-        }
-      }
+      sourceDates = {
+        readContentRange: () => claudeTranscriptDates(source.transcriptPath, sourceRead.lines, options.importedAt),
+      };
       envelopes = claudeJsonlToChatEvents(sourceRead.lines, {
         sessionId: "import-preview",
         provider: "claude",
@@ -73766,17 +73699,11 @@ export function createAgentChatService(args: {
         read.then(clear, clear);
       }
       const codexSource = await read;
-      if (preserveSourceTimestamps) {
-        discoveredCreatedAt = codexSource.createdAt;
-        discoveredLastActivityAt = codexSource.updatedAt;
-        if (!hasCompleteExternalImportSourceTimestamps(
-          args.sourceCreatedAt ?? codexSource.createdAt,
-          args.sourceLastActivityAt ?? codexSource.updatedAt,
-          options.importedAt,
-        )) {
-          contentRange = extractExternalImportTimestampRangeFromCodexTurns(codexSource.turns, options.importedAt);
-        }
-      }
+      sourceDates = {
+        sourceCreatedAt: codexSource.createdAt,
+        sourceLastActivityAt: codexSource.updatedAt,
+        readContentRange: () => extractExternalImportTimestampRangeFromCodexTurns(codexSource.turns, options.importedAt),
+      };
       envelopes = codexTurnsToChatEvents(codexSource.turns, {
         sessionId: "import-preview",
         provider: "codex",
@@ -73787,17 +73714,10 @@ export function createAgentChatService(args: {
     } else {
       const loaded = await loadExternalImportEvents(args, options.importedAt, reopen);
       envelopes = loaded.events;
-      if (preserveSourceTimestamps) {
-        discoveredCreatedAt = loaded.sourceCreatedAt;
-        discoveredLastActivityAt = loaded.sourceLastActivityAt;
-        if (!hasCompleteExternalImportSourceTimestamps(
-          args.sourceCreatedAt ?? loaded.sourceCreatedAt,
-          args.sourceLastActivityAt ?? loaded.sourceLastActivityAt,
-          options.importedAt,
-        )) {
-          contentRange = extractExternalImportTimestampRangeFromEnvelopes(loaded.events, options.importedAt);
-        }
-      }
+      sourceDates = {
+        ...loaded,
+        readContentRange: () => extractExternalImportTimestampRangeFromEnvelopes(loaded.events, options.importedAt),
+      };
     }
 
     // A replay import with nothing to replay would create an empty chat and
@@ -73814,10 +73734,9 @@ export function createAgentChatService(args: {
     const importedTimestamps = preserveSourceTimestamps
       ? resolveExternalImportTimestamps({
           importedAtMs: options.importedAt,
-          sourceCreatedAt: args.sourceCreatedAt ?? discoveredCreatedAt,
-          sourceLastActivityAt: args.sourceLastActivityAt ?? discoveredLastActivityAt,
-          contentEarliestMs: contentRange.earliestMs,
-          contentLatestMs: contentRange.latestMs,
+          sourceCreatedAt: args.sourceCreatedAt ?? sourceDates.sourceCreatedAt,
+          sourceLastActivityAt: args.sourceLastActivityAt ?? sourceDates.sourceLastActivityAt,
+          readContentRange: sourceDates.readContentRange,
         })
       : null;
 
@@ -73948,20 +73867,12 @@ export function createAgentChatService(args: {
     // Read before the chat exists, so an unreadable session creates nothing.
     const loaded = await loadExternalImportEvents(args, importedAt, reopen);
     const importedTimestamps = preserveSourceTimestamps && !reopen
-      ? (() => {
-          const sourceCreated = args.sourceCreatedAt ?? loaded.sourceCreatedAt;
-          const sourceLast = args.sourceLastActivityAt ?? loaded.sourceLastActivityAt;
-          const range = hasCompleteExternalImportSourceTimestamps(sourceCreated, sourceLast, importedAt)
-            ? { earliestMs: null, latestMs: null }
-            : extractExternalImportTimestampRangeFromEnvelopes(loaded.events, importedAt);
-          return resolveExternalImportTimestamps({
-            importedAtMs: importedAt,
-            sourceCreatedAt: sourceCreated,
-            sourceLastActivityAt: sourceLast,
-            contentEarliestMs: range.earliestMs,
-            contentLatestMs: range.latestMs,
-          });
-        })()
+      ? resolveExternalImportTimestamps({
+          importedAtMs: importedAt,
+          sourceCreatedAt: args.sourceCreatedAt ?? loaded.sourceCreatedAt,
+          sourceLastActivityAt: args.sourceLastActivityAt ?? loaded.sourceLastActivityAt,
+          readContentRange: () => extractExternalImportTimestampRangeFromEnvelopes(loaded.events, importedAt),
+        })
       : null;
 
     let createdSessionId: string | null = null;

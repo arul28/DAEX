@@ -445,6 +445,8 @@ function SessionContextMenuPanel({
   const menuPosition = clampedPosition ?? { left: x, top: y };
   const isRunning = session.status === "running";
   const isChat = isChatToolType(session.toolType);
+  // A T3 Code copy archives and deletes like a chat, but no agent runs behind it.
+  const isLiveChat = isChat && session.toolType !== "t3-chat";
   const parentName = parentSessionTitle?.trim() || "the chat that started it";
   // An agent CLI (Claude Code, Codex, …) hands off, archives and deletes like a chat.
   const isAgentCli = !isChat && Boolean(session.tracked) && isTrackedAgentCliToolType(session.toolType ?? null);
@@ -465,7 +467,7 @@ function SessionContextMenuPanel({
     // window without it never schedules a state write it cannot answer.
     // A chat still being set up or on a read-only/unavailable machine has no
     // live rules read yet, and its menu shows only safe local actions.
-    if (!isChat || launchPending || Boolean(readOnlyReason) || !automationRulesReadable()) {
+    if (!isLiveChat || launchPending || Boolean(readOnlyReason) || !automationRulesReadable()) {
       setScopedHandoffRules(null);
       return undefined;
     }
@@ -479,7 +481,7 @@ function SessionContextMenuPanel({
       setScopedHandoffRules(rules);
     });
     return () => { cancelled = true; };
-  }, [binding, isChat, launchPending, readOnlyReason, session.id]);
+  }, [binding, isLiveChat, launchPending, readOnlyReason, session.id]);
   const canonicalPhase = sessionCanonicalUiState(session).phase;
   const isActivelyRunning = sessionIsMidFlight(session);
   // Snooze is a visibility overlay, so it is read from the shared snooze
@@ -682,7 +684,7 @@ function SessionContextMenuPanel({
     const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
     return canRename || !fields.includes("title");
   });
-  const showNameStatusSubmenu = !tagging && isChat && Boolean(onRegenerateMetadata) && metadataActions.length > 0;
+  const showNameStatusSubmenu = !tagging && isLiveChat && Boolean(onRegenerateMetadata) && metadataActions.length > 0;
   const renderNameStatusContent = (): ReactNode => {
     if (renaming) return renameInput;
     const regenerateMetadata = onRegenerateMetadata;
@@ -1083,7 +1085,7 @@ function SessionContextMenuPanel({
             a rule that fires on limit/failure/end. Auto handoff used to be a
             bare row here; folding it in keeps "where should this chat go" in a
             single place instead of split across the menu. */}
-        {isChat ? (
+        {isLiveChat ? (
           <MenuSubmenu
             label="Hand off"
             icon={<MenuRowIcon icon={ArrowBendUpRight} />}
@@ -1143,7 +1145,7 @@ function SessionContextMenuPanel({
         {/* Chats only: a provider CLI or a shell has no chain, nor does a
             chat the host's rule refuses (the CTO, a subagent, a side chat).
             The editor reads and writes on the row's own machine (`binding`). */}
-        {isChat && !launchPending && !fallbackChainUnsupportedReason(session) && binding ? (
+        {isLiveChat && !launchPending && !fallbackChainUnsupportedReason(session) && binding ? (
           <button
             type="button"
             data-testid="session-menu-fallback-chain"
@@ -1352,7 +1354,7 @@ function SessionContextMenuPanel({
             Archive
           </button>
         ) : null}
-        {isChat ? (
+        {isLiveChat ? (
           <button
             type="button"
             data-testid="session-menu-restart-agent"

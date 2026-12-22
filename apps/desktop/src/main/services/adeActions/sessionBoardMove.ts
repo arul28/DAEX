@@ -851,7 +851,8 @@ export function createSessionBoardMoveActions(deps: {
       // after the toast said it had moved.
       const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
       const chatService = deps.agentChatService;
-      const canTellAgent = isChatToolType(rawRow.toolType)
+      // A T3 Code copy has no agent to tell; its status still moves.
+      const canTellAgent = (isChatToolType(rawRow.toolType) && rawRow.toolType !== "t3-chat")
         || (
           agentCli
           && typeof chatService?.typeIntoAgentCli === "function"

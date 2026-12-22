@@ -23,6 +23,7 @@ import {
   ANDROID_EMULATOR_LIFECYCLE_TIMEOUT_MS,
   AI_STATUS_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+  T3_HISTORY_CALL_TIMEOUT_MS,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { REMOTE_RUNTIME_EVENT_SETUP_IPC_TIMEOUT_MS } from "../remoteRuntime/remoteEventSetup";
 import { REMOTE_RUNTIME_SYNC_IPC_TIMEOUT_MS } from "../remoteRuntime/pairedRuntimeRoutes";
@@ -639,12 +640,14 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return 75_000;
     case IPC.appListOnboardingProjectChats:
       return 40_000;
-    // The database read is bounded at 30 s and a new chat's copy at 60 s. The
-    // preferences file waits on a native dialog, like the choosers below.
+    case IPC.appT3Fork:
+      return localRuntimeCallIpcTimeoutMs(T3_HISTORY_CALL_TIMEOUT_MS);
+    // The database read is bounded at 30 s. The preferences file waits on a
+    // native dialog, like the choosers below.
     case IPC.appT3Import: {
       const action = (args[0] as { action?: unknown } | undefined)?.action;
       if (action === "savePreferences" || action === "pickPreferences") return 10 * 60_000;
-      return action === "fork" ? 75_000 : 40_000;
+      return 40_000;
     }
     case IPC.archiveRestore:
       return localRuntimeActionIpcTimeoutMs("archive", "restore");

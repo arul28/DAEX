@@ -113,7 +113,7 @@ export function extractExternalImportTimestampRangeFromClaudeLines(
 }
 
 /** True when both source timestamps are already valid and ordered, avoiding extra content scans. */
-export function hasCompleteExternalImportSourceTimestamps(
+function hasCompleteSourceTimestamps(
   sourceCreatedAt: unknown,
   sourceLastActivityAt: unknown,
   importedAtMs: number,
@@ -194,14 +194,17 @@ export function resolveExternalImportTimestamps(input: {
   importedAtMs: number;
   sourceCreatedAt?: unknown;
   sourceLastActivityAt?: unknown;
-  contentEarliestMs?: number | null;
-  contentLatestMs?: number | null;
+  /** Reads the dates inside the history. Runs only when the source's own dates do not settle both ends. */
+  readContentRange?: () => ExternalImportTimestampRange;
 }): ResolvedExternalImportTimestamps {
   const importedAtMs = Number.isFinite(input.importedAtMs) ? Math.floor(input.importedAtMs) : Date.now();
+  const range = hasCompleteSourceTimestamps(input.sourceCreatedAt, input.sourceLastActivityAt, importedAtMs)
+    ? undefined
+    : input.readContentRange?.();
   const sourceCreated = parseValidExternalImportTimestampMs(input.sourceCreatedAt, importedAtMs);
   const sourceLast = parseValidExternalImportTimestampMs(input.sourceLastActivityAt, importedAtMs);
-  const contentEarliest = parseValidExternalImportTimestampMs(input.contentEarliestMs, importedAtMs);
-  const contentLatest = parseValidExternalImportTimestampMs(input.contentLatestMs, importedAtMs);
+  const contentEarliest = parseValidExternalImportTimestampMs(range?.earliestMs, importedAtMs);
+  const contentLatest = parseValidExternalImportTimestampMs(range?.latestMs, importedAtMs);
 
   const resolvedLastMs = sourceLast ?? contentLatest ?? sourceCreated ?? importedAtMs;
   const resolvedStartMs = sourceCreated != null && sourceCreated <= resolvedLastMs

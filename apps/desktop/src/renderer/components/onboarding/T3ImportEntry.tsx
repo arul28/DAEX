@@ -1,7 +1,6 @@
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import { DownloadSimple } from "@phosphor-icons/react";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
 import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
 import { browserSettingsActions, useBrowserSettings } from "../chat/browser/browserSettings";
 import { MODEL_REGISTRY } from "../../../shared/modelRegistry";
@@ -26,7 +25,7 @@ function Review({ onClose }: { onClose: (roots: string[]) => void }) {
       }
       if (patch.favorites?.length) {
         const { addModelFavorites } = await import("../shared/ModelPicker/useModelFavorites");
-        addModelFavorites(patch.favorites.flatMap(favorite => matchT3Model(favorite, MODEL_REGISTRY)?.modelId ?? []));
+        await addModelFavorites(patch.favorites.flatMap(favorite => matchT3Model(favorite, MODEL_REGISTRY)?.modelId ?? []));
       }
     }} />;
 }
@@ -58,10 +57,7 @@ export function T3ImportEntry({ onboarding = false, disabled, onImported }: {
     </button>
     {open && <Suspense fallback={null}><Review onClose={roots => {
       setOpen(false);
-      if (roots.length) {
-        window.dispatchEvent(new Event(RECENT_PROJECTS_CHANGED_EVENT));
-        onImported?.(roots);
-      }
+      if (roots.length) onImported?.(roots);
     }} /></Suspense>}
   </>;
 }

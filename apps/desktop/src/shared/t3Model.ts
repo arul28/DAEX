@@ -37,6 +37,16 @@ export function isT3Model(value: unknown): value is T3Model {
     typeof model === "string" && TOKEN.test(model) && (effort === undefined || (typeof effort === "string" && EFFORT.test(effort)));
 }
 
+/** Whether a copied chat can continue in this DAEX model: a current Codex or Claude one. */
+export function continuesT3Chat(row: ModelDescriptor): boolean {
+  return !row.deprecated && Object.values(PROVIDERS).some(({ route }) => route === row.providerRoute);
+}
+
+/** The efforts a continued chat may ask for. Ultracode is an orchestration, not an effort T3 Code has. */
+export function t3EffortTiers(row: ModelDescriptor): string[] {
+  return (row.reasoningTiers ?? []).filter((tier) => tier !== "ultracode");
+}
+
 /**
  * The one non-deprecated DAEX catalog row whose provider model id is exactly
  * this T3 model, with the effort kept only when that row offers it. No aliases.
@@ -49,8 +59,7 @@ export function matchT3Model(
   const rows = catalog.filter((row) =>
     row.providerRoute === PROVIDERS[model.provider].route && row.providerModelId === model.model && !row.deprecated);
   if (rows.length !== 1) return null;
-  const effort = model.effort && model.effort !== "ultracode" && rows[0].reasoningTiers?.includes(model.effort)
-    ? model.effort : undefined;
+  const effort = model.effort && t3EffortTiers(rows[0]).includes(model.effort) ? model.effort : undefined;
   return {
     modelId: rows[0].id,
     t3Model: effort ? { provider: model.provider, model: model.model, effort } : { provider: model.provider, model: model.model },

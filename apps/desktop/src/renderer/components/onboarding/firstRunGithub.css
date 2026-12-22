@@ -1,28 +1,45 @@
 /* "Connect GitHub" in "Choose your projects" (`FirstRunGithubStrip.tsx`): one
-   row in the cell look of `firstRunDevices.css`. The line under the title holds
+   row across the card, icon · text · Connect. The line under the title holds
    the other ways in, and the one picked takes that line, so the card is the
    same height whatever is open. */
 .ade-fr-github {
-  margin-top: 16px;
+  margin: 22px calc(-1 * var(--choose-pad)) 0;
+  padding: 14px var(--choose-pad);
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
+  border-top: 1px solid var(--gate-rule);
+  transition: background-color 220ms ease;
 }
 
-.ade-fr-github > .ade-fr-device-text {
+.ade-fr-github-mark { flex: 0 0 auto; color: var(--color-fg); }
+
+.ade-fr-github-text {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
-.ade-fr-github :is(.ade-fr-device-title, .ade-fr-device-sub) {
+.ade-fr-github-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-fg);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* The gate's own primary (`.ade-glass-primary`), sized for a row. */
-.ade-fr-github-connect.ade-glass-primary {
+.ade-fr-github-sub {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--gate-text-2);
+}
+
+/* The gate's own button, sized for a row. Quiet when another one is the primary. */
+.ade-fr-github-connect:is(.ade-glass-primary, .ade-glass-secondary) {
   flex: 0 0 auto;
   width: auto;
   height: 32px;
@@ -37,8 +54,7 @@
   align-items: center;
   gap: 2px;
   min-width: 0;
-  min-height: 17px;
-  margin-top: 3px;
+  line-height: 1.4;
   font-size: 11.5px;
   color: var(--gate-text-2);
 }
@@ -53,6 +69,8 @@
   padding: 1px 4px;
   color: var(--gate-accent-text);
 }
+
+.ade-fr-github-panel .ade-fr-text-btn:first-child { padding-left: 0; }
 
 .ade-fr-github-panel .ade-fr-text-btn:hover {
   color: var(--color-fg);
@@ -100,50 +118,12 @@
   }
 }
 
-/* The card's place in Choose your projects: above the list, one primary, the finish and waiting rows. */
-/* Single horizontal row: icon · tightly spaced text stack · Connect button on the right. */
-.ade-fr-projects .ade-fr-github {
-  margin: 22px calc(-1 * var(--choose-pad)) 0;
-  padding: 14px var(--choose-pad);
-  gap: 14px;
-  border-top: 1px solid var(--gate-rule);
-  transition: background-color 220ms ease;
-}
-
-.ade-fr-projects .ade-fr-github .ade-fr-device-glyph {
-  width: 20px;
-  height: 20px;
-  border-radius: 0;
-  background: none;
-  color: var(--color-fg);
-}
-
-.ade-fr-projects .ade-fr-github .ade-fr-device-text {
-  gap: 3px;
-}
-
-.ade-fr-projects .ade-fr-github .ade-fr-github-panel {
-  margin-top: 0;
-  min-height: 0;
-  line-height: 1.4;
-}
-
-.ade-fr-projects .ade-fr-github .ade-fr-github-panel .ade-fr-text-btn:first-child {
-  padding-left: 0;
-}
-
-/* The description wraps; the title stays one line. */
-.ade-fr-github .ade-fr-device-sub.ade-fr-github-sub {
-  white-space: normal;
-  overflow: visible;
-}
-
-.ade-fr-projects .ade-fr-github.ade-fr-github--loading {
+.ade-fr-github.ade-fr-github--loading {
   min-height: 64px;
 }
 
 /* Connected: one quiet line, no nag. */
-.ade-fr-projects .ade-fr-github.ade-fr-github--done {
+.ade-fr-github.ade-fr-github--done {
   gap: 9px;
   padding-block: 11px;
   font-size: 12.5px;
@@ -161,28 +141,18 @@
 }
 
 /* "Open from GitHub" before GitHub is connected draws the eye here once. */
-.ade-fr-projects .ade-fr-github[data-cue="true"] {
+.ade-fr-github[data-cue="true"] {
   background-color: color-mix(in srgb, var(--gate-violet) 16%, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .ade-fr-projects .ade-fr-github[data-cue="true"] {
+  html:not([data-motion="reduced"]) .ade-fr-github[data-cue="true"] {
     animation: ade-fr-github-cue 700ms ease-out 2;
   }
 }
 
 @keyframes ade-fr-github-cue {
   50% { background-color: color-mix(in srgb, var(--gate-violet) 34%, transparent); }
-}
-
-/* The quiet Connect (another button on the card is the primary). */
-.ade-fr-github .ade-fr-github-connect.ade-glass-secondary {
-  flex: 0 0 auto;
-  width: auto;
-  height: 32px;
-  padding: 0 14px;
-  border-radius: 9px;
-  font-size: 12.5px;
 }
 
 /* While GitHub's page is open: where to finish, and the ways out beside it. */

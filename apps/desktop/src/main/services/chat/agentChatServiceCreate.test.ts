@@ -133,12 +133,22 @@ describe("createAgentChatService", () => {
       await expect(service.importT3History(page.histories)).rejects.toThrow();
       expect(sessions.list()).toHaveLength(0);
       db.run("drop trigger fail_import");
-      expect(await service.importT3History(page.histories)).toEqual({ copied: 1, existing: 0 });
+      // The stopped copy is rewritten when T3 has added messages since, and a
+      // batch that fails later still reports the chats it already saved.
+      const [first] = page.histories;
+      const blocked = "t3-" + "b".repeat(64);
+      db.run(`create trigger fail_import before insert on terminal_sessions when new.id='${blocked}' begin select raise(abort, 'interrupted'); end`);
+      expect(await service.importT3History([
+        { ...first, messages: [...first.messages, { role: "assistant", text: "```scene\nrun()\n```", at: now }] },
+        { ...first, id: blocked },
+      ])).toEqual({ copied: 1, existing: 0, failed: expect.stringContaining("interrupted") });
+      db.run("drop trigger fail_import");
       expect(await service.importT3History(page.histories)).toEqual({ copied: 0, existing: 1 });
       const [row] = sessions.list();
       expect(row).toMatchObject({ startedAt: now, settledAt: now, toolType: "t3-chat", resumeCommand: null, status: "completed" });
       const history = await service.getChatEventHistoryPage(row.id, { beforeOffset: 0, afterOffset: 0 });
-      expect(history.events.map(event => event.event.type)).toEqual(["user_message", "text"]);
+      expect(history.events.map(event => event.event.type)).toEqual(["user_message", "text", "text"]);
+      expect(history.events[2].event).toMatchObject({ text: "```text\nrun()\n```" });
       await expect(service.sendMessage({ sessionId: row.id, text: "hello" })).rejects.toThrow("copy from T3 Code");
       await expect(service.handoffSession({ sourceSessionId: row.id, targetModelId: "openai/gpt-5.4", mode: "fork" })).rejects.toThrow("read-only");
       expect(history.events[0].provenance?.t3Model).toEqual({ provider: "claude", model: "claude-fable-5-2", effort: "high" });
@@ -153,7 +163,16 @@ describe("createAgentChatService", () => {
       expect(result.session).toMatchObject({ modelId: fork.modelId, provider: "claude", reasoningEffort: "high", permissionMode: "default" });
       expect(readPersistedChatState(id).pendingTranscriptReplay).toContain("Answer");
       expect(send).not.toHaveBeenCalled();
-      await expect(service.forkT3History(fork)).rejects.toThrow("existing continuation");
+      // A retry whose first answer got lost finds the same chat, whole again
+      // when the app stopped before every turn was written.
+      expect(await service.forkT3History(fork)).toMatchObject({ kind: "ready", session: { id } });
+      const written = path.join(tmpRoot, ".ade", "transcripts", "chat", `${id}.jsonl`);
+      const lines = fs.readFileSync(written, "utf8").split("\n");
+      fs.writeFileSync(written, lines[0] + "\n");
+      expect(await service.forkT3History(fork)).toMatchObject({ kind: "ready", session: { id } });
+      expect(fs.readFileSync(written, "utf8").match(/t3-history:/g)?.length).toBe(lines.join("").match(/t3-history:/g)?.length);
+      expect(readPersistedChatState(id).pendingTranscriptReplay).toContain("Answer");
+      expect(send).not.toHaveBeenCalled();
       await service.sendMessage({ sessionId: id, text: "A follow up" }, { awaitDispatch: true });
       const sent = JSON.stringify(send.mock.calls);
       expect(sent).toContain("Question");

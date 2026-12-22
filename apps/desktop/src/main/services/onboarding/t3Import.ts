@@ -11,7 +11,7 @@ type Services = {
   knownRoots(): string[];
   read(request: T3Read): Promise<T3Plan | T3Page>;
   add(roots: string[]): Promise<void>;
-  save(root: string, histories: T3History[]): Promise<{ copied: number; existing: number }>;
+  save(root: string, histories: T3History[]): Promise<{ copied: number; existing: number; failed?: string }>;
   warn(event: string, details: Record<string, unknown>): void;
 };
 
@@ -59,6 +59,7 @@ export function createT3Import(services: Services) {
             const saved = await services.save(project.root, page.histories);
             progress.copied += saved.copied;
             progress.existing += saved.existing;
+            if (saved.failed) throw new Error(saved.failed);
             progress.skipped += page.histories.length - saved.copied - saved.existing;
           }
           progress.skipped += page.processed - page.histories.length;
@@ -79,12 +80,12 @@ export function createT3Import(services: Services) {
     }
   }
 
-  return async (owner: number, request: Exclude<T3Request, { action: "fork" }>, chooseFile?: (save: boolean) => Promise<string | undefined>): Promise<T3Result> => {
+  return async (owner: number, request: T3Request, chooseFile?: (save: boolean) => Promise<string | undefined>): Promise<T3Result> => {
     if (request.action === "detect") {
       return { kind: "detected", found: await fs.stat(t3Directory()).then(s => s.isDirectory(), () => false) };
     }
     if (request.action === "preview") {
-      if (scanning || (current?.progress && !current.progress.done)) throw new Error("Another import is running.");
+      if (scanning || (current?.progress && !current.progress.done)) return { kind: "running" };
       scanning = true;
       try {
         const plan = await services.read({ mode: "preview", knownRoots: services.knownRoots() });

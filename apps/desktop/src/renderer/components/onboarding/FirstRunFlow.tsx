@@ -37,7 +37,6 @@ import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import "./firstRunWelcome.css";
 import "./firstRunProjects.css";
-import "./firstRunDevices.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { BRAND } from "../../../shared/brand";
 
@@ -290,9 +289,9 @@ export function FirstRunProjects({
   const projects = useMemo(() => {
     const discovered = discovery.phase === "ready" ? discovery.projects : [];
     if (!t3Roots.length) return discovered;
-    const rows = discovered.map(p => t3Roots.includes(p.rootPath) ? { ...p, inAde: true } : p);
+    const rows = discovered.map(p => t3Roots.some(root => arePathsEqual(root, p.rootPath)) ? { ...p, inAde: true } : p);
     for (const root of t3Roots) {
-      if (!rows.some(p => p.rootPath === root)) rows.push({ ...folderCandidate(root), inAde: true });
+      if (!rows.some(p => arePathsEqual(p.rootPath, root))) rows.push({ ...folderCandidate(root), inAde: true });
     }
     return rows;
   }, [discovery, t3Roots]);
@@ -539,10 +538,8 @@ export function FirstRunProjects({
           {githubCue ? (
             <span className="ade-fr-github-cue" role="status">Connect GitHub above to browse your repos</span>
           ) : null}
-          <T3ImportEntry onboarding disabled={busy} onImported={(roots) => {
-            setT3Roots((previous) => [...new Set([...previous, ...roots])]);
-            setImporting((previous) => new Set([...previous].filter((root) => !roots.includes(root))));
-          }} />
+          <T3ImportEntry onboarding disabled={busy}
+            onImported={(roots) => setT3Roots((previous) => [...new Set([...previous, ...roots])])} />
         </div>
       </section>
 
@@ -760,7 +757,7 @@ export function ProjectRow({
                 <span className="ade-fr-marks-more">+{project.providers.length - MAX_ROW_MARKS}</span>
               ) : null}
             </span>
-            <span className="ade-fr-import-label">
+            <span>
               {importOn ? (narrowed ? `${included} of ${chatsLabel}` : chatsLabel) : `Add ${chatsLabel}`}
             </span>
             {importOn ? <Check size={11} weight="bold" aria-hidden="true" /> : <Plus size={11} weight="bold" aria-hidden="true" />}

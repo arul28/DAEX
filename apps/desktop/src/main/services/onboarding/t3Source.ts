@@ -110,11 +110,12 @@ function resolveProjects(row: Row, knownRoots: string[]) {
     try {
       const candidate = resolveOnboardingFolder({ folder: fs.realpathSync.native(folder), knownRoots });
       if (candidate) candidates.set(fs.realpathSync.native(candidate.rootPath), candidate);
+      else unresolved = true;
     } catch { unresolved = true; }
   }
   const matches = Array.from(candidates.values()).filter((item) => item !== null);
-  // If part of a workspace disappeared, its remaining repo cannot safely
-  // stand in for that other checkout.
+  // If part of a workspace is gone or was never a checkout, its one repo
+  // cannot safely stand in for the other folder a chat may have run in.
   return { matches, ambiguous: matches.length > 1 || (unresolved && folders.length > 1) };
 }
 
@@ -208,6 +209,8 @@ function messageReader(db: DatabaseSync, v2: boolean): (thread: string) => Itera
   return thread => timeline(thread, null, 0);
 }
 
+const countOf = (n: number, noun: string) => `${n.toLocaleString("en-US")} ${noun}${n === 1 ? "" : "s"}`;
+
 // Run exclusively in the bounded discovery child. A page rechecks the source,
 // destination and each thread's state inside one read transaction.
 export function readT3Source(request: T3Read, dir = t3Directory()): T3Plan | T3Page {
@@ -256,8 +259,8 @@ export function readT3Source(request: T3Read, dir = t3Directory()): T3Plan | T3P
       }
     }
     plan.projects = [...roots.values()];
-    if (missing) plan.warnings.push(`${missing} projects could not be matched to a local Git checkout.`);
-    if (multiple) plan.warnings.push(`${multiple} workspaces have multiple or missing repositories. Add the repositories individually. Shared chats stay in T3 Code.`);
+    if (missing) plan.warnings.push(`${countOf(missing, "project")} could not be matched to a local Git checkout.`);
+    if (multiple) plan.warnings.push(`${countOf(multiple, "workspace")} with multiple or missing repositories. Add the repositories individually. Shared chats stay in T3 Code.`);
     const v2 = filename === "statev2.sqlite";
     const threads = v2 ? "orchestration_v2_projection_threads" : "projection_threads";
     const messages = v2 ? "orchestration_v2_projection_messages" : "projection_thread_messages";
@@ -290,7 +293,7 @@ export function readT3Source(request: T3Read, dir = t3Directory()): T3Plan | T3P
         target.tickets.push({ id: row.thread_id, project: String(row.project_id) });
         target[info.snoozedUntil ? "snoozed" : info.settledAt ? "settled" : "active"]++;
       }
-      if (skipped) plan.warnings.push(`${skipped} chats left out, including unassigned, shared or incomplete threads.`);
+      if (skipped) plan.warnings.push(`${countOf(skipped, "chat")} left out: unassigned, shared, incomplete or from a project not listed here.`);
       return plan;
     }
     const thread = db.prepare(query + " and thread_id=? and project_id=?");

@@ -1157,7 +1157,7 @@ import {
 import { ipcHandlerTimeoutMs, PROJECT_ACCOUNT_LIST_TIMEOUT_MS, readRuntimeActionRequest } from "./ipcTimeouts";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, reorderRecentProjects, setRecentProjectPinned, recentProjectKey, addRecentProjectsWithoutEviction } from "../state/globalState";
 import { createT3Import } from "../onboarding/t3Import";
-import type { T3Request, T3ForkResult } from "../../../shared/t3Import";
+import type { T3Fork, T3ForkResult, T3Request } from "../../../shared/t3Import";
 import { discoverOnboardingProjects, listOnboardingProjectChats, readT3InChild } from "../onboarding/onboardingDiscoveryClient";
 import { resolveOnboardingFolder } from "../onboarding/onboardingProjectDiscovery";
 import type { RecentProject } from "../state/globalState";
@@ -1214,6 +1214,7 @@ import type { LocalRuntimeConnectionPool } from "../localRuntime/localRuntimeCon
 import {
   LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
   LOCAL_RUNTIME_SYNC_TIMEOUT_MS,
+  T3_HISTORY_CALL_TIMEOUT_MS,
   localRuntimeActionTimeoutMs,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { createProjectRecoveryService, ProjectRecoveryService, restartBrainForRepair } from "../runtime/projectRecoveryService";
@@ -5090,6 +5091,20 @@ export function registerIpc({
       return listRecentProjectSummaries({ force: true });
   };
   handle(IPC.appAddOnboardingProjects, (_event, arg) => addOnboardingProjects(arg));
+  /** Runs a T3 Code step in the brain that owns a local project, or in this process when it runs projects itself. */
+  const onLocalT3Project = async <T>(
+    root: string,
+    method: "desktop.importT3History" | "desktop.forkT3History",
+    args: Record<string, unknown>,
+    here: (chat: ReturnType<typeof createAgentChatService>) => Promise<T>,
+  ): Promise<T> => {
+    if (localRuntimeConnectionPool) {
+      return localRuntimeConnectionPool.callSyncForRoot<T>(root, method, args, { timeoutMs: T3_HISTORY_CALL_TIMEOUT_MS });
+    }
+    const chat = getProjectContext?.(root)?.agentChatService;
+    if (!chat) throw new Error("Project unavailable");
+    return here(chat);
+  };
   const t3Import = createT3Import({
     warn: (event, details) => getCtx().logger.warn(event, details),
     knownRoots: localRecentRoots,
@@ -5097,41 +5112,28 @@ export function registerIpc({
     add: async (roots) => {
       for (let i = 0; i < roots.length; i += 40) await addOnboardingProjects({ rootPaths: roots.slice(i, i + 40) });
     },
-    save: async (root, histories) => {
-      if (localRuntimeConnectionPool) {
-        return localRuntimeConnectionPool.callSyncForRoot<{ copied: number; existing: number }>(
-          root, "desktop.importT3History", { histories }, { timeoutMs: 60_000 },
-        );
-      }
-      const chat = getProjectContext?.(root)?.agentChatService;
-      if (!chat) throw new Error("Project unavailable");
-      return chat.importT3History(histories);
-    },
+    save: (root, histories) => onLocalT3Project(
+      root, "desktop.importT3History", { histories }, (chat) => chat.importT3History(histories),
+    ),
   });
-  handle(IPC.appT3Import, async (event, request: T3Request) => {
-    if (request.action !== "fork") return t3Import(event.sender.id, request, async save => {
-      const parent = BrowserWindow.fromWebContents(event.sender);
-      if (!parent) throw new Error("Window unavailable.");
-      const filters = [{ name: "T3 Code preferences", extensions: ["json"] }];
-      if (save) {
-        const result = await dialog.showSaveDialog(parent, { filters, defaultPath: "t3-preferences.json" });
-        return result.canceled ? undefined : result.filePath;
-      }
-      const result = await dialog.showOpenDialog(parent, { filters, properties: ["openFile"] });
-      return result.canceled ? undefined : result.filePaths[0];
-    });
-    // Pin the new chat to the local project that displayed the copy, even
-    // when the foreground project changed while the person was composing.
-    const { root, fork } = request;
-    if (!localRecentRoots().includes(root)) throw new Error("Reopen the local project to continue.");
-    if (localRuntimeConnectionPool) {
-      return localRuntimeConnectionPool.callSyncForRoot<T3ForkResult>(
-        root, "desktop.forkT3History", { fork }, { timeoutMs: 60_000 },
-      );
+  handle(IPC.appT3Import, (event, request: T3Request) => t3Import(event.sender.id, request, async save => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    if (!parent) throw new Error("Window unavailable.");
+    const filters = [{ name: "T3 Code preferences", extensions: ["json"] }];
+    if (save) {
+      const result = await dialog.showSaveDialog(parent, { filters, defaultPath: "t3-preferences.json" });
+      return result.canceled ? undefined : result.filePath;
     }
-    const chat = getProjectContext?.(root)?.agentChatService;
-    if (!chat) throw new Error("Project unavailable");
-    return chat.forkT3History(fork);
+    const result = await dialog.showOpenDialog(parent, { filters, properties: ["openFile"] });
+    return result.canceled ? undefined : result.filePaths[0];
+  }));
+  // Pin the new chat to the local project that displayed the copy, even
+  // when the foreground project changed while the person was composing.
+  handle(IPC.appT3Fork, async (event, root: string, fork: T3Fork): Promise<T3ForkResult> => {
+    // The same check that let this window read the copy.
+    const known = root && runtimeBridge.authorizedLocalRoot(BrowserWindow.fromWebContents(event.sender)?.id ?? null, root);
+    if (!known) throw new Error("Reopen the local project to continue.");
+    return onLocalT3Project(known, "desktop.forkT3History", { fork }, (chat) => chat.forkT3History(fork));
   });
 
   handle(

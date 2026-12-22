@@ -34,14 +34,18 @@
 
 .ade-fr-project-head + .ade-fr-list { margin-top: 22px; }
 
-.ade-fr-choose .ade-fr-list-head {
+.ade-fr-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   height: 40px;
   padding: 0 var(--choose-pad);
-  border-bottom: 0;
   font-size: 12px;
+  color: var(--gate-text-3);
 }
 
-.ade-fr-choose .ade-fr-list-head .ade-fr-text-btn {
+.ade-fr-list-head .ade-fr-text-btn {
   margin-right: -6px;
   font-size: 12px;
 }

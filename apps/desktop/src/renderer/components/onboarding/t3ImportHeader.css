@@ -19,8 +19,6 @@
   container-type: inline-size;
   color: var(--t3-hero-ink);
   background: #07061a;
-  border-start-start-radius: inherit;
-  border-start-end-radius: inherit;
   font-family: var(--font-sans);
 }
 

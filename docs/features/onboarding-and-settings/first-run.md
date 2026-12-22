@@ -64,8 +64,9 @@ worker reads `client-settings.json` and `settings.json`, then opens `statev2.sql
 falling back to `state.sqlite` only when v2 is absent. It checks for the
 required columns and never combines versions. Preview returns counts and
 paths. Confirmation is bound to the reviewing window for 15 minutes. The
-worker rechecks the source, project and thread version per batch, and sends
-the selected text and safe model hints to the local project runtime. The runtime writes
+worker rechecks the source, the project and each thread per batch (a chat
+deleted, archived or moved since the review is skipped), and sends the
+selected text and safe model hints to the local project runtime. The runtime writes
 complete transcript files before publishing the rows. The T3 reader is
 unavailable to remote actions and agent tools.
 

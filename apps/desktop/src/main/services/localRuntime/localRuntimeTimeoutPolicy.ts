@@ -131,6 +131,8 @@ export const LOCAL_RUNTIME_ACTION_TIMEOUT_MS = 30_000;
 export const AI_STATUS_TIMEOUT_MS = 150_000;
 export const LOCAL_RUNTIME_FILE_ACTION_TIMEOUT_MS = 8_000;
 export const LOCAL_RUNTIME_SYNC_TIMEOUT_MS = 30_000;
+/** Saves one batch of T3 Code copies, or starts a chat from one: up to 4 MB of text each. */
+export const T3_HISTORY_CALL_TIMEOUT_MS = 60_000;
 
 /**
  * How long the desktop lets a runtime it spawns take to start answering: the
