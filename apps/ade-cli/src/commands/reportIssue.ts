@@ -31,6 +31,13 @@ import {
   uploadDiagnosticReport,
   type DiagnosticUploadResult,
 } from "../../../desktop/src/shared/diagnosticsUpload";
+import {
+  REMOTE_REPORT_DEFAULT_MAX_BYTES,
+  REMOTE_REPORT_HARD_MAX_BYTES,
+  REMOTE_REPORT_MIN_MAX_BYTES,
+  truncateDiagnosticReportBytes,
+  type DiagnosticRemoteLiveReportPayload,
+} from "../../../desktop/src/shared/remoteDiagnostics";
 import { DEFAULT_ADE_ACCOUNT_DIRECTORY_URL } from "../../../desktop/src/shared/accountDirectory";
 import { getSignedInAccountAccessToken } from "../services/account/accountAuthService";
 import {
@@ -62,6 +69,8 @@ export type ReportIssueOptions = {
   headline?: string | null;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
+  /** Tighter per-log caps when embedding this report inside another machine's report. */
+  compact?: boolean;
 };
 
 export type ReportIssueResult = {
@@ -241,7 +250,11 @@ function resolveCliReportInputs(options: ReportIssueOptions): {
 export function buildCliDiagnosticReport(options: ReportIssueOptions = {}): ReportIssueResult {
   const env = options.env ?? process.env;
   const inputs = resolveCliReportInputs(options);
-  const sources = collectMachineDiagnosticSources({ env, projectRoot: inputs.projectRoot });
+  const sources = collectMachineDiagnosticSources({
+    env,
+    projectRoot: inputs.projectRoot,
+    compact: options.compact === true,
+  });
   return finishCliDiagnosticReport(options, inputs, sources, {
     machineId: readMachineTelemetryId(sources.layout.adeDir),
     ...recordedMachineFacts(sources.layout.runtimeDir),
@@ -263,6 +276,7 @@ export async function buildCliDiagnosticReportAsync(
     collectMachineDiagnosticSourcesAsync({
       env,
       projectRoot: inputs.projectRoot,
+      compact: options.compact === true,
     }),
     loadMachineTelemetryId(resolveMachineAdeLayout(env).adeDir).catch(() => null),
   ]);
@@ -270,6 +284,49 @@ export async function buildCliDiagnosticReportAsync(
     machineId,
     ...recordedMachineFacts(sources.layout.runtimeDir),
   });
+}
+
+/**
+ * Compact, already-redacted brain diagnostic response for `machine.diagnostics`
+ * RPC calls from another paired machine.
+ */
+export async function buildRemoteDiagnosticReportResponse(options: {
+  serverVersion: string;
+  projectRoot: string | null;
+  surface?: unknown;
+  maxBytes?: unknown;
+  now?: () => Date;
+}): Promise<DiagnosticRemoteLiveReportPayload> {
+  const rawSurface = typeof options.surface === "string"
+    // eslint-disable-next-line no-control-regex
+    ? options.surface.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 64)
+    : "";
+  const surface = rawSurface || "remote_diagnostics";
+  const rawMaxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes)
+    ? Math.floor(options.maxBytes)
+    : REMOTE_REPORT_DEFAULT_MAX_BYTES;
+  const maxBytes = Math.min(
+    REMOTE_REPORT_HARD_MAX_BYTES,
+    Math.max(REMOTE_REPORT_MIN_MAX_BYTES, rawMaxBytes),
+  );
+  const at = options.now?.() ?? new Date();
+  const built = await buildCliDiagnosticReportAsync({
+    cliVersion: options.serverVersion,
+    surface,
+    projectRoot: options.projectRoot,
+    compact: true,
+    now: () => at,
+  });
+  const trimmed = truncateDiagnosticReportBytes(built.report, maxBytes);
+  return {
+    report: trimmed.report,
+    truncated: trimmed.truncated,
+    machineId: built.machineId ?? null,
+    appVersion: built.appVersion,
+    platform: process.platform,
+    arch: process.arch,
+    generatedAt: at.toISOString(),
+  };
 }
 
 /**

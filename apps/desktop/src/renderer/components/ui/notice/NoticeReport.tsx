@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { CaretRight, PaperPlaneTilt } from "@phosphor-icons/react";
 import { forwardSignalToSentry } from "../../../../shared/sentry/logBridge";
+import type { DiagnosticRemoteTargetHint } from "../../../../shared/remoteDiagnostics";
 import { useAppStore } from "../../../state/appStore";
 import {
   REPORT_ERROR_LABEL,
@@ -21,7 +22,7 @@ import type { NoticeAction } from "./NoticeParts";
  * from the notice's own words; a warning that is really a failure passes one.
  * `false` turns it off (a form's "this field is required").
  */
-export type NoticeReport = {
+export type NoticeReport = DiagnosticRemoteTargetHint & {
   /** Groups the Sentry log and names the screen in the report (`work_machine_read`). */
   surface: string;
   /** A stable code for this failure (`machine_session_read_failed`). */
@@ -116,14 +117,32 @@ export function useNoticeFailure(notice: {
   // Read once, when the notice is first shown, and kept: the same error in
   // two projects is two failures (each has its own note and sent state), and
   // a toast that stays up after a project switch is still about the first.
-  const openProjectRoot = useAppStore((state) => state.project?.rootPath ?? null);
-  const [shownInProjectRoot] = useState(openProjectRoot);
+  const [shownInScope] = useState<{
+    projectRoot: string | null;
+    remoteTargetId: string | null;
+    remoteProjectId: string | null;
+  }>(() => {
+    const storeState = useAppStore.getState();
+    const binding = storeState.projectBinding;
+    return binding?.kind === "remote"
+      ? { projectRoot: null, remoteTargetId: binding.targetId, remoteProjectId: binding.projectId }
+      : { projectRoot: storeState.project?.rootPath ?? null, remoteTargetId: null, remoteProjectId: null };
+  });
+  const explicitRemoteMachineKey = report?.remoteMachineKey ?? null;
+  const remoteTargetId = report?.remoteTargetId ?? (explicitRemoteMachineKey ? null : shownInScope.remoteTargetId);
+  const remoteProjectId = report?.remoteProjectId
+    ?? (!explicitRemoteMachineKey && remoteTargetId === shownInScope.remoteTargetId
+      ? shownInScope.remoteProjectId
+      : null);
   const state = useIssueReport({
     surface: report?.surface ?? "notice",
     headline: report?.headline ?? null,
     code: report?.code ?? null,
     technicalDetail: report?.technicalDetail?.trim() || null,
-    projectRoot: report?.projectRoot ?? shownInProjectRoot,
+    projectRoot: report?.projectRoot !== undefined ? report.projectRoot : shownInScope.projectRoot,
+    remoteTargetId,
+    remoteMachineKey: explicitRemoteMachineKey,
+    remoteProjectId,
   });
   // This notice's pill opened the dialog (another notice can show the same failure).
   const openedHereRef = useRef(false);

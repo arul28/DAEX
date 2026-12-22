@@ -2980,6 +2980,25 @@ export class RemoteConnectionService {
   }
 
   /**
+   * Opportunistic machine-scoped RPC over an already-connected link.
+   * Never dials, reconnects, waits on a held reconnect, or wakes a sleeping
+   * DAEX Cloud computer. Returns `{ connected: false }` when not connected.
+   */
+  async callConnectedMachineMethod<T = unknown>(
+    targetId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ connected: true; value: T } | { connected: false }> {
+    if (!this.isConnected(targetId)) return { connected: false };
+    const target = this.registry.get(targetId);
+    if (!target) return { connected: false };
+    await this.assertAccountOwnershipAuthorized(target);
+    const result = await this.pool.callConnectedMachine(target.id, method, params, options);
+    return result.connected ? { connected: true, value: result.value as T } : { connected: false };
+  }
+
+  /**
    * After this computer sent a machine an update it answered "downloading" or
    * "installing" for: reads its update report every few seconds on the open
    * link, so an update the machine stopped without a restart ends the wait

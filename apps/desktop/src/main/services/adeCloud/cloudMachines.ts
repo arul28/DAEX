@@ -720,6 +720,8 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     /** Every computer from the last good read, when it is at most `maxAgeMs` old; else null. */
     recentInstances: (maxAgeMs: number): CloudInstance[] | null =>
       lastRead && now() - lastRead.atMs <= maxAgeMs ? lastRead.instances : null,
+    /** Synchronous in-memory check for whether `machineKey` belongs to a known cloud computer (zero network). */
+    isKnownCloudMachineKey: (machineKey: string): boolean => knownMachineKeys.has(machineKey),
     /** One box's metadata, read fresh. */
     instanceMetadata: async (instanceId: string): Promise<Record<string, string> | null> => {
       const client = await deps.client();

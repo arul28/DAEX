@@ -1077,6 +1077,7 @@ const RUNTIME_METHODS = new Set([
   "botsRegistry.call",
   "machineInfo.get",
   "machine.bootIdentity",
+  "machine.diagnostics",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
   "machine.reportPowerTransition",
@@ -4095,6 +4096,35 @@ export function createMultiProjectRpcRequestHandler(
         platform: process.platform,
         readAt: Date.now(),
       };
+    }
+
+    // Compact, already-redacted diagnostic report from this brain for another
+    // machine's "Report this error to DAEX…" / Settings report. Owner-only
+    // (`cto` role, non-agent, non-remote-brain caller); `projectId` is resolved
+    // strictly through `projectRegistry` so callers can never read arbitrary paths.
+    if (method === "machine.diagnostics") {
+      if (
+        !callerHasRoleAtLeast(callerRole(), "cto")
+        || callerIdentityIsAgent(callerIdentity())
+        || isRemoteBrainCallerClientName(callerClientName())
+      ) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "machine.diagnostics requires the cto role.",
+        );
+      }
+      const params = safeParams(request.params);
+      const projectId = typeof params.projectId === "string" && params.projectId.trim()
+        ? params.projectId.trim()
+        : null;
+      const projectRoot = projectId ? projectRegistry.getFollowingMoves(projectId)?.rootPath ?? null : null;
+      const { buildRemoteDiagnosticReportResponse } = await import("./commands/reportIssue");
+      return await buildRemoteDiagnosticReportResponse({
+        serverVersion: options.serverVersion,
+        projectRoot,
+        surface: params.surface,
+        maxBytes: params.maxBytes,
+      });
     }
 
     if (method === "runtime/info" || method === "machineInfo.get") {

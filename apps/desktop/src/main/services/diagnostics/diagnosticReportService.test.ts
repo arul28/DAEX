@@ -11,6 +11,8 @@ import {
   diagnosticReportRoots,
   resolveRevealableDiagnosticReport,
 } from "./diagnosticReportService";
+import { collectRemoteDiagnostics } from "./remoteDiagnosticsCollector";
+import { MAX_DIAGNOSTIC_UPLOAD_BYTES } from "../../../shared/diagnosticsUpload";
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-diag-report-"));
 const emptyHome = path.join(tempRoot, "empty-home");
@@ -263,6 +265,240 @@ describe("collectDiagnosticReport", () => {
     );
 
     expect(report).toContain("## Background service definition");
+  });
+
+  it("embeds awake remote brain logs without leaking private target names, and keeps sleeping cloud boxes asleep while capturing metadata", async () => {
+    const cloudInstance = {
+      id: "a37cloudbox1",
+      name: "Secret Versic Cloud Box",
+      status: "running",
+      template: "ade@42",
+      type: "vm",
+      region: "us-east",
+      resources: { cpu: 4, memory: 16, disk: 8 },
+      url: "https://secret-cloud.example",
+      pastDue: false,
+      created: 1_700_000_000,
+      statusReason: null,
+      metadata: { ade_machine_key: "mk-secret-cloud-1" },
+      autoSleep: true,
+      idleTimeoutSeconds: 300,
+      publicPorts: [],
+      channel: "beta" as const,
+      templateVersion: "ade@42",
+      targetTemplate: "ade@42",
+      updateState: null,
+      updatedAt: 1_700_001_000_000,
+    };
+    const callConnectedMachine = vi.fn(async () => ({
+      connected: true as const,
+      value: {
+        report: "# DAEX diagnostic report\n\n## Brain\nremote.disk_pressure_exhausted",
+        truncated: false,
+        machineId: "0123456789abcdef",
+        appVersion: "1.2.151-beta.3",
+        platform: "linux",
+        arch: "x64",
+        generatedAt: "2026-12-21T23:00:00.000Z",
+      },
+    }));
+
+    const awake = await collectDiagnosticReport(
+      {
+        ...deps(),
+        collectRemoteMachineDiagnostics: (hint) => collectRemoteDiagnostics(
+          {
+            getSnapshot: () => ({
+              connectedCount: 1,
+              updatedAt: Date.now(),
+              connections: [{
+                state: "connected",
+                arch: "x64",
+                version: "1.2.151-beta.3",
+                route: { kind: "relay", endpoint: "wss://relay.example" },
+                target: {
+                  id: "target-cloud-secret",
+                  name: "Secret Versic Cloud Box",
+                  hostname: "a37cloudbox1",
+                  transport: "paired",
+                  pairedMachine: { hostIdentity: "host-1", machineKey: "mk-secret-cloud-1" },
+                  sshUser: null,
+                  port: null,
+                  sshKeyPath: null,
+                  lastSeenArch: "x64",
+                  runtimeBinaryVersion: "1.2.151-beta.3",
+                  lastConnectedAt: 1_700_002_000_000,
+                },
+                projects: [],
+                lastError: null,
+                lastAttemptedAt: null,
+                connectedAt: 1_700_002_000_000,
+              }],
+            }),
+            getCachedCloudInstances: () => [cloudInstance],
+            callConnectedMachine,
+          },
+          hint,
+        ),
+      },
+      { surface: "settings_manual", projectRoot: null },
+    );
+
+    expect(callConnectedMachine).toHaveBeenCalledTimes(1);
+    expect(awake.report).toContain("## Remote machine context");
+    expect(awake.report).toContain("Live remote logs: collected");
+    expect(awake.report).toContain("cloudStatus=running; cloudType=vm; region=us-east; resources=4cpu/16GB/8GB-disk");
+    expect(awake.report).toContain("## Remote machine report (machine#");
+    expect(awake.report).toContain("remote.disk_pressure_exhausted");
+    expect(awake.report).not.toMatch(/Secret Versic Cloud Box|target-cloud-secret|mk-secret-cloud-1|a37cloudbox1|secret-cloud\.example/);
+
+    // Sleeping cloud box: never calls RPC (never wakes), still records full cloud metadata.
+    const sleepingRpc = vi.fn();
+    const sleeping = await collectDiagnosticReport(
+      {
+        ...deps(),
+        collectRemoteMachineDiagnostics: (hint) => collectRemoteDiagnostics(
+          {
+            getSnapshot: () => ({
+              connectedCount: 0,
+              updatedAt: Date.now(),
+              connections: [{
+                state: "idle",
+                cloudResting: true,
+                arch: "x64",
+                version: "1.2.151-beta.3",
+                target: {
+                  id: "target-sleeping-1",
+                  name: "Sleeping Box",
+                  hostname: "a37cloudbox1",
+                  transport: "paired",
+                  pairedMachine: { hostIdentity: "host-1", machineKey: "mk-secret-cloud-1" },
+                  sshUser: null,
+                  port: null,
+                  sshKeyPath: null,
+                  lastSeenArch: "x64",
+                  runtimeBinaryVersion: "1.2.151-beta.3",
+                  lastConnectedAt: 1_700_002_000_000,
+                },
+                projects: [],
+                lastError: null,
+                lastAttemptedAt: null,
+                connectedAt: null,
+              }],
+            }),
+            getCachedCloudInstances: () => [{ ...cloudInstance, status: "sleeping" }],
+            callConnectedMachine: sleepingRpc,
+          },
+          hint,
+        ),
+      },
+      { surface: "settings_manual", projectRoot: null },
+    );
+
+    expect(sleepingRpc).not.toHaveBeenCalled();
+    expect(sleeping.report).toContain("Live remote logs: asleep");
+    expect(sleeping.report).toContain("cloudStatus=sleeping");
+    expect(sleeping.report).toContain("resources=4cpu/16GB/8GB-disk");
+    expect(sleeping.report).not.toContain("## Remote machine report");
+  });
+
+  it("trims JSONL-heavy embedded remote reports by JSON-encoded byte size and never sends non-cloud hostnames to cloud lookup", async () => {
+    const jsonlLine = "{\"ts\":\"2026-12-21T23:00:00.000Z\",\"event\":\"brain.log\",\"path\":\"C:\\\\Users\\\\dev\\\\repo\",\"msg\":\"\\u001b[31merror\\\"quote\\\"\"}\n";
+    const hugeRemote = jsonlLine.repeat(5_000);
+    const readCloudInstance = vi.fn(async () => null);
+    const { report } = await collectDiagnosticReport(
+      {
+        ...deps(),
+        collectRemoteMachineDiagnostics: (hint) => collectRemoteDiagnostics(
+          {
+            getSnapshot: () => ({
+              connectedCount: 1,
+              updatedAt: Date.now(),
+              connections: [{
+                state: "connected",
+                arch: "arm64",
+                version: "1.2.151",
+                target: {
+                  id: "target-local-macmini",
+                  name: "Mac Mini",
+                  hostname: "macmini",
+                  transport: "paired",
+                  pairedMachine: { hostIdentity: "h-1", machineKey: "mk-local-1" },
+                  sshUser: null,
+                  port: null,
+                  sshKeyPath: null,
+                  lastSeenArch: "arm64",
+                  runtimeBinaryVersion: "1.2.151",
+                  lastConnectedAt: 1_700_002_000_000,
+                },
+                projects: [],
+                lastError: null,
+                lastAttemptedAt: null,
+                connectedAt: 1_700_002_000_000,
+              }],
+            }),
+            readCloudInstance,
+            callConnectedMachine: async () => ({
+              connected: true,
+              value: { report: hugeRemote },
+            }),
+          },
+          hint,
+        ),
+      },
+      { surface: "settings_manual", projectRoot: null },
+    );
+
+    expect(readCloudInstance).not.toHaveBeenCalled();
+    expect(report).toContain("kind=paired");
+    expect(report).not.toContain("kind=cloud_linux");
+    const payloadBytes = Buffer.byteLength(JSON.stringify({ report }), "utf8");
+    expect(payloadBytes).toBeLessThanOrEqual(MAX_DIAGNOSTIC_UPLOAD_BYTES);
+    expect(report).toContain("remote report truncated to fit upload budget");
+
+    // A missing explicit remoteTargetId must never substitute another connected machine's logs.
+    const unexpectedRpc = vi.fn();
+    const missingExplicit = await collectDiagnosticReport(
+      {
+        ...deps(),
+        collectRemoteMachineDiagnostics: (hint) => collectRemoteDiagnostics(
+          {
+            getSnapshot: () => ({
+              connectedCount: 1,
+              updatedAt: Date.now(),
+              connections: [{
+                state: "connected",
+                arch: "arm64",
+                version: "1.2.151",
+                target: {
+                  id: "other-connected-target",
+                  name: "Other Machine",
+                  hostname: "other-box",
+                  transport: "paired",
+                  pairedMachine: { hostIdentity: "h-2", machineKey: "mk-other" },
+                  sshUser: null,
+                  port: null,
+                  sshKeyPath: null,
+                  lastSeenArch: "arm64",
+                  runtimeBinaryVersion: "1.2.151",
+                  lastConnectedAt: 1_700_002_000_000,
+                },
+                projects: [],
+                lastError: null,
+                lastAttemptedAt: null,
+                connectedAt: 1_700_002_000_000,
+              }],
+            }),
+            callConnectedMachine: unexpectedRpc,
+          },
+          hint,
+        ),
+      },
+      { surface: "notice", projectRoot: null, remoteTargetId: "removed-target-id" },
+    );
+    expect(unexpectedRpc).not.toHaveBeenCalled();
+    expect(missingExplicit.report).toContain("Live remote logs: not_connected");
+    expect(missingExplicit.report).not.toContain("## Remote machine report");
   });
 });
 

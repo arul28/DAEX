@@ -98,9 +98,12 @@ export function reportKeyOf(context: DiagnosticReportRequestPayload): string {
     context.headline ?? "",
     context.code ?? "",
     context.technicalDetail ?? "",
-    // The same text in another project, or for another captured error, is
-    // another failure: it has its own note and its own sent state.
+    // The same text in another project, on another remote machine, or for another
+    // captured error, is another failure: it has its own note and its own sent state.
     context.projectRoot ?? "",
+    context.remoteTargetId ?? "",
+    context.remoteMachineKey ?? "",
+    context.remoteProjectId ?? "",
     context.sentryEventId ?? "",
   ].join("\u0000");
 }

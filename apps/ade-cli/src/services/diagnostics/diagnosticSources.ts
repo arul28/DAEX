@@ -14,6 +14,10 @@ import {
   type DiagnosticVolumeSpace,
 } from "./diagnosticReport";
 import {
+  REMOTE_LOG_TAIL_MAX_BYTES,
+  REMOTE_LOG_TAIL_MAX_LINES,
+} from "../../../../desktop/src/shared/remoteDiagnostics";
+import {
   collectStorageEnvironment,
   type StorageEnvironment,
 } from "./storageEnvironmentProbe";
@@ -688,25 +692,27 @@ function collectServiceOutputLogs(args: {
   homeDir: string;
   runtimeDir: string;
   run: DiagnosticCommandRunner;
+  limits?: { maxLines?: number; maxBytes?: number };
 }): DiagnosticLogTail[] {
+  const limits = args.limits ?? {};
   if (args.platform === "win32") {
     // The supervisor's own lines, then the brain's stdout and stderr, which
     // the supervisor captures into one file with a stream tag per line.
     return [
-      readLogTail("Background service supervisor", resolveWindowsSupervisorLogPath({ env: args.env })),
-      readLogTail("Background service (brain output)", resolveWindowsBrainOutputLogPath({ env: args.env })),
+      readLogTail("Background service supervisor", resolveWindowsSupervisorLogPath({ env: args.env }), limits),
+      readLogTail("Background service (brain output)", resolveWindowsBrainOutputLogPath({ env: args.env }), limits),
     ];
   }
   // The brain caps these files by moving the newest 1 MB to `.1` and emptying
   // them (`copytruncateLogIfOversized`); a crash just before that is only there.
   const trimmedStderr = (filePath: string): DiagnosticLogTail[] =>
-    (fs.existsSync(`${filePath}.1`) ? [readLogTail("Background service (stderr, before the last trim)", `${filePath}.1`)] : []);
+    (fs.existsSync(`${filePath}.1`) ? [readLogTail("Background service (stderr, before the last trim)", `${filePath}.1`, limits)] : []);
   if (args.platform === "darwin") {
     const stderrPath = path.join(args.runtimeDir, "launchd.err.log");
     return [
       ...trimmedStderr(stderrPath),
-      readLogTail("Background service (stderr)", stderrPath),
-      readLogTail("Background service (stdout)", path.join(args.runtimeDir, "launchd.out.log")),
+      readLogTail("Background service (stderr)", stderrPath, limits),
+      readLogTail("Background service (stdout)", path.join(args.runtimeDir, "launchd.out.log"), limits),
     ];
   }
   // A unit installed by this version writes both streams to files
@@ -715,8 +721,8 @@ function collectServiceOutputLogs(args: {
   const stderrPath = path.join(args.runtimeDir, "systemd.err.log");
   const files = [
     ...trimmedStderr(stderrPath),
-    readLogTail("Background service (stderr)", stderrPath),
-    readLogTail("Background service (stdout)", path.join(args.runtimeDir, "systemd.out.log")),
+    readLogTail("Background service (stderr)", stderrPath, limits),
+    readLogTail("Background service (stdout)", path.join(args.runtimeDir, "systemd.out.log"), limits),
   ];
   const journal = journalPlan(args.env, args.homeDir);
   // Gated on the unit file, so a machine that never installed the service is
@@ -733,6 +739,7 @@ function collectServiceOutputLogs(args: {
       journal.command,
       journal.args,
       args.run,
+      limits,
     ),
   ];
 }
@@ -740,6 +747,8 @@ function collectServiceOutputLogs(args: {
 export type MachineDiagnosticSourceOptions = {
   env?: NodeJS.ProcessEnv;
   projectRoot?: string | null;
+  /** Tighter per-log caps when embedding this machine's report inside another machine's report. */
+  compact?: boolean;
   /** Test seams; production reads the real machine. */
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -802,23 +811,34 @@ export function collectMachineDiagnosticSources(
     : resolveMostRecentProjectRoot(layout.projectsPath);
   const projectRoot = openProjectRoot ?? fallbackProjectRoot;
 
+  const machineLogLimits = options.compact
+    ? { maxLines: REMOTE_LOG_TAIL_MAX_LINES, maxBytes: REMOTE_LOG_TAIL_MAX_BYTES }
+    : undefined;
+  const projectLogLimits = options.compact ? machineLogLimits : PROJECT_LOG_LIMITS;
   const logs: DiagnosticLogTail[] = [
-    ...collectServiceOutputLogs({ env, platform, homeDir, runtimeDir: layout.runtimeDir, run }),
+    ...collectServiceOutputLogs({
+      env,
+      platform,
+      homeDir,
+      runtimeDir: layout.runtimeDir,
+      run,
+      ...(machineLogLimits ? { limits: machineLogLimits } : {}),
+    }),
     // The desktop main process's own machine-scoped log: the launch marker, the
     // `ade://` scheme claim, which process won the single-instance lock, the CLI
     // auto-install outcome. Full tail cap, like the other machine-level streams
     // beside it — these are the ones that explain a startup which never got far
     // enough to write anything else, and on a machine where no project has ever
     // been opened it is the ONLY main-process log there is.
-    readLogTail("Desktop main (machine)", path.join(layout.runtimeDir, MACHINE_MAIN_LOG_FILE_NAME)),
-    readLogTail("Brain", path.join(layout.runtimeDir, "brain.jsonl")),
+    readLogTail("Desktop main (machine)", path.join(layout.runtimeDir, MACHINE_MAIN_LOG_FILE_NAME), machineLogLimits),
+    readLogTail("Brain", path.join(layout.runtimeDir, "brain.jsonl"), machineLogLimits),
   ];
   if (projectRoot) {
     const logsDir = projectLogsDir(projectRoot);
     logs.push(
-      readLogTail("Desktop main (project)", path.join(logsDir, "main.jsonl"), PROJECT_LOG_LIMITS),
+      readLogTail("Desktop main (project)", path.join(logsDir, "main.jsonl"), projectLogLimits),
     );
-    logs.push(readLogTail(`${BRAND.NAME} CLI`, path.join(logsDir, "ade-cli.jsonl"), PROJECT_LOG_LIMITS));
+    logs.push(readLogTail(`${BRAND.NAME} CLI`, path.join(logsDir, "ade-cli.jsonl"), projectLogLimits));
   }
 
   const storage = [

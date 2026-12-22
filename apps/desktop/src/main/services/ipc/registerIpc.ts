@@ -1289,6 +1289,8 @@ import {
   resolveRevealableDiagnosticReport,
 } from "../diagnostics/diagnosticReportService";
 import type { AutoDiagnosticsService } from "../diagnostics/autoDiagnosticsService";
+import type { DiagnosticsRemoteReaders } from "../diagnostics/diagnosticReportService";
+import { collectRemoteDiagnostics } from "../diagnostics/remoteDiagnosticsCollector";
 import {
   MAX_AUTO_DIAGNOSTICS_PER_WINDOW,
   MAX_MANUAL_DIAGNOSTICS_PER_WINDOW,
@@ -2023,6 +2025,7 @@ export function registerIpc({
   builtInBrowserService,
   productAnalyticsService,
   autoDiagnosticsService,
+  onDiagnosticsRemoteReadersReady,
   updateCaptureGestureSettings,
   getCaptureGestureHealth,
   retryCaptureGesture,
@@ -2116,6 +2119,8 @@ export function registerIpc({
    * tests and in runtime modes that never built one; every call site guards.
    */
   autoDiagnosticsService?: AutoDiagnosticsService;
+  /** Hands remote/cloud diagnostics readers back to main once `runtimeBridge` and `cloudMachines` exist. */
+  onDiagnosticsRemoteReadersReady?: (readers: DiagnosticsRemoteReaders) => void;
   /**
    * The global capture gesture supervisor, absent in runtime modes that never
    * built one (tests, the headless brain). Every handler below guards, and the
@@ -5849,7 +5854,16 @@ export function registerIpc({
    * trust boundary, so every field is type-checked and length-capped, and the
    * project root is only ever one main itself recognises.
    */
-  const readDiagnosticReportContext = (arg: DiagnosticReportRequestPayload | undefined) => {
+  const boundedRemoteToken = (value: unknown): string | null => {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed ? trimmed.slice(0, 128) : null;
+  };
+
+  const readDiagnosticReportContext = (
+    arg: DiagnosticReportRequestPayload | undefined,
+    windowId: number | null,
+  ) => {
     const surface = typeof arg?.surface === "string" && arg.surface.trim() ? arg.surface.trim() : "unknown";
     const requestedRoot = typeof arg?.projectRoot === "string" ? arg.projectRoot.trim() : "";
     const resolvedRoot = requestedRoot ? resolveRequestedProjectRoot(requestedRoot) : null;
@@ -5859,12 +5873,22 @@ export function registerIpc({
     // report about this failure. Reporting stays possible either way — the
     // report degrades to machine-level state and says so.
     const rootWasRejected = Boolean(requestedRoot) && !resolvedRoot;
+    const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
+    const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
+    const remoteMachineKey = boundedRemoteToken(arg?.remoteMachineKey);
+    const remoteTargetId = boundedRemoteToken(arg?.remoteTargetId)
+      ?? (remoteMachineKey ? null : windowRemote?.targetId ?? null);
+    const remoteProjectId = boundedRemoteToken(arg?.remoteProjectId)
+      ?? (!remoteMachineKey && remoteTargetId === windowRemote?.targetId ? windowRemote?.projectId ?? null : null);
     return {
       surface,
       headline: typeof arg?.headline === "string" ? arg.headline.slice(0, 300) : null,
       code: typeof arg?.code === "string" ? arg.code.slice(0, 120) : null,
       technicalDetail: typeof arg?.technicalDetail === "string" ? arg.technicalDetail.slice(0, 16_000) : null,
       projectRoot: rootWasRejected ? null : resolvedRoot ?? openProjectRootOrNull(),
+      remoteTargetId,
+      remoteMachineKey,
+      remoteProjectId,
       extraNotes: rootWasRejected
         ? ["requested project root was not recognised; machine-level state only"]
         : undefined,
@@ -5886,9 +5910,12 @@ export function registerIpc({
    */
   handle(
     IPC.diagnosticsAutoReport,
-    async (_event, arg: DiagnosticReportRequestPayload | undefined): Promise<void> => {
+    async (event, arg: DiagnosticReportRequestPayload | undefined): Promise<void> => {
       const code = typeof arg?.code === "string" ? arg.code : "";
       if (!autoDiagnosticsService || !code.trim()) return;
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
+      const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
       await autoDiagnosticsService.report({
         failureCode: code,
         surface: typeof arg?.surface === "string" && arg.surface.trim() ? arg.surface.trim() : "unknown",
@@ -5897,6 +5924,8 @@ export function registerIpc({
           ? arg.technicalDetail.slice(0, 16_000)
           : null,
         projectRoot: getCtx().project?.rootPath ?? null,
+        remoteTargetId: windowRemote?.targetId ?? null,
+        remoteProjectId: windowRemote?.projectId ?? null,
       });
     },
   );
@@ -5918,8 +5947,11 @@ export function registerIpc({
    */
   handle(
     IPC.diagnosticsPrepareReport,
-    async (_event, arg: DiagnosticReportRequestPayload | undefined): Promise<DiagnosticsPrepareResult> => {
-      const context = arg && typeof arg === "object" ? readDiagnosticReportContext(arg) : undefined;
+    async (event, arg: DiagnosticReportRequestPayload | undefined): Promise<DiagnosticsPrepareResult> => {
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const context = arg && typeof arg === "object"
+        ? readDiagnosticReportContext(arg, windowId)
+        : readDiagnosticReportContext({ surface: "settings_manual" }, windowId);
       return (await autoDiagnosticsService?.prepareManual(context)) ?? { ok: false, reason: "failed" };
     },
   );
@@ -14035,6 +14067,32 @@ export function registerIpc({
     logger: { info: (event, meta) => getCtx().logger.info(event, meta), warn: (event, meta) => getCtx().logger.warn(event, meta) },
   });
   cloudWakeForPair = cloudWakeForPairFn;
+  onDiagnosticsRemoteReadersReady?.({
+    getSnapshot: () => runtimeBridge.snapshot(),
+    collectRemote: (hint) => collectRemoteDiagnostics(
+      {
+        getSnapshot: () => runtimeBridge.snapshot(),
+        getCachedCloudInstances: () => cloudMachines.recentInstances(30 * 60_000),
+        isKnownCloudMachineKey: (machineKey) => cloudMachines.isKnownCloudMachineKey(machineKey),
+        readCloudInstance: async (instanceId) => {
+          try {
+            const provider = await cloudClient();
+            return provider ? await provider.getInstance(instanceId) : null;
+          } catch (error) {
+            getCtx().logger.warn("diagnostics.remote_cloud_instance_read_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return null;
+          }
+        },
+        callConnectedMachine: (targetId, method, params, options) =>
+          runtimeBridge.callConnectedMachineMethod(targetId, method, params, options),
+        getLinkRoundTripMs: (targetId) => runtimeBridge.remoteLinkRoundTripMs(targetId),
+        logger: getCtx().logger,
+      },
+      hint,
+    ),
+  });
   // DAEX Scouts: a send to a scout whose cloud computer rests goes to the
   // account's queue; a cloud home this computer never saved is paired (and
   // woken) by its account key. Both go to that machine only.

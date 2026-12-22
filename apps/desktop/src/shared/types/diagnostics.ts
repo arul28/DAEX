@@ -6,6 +6,8 @@
  * it ever reaches the renderer, which shows it to the person before any send.
  */
 
+import type { DiagnosticRemoteTargetHint } from "../remoteDiagnostics";
+
 /** Which error screen the report was requested from. */
 export type DiagnosticSurface =
   | "project_recovery"
@@ -18,7 +20,7 @@ export type DiagnosticSurface =
   | "settings_manual"
   | (string & {});
 
-export type DiagnosticReportRequestPayload = {
+export type DiagnosticReportRequestPayload = DiagnosticRemoteTargetHint & {
   surface: DiagnosticSurface;
   /** The user-facing headline the screen already showed. */
   headline?: string | null;
