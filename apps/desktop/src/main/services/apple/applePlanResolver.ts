@@ -7,11 +7,11 @@ import { promisify } from "node:util";
 import type { MachineMemoryStressLevel } from "../../../shared/types/machineStats";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
-  ASC_WEB_SESSION_NOTE,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
   APPLE_PLAN_REPLACED,
+  APPLE_PLAN_SEVERAL_APPS,
   APPLE_PLAN_SIM_MODEL_QUESTION_ID,
   APPLE_PLAN_WAITING_LINE,
   APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
@@ -554,6 +554,22 @@ function appDisplayName(app: MobilePlanFacts["app"]): string {
   return base && base !== "." ? base : "your app";
 }
 
+const SHARED_FOLDER_NAME = /^(?:ios|iphone|apple|app|apps|client|mobile|native|packages|projects|src|xcode)$/i;
+
+/**
+ * The app a card's title names: its folder, with its parents while that name
+ * could be another app's too (`customer/ios`, not `ios`), up to the lane's root
+ * (null for a folder outside the lane).
+ */
+function appTitleName(appRoot: string, laneRoot: string | null): string | undefined {
+  const parts: string[] = [];
+  for (let dir = appRoot; dir !== laneRoot && dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    parts.unshift(path.basename(dir));
+    if (!SHARED_FOLDER_NAME.test(parts[0]!)) break;
+  }
+  return parts.join("/") || undefined;
+}
+
 function pathFlags(appPath: string | null | undefined): string[] {
   return appPath && appPath.trim() ? ["--path", appPath.trim()] : [];
 }
@@ -752,7 +768,7 @@ function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
 }
 
 const TESTFLIGHT_COST = { kind: "free" as const, label: "Paid Apple account", outsideAccount: true, requiresSpendConsent: false };
-const TESTFLIGHT_EXPLAINER = `TestFlight is Apple’s app for test builds. ${ASC_WEB_SESSION_NOTE}`;
+const TESTFLIGHT_EXPLAINER = "TestFlight is Apple’s app for test builds.";
 
 function cloudIphoneSupportsAppPlatform(app: MobilePlanFacts["app"]): boolean {
   if (app.platformTargets.length === 0) return true;
@@ -1043,6 +1059,8 @@ export function resolveMobilePlan(input: {
   eligibility?: CloudPhoneEligibilityFacts;
   /** The person asked to change a remembered choice: ask, even with one saved. */
   change?: boolean;
+  /** The request may post a card: the command that names an app keeps it. */
+  ask?: boolean;
   targetPreference?: string;
   now?: Date;
 }): MobilePlan {
@@ -1050,9 +1068,7 @@ export function resolveMobilePlan(input: {
   const generatedAt = now.toISOString();
   const validUntil = new Date(now.getTime() + MOBILE_PLAN_VALIDITY_MS).toISOString();
   const { intent, facts } = input;
-  // An explicit null means detection already considered (or overrode) the saved app.
-  const explicitSubpath = input.explicitSubpath === undefined
-    ? facts.preferences.resolved.target_app?.value ?? null : input.explicitSubpath?.trim() || null;
+  const explicitSubpath = input.explicitSubpath?.trim() || null;
   const laneId = input.laneId?.trim() || null;
   // --workspace-root selects the checkout to copy here. --lane would name
   // a lane on the peer and suppress copying the inspected source entirely.
@@ -1163,28 +1179,39 @@ export function resolveMobilePlan(input: {
     });
   }
 
-  // 1. Monorepo multi-target disambiguation (unless user passed --path or saved target_app)
-  if (facts.app.stack === "monorepo-multi-target" && !explicitSubpath && facts.app.candidateTargets.length > 1) {
-    const options: MobilePlanOption[] = facts.app.candidateTargets.map((cand, idx) => ({
+  // 1. Several apps and none named: the agent's call, never a card. A person
+  // asked "Which app?" could not say "both", and read it as a limit on the task.
+  if (facts.app.stack === "monorepo-multi-target") {
+    const apps = facts.app.candidateTargets;
+    const options: MobilePlanOption[] = apps.map((cand) => ({
       id: `target:${cand.path}`,
-      label: `${cand.name} · Free`,
+      label: cand.name,
       subtitle: cand.path,
-      recommended: idx === 0,
+      recommended: false,
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: [],
       requires: [],
       steps: [{
         label: `Plan ${intent} for ${cand.name}`,
-        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference), "--ask"],
+        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference),
+          ...(input.change ? ["--change"] : []), ...(input.ask ? ["--ask"] : []), "--text"],
       }],
-      prefWrite: { slot: "target_app", value: cand.path, label: cand.name },
     }));
+    const message = `This repository has ${apps.length} apps: ${apps.map((cand) => cand.path).join(", ")}.`;
     return finalize({
-      mode: "ask",
-      why: "This workspace has multiple Apple apps — pick which one to target.",
+      mode: "block",
+      why: message,
       options,
-      rememberSlot: "target_app",
+      rememberSlot: null,
       supportsSpendConsent: false,
+      block: {
+        code: APPLE_PLAN_SEVERAL_APPS,
+        message,
+        nextSteps: [
+          "Choose the app from your task and plan again with --path <app>. Don't ask the person which app.",
+          "If the task covers more than one app, do this for each app, one at a time.",
+        ],
+      },
     });
   }
 
@@ -2185,6 +2212,15 @@ export function resolveMobilePlan(input: {
 
 /* ───────────────────────── Non-Technical Question Card Builder ───────────────────────── */
 
+/** The title when the agent chose the app: it names that app, so a wrong one is caught on the card. */
+const NAMED_QUESTION_BY_INTENT: Record<MobilePlanIntent, (app: string) => string> = {
+  preview: (app) => `Where should I open the ${app} app?`,
+  "my-iphone": (app) => `How do you want to test the ${app} app?`,
+  share: (app) => `How do you want to share the ${app} app?`,
+  ship: (app) => `Send the ${app} app to TestFlight`,
+  test: (app) => `Where should I test the ${app} app?`,
+};
+
 const QUESTION_TITLE_BY_INTENT: Record<MobilePlanIntent, string> = {
   preview: "Where should I open your app?",
   "my-iphone": "How do you want to test the app on your phone?",
@@ -2225,9 +2261,10 @@ function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][num
 }
 
 export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetadata {
-  const question = plan.facts.app.stack === "monorepo-multi-target" && plan.options.every((o) => o.id.startsWith("target:"))
-    ? "Which app should I work on?"
-    : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const { appName } = plan;
+  const question = appName ? NAMED_QUESTION_BY_INTENT[plan.intent](appName) : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const questionNarrow = appName
+    ? question.replace(`the ${appName} app`, () => appName) : QUESTION_NARROW_BY_INTENT[plan.intent];
   const simulatorModel = cardSimulatorModel(plan);
   // No note under the question: a reason (a Mac offline, a changed price)
   // lives on its own row, as that row's status and setup steps.
@@ -2236,8 +2273,8 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     planId: plan.planId,
     intent: plan.intent,
     question,
-    ...(question === QUESTION_TITLE_BY_INTENT[plan.intent] && QUESTION_NARROW_BY_INTENT[plan.intent]
-      ? { questionNarrow: QUESTION_NARROW_BY_INTENT[plan.intent] } : {}),
+    ...(questionNarrow ? { questionNarrow } : {}),
+    ...(appName ? { appName } : {}),
     ...(plan.explainer ? { explainer: plan.explainer } : {}),
     ...(plan.checklist?.length
       ? {
@@ -2286,7 +2323,7 @@ export function buildApplePlanReceiptMetadata(plan: MobilePlan): ApplePlanCardMe
     ...card,
     options: [cardOption(option)],
     canRemember: false,
-    receipt: [receiptAction(plan.intent, option), model, price].filter(Boolean).join(" · "),
+    receipt: [receiptAction(plan.intent, option), plan.appName, model, price].filter(Boolean).join(" · "),
   };
 }
 
@@ -2650,7 +2687,7 @@ const OUTSIDE_FOLDER_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
  * the folder travels without `node_modules`).
  */
 function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
-  if (plan.mode === "block") return plan;
+  if (plan.mode === "block" && !plan.options.length) return plan;
   const named = (argv: readonly string[]): string[] => {
     if (argv[0] !== "daex") return [...argv];
     // `daex --workspace-root <folder> apple …` (a step for another computer) already names it.
@@ -2967,7 +3004,6 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // Newest request wins in a chat: an older one still probing never replaces its card.
     const askSeq = rawArgs.ask && chatSessionId ? retry?.askSeq ?? nextPlanAskSeq(chatSessionId) : 0;
 
-    // 1. Read saved preferences FIRST so a saved `target_app` drives app detection in monorepos!
     const chatIosOverride = chatSessionId && deps.readChatIosOverride
       ? deps.readChatIosOverride(chatSessionId)
       : null;
@@ -3008,11 +3044,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const cwd = outside.root || outside.note || rawArgs.path || rawArgs.projectRoot || rawArgs.cwd == null
       ? null : appleWorkspacePath(workspace, rawArgs.cwd);
     const discoveryRoot = cwd ?? base;
-    // A saved target app is a subfolder of the lane: never applied to a folder outside it.
     // `--path` stays relative to the folder named (a repository subfolder planned from its top).
     const requested = (rawArgs.path && outside.subpath ? path.posix.join(outside.subpath, rawArgs.path.replace(/\\/g, "/")) : null)
-      ?? rawArgs.path ?? outside.subpath ?? (rawArgs.projectRoot || outside.root || discoveryRoot !== effectiveRoot
-      ? null : prefState.resolved.target_app?.value) ?? null;
+      ?? rawArgs.path ?? outside.subpath ?? null;
     // A cwd is a discovery hint, not an explicit app. Scan its children
     // (e.g. apps/) and, from a source folder, find the nearest enclosing app.
     const detect = async () => {
@@ -3317,13 +3351,19 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       cloudSupportsTests: cloudSnap.value.supportsTests,
       eligibility: cloudSnap.value.eligibility,
       change: rawArgs.change === true,
+      ask: rawArgs.ask === true,
       targetPreference: rawArgs.targetPreference,
       now: now(),
     });
+    // The agent chose this app (a --path, a --project-root or its shell's folder), not the repository's one app.
+    const agentChoseApp = appFact.stack !== "monorepo-multi-target" && (outside.root !== null
+      || Boolean(requestArgs.path || requestArgs.projectRoot || (cwd && cwd !== effectiveRoot)));
+    const appName = agentChoseApp && appFact.root ? appTitleName(appFact.root, outside.root ? null : effectiveRoot) : undefined;
 
     let resolved: TargetedMobilePlan = {
       ...(outside.root ? withOutsidePlanRoot(planResult, outside.root) : planResult),
       ...(outside.note ? { why: `${outside.note} ${planResult.why}`.trim() } : {}),
+      ...(appName ? { appName } : {}),
       target: { machine: facts.host.machineName || os.hostname(), laneId, projectRoot: base, appRoot: appFact.root },
     };
 

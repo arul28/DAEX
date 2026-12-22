@@ -197,7 +197,10 @@ never rewritten.
 card `ApplePlanCard.tsx`) lists every route that could work; one that isn't
 ready stays on the card with a plain reason (`unavailable`) and its `setup`
 steps, and only routes that can't apply (Expo Go for a SwiftUI app) are left
-out. The agent never picks: when `--ask` runs out of time it returns
+out. The app is the agent's choice, never a card: in a repository with several
+apps and no `--path`, the plan returns `several_apps` with one command per app,
+and a card for an app the agent chose names it (`appName`). The agent never
+picks the route: when `--ask` runs out of time it returns
 `answerWait.state: "waiting"` and ends its turn with one line, and the
 person's later pick reaches it as a chat message with the command to run
 (`tellAgent`). The card outlives the turn (also on Codex, whose turn end

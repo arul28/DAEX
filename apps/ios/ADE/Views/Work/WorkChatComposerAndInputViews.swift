@@ -1339,8 +1339,8 @@ struct WorkStructuredQuestionCard: View {
   /// The chat's last error, for the Apple plan card's expired-options state.
   var answerError: String? = nil
   /// The Apple plan card's Refresh options: closes the card, then asks the
-  /// chat for fresh choices for that intent.
-  var onRefreshApplePlan: (@MainActor (String) async -> Bool)? = nil
+  /// chat for that card's fresh choices.
+  var onRefreshApplePlan: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
 
   @State private var showingCloudLimits = false
 

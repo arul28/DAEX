@@ -2320,6 +2320,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   case applePlanPreview = "apple-plan-preview"
   case applePlanTest = "apple-plan-test"
+  case applePlanNamed = "apple-plan-named"
+  case applePlanNamedLong = "apple-plan-named-long"
   case applePlanMyIphone = "apple-plan-my-iphone"
   case applePlanShare = "apple-plan-share"
   case applePlanShip = "apple-plan-ship"
@@ -2965,6 +2967,8 @@ struct ADEPreviewScreenHost: View {
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
     case .applePlanPreview: WorkApplePlanCardPreview(variant: "preview")
     case .applePlanTest: WorkApplePlanCardPreview(variant: "test")
+    case .applePlanNamed: WorkApplePlanCardPreview(variant: "named")
+    case .applePlanNamedLong: WorkApplePlanCardPreview(variant: "named-long")
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")

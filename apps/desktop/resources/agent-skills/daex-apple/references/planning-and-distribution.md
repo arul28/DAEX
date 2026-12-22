@@ -28,6 +28,7 @@ Run before starting a simulator, picking a Mac, spending Cloud iPhone credits, o
 ## 2. App roots, scaffolding & standalone folders
 
 - New app: `daex apple scaffold --template swiftui MyApp` (includes unit test target, placeholder icon, export compliance) or `daex expo init my-app`. Plan from the app folder.
+- **Several apps in one repo:** `plan` without `--path` prints `[CHOOSE APP]`, each app and its command, and posts no card. Choose from your task (the app you changed, or the one the person named). If the task covers more than one, run each app's plan and steps, one at a time. Don't ask the person which app; the card that follows names the app you chose.
 - Use `--path apps/mobile` or `--project-root <abs-dir|project_<id>>` (`--json` shows `target.appRoot`, `facts`, and option `steps`; `--json` and `--text` are mutually exclusive).
 - Standalone folders outside the project (`/tmp/x/my-app`, `$env:TEMP\my-app`) work on local Mac, physical iPhone, AppDrop, peer Macs (changed files synced safely without `.env`/keys/`node_modules`; Expo Fast Refresh follows saves), Cloud iPhone, and TestFlight.
 - Refused: another lane's worktree or this project's primary checkout (never falls back to your lane's app).

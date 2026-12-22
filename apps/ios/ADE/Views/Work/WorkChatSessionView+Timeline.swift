@@ -1273,12 +1273,11 @@ extension WorkChatSessionView {
   /// the open request (the host takes no message while it is open), then ask
   /// the chat for fresh choices. Desktop twin: `RefreshPlan` in `ApplePlanCard.tsx`.
   /// Nil when this screen cannot steer: the card then shows only Dismiss.
-  private func applePlanRefreshHandler(_ itemId: String) -> (@MainActor (String) async -> Bool)? {
+  private func applePlanRefreshHandler(_ itemId: String) -> (@MainActor (WorkApplePlanCardModel) async -> Bool)? {
     guard let onSteerPlainText else { return nil }
-    return { intent in
+    return { card in
       guard await dispatchPendingInputAnswer(itemId: itemId, { await onDeclineQuestion(itemId) }) else { return false }
-      let text = "Please refresh the Apple \(intent) options for this request. Show me the choices before continuing."
-      return await onSteerPlainText(text)
+      return await onSteerPlainText(WorkApplePlanWords.refreshRequest(card))
     }
   }
 
