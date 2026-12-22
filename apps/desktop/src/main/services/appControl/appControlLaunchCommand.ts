@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { commandArrayToLine, parseCommandLine } from "../../../shared/shell";
 import type { WindowsShellKind } from "../../../shared/types";
+import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
 
 export type AppControlDirectLaunch = {
@@ -33,7 +34,8 @@ export function commandForwardsAppControlDebug(command: string): boolean {
   return FORWARDS_DEBUG.test(command);
 }
 
-const ENV_PREFIX = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*`;
+const ENV_ASSIGNMENT = String.raw`[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+`;
+const ENV_PREFIX = `(?:${ENV_ASSIGNMENT})*`;
 const SEGMENT_START = String.raw`(?:^|[;&|]\s*)`;
 
 /** A shell word that is `tail` or a path ending in it, bare or quoted, with either separator. */
@@ -47,7 +49,7 @@ function pathWord(tail: string): string {
  * project's own `tools/electron/cli.js` or `electron-builder` is not Electron.
  */
 const ELECTRON_LAUNCHER = `(?:${[
-  String.raw`electron(?:\.cmd|\.exe)?`,
+  String.raw`electron(?:\.cmd|\.exe)?|"electron(?:\.cmd|\.exe)?"`,
   pathWord(String.raw`node_modules[\\/]\.bin[\\/]electron(?:\.cmd)?`),
   String.raw`npx(?:\.cmd)?(?:\s+(?:--yes|-y|--no|--no-install))*\s+electron`,
   String.raw`${pathWord(String.raw`node(?:\.exe)?`)}(?:\s+--?[A-Za-z][^\s"';&|]*)*\s+${pathWord(String.raw`node_modules[\\/]electron[\\/]cli\.js`)}`,
@@ -57,7 +59,7 @@ const DIRECT_ELECTRON = new RegExp(String.raw`(${SEGMENT_START}${ENV_PREFIX}${EL
 const LEADING_ELECTRON = new RegExp(String.raw`^${ELECTRON_LAUNCHER}(?=\s|$)`, "i");
 /** A script whose last command is Electron behind `cross-env`: arguments added to the script reach Electron. */
 const ENDS_IN_WRAPPED_ELECTRON = new RegExp(
-  String.raw`${SEGMENT_START}(?:cross-env(?:-shell)?\s+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*${ELECTRON_LAUNCHER}(?:\s[^;&|]*)?$`,
+  String.raw`${SEGMENT_START}(?:cross-env(?:-shell)?\s+|${ENV_ASSIGNMENT})*${ELECTRON_LAUNCHER}(?:\s[^;&|]*)?$`,
   "i",
 );
 
@@ -65,12 +67,10 @@ type PackageScriptCommand = {
   prefix: string;
   env: string;
   script: string;
-  /** The command without the arguments for the script. */
+  /** The command up to where the script's arguments go (after npm's `--`). */
   head: string;
   /** Arguments for the script, as typed; null when the command has none. */
   scriptArgs: string | null;
-  /** What goes between the script name and its arguments. */
-  separator: string;
 };
 
 const PACKAGE_SCRIPT = new RegExp(
@@ -91,7 +91,7 @@ function parsePackageScriptCommand(command: string): PackageScriptCommand | null
   if (prefix && !/[;&|]\s*$/.test(prefix)) return null;
   if (!run && (manager === "npm" ? !NPM_BARE_SCRIPTS.has(script) : MANAGER_COMMANDS.has(script))) return null;
   const tail = (groups.tail ?? "").trim();
-  if (!tail) return { prefix, env, script, head, scriptArgs: null, separator: " " };
+  if (!tail) return { prefix, env, script, head, scriptArgs: null };
   // npm keeps what comes before `--` for itself. yarn takes a `--` out too; pnpm and bun hand it to the script.
   const separated = tail.match(/^--(?:\s+|$)/);
   if (manager === "npm" && !separated) return null;
@@ -100,9 +100,8 @@ function parsePackageScriptCommand(command: string): PackageScriptCommand | null
     prefix,
     env,
     script,
-    head,
+    head: manager === "npm" ? `${head} --` : head,
     scriptArgs: dropsSeparator ? tail.slice(separated[0].length) : tail,
-    separator: manager === "npm" ? " -- " : " ",
   };
 }
 
@@ -172,11 +171,7 @@ function parseElectronArgv(command: string, platform: NodeJS.Platform): Electron
  */
 function windowsNpxPath(command: string): string {
   if (!/^npx(?:\.cmd)?$/i.test(command)) return command;
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    const candidate = dir && path.join(dir, "npx.cmd");
-    if (candidate && fs.existsSync(candidate)) return candidate;
-  }
-  return command;
+  return resolveExecutableFromKnownLocations("npx.cmd")?.path ?? command;
 }
 
 export function resolveDirectElectronLaunch(
@@ -198,13 +193,13 @@ export function resolveDirectElectronLaunch(
   };
 }
 
-/** The nearest `node_modules/.bin` with Electron, from the package up: a workspace installs it at its root. */
-function electronBinDirectory(packageDir: string, platform: NodeJS.Platform): string {
-  const file = platform === "win32" ? "electron.cmd" : "electron";
+/** Electron's launcher in the nearest `node_modules/.bin`, from the package up: a workspace installs it at its root. */
+function localElectronPath(packageDir: string, platform: NodeJS.Platform): string {
+  const inBin = path.join("node_modules", ".bin", platform === "win32" ? "electron.cmd" : "electron");
   for (let dir = packageDir; ; dir = path.dirname(dir)) {
-    const bin = path.join(dir, "node_modules", ".bin");
-    if (fs.existsSync(path.join(bin, file))) return bin;
-    if (path.dirname(dir) === dir) return path.join(packageDir, "node_modules", ".bin");
+    const launcher = path.join(dir, inBin);
+    if (fs.existsSync(launcher)) return launcher;
+    if (path.dirname(dir) === dir) return path.join(packageDir, inBin);
   }
 }
 
@@ -220,6 +215,21 @@ function packageDirectory(prefix: string, fallbackCwd: string): string | null {
   return packageDir;
 }
 
+/** The script's text and folder; null when there is none, or when it takes the debug flags from DAEX itself. */
+function readPackageScript(parsed: PackageScriptCommand, fallbackCwd: string): { packageDir: string; script: string } | null {
+  const packageDir = packageDirectory(parsed.prefix, fallbackCwd);
+  if (!packageDir) return null;
+  try {
+    const packageJson = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
+      scripts?: Record<string, unknown>;
+    };
+    const script = packageJson.scripts?.[parsed.script];
+    return typeof script === "string" && !commandForwardsAppControlDebug(script) ? { packageDir, script } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolvePackageScriptElectronLaunch(
   command: string,
   debugFlags: string[],
@@ -227,40 +237,27 @@ export function resolvePackageScriptElectronLaunch(
   options: LaunchOptions = {},
 ): AppControlPackageLaunch | null {
   const parsed = parsePackageScriptCommand(command);
-  if (!parsed) return null;
-  const packageDir = packageDirectory(parsed.prefix, fallbackCwd);
-  if (!packageDir) return null;
+  const found = parsed && readPackageScript(parsed, fallbackCwd);
+  if (!found) return null;
+  const platform = options.platform ?? process.platform;
+  const electron = parseElectronArgv([found.script, parsed.scriptArgs].filter(Boolean).join(" "), platform);
+  if (!electron) return null;
 
-  try {
-    const packageJson = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
-      scripts?: Record<string, unknown>;
-    };
-    const script = packageJson.scripts?.[parsed.script];
-    if (typeof script !== "string" || commandForwardsAppControlDebug(script)) return null;
-    const platform = options.platform ?? process.platform;
-    const electron = parseElectronArgv([script, parsed.scriptArgs].filter(Boolean).join(" "), platform);
-    if (!electron) return null;
-
-    // `node node_modules/electron/cli.js` keeps its Node and Node's flags; every other launcher is the package's own Electron.
-    const viaNode = /cli\.js$/i.test(electron.launcher.at(-1)!);
-    const executable = viaNode
-      ? electron.launcher[0]!
-      : path.join(electronBinDirectory(packageDir, platform), platform === "win32" ? "electron.cmd" : "electron");
-    const args = [...(viaNode ? electron.launcher.slice(1) : []), ...debugFlags, ...electron.appArgs];
-    const env = {
-      ...takeLeadingEnv(parsed.env).env,
-      ...electron.env,
-    };
-    return {
-      command: executable,
-      args,
-      cwd: packageDir,
-      commandForDisplay: commandArrayToLine([executable, ...args], { platform }),
-      ...(Object.keys(env).length ? { env } : {}),
-    };
-  } catch {
-    return null;
-  }
+  // `node node_modules/electron/cli.js` keeps its Node and Node's flags; every other launcher is the package's own Electron.
+  const viaNode = /cli\.js$/i.test(electron.launcher.at(-1)!);
+  const executable = viaNode ? electron.launcher[0]! : localElectronPath(found.packageDir, platform);
+  const args = [...(viaNode ? electron.launcher.slice(1) : []), ...debugFlags, ...electron.appArgs];
+  const env = {
+    ...takeLeadingEnv(parsed.env).env,
+    ...electron.env,
+  };
+  return {
+    command: executable,
+    args,
+    cwd: found.packageDir,
+    commandForDisplay: commandArrayToLine([executable, ...args], { platform }),
+    ...(Object.keys(env).length ? { env } : {}),
+  };
 }
 
 function prependEnvToShellSegments(script: string, envPrefix: string): string {
@@ -328,67 +325,58 @@ function rewriteParsedPackageScript(
   parsed: PackageScriptCommand,
   debugFlags: string[],
   fallbackCwd: string,
-  options: LaunchOptions = {},
+  options: LaunchOptions,
 ): string | null {
+  const found = readPackageScript(parsed, fallbackCwd);
+  if (!found) return null;
+  const { packageDir, script } = found;
   const { prefix, scriptArgs } = parsed;
   const envPrefix = parsed.env.trim();
-  const packageDir = packageDirectory(prefix, fallbackCwd);
-  if (!packageDir) return null;
-
-  try {
-    const packageJson = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
-      scripts?: Record<string, unknown>;
-    };
-    const script = packageJson.scripts?.[parsed.script];
-    if (typeof script !== "string") return null;
-    if (commandForwardsAppControlDebug(script)) return null;
-    const flaggedScript = insertDebugFlagsIntoDirectElectronCommand(script, debugFlags);
-    if (flaggedScript === script) {
-      return scriptArgs != null && ENDS_IN_WRAPPED_ELECTRON.test(script.trim())
-        ? `${parsed.head}${parsed.separator}${[...debugFlags.map(shellQuote), scriptArgs].join(" ").trim()}`
-        : null;
-    }
-    const rewrittenScript = [flaggedScript, scriptArgs].filter(Boolean).join(" ");
-    const platform = options.platform ?? process.platform;
-    const packageBinPath = electronBinDirectory(packageDir, platform);
-    if (platform === "win32") {
-      const parsedEnv = takeLeadingEnv(envPrefix).env;
-      const shell = options.shell ?? "powershell";
-      if (shell === "cmd") {
-        const assignments = [
-          `cd /d "${quoteCmdSetValue(packageDir)}"`,
-          `set "PATH=${quoteCmdSetValue(packageBinPath)};%PATH%"`,
-          ...Object.entries(parsedEnv).map(
-            ([key, value]) => `set "${key}=${quoteCmdSetValue(value)}"`,
-          ),
-        ];
-        return `${assignments.join(" && ")} && ${rewrittenScript}`;
-      }
-
-      if (shell === "git-bash") {
-        const expandedEnvPrefix = [
-          `PATH=${shellQuote(gitBashPath(packageBinPath))}:$PATH`,
-          ...Object.entries(parsedEnv).map(([key, value]) => `${key}=${shellQuote(value)}`),
-        ].join(" ");
-        return `cd -- ${shellQuote(gitBashPath(packageDir))} && ${prependEnvToShellSegments(rewrittenScript, expandedEnvPrefix)}`;
-      }
-
+  const flaggedScript = insertDebugFlagsIntoDirectElectronCommand(script, debugFlags);
+  if (flaggedScript === script) {
+    return scriptArgs != null && ENDS_IN_WRAPPED_ELECTRON.test(script.trim())
+      ? [parsed.head, ...debugFlags.map(shellQuote), scriptArgs].join(" ").trim()
+      : null;
+  }
+  // Added last: the script's own `&&` is rewritten below, one inside an argument is not.
+  const withArgs = (line: string) => (scriptArgs ? `${line} ${scriptArgs}` : line);
+  const platform = options.platform ?? process.platform;
+  const packageBinPath = path.dirname(localElectronPath(packageDir, platform));
+  if (platform === "win32") {
+    const parsedEnv = takeLeadingEnv(envPrefix).env;
+    const shell = options.shell ?? "powershell";
+    if (shell === "cmd") {
       const assignments = [
-        `Set-Location -LiteralPath ${quotePowerShellLiteral(packageDir)}`,
-        `$env:PATH = ${quotePowerShellLiteral(`${packageBinPath};`)} + $env:PATH`,
+        `cd /d "${quoteCmdSetValue(packageDir)}"`,
+        `set "PATH=${quoteCmdSetValue(packageBinPath)};%PATH%"`,
         ...Object.entries(parsedEnv).map(
-          ([key, value]) => `$env:${key} = ${quotePowerShellLiteral(value)}`,
+          ([key, value]) => `set "${key}=${quoteCmdSetValue(value)}"`,
         ),
       ];
-      const powershellScript = rewrittenScript
-        .split(/\s*&&\s*/)
-        .join("; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ");
-      return `${assignments.join("; ")}; ${powershellScript}`;
+      return withArgs(`${assignments.join(" && ")} && ${flaggedScript}`);
     }
 
-    const expandedEnvPrefix = [`PATH=${shellQuote(packageBinPath)}:$PATH`, envPrefix].filter(Boolean).join(" ");
-    return `${prefix}${prependEnvToShellSegments(rewrittenScript, expandedEnvPrefix)}`;
-  } catch {
-    return null;
+    if (shell === "git-bash") {
+      const expandedEnvPrefix = [
+        `PATH=${shellQuote(gitBashPath(packageBinPath))}:$PATH`,
+        ...Object.entries(parsedEnv).map(([key, value]) => `${key}=${shellQuote(value)}`),
+      ].join(" ");
+      return withArgs(`cd -- ${shellQuote(gitBashPath(packageDir))} && ${prependEnvToShellSegments(flaggedScript, expandedEnvPrefix)}`);
+    }
+
+    const assignments = [
+      `Set-Location -LiteralPath ${quotePowerShellLiteral(packageDir)}`,
+      `$env:PATH = ${quotePowerShellLiteral(`${packageBinPath};`)} + $env:PATH`,
+      ...Object.entries(parsedEnv).map(
+        ([key, value]) => `$env:${key} = ${quotePowerShellLiteral(value)}`,
+      ),
+    ];
+    const powershellScript = flaggedScript
+      .split(/\s*&&\s*/)
+      .join("; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ");
+    return withArgs(`${assignments.join("; ")}; ${powershellScript}`);
   }
+
+  const expandedEnvPrefix = [`PATH=${shellQuote(packageBinPath)}:$PATH`, envPrefix].filter(Boolean).join(" ");
+  return withArgs(`${prefix}${prependEnvToShellSegments(flaggedScript, expandedEnvPrefix)}`);
 }

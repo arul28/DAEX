@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { statusChangeStatements, type CloudEnv, type ComputerRow } from "../src/cloud/store";
-import { automaticUpdateTarget, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, UPDATE_BOOT_REPORT_MS } from "../src/cloud/updates";
+import { automaticUpdateTarget, readUpdateTargets, recordBootReport, runCloudAutoUpdates, startCloudUpdate, UPDATE_BOOT_REPORT_MS } from "../src/cloud/updates";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
  * A computer that rests before its wake update could report: the update is put
  * off to the next wake, and nothing failed. A computer that came up on the new
- * image and died, or never reports while awake, still fails with an alert.
+ * image and died, or had time to report and did not, still fails with an alert.
  * Runs the migrations' real SQL on SQLite.
  */
 
@@ -55,18 +55,27 @@ describe("a wake update whose computer went to rest", () => {
     await wake(NOW);
     await setStatus("sleeping", NOW + MINUTE, "user");
     await tick(NOW + 21 * MINUTE);
-    expect(await computer()).toMatchObject({
-      status: "sleeping", template_version: "ade@60", update_state: null, update_started_at: null, update_error: null, update_failed_template: null,
-    });
+    expect(await computer()).toMatchObject({ status: "sleeping", template_version: "ade@70", update_state: "deferred", update_error: null, update_failed_template: null });
     expect(said("cloud.update_failed")).toBe(false);
 
-    // A start that skips updates booted the new image meanwhile, which moved the disk past what ade@60 reads.
+    // The deferred image raised the disk's level: a rollback still knows what ade@60 reads.
     const level = await oldImageLevel();
     await run("update cloud_computer_update_meta set db_compat_level = ? where instance_id = ?", level + 1, ID);
     expect(await wake(NOW + 25 * MINUTE)).toBe("ade@70");
     expect(updates).toEqual(["ade@70", "ade@70"]);
     expect(await computer()).toMatchObject({ template_version: "ade@70", previous_template: "ade@60", update_state: "updating" });
     expect(await oldImageLevel()).toBe(level);
+  });
+
+  it("follows a release that was taken back, and settles on a healthy boot from any start", async () => {
+    await wake(NOW);
+    await setStatus("sleeping", NOW + MINUTE, "user");
+    await tick(NOW + 21 * MINUTE);
+    await run("update cloud_settings set value = 'ade@60'");
+    expect(automaticUpdateTarget(await computer(), await readUpdateTargets(env), NOW + 25 * MINUTE)).toBe("ade@60");
+
+    await recordBootReport(env, await computer(), "1.2.3", NOW + 26 * MINUTE, { health: { dbHealthy: true } });
+    expect(await computer()).toMatchObject({ template_version: "ade@70", update_state: null });
   });
 
   it("still rolls back, with an alert, when the retry never reports", async () => {
@@ -81,11 +90,13 @@ describe("a wake update whose computer went to rest", () => {
     expect(said("cloud.update_failed_rolling_back")).toBe(true);
   });
 
-  it.each(["seen_by_tick", "no_check_in"])("fails with an alert when it came up and then stopped by itself (%s)", async (reason) => {
+  it.each<[string, Array<[string, number, string]>]>([
+    ["woken on it, then seen stopped", [["stopped", 2, "seen_by_tick"], ["running", 3, "wake"], ["stopped", 5, "seen"]]],
+    ["booted by the update itself, then seen stopped", [["running", 1, "seen_by_tick"], ["stopped", 8, "seen_by_tick"]]],
+    ["awake long enough to report before someone slept it", [["running", 1, "seen_by_tick"], ["sleeping", 14, "user"]]],
+  ])("fails with an alert when the computer had its chance: %s", async (_label, steps) => {
     await wake(NOW);
-    await setStatus("stopped", NOW + 2 * MINUTE, "seen_by_tick");
-    await setStatus("running", NOW + 3 * MINUTE, "wake");
-    await setStatus("stopped", NOW + 14 * MINUTE, reason);
+    for (const [status, minute, reason] of steps) await setStatus(status, NOW + minute * MINUTE, reason);
     await tick(NOW + 21 * MINUTE);
     const row = await computer();
     expect(row).toMatchObject({ update_state: "failed", update_failed_template: "ade@70" });

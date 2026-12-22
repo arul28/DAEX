@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getPathEnvKey } from "../ai/cliExecutableResolver";
 import {
   commandForwardsAppControlDebug,
   commandLooksLikeDirectElectronLaunch,
@@ -17,19 +18,26 @@ import {
 const DEBUG_FLAGS = ["--remote-debugging-port=9222"];
 
 describe("appControlLaunchCommand", () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("resolves direct Windows Electron commands into argv and env without shell interpolation", () => {
+    // npm's own npx.cmd fails when spawned by its bare name, so the launch carries its full path.
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-app-control-npx-"));
+    const npx = path.join(binDir, "npx.cmd");
+    fs.writeFileSync(npx, "", { mode: 0o755 });
+    vi.stubEnv(getPathEnvKey(process.env), binDir);
     const value = "C:\\Program Files\\ADE's $lane %TEMP% & café";
     expect(resolveDirectElectronLaunch(
       `ADE_TEST="${value}" npx electron "C:\\Program Files\\My & App café"`,
       DEBUG_FLAGS,
       { platform: "win32" },
     )).toEqual({
-      // The full path of npx when this host has it: npm's npx.cmd fails when spawned by its bare name.
-      command: expect.stringMatching(/npx(?:\.cmd)?$/i),
+      command: npx,
       args: ["electron", ...DEBUG_FLAGS, "C:\\Program Files\\My & App café"],
       env: { ADE_TEST: value },
       commandForDisplay: expect.any(String),
     });
+    fs.rmSync(binDir, { recursive: true, force: true });
   });
 
   it("falls back to the configured shell for single-quoted Windows argv", () => {
@@ -137,18 +145,13 @@ describe("appControlLaunchCommand", () => {
     expect(gitBashPath("\\\\server\\share\\app")).toBe("//server/share/app");
   });
 
-  it("detects direct Electron launches and injects debug flags after electron", () => {
-    expect(commandLooksLikeDirectElectronLaunch("FOO=bar npx electron .")).toBe(true);
-
-    expect(insertDebugFlagsIntoDirectElectronCommand("FOO=bar npx electron .", DEBUG_FLAGS))
-      .toBe("FOO=bar npx electron --remote-debugging-port=9222 .");
-  });
-
   it.each([
     ["node ./node_modules/electron/cli.js .", "node ./node_modules/electron/cli.js <flags> ."],
     ["node.exe --inspect .\\node_modules\\electron\\cli.js .", "node.exe --inspect .\\node_modules\\electron\\cli.js <flags> ."],
     ["& \"C:\\Program Files\\nodejs\\node.exe\" \"C:\\my app\\node_modules\\electron\\cli.js\" .", "& \"C:\\Program Files\\nodejs\\node.exe\" \"C:\\my app\\node_modules\\electron\\cli.js\" <flags> ."],
     ["NODE_OPTIONS=--trace-warnings npx.cmd --yes electron . --flag", "NODE_OPTIONS=--trace-warnings npx.cmd --yes electron <flags> . --flag"],
+    ["FOO=bar npx electron .", "FOO=bar npx electron <flags> ."],
+    ["\"electron\" .", "\"electron\" <flags> ."],
     ["./node_modules/.bin/electron .", "./node_modules/.bin/electron <flags> ."],
   ])("puts the debug flags before the app path: %s", (command, expected) => {
     expect(commandLooksLikeDirectElectronLaunch(command)).toBe(true);
@@ -204,6 +207,7 @@ describe("appControlLaunchCommand", () => {
       }), "utf8");
 
       expect(rewrite("npm start -- --flag \"a b\"")).toBe(`${binPath} electron ${F} . --flag "a b"`);
+      expect(rewrite("npm start -- \"--q=a && b\"")).toBe(`${binPath} electron ${F} . "--q=a && b"`);
       expect(rewrite("yarn start --flag")).toBe(`${binPath} electron ${F} . --flag`);
       expect(resolvePackageScriptElectronLaunch(
         "npm.cmd start -- --flag \"a b\"",
@@ -221,28 +225,6 @@ describe("appControlLaunchCommand", () => {
       // Never null here: the caller would add its own `-- <flags>` to the command.
       expect(rewrite("npm run own -- --flag")).toBe("npm run own -- --flag");
       expect(rewrite("npm test -- electron")).toBe("npm test -- electron");
-    } finally {
-      fs.rmSync(projectRoot, { recursive: true, force: true });
-    }
-  });
-
-  it("detects package script launches and rewrites direct Electron scripts", () => {
-    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-app-control-launch-"));
-    try {
-      fs.writeFileSync(path.join(projectRoot, "package.json"), JSON.stringify({
-        scripts: {
-          dev: "electron .",
-        },
-      }), "utf8");
-
-      expect(commandLooksLikePackageScriptLaunch("npm run dev")).toBe(true);
-      expect(rewritePackageScriptElectronLaunch(
-        "npm run dev",
-        DEBUG_FLAGS,
-        projectRoot,
-        { platform: "linux" },
-      ))
-        .toBe(`PATH=${shellQuote(path.join(projectRoot, "node_modules", ".bin"))}:$PATH electron --remote-debugging-port=9222 .`);
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });
     }
@@ -275,6 +257,7 @@ describe("appControlLaunchCommand", () => {
         },
       }), "utf8");
 
+      expect(commandLooksLikePackageScriptLaunch("cd apps/desktop && npm run dev")).toBe(true);
       expect(rewritePackageScriptElectronLaunch(
         "cd apps/desktop && npm run dev",
         DEBUG_FLAGS,
