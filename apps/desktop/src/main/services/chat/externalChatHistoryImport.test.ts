@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   claudeJsonlToChatEvents,
   codexTurnsToChatEvents,
-  deriveImportedChatTitle,
   readTailLines,
 } from "./externalChatHistoryImport";
 import { readT3Source } from "../onboarding/t3Source";
@@ -393,18 +392,6 @@ describe("codexTurnsToChatEvents", () => {
       ],
     });
   });
-
-  it("derives an imported chat title from the first user message", () => {
-    const events = codexTurnsToChatEvents([
-      { id: "turn-3", items: [{ type: "userMessage", id: "item-user", content: [{ type: "input_text", text: "Explain the lane status" }] }] },
-    ], {
-      ...baseOptions,
-      provider: "codex",
-      externalSessionId: "thread_title",
-    });
-
-    expect(deriveImportedChatTitle(events, "codex")).toBe("Explain the lane status");
-  });
 });
 
 let t3Dir: string | undefined;
@@ -471,4 +458,10 @@ it("copies what T3 shows: no undone, unsent or T3-written messages, with forks a
     fork: ["one", "two", "undone", "branch"],
     older: ["from version 1"],
   });
+
+  // A later T3 may keep chats another way. Its projects still come over, and the import can say why the chats don't.
+  const changed = new (loadNodeSqlite().DatabaseSync)(path.join(dir, "statev2.sqlite"));
+  changed.exec("alter table orchestration_v2_projection_messages rename to messages_v3");
+  changed.close();
+  expect(readT3Source({ mode: "preview", knownRoots: [] }, dir)).toMatchObject({ unknownFormat: true, projects: [{ root, tickets: [] }] });
 });

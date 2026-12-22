@@ -82,7 +82,7 @@ Shared and renderer:
 | `apps/desktop/src/shared/sessionStatusPresentation.ts` | Label, glyph and tone per phase; stall and wake deadlines. |
 | `apps/desktop/src/shared/sessionActivity.ts` | The activity vocabulary. |
 | `apps/desktop/src/shared/sessionToolUse.ts`, `components/terminals/SessionToolUseMarks.tsx` | The tool-use mark type, its liveness rule, and the one component the row and both headers draw. |
-| `apps/desktop/src/shared/sessionSpawnNesting.ts` | By-lane filing of subagents and shells; `isChatToolType`. |
+| `apps/desktop/src/shared/sessionSpawnNesting.ts` | By-lane filing of subagents and shells; `isChatToolType`, and `isLiveChatToolType` for a chat with an agent behind it. |
 | `apps/desktop/src/shared/types/sync.ts` | Terminal stream envelopes (`terminal_subscribe` … `terminal_resize`). |
 | `renderer/lib/sessionSnooze.ts`, `components/terminals/sessionLifecycleActions.ts` | Snooze presets and the one place for snooze/wake/override writes. |
 | `renderer/lib/sessionLifecycleOverlay.ts` | The optimistic overlay for settle, un-settle, snooze, wake, keep-active and the woke clear, shared by the desktop and the web client, plus its patch builders. A second action on a row layers over the first; a failed write drops only its own layer. |
@@ -124,7 +124,9 @@ A session is a `terminal_sessions` row. Tool types
 (`TerminalToolType`, `shared/types/sessions.ts`): `shell`; tracked agent CLIs
 (`claude`, `codex`, `cursor-cli`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
 `kimi`, `grok`, `copilot`, `devin`, `antigravity`); chats (`<provider>-chat`,
-except Cursor's chat, which is `cursor`); and `aider`, `continue`, `other`.
+except Cursor's chat, which is `cursor`); `t3-chat`, a read-only copy of a T3
+Code chat with no agent behind it
+([import](../onboarding-and-settings/first-run.md#import-from-t3-code)); and `aider`, `continue`, `other`.
 
 Process status: `running` → `completed` | `failed` | `disposed` | `detached`.
 `detached` keeps the row and transcript but the PTY is unreachable from this

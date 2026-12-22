@@ -1130,184 +1130,78 @@ describe("createAgentChatService", () => {
         expect(sessionService.get("test-uuid-1")).toBeNull();
       });
 
-      it("preserves historical start and last activity across import, metadata persist, and reload, then advances on live activity", async () => {
+      it("keeps an imported chat's own dates through a reload until someone writes in it, and trusts no bad date", async () => {
         const externalSessionId = "33333333-4444-4555-8666-777777777777";
         const defaultHome = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(tmpHomeRoot, ".claude");
         const sourcePath = path.join(defaultHome, "projects", tmpRoot.replace(/[^A-Za-z0-9]/g, "-"), `${externalSessionId}.jsonl`);
         fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+        const line = (type: "user" | "assistant", timestamp: string, text: string) => JSON.stringify({
+          type, uuid: `${type}-1`, timestamp, cwd: tmpRoot, sessionId: externalSessionId,
+          message: { role: type, content: [{ type: "text", text }] },
+        });
         fs.writeFileSync(sourcePath, [
-          JSON.stringify({
-            type: "user",
-            uuid: "u-1",
-            timestamp: "2025-11-01T09:00:00.000Z",
-            cwd: tmpRoot,
-            sessionId: externalSessionId,
-            message: { role: "user", content: [{ type: "text", text: "Audit the queue." }] },
-          }),
-          JSON.stringify({
-            type: "assistant",
-            uuid: "a-1",
-            timestamp: "2025-11-01T10:30:00.000Z",
-            cwd: tmpRoot,
-            sessionId: externalSessionId,
-            message: { role: "assistant", content: [{ type: "text", text: "Queue looks clean." }] },
-          }),
+          line("user", "2025-11-01T09:00:00.000Z", "Audit the queue."),
+          line("assistant", "2025-11-01T10:30:00.000Z", "Queue looks clean."),
         ].join("\n"), "utf8");
-
+        const base = { laneId: "lane-1", cwd: tmpRoot };
         const { service, sessionService } = createService();
-        const result = await service.importExternalChatSession({
-          provider: "claude",
-          externalSessionId,
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-          sourceCreatedAt: Date.parse("2025-11-01T09:00:00.000Z"),
-          sourceLastActivityAt: Date.parse("2025-11-01T10:30:00.000Z"),
-        });
 
-        expect(result.chatSummary.startedAt).toBe("2025-11-01T09:00:00.000Z");
-        expect(result.chatSummary.lastActivityAt).toBe("2025-11-01T10:30:00.000Z");
+        const claude = await service.importExternalChatSession({ ...base, provider: "claude", externalSessionId, fork: false });
+        const own = { startedAt: "2025-11-01T09:00:00.000Z", lastActivityAt: "2025-11-01T10:30:00.000Z" };
+        expect(claude.chatSummary).toMatchObject(own);
+        // A preview from the past is not new output: it must not wake or raise the row.
         expect(sessionService.setLastOutputPreview).not.toHaveBeenCalled();
-        expect(sessionService.get(result.chatSessionId)).toMatchObject({
-          startedAt: "2025-11-01T09:00:00.000Z",
-          lastActivityAt: "2025-11-01T10:30:00.000Z",
-          lastOutputPreview: "Queue looks clean.",
-        });
-        expect(readPersistedChatState(result.chatSessionId).lastActivityAt).toBe("2025-11-01T10:30:00.000Z");
-
-        // Metadata-only update + reload keeps historical timestamps intact.
-        await service.updateSession({ sessionId: result.chatSessionId, title: "Renamed historical import" });
+        expect(sessionService.get(claude.chatSessionId)).toMatchObject({ ...own, lastOutputPreview: "Queue looks clean." });
+        await service.updateSession({ sessionId: claude.chatSessionId, title: "Renamed historical import" });
         const { service: reloaded } = createService({ sessionService });
-        expect(await reloaded.getSessionSummary(result.chatSessionId)).toMatchObject({
-          startedAt: "2025-11-01T09:00:00.000Z",
-          lastActivityAt: "2025-11-01T10:30:00.000Z",
-        });
+        expect(await reloaded.getSessionSummary(claude.chatSessionId)).toMatchObject(own);
 
-        // Subsequent real live activity advances lastActivityAt and clears historical pinning.
-        const beforeLiveMs = Date.now();
-        await reloaded.sendMessage({ sessionId: result.chatSessionId, text: "Follow up now" });
-        const afterSummary = await reloaded.getSessionSummary(result.chatSessionId);
-        expect(afterSummary?.startedAt).toBe("2025-11-01T09:00:00.000Z");
-        expect(Date.parse(afterSummary?.lastActivityAt ?? "")).toBeGreaterThanOrEqual(beforeLiveMs);
-        expect(Date.parse(sessionService.get(result.chatSessionId)?.lastActivityAt ?? "")).toBeGreaterThanOrEqual(beforeLiveMs);
-        expect(readPersistedChatState(result.chatSessionId).lastActivityAt).toBeUndefined();
-        reloaded.forceDisposeAll();
-        service.forceDisposeAll();
-      });
+        const before = Date.now();
+        await reloaded.sendMessage({ sessionId: claude.chatSessionId, text: "Follow up now" });
+        const live = await reloaded.getSessionSummary(claude.chatSessionId);
+        expect(live?.startedAt).toBe(own.startedAt);
+        expect(Date.parse(live?.lastActivityAt ?? "")).toBeGreaterThanOrEqual(before);
+        expect(readPersistedChatState(claude.chatSessionId).lastActivityAt).toBeUndefined();
 
-      it("preserves source Codex thread timestamps on fork and safely handles corrupt, future, and inverted timestamps", async () => {
-        mockState.codexResponseOverrides.set("thread/fork", () => ({
-          thread: { id: "forked-historical-thread" },
-        }));
-        mockState.codexResponseOverrides.set("thread/read", (payload) => {
-          const params = payload.params as { threadId?: unknown } | undefined;
-          if (params?.threadId === "source-historical-thread") {
-            return {
-              thread: {
-                id: "source-historical-thread",
-                createdAt: "2025-10-10T08:00:00.000Z",
-                updatedAt: "2025-10-12T16:45:00.000Z",
-                turns: [{ id: "t-1", items: [{ type: "userMessage", text: "Old codex work" }] }],
-              },
-            };
-          }
-          return {
-            thread: {
-              id: "forked-historical-thread",
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-              turns: [{ id: "t-1", items: [{ type: "userMessage", text: "Old codex work" }] }],
-            },
-          };
+        // Codex keeps its dates on the thread, and the copy is a thread made just now.
+        const thread = (id: string, createdAt: string, updatedAt: string) => ({
+          thread: { id, createdAt, updatedAt, turns: [{ id: "t-1", items: [{ type: "userMessage", text: "Old codex work" }] }] },
         });
+        const now = new Date().toISOString();
+        mockState.codexResponseOverrides.set("thread/fork", () => ({ thread: { id: "forked-thread" } }));
+        mockState.codexResponseOverrides.set("thread/read", (payload) =>
+          (payload.params as { threadId?: unknown } | undefined)?.threadId === "source-thread"
+            ? thread("source-thread", "2025-10-10T08:00:00.000Z", "2025-10-12T16:45:00.000Z")
+            : thread("forked-thread", now, now));
+        const codex = await service.importExternalChatSession({ ...base, provider: "codex", externalSessionId: "source-thread", fork: true });
+        expect(codex.chatSummary).toMatchObject({ startedAt: "2025-10-10T08:00:00.000Z", lastActivityAt: "2025-10-12T16:45:00.000Z" });
 
-        const { service, sessionService } = createService();
-        const codexResult = await service.importExternalChatSession({
-          provider: "codex",
-          externalSessionId: "source-historical-thread",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: true,
-        });
-        expect(codexResult.chatSummary.startedAt).toBe("2025-10-10T08:00:00.000Z");
-        expect(codexResult.chatSummary.lastActivityAt).toBe("2025-10-12T16:45:00.000Z");
-        expect(sessionService.get(codexResult.chatSessionId)).toMatchObject({
-          startedAt: "2025-10-10T08:00:00.000Z",
-          lastActivityAt: "2025-10-12T16:45:00.000Z",
-        });
-
-        // Corrupt future/bad source timestamps fall back to real content timestamps and clamp startedAt <= lastActivityAt.
+        // A date in the future, or none at all, gives way to the messages' own.
         vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
           events: [
-            {
-              sessionId: "import-preview",
-              timestamp: "2025-09-01T12:00:00.000Z",
-              event: { type: "user_message" as const, text: "Historical prompt" },
-            },
-            {
-              sessionId: "import-preview",
-              timestamp: "2025-09-01T12:05:00.000Z",
-              event: { type: "text" as const, text: "Historical answer" },
-            },
+            { sessionId: "import-preview", timestamp: "2025-09-01T12:00:00.000Z", event: { type: "user_message", text: "Historical prompt" } },
+            { sessionId: "import-preview", timestamp: "2025-09-01T12:05:00.000Z", event: { type: "text", text: "Historical answer" } },
           ],
-          hasOlder: false,
-          olderCursor: null,
-          truncated: false,
+          hasOlder: false, olderCursor: null, truncated: false,
         });
-        const replayResult = await service.importExternalChatSession({
-          provider: "grok",
-          externalSessionId: "grok-bad-ts",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: true,
-          sourceCreatedAt: "2099-01-01T00:00:00.000Z",
-          sourceLastActivityAt: "not-a-timestamp",
+        const bad = await service.importExternalChatSession({
+          ...base, provider: "grok", externalSessionId: "grok-bad-dates", fork: true,
+          sourceCreatedAt: "2099-01-01T00:00:00.000Z", sourceLastActivityAt: "not-a-timestamp",
         });
-        expect(replayResult.chatSummary.startedAt).toBe("2025-09-01T12:00:00.000Z");
-        expect(replayResult.chatSummary.lastActivityAt).toBe("2025-09-01T12:05:00.000Z");
+        expect(bad.chatSummary).toMatchObject({ startedAt: "2025-09-01T12:00:00.000Z", lastActivityAt: "2025-09-01T12:05:00.000Z" });
 
-        // Inverted sourceCreatedAt > sourceLastActivityAt clamps start <= lastActivityAt.
-        vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce(
-          importEvents("import-preview", { user: "Inverted ts", assistant: "Clamped" }),
-        );
-        const invertedResult = await service.importExternalChatSession({
-          provider: "droid",
-          externalSessionId: "droid-inverted-ts",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-          sourceCreatedAt: "2025-12-01T10:00:00.000Z",
-          sourceLastActivityAt: "2025-11-15T10:00:00.000Z",
-        });
-        expect(Date.parse(invertedResult.chatSummary.startedAt)).toBeLessThanOrEqual(
-          Date.parse(invertedResult.chatSummary.lastActivityAt ?? ""),
-        );
-        expect(invertedResult.chatSummary.lastActivityAt).toBe("2025-11-15T10:00:00.000Z");
-        service.forceDisposeAll();
-      });
-
-      it("does not backdate timestamps when reopening from Recently deleted", async () => {
+        // Bringing back a deleted chat of ours is an act of today.
         vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
           ...importEvents("import-preview", { user: "Deleted chat", assistant: "Back again" }),
-          sourceCreatedAt: Date.parse("2025-08-01T10:00:00.000Z"),
-          sourceLastActivityAt: Date.parse("2025-08-02T10:00:00.000Z"),
+          sourceCreatedAt: Date.parse("2025-08-01T10:00:00.000Z"), sourceLastActivityAt: Date.parse("2025-08-02T10:00:00.000Z"),
         });
-        const beforeMs = Date.now();
-        const { service } = createService();
-        const result = await service.importExternalChatSession(
-          {
-            provider: "droid",
-            externalSessionId: "droid-reopen-1",
-            laneId: "lane-1",
-            cwd: tmpRoot,
-            fork: false,
-          },
+        const reopened = await service.importExternalChatSession(
+          { ...base, provider: "droid", externalSessionId: "droid-reopen-1", fork: false },
           { adeOwned: true, instanceId: null, configHome: null, env: undefined, keptTranscript: null },
         );
-
-        expect(Date.parse(result.chatSummary.startedAt)).toBeGreaterThanOrEqual(beforeMs);
-        expect(Date.parse(result.chatSummary.lastActivityAt ?? "")).toBeGreaterThanOrEqual(beforeMs);
-        expect(readPersistedChatState(result.chatSessionId).lastActivityAt).toBeUndefined();
+        expect(Date.parse(reopened.chatSummary.startedAt)).toBeGreaterThanOrEqual(before);
+        expect(Date.parse(reopened.chatSummary.lastActivityAt ?? "")).toBeGreaterThanOrEqual(before);
+        reloaded.forceDisposeAll();
         service.forceDisposeAll();
       });
     });

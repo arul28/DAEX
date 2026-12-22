@@ -4,6 +4,7 @@ import path from "node:path";
 import type { T3Request, T3Result, T3Progress, T3Preferences } from "../../../shared/t3Import";
 import { MODEL_REGISTRY } from "../../../shared/modelRegistry";
 import { matchT3Model, type T3Model } from "../../../shared/t3Model";
+import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { captureProblem } from "../../../shared/sentry/capture";
 import type { T3Saved } from "./t3History";
 import { readT3Preferences, t3Directory, type T3History, type T3Read, type T3Page, type T3Plan } from "./t3Source";
@@ -14,7 +15,11 @@ type Services = {
   add(roots: string[]): Promise<void>;
   save(root: string, histories: T3History[]): Promise<T3Saved>;
   warn(event: string, details: Record<string, unknown>): void;
+  /** Once per import, when it ends. */
+  ended(outcome: "completed" | "cancelled" | "failed", copied: number): void;
 };
+
+const reviewAgain = () => new AdeExpectedError("Review the import again.", "user");
 
 function compatible(prefs: T3Preferences) {
   const favorites = new Map<string, T3Model>();
@@ -73,11 +78,13 @@ export function createT3Import(services: Services) {
         error: error instanceof Error ? error.message : String(error),
       });
       // The step only: the local message can hold a folder name.
-      captureProblem("T3 Code import stopped", { tags: { area: "t3_import", step } });
+      captureProblem("T3 Code import stopped", { fingerprint: ["t3_import", "stopped", step], tags: { area: "t3_import", step } });
       progress.error = "Import paused. Check that the selected projects are available, close T3 Code and retry. Existing copies will be kept.";
     } finally {
       progress.done = true;
       for (const project of plan.projects) project.tickets = [];
+      if (progress.skipped) services.warn("t3_import.chats_skipped", { skipped: progress.skipped, total: progress.total });
+      services.ended(progress.error ? "failed" : progress.stopped ? "cancelled" : "completed", progress.copied);
     }
   }
 
@@ -91,6 +98,10 @@ export function createT3Import(services: Services) {
       try {
         const plan = await services.read({ mode: "preview", knownRoots: services.knownRoots() });
         if (!("projects" in plan)) throw new Error("Invalid preview");
+        // Our own sentences and counts: no folder, project or chat in them.
+        if (plan.warnings.length) services.warn("t3_import.preview_warnings", { warnings: plan.warnings });
+        // T3 Code moved on. The person only sees that chats can't be copied.
+        if (plan.unknownFormat) captureProblem("T3 Code chat format not known", { fingerprint: ["t3_import", "unknown_format"], tags: { area: "t3_import" } });
         const token = randomUUID();
         const lifetime = 15 * 60_000;
         current = { plan, token, owner, expires: Date.now() + lifetime };
@@ -103,30 +114,34 @@ export function createT3Import(services: Services) {
         } };
       } finally { scanning = false; }
     }
-    if (!current || current.owner !== owner || current.token !== request.token) throw new Error("Review the import again.");
+    if (!current || current.owner !== owner || current.token !== request.token) throw reviewAgain();
     if (request.action === "savePreferences" || request.action === "pickPreferences") {
       const reviewed = current;
-      if (reviewed.progress || Date.now() > reviewed.expires || !chooseFile) throw new Error("Review again.");
+      if (reviewed.progress || Date.now() > reviewed.expires || !chooseFile) throw reviewAgain();
       const file = await chooseFile(request.action === "savePreferences");
       if (!file) return { kind: "file" };
-      if (reviewed !== current || reviewed.progress || Date.now() > reviewed.expires) throw new Error("Review again.");
+      if (reviewed !== current || reviewed.progress || Date.now() > reviewed.expires) throw reviewAgain();
       if (request.action === "savePreferences") {
         const { fontSize, searchEngine, favorites } = compatible(reviewed.plan.preferences);
         const content = {
           format: "t3-preferences-v1", fontSizeTerminal: fontSize, browserSearchEngine: searchEngine,
           favorites: favorites?.map(({ provider, model }) => ({ provider: provider === "codex" ? "codex" : "claudeAgent", model })),
         };
-        await fs.writeFile(file, JSON.stringify(content, null, 2), { flag: "wx", mode: 0o600 });
+        try {
+          await fs.writeFile(file, JSON.stringify(content, null, 2), { flag: "wx", mode: 0o600 });
+        } catch (error) {
+          // A name already taken, or a folder this person can't write in.
+          throw markExpected(error as Error, "user");
+        }
         return { kind: "file", saved: true };
       }
       const stat = await fs.lstat(file);
-      if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("Invalid file");
-      const content = JSON.parse(await fs.readFile(file, "utf8"));
-      if (content?.format !== "t3-preferences-v1") throw new Error("Invalid file");
+      const content = stat.isFile() && stat.size <= 64 * 1024 ? await fs.readFile(file, "utf8").then(text => JSON.parse(text)).catch(() => null) : null;
+      if (content?.format !== "t3-preferences-v1") throw new AdeExpectedError("Not a saved preferences file.", "user");
       return { kind: "file", preferences: compatible(readT3Preferences(content)) };
     }
     if (request.action === "start" && !current.progress) {
-      if (scanning || Date.now() > current.expires || !Array.isArray(request.projects)) throw new Error("Review the import again.");
+      if (scanning || Date.now() > current.expires || !Array.isArray(request.projects)) throw reviewAgain();
       // A checkbox for a project never authorizes reading its messages.
       // Resolve both choices against the exact roots shown in this review.
       const choices = new Map<string, boolean>();
@@ -145,7 +160,7 @@ export function createT3Import(services: Services) {
       };
       void apply(current.plan, current.progress, projects.map(p => p.root), new Set(withChats.map(p => p.root)));
     }
-    if (!current.progress) throw new Error("Review the import again.");
+    if (!current.progress) throw reviewAgain();
     if (request.action === "stop" && !current.progress.done) current.progress.stopped = true;
     return { kind: "progress", progress: { ...current.progress } };
   };

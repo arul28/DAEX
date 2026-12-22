@@ -2495,6 +2495,12 @@ describe("laneService delete teardown + cancellation + streaming", () => {
        values (?, ?, ?, 'exited', ?, null, ?, null, ?)`,
       ["sess-term", laneId, "Shell", stamp("2026-03-13", "09:00:00"), "shell", "/tmp/b.log"],
     );
+    // Copied from T3 Code with its old dates: never use of this lane.
+    db.run(
+      `insert into terminal_sessions(id, lane_id, title, status, started_at, ended_at, tool_type, chat_session_id, transcript_path)
+       values ('t3-copy', ?, 'Copy', 'completed', ?, ?, 't3-chat', 't3-copy', '/tmp/c.log')`,
+      [laneId, stamp("2026-01-02"), stamp("2026-03-01")],
+    );
     db.run(
       `insert into session_deltas(
          session_id, project_id, lane_id, started_at, ended_at, head_sha_start, head_sha_end,

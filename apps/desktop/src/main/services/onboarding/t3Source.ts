@@ -16,6 +16,8 @@ export type T3Plan = {
   projects: (T3Project & { canonical: string; tickets: T3Ticket[] })[];
   preferences: T3Preferences;
   warnings: string[];
+  /** T3 Code now keeps chats in a way this reader does not know. */
+  unknownFormat?: true;
 };
 export type T3History = {
   id: string;
@@ -273,6 +275,7 @@ export function readT3Source(request: T3Read, dir = t3Directory()): T3Plan | T3P
       read = messageReader(db, v2);
     } catch (error) {
       if (request.mode === "page") throw error;
+      plan.unknownFormat = true;
       plan.warnings.push("This T3 Code chat format isn’t supported. Only projects and preferences are available.");
       return plan;
     }

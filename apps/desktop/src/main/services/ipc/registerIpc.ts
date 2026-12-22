@@ -1097,7 +1097,7 @@ import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ad
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -5107,6 +5107,7 @@ export function registerIpc({
   };
   const t3Import = createT3Import({
     warn: (event, details) => getCtx().logger.warn(event, details),
+    ended: (outcome, copied) => captureT3ImportAnalytics({ analytics: productAnalyticsService, outcome, copied }),
     knownRoots: localRecentRoots,
     read: readT3InChild,
     add: async (roots) => {

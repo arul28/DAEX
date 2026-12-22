@@ -82,6 +82,15 @@ unavailable to remote actions and agent tools.
 - `apps/desktop/src/main/services/onboarding/onboardingService.ts`: status
   (`getStatus`, `complete`, `setDismissed`) and `detectDefaults`.
 - `onboardingSuggestedConfig.ts`: `buildSuggestedConfig`, pure.
+- `apps/desktop/src/main/services/onboarding/t3Source.ts`: reads T3 Code's
+  settings and database, only in the discovery worker. `t3Import.ts` holds the
+  review and runs the import; `t3History.ts` writes the copies and makes the
+  chat that continues one (`createT3Fork`), in the project's runtime.
+- `apps/desktop/src/shared/t3Import.ts`, `t3Model.ts`: the window's requests
+  and answers, and the exact model matches.
+- `apps/desktop/src/renderer/components/onboarding/T3ImportEntry.tsx`,
+  `T3ImportDialog.tsx`, `components/chat/T3HistoryPane.tsx`: the button, the
+  review and the read-only chat.
 - `apps/desktop/src/renderer/components/projects/CreateProjectForm.tsx`: name
   and location; Create opens Work.
 

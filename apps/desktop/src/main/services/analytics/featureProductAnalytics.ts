@@ -31,7 +31,8 @@ export type FeatureAnalyticsName =
   | "mcp_servers"
   | "ade_mcp"
   | "connections"
-  | "passwords";
+  | "passwords"
+  | "projects";
 
 export type FeatureAnalyticsAction =
   | "account_created"
@@ -101,7 +102,8 @@ export type FeatureAnalyticsAction =
   | "agent_signed_in"
   | "agent_signed_up"
   | "secrets_exec"
-  | "card_filled_from_saved";
+  | "card_filled_from_saved"
+  | "t3_import";
 
 export type FeatureAnalyticsOutcome =
   | "completed"
@@ -398,6 +400,25 @@ export function captureWebhookUrlCreatedAnalytics(args: {
   surface: ProductAnalyticsSurface;
 }): void {
   captureFeatureUsedAnalytics({ ...args, feature: "automations", action: "webhook_url_created", outcome: "completed" });
+}
+
+/**
+ * A T3 Code import on this computer ended. Whether chats came along is a coarse
+ * bucket. Never a project, folder, chat, model or preference.
+ */
+export function captureT3ImportAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "cancelled" | "failed">;
+  copied: number;
+}): void {
+  const { analytics, outcome, copied } = args;
+  const countBucket = copied <= 1 ? String(copied) : copied <= 5 ? "2_5" : "6_plus";
+  captureFeatureUsedAnalytics({
+    analytics, outcome, surface: "desktop", feature: "projects", action: "t3_import",
+    extraProperties: { count_bucket: countBucket },
+    // Projects first and their chats later in the hour are two facts.
+    dedupeSuffix: countBucket,
+  });
 }
 
 /**

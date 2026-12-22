@@ -3,6 +3,7 @@ import path from "node:path";
 import type { AgentChatCreateArgs, AgentChatEventEnvelope, AgentChatSession } from "../../../shared/types";
 import { isT3History, type T3Fork, type T3ForkResult } from "../../../shared/t3Import";
 import { MODEL_REGISTRY } from "../../../shared/modelRegistry";
+import { captureError } from "../../../shared/sentry/capture";
 import { continuesT3Chat, isT3Model, matchT3Model, t3EffortTiers } from "../../../shared/t3Model";
 import {
   buildTranscriptReplayDocument,
@@ -222,7 +223,10 @@ export function createT3Fork(services: ForkServices) {
       if (kept < rows.length) await services.seed(id, rows.slice(kept), fit.text);
       return { kind: "ready", session: created };
     } catch (error) {
-      if (createdId) await services.remove(createdId).catch(() => undefined);
+      // What stays behind is finished by the next try, so the first error matters more.
+      if (createdId) await services.remove(createdId).catch((cleanup) => captureError(cleanup, {
+        fingerprint: ["t3_import", "continue_cleanup"], tags: { area: "t3_import" },
+      }));
       throw error;
     } finally {
       running.delete(id);
