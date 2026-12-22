@@ -16,7 +16,15 @@ import {
   type VoiceEnginePreference,
 } from "../../../shared/codexVoice";
 import type { AiSettingsStatus } from "../../../shared/types";
-import { getAiStatusCached, peekAiStatusCached } from "../../lib/aiDiscoveryCache";
+import {
+  AI_STATUS_CACHE_INVALIDATED_EVENT,
+  AI_STATUS_CACHE_UPDATED_EVENT,
+  aiStatusRootMatches,
+  aiStatusUpdatedRoot,
+  getAiStatusCached,
+  peekAiStatusCached,
+  type AiStatusCacheInvalidatedEventDetail,
+} from "../../lib/aiDiscoveryCache";
 import {
   beginDaexVoiceByoVerification,
   isDaexVoiceReady,
@@ -227,11 +235,39 @@ export function VoiceConversationSection() {
 
   useEffect(() => {
     if (web) return;
-    let stale = false;
-    void getAiStatusCached({ projectRoot }).then((next) => {
-      if (!stale) setAiStatus(next);
-    }).catch(() => undefined);
-    return () => { stale = true; };
+    let disposed = false;
+    let reqSeq = 0;
+    setAiStatus(peekAiStatusCached(projectRoot));
+    const refresh = (revalidate = false) => {
+      const seq = ++reqSeq;
+      void getAiStatusCached({ projectRoot, ...(revalidate ? { revalidate: true } : {}) }).then((next) => {
+        if (!disposed && seq === reqSeq) setAiStatus(peekAiStatusCached(projectRoot) ?? next);
+      }).catch(() => undefined);
+    };
+    refresh(false);
+    const onUpdated = (event: Event) => {
+      if (!aiStatusRootMatches(aiStatusUpdatedRoot(event), projectRoot)) return;
+      const latest = peekAiStatusCached(projectRoot);
+      if (latest && !disposed) {
+        reqSeq += 1;
+        setAiStatus(latest);
+      }
+    };
+    const onInvalidated = (event: Event) => {
+      const detail = (event as CustomEvent<AiStatusCacheInvalidatedEventDetail | undefined>).detail;
+      if (detail && !detail.allProjects && !aiStatusRootMatches(detail.projectRoot, projectRoot)) return;
+      refresh(false);
+    };
+    const onFocus = () => { refresh(true); };
+    window.addEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onUpdated);
+    window.addEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onInvalidated);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      disposed = true;
+      window.removeEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onInvalidated);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [projectRoot, web]);
 
   const codexAccount = aiStatus?.providerConnections?.codex;
