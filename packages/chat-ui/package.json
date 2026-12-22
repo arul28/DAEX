@@ -65,12 +65,12 @@
     "@testing-library/user-event": "^14.5.2",
     "@types/react": "^18.2.74",
     "@types/react-dom": "^18.2.24",
-    "jsdom": "^22.1.0",
+    "jsdom": "^31.3.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tsup": "^8.3.5",
-    "typescript": "^5.7.3",
-    "vitest": "^2.1.9"
+    "tsup": "^9.0.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=22.13.0"
