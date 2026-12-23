@@ -4,7 +4,7 @@ import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
 import { accountScopedCopy } from "./accountScopedStorage";
 import { CLOUD_MAC_NAME, cloudMacPhaseOf, type CloudMacPhase } from "../../shared/cloudMac";
-import type { CloudComputerAction, CloudComputerOs } from "../../../../account-directory/src/cloud/contract";
+import type { CloudComputerAction } from "../../../../account-directory/src/cloud/contract";
 import { machineIdOfSlot, machineNameForBinding } from "../../shared/machineIdentity";
 import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeCloudTargetId } from "../../shared/adeCloud/binding";
@@ -53,8 +53,8 @@ export type AdeCloudRunnerComputer = {
   projectOrigin: string | null;
   machineKey: string | null;
   state: CloudMachine["state"];
-  os?: CloudComputerOs;
-  macPhase?: CloudMacPhase | null;
+  os?: "mac";
+  macPhase?: CloudMacPhase;
   unsupported?: CloudComputerAction[];
   unavailable?: true;
   updating?: true;
@@ -191,18 +191,22 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   const runners: AdeCloudRunnerComputer[] = machines
     .filter((machine) => Boolean(machine.runnerChatId))
-    .map((machine): AdeCloudRunnerComputer => ({
-      instanceId: machine.instanceId,
-      chatId: machine.runnerChatId!,
-      name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
-      projectOrigin: machine.runnerProjectOrigin ?? null,
-      machineKey: machine.machineKey?.trim() || null,
-      state: machine.state,
-      ...(machine.os === "mac" ? { os: "mac" as const, macPhase: cloudMacPhaseOf(machine.mac, machine.status) } : {}),
-      ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
-      ...(machine.unavailable ? { unavailable: true as const } : {}),
-      ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
-    }))
+    .map((machine): AdeCloudRunnerComputer => {
+      const macPhase = machine.os === "mac" ? cloudMacPhaseOf(machine.mac, machine.status) : null;
+      return {
+        instanceId: machine.instanceId,
+        chatId: machine.runnerChatId!,
+        name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
+        projectOrigin: machine.runnerProjectOrigin ?? null,
+        machineKey: machine.machineKey?.trim() || null,
+        state: machine.state,
+        ...(machine.os === "mac" ? { os: "mac" as const } : {}),
+        ...(macPhase ? { macPhase } : {}),
+        ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
+        ...(machine.unavailable ? { unavailable: true as const } : {}),
+        ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
+      };
+    })
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   noteCloudLaneComputers(computers, cloudComputers, runners);
 }
