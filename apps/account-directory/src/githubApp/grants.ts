@@ -4,6 +4,7 @@ import { logGithubApp } from "../logging";
 import {
   GITHUB_APP_CLIENT_SAFETY_SEC,
   GITHUB_APP_PATHS,
+  GITHUB_APP_REVOKE_URL,
   GITHUB_APP_SIGN_IN_ID_PATTERN,
   GITHUB_APP_TOKEN_MARGIN_MS,
   UPSTREAM_GITHUB_CALLBACK_PATH,
@@ -80,6 +81,8 @@ export type GithubSignInApp = {
   /** What an OAuth app asks GitHub for. A GitHub App has its own permissions instead. */
   scope: string | null;
   credentials: (env: GithubAppEnv) => { clientId?: string; clientSecret?: string };
+  /** Where a person takes the whole authorization back by hand. */
+  revokeUrl: (clientId: string) => string;
 };
 
 export const DAEX_GITHUB_APP: GithubSignInApp = {
@@ -91,6 +94,7 @@ export const DAEX_GITHUB_APP: GithubSignInApp = {
   idPattern: GITHUB_APP_SIGN_IN_ID_PATTERN,
   scope: null,
   credentials: (env) => ({ clientId: env.GITHUB_APP_CLIENT_ID, clientSecret: env.GITHUB_APP_CLIENT_SECRET }),
+  revokeUrl: () => GITHUB_APP_REVOKE_URL,
 };
 
 /**
@@ -108,6 +112,7 @@ export const UPSTREAM_GITHUB_APP: GithubSignInApp = {
   idPattern: UPSTREAM_GITHUB_SIGN_IN_ID_PATTERN,
   scope: "public_repo",
   credentials: (env) => ({ clientId: env.UPSTREAM_GITHUB_CLIENT_ID, clientSecret: env.UPSTREAM_GITHUB_CLIENT_SECRET }),
+  revokeUrl: (clientId) => `https://github.com/settings/connections/applications/${clientId}`,
 };
 
 const SIGN_IN_APPS = [DAEX_GITHUB_APP, UPSTREAM_GITHUB_APP] as const;

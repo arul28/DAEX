@@ -80,7 +80,9 @@ function UpstreamPageOfAccount() {
 
   const chat = upstreamChatOfRoute(pathname);
   const issue = upstreamIssueOfRoute(pathname);
-  const browsing = issue != null || pathname.startsWith(UPSTREAM_TASKS_ROUTE);
+  // The whole path: a GitHub owner can be named "addy" or "tasks".
+  const path = pathname.replace(/\/$/, "");
+  const browsing = issue != null || path === UPSTREAM_TASKS_ROUTE;
 
   // From one of these pages to another, the numbers and the states are read again: a task just started, or got merged meanwhile.
   const place = chat?.laneId ?? (browsing ? "issues" : "start");
@@ -117,7 +119,7 @@ function UpstreamPageOfAccount() {
       : null;
   } else if (chat) {
     page = <UpstreamChat target={chat} home={home} onTasksMoved={retry} />;
-  } else if (pathname.startsWith(UPSTREAM_ADD_ROUTE)) {
+  } else if (path === UPSTREAM_ADD_ROUTE) {
     page = <UpstreamAdd />;
   } else if (!home && (state.status === "failed" || state.status === "unsupported")) {
     page = (

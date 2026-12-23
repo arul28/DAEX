@@ -20,7 +20,11 @@ describe("ensureCloudGitIdentity", () => {
   const run = (user: GithubUser | null, upstream: GithubUser | null = null) => ensureCloudGitIdentity({
     adeHome: path.join(dir, "ade"),
     readAppUser: async () => user,
-    readGithubToken: async () => null,
+    // A login that can't be read never hides the GitHub of DAEX Upstream.
+    readGithubToken: async () => {
+      if (upstream) throw new Error("keychain locked");
+      return null;
+    },
     readUpstreamUser: async () => upstream,
   });
 

@@ -69,10 +69,10 @@ function Bones() {
 
 /** What the otter says: only what the list shows at this moment. */
 export function otterLine({ data, failed }: UpstreamList): string | null {
-  if (failed || !data) return null;
+  if (!data?.tasks.length) return null;
   const free = data.tasks.filter((task) => !task.taken).length;
   if (free) return free === 1 ? "One issue needs someone" : `${free} issues need someone`;
-  return data.waiting ? null : "All of them are taken";
+  return data.waiting || failed ? null : "All of them are taken";
 }
 
 /** The open issues of every project on Upstream, live. */
@@ -87,7 +87,6 @@ export function UpstreamIssues({ list }: { list: UpstreamList }) {
   const found = tasks.filter((task) => (!project || task.repo === project) && (!words || `${task.title} ${task.repo} #${task.number} ${task.labels.map((l) => l.name).join(" ")}`.toLowerCase().includes(words)));
   const shown = all || words ? found : found.slice(0, FIRST);
   const free = found.filter((task) => !task.taken);
-  const empty = data && !tasks.length;
 
   return (
     <div className="ups-panel dx-dark text-white">
@@ -127,20 +126,25 @@ export function UpstreamIssues({ list }: { list: UpstreamList }) {
         )}
       </div>
 
-      {!data && !failed && <Bones />}
-      {data && tasks.length === 0 && data.waiting && <Bones />}
-      {failed && !data && (
+      {!tasks.length && !failed && (!data || data.waiting) && <Bones />}
+      {failed && !tasks.length && (
         <div className="flex flex-col items-center gap-4 border-t border-[color:var(--ups-line)] px-6 py-16 text-center">
           <p className="text-[17px]">The open issues did not load.</p>
           <button type="button" className="ups-chip" onClick={retry}>Try again</button>
         </div>
       )}
-      {empty && !data.waiting && <p className="border-t border-[color:var(--ups-line)] px-6 py-16 text-center text-[17px]">No project has an open issue at the moment.</p>}
+      {data && !tasks.length && !data.waiting && !failed && <p className="border-t border-[color:var(--ups-line)] px-6 py-16 text-center text-[17px]">No project has an open issue at the moment.</p>}
       {tasks.length > 0 && found.length === 0 && <p className="border-t border-[color:var(--ups-line)] px-6 py-16 text-center text-[17px]">No open issue matches.</p>}
       {shown.length > 0 && (
         <ul>
           {shown.map((task) => <IssueRow key={`${task.repo}#${task.number}`} task={task} avatar={avatars.get(task.repo)} />)}
         </ul>
+      )}
+      {failed && tasks.length > 0 && (
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 border-t border-[color:var(--ups-line)] px-6 py-4 text-center">
+          <p className="text-[15px]">Some issues did not load.</p>
+          <button type="button" className="ups-chip" onClick={retry}>Try again</button>
+        </div>
       )}
       {shown.length < found.length && (
         <div className="border-t border-[color:var(--ups-line)] p-3">

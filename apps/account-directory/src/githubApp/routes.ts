@@ -11,7 +11,6 @@ import {
   GITHUB_APP_MAX_BODY_BYTES,
   GITHUB_APP_PATHS,
   GITHUB_APP_RETIRE_LIMIT_PER_HOUR,
-  GITHUB_APP_REVOKE_URL,
   GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN,
   GITHUB_APP_SIGN_IN_TTL_MS,
   GITHUB_APP_TOKEN_LIMIT_PER_HOUR,
@@ -876,7 +875,7 @@ async function handleStatus(rt: GithubAppRuntime, userId: string): Promise<Respo
 export async function handleDisconnect(rt: GithubAppRuntime, userId: string): Promise<Response> {
   const { existed, deletedAtGitHub } = await removeGrant(rt, userId);
   if (existed) logSignInApp(rt, { event: "github_app.disconnected", userId, deletedAtGitHub });
-  const response: GithubAppDisconnectResponse = { ok: true, deletedAtGitHub, revokeAtGitHubUrl: GITHUB_APP_REVOKE_URL };
+  const response: GithubAppDisconnectResponse = { ok: true, deletedAtGitHub, revokeAtGitHubUrl: rt.app.revokeUrl(rt.config.clientId) };
   return json(response);
 }
 

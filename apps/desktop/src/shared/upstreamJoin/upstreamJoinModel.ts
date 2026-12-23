@@ -8,7 +8,8 @@ import { UPSTREAM_RULES_PATH, UPSTREAM_STRANGERS } from "../../../../account-dir
 import { githubAvatarAt } from "../githubAvatar";
 
 export type JoinLabel = { name: string; color: string | null };
-export type JoinProject = { repo: string; branch: string; avatar: string | undefined; description: string; labels: JoinLabel[] };
+/** `labels` null: GitHub did not give them, which is not the same as a project without labels. */
+export type JoinProject = { repo: string; branch: string; avatar: string | undefined; description: string; labels: JoinLabel[] | null };
 export type JoinIssue = { number: number; title: string; labels: JoinLabel[] };
 /** `total`: every open issue with these labels. `issues`: the newest of them that people may start. */
 export type JoinIssues = { total: number; issues: JoinIssue[] };
@@ -16,6 +17,9 @@ export type JoinResult = CloudUpstreamJoinAnswer | { state: "refused"; message: 
 
 const API = "https://api.github.com";
 const PREVIEW_READ = 60;
+const LABELS_READ = 100;
+/** GitHub allows 60 reads an hour here. */
+const LABEL_PAGES = 5;
 
 /** The labels most projects have for new people. */
 export const USUAL_LABELS: JoinLabel[] = [
@@ -44,10 +48,27 @@ type RawLabel = { name: string; color?: string | null };
 const labelOf = ({ name, color }: RawLabel): JoinLabel => ({ name, color: color && /^[0-9a-f]{6}$/i.test(color) ? color : null });
 const init = (signal: AbortSignal): RequestInit => ({ credentials: "omit", signal, headers: { accept: "application/vnd.github+json" } });
 
+/** The project's labels, or as many as GitHub gave. Null: none came. */
+async function readLabels(repo: string, signal: AbortSignal): Promise<JoinLabel[] | null> {
+  let labels: JoinLabel[] | null = null;
+  try {
+    for (let page = 1; page <= LABEL_PAGES; page += 1) {
+      const response = await fetch(`${API}/repos/${repo}/labels?per_page=${LABELS_READ}&page=${page}`, init(signal));
+      if (!response.ok) break;
+      const read = (await response.json()) as RawLabel[];
+      labels = [...(labels ?? []), ...read.map(labelOf)];
+      if (read.length < LABELS_READ) break;
+    }
+  } catch {
+    // The form goes on with the labels it has.
+  }
+  return labels;
+}
+
 /** `missing`: no public project has this name. Null: GitHub did not answer. */
 export async function readJoinProject(repo: string, signal: AbortSignal): Promise<JoinProject | "missing" | null> {
   try {
-    const [project, labels] = await Promise.all([fetch(`${API}/repos/${repo}`, init(signal)), fetch(`${API}/repos/${repo}/labels?per_page=100`, init(signal))]);
+    const [project, labels] = await Promise.all([fetch(`${API}/repos/${repo}`, init(signal)), readLabels(repo, signal)]);
     if (project.status === 404) return "missing";
     if (!project.ok) return null;
     const facts = (await project.json()) as { full_name: string; default_branch: string; description: string | null; owner: { avatar_url: string } };
@@ -56,7 +77,7 @@ export async function readJoinProject(repo: string, signal: AbortSignal): Promis
       branch: facts.default_branch,
       avatar: githubAvatarAt(facts.owner.avatar_url, 96),
       description: facts.description ?? "",
-      labels: labels.ok ? ((await labels.json()) as RawLabel[]).map(labelOf) : [],
+      labels,
     };
   } catch {
     return null;
@@ -66,9 +87,10 @@ export async function readJoinProject(repo: string, signal: AbortSignal): Promis
 /** GitHub allows ten searches a minute here, so a label that goes on and off again asks once. */
 const searched = new Map<string, JoinIssues>();
 
-/** The open issues with one of these labels, newest first. No labels: every open issue. Null: GitHub did not answer. */
+/** The open issues with one of these labels, newest first. No labels: every open issue. Null: GitHub did not answer, or its search can't ask for a label with a quote in it. */
 export async function readJoinIssues(repo: string, labels: string[], signal: AbortSignal): Promise<JoinIssues | null> {
-  const query = [`repo:${repo}`, "is:issue", "is:open", ...(labels.length ? [`label:${labels.map((label) => `"${label.replace(/"/g, "")}"`).join(",")}`] : [])].join(" ");
+  if (labels.some((label) => label.includes('"'))) return null;
+  const query = [`repo:${repo}`, "is:issue", "is:open", ...(labels.length ? [`label:${labels.map((label) => `"${label}"`).join(",")}`] : [])].join(" ");
   const known = searched.get(query);
   if (known) return known;
   try {

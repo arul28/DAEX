@@ -3385,6 +3385,8 @@ export type CloudUpstreamGithubStart = {
 };
 export type CloudUpstreamGithubStarted = { signInId: string; authorizeUrl: string };
 export type CloudUpstreamGithubSignIn = { status: "pending" | "done" | "failed" | "expired"; denied: boolean };
+/** `deletedAtGitHub` false: GitHub did not confirm it, and the person can take the access back on `revokeAtGitHubUrl`. */
+export type CloudUpstreamGithubDisconnected = { deletedAtGitHub: boolean; revokeAtGitHubUrl: string };
 
 /** `GET /public/upstream`: no auth, CORS `*`. For the website. */
 export const CLOUD_PUBLIC_UPSTREAM_PATH = "/public/upstream";

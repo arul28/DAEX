@@ -144,7 +144,8 @@ function issueFacts(raw: Json): UpstreamIssueFacts {
     url: text(raw.html_url),
     author: person(raw.user),
     association: text(raw.author_association),
-    labels: list(raw.labels).slice(0, 12).map((label) => ({ name: text(label.name).slice(0, 60), color: /^[0-9a-f]{6}$/i.test(text(label.color)) ? text(label.color) : "8b949e" })),
+    // All of them: a project's rules can name any.
+    labels: list(raw.labels).map((label) => ({ name: text(label.name).slice(0, 60), color: /^[0-9a-f]{6}$/i.test(text(label.color)) ? text(label.color) : "8b949e" })),
     assignees: list(raw.assignees).slice(0, 5).map(person),
     milestone: text(((raw.milestone ?? {}) as Json).title).slice(0, 100) || null,
     comments: count(raw.comments),

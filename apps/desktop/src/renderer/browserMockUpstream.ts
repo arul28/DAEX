@@ -11,7 +11,8 @@
  *  - `failed`: the page's read fails.
  *  - `waiting`: GitHub has not answered for any project yet. `empty`: no project has an open issue.
  *  - `is:<state>`: one task, in that state of the page (`UpstreamTaskState`), to look at each one.
- * `&mockGithub=none|ended|connected` is a person who keeps no other GitHub login. The sign-in ends after a few seconds.
+ * `&mockGithub=none|ended|connected|unconfirmed` is a person who keeps no other GitHub login. The sign-in ends after a few seconds.
+ * `unconfirmed` is connected, and GitHub does not answer a disconnect.
  * `&mockModels=failed` makes the DAEX Cloud model list fail too.
  */
 import type {
@@ -342,7 +343,8 @@ function cloudModels(): CloudModelCatalog {
 }
 
 /** The person's GitHub for their pull requests: `own` unless the address says else. */
-let github = { state: mockParam("mockGithub") ?? "own", login: mockParam("mockGithub") === "connected" ? "mira-t" : null, githubId: null as number | null };
+const mockUnconfirmed = mockParam("mockGithub") === "unconfirmed";
+let github = { state: mockUnconfirmed ? "connected" : mockParam("mockGithub") ?? "own", login: mockUnconfirmed || mockParam("mockGithub") === "connected" ? "mira-t" : null, githubId: null as number | null };
 let signInEndsAt = 0;
 
 function githubCall(call: string): unknown {
@@ -358,7 +360,7 @@ function githubCall(call: string): unknown {
       return { status: "done", denied: false };
     case "upstreamGithubDisconnect":
       github = { state: "none", login: null, githubId: null };
-      return true;
+      return { deletedAtGitHub: !mockUnconfirmed, revokeAtGitHubUrl: "https://github.com/settings/connections/applications/mock" };
     default:
       return null;
   }

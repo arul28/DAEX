@@ -133,10 +133,14 @@ async function resolveGithubUser(deps: CloudGitIdentityDeps): Promise<{ user: Gi
     const token = await deps.readGithubToken();
     const fromToken = token ? await readUserWithToken(token) : null;
     if (fromToken) return { user: fromToken, source: "github" };
+  } catch (error) {
+    deps.logger?.warn("cloud.git_identity_user_read_failed", { error: error instanceof Error ? error.name : "unknown" });
+  }
+  try {
     const fromUpstream = await deps.readUpstreamUser?.();
     return fromUpstream ? { user: fromUpstream, source: "upstream" } : null;
   } catch (error) {
-    deps.logger?.warn("cloud.git_identity_user_read_failed", { error: error instanceof Error ? error.name : "unknown" });
+    deps.logger?.warn("cloud.git_identity_upstream_read_failed", { error: error instanceof Error ? error.name : "unknown" });
     return null;
   }
 }
@@ -207,7 +211,7 @@ export function createBrainCloudGitIdentity(deps: {
   accountAccessToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   readGithubToken: () => Promise<string | null>;
   logger: NonNullable<CloudGitIdentityDeps["logger"]>;
-}): { ensure: () => Promise<CloudGitIdentityOutcome>; noteUpstreamConnected: () => void } {
+}): { ensure: () => Promise<CloudGitIdentityOutcome>; noteUpstreamConnected: () => Promise<unknown> } {
   let running: Promise<CloudGitIdentityOutcome> | null = null;
   let upstreamConnected = false;
   const readAppUser = async (): Promise<GithubUser | null> => {
@@ -254,11 +258,11 @@ export function createBrainCloudGitIdentity(deps: {
   };
   return {
     ensure,
-    /** This computer got the person's DAEX Upstream token: its commits name that GitHub account from now on. */
+    /** This computer got the person's DAEX Upstream token: its commits name that GitHub account once this settles. */
     noteUpstreamConnected: () => {
       upstreamConnected = true;
       // A check that began before this one reads the account from before the change.
-      void (running ?? Promise.resolve()).then(ensure);
+      return (running ?? Promise.resolve()).then(ensure);
     },
   };
 }

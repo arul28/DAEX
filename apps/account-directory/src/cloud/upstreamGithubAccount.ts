@@ -52,6 +52,8 @@ export async function routeUpstreamGithub(
       return read ? json({ status: read.status, denied: read.resultCode === "denied" } satisfies CloudUpstreamGithubSignIn) : fail("not_found", "That sign-in is not there any more.", 404);
     }
     case `DELETE ${CLOUD_PATHS.upstreamGithub}`:
+      // A GitHub page that is still open does not connect the account again. The sweep deletes a token that one holds.
+      await env.DB.prepare(`update ${rt.app.signIns} set status = 'expired', confirm_hash = null where user_id = ? and status in ('pending', 'confirming')`).bind(userId).run();
       return handleDisconnect(rt, userId);
     case `POST ${CLOUD_PATHS.upstreamGithubToken}`: {
       if (request.headers.has("origin")) return fail("origin_not_allowed", "Only a computer can ask for this.", 403);

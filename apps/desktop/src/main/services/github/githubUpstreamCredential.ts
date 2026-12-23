@@ -36,10 +36,13 @@ const storeFor = (repo: string): AccountAppTokenStore => ({
   identity: () => `upstream-github:${repo}`,
 });
 
-let onConnected: (() => void) | null = null;
+/** The longest a token waits until the commits name its person. */
+const NAMED_WAIT_MS = 5_000;
+let onConnected: (() => Promise<unknown>) | null = null;
 let announced: string | null = null;
+let named: Promise<unknown> = Promise.resolve();
 /** The brain names the person in commits once this computer works as their GitHub, and again when they change it. */
-export function onUpstreamGithubConnected(listener: () => void): void {
+export function onUpstreamGithubConnected(listener: () => Promise<unknown>): void {
   onConnected = listener;
 }
 
@@ -90,8 +93,12 @@ export function createGithubUpstreamCredential(deps: {
       if (!answer.ok) return null;
       if (answer.token !== announced) {
         announced = answer.token;
-        onConnected?.();
+        named = Promise.race([
+          onConnected?.().catch(() => null),
+          new Promise((done) => setTimeout(done, NAMED_WAIT_MS).unref()),
+        ]);
       }
+      await named;
       return answer.token;
     } catch (error) {
       deps.logger.warn("github.upstream_token_read_failed", { error: error instanceof Error ? error.message : String(error) });

@@ -4,12 +4,14 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { create } from "zustand";
 import { CaretDown, CircleNotch, GithubLogo } from "@phosphor-icons/react";
 import type { CloudUpstreamGithub } from "../../../../../account-directory/src/cloud/contract";
+import { BRAND } from "../../../shared/brand";
 import { runAccountCall, useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { openExternalUrl } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { GITHUB_SIGN_IN_PARAM, GITHUB_SIGN_IN_STATUS_PARAM } from "../../webclient/shell/githubCloudLink";
-import { showToast } from "../app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
 import { Button } from "../ui/Button";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "../ui/paneMenuTokens";
 import { usePortalContainer } from "../ui/portalContainer";
@@ -37,9 +39,13 @@ function refused(message = "Try again."): void {
   showToast({ tone: message === STOPPED ? "info" : "error", report: false, title: "GitHub isn't connected", message });
 }
 
-async function readGithub(): Promise<void> {
+/** False: no answer, or it is about an account that signed out of DAEX since. */
+async function readGithub(): Promise<boolean> {
+  const stamp = accountReadStamp();
   const answer = await runAccountCall({ call: "upstreamGithub" });
-  if (answer?.ok) useStore.setState({ github: answer.result });
+  if (!answer?.ok || !isAccountReadCurrent(stamp)) return false;
+  useStore.setState({ github: answer.result });
+  return true;
 }
 
 /** Until the sign-in ends, a newer one takes its place, or another account signs in to DAEX. */
@@ -51,7 +57,8 @@ async function waitForSignIn(id: string): Promise<void> {
     const answer = await runAccountCall({ call: "upstreamGithubSignIn", id });
     // One read that fails says nothing about the sign-in.
     if (!answer || (!answer.ok && answer.status !== 404) || (answer.ok && answer.result.status === "pending")) continue;
-    if (answer.ok && answer.result.status === "done") await readGithub();
+    // Without the account's new state the page would ask to connect again: the next round reads it.
+    if (answer.ok && answer.result.status === "done" && !await readGithub()) continue;
     if (useStore.getState().signIn?.id !== id) return;
     useStore.setState({ signIn: null });
     if (!answer.ok || answer.result.status === "expired") refused(EXPIRED);
@@ -62,10 +69,12 @@ async function waitForSignIn(id: string): Promise<void> {
 /** True when this page goes to GitHub: on the web, unless the start failed. */
 async function connect(pickAccount: boolean): Promise<boolean> {
   const web = isWebClientMode();
+  const stamp = accountReadStamp();
   const answer = await runAccountCall({
     call: "upstreamGithubConnect",
     start: { client: web ? "web" : "desktop", pickAccount, ...(web ? { returnTo: `${window.location.origin}${window.location.pathname}` } : {}) },
   });
+  if (!isAccountReadCurrent(stamp)) return false;
   if (!answer?.ok) {
     refused(answer?.message);
     return false;
@@ -121,9 +130,25 @@ export function ConnectGithubButton({ size = "md" }: { size?: "sm" | "md" }) {
 export function GithubAccountMenu({ login }: { login: string }) {
   const container = usePortalContainer();
   const disconnect = async () => {
+    const stamp = accountReadStamp();
     const answer = await runAccountCall({ call: "upstreamGithubDisconnect" });
-    if (answer?.ok) await readGithub();
-    else showToast({ tone: "error", report: false, title: "Couldn't disconnect GitHub", message: answer?.message ?? "Try again." });
+    if (!isAccountReadCurrent(stamp)) return;
+    if (!answer?.ok) {
+      showToast({ tone: "error", report: false, title: "Couldn't disconnect GitHub", message: answer?.message ?? "Try again." });
+      return;
+    }
+    useStore.setState({ github: { state: "none", login: null, githubId: null }, signIn: null });
+    void readGithub();
+    const { deletedAtGitHub, revokeAtGitHubUrl } = answer.result;
+    if (deletedAtGitHub) return;
+    showToast({
+      tone: "warning",
+      report: false,
+      title: "GitHub is disconnected",
+      message: `GitHub did not confirm it. Remove ${BRAND.UPSTREAM_NAME} on GitHub too.`,
+      durationMs: READABLE_TOAST_DURATION_MS,
+      actions: [{ label: "Open GitHub", onClick: () => openExternalUrl(revokeAtGitHubUrl) }],
+    });
   };
   return (
     <DropdownMenu.Root modal={false}>

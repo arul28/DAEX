@@ -55,6 +55,8 @@ const CLOSED_WATCH_MS = 7 * DAY;
 /** A launch that ran is work until its computer has published the lane, which takes less than this. */
 const LANE_GRACE_MS = HOUR;
 const MAX_TASKS = 1_000;
+/** The labels an issue shows. */
+const SHOWN_LABELS = 12;
 /** From one address. An hour of them stays well below what all callers share (`upstream_joins`). */
 const JOINS_PER_MINUTE = 6;
 /** A start of this moment, whose launch is on its way to the server: another start of the same person does not take its issue away. */
@@ -159,13 +161,18 @@ function heldSql(userId: string, now: number, only?: { repo: string; number: num
   };
 }
 
-/** How many people work on the project: started tasks and open pull requests. A start of `userId` that came to nothing is none, so they can start again. */
-function atWorkSql(repo: string, userId: string, now: number) {
+/**
+ * How many people work on the project: started tasks and open pull requests.
+ * A start of `userId` that came to nothing is none, so they can start again.
+ * With `launchId`, for the write that takes a place: their other starts of
+ * this moment count too, so two tabs do not take two places.
+ */
+function atWorkSql(repo: string, userId: string, now: number, launchId?: string) {
   const going = goingSql(now);
   return {
     sql: `select count(*) as count from cloud_upstream_tasks t where t.repo = ? and (t.pr_state is null or t.pr_state in ('open', 'draft'))
-      and (t.pr_number is not null or (t.user_id != ? and t.created_at > ?) or ${going.sql})`,
-    binds: [repo, userId, now - CLOUD_UPSTREAM_CLAIM_MS, ...going.binds],
+      and (t.pr_number is not null or (t.user_id != ? and t.created_at > ?)${launchId ? " or (t.launch_id != ? and t.created_at > ?)" : ""} or ${going.sql})`,
+    binds: [repo, userId, now - CLOUD_UPSTREAM_CLAIM_MS, ...(launchId ? [launchId, now - STARTING_MS] : []), ...going.binds],
   };
 }
 
@@ -270,10 +277,13 @@ function takenOf(repo: string, issue: UpstreamIssueFacts, pulls: Pulls, held: Re
 
 const issueOf = (repo: string, issue: UpstreamIssueFacts, taken: CloudUpstreamTaken | null): CloudUpstreamIssue => {
   const { association: _association, ...shown } = issue;
-  return { repo, ...shown, taken };
+  return { repo, ...shown, labels: shown.labels.slice(0, SHOWN_LABELS), taken };
 };
 
 type ProjectRow = { repo: string; github_id: number; with_rules: number };
+
+/** The project has a rules file: from now on a missing one means that it left. */
+const keepsRules = (env: Pick<CloudEnv, "DB">, repo: string): D1PreparedStatement => env.DB.prepare("update cloud_upstream_projects set with_rules = 1 where repo = ?").bind(repo);
 
 /** A project the owner approved before it had a rules file. */
 const NO_RULES: UpstreamRules = { labels: [], openPulls: null };
@@ -337,7 +347,7 @@ export async function offeredIssues(env: CloudEnv, userId: string, now: number, 
       return;
     }
     if (facts.state !== "ok" || open.state !== "ok" || openPulls.state !== "ok" || facts.value.id !== github_id || refusalOf(facts.value)) return;
-    if (rules.state === "ok" && !with_rules) writes.push(env.DB.prepare("update cloud_upstream_projects set with_rules = 1 where repo = ?").bind(repo));
+    if (rules.state === "ok" && !with_rules) writes.push(keepsRules(env, repo));
     if (!inForce) return;
     const pulls = pullsByRepo.get(repo.toLowerCase())!;
     const limit: CloudUpstreamTaken | null = full.has(repo) ? { by: "limit" } : null;
@@ -346,21 +356,22 @@ export async function offeredIssues(env: CloudEnv, userId: string, now: number, 
     // The project has a new name: what is kept under the old one follows it before anybody asks by the new one.
     if (facts.value.repo.toLowerCase() !== repo.toLowerCase()) {
       writes.push(
-        env.DB.prepare("update or ignore cloud_upstream_projects set repo = ? where repo = ?").bind(facts.value.repo, repo),
-        env.DB.prepare("delete from cloud_upstream_projects where repo = ?").bind(repo),
-        env.DB.prepare("update cloud_upstream_tasks set repo = ? where repo = ?").bind(facts.value.repo, repo),
+        // The owner can remove the project, or approve another one by the old name, while GitHub answers.
+        env.DB.prepare("update or ignore cloud_upstream_projects set repo = ? where repo = ? and github_id = ?").bind(facts.value.repo, repo, github_id),
+        env.DB.prepare("delete from cloud_upstream_projects where repo = ? and github_id = ?").bind(repo, github_id),
+        env.DB.prepare("update cloud_upstream_tasks set repo = ? where repo = ? and exists (select 1 from cloud_upstream_projects where repo = ? and github_id = ?)").bind(facts.value.repo, repo, facts.value.repo, github_id),
       );
     }
   });
   return { projects, issues, waiting, pullsByRepo, writes };
 }
 
-/** The projects that have as many people at work as their rules allow. */
-async function fullProjects(env: Pick<CloudEnv, "DB">, userId: string, projects: ReadonlyArray<{ repo: string; openPulls: number | null }>, now: number): Promise<Set<string>> {
+/** The projects that have as many people at work as their rules allow. `launchId` as in `atWorkSql`. */
+async function fullProjects(env: Pick<CloudEnv, "DB">, userId: string, projects: ReadonlyArray<{ repo: string; openPulls: number | null }>, now: number, launchId?: string): Promise<Set<string>> {
   const limited = projects.filter((project): project is { repo: string; openPulls: number } => project.openPulls != null);
   if (!limited.length) return new Set();
   const counts = await env.DB.batch<{ count: number }>(limited.map(({ repo }) => {
-    const work = atWorkSql(repo, userId, now);
+    const work = atWorkSql(repo, userId, now, launchId);
     return env.DB.prepare(work.sql).bind(...work.binds);
   }));
   return new Set(limited.filter(({ openPulls }, index) => (counts[index]!.results?.[0]?.count ?? 0) >= openPulls).map(({ repo }) => repo));
@@ -463,6 +474,7 @@ async function readIssue(env: CloudEnv, userId: string, named: NamedIssue, now: 
   const [open] = await readAllPages(env, [{ first: firstPulls, read: (at) => openPullsRead(named.repo, at) }], now, waitUntil);
   if (facts.state === "waiting" || rules.state === "waiting" || found.state === "waiting" || open!.state === "waiting" || latest.state === "waiting") return fail("github_unavailable", "GitHub did not answer. Try again in a minute.", 503);
   if (facts.state === "gone" || facts.value.id !== named.githubId || refusalOf(facts.value)) return fail("not_found", "That project is not on GitHub any more.", 404);
+  if (rules.state === "ok" && !named.withRules) await keepsRules(env, named.repo).run();
   const inForce = rulesOf(rules, named.withRules);
   if (!inForce) return fail("not_found", "That project takes no part in Upstream now.", 404);
   if (found.state === "gone" || found.value.pull || !offered(found.value.issue, inForce)) return fail("not_found", "That issue is not part of Upstream.", 404);
@@ -495,8 +507,8 @@ const takenMessage = (taken: CloudUpstreamTaken): string =>
       : "Somebody else has this issue now. Pick another one.";
 
 /** Why a write found no room: the project is full, or somebody else has the issue. */
-const limitOrPerson = async (env: Pick<CloudEnv, "DB">, userId: string, repo: string, openPulls: number | null, now: number): Promise<CloudUpstreamTaken> =>
-  ({ by: (await fullProjects(env, userId, [{ repo, openPulls }], now)).size ? "limit" : "upstream" });
+const limitOrPerson = async (env: Pick<CloudEnv, "DB">, userId: string, repo: string, openPulls: number | null, now: number, launchId: string): Promise<CloudUpstreamTaken> =>
+  ({ by: (await fullProjects(env, userId, [{ repo, openPulls }], now, launchId)).size ? "limit" : "upstream" });
 
 async function startTask(env: CloudEnv, userId: string, body: Record<string, unknown> | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const start = (body ?? {}) as Partial<CloudUpstreamStart>;
@@ -510,7 +522,7 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
   if (found instanceof Response) return found;
   const going = goingSql(now);
   const others = heldSql(userId, now, named);
-  const work = atWorkSql(named.repo, userId, now);
+  const work = atWorkSql(named.repo, userId, now, launchId);
   const { openPulls } = found.rules;
   const mine = {
     sql: `select t.pr_number is not null or ${going.sql} as going from cloud_upstream_tasks t where t.user_id = ? and t.repo = ? and t.issue_number = ?
@@ -540,7 +552,7 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
       on conflict (user_id, launch_id) do nothing
     `).bind(row.user_id, row.launch_id, row.repo, row.issue_number, row.issue_title, row.created_at, ...others.binds, ...mine.binds, ...(openPulls == null ? [] : [...work.binds, openPulls])),
   ]);
-  if (!results.at(-1)?.meta?.changes) return refused(() => limitOrPerson(env, userId, named.repo, openPulls, now));
+  if (!results.at(-1)?.meta?.changes) return refused(() => limitOrPerson(env, userId, named.repo, openPulls, now, launchId));
   logCloud("cloud.upstream.started", { userId, repo: named.repo, issue: named.number });
   captureUpstreamTask(env, waitUntil, userId, "started", launchId, now);
   return json(taskOf(row));
@@ -560,14 +572,15 @@ export async function refuseUpstreamRetry(env: CloudEnv, userId: string, launchI
   const project = await env.DB.prepare("select repo, github_id, with_rules from cloud_upstream_projects where repo = ?").bind(task.repo).first<ProjectRow>();
   const [rules] = await readGithub(env, [rulesRead(task.repo)], now, waitUntil);
   if (project && rules.state === "waiting") return fail("github_unavailable", "GitHub did not answer. Try again in a minute.", 503);
+  if (project && rules.state === "ok" && !project.with_rules) await keepsRules(env, project.repo).run();
   const inForce = project && rulesOf(rules, Boolean(project.with_rules));
   if (!inForce) return fail("issue_taken", "That project takes no part in Upstream now.", 409);
   const { openPulls } = inForce;
   const others = heldSql(userId, now, { repo: task.repo, number: task.issue_number });
-  const work = atWorkSql(task.repo, userId, now);
+  const work = atWorkSql(task.repo, userId, now, launchId);
   const held = await env.DB.prepare(`update cloud_upstream_tasks set created_at = ? where user_id = ? and launch_id = ? and not exists (${others.sql})${openPulls == null ? "" : ` and (${work.sql}) < ?`}`)
     .bind(now, userId, launchId, ...others.binds, ...(openPulls == null ? [] : [...work.binds, openPulls])).run();
-  return held.meta?.changes ? null : fail("issue_taken", takenMessage(await limitOrPerson(env, userId, task.repo, openPulls, now)), 409);
+  return held.meta?.changes ? null : fail("issue_taken", takenMessage(await limitOrPerson(env, userId, task.repo, openPulls, now, launchId)), 409);
 }
 
 /**

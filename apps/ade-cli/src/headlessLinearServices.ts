@@ -831,6 +831,8 @@ export function createHeadlessGitHubService(
     resolveAccountProjectId?: ((daexSlug?: string | null) => Promise<string | null> | string | null) | null;
     /** Optional machine key for publish confirm-computer calls. */
     getMachineKey?: (() => string | null | undefined) | null;
+    /** Leaves out the person's DAEX Upstream sign-in, for a caller that treats it apart. */
+    withoutUpstream?: boolean;
   } = {},
 ): HeadlessGitHubService {
   const originReader = createGithubOriginReader(projectRoot, logger, 2_000);
@@ -878,7 +880,7 @@ export function createHeadlessGitHubService(
   // --- end account_app
   // DAEX Upstream's GitHub sign-in: a cloud computer's last answer, when the
   // account keeps no other GitHub login (githubUpstreamCredential.ts).
-  const upstreamGithub = createGithubUpstreamCredential({ ...options, readRepo: detectRepo, logger });
+  const upstreamGithub = createGithubUpstreamCredential({ ...options, ...(options.withoutUpstream ? { getAccountAccessToken: null } : {}), readRepo: detectRepo, logger });
   const tokenKey = "github.token.v1";
   let cachedStatus: Awaited<
     ReturnType<HeadlessGitHubService["getStatus"]>

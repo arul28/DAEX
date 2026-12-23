@@ -230,7 +230,7 @@ import {
   type GitHubPrIssueReference,
 } from "../../../shared/githubMagicWords";
 import { preservePrBodyManagedBlocks } from "../../../shared/prBodyBotSections";
-import { UPSTREAM_PR_LINE, ensureAdeDeeplinkFooter } from "../../../shared/adeDeeplinkFooter";
+import { ensureAdeDeeplinkFooter, isUpstreamPrText } from "../../../shared/adeDeeplinkFooter";
 import { createShellPrBodyRepair, type ShellPrBodyRepairArgs, type ShellPrBodyRepairResult } from "./prShellBodyRepair";
 import { ensureAdePrTranscriptGistLinks, hasAdePrTranscriptGistLinks, type AdePrTranscriptGistLink } from "../../../shared/adePrTranscriptGists";
 import { normalizeEscapedMarkdownNewlines } from "../../../shared/prMarkdownText";
@@ -2047,7 +2047,7 @@ export function createPrService({
   ): string => {
     const githubRefs = collectGitHubPrIssueReferencesForLaneSessions(lane.id);
     // An Upstream pull request goes to somebody else's project: only the words that close its issue.
-    if (body.includes(UPSTREAM_PR_LINE)) return ensureGitHubPrReferences(body, githubRefs, { preserveExisting: false });
+    if (isUpstreamPrText(body)) return ensureGitHubPrReferences(body, githubRefs, { preserveExisting: false });
     const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge);
     const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs);
     return applyJiraPrLinkage(withGitHub, collectJiraIssueKeysForLaneSessions(lane.id));

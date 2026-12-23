@@ -47,6 +47,7 @@ import {
   type CloudUpstreamHome,
   type CloudUpstreamIssueDetail,
   type CloudUpstreamGithub,
+  type CloudUpstreamGithubDisconnected,
   type CloudUpstreamGithubSignIn,
   type CloudUpstreamGithubStart,
   type CloudUpstreamGithubStarted,
@@ -149,7 +150,7 @@ export type AdeCloudAccountResults = {
   upstreamGithub: CloudUpstreamGithub;
   upstreamGithubConnect: CloudUpstreamGithubStarted;
   upstreamGithubSignIn: CloudUpstreamGithubSignIn;
-  upstreamGithubDisconnect: true;
+  upstreamGithubDisconnect: CloudUpstreamGithubDisconnected;
   scoutTexts: CloudScoutTexts | null;
   setUpScoutTexts: CloudScoutTexts;
   turnOffScoutTexts: CloudScoutTexts | null;
@@ -305,8 +306,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     case "upstreamGithubSignIn":
       return await api.upstreamGithubSignIn(id(call.id, "sign-in"));
     case "upstreamGithubDisconnect":
-      await api.upstreamGithubDisconnect();
-      return true;
+      return await api.upstreamGithubDisconnect();
     case "upstreamStart":
       return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
     case "signIns":

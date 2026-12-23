@@ -11,8 +11,8 @@ import { CLOUD_PUBLIC_UPSTREAM_PATH, CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH, type C
 import type { JoinResult } from "../../../desktop/src/shared/upstreamJoin/upstreamJoinModel";
 
 const ACCOUNT_DIRECTORY = accountDirectoryBase(import.meta.env.VITE_ADE_ACCOUNT_DIRECTORY_URL as string | undefined);
-const ASK_AGAIN_MS = 4_000;
-const ASK_AGAIN_MAX = 6;
+/** The waits before each new try. The server can take 30 seconds to ask GitHub again, so together they are longer. */
+const ASK_AGAIN_MS = [4_000, 4_000, 6_000, 8_000, 12_000, 20_000];
 
 export type UpstreamTask = CloudUpstreamPublic["tasks"][number];
 
@@ -22,6 +22,7 @@ export const upstreamTaskHref = (task: Pick<UpstreamTask, "repo" | "number">): s
 export type UpstreamList = {
   /** Null until the first answer. */
   data: CloudUpstreamPublic | null;
+  /** Issues are missing, and no further try comes by itself. */
   failed: boolean;
   retry: () => void;
 };
@@ -41,10 +42,11 @@ export function useUpstreamList(): UpstreamList {
         const response = await fetch(`${ACCOUNT_DIRECTORY}${CLOUD_PUBLIC_UPSTREAM_PATH}`, { credentials: "omit", signal: stop.signal });
         if (!response.ok) throw new Error(String(response.status));
         const next = (await response.json()) as CloudUpstreamPublic;
-        setData(next);
-        setFailed(false);
+        const wait = next.waiting ? ASK_AGAIN_MS[asked.current] : undefined;
         asked.current += 1;
-        if (next.waiting && asked.current < ASK_AGAIN_MAX) timer = window.setTimeout(() => void read(), ASK_AGAIN_MS);
+        setData(next);
+        setFailed(next.waiting && wait === undefined);
+        if (wait !== undefined) timer = window.setTimeout(() => void read(), wait);
       } catch {
         // Offline, blocked or a server error: the page says so and offers another try.
         if (!stop.signal.aborted) setFailed(true);

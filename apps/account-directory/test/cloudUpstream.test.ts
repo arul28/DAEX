@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { handleOwnerUpstream, refuseUpstreamRetry, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
 import type { AccountLaneIndexEntry, CloudUpstreamHome } from "../src/cloud/contract";
 import { handlePublicUpstream, tellOwnerAboutJoins } from "../src/cloud/upstreamPublic";
+import { parseUpstreamRules } from "../src/cloud/upstreamRules";
 import type { CloudEnv } from "../src/cloud/store";
 import { handleGithubAppRequest } from "../src/githubApp/routes";
 import { sqliteD1 } from "./sqliteD1";
@@ -258,6 +259,9 @@ it("keeps to the project's own rules: its labels, how many may work at once, and
   expect(await retry(NOW + 36 * 60_000)).toBe(409);
   launched(second[0], 8, "failed");
   expect(await retry(NOW + 70 * 60_000)).toBeNull();
+  // The same person in a second tab, before that launch is on its way: the one place is taken. A second Retry does not count itself.
+  expect((await take(first[0], 9, second[2], NOW + 70 * 60_000 + 1_000)).status).toBe(409);
+  expect(await retry(NOW + 70 * 60_000 + 1_000)).toBeNull();
 
   delete github["/repos/kite-ui/kite/contents/.github/upstream.yml"];
   await home("user_b", NOW + 2 * HOUR); // This visit renews the kept file.
@@ -271,6 +275,8 @@ it("shows everyone the open tasks without a word about who works, and takes a pr
   expect(await (await call("/projects", { repo: "https://github.com/kite-ui/kite/issues" })).json()).toEqual({ state: "no_rules", repo: "kite-ui/kite", branch: "main" });
   expect((await call("/projects", { repo: "kite-ui/closed" })).status).toBe(409);
   // Labels that DAEX can't read never mean "every issue".
+  for (const unreadable of ["labels:\n  bug\n", "- labels: [bug]\n", "labels: [bug,\n"]) expect(parseUpstreamRules(unreadable)).toHaveProperty("problem");
+  expect(parseUpstreamRules(`labels: ["area]bug", 'a, b', don't] # ours\nother:\n- kept\n`)).toEqual({ rules: { labels: ["area]bug", "a, b", "don't"], openPulls: null } });
   rulesFile("labels:\n  bug\n");
   expect((await call("/projects", { repo: "kite-ui/kite" })).status).toBe(409);
   rulesFile("labels: [bug]");
@@ -318,4 +324,10 @@ it("gives a computer the person's own GitHub sign-in only for a project they hav
   expect((await token("user_a", "kite-ui/other")).status).toBe(404);
   expect((await token("user_b", "kite-ui/kite")).status).toBe(404);
   expect((await token("user_a", "kite-ui/kite", { origin: "https://app.ade-app.dev" })).status).toBe(403);
+
+  // Disconnected: gone from the computers too, and a GitHub page still open does not bring it back.
+  const open2 = await (await send("user_a", "/cloud/upstream/github", now, { method: "POST", body: JSON.stringify({ client: "desktop" }) })).json() as { signInId: string };
+  expect((await send("user_a", "/cloud/upstream/github", now, { method: "DELETE" })).status).toBe(200);
+  expect((await token("user_a", "kite-ui/kite")).status).toBe(404);
+  expect(await (await send("user_a", `/cloud/upstream/github/sign-in?id=${open2.signInId}`, now)).json()).toMatchObject({ status: "expired" });
 });

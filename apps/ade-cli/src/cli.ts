@@ -36323,7 +36323,8 @@ async function runServe(
         accountAccessToken: brainAccountAccessToken,
         readGithubToken: async () => {
           const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
-          return await createHeadlessGitHubService(process.cwd(), quiet, brainGithubAccountOptions())
+          // The Upstream sign-in has its own place in the order, and it waits for this check.
+          return await createHeadlessGitHubService(process.cwd(), quiet, { ...brainGithubAccountOptions(), withoutUpstream: true })
             .getGitTransportTokenOrThrowAsync()
             .catch(() => null);
         },

@@ -48,32 +48,44 @@ function scalar(raw: string): string {
   return value.replace(/(?:^|\s)#.*$/, "").trim();
 }
 
-/** `[a, "b, c"]` or `a, b` as its parts. */
-function listOf(raw: string): string[] {
-  const inner = /^\s*\[([^\]]*)\]/.exec(raw)?.[1] ?? raw.replace(/(?:^|\s)#.*$/, "");
-  return (inner.match(/\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,]+)/g) ?? []).map(scalar);
+/** `[a, "b, c"]` or `a, b` as its parts. Quotes keep a comma or a bracket in its part. Null: the list does not end on this line. */
+function listOf(raw: string): string[] | null {
+  const value = raw.trimStart();
+  if (!value.startsWith("[")) return (value.replace(/(?:^|\s)#.*$/, "").match(/\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,]+)/g) ?? []).map(scalar);
+  const part = /\s*("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,\]]*)[^,\]]*([,\]]|$)/y;
+  part.lastIndex = 1;
+  const parts: string[] = [];
+  for (;;) {
+    const [, text, end] = part.exec(value)!;
+    parts.push(scalar(text!));
+    if (end !== ",") return end ? parts : null;
+  }
 }
 
 /** The rules in the file. A key it does not know is left alone; labels it can't read are a problem, never "every issue". */
 export function parseUpstreamRules(text: string): UpstreamRulesAnswer {
   const rules: UpstreamRules = { labels: [], openPulls: null };
-  let inLabels = false;
+  let key: string | null = null;
   for (const line of text.replace(/^\ufeff/, "").split(/\r?\n/)) {
     if (!line.trim() || /^\s*#/.test(line) || line.trim() === "---") continue;
     const item = /^\s*-\s+(.*)$/.exec(line);
-    if (item) {
-      if (inLabels) rules.labels.push(scalar(item[1]!));
+    if (item && key) {
+      if (key === "labels") rules.labels.push(scalar(item[1]!));
       continue;
     }
     const pair = /^([A-Za-z][\w-]*)\s*:(?:\s+(.*))?$/.exec(line);
     if (!pair) {
-      if (/^\s/.test(line) && !inLabels) continue;
+      if (/^\s/.test(line) && key && key !== "labels") continue;
       return { problem: `DAEX can't read this line: ${line.trim().slice(0, 80)}` };
     }
     const value = pair[2] ?? "";
-    inLabels = pair[1] === "labels";
-    if (inLabels) rules.labels.push(...listOf(value));
-    if (pair[1] === "open-pull-requests") {
+    key = pair[1]!;
+    if (key === "labels") {
+      const labels = listOf(value);
+      if (!labels) return { problem: "The list of labels has no closing bracket on its line." };
+      rules.labels.push(...labels);
+    }
+    if (key === "open-pull-requests") {
       const count = Number(scalar(value));
       if (!Number.isInteger(count) || count < 1 || count > UPSTREAM_MAX_OPEN_PULLS) return { problem: `open-pull-requests takes a number from 1 to ${UPSTREAM_MAX_OPEN_PULLS}.` };
       rules.openPulls = count;

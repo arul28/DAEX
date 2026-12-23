@@ -21,7 +21,7 @@ together with the first release of that page.
 | A computer's GitHub | `apps/desktop/src/main/services/github/githubUpstreamCredential.ts`, read by `githubSessionEnv.ts` and `apps/ade-cli/src/headlessLinearServices.ts` |
 | Website | `daex.dev/upstream`: `apps/web/src/app/pages/product/Upstream*.tsx`, `lib/upstream.ts`, `styles/upstream.css` |
 | Mark | `apps/desktop/src/shared/upstreamMark.ts`, one drawing for the app and the website |
-| Preview | `browserMockUpstream.ts` (`?mockCloud=pro&mockUpstream=new\|working\|few\|one\|taken\|empty\|waiting\|failed\|year`, or `is:<state>` for one task in that state of `upstreamTaskState.ts`; `&mockGithub=none\|ended\|connected\|own`) |
+| Preview | `browserMockUpstream.ts` (`?mockCloud=pro&mockUpstream=new\|working\|few\|one\|taken\|empty\|waiting\|failed\|year`, or `is:<state>` for one task in that state of `upstreamTaskState.ts`; `&mockGithub=none\|ended\|connected\|unconfirmed\|own`) |
 
 ## Rules to keep
 
@@ -168,10 +168,13 @@ labels:
 open-pull-requests: 3
 ```
 
-- `labels`: an issue needs one of them. No list means every open issue.
+- `labels`: an issue needs one of them. No list means every open issue. A list
+  in brackets ends on its own line.
 - `open-pull-requests`: how many people may work at one time (1 to 50). Started
   tasks and open pull requests from Upstream count together. At the limit the
-  project's other issues are taken, by `limit`.
+  project's other issues are taken, by `limit`. A person's own start counts for
+  ten seconds until its launch is on its way, so two tabs do not take two
+  places.
 - A key that the parser does not know is left alone. A file with an error in it,
   or with labels that the parser can't read, offers nothing until it is right.
 - When a project had the file once and it is gone, the project takes no part.
@@ -199,7 +202,11 @@ only (`UPSTREAM_GITHUB_APP`).
   (`POST /cloud/upstream/github/token`), and gets it only for a project the
   account has a task in that is not over. A browser never gets it. The computer
   keeps it in memory only, and its commits name that GitHub account from then on
-  (`cloudGitIdentity.ts`, source `upstream`).
+  (`cloudGitIdentity.ts`, source `upstream`). The first answer waits up to five
+  seconds for that name.
+- **Disconnect** deletes the sign-in here and at GitHub, and ends each GitHub page
+  that is still open. When GitHub does not confirm it, the app says so and links
+  to GitHub's page for it.
 - **It is the last login a computer tries.** A login the person brought always
   wins, for `git`, `gh` and the pull request alike.
 - **GitHub knows one callback address** (`UPSTREAM_GITHUB_CALLBACK_ORIGIN`), so

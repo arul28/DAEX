@@ -81,7 +81,7 @@ function otterSays({ typed, repo, facts, issues, needsLabel, opened, busy, resul
   if (facts === "missing") return "I can't find that one.";
   if (opened) return "Merged it? Then submit.";
   if (needsLabel) return "Pick a label.";
-  if (facts === null || issues === null) return "GitHub is busy. You can go on.";
+  if (facts === null || issues === null) return "I can't see it right now. You can go on.";
   if (issues === undefined) return "Let me look…";
   return issues.issues.length ? "This is what people see." : "Nothing to fix here yet.";
 }
@@ -118,7 +118,7 @@ export function UpstreamJoin({ otter, heading = "h2", send, openUrl, githubProps
   const repo = upstreamRepoOf(typed);
   const facts = useGithub(repo, (signal) => readJoinProject(repo!, signal));
   const project = facts && facts !== "missing" ? facts : null;
-  const offered = useMemo(() => (project?.labels.length ? rankLabels(project.labels) : project ? [] : USUAL_LABELS), [project]);
+  const offered = useMemo(() => (project?.labels ? rankLabels(project.labels) : USUAL_LABELS), [project]);
   const byLabel = offered.length > 0 && (scope ?? (offered.some(invites) ? "labels" : "all")) === "labels";
   const picked = byLabel ? offered.filter((label) => changed[label.name] ?? invites(label)).slice(0, UPSTREAM_MAX_LABELS).map((label) => label.name) : [];
   const needsLabel = byLabel && !picked.length;
