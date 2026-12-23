@@ -39,7 +39,7 @@
     "@microsoft/copilot-sdk": "2.0.12",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@openai/codex": "0.177.4",
-    "@opencode/cli": "2.5.1",
+    "@opencode/cli": "2.6.7",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "bonjour-service": "^1.4.4",
