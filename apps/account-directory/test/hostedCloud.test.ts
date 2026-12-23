@@ -5,7 +5,7 @@ import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
-import { MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
+import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { clientPrefixHash, spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { runJob } from "../src/cloud/jobs";
 import type { CloudProvider } from "../src/cloud/provider";
@@ -246,6 +246,30 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
     expect(await response.json()).toMatchObject({ error: { code: gate === "on" ? "github_required" : "unverified_ip_rate_limited" } });
   }
   expect(starts).toHaveLength(0);
+});
+
+it("a Mac that signed in outlives a chat that never started, and only a person's use ends its free wait", async () => {
+  const { env, exec, rows, project, launch, send } = await setup(true);
+  const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
+  const now = Date.now();
+  expect((await send("PUT", `/cloud/launches/${launchId}/stages`, { state: "joined" })).status).toBe(200);
+
+  exec("update cloud_launches set state = 'waiting_for_sign_in', sign_in_free_at = ? where launch_id = ?", now - 60_000, launchId);
+  exec("update cloud_computers set free_wake_started_at = ?, awake_since = ? where instance_id = ?", now - 60_000, now + 600_000, instanceId);
+  const freeWaitEnded = async (report: object) => {
+    expect((await send("POST", `/cloud/instances/${instanceId}/use`, report)).status).toBe(200);
+    return rows("select sign_in_used_at from cloud_launches")[0]!.sign_in_used_at != null;
+  };
+  expect(await freeWaitEnded({ busy: true })).toBe(false);
+  exec("update cloud_launches set updated_at = 0");
+  // Its last reports never came. A provider with no methods: a delete would throw.
+  expect(await failUnjoinedLaunches(env, { provider: {} as CloudProvider })).toBe(1);
+  await failUnjoinedLaunches(env, { provider: {} as CloudProvider });
+  expect(await (await send("GET", "/cloud/launches/" + launchId)).json()).toMatchObject({ state: "failed", computerInUse: true });
+  expect(rows("select deleted_at, mac_delete_after_save_at from cloud_computers")).toEqual([{ deleted_at: null, mac_delete_after_save_at: null }]);
+
+  // An older DAEX on the Mac, or a person's work: as before.
+  expect(await freeWaitEnded({})).toBe(true);
 });
 
 it("counts registration and manual runs once and rechecks soft limits on the unattended launch", async () => {
