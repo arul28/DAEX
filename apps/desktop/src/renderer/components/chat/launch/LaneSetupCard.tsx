@@ -260,7 +260,7 @@ const EnvironmentSteps = React.memo(function EnvironmentSteps({ steps, compact }
                       : "text-fg/25",
               )}
             />
-            <span className={cn("min-w-0 flex-1 truncate", status === "pending" || status === "skipped" ? "text-fg/35" : status === "running" ? "text-fg/78" : "text-fg/55")}>
+            <span className={cn("min-w-0 flex-1 truncate", status === "pending" || status === "skipped" ? "text-fg/35" : status === "running" ? "text-fg/78" : "text-fg/55")} title={step.label}>
               {step.label}
             </span>
             {status === "failed" && step.error ? (
