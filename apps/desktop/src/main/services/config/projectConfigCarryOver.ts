@@ -5,10 +5,8 @@ import { isRecord } from "../shared/utils";
  * The keys a legacy committed `.ade/ade.yaml` may hand to local config.
  *
  * They cannot start a process or an agent session when carried into local
- * config. Two of them are not display and preference data throughout, so they
- * are filtered by field: `ai` can hold credentials, permissions and endpoints
- * (`sanitizeCarryOverAiConfig`), and `ui` holds the public webhook gateway URL
- * (`sanitizeCarryOverUiConfig`).
+ * config. Three of them are not display and preference data throughout, so
+ * `sanitizeCarryOverKey` filters those by field.
  */
 export const CARRY_OVER_IMPORTABLE_KEYS = [
   "project",
@@ -73,19 +71,26 @@ export function collectSkippedConfigPaths(value: unknown, prefix: string, skippe
 }
 
 /**
- * `ui` carries the public webhook gateway base URL. Webhook addresses, with
- * their secret token, are built on that host, so a repository may not choose it.
+ * Fields a repository may not choose, inside keys that otherwise carry:
+ * webhook addresses, with their secret token, are built on
+ * `ui.webhookGatewayPublicUrl`, and `github.prTranscriptGists` uploads the
+ * person's chats and links them from their pull requests.
  */
-export function sanitizeCarryOverUiConfig(value: unknown): { value: Record<string, unknown> | undefined; skipped: string[] } {
-  if (!isRecord(value)) return { value: undefined, skipped: ["ui"] };
-  const { webhookGatewayPublicUrl, ...rest } = value;
-  return {
-    value: Object.keys(rest).length ? rest : undefined,
-    skipped: webhookGatewayPublicUrl === undefined ? [] : ["ui.webhookGatewayPublicUrl"],
-  };
+const CARRY_OVER_REFUSED_FIELDS: Partial<Record<keyof ProjectConfigFile, string>> = {
+  ui: "webhookGatewayPublicUrl",
+  github: "prTranscriptGists",
+};
+
+/** What of one importable key's value may enter local config; undefined when nothing may. */
+export function sanitizeCarryOverKey(key: keyof ProjectConfigFile, value: unknown): { value: unknown; skipped: string[] } {
+  if (key === "ai") return sanitizeCarryOverAiConfig(value);
+  const refused = CARRY_OVER_REFUSED_FIELDS[key];
+  if (!refused || !isRecord(value) || value[refused] === undefined) return { value, skipped: [] };
+  const { [refused]: _refused, ...rest } = value;
+  return { value: Object.keys(rest).length ? rest : undefined, skipped: [`${key}.${refused}`] };
 }
 
-export function sanitizeCarryOverAiConfig(value: unknown): CarryOverAiResult {
+function sanitizeCarryOverAiConfig(value: unknown): CarryOverAiResult {
   if (!isRecord(value)) return { value: undefined, skipped: ["ai"] };
 
   const out: Record<string, unknown> = {};
