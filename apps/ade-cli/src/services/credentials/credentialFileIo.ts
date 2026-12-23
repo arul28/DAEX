@@ -231,8 +231,10 @@ export function createFileDurable(filePath: string, contents: string): void {
   } catch (error) {
     if (!NO_HARD_LINKS_CODES.has(errorCodeOf(error))) throw error;
     // Not whole at once. A rename would be, but it can replace the key that another process uses.
-    // A flush of the copy that fails could only delete a key that is in use, so there is none.
     fs.copyFileSync(tmpPath, filePath, fs.constants.COPYFILE_EXCL);
+    // When this flush fails, the caller gets the error and the key stays: another process may use it.
+    const fd = retryWindowsSyncLock(() => fs.openSync(filePath, "r+"));
+    try { syncFileData(fd); } finally { fs.closeSync(fd); }
   } finally {
     removeQuietly(tmpPath);
   }
