@@ -1,5 +1,6 @@
 import { CHAT_MENTION_KINDS, isChatMentionId, rankChatMentionMenu } from "./chatMentions";
 import { rankQuickOpenPaths } from "./quickOpenScore";
+import type { AgentChatModelCatalog, AgentChatModelCatalogGroup, AgentChatModelCatalogModel } from "./types/chat";
 import type { FilesQuickOpenItem } from "./types/files";
 import type { ChatMentionKind, ChatMentionSuggestion } from "./types/chatMentions";
 
@@ -16,7 +17,8 @@ import type { ChatMentionKind, ChatMentionSuggestion } from "./types/chatMention
  * its saved chats and Git summaries. A client then answers each query from
  * the saved copy with the same two rankers. Machines are the one kind not
  * saved: they come live from the account, as the computer's own menu reads
- * them.
+ * them. The models it offers are saved too, as its model list names them: a
+ * device that never saw the computer awake knows them only from here.
  */
 
 export const CLOUD_MENTION_SNAPSHOT_VERSION = 1;
@@ -28,11 +30,21 @@ const MAX_ID = 300;
 const MAX_LABEL = 300;
 const MAX_PATH = 1_000;
 const MAX_LANES = 20;
+/** The models' share of a copy. A real list of 320 models takes about 200 KB. */
+const MODELS_MAX_BYTES = 250_000;
+const MAX_MODELS = 2_000;
 
 export type CloudMentionSnapshotFiles = {
   files: string[];
   directories: string[];
   /** The lane has more files than were saved: the shallowest are kept, as an empty query browses. */
+  truncated: boolean;
+};
+
+export type CloudMentionSnapshotModels = {
+  /** The computer's own model list, only the models it can run now. */
+  groups: AgentChatModelCatalogGroup[];
+  /** It has more models than were saved. */
   truncated: boolean;
 };
 
@@ -43,6 +55,8 @@ export type CloudMentionSnapshot = {
   rows: ChatMentionSuggestion[];
   /** File and folder names by lane id, as its file index lists them. */
   files: Record<string, CloudMentionSnapshotFiles>;
+  /** Left out by an older computer, which saved none. */
+  models?: CloudMentionSnapshotModels;
 };
 
 const SAVED_KINDS: ReadonlySet<ChatMentionKind> = new Set(CHAT_MENTION_KINDS.filter((kind) => kind !== "machine"));
@@ -90,6 +104,63 @@ function readRow(value: unknown): ChatMentionSuggestion | null {
 const readPaths = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((path): path is string => typeof path === "string" && path.length > 0 && path.length <= MAX_PATH) : [];
 
+const list = (value: unknown): Record<string, unknown>[] =>
+  Array.isArray(value) ? value.map(record).filter((entry) => entry != null) : [];
+
+/** One model as saved: without its empty fields, and without the texts that no menu row shows. */
+function readModel(value: Record<string, unknown>): AgentChatModelCatalogModel | null {
+  const id = label(value.id, MAX_ID);
+  const displayName = label(value.displayName);
+  if (!id || !displayName || value.isAvailable !== true) return null;
+  const { description: _description, color: _color, reasoningEfforts, ...rest } = value;
+  const efforts = list(reasoningEfforts).flatMap(({ effort }) => (typeof effort === "string" && effort ? [{ effort, description: "" }] : []));
+  return {
+    ...Object.fromEntries(Object.entries(rest).filter(([, field]) => field != null)),
+    id,
+    displayName,
+    ...(efforts.length ? { reasoningEfforts: efforts } : {}),
+  } as AgentChatModelCatalogModel;
+}
+
+/** The groups with only the models `keep` takes (asked once per model, in order), and no empty group. */
+function modelGroups(value: unknown, keep: (model: AgentChatModelCatalogModel, groupKey: string) => boolean): AgentChatModelCatalogGroup[] {
+  return list(value).flatMap((group) => {
+    const key = label(group.key, MAX_ID);
+    if (!key) return [];
+    const providers = list(group.providers).flatMap((provider) => {
+      const subsections = list(provider.subsections).flatMap((subsection) => {
+        const models = list(subsection.models).flatMap((raw) => {
+          const model = readModel(raw);
+          return model && keep(model, key) ? [model] : [];
+        });
+        return models.length ? [{ key: String(subsection.key ?? ""), label: String(subsection.label ?? ""), models }] : [];
+      });
+      if (!subsections.length) return [];
+      return [{
+        key: String(provider.key ?? ""),
+        displayName: String(provider.displayName ?? ""),
+        badgeColor: String(provider.badgeColor ?? ""),
+        modelCount: subsections.reduce((sum, subsection) => sum + subsection.models.length, 0),
+        subsections,
+      }];
+    });
+    return providers.length ? [{ key: key as AgentChatModelCatalogGroup["key"], displayName: String(group.displayName ?? key), providers }] : [];
+  });
+}
+
+function readModels(value: unknown): CloudMentionSnapshotModels | null {
+  const input = record(value);
+  if (!input) return null;
+  let count = 0;
+  let truncated = input.truncated === true;
+  const groups = modelGroups(input.groups, () => {
+    count += 1;
+    if (count > MAX_MODELS) truncated = true;
+    return count <= MAX_MODELS;
+  });
+  return groups.length ? { groups, truncated } : null;
+}
+
 /** A saved copy as stored or received, or null when it isn't one. Unknown fields and bad rows are dropped. */
 export function readCloudMentionSnapshot(value: unknown): CloudMentionSnapshot | null {
   const input = record(value);
@@ -112,7 +183,8 @@ export function readCloudMentionSnapshot(value: unknown): CloudMentionSnapshot |
     if (!lane || !isChatMentionId(laneId)) continue;
     files[laneId] = { files: readPaths(lane.files), directories: readPaths(lane.directories), truncated: lane.truncated === true };
   }
-  return { version: CLOUD_MENTION_SNAPSHOT_VERSION, savedAt, rows, files };
+  const models = readModels(input.models);
+  return { version: CLOUD_MENTION_SNAPSHOT_VERSION, savedAt, rows, files, ...(models ? { models } : {}) };
 }
 
 /** UTF-8 bytes of a string, as the upload counts them, without encoding it. */
@@ -142,11 +214,11 @@ const LANE_ENTRY_BYTES = 64;
  * Rows that fit `budget`, in their order. Past it, kinds take turns (each in
  * its own order), so one long kind can't push the others out.
  */
-function fitRows(rows: ChatMentionSuggestion[], budget: number): ChatMentionSuggestion[] {
+function fitRows<T>(rows: T[], kindOf: (row: T) => string, budget: number): T[] {
   const costs = rows.map(jsonBytes);
   if (costs.reduce((sum, cost) => sum + cost, 0) <= budget) return rows;
   const byKind = new Map<string, number[]>();
-  rows.forEach((row, index) => byKind.set(row.kind, [...(byKind.get(row.kind) ?? []), index]));
+  rows.forEach((row, index) => byKind.set(kindOf(row), [...(byKind.get(kindOf(row)) ?? []), index]));
   const queues = [...byKind.values()];
   const keep = new Set<number>();
   let used = 0;
@@ -159,6 +231,18 @@ function fitRows(rows: ChatMentionSuggestion[], budget: number): ChatMentionSugg
     }
   }
   return rows.filter((_, index) => keep.has(index));
+}
+
+/** The computer's models that fit their share, each agent's first ones first. */
+function fitModels(groups: AgentChatModelCatalogGroup[]): CloudMentionSnapshotModels | null {
+  const all: Array<{ group: string; model: AgentChatModelCatalogModel }> = [];
+  modelGroups(groups, (model, group) => all.push({ group, model }) > 0);
+  const fitted = fitRows(all, (entry) => entry.group, MODELS_MAX_BYTES);
+  const kept = new Set(fitted.map(({ group, model }) => `${group}\n${model.id}`));
+  return readModels({
+    groups: modelGroups(groups, (model, group) => kept.has(`${group}\n${model.id}`)),
+    truncated: fitted.length < all.length,
+  });
 }
 
 /** A lane's names in browse order, up to `budget` bytes of JSON. */
@@ -183,31 +267,36 @@ function laneFiles(laneId: string, items: FilesQuickOpenItem[], budget: number):
  * JSON fits `CLOUD_MENTION_SNAPSHOT_MAX_BYTES` as UTF-8 keeps all of them.
  * Past it, rows keep `ROW_BUDGET_BYTES` (more when the names need less), and
  * lanes share the rest: a small lane keeps all its names and leaves what it
- * doesn't use to the others.
+ * doesn't use to the others. Its models have a share of their own
+ * (`MODELS_MAX_BYTES`).
  */
 export function buildCloudMentionSnapshot(args: {
   savedAt: number;
   rows: ChatMentionSuggestion[];
   /** By lane id; each list already in browse order (`quickOpen` with an empty query). */
   files: Record<string, FilesQuickOpenItem[]>;
+  /** The computer's model list (`AgentChatModelCatalog.groups`). */
+  models?: AgentChatModelCatalogGroup[];
 }): CloudMentionSnapshot {
   const rows = readCloudMentionSnapshot({ version: CLOUD_MENTION_SNAPSHOT_VERSION, savedAt: args.savedAt, rows: args.rows, files: {} })?.rows ?? [];
   const lanes = Object.entries(args.files)
     .filter(([laneId]) => isChatMentionId(laneId))
     .slice(0, MAX_LANES)
     .map(([laneId, items]) => ({ laneId, items: items.filter((item) => item.path && item.path.length <= MAX_PATH) }));
+  const models = args.models ? fitModels(args.models) : null;
   const whole: CloudMentionSnapshot = {
     version: CLOUD_MENTION_SNAPSHOT_VERSION,
     savedAt: args.savedAt,
     rows,
     files: Object.fromEntries(lanes.map(({ laneId, items }) => [laneId, laneFiles(laneId, items, Infinity)])),
+    ...(models ? { models } : {}),
   };
   if (utf8Bytes(JSON.stringify(whole)) <= CLOUD_MENTION_SNAPSHOT_MAX_BYTES) return whole;
 
   const needs = lanes.map(({ laneId, items }) => items.reduce((sum, item) => sum + jsonBytes(item.path), LANE_ENTRY_BYTES + jsonBytes(laneId)));
   const envelope = utf8Bytes(JSON.stringify({ ...whole, rows: [], files: {} }));
   const rowBudget = Math.max(ROW_BUDGET_BYTES, CLOUD_MENTION_SNAPSHOT_MAX_BYTES - envelope - needs.reduce((sum, need) => sum + need, 0));
-  const snapshot: CloudMentionSnapshot = { ...whole, rows: fitRows(rows, rowBudget), files: {} };
+  const snapshot: CloudMentionSnapshot = { ...whole, rows: fitRows(rows, (row) => row.kind, rowBudget), files: {} };
   // Smallest lane first: each takes what it needs, up to an even share of what is left.
   let left = CLOUD_MENTION_SNAPSHOT_MAX_BYTES - utf8Bytes(JSON.stringify(snapshot));
   const budgets = new Map<number, number>();
@@ -241,6 +330,12 @@ export function cloudMentionSnapshotRows(
   }
   if (args.machines.length) byKind.set("machine", args.machines.filter((row) => row.kind === "machine"));
   return rankChatMentionMenu([...byKind.values()], args.query.trim());
+}
+
+/** The computer's model list as it was when it saved this copy. Null: it saved none (an older DAEX). */
+export function cloudMentionSnapshotCatalog(snapshot: Pick<CloudMentionSnapshot, "savedAt" | "models">): AgentChatModelCatalog | null {
+  // Stale: once the computer is awake, the next reader asks the computer itself.
+  return snapshot.models ? { groups: snapshot.models.groups, fetchedAt: new Date(snapshot.savedAt).toISOString(), stale: true } : null;
 }
 
 /** One lane's files for a composer `@` query from a saved copy, as `quickOpen` ranks them. */

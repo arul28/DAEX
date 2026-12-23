@@ -116,12 +116,12 @@ function cloudDiskRefusalMessage(
     + "That's the cloud computer's own disk, not the disk of the computer you're using. "
     + PAUSED[kind];
   if (grow?.state === "growing") {
-    return `${head} ${BRAND.NAME} is growing it to ${grow.toGb} GB now; the cloud computer restarts for a moment. Try again in a minute or two.`;
+    return `${head} ${BRAND.NAME} is growing it to ${grow.toGb} GB now; the cloud computer restarts. Try again in a few minutes.`;
   }
   if (grow?.state === "refused") {
     return `${head} It can't grow on its own: ${grow.wayOut} To make room now, use Clear caches in Settings › ${BRAND.CLOUD_NAME}.`;
   }
-  return `${head} ${BRAND.NAME} grows it as soon as nothing runs there (the cloud computer restarts for a moment), then try again. To make room now, use Clear caches in Settings › ${BRAND.CLOUD_NAME}.`;
+  return `${head} ${BRAND.NAME} grows it as soon as nothing runs there (the cloud computer restarts for a few minutes), then try again. To make room now, use Clear caches in Settings › ${BRAND.CLOUD_NAME}.`;
 }
 
 /**

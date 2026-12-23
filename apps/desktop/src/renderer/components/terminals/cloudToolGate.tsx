@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObjec
 import type { CloudGitChangedFile, CloudGitSummary, CloudGitSummaryCounts, CloudSessionRow } from "../../../../../account-directory/src/cloud/contract";
 import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine } from "../../../shared/adeCloud";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { cloudTierOfMachine, cloudTiers, cloudTierUsesHours } from "../../../shared/cloudTiers";
 import type { FileChange, GitCommitSummary, OpenProjectBinding } from "../../../shared/types";
@@ -748,6 +749,7 @@ export function CloudToolGate({
     );
   }
   const comingUp = waking || box.state === "starting";
+  const restart = cloudComputerRestartOf(box);
   return restingBody(
       <Banner
         layout="inline"
@@ -757,7 +759,7 @@ export function CloudToolGate({
           report: wakeError ? { surface: "cloud_tool_wake" } : false,
           busy: comingUp,
           title: comingUp
-            ? (isMac ? "Starting Mac…" : "Waking computer…")
+            ? (restart ? (restart === "update" ? "Updating computer…" : "Restarting computer…") : isMac ? "Starting Mac…" : "Waking computer…")
             : (isMac ? "This lane's Mac is stopped" : "This lane's computer is asleep"),
           dismiss: wakeError ? { onDismiss: () => setWakeError(null) } : undefined,
           detail: wakeError ?? (pressWakes && !comingUp

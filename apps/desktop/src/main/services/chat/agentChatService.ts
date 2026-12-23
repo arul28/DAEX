@@ -109092,6 +109092,8 @@ ${schedule.prompt}`
   ): Promise<ChatMentionSuggestResult> => chatMentionService.listChatMentionSuggestions(args);
   /** The menu's rows an ADE Cloud computer saves before it rests (`cloudMentionSnapshot.ts`). */
   const listMentionSnapshotRows = (): Promise<{ rows: ChatMentionSuggestion[]; complete: boolean }> => chatMentionService.listMentionSnapshotRows();
+  /** The models that menu offers, from the list this computer last built: no agent is asked again just before it rests. */
+  const listMentionSnapshotModels = async (): Promise<AgentChatModelCatalog["groups"]> => (await getModelCatalog({ mode: "cached" })).groups;
 
   /**
    * Expand `@chat:` / `@lane:` / `@term:` chips into `<ade-mention>` pointer
@@ -109919,6 +109921,7 @@ ${schedule.prompt}`
     deleteThreadComment,
     listMentionSuggestions,
     listMentionSnapshotRows,
+    listMentionSnapshotModels,
     messageSession: (messageArgs: AgentChatMessageSessionArgs, options?: Pick<MessageSessionHostOptions, "trustedSpawnCompletion" | "wakeChain">) => {
       noteCliChildSelfReport(messageArgs);
       // A tracked agent CLI takes the text in its terminal (`agentCliSessionActions.ts`).

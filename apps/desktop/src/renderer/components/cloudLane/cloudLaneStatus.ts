@@ -106,8 +106,8 @@ export function cloudLanePowerOfState(state: CloudMachineState): CloudLanePower 
  * The mark's words. A DAEX Cloud Mac never sleeps: it stops (only its drive is
  * kept) and starts again, or waits in the queue for a free Mac.
  */
-export function cloudLanePowerText(power: CloudLanePower, macPhase?: CloudMacPhase | null, updating?: boolean): string {
-  if (power === "waking" && updating) return "Updating";
+export function cloudLanePowerText(power: CloudLanePower, macPhase?: CloudMacPhase | null, updating?: boolean, sizeChange?: boolean): string {
+  if (power === "waking" && updating) return sizeChange ? "Restarting" : "Updating";
   if (!macPhase) return CLOUD_LANE_POWER_TEXT[power];
   switch (power) {
     case "awake":

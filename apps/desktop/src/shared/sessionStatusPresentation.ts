@@ -689,13 +689,17 @@ export const CONNECTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WA
 /** The computer is updating its image as part of waking. */
 export const UPDATING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Updating" };
 
+/** The computer restarts for a size or disk change. */
+export const RESTARTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Restarting" };
+
 /** Status presentation while a send is waking/connecting to its cloud computer. */
 export function wakingStatusPresentation(
   computerState: string | undefined,
   os: string | undefined,
   updating?: boolean,
+  sizeChange?: boolean,
 ): SessionStatusPresentation {
-  if (updating) return UPDATING_STATUS_PRESENTATION;
+  if (updating) return sizeChange ? RESTARTING_STATUS_PRESENTATION : UPDATING_STATUS_PRESENTATION;
   if (computerState === "running") return CONNECTING_STATUS_PRESENTATION;
   if (os === "mac") return STARTING_STATUS_PRESENTATION;
   return WAKING_STATUS_PRESENTATION;

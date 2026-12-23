@@ -37,12 +37,13 @@ export type CloudLaneMenu = {
   life: LaneMenuAction[];
 };
 
-function restLabel(power: CloudLanePower, mac: boolean): string {
+function restLabel(power: CloudLanePower, mac: boolean, restart: { updating?: true; sizeChange?: true } | null): string {
   const noun = mac ? "Mac" : "Computer";
   switch (power) {
     case "asleep":
       return mac ? "Mac is stopped" : "Computer is asleep";
     case "waking":
+      if (restart?.updating) return `${noun} is ${restart.sizeChange ? "restarting" : "updating"}`;
       return mac ? "Mac is starting" : "Computer is waking";
     case "stopping":
       return mac ? "Mac is stopping" : "Computer is going to sleep";
@@ -134,7 +135,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
   }
   return {
     rest: atRest ? "asleep" : null,
-    label: restLabel(power, mac),
+    label: restLabel(power, mac, computer),
     canManage: computer != null,
     wake: atRest && startable
       ? action("cloud-wake", mac ? `Start ${CLOUD_MAC_NAME}` : "Wake computer", SunHorizon, () => {

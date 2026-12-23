@@ -507,6 +507,7 @@ import {
   findUserMessageForTurn,
   parentUserMessageAt,
   resolveCloudTurnCutShort,
+  transcriptHasUnfinishedTurn,
   resolveTurnActive,
   rowSaysTurnEnded,
 } from "./chatTurnState";
@@ -706,6 +707,7 @@ import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/cha
 import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
 import { cloudQueueWaitExpiresAtMs, cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { CloudComputerChangeStrip, useCloudComputerChange } from "./CloudComputerChangeStrip";
 import { useChatFeedCatchUp } from "./useChatFeedCatchUp";
 import {
   addOutgoingMessage,
@@ -724,6 +726,7 @@ import {
 import { useOutgoingMessages, useSlowSendNote } from "./useOutgoingMessages";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
+import { useRestingMentionModels } from "./useRestingMentionModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
 import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
@@ -10632,6 +10635,13 @@ function AgentChatPaneContent({
     });
     return [...ordered, ...extras];
   }, [availableModelIds, modelCatalogScopeKey, runtimeCatalogVersion, selectedSessionModelId]);
+  const mentionModels = useRestingMentionModels({
+    sessionId: selectedSessionId,
+    away: chatComputerAway != null,
+    scopeKey: modelCatalogScopeKey,
+    pin: chatRuntimePin,
+    knownIds: handoffAvailableModelIds,
+  });
   const canShowHandoff = Boolean(
     lockSessionId
       && selectedSessionId
@@ -10945,22 +10955,35 @@ function AgentChatPaneContent({
       // Fall back to direct model discovery probes below.
     }
 
+    // The computer did not answer (off, or no connection): what it said last
+    // stays. An empty list would read as a computer with no models.
+    const lastStatus = peekAiStatusCached(runtimeProjectRoot, scope.statusPin);
+    const lastModelIds = lastStatus ? orderAvailableModelIds(deriveConfiguredModelIds(lastStatus, { includeDroid: true })) : [];
+    let unanswered = 0;
+    const noAnswer = () => {
+      unanswered += 1;
+      return [];
+    };
     try {
       // No machine for the composer, or a sleeping cloud computer: nothing to ask.
       if (!catalogPin || isAccountAnsweredPin(catalogPin)) return [];
       const [codexModels, claudeModels, cursorModels, droidModels, museModels, openCodeModels] = await Promise.all([
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "codex", pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "claude", pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "cursor", activateRuntime: true, pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "droid", pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "muse", pin: catalogPin }).catch(() => []),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "codex", pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "claude", pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "cursor", activateRuntime: true, pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "droid", pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "muse", pin: catalogPin }).catch(noAnswer),
         getAgentChatModelsCached({
           projectRoot: runtimeProjectRoot,
           provider: "opencode",
           activateRuntime: shouldRefreshOpenCodeInventory,
           pin: catalogPin,
-        }).catch(() => []),
+        }).catch(noAnswer),
       ]);
+      if (unanswered === 6 && lastModelIds.length) {
+        if (!isStale()) setAvailableModelIds((prev) => reuseStructurallyEqualArray(lastModelIds, prev));
+        return lastModelIds;
+      }
       const available = new Set<string>();
 
       for (const model of codexModels) {
@@ -13608,6 +13631,17 @@ function AgentChatPaneContent({
   const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
   const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
   const chatCloudComputerUpdateFailed = chatCloudComputer?.updateFailed ?? null;
+  // A disk grow, a new size, a move or a new image: said as what it is, never as a computer that sleeps.
+  const { change: chatComputerChange, settling: chatComputerChangeSettling } = useCloudComputerChange({
+    sessionId: selectedSessionId,
+    events: selectedEvents,
+    job: chatLaneJob,
+    computer: chatCloudComputer,
+    readCard: !turnActive && (chatCloudComputer != null || chatComputerResting),
+    connected: Boolean(chatConnectionMark),
+  });
+  const shellsComputerAway = chatComputerAway !== "asleep" ? chatComputerAway
+    : chatComputerChange ? "restarting" : chatCloudComputerAwake ? "unreachable" : "asleep";
   const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
   // A view detached from the tail keeps the old rows it shows; Jump to latest reads the tail again.
   const rereadChatTail = useCallback(async (sessionId: string) => {
@@ -13653,6 +13687,7 @@ function AgentChatPaneContent({
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
+    change: chatComputerChange?.kind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
@@ -13663,7 +13698,7 @@ function AgentChatPaneContent({
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
   const cloudQueuedBubbleNote = subagentView
     ? null
     : scopeComputerResting
@@ -25399,13 +25434,18 @@ function AgentChatPaneContent({
     optimisticOutgoing: optimisticOutgoingMessage?.sessionId === selectedSessionId,
     isCloudChat: Boolean(chatComputerResting || chatCloudComputer || chatCloudInstanceId || isCloudChatPin(chatRuntimePin)),
     computerResting: chatComputerResting,
+    computerOn: chatCloudComputerAwake,
+    changing: chatComputerChange != null || chatComputerChangeSettling,
     awaitingLiveHistory: awaitingLiveHistoryForCutShort,
     events: selectedEvents,
   }), [
     awaitingLiveHistoryForCutShort,
     chatScope?.busy,
     chatCloudComputer,
+    chatCloudComputerAwake,
     chatCloudInstanceId,
+    chatComputerChange,
+    chatComputerChangeSettling,
     chatComputerGone,
     chatComputerResting,
     chatRuntimePin,
@@ -25430,9 +25470,25 @@ function AgentChatPaneContent({
     turnActive,
     usageLimitLive,
   ]);
+  // The turn the change cut goes on by itself, unless it waited on the person.
+  const changeCutTurn = useMemo(
+    () => chatComputerChange != null && !selectedSessionAwaitingInput && transcriptHasUnfinishedTurn(selectedEvents),
+    [chatComputerChange, selectedEvents, selectedSessionAwaitingInput],
+  );
+  // The lane job's own bar says the same above the box, so the strip adds only what becomes of a cut turn.
+  const shownComputerChange = chatComputerChange != null
+    && !subagentView
+    && !turnActive
+    && !chatComputerGone
+    && renderedSessionId === selectedSessionId
+    && (changeCutTurn || (!chatConnectionMark && chatLaneJob?.phase !== "running"))
+    ? chatComputerChange
+    : null;
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {
-    const cutShortStrip = cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
+    const cutShortStrip = shownComputerChange
+      ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} />
+      : cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
       return (
@@ -25515,6 +25571,7 @@ function AgentChatPaneContent({
   }, [
     accountSwitchShown,
     adeCloudSignInNeed,
+    changeCutTurn,
     changeSwitchBack,
     cloudTurnCutShort,
     composerCloudInstanceId,
@@ -25529,6 +25586,7 @@ function AgentChatPaneContent({
     providerSignInShown,
     returnFocusToComposer,
     selectedSession?.instanceId,
+    shownComputerChange,
     signInAccountEmail,
     signInCardKey,
     signInMachineName,
@@ -25871,8 +25929,8 @@ function AgentChatPaneContent({
     // An asleep (or deleted) ADE Cloud computer is not asked: the read would
     // only wait on the relay, and listing shells must never wake it. The pane
     // says it is asleep; the read runs once the computer is awake.
-    if (chatComputerAway) {
-      setShellsLoadFailure(chatComputerAwayFailure(chatComputerAway));
+    if (shellsComputerAway) {
+      setShellsLoadFailure(chatComputerAwayFailure(shellsComputerAway));
       return undefined;
     }
     let cancelled = false;
@@ -26031,7 +26089,7 @@ function AgentChatPaneContent({
     // `shellsReloadNonce` is the Retry action; `chatRuntimePinKey` re-reads and
     // re-subscribes when the chat's machine resolves or changes; `shellsRetryKey`
     // reads again once a lost link to it is back.
-  }, [selectedSessionId, chatRuntimePinKey, chatTerminalVisible, shellsReloadNonce, shellsRetryKey, beginShellsRead, isBoundScopePane, chatComputerAway]);
+  }, [selectedSessionId, chatRuntimePinKey, chatTerminalVisible, shellsReloadNonce, shellsRetryKey, beginShellsRead, isBoundScopePane, shellsComputerAway]);
 
   // The chat's terminal watches, read on (and stopped on) the chat's machine.
   // Gated on `chatActionsOpen` since terminal watches are only rendered inside
@@ -26041,7 +26099,7 @@ function AgentChatPaneContent({
     isBoundScopePane || !chatActionsOpen ? null : selectedSessionId,
     chatRuntimePin,
     chatRuntimePinKey,
-    chatComputerAway,
+    shellsComputerAway,
   );
 
   // Held while its five flags hold: an inline object here is a fresh prop on
@@ -28107,7 +28165,8 @@ function AgentChatPaneContent({
             // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
             // it (or picking a non-cursor model another way) restores the full list.
             {...(restingModelPicker ? {} : { availableModelIds: composerAvailableModelIds })}
-            mentionModelIds={handoffAvailableModelIds}
+            mentionModelIds={mentionModels.ids}
+            {...(mentionModels.readSaved ? { readSavedMentionModels: mentionModels.readSaved } : {})}
             catalogScopeKey={modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
             skipRuntimeCatalogFilter={cursorCloudSessionActive || adeCloudDraftAuthStatus != null}
@@ -29225,6 +29284,7 @@ function AgentChatPaneContent({
                           ? cloudQueueWait.label
                           : cloudWakeWaitLabel({
                               connected: Boolean(chatConnectionMark),
+                              change: chatComputerChange?.kind,
                               computerUpdating: chatCloudComputerUpdating,
                               computerAwake: chatCloudComputerAwake,
                               isMac: chatCloudComputer?.os === "mac",

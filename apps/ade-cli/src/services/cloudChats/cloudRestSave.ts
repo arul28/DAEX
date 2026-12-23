@@ -10,8 +10,9 @@
  * 3. A Git summary per lane (`PUT /cloud/git/:m/:lane`), sent only when it
  *    changed.
  * 3b. The `@` menu per project (`PUT /cloud/mentions/:m`,
- *    `cloudMentionSnapshot.ts`): the rows the menu lists and each lane's file
- *    names, so a chat's menu reads the same while the computer sleeps. Sent
+ *    `cloudMentionSnapshot.ts`): the rows the menu lists, the models it
+ *    offers and each lane's file names, so a chat's menu reads the same while
+ *    the computer sleeps. Sent
  *    only when it changed.
  * 0. A backup of each lane's work that is not on GitHub yet
  *    (`cloudLaneBackup.ts`), then a report of every lane's state, which a
@@ -104,6 +105,8 @@ type Logger = {
 const UPLOAD_PARALLEL = 4;
 /** File names read per lane for the `@` menu's copy; the copy keeps what fits its size. */
 const MENTION_FILES_READ = 30_000;
+/** The wait for the models of that copy: a computer whose model list nobody opened yet builds it now. */
+const MENTION_MODELS_READ_MS = 15_000;
 /** A shell's tail is read at most this large before it is cut to its last lines. */
 const SHELL_TAIL_READ_BYTES = 4 * 1024 * 1024;
 /** Chat providers whose own history travels in a capsule (CONTRACTS §8). */
@@ -1177,10 +1180,17 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const timeLeft = () => deadline - Date.now();
         if (!idle() || timeLeft() <= 0) return;
         try {
-          const read = await withinMs(chat.listMentionSnapshotRows(), timeLeft());
-          // A kind that failed to read: only a first save goes out without it, marked
+          const [read, models] = await Promise.all([
+            withinMs(chat.listMentionSnapshotRows(), timeLeft()),
+            withinMs(chat.listMentionSnapshotModels().catch((error: unknown) => {
+              logger.warn("cloud.rest_save_models_failed", { error: errorText(error) });
+              return null;
+            }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
+          ]);
+          // A kind (or the models) that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
-          if (!read || (!read.complete && state.mentions?.[key] != null)) return;
+          const complete = read?.complete === true && models != null;
+          if (!read || (!complete && state.mentions?.[key] != null)) return;
           const lanes = await runtimeLanes(runtime);
           if (!lanes) return;
           // The computer's lane; its main checkout only when it has no other (lane lists leave it out).
@@ -1195,11 +1205,11 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!listed) return;
             files[lane.id] = listed;
           }
-          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files });
+          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, ...(models ? { models } : {}) });
           const { savedAt: _savedAt, ...shape } = snapshot;
           const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
           if (state.mentions?.[key] === hash || !idle() || timeLeft() <= 0) return;
-          const upload = { instanceId, projectKey: key, snapshot, ...(read.complete ? {} : { partial: true }) };
+          const upload = { instanceId, projectKey: key, snapshot, ...(complete ? {} : { partial: true }) };
           const answer = await api.putMentionSnapshot(machineKey, upload, { timeoutMs: timeLeft() });
           // `kept`: the server holds a newer copy (this computer's clock went back) or a whole one, so this one is tried again.
           if (!answer.kept) (state.mentions ??= {})[key] = hash;

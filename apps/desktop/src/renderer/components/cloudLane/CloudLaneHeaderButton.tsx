@@ -53,7 +53,7 @@ type CloudPillSubject =
 
 function subjectComputer(subject: CloudPillSubject): Pick<
   AdeCloudLaneComputer,
-  "instanceId" | "machineKey" | "state" | "os" | "macPhase" | "unsupported" | "unavailable" | "updating"
+  "instanceId" | "machineKey" | "state" | "os" | "macPhase" | "unsupported" | "unavailable" | "updating" | "sizeChange"
 > {
   return subject.kind === "lane" ? subject.computer : subject.runner;
 }
@@ -151,7 +151,7 @@ function CloudComputerHeaderPill({
   const settling = power === "waking" || power === "stopping";
   const baseStateWord = deletingRunner
     ? "Deleting…"
-    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true });
+    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, updating: computer.updating === true, sizeChange: computer.sizeChange === true, unavailable: computer.unavailable === true });
   const stateWord = !deletingRunner && jobTransitioning && activeJob
     ? activeJob.phase === "waiting"
       ? "Changes when idle"

@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
+import { cloudComputerRestartOf } from "../../shared/cloudComputerChange";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
 import { accountScopedCopy } from "./accountScopedStorage";
 import { CLOUD_MAC_NAME, cloudMacPhaseOf, type CloudMacPhase } from "../../shared/cloudMac";
@@ -58,6 +59,8 @@ export type AdeCloudRunnerComputer = {
   unsupported?: CloudComputerAction[];
   unavailable?: true;
   updating?: true;
+  /** As on `LaneComputer`. */
+  sizeChange?: true;
 };
 
 export type AdeCloudIndexState = IndexState;
@@ -174,9 +177,9 @@ function signature(
   runners: readonly AdeCloudRunnerComputer[],
 ): string {
   return [
-    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.updating ? 1 : 0].join("\u0001")),
+    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.updating ? 1 : 0, computer.sizeChange ? 1 : 0, computer.updateFailed ?? ""].join("\u0001")),
     ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.updating ? 1 : 0}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.updating ? 1 : 0}\u0001${runner.sizeChange ? 1 : 0}`),
   ].join("\u0002");
 }
 
@@ -197,6 +200,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
     .filter((machine) => Boolean(machine.runnerChatId))
     .map((machine): AdeCloudRunnerComputer => {
       const macPhase = machine.os === "mac" ? cloudMacPhaseOf(machine.mac, machine.status) : null;
+      const restart = cloudComputerRestartOf(machine);
       return {
         instanceId: machine.instanceId,
         chatId: machine.runnerChatId!,
@@ -208,7 +212,8 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
         ...(macPhase ? { macPhase } : {}),
         ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
         ...(machine.unavailable ? { unavailable: true as const } : {}),
-        ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
+        ...(restart ? { updating: true as const } : {}),
+        ...(restart === "size_change" ? { sizeChange: true as const } : {}),
       };
     })
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));

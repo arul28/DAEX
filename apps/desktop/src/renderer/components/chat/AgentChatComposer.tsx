@@ -2610,6 +2610,7 @@ function AgentChatComposerImpl({
   onLaunchAccountChange,
   availableModelIds,
   mentionModelIds,
+  readSavedMentionModels,
   constrainModelSelection = false,
   skipRuntimeCatalogFilter = false,
   cursorAvailabilityMode,
@@ -2871,6 +2872,11 @@ function AgentChatComposerImpl({
    * `availableModelIds`, which a running chat narrows to what it can switch to.
    */
   mentionModelIds?: string[];
+  /**
+   * Set while the chat's DAEX Cloud computer can't be asked (asleep, deleted):
+   * reads the models it saved. Answers whether the list is whole.
+   */
+  readSavedMentionModels?: () => Promise<boolean>;
   constrainModelSelection?: boolean;
   /** Passed to ModelPicker when the constrained allow-list belongs to a cloud catalog. */
   skipRuntimeCatalogFilter?: boolean;
@@ -3816,25 +3822,37 @@ function AgentChatComposerImpl({
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
-  // quiet row. A read only: it never wakes a sleeping computer.
+  // quiet row. A read only: it never wakes a sleeping computer, whose saved
+  // list answers instead. A list that may lack some models says so.
   const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
+  const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
   useEffect(() => {
-    if (!modelMentionMenuOpen || !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) return;
+    if (!modelMentionMenuOpen) return;
+    if (!readSavedMentionModels && !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) {
+      setModelMentionsPartial(false);
+      return;
+    }
     let cancelled = false;
     const pin = modelRuntimePinRef.current;
+    const read = readSavedMentionModels
+      ? readSavedMentionModels()
+      : refreshRuntimeCatalogScope({
+        scopeKey: modelCatalogScopeKey,
+        ...(pin ? { pin } : {}),
+      // No answer, and this window never had the list: a computer that is off, or a lost connection.
+      }).then((result) => result.status !== "error" || getSharedRuntimeCatalog(modelCatalogScopeKey) != null);
     setModelMentionsLoading(true);
-    void refreshRuntimeCatalogScope({
-      scopeKey: modelCatalogScopeKey,
-      ...(pin ? { pin } : {}),
-    }).finally(() => {
-      if (!cancelled) setModelMentionsLoading(false);
+    void read.catch(() => false).then((whole) => {
+      if (cancelled) return;
+      setModelMentionsPartial(!whole);
+      setModelMentionsLoading(false);
     });
     return () => {
       cancelled = true;
       setModelMentionsLoading(false);
     };
-  }, [modelCatalogScopeKey, modelMentionMenuOpen]);
+  }, [modelCatalogScopeKey, modelMentionMenuOpen, readSavedMentionModels]);
   // A model chip being edited: which chip, which part, which option is lit.
   // `engaged` becomes true once the user clicks, Tabs, or uses Arrow keys in
   // the popover; before that (auto-opened right after picking the chip), typing
@@ -10475,6 +10493,7 @@ function AgentChatComposerImpl({
       onPrSearch={onSearchPullRequests}
       modelOptions={modelMentionOptions}
       modelsLoading={modelMentionsLoading}
+      modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
       cloudOption={cloudEnabledForMention ? { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" } : null}
       anchor={commandMenuAnchor}
@@ -10482,7 +10501,7 @@ function AgentChatComposerImpl({
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {

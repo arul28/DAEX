@@ -9,6 +9,7 @@ import {
   type CloudComputerStatus,
   type CloudIdleCleanupEntry,
 } from "../../../../shared/adeCloud";
+import { cloudComputerRestartOf } from "../../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
@@ -90,7 +91,7 @@ export type CloudMachineFacts = {
 
 /** The state word every part of the card shares. */
 function stateWordOf(facts: CloudMachineFacts): string {
-  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable, deleting: facts.deleting });
+  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, sizeChange: cloudComputerRestartOf(facts.box) === "size_change", unavailable: facts.unavailable, deleting: facts.deleting });
 }
 
 /** "X-Large Linux" / "DAEX Cloud Mac", its specs, and the size icon's tier. */
@@ -511,7 +512,7 @@ export function CloudMachineCard({
               ) : startable && actions.onWake ? (
                 <CardButton variant="primary" onClick={actions.onWake}><SunHorizon size={13} aria-hidden="true" />Wake now</CardButton>
               ) : waking ? (
-                <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{facts.updating ? "Updating…" : "Waking…"}</CardButton>
+                <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{stateWordOf(facts)}</CardButton>
               ) : null}
             </>
           )}

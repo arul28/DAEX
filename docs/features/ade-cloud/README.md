@@ -792,6 +792,17 @@ Linux computer the server lets grow (`disk_grow`; a Mac's drive can't), never
 while a change runs or the computer is failed, deleting or out of reach. At the
 size's maximum it points to a bigger size instead.
 
+**What the screen says meanwhile.** A disk grow, a size change, a move and an
+image update all take their words from `shared/cloudComputerChange.ts`. The chat
+finds the change (`useCloudComputerChange`) in its own open grow card, then the
+lane's job, then the account's list: `status: "updating"` with no image update is a
+restart for a size or disk change (`cloudComputerRestartOf`, `sizeChange` on the lane
+computer). While one runs, no surface calls the computer asleep or gives a number of
+seconds. Only a disk grow promises "This chat continues by itself", because only its
+restart always continues what it stopped. After 10 minutes the strip says it takes
+longer than usual and offers **Connect now**. For a minute after the change, nothing
+asks for a message: DAEX on the computer still has to continue the turn.
+
 ### Sponsored cards and the Index (Free, behind a switch)
 
 Free is ad-supported through Gravity. The account server decides everything and
@@ -2858,7 +2869,12 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`rankChatMentionMenu`, `rankQuickOpenPaths`); machines come live from the
   account. Desktop and DAEX Web read it through the account call
   `mentionSnapshot` (`cloudMentionSnapshotCache.ts`), the phone through
-  `CloudAtRestStore.mentionSnapshot` with Swift rankers. A client downloads it
+  `CloudAtRestStore.mentionSnapshot` with Swift rankers. The copy also holds the
+  models the computer can run (`models`, <=250 KB, from the model list it last
+  built): opening the menu puts them where the computer's live list would go
+  (`useRestingMentionModels.ts`), so `@neon` works on a device that never saw
+  the computer awake. With no saved models the menu offers DAEX Cloud's own
+  list and says that some may be missing. The phone does not read `models` yet. A client downloads it
   once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
