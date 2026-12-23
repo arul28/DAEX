@@ -218,7 +218,10 @@ afterEach(() => {
 describe("lane backups", () => {
   it.skipIf(!symlinksSupported)("a new computer gets the lane's work back exactly: commits, staged, unstaged, deleted, untracked, binary and symlink; ignored files stay out; nothing reaches GitHub", async () => {
     const { origin, source } = seedOrigin();
+    // As on every real computer: DAEX has the project open, so its folder is there and git is told to ignore it.
+    initializeOrRepairAdeProject(source);
     makeUnpushedWork(source);
+    write(source, " leading space/new.txt", "untracked\n");
     const originBefore = git(origin, "for-each-ref");
     const server = fakeServer();
 
@@ -239,8 +242,7 @@ describe("lane backups", () => {
     const outcome = await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger });
 
     expect(outcome).toBe("applied");
-    const expected = treeOf(source);
-    delete expected["secret.env"];
+    const expected = Object.fromEntries(Object.entries(treeOf(source)).filter(([file]) => file !== "secret.env" && !/^\.(?:ade|daex)\b/.test(file)));
     expect(treeOf(target)).toEqual(expected);
     expect(git(target, "log", "--format=%s", "-3")).toBe(git(source, "log", "--format=%s", "-3"));
     expect(git(target, "rev-parse", "HEAD")).toBe(git(source, "rev-parse", "HEAD"));

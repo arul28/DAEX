@@ -69,14 +69,19 @@ function removeTempDir(dir: string): void {
   }
 }
 
-async function gitOut(cwd: string, args: string[], env?: NodeJS.ProcessEnv, stdin?: string): Promise<string> {
+async function gitRaw(cwd: string, args: string[], env?: NodeJS.ProcessEnv, stdin?: string): Promise<string> {
   const opts = { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: GIT_MAX_OUTPUT_BYTES, ...(env ? { env } : {}), ...(stdin !== undefined ? { stdin } : {}) };
   const result = await runGit(args, opts);
   const stdout = gitStdoutOrThrow(result, args, opts);
   // A list cut short would read as files that did not change.
   if (result.stdoutTruncated) throw new Error(`git ${args[0]} listed more than ${BRAND.NAME} can read.`);
-  return stdout.trim();
+  return stdout;
 }
+
+const gitOut = async (...args: Parameters<typeof gitRaw>): Promise<string> => (await gitRaw(...args)).trim();
+
+/** The files a `-z` command lists, by their exact names: one can start with a space. */
+const gitFiles = async (...args: Parameters<typeof gitRaw>): Promise<string[]> => (await gitRaw(...args)).split("\0").filter(Boolean);
 
 /**
  * Waits between tries when another live git holds the lane's `index.lock`
@@ -220,6 +225,7 @@ async function isAncestor(cwd: string, ancestor: string, descendant: string): Pr
 }
 
 const DATA_FOLDER_PATHSPECS = ADE_DIR_NAMES.map((name) => `:(icase)${name}`);
+const OUTSIDE_DATA_FOLDER_PATHSPECS = [".", ...ADE_DIR_NAMES.map((name) => `:(exclude,icase)${name}`)];
 const LIVE_DATA = volatileAdeRuntimePaths("live");
 const LIVE_DATA_PATHSPECS = [...LIVE_DATA.dirs, ...LIVE_DATA.files.map((file) => `${file}*`)].map((entry) => `:(icase)${entry}`);
 /** The live folders a repository can keep files of its own in (`.ade/runtime/`, say). Never the lanes or the secrets. */
@@ -227,6 +233,21 @@ const SHARED_LIVE_DIR_PATHSPECS = LIVE_DATA.dirs.filter((dir) => !/\/(?:secrets|
 
 /** DAEX's live state (databases, sockets, secrets, caches, lanes): never the person's work, and never safe to write over on another computer. */
 const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(file.toLowerCase(), "live");
+
+/**
+ * Stages every change in a private index but those in the data folders. They
+ * are added apart: a primary checkout holds DAEX's live state there. New files
+ * are added by the name of their top folder: `git add` fails when a folder it
+ * is told to leave out is ignored, as DAEX's own exclude rule has `.daex/`.
+ */
+async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv): Promise<void> {
+  // A personal `core.safecrlf` must not refuse a file DAEX only snapshots.
+  const add = ["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "add"];
+  await gitOut(topLevel, [...add, "--update", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  const listed = await gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  const names = [...new Set(listed.map((file) => file.split("/", 1)[0]!))];
+  if (names.length) await gitOut(topLevel, ["--literal-pathspecs", ...add, "--pathspec-from-file=-", "--pathspec-file-nul"], env, `${names.join("\0")}\0`);
+}
 
 /** Files to take out of a private index, and files to record in it as they are on disk. */
 type IndexChanges = { gone: string[]; there: string[] };
@@ -248,11 +269,11 @@ async function changedSinceIndex(topLevel: string, env: NodeJS.ProcessEnv, paths
 async function unstagedDataFolderChanges(topLevel: string, env: NodeJS.ProcessEnv): Promise<IndexChanges> {
   const [changed, listed] = await Promise.all([
     changedSinceIndex(topLevel, env, DATA_FOLDER_PATHSPECS),
-    gitOut(topLevel, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...DATA_FOLDER_PATHSPECS], env),
+    gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...DATA_FOLDER_PATHSPECS], env),
   ]);
   // A nested repository is listed as a folder (`name/`). Recorded by its name
   // it reads as a submodule, which the pack refuses by a plain sentence.
-  const untracked = listed.split("\0").filter(Boolean).map((file) => file.replace(/\/$/, ""));
+  const untracked = listed.map((file) => file.replace(/\/$/, ""));
   const own = await Promise.all(untracked.map((file) => isAdeScaffoldFile(topLevel, file)));
   const notLive = (file: string): boolean => !isLiveDataPath(file);
   return {
@@ -286,24 +307,7 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
     else await gitOut(topLevel, ["read-tree", "HEAD"], env);
-    // A personal `core.safecrlf` must not refuse a file ADE only snapshots.
-    // The data folders are added apart: a primary checkout holds DAEX's live
-    // state there, which stays as HEAD has it.
-    await gitOut(
-      topLevel,
-      [
-        "-c",
-        "core.safecrlf=false",
-        "-c",
-        "core.sparseCheckout=false",
-        "add",
-        "--all",
-        "--",
-        ".",
-        ...ADE_DIR_NAMES.map((name) => `:(exclude,icase)${name}`),
-      ],
-      env,
-    );
+    await stageOutsideDataFolders(topLevel, env);
     await recordInIndex(topLevel, env, await unstagedDataFolderChanges(topLevel, env));
     await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
     // The index has HEAD's live folders now, so what differs is the person's edit to a file the repository keeps there.
