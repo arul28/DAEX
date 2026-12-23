@@ -9,7 +9,7 @@
  * first (`repositoryTracks`), and leaves a tracked file as the repository has
  * it. A change the person asks for (an icon, the CTO's name) is not asked.
  * One exception: a `.gitignore` in the data folder that would show the
- * person's keys to git (`repositoryShowsPrivateFiles`) is replaced.
+ * person's keys to git (`gitWouldShowSecrets`) is replaced.
  *
  * The answer is kept until the repository's index changes. A project's open
  * reads it off the main thread first (`primeTrackedDataFiles`), so the
@@ -21,9 +21,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { buildAdeGitignore } from "../../../shared/adeLayout";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { runGit } from "../git/git";
 import { GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
+import { getErrorMessage } from "../shared/utils";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
 
 const LIST_ARGS = [
@@ -55,6 +57,17 @@ function indexIdentity(projectRoot: string): string | null {
 const parseList = (stdout: string): ReadonlySet<string> =>
   new Set(stdout.split("\0").filter(Boolean).map((file) => file.toLowerCase()));
 
+/** DAEX then leaves every file there alone, so nobody would notice. The answer is kept a minute, and one fingerprint is one budget. */
+function reportUnreadable(step: "list" | "check_ignore", projectRoot: string, reason: string): void {
+  captureProblem("git could not say what a project's repository tracks", {
+    level: "warning",
+    handled: true,
+    fingerprint: ["tracked_data_files", step],
+    tags: { step },
+    extra: { projectRoot, reason },
+  });
+}
+
 /** Reads the answer off the main thread, so the synchronous callers of this open start no process. */
 export async function primeTrackedDataFiles(projectRoot: string): Promise<void> {
   const index = indexIdentity(projectRoot);
@@ -65,8 +78,9 @@ export async function primeTrackedDataFiles(projectRoot: string): Promise<void> 
     env: { ...GIT_PROJECT_ENV, ...GIT_READ_ENV },
     maxOutputBytes: LIST_MAX_BYTES,
     timeoutMs: LIST_TIMEOUT_MS,
-  }).catch(() => null);
-  const complete = listed?.exitCode === 0 && !listed.timedOut && !listed.stdoutTruncated;
+  }).catch((error: unknown) => ({ exitCode: -1, stdout: "", stderr: getErrorMessage(error), timedOut: false, stdoutTruncated: false }));
+  const complete = listed.exitCode === 0 && !listed.timedOut && !listed.stdoutTruncated;
+  if (!complete) reportUnreadable("list", projectRoot, listed.timedOut ? "timed out" : listed.stdoutTruncated ? "too long" : listed.stderr.trim());
   known.set(pathKey(projectRoot), { index, files: complete ? parseList(listed.stdout) : null, at: Date.now() });
 }
 
@@ -85,6 +99,7 @@ function trackedDataFiles(projectRoot: string): ReadonlySet<string> | null {
     windowsHide: true,
   });
   const files = listed.error || listed.status !== 0 ? null : parseList(listed.stdout);
+  if (!files) reportUnreadable("list", projectRoot, listed.error?.message ?? listed.stderr.trim());
   known.set(pathKey(projectRoot), { index, files, at: Date.now() });
   return files;
 }
@@ -121,18 +136,18 @@ export function gitWouldShow(projectRoot: string, target: string): boolean {
   }
 }
 
-/** Rules an older build wrote in the data folder's `.gitignore`; they show no private file. */
+/** Rules an older build wrote in the data folder's `.gitignore`; they show none of these. */
 const RETIRED_SHOW_RULES = ["!ade.yaml", "!cto/", "!cto/identity.yaml"];
-/** What a commit of everything must never carry: keys, settings, chats. */
-const PRIVATE_FILES = ["secrets/key.json", "local.secret.yaml", "local.yaml", "ade.db"];
+/** What a commit of everything must never carry. */
+const NEVER_IN_GIT = ["secrets/key.json", "local.secret.yaml", "local.yaml", "ade.db"];
 
 /**
- * Whether the repository's own ignore rules show DAEX's private files in
- * `adeDir`, so a commit of everything would carry the person's keys. Git is
+ * Whether the repository's own ignore rules let git see the person's keys and
+ * DAEX's database in `adeDir`, so a commit of everything would carry them. Git is
  * asked only when there is a `!` rule no build of DAEX wrote. False when git
  * could not say.
  */
-export function repositoryShowsPrivateFiles(projectRoot: string, adeDir: string): boolean {
+export function gitWouldShowSecrets(projectRoot: string, adeDir: string): boolean {
   const usual = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
   const hasOwnShowRule = [projectRoot, adeDir].some((dir) => {
     try {
@@ -142,7 +157,7 @@ export function repositoryShowsPrivateFiles(projectRoot: string, adeDir: string)
     }
   });
   if (!hasOwnShowRule) return false;
-  const asked = PRIVATE_FILES.map((file) => path.join(adeDir, file)).filter((file) => !repositoryTracks(projectRoot, file));
+  const asked = NEVER_IN_GIT.map((file) => path.join(adeDir, file)).filter((file) => !repositoryTracks(projectRoot, file));
   const answer = spawnSync("git", ["check-ignore", "--no-index", "-z", "--stdin"], {
     cwd: projectRoot,
     encoding: "utf8",
@@ -152,7 +167,10 @@ export function repositoryShowsPrivateFiles(projectRoot: string, adeDir: string)
     windowsHide: true,
   });
   // 0: some are ignored, 1: none is.
-  if (answer.error || (answer.status !== 0 && answer.status !== 1)) return false;
+  if (answer.error || (answer.status !== 0 && answer.status !== 1)) {
+    reportUnreadable("check_ignore", projectRoot, answer.error?.message ?? answer.stderr.trim());
+    return false;
+  }
   return answer.stdout.split("\0").filter(Boolean).length < asked.length;
 }
 

@@ -29,7 +29,7 @@ import { createLogIntegrityService, type LogIntegrityService } from "./logIntegr
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
-import { gitWouldShow, repositoryShowsPrivateFiles, repositoryTracks } from "./trackedDataFiles";
+import { gitWouldShow, gitWouldShowSecrets, repositoryTracks } from "./trackedDataFiles";
 import { gitCommonDirOf } from "./worktreeParent";
 
 type RepairOptions = {
@@ -461,7 +461,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
       const leaveIt = (existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath);
       const excludeAction = leaveIt ? ensureDataFolderExcludeRules(projectRoot, paths.adeDir) : null;
       if (excludeAction) actions.push(excludeAction);
-      if (!leaveIt || repositoryShowsPrivateFiles(projectRoot, paths.adeDir)) {
+      if (!leaveIt || gitWouldShowSecrets(projectRoot, paths.adeDir)) {
         fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
         actions.push({ kind: existing === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
       }
