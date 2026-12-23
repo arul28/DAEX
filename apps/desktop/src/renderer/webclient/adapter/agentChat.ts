@@ -95,6 +95,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   // Insertion-ordered Set gives O(1) dedupe + O(1) FIFO eviction at 500 keys.
   const deliveredEventSet = new Set<string>();
   let visibleSessionId: string | null = null;
+  // Follows that asked for a small first snapshot, named by their unsubscribe function.
+  const smallFollows = new WeakSet<() => void>();
 
   function emitChatEvent(payload: SyncChatEventPayload): void {
     const key = chatEventDedupKey(payload);
@@ -125,7 +127,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     followChat(sessionId, options.historyFollows ? { firstMaxBytes: WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES } : {});
   }
 
-  function followChat(sessionId: string, first: { firstMaxBytes?: number }): void {
+  function followChat(sessionId: string, first: { firstMaxBytes?: number; fromStart?: boolean }): void {
     chatSubscriptions.delete(sessionId);
     while (chatSubscriptions.size >= WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT) {
       const oldest = [...chatSubscriptions.entries()].find(([candidateId]) => (
@@ -151,15 +153,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       }
     );
     chatSubscriptions.set(sessionId, unsubscribe);
+    if (first.firstMaxBytes) smallFollows.add(unsubscribe);
   }
 
   /**
    * Follow a chat, then read its history. The follow goes out first, so no row
    * falls between the two. Its snapshot is small, because the read brings the
-   * same rows; a read that brings none is followed by the full snapshot.
+   * same rows. A read that brings none asks for the full snapshot, also when an
+   * earlier read opened the chat: that one can have filled only a cache.
    */
   async function followAndRead<T>(sessionId: string, read: () => Promise<T>, historyOf: (result: T) => unknown): Promise<T> {
-    const opens = Boolean(sessionId) && !chatSubscriptions.has(sessionId);
     ensureChatSubscription(sessionId, { visible: true, historyFollows: true });
     const follow = chatSubscriptions.get(sessionId);
     let gotHistory = false;
@@ -169,7 +172,9 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       gotHistory = Array.isArray(history.events) && history.unavailable !== true;
       return result;
     } finally {
-      if (opens && !gotHistory && follow && chatSubscriptions.get(sessionId) === follow) followChat(sessionId, {});
+      if (!gotHistory && follow && smallFollows.has(follow) && chatSubscriptions.get(sessionId) === follow) {
+        followChat(sessionId, { fromStart: true });
+      }
     }
   }
 

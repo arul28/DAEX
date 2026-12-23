@@ -1058,14 +1058,19 @@ export class AdeSyncClient {
   /**
    * `firstMaxBytes`: the size of the snapshot this call asks for, when a history read right after it brings the rows.
    * A subscribe that goes out later (after a reconnect) has no such read, so it asks for `maxBytes`.
+   * `fromStart`: ask for a snapshot, and do not continue after the last row that came in.
    */
-  subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> & { firstMaxBytes?: number } = {}, handlers: ChatHandlers = {}): () => void {
+  subscribeChat(
+    sessionId: string,
+    opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> & { firstMaxBytes?: number; fromStart?: boolean } = {},
+    handlers: ChatHandlers = {},
+  ): () => void {
     const existing = this.chatSubscriptions.get(sessionId);
-    const { firstMaxBytes, ...payload } = opts;
+    const { firstMaxBytes, fromStart, ...payload } = opts;
     const subscription: ChatSubscription = {
       payload: { ...payload, sessionId },
       handlers,
-      sinceSeq: existing?.sinceSeq ?? null,
+      sinceSeq: fromStart ? null : existing?.sinceSeq ?? null,
       bindsActiveProject: opts.projectId == null && opts.chatScope !== "personal" && opts.chatScope !== "bot",
     };
     this.chatSubscriptions.set(sessionId, subscription);

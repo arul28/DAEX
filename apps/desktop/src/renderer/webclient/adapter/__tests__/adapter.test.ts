@@ -852,9 +852,14 @@ describe("createAdeWebAdapter", () => {
 
     fake.commandErrors.set("chat.getChatEventHistory", new Error("read failed"));
     await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-2" }, TEST_PIN).catch(() => {});
+    // The first read of chat-1 can have filled only a cache, so a later read that fails asks too.
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-1" }, TEST_PIN).catch(() => {});
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-1" }, TEST_PIN).catch(() => {});
+    const full = { maxBytes: 128 * 1024, fromStart: true };
     expect(fake.chatSubscribeCalls.slice(1)).toEqual([
       { sessionId: "chat-2", opts: small },
-      { sessionId: "chat-2", opts: { maxBytes: 128 * 1024 } },
+      { sessionId: "chat-2", opts: full },
+      { sessionId: "chat-1", opts: full },
     ]);
     adapter.dispose();
   });

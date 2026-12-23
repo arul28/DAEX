@@ -3609,6 +3609,10 @@ describe("browser sync connection and client", () => {
       { sessionId: "chat-opened", maxBytes: 1_024 },
       { sessionId: "chat-opened", maxBytes: 4_096 },
     ]);
+    // A history read that failed needs the rows before the last one that came in.
+    client.subscribeChat("chat-1", { fromStart: true }, {});
+    await flush();
+    expect(resent.filter((envelope) => envelope.type === "chat_subscribe").at(-1)?.payload).toEqual({ sessionId: "chat-1" });
     expect(resent.find((envelope) => envelope.type === "terminal_subscribe")?.payload).toMatchObject({
       sessionId: "term-1",
       sinceOffset: 42,
