@@ -1,4 +1,5 @@
 import { reportCloudFailure } from "../cloud/store";
+import { readAccountProjectsCursor } from "./store";
 
 const WAIT_MS = 45_000;
 
@@ -39,11 +40,12 @@ export class ProjectChanges {
 /**
  * Waits until the account's cursor moves past `cursor`, for 45 s at most, and
  * answers the cursor then. The Worker holds the request and the timer: waiting
- * is free there. Throws when the object goes away, so the app gets a 503 and
- * asks again after its usual pause.
+ * is free there. When the object goes away it throws words that
+ * `cloudflareTransient.ts` knows, so the app gets a 503 and asks again after
+ * its usual pause.
  */
 export async function waitForProjectChange(
-  channel: DurableObjectNamespace, userId: string, cursor: number, readCursor: () => Promise<number>, signal: AbortSignal,
+  channel: DurableObjectNamespace, db: D1Database, userId: string, cursor: number, signal: AbortSignal,
 ): Promise<number> {
   const response = await channel.get(channel.idFromName(userId))
     .fetch("https://projects/changes?cursor=" + cursor, { headers: { upgrade: "websocket" } });
@@ -68,14 +70,13 @@ export async function waitForProjectChange(
   socket.accept();
   try {
     // A change from before the socket opened sent nothing to it.
-    const now = await readCursor();
+    const now = await readAccountProjectsCursor(db, userId);
     if (now !== cursor) return now;
     const next = await settled;
     if (next === null) throw new Error("Network connection lost: the project change channel closed.");
     return next;
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener("abort", unchanged);
     socket.close();
   }
 }

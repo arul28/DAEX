@@ -195,10 +195,9 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       case "changes": {
         const channel = env.PROJECT_CHANGES;
         if (!channel) return notFound();
-        const readCursor = () => readAccountProjectsCursor(env.DB, userId);
-        const cursor = await readCursor();
+        const cursor = await readAccountProjectsCursor(env.DB, userId);
         if (parseSince(url) !== cursor) return json({ cursor });
-        return json({ cursor: await waitForProjectChange(channel, userId, cursor, readCursor, request.signal) });
+        return json({ cursor: await waitForProjectChange(channel, env.DB, userId, cursor, request.signal) });
       }
       case "metadata": {
         const body = await readBody(request);
