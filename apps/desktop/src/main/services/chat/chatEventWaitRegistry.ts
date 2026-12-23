@@ -127,13 +127,20 @@ export function createChatEventWaitRegistry(deps: {
     catchUpSince = Date.now();
     catchUpUntil = catchUpSince + 120_000;
   };
+  // A relay page may arrive before a thawed timer runs. Notice the
+  // missed deadline before that page can replace the timer.
+  let nextDrainAt = Infinity;
+  const checkForResume = () => {
+    if (Date.now() > nextDrainAt + 5_000) beginCatchUp();
+    nextDrainAt = Infinity;
+  };
   let urgent = false;
   const schedule = (immediate = false) => {
     if (stopped) return;
     if (draining) { urgent ||= immediate; return; }
     immediate ||= urgent;
     urgent = false;
-    clearTimeout(timer);
+    checkForResume();
     // A new short wait can expire before the catch-up window ends.
     const wake = db.get<{ expiry: string | null; ready: number; recovery: number | null }>(
       `select min(case when status='waiting' and expires_at<=? then ? else expires_at end) expiry,
@@ -142,6 +149,8 @@ export function createChatEventWaitRegistry(deps: {
         from chat_event_waits where project_id=? and status in ${active}`,
       [new Date(catchUpSince).toISOString(), new Date(catchUpUntil).toISOString(), projectId],
     );
+    // Keep the previous retry armed if the read above fails.
+    clearTimeout(timer);
     if (!wake?.expiry) return;
     const expiry = Date.parse(wake.expiry);
     const delay = Math.min(expiry - Date.now(),
@@ -149,9 +158,9 @@ export function createChatEventWaitRegistry(deps: {
       wake.recovery == null ? Infinity : wake.recovery + 120_000 - Date.now());
     const backoff = failures ? Math.min(300_000, 5000 * 2 ** failures) : 0;
     const timeout = Math.max(backoff, Number.isFinite(delay) ? delay : 300_000);
-    const expected = Date.now() + timeout;
+    nextDrainAt = Date.now() + timeout;
     timer = setTimeout(() => {
-      if (Date.now() > expected + 5_000) beginCatchUp();
+      checkForResume();
       void drain().catch((error) => {
         deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) });
       });
@@ -419,10 +428,20 @@ export function createChatEventWaitRegistry(deps: {
 
   return {
     arm, cancel, signal, list, filters, has,
+    rearmAfterFreeze() {
+      beginCatchUp();
+      schedule(true);
+    },
     onTurnFinished(sessionId: string) {
       // A busy turn can outlast the retry delay and leave a Cloud computer
       // idle. No database read on ordinary turn completions.
-      if (deferredSessions.delete(sessionId)) schedule(true);
+      if (!deferredSessions.delete(sessionId)) return;
+      try {
+        schedule(true);
+      } catch (error) {
+        // A best-effort nudge must never interrupt the finishing turn.
+        deps.logger.warn("chat.event_wait_reschedule_failed", { error: String(error) });
+      }
     },
     bindLinear(ingress: NonNullable<typeof linear>) { linear = ingress; },
     setAdmissionCheck(check: () => void) { checkAdmission = check; },
@@ -433,10 +452,12 @@ export function createChatEventWaitRegistry(deps: {
     },
     hasActive: () => Boolean(db.get(`select 1 from chat_event_waits where project_id=? and status in ${active} limit 1`, [projectId])),
     // Only on a relay retention gap. Share one snapshot per distinct PR.
-    async reconcile(repo: string, cursor: string | null = null) {
+    async reconcile(repo: string, cursor: string | null = null, createdBefore = Infinity) {
       if (!deps.recoverPr || stopped) return;
       const pending = rows("status='waiting' and event in ('github.pr_merged','github.pr_closed')")
-        .filter(wait => same(wait.repo, repo));
+        // A current snapshot cannot prove the merge preceded a past
+        // deadline. Only timestamped relay deliveries can do that.
+        .filter(wait => same(wait.repo, repo) && Date.parse(wait.createdAt) < createdBefore && Date.parse(wait.expiresAt) > Date.now());
       const numbers = new Set(pending.flatMap(wait => wait.numbers?.filter(n => !wait.matched.includes(n)) ?? []));
       // Retry only unresolved reads for this gap. Never fail an "any"
       // condition before checking its other candidates.

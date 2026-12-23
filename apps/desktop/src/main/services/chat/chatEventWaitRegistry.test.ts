@@ -109,6 +109,22 @@ describe("one-shot chat event delivery", () => {
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps both pages of a pre-deadline merge when a frozen timer is replaced on wake", async () => {
+    const wait = await registry.arm({ ...input, timeoutSeconds: 10 }, { repo });
+    const first = merge(3608);
+    const second = merge(3610);
+    // The relay beats both the frozen timeout and the host wake notification.
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(registry.signal(first)).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(registry.list()[0]?.matched).toEqual([3608]);
+    registry.rearmAfterFreeze();
+    expect(registry.signal({ ...second, at: wait.expiresAt })).toBe(false);
+    expect(registry.signal(second)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
   it("counts a merge racing the initial state read only once", async () => {
     const wait = await registry.arm(input, { repo, readPr: async number => {
       registry.signal(merge(3608));
@@ -117,6 +133,21 @@ describe("one-shot chat event delivery", () => {
     expect(wait.matched).toEqual([3608, 3610]);
     await vi.advanceTimersByTimeAsync(0);
     expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs only waits that predate the retained history of a numeric cursor", async () => {
+    registry.dispose();
+    const recoverPr = vi.fn(async () => ({ closed: true, merged: true, targetBranch: "main" }));
+    registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver, recoverPr });
+    registry.start(null);
+    await registry.arm({ ...input, numbers: [1] }, { repo });
+    await vi.advanceTimersByTimeAsync(2 * 86_400_000);
+    await registry.arm({ ...input, numbers: [2] }, { repo });
+    await registry.reconcile(repo, "seq:9", Date.now() - 86_400_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoverPr.mock.calls).toEqual([[repo, 1]]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(registry.filters()).toMatchObject([{ numbers: [2] }]);
   });
 
   it("repairs a cursor gap without dropping a matched closure while its chat is busy", async () => {

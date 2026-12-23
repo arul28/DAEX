@@ -725,16 +725,17 @@ describe("webhook relay", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const response = await handleRequest(
-      new Request("https://relay.example.com/github/repos/owner/repo/events?after=seq:1", {
+      new Request("https://relay.example.com/github/repos/owner/repo/events?order=asc&after=seq:1", {
         headers: githubAuthHeaders(),
       }),
-      env,
+      { ...env, EVENT_RETENTION_DAYS: "1" },
     );
 
     expect(response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const payload = await response.json() as { events: Array<{ eventId: string }>; nextCursor: string };
     expect(payload.events.map((event) => event.eventId)).toEqual(["delivery-2"]);
+    expect(payload).toMatchObject({ retentionDays: 1, cursorExpired: false });
     expect(payload.nextCursor).toBe("seq:3");
   });
 

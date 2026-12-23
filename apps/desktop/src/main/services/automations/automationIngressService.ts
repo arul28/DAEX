@@ -694,6 +694,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
 
   /** The first drain's history skip read the relay once; a repo with no events yet leaves nothing to skip. */
   let relayHistorySkipChecked = false;
+  let lastCompleteRelayReadAt = 0;
   /** Drains in this service run whose history-skip stack repair failed. */
   let relayHistoryRepairFailures = 0;
   const setIngressCursor = (entry: { source: AutomationIngressSource; cursor: string | null }): void => {
@@ -1428,6 +1429,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         return typeof head.nextCursor === "string" && head.nextCursor ? head.nextCursor : null;
       };
       const waits = args.automationService?.eventWaits;
+      const relayReadAt = Date.now();
       const mapRelayEvent = (githubEvent: string, rawPayload: Record<string, unknown>) =>
         withTrackedPrBranches(mapGithubWebhookToTrigger(githubEvent, rawPayload), args.prService);
       // A wait stores the name in this checkout's origin. After a rename the
@@ -1571,6 +1573,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           events?: Array<Record<string, unknown>>;
           nextCursor?: unknown;
           cursorExpired?: unknown;
+          retentionDays?: unknown;
           hasMore?: unknown;
         };
         const events = Array.isArray(payload.events)
@@ -1749,10 +1752,18 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           ? payload.nextCursor
           : null;
         if (responseCursor) pageLastCursor = responseCursor;
-        if (payload.cursorExpired === true && repo) {
-          // Waits and their PR read both use the checkout's origin name.
+        // A seq: cursor still works after its events are pruned. On a cold
+        // start or a long disconnect, repair only numbered waits old enough
+        // to have missed history. Older relays keep at least one day.
+        const retentionDays = typeof payload.retentionDays === "number" && payload.retentionDays >= 1 ? payload.retentionDays : 1;
+        const cutoff = relayReadAt - retentionDays * 86_400_000;
+        const possibleGap = pageCursor === startCursor && lastCompleteRelayReadAt < cutoff;
+        if (repo && waits?.reconcile && (payload.cursorExpired === true || possibleGap)) {
           const waitRepo = detectedRepo ?? repo;
-          await run.wait(Promise.resolve(waits?.reconcile(`${waitRepo.owner}/${waitRepo.name}`, pageCursor)));
+          await run.wait(waits.reconcile(`${waitRepo.owner}/${waitRepo.name}`, pageCursor,
+            payload.cursorExpired === true ? undefined : cutoff));
+        }
+        if (payload.cursorExpired === true && repo) {
           await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(repo)));
         }
         // Commit only after every event and any cursor-expiry repair in this
@@ -1780,6 +1791,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       if (outdatedEvents > 0) {
         args.logger.info("automations.github_relay_outdated_events_skipped", { count: outdatedEvents });
       }
+      lastCompleteRelayReadAt = relayReadAt;
       if (lastDeliveryAt) noteRelayActivity();
       relayPollFailureCount = 0;
       relayPollUnauthorizedCount = 0;

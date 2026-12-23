@@ -7486,6 +7486,11 @@ export function createAutomationService({
      */
     rearmSchedulesAfterFreeze(): void {
       try {
+        eventWaits.rearmAfterFreeze();
+      } catch (error) {
+        logger.warn("automations.event_wait.rearm_failed", { error: String(error) });
+      }
+      try {
         // Read first: a config that can't be read now leaves the running tasks armed.
         const rules = listRunnableRules();
         stopScheduleTasks();
