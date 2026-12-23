@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -1560,7 +1560,7 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    lostStartLinkStatement(env, instance.id, now),
+    lostStartLinkStatement(env, instance.id, now, instance.os === "mac"),
   ];
 }
 
@@ -1578,15 +1578,23 @@ export function adoptionStatements(
  * (`failUnjoinedLaunches`). A create that answered links its own launch after
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
-function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number): D1PreparedStatement {
+function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, isMac = false): D1PreparedStatement {
+  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
+  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
-      join_expires_at = case when state = 'making' then ? else join_expires_at end,
+      join_expires_at = case
+        when state = 'making' then case
+          when ? = 1 or exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
+          else ?
+        end
+        else join_expires_at
+      end,
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
     where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instanceId, now + CLOUD_LAUNCH_JOIN_TTL_MS, now, instanceId);
+  `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {

@@ -24,6 +24,7 @@ import {
   CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   CLOUD_LAUNCH_JOIN_TTL_MS,
+  CLOUD_MAC_QUEUE_JOIN_GRACE_MS,
   CLOUD_LAUNCH_MAX_ARGS_BYTES,
   CLOUD_LAUNCH_MAX_FILE_BYTES,
   CLOUD_LAUNCH_MAX_FILES,
@@ -1016,7 +1017,8 @@ const computerNameOf = (laneName: string): string => laneName.replace(/\s+/g, " 
 /* ---- Start ---- */
 
 /** How much longer a Mac launch's join window stays open: the longest a start waits for a free Mac. */
-const MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
+/** Extra join window when a Mac waits in the queue before its brain can join (`CLOUD_MAC_QUEUE_JOIN_GRACE_MS`). */
+const MAC_QUEUE_JOIN_GRACE_MS = CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
 
 async function handleStart(request: Request, env: CloudEnv, userId: string, deps: LaunchRouteDeps): Promise<Response> {
   const body = await readJson(request);
@@ -3096,11 +3098,24 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
           await env.DB.prepare(`
             update cloud_launches
                set instance_id = coalesce(instance_id, ?),
-                   join_expires_at = coalesce(join_expires_at, ?),
+                   join_expires_at = coalesce(
+                     join_expires_at,
+                     case
+                       when exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
+                       else ?
+                     end
+                   ),
                    state = case when state = 'making' then 'joining' else state end,
                    updated_at = ?
              where launch_id = ? and state = 'making' and instance_id is null
-          `).bind(adoptedInstanceId, deps.now + CLOUD_LAUNCH_JOIN_TTL_MS, deps.now, current.launch_id).run();
+          `).bind(
+            adoptedInstanceId,
+            adoptedInstanceId,
+            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS + MAC_QUEUE_JOIN_GRACE_MS,
+            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS,
+            deps.now,
+            current.launch_id,
+          ).run();
         }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }

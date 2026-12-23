@@ -3488,6 +3488,8 @@ export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
+/** Extra join window for a DAEX Cloud Mac, which may wait in line for a free Mac up to an hour before booting. */
+export const CLOUD_MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
 /** A started launch's record stays this long; a draft (files, no start) one day. */
 export const CLOUD_LAUNCH_RECORD_TTL_MS = 7 * 24 * 60 * 60_000;
 export const CLOUD_LAUNCH_DRAFT_TTL_MS = 24 * 60 * 60_000;
