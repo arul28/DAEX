@@ -176,6 +176,8 @@ export type WorkToolsAppControlStatusReader = (laneId: string) => AppControlStat
  * that a compile error rather than a code-review note.
  */
 export type WorkToolsMacDesktopReader = Pick<MacDesktopServiceApi, "getStatus"> & {
+  /** Whether the lane has a screen, from memory. */
+  hasDisplaySync(laneId: string): boolean;
   subscribe(listener: (event: MacDesktopEventPayload) => void): () => void;
 };
 
@@ -848,7 +850,11 @@ export function createWorkToolsStateService(
     const epoch = macDesktopDisplayEpochByLane.get(laneId) ?? 0;
     // Deferred one tick so a reader that throws instead of rejecting is
     // caught below like any other failed read.
-    const read = Promise.resolve().then(() => service.getStatus({ laneId })).then((next) => {
+    const read = Promise.resolve().then(() => service.getStatus(
+      // A chat on a phone reads this every few seconds: a lane with no screen
+      // must not start the screen helper.
+      service.hasDisplaySync(laneId) ? { laneId } : { laneId, startDriver: false },
+    )).then((next) => {
       if (!disposed && (macDesktopDisplayEpochByLane.get(laneId) ?? 0) === epoch) {
         lastMacDesktopStatusByLane.set(laneId, next);
       }

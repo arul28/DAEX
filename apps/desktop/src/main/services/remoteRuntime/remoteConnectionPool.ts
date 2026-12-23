@@ -32,6 +32,7 @@ import { hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import { hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
 import {
+  BATCH_SOURCE_CHECK_TIMEOUT_MS,
   HEAVY_REMOTE_READ_TIMEOUT_MS,
   remoteActionReadTimeoutMs,
   remoteReadTimeoutMs,
@@ -306,6 +307,7 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["pr.reconcileOnFocus", 60_000],
   ["chat.preflightCrossMachineDestination", 60_000],
   ["chat.acceptCrossMachineHandoff", 180_000],
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // The remote daemon answers Refresh by running the same isolated ledger
   // worker a local one does, so the transport must outlive the worker's own
   // ceiling — and stay under the renderer's IPC budget for this action.

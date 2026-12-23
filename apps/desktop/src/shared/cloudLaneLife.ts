@@ -159,6 +159,9 @@ export async function cloudRestingWorkState(
   return { unpushed: null, unpushedLanes: [], message: CLOUD_LINUX_AT_REST_WORK_MESSAGE, canWakeToCheck: true };
 }
 
+/** Said when `CloudLaneDeleteOptions.onlyBefore` passed on the way to the delete (the device slept). */
+export const CLOUD_LANE_CHECK_TOO_OLD = `The check of this computer is too old to delete it now, so ${BRAND.NAME} kept it. Try again.`;
+
 /** What a person picked when they deleted a cloud lane. */
 export type CloudLaneDeleteOptions = {
   /** Keep its saved chats on ADE Cloud. Off: they go with the lane. */
@@ -180,6 +183,11 @@ export type CloudLaneDeleteOptions = {
    * and the answer says to check again.
    */
   onlyIfRestedAt?: number;
+  /**
+   * Epoch ms on this device: a move's check of the computer holds until then
+   * (the computer refuses new work that long). Later, nothing is deleted.
+   */
+  onlyBefore?: number;
 };
 
 export type CloudLaneDeleteResult = {

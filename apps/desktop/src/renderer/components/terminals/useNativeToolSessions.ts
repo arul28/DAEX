@@ -211,7 +211,7 @@ export function useNativeToolSessions(args: {
     const probeDelayMs = runtimePinRef.current?.kind === "remote" ? REMOTE_NATIVE_TOOL_PROBE_DEFER_MS : 0;
     const cancelProbe = scheduleProbe(probeDelayMs, () => {
       if (cancelled) return;
-      void iosSimulator.getStatus(runtimePinRef.current)
+      void iosSimulator.getStatus(runtimePinRef.current, { known: true })
         .then((status) => {
           if (cancelled) return;
           setIosSession(status?.activeSession ?? null);

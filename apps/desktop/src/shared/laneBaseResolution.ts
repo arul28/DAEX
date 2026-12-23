@@ -17,6 +17,16 @@ export function branchNameFromLaneRef(ref?: string | null): string {
 }
 
 /**
+ * The local branches a lane's stored ref can name, for a check that must not
+ * miss one: the ref as it is, then `branchNameFromLaneRef`'s. A person can
+ * have a branch that is really called `origin/pricing`.
+ */
+export function localBranchNamesOfLaneRef(ref?: string | null): string[] {
+  const exact = (ref ?? "").trim().replace(/^refs\/heads\//, "");
+  return [...new Set([exact, branchNameFromLaneRef(ref)])].filter(Boolean);
+}
+
+/**
  * The branch a lane compares against, the same way GitHub does: its open
  * pull request's base branch when it has one, else the project's default
  * branch. Ahead/behind, the branch diff, conflict prediction, the rebase

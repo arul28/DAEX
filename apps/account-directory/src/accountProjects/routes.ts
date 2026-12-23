@@ -2,6 +2,7 @@ import { notifyProjectChanges } from "./changes";
 import { artifactsGitHost } from "../artifacts/binding";
 import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
 import { handleHosted } from "../artifacts/hostedRepos";
+import { waitForRegistration } from "../artifacts/tokens";
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
@@ -168,7 +169,11 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       : fail("unauthorized", "Sign in to DAEX to see your projects.", 401);
   }
   // A computer removed from the account (its key in `X-ADE-Machine-Key`) is signed out here too.
-  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" || route.kind === "metadata" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
+  const signOutCheck = () => refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" || route.kind === "metadata" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
+  let signedOut = await signOutCheck();
+  if (!signedOut && route.kind === "hosted" && route.action === "git-token" && await waitForRegistration(env, caller.userId, request)) {
+    signedOut = await signOutCheck();
+  }
   if (signedOut) return signedOut;
   const userId = caller.userId;
   const now = Date.now();

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { cloudMachineLaneFactsOf, CLOUD_LANE_BRANCH_METADATA } from "../../../shared/cloudLaneLaunch";
 import {
+  CLOUD_LANE_CHECK_TOO_OLD,
   CLOUD_WORK_UNREAD_MESSAGE,
   cloudRestingWorkState,
   cloudWorkLaneName,
+  type CloudLaneDeleteOptions,
   type CloudLaneDeleteResult,
   type CloudLaneFreeResult,
   type CloudLaneWithoutComputer,
@@ -261,11 +263,10 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
    * chats go too, unless `keepChats`: then they stay readable from ADE Cloud.
    * `onlyChats` deletes only those (a move's), and keeps the rest.
    */
-  const deleteLane = async (args: { instanceId: string; skipCheck?: boolean; keepChats?: boolean; onlyChats?: readonly string[]; keepLane?: boolean; onlyIfRestedAt?: number }): Promise<CloudLaneDeleteResult> => {
-    if (busy(args.instanceId)) {
-      // A tier change mid-way would make a computer the delete doesn't know.
-      return { ok: false, message: "This lane is changing size. Wait for it to finish, or cancel it, then delete.", unpushed: null, unpushedLanes: [], chatsKept: true };
-    }
+  const deleteLane = async (args: { instanceId: string; skipCheck?: boolean } & CloudLaneDeleteOptions): Promise<CloudLaneDeleteResult> => {
+    const refuse = (message: string): CloudLaneDeleteResult => ({ ok: false, message, unpushed: null, unpushedLanes: [], chatsKept: true });
+    // A tier change mid-way would make a computer the delete doesn't know.
+    if (busy(args.instanceId)) return refuse("This lane is changing size. Wait for it to finish, or cancel it, then delete.");
     const instance = await readInstance(args.instanceId);
     const machineKey = instance?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null;
     // "Delete anyway" keeps the lane and its chats, and checks, saves and pushes nothing.
@@ -273,6 +274,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     const state = args.skipCheck || keepLane || !instance ? null : await workState({ instanceId: args.instanceId, instance });
     // A check read from the saved copy holds only while the computer still rests from that rest (the server refuses otherwise).
     const onlyIfRestedAt = keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt;
+    if (args.onlyBefore != null && now() >= args.onlyBefore) return refuse(CLOUD_LANE_CHECK_TOO_OLD);
     const result = await deps.machines.run({
       action: "delete",
       instanceId: args.instanceId,
