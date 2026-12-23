@@ -224,6 +224,7 @@ struct BotScreen: View {
           }
         )
         .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
+        .voiceCallPillOnTop()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(ADEColor.pageBackground)
@@ -235,6 +236,7 @@ struct BotScreen: View {
           settingsOpen = false
           close()
         })
+        .voiceCallPillOnTop()
         .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
         .environmentObject(syncService)
         .environmentObject(machineFleet)
@@ -748,6 +750,7 @@ struct BotPageChrome: ViewModifier {
   let onProfile: () -> Void
   let onSettings: () -> Void
 
+  @ObservedObject private var voice = VoicePreferencesStore.shared
   @Environment(\.duoLayout) private var duo
   @Environment(\.duoRailRetired) private var retired
   @State private var displayHasEdgeRail = false
@@ -770,7 +773,10 @@ struct BotPageChrome: ViewModifier {
           if !retired {
             if !pillHasRow { pillItem }
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            ToolbarItem(placement: .topBarTrailing) { settingsItem }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+              callItem
+              settingsItem
+            }
           }
         }
     } else {
@@ -791,6 +797,7 @@ struct BotPageChrome: ViewModifier {
               Button(action: onProfile) {
                 Label("\(bot.name) info", systemImage: "info.circle")
               }
+              callItem
               settingsItem
             }
           }
@@ -802,6 +809,17 @@ struct BotPageChrome: ViewModifier {
         .adeRootTabBarHidden(!displayHasEdgeRail)
     }
   }
+
+  @ViewBuilder
+  private var callItem: some View {
+    if voice.value.enabled {
+      Button(action: call) {
+        Label("Call \(bot.name)", systemImage: "phone")
+      }
+    }
+  }
+
+  private func call() { VoiceCallCenter.shared.call(.scout(botId: bot.id), title: bot.name) }
 
   private var settingsItem: some View {
     Button(action: onSettings) {
@@ -850,6 +868,13 @@ struct BotPageChrome: ViewModifier {
         .layoutPriority(1)
 
       if !displayHasSideRail {
+        if voice.value.enabled {
+          Button(action: call) {
+            WorkChatGlassCircleLabel(systemName: "phone", glyphSize: 17)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Call \(bot.name)")
+        }
         Button(action: onSettings) {
           WorkChatGlassCircleLabel(systemName: "gearshape", glyphSize: 17)
         }

@@ -92,6 +92,8 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   case pushNotification = "push_notification"
   case pushAction = "push_action"
   case voiceDictation = "voice_dictation"
+  /// A voice call made on the phone: `started`, then `completed` or `failure`.
+  case voiceCall = "voice_call"
   case appClipHandoff = "app_clip_handoff"
   /// A person took Control of a Mac's simulator from the phone.
   case simulatorControl = "simulator_control"

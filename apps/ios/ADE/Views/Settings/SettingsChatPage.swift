@@ -8,7 +8,6 @@ import SwiftUI
 /// machine, read with `projectConfig.get` and written with `ai.updateConfig`
 /// like the desktop, so a change here shows there. The transcript and
 /// composer looks are how the desktop draws, so they stay on the desktop.
-/// Dictation is this phone's own and shows connected or not.
 struct SettingsChatPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -44,9 +43,6 @@ struct SettingsChatPage: View {
 
   var body: some View {
     ADESettingsPage(route: .chat) {
-      if SpeechDictationService.isAvailable {
-        SettingsDictationSection()
-      }
       if !connected {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
@@ -507,7 +503,7 @@ struct SettingsDictationSection: View {
   var body: some View {
     ADESettingsSection(
       "Dictation",
-      hint: "Saved on this phone. Speech is turned into text on the phone and never uploaded; a language used for the first time downloads once.",
+      hint: "Turned into text on this phone, never uploaded.",
       symbol: "mic.fill",
       tint: .teal
     ) {
@@ -557,18 +553,13 @@ struct SettingsDictationSection: View {
 }
 
 #if DEBUG
-/// `-adePreviewScreen settings-chat`: Settings › Chat with no machine, which
-/// leaves the phone's own Dictation section (over fixture languages) and the
-/// connect notice.
+/// `-adePreviewScreen settings-chat`: Settings › Chat with no machine.
 struct SettingsChatPreviewHost: View {
   @EnvironmentObject private var syncService: SyncService
 
   var body: some View {
     NavigationStack {
       ADESettingsPage(route: .chat) {
-        SettingsDictationSection(
-          previewLanguages: ["en-US", "en-GB", "de-DE", "es-ES", "es-MX", "fr-FR", "ja-JP", "zh-CN"].map(Locale.init(identifier:))
-        )
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       }
     }

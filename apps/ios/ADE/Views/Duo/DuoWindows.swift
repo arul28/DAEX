@@ -106,6 +106,7 @@ struct DuoWindowPresentations: ViewModifier {
       ActivityDrawerSheet()
         .environmentObject(syncService)
         .environmentObject(syncService.attentionDrawer)
+        .voiceCallPillOnTop()
         .laneShareRootSheet("activity")
     }
     .sheet(isPresented: shown(syncService.bindings.linearPanePresented, when: !duo.isWide), onDismiss: { rootSheetDismissed("linear") }) {
@@ -123,12 +124,14 @@ struct DuoWindowPresentations: ViewModifier {
       // over this sheet. A host on the pushed page itself leaves on the push
       // (`onDisappear`), and the root under this sheet can't present.
       .cloudLaneActionsHost()
+      .voiceCallPillOnTop()
       .laneShareRootSheet("settings")
   }
 
   private var linear: some View {
     LinearPaneSheet(syncService: syncService)
       .environmentObject(syncService)
+      .voiceCallPillOnTop()
       .laneShareRootSheet("linear")
   }
 

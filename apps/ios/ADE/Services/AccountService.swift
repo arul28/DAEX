@@ -1334,6 +1334,7 @@ final class AccountService: ObservableObject {
     CloudAtRestStore.shared.reset()
     AccountLinearCache.shared.reset()
     BotsStore.shared.reset()
+    VoiceCallCenter.shared.accountLeft()
     LaneMoveRuns.shared.reset()
     WorkMcpAppCache.reset()
     WorkFreeModelsStatusStore.shared.reset()
@@ -1972,6 +1973,8 @@ final class AccountService: ObservableObject {
     // app kill at any later point leaves it, and the next launch finishes
     // this sign-out (`finishInterruptedSignOutIfNeeded`).
     signOutProgress.begin(ownerId: identity?.userId ?? deviceOwnershipStore.state.ownerId)
+    // A live call reports what it used with this account's sign-in.
+    await VoiceCallCenter.shared.endBeforeSignOut()
     // Capture the current credential and persist the cleanup obligation before
     // invalidating local authorization. The UI/account boundary is then
     // committed before the bounded Relay request begins.

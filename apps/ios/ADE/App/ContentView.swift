@@ -346,6 +346,7 @@ private struct RootContentView: View, Equatable {
       .sheet(isPresented: syncService.bindings.cursorCloudPanePresented, onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
         CursorCloudPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
           .laneShareRootSheet("cursor-cloud")
       }
       .sheet(isPresented: syncService.bindings.cloudPanePresented, onDismiss: { Self.rootSheetDismissed("cloud") }) {
@@ -353,11 +354,13 @@ private struct RootContentView: View, Equatable {
         // a requested section, what the computer allows) without observing it.
         SyncObservingContent { CloudPaneSheet(syncService: $0) }
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
           .laneShareRootSheet("cloud")
       }
       .sheet(isPresented: syncService.bindings.githubIssuesPanePresented, onDismiss: { Self.rootSheetDismissed("github-issues") }) {
         GitHubIssuesPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
           .laneShareRootSheet("github-issues")
       }
       // Presented rather than bound to the request itself: the card's stage
@@ -402,11 +405,12 @@ private struct RootContentView: View, Equatable {
   }
 
   private var presentedRootContent: some View {
-    // The update and privacy prompts sit above the app in its flow while they show, so
-    // every page (its navigation bar, and a chat's floating header that reaches into the
-    // top safe area) starts below them instead of under them.
+    // The update and privacy prompts and a running call sit above the app in its flow
+    // while they show, so every page (its navigation bar, and a chat's floating header
+    // that reaches into the top safe area) starts below them instead of under them.
     VStack(spacing: 0) {
       topPrompts
+      VoiceCallPill()
       rootContent
       // Global capture popup. Sits just below the notch on every tab, stays in
       // sync with the composer's pill (both observe the same global

@@ -89,7 +89,10 @@ struct VoicePreferences: Equatable {
       String(((record[key] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(limit))
     }
     enabled = (record["enabled"] as? Bool) != false
-    engine = (record["engine"] as? String).flatMap(Engine.init) ?? .auto
+    // v1.2.148 to v1.2.151 saved `daex` for everyone, so without the mark that
+    // the person picked it, it reads as `auto`.
+    let savedEngine = (record["engine"] as? String).flatMap(Engine.init) ?? .auto
+    engine = savedEngine == .daex && (record["engineExplicit"] as? Bool) != true ? .auto : savedEngine
     personality = (record["personality"] as? String).flatMap(Personality.init) ?? .playful
     customPersonality = text("customPersonality", 600)
     let savedVoice = text("voice", 64)
@@ -107,7 +110,8 @@ struct VoicePreferences: Equatable {
   /// The JSON a brain's `preferences` argument takes.
   var wire: [String: Any] {
     [
-      "enabled": enabled, "engine": engine.rawValue, "personality": personality.rawValue,
+      "enabled": enabled, "engine": engine.rawValue, "engineExplicit": engine == .daex,
+      "personality": personality.rawValue,
       "customPersonality": customPersonality, "voice": voice, "voiceExplicit": voiceExplicit,
       "geminiVoice": geminiVoice, "soundCues": soundCues, "preferredName": preferredName,
       "updates": updates.rawValue, "language": language,
@@ -125,38 +129,59 @@ struct VoicePreferences: Equatable {
   }
 }
 
-/// Decides when a quiet call hangs up. Only real silence counts: nobody is
-/// talking, and nothing is on its way that would make the voice talk.
-struct VoiceSilenceRule: Equatable {
-  /// Same as desktop (`voiceCallConnection.ts`).
+/// Decides when a call ends by itself: after real silence, or at the length
+/// limit. Only real silence counts: nobody is talking, and nothing is on its
+/// way that would make the voice talk. Mirrors desktop `voiceCallConnection.ts`.
+struct VoiceCallClock: Equatable {
   static let hangUpAfter: TimeInterval = 30
   static let warnBefore: TimeInterval = 10
-  /// The end of a silent call even while an agent works or the person is muted.
-  static let ceiling: TimeInterval = 10 * 60
+  /// Desktop `VOICE_CALL_LIMIT_MS` and `VOICE_CALL_WARNING_MS`.
+  static let limit: TimeInterval = 10 * 60
+  static let warning: TimeInterval = 9 * 60
+  /// How long a brain that ends the call at the limit itself may be late.
+  static let brainMargin: TimeInterval = 5
 
   enum Verdict: Equatable {
     case keep
-    /// Seconds left; the tone plays once on entering this.
-    case warn(Int)
+    /// Seconds until the silence ends the call.
+    case quiet(Int)
+    /// Seconds until the length limit ends it.
+    case lastMinute(Int)
     case hangUp(VoiceEndReason)
   }
 
-  /// The last moment anyone spoke or a turn moved.
-  private(set) var lastSound: Date
+  let startedAt: Date
+  /// The length the brain announced. Nil: an older brain, so this phone has the
+  /// voice say the warning and ends the call.
+  let brainLimit: TimeInterval?
+  private(set) var warned = false
+  /// The last moment that was not silence.
+  private var notIdleAt: Date
 
-  init(startedAt: Date) { lastSound = startedAt }
+  init(startedAt: Date, brainLimit: TimeInterval? = nil) {
+    self.startedAt = startedAt
+    self.brainLimit = brainLimit
+    notIdleAt = startedAt
+  }
 
-  mutating func heard(at now: Date) { lastSound = max(lastSound, now) }
+  /// Someone spoke, or an answer is still on its way.
+  mutating func notIdle(at now: Date) { notIdleAt = max(notIdleAt, now) }
 
-  /// - Parameters:
-  ///   - answerPending: a lookup runs, or an agent works and will report back.
-  ///   - muted: the person muted the call to keep it open.
-  func verdict(now: Date, answerPending: Bool, muted: Bool) -> Verdict {
-    let silent = now.timeIntervalSince(lastSound)
-    if silent >= Self.ceiling { return .hangUp(.ceilingTimeout) }
-    if answerPending || muted { return .keep }
-    let left = Self.hangUpAfter - silent
-    if left <= 0 { return .hangUp(.idleTimeout) }
-    return left <= Self.warnBefore ? .warn(Int(left.rounded(.up))) : .keep
+  /// Has the voice say the warning, once, when that is up to this phone. A
+  /// `send` that failed is tried again.
+  mutating func warn(now: Date, send: () -> Bool) {
+    guard brainLimit == nil, !warned, now.timeIntervalSince(startedAt) >= Self.warning else { return }
+    warned = send()
+  }
+
+  func verdict(now: Date) -> Verdict {
+    let length = brainLimit ?? Self.limit
+    let left = length - now.timeIntervalSince(startedAt)
+    if left <= (brainLimit == nil ? 0 : -Self.brainMargin) { return .hangUp(.ceilingTimeout) }
+    let quietLeft = Self.hangUpAfter - now.timeIntervalSince(notIdleAt)
+    if quietLeft <= 0 { return .hangUp(.idleTimeout) }
+    if quietLeft <= Self.warnBefore { return .quiet(Int(quietLeft.rounded(.up))) }
+    if left <= Self.limit - Self.warning { return .lastMinute(max(0, Int(left.rounded(.up)))) }
+    return .keep
   }
 }

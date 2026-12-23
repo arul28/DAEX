@@ -1251,7 +1251,9 @@ extension SyncService {
     method: String,
     args: [String: Any] = [:],
     timeoutNanoseconds: UInt64? = nil,
-    allowWake: Bool? = nil
+    allowWake: Bool? = nil,
+    /// False during a voice call: one slow answer must not drop the connection the call runs on.
+    disconnectOnTimeout: Bool = true
   ) async throws -> Any {
     let payload: [String: Any] = ["botId": bot.id, "method": method, "args": args]
     let view = botHomeView(bot)
@@ -1260,10 +1262,10 @@ extension SyncService {
       throw BotRegistryRefusal(message: "\(Brand.name) doesn't know which computer \(bot.name) lives on, so it sent nothing. Choose its home in its settings.")
     case .machine:
       guard let fleetKey = view.fleetKey, view.live else { throw BotRegistryRefusal(message: botOfflineMessage(bot)) }
-      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
     case .cloud:
       if let fleetKey = view.fleetKey, view.live {
-        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
       }
       if method == "chat.send", let queued = try await queueBotCloudSend(bot, view: view, args: args) {
         return queued
@@ -1276,7 +1278,7 @@ extension SyncService {
         let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userCommand
         let connected = await wakeCloudComputer(fleetKey: fleetKey, reason: reason)
         if connected || botFleetKeyIsLive(fleetKey) {
-          return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+          return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
         }
         throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is starting. Try again in a minute.")
       }
@@ -1301,19 +1303,26 @@ extension SyncService {
   /// agent-facing words would be wrong here (desktop `botCallRouter.ts`).
   private static let userOnlyCardRefusal = "so only the user can answer it"
 
-  private func sendBotsCall(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
+  private func sendBotsCall(
+    _ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool = true
+  ) async throws -> Any {
     do {
-      return try await sendBotsCallUnmapped(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
+      return try await sendBotsCallUnmapped(
+        payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout
+      )
     } catch let error where error.localizedDescription.contains(Self.userOnlyCardRefusal) {
       throw BotRegistryRefusal(message: "\(Brand.name) on that computer is too old to take your answer to this card. Update it, then answer again.")
     }
   }
 
-  private func sendBotsCallUnmapped(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?) async throws -> Any {
+  private func sendBotsCallUnmapped(
+    _ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool
+  ) async throws -> Any {
     if fleetKey == focusedMachineKey {
       return try await sendCommand(
         action: "bots.call",
         args: payload,
+        disconnectOnTimeout: disconnectOnTimeout,
         timeoutNanoseconds: timeoutNanoseconds,
         attemptedLiveFailurePolicy: .preserveForManualRetry,
         queueWhenOffline: false
@@ -1322,6 +1331,7 @@ extension SyncService {
     return try await sendCommand(
       action: "bots.call",
       args: payload,
+      disconnectOnTimeout: disconnectOnTimeout,
       timeoutNanoseconds: timeoutNanoseconds,
       targetProjectId: syncFleetMarkedProjectId(machineKey: fleetKey, projectId: ""),
       attemptedLiveFailurePolicy: .preserveForManualRetry,

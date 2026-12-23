@@ -227,6 +227,10 @@ final class DictationController: ObservableObject {
     /// No-ops if a recording is already in flight (only one at a time).
     func startRecording(targetId: String) async {
         guard !service.isRecording, !service.isStarting, !service.isPreparing, !isFinishing else { return }
+        guard !VoiceCallCenter.shared.isInCall else {
+            showDictationNotice("Dictation waits until your call ends")
+            return
+        }
         startAttempt += 1
         let attempt = startAttempt
         activeTargetId = targetId
@@ -297,6 +301,17 @@ final class DictationController: ObservableObject {
             await MainActor.run {
                 self.completeFinish(rawTranscript: raw, origin: origin)
             }
+        }
+    }
+
+    /// A call takes the microphone: what was said so far still reaches the
+    /// draft. Returns when the microphone is free.
+    func yieldToCall() async {
+        if service.isRecording, !isFinishing {
+            isFinishing = true
+            completeFinish(rawTranscript: await service.stop(), origin: .composer)
+        } else {
+            cancelRecording()
         }
     }
 

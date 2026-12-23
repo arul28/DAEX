@@ -115,11 +115,13 @@ struct GeminiVoiceUsage: Equatable, Codable {
   var cachedInput = 0
   var outputAudio = 0
   var outputText = 0
+  /// Google searches the voice ran, which Google bills one by one.
+  var searches = 0
 
   init() {}
 
   init(raw: [String: Any]) {
-    func count(_ value: Any?) -> Int { max(0, (value as? NSNumber)?.intValue ?? 0) }
+    func count(_ value: Any?) -> Int { Swift.max(0, (value as? NSNumber)?.intValue ?? 0) }
     func sum(_ key: String, _ matches: (String) -> Bool = { _ in true }) -> Int {
       ((raw[key] as? [[String: Any]]) ?? []).reduce(0) { total, item in
         matches((item["modality"] as? String ?? "").lowercased()) ? total + count(item["tokens"]) : total
@@ -137,6 +139,9 @@ struct GeminiVoiceUsage: Equatable, Codable {
     outputAudio = sum("output_tokens_by_modality", isAudio)
     outputText = sum("output_tokens_by_modality", isText) + count(raw["total_thought_tokens"])
     if outputAudio + outputText == 0 { outputText = count(raw["total_output_tokens"]) }
+    searches = ((raw["grounding_tool_count"] as? [[String: Any]]) ?? []).reduce(0) { total, item in
+      (item["type"] as? String) == "google_search" ? total + count(item["count"]) : total
+    }
   }
 
   static func + (a: Self, b: Self) -> Self {
@@ -147,27 +152,44 @@ struct GeminiVoiceUsage: Equatable, Codable {
     out.cachedInput += b.cachedInput
     out.outputAudio += b.outputAudio
     out.outputText += b.outputText
+    out.searches += b.searches
     return out
   }
 
-  var total: Int { inputAudio + inputVideo + inputText + outputAudio + outputText }
+  /// The larger of each count.
+  func max(_ other: Self) -> Self {
+    var out = self
+    out.inputAudio = Swift.max(inputAudio, other.inputAudio)
+    out.inputVideo = Swift.max(inputVideo, other.inputVideo)
+    out.inputText = Swift.max(inputText, other.inputText)
+    out.cachedInput = Swift.max(cachedInput, other.cachedInput)
+    out.outputAudio = Swift.max(outputAudio, other.outputAudio)
+    out.outputText = Swift.max(outputText, other.outputText)
+    out.searches = Swift.max(searches, other.searches)
+    return out
+  }
 }
 
 /// Google sends steps (`usage_update`) and running totals. The two are never
-/// mixed: the last total stands when there is one, else the steps' sum.
+/// added up: a total can arrive before the step it already holds.
 struct GeminiVoiceUsageMeter: Equatable {
   private var steps = GeminiVoiceUsage()
-  private var lastTotal: GeminiVoiceUsage?
+  private var total = GeminiVoiceUsage()
+  private var isFinal = false
 
   mutating func add(_ usage: GeminiVoiceUsage, cumulative: Bool) {
-    if !cumulative {
-      steps = steps + usage
-    } else if usage.total >= (lastTotal?.total ?? 0) {
-      lastTotal = usage
-    }
+    if cumulative { total = total.max(usage) } else { steps = steps + usage }
   }
 
-  var usage: GeminiVoiceUsage { lastTotal ?? steps }
+  /// The totals Google closes a call with.
+  mutating func finish(_ usage: GeminiVoiceUsage?) {
+    guard let usage else { return }
+    total = total.max(usage)
+    isFinal = total != GeminiVoiceUsage()
+  }
+
+  /// A dropped call never got its last total, so the steps after it still count.
+  var usage: GeminiVoiceUsage { isFinal ? total : total.max(steps) }
 }
 
 /// The captions on the call page, and the finished lines the chat's record keeps.
@@ -178,7 +200,7 @@ struct GeminiVoiceTranscript: Equatable {
     var text: String
   }
 
-  static let shownCaptions = 4
+  static let shownCaptions = 60
 
   private(set) var captions: [VoiceCaption] = []
   /// Finished lines the brain has not confirmed. `seq` starts at 1 and lets

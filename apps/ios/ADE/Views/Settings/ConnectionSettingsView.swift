@@ -357,6 +357,7 @@ struct ConnectionSettingsView: View {
     case .account: accountPage
     case .usage: SettingsUsagePage(syncService: syncService)
     case .chat: SettingsChatPage(syncService: syncService)
+    case .voice: SettingsVoicePage()
     case .providers: SettingsProvidersPage(syncService: syncService)
     case .integrations: SettingsIntegrationsPage(syncService: syncService)
     case .passwords:

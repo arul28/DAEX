@@ -2153,10 +2153,18 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Settings › Agents with three spend caps and spend so far. See
   /// `SpendCapPreviewHost` (`SettingsSpendCapPage.swift`).
   case settingsSpendCap = "settings-spend-cap"
-  /// Settings › Chat with no machine: the phone's own Dictation language row.
+  /// Settings › Chat with no machine.
   /// See `SettingsChatPreviewHost`.
   case settingsAppearance = "settings-appearance"
   case settingsChat = "settings-chat"
+  /// Settings › Voice, signed in. See `SettingsVoicePreviewHost`.
+  case settingsVoice = "settings-voice"
+  /// A voice call: the page talking, dialing and on a project chat, and the
+  /// pill. See `VoiceCallPreviewHost`.
+  case voiceCall = "voice-call"
+  case voiceCallDialing = "voice-call-dialing"
+  case voiceCallChat = "voice-call-chat"
+  case voiceCallPill = "voice-call-pill"
   /// The Work list's slim "Couldn't load your chats" notice. See
   /// `WorkLoadNoticePreviewHost`.
   case workLoadNotice = "work-load-notice"
@@ -2485,6 +2493,16 @@ struct ADEPreviewScreenHost: View {
       }
     case .settingsChat:
       SettingsChatPreviewHost()
+    case .settingsVoice:
+      SettingsVoicePreviewHost()
+    case .voiceCall:
+      VoiceCallPreviewHost(scene: .talking)
+    case .voiceCallDialing:
+      VoiceCallPreviewHost(scene: .dialing)
+    case .voiceCallChat:
+      VoiceCallPreviewHost(scene: .chat)
+    case .voiceCallPill:
+      VoiceCallPreviewHost(scene: .pill)
     case .settingsMachinePage:
       SettingsMachinesPreviewHost(showsPage: true)
     case .settingsMachinePageFailing:
