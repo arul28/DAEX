@@ -46,8 +46,11 @@ async function setup() {
   } satisfies CloudEnv & { WEB_CLIENT_ORIGIN: string };
   const authorization = "Bearer " + await mintToken({ sub: user });
   const call = (path: string, body?: object, web = false) => {
+    const key = (body as { machineKey?: string } | undefined)?.machineKey;
     const request = new Request("https://directory.test/account/" + path, {
-      method: body ? "POST" : "GET", headers: { authorization, ...(web ? { origin: site } : {}) }, body: JSON.stringify(body),
+      method: body ? "POST" : "GET", body: JSON.stringify(body),
+      // As the app does, a call names its computer in the header too.
+      headers: { authorization, ...(web ? { origin: site } : {}), ...(key ? { "x-ade-machine-key": key } : {}) },
     });
     return path.startsWith("projects") ? handleAccountProjectRequest(request, env) : handleSurveyRequest(request, env);
   };
@@ -167,6 +170,30 @@ it("isolates project credentials, freezes writes and keeps the original project 
   exec("insert into account_erasures(user_id,deleted_at) values(?,?)", user, Date.now());
   expect((await metadata({ iconSource: "none" })).ok).toBe(false);
   expect((await call("projects?hosted=1")).ok).toBe(false);
+});
+
+it("gives a new computer its first Git token when it asks just before its registration lands", async () => {
+  const { call, env, exec } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const { project } = await (await call("projects/hosted", { name: "New" })).json() as HostedCreateResponse;
+  const mint = () => call("projects/" + project.id + "/git-token", { machineKey, scope: "read" });
+  let waits = 0;
+  let waitedMs = 0;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0) => {
+    waits += 1;
+    waitedMs += ms;
+    if (waits === 8) exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Cloud");
+    queueMicrotask(run);
+    return 0;
+  }) as never);
+  // Never registered: refused after a bounded wait.
+  const refused = await mint();
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({ error: { code: "unknown_machine" } });
+  expect(waits).toBe(5);
+  // Released versions of the app stop listening after 20 s.
+  expect(waitedMs).toBeLessThan(10_000);
+  expect((await mint()).status).toBe(200);
 });
 
 it("retains failed and interrupted creation intents for physical cleanup without exposing a project", async () => {

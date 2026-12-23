@@ -72,14 +72,17 @@ export function createAppleDeviceNamespace(
 
   return {
     getStatus: (async (...callArgs: unknown[]) => {
-      // The desktop signature is `(pin)`; the lane rides the pin on that side
-      // and the args record on this one, so accept either shape.
-      const args = (callArgs[0] ?? {}) as { laneId?: unknown };
+      // The desktop signature is `(pin, { known })`; the lane rides the pin on
+      // that side and the args record on this one, so accept either shape.
+      const args = (callArgs[0] ?? {}) as { laneId?: unknown; known?: unknown };
+      const known = args.known === true || (callArgs[1] as { known?: unknown } | undefined)?.known === true
+        ? { known: true }
+        : {};
       const laneId = laneOf(args);
-      if (!laneId) return invoke("getStatus", args, true);
+      if (!laneId) return invoke("getStatus", { ...args, ...known }, true);
       const status = await call<{ raw?: unknown }>(
         "apple.status",
-        { laneId, full: true },
+        { laneId, full: true, ...known },
         unavailable(NO_HOST),
         true,
       );
@@ -142,7 +145,8 @@ export function createAppleDeviceNamespace(
       "apple.deviceList",
       {
         laneId: laneOf(args),
-        installed: true,
+        installed: (args as { installed?: unknown } | null | undefined)?.installed !== false,
+        ...((args as { known?: unknown } | null | undefined)?.known === true ? { known: true } : {}),
         // The picker's second, disk-only read has to reach the host too, or the
         // web client's inventory line is the one surface with no disk number.
         disk: (args as { disk?: unknown } | null | undefined)?.disk === true,

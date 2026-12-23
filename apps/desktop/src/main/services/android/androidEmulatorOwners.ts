@@ -238,14 +238,25 @@ export class AndroidEmulatorOwnersStore {
   ) {}
 
   read(): AndroidEmulatorOwnersData {
-    let text: string;
     try {
-      text = fs.readFileSync(this.filePath, "utf8");
+      return parseAndroidEmulatorOwners(fs.readFileSync(this.filePath, "utf8"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.onError?.("read", error);
-      return emptyData();
+      return this.unread(error);
     }
-    return parseAndroidEmulatorOwners(text);
+  }
+
+  /** `read` without blocking, for a status read. */
+  async load(): Promise<AndroidEmulatorOwnersData> {
+    try {
+      return parseAndroidEmulatorOwners(await fs.promises.readFile(this.filePath, "utf8"));
+    } catch (error) {
+      return this.unread(error);
+    }
+  }
+
+  private unread(error: unknown): AndroidEmulatorOwnersData {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.onError?.("read", error);
+    return emptyData();
   }
 
   /**

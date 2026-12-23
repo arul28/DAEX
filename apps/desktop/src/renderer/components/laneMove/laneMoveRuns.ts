@@ -6,6 +6,7 @@ import type {
 import type { CloudKeptLaneRestoreRecord } from "../../../shared/cloudKeptLaneRestore";
 import { isUnavailableOnConnectedHostMessage, isUnknownAdeActionMessage, isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
+import { CLOUD_LANE_CHECK_TOO_OLD } from "../../../shared/cloudLaneLife";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
 import { deleteCloudLane, pushCloudLaneWork } from "../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
@@ -245,20 +246,22 @@ function isMissingSourceCheck(error: unknown): boolean {
     || /unsupported remote command|no handler registered|not callable|not exposed/i.test(message);
 }
 
-/** What the lane's files on the source are since the batch carried them. */
-type SourceFiles = "same" | "changed" | "unknown";
+/** The lane's files on the source since the batch carried them. */
+type SourceFiles = "same" | "changed" | "elsewhere" | "unknown";
 
 /**
  * Whether the lane's Git work on the source changed after the batch carried
- * it (a new commit or an edited file). `unknown`: the source's ADE is older
- * and has no such check, which keeps the computer too. Throws when the
- * source can't be read, which keeps the computer.
+ * it (a new commit or an edited file). `elsewhere`: another lane, the main
+ * folder or another project on that computer has work that isn't on GitHub.
+ * `unknown`: the source's DAEX is older and has no such check, or looked at
+ * the moved lanes only, which keeps the computer too. Throws when the source can't be read, which keeps the computer.
  */
 async function filesOnSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promise<SourceFiles> {
   try {
     const result = await window.ade.agentChat.crossMachineBatchSourceChanged({ batchId: run.id }, run.pin);
-    if (result.changed) console.warn("[laneMove] the source lane changed after the move", { batchId: run.id, reason: result.reason ?? null });
-    return result.changed === true ? "changed" : "same";
+    if (result.changed) console.warn("[laneMove] the source has work the move did not carry", { batchId: run.id, reason: result.reason ?? null });
+    if (result.changed !== true) return result.wholeComputer === true ? "same" : "unknown";
+    return result.elsewhere === true ? "elsewhere" : "changed";
   } catch (error) {
     if (isMissingSourceCheck(error)) {
       console.warn("[laneMove] the source ADE can't check its lane files; keeping the computer", { batchId: run.id, error: errorText(error) });
@@ -269,10 +272,38 @@ async function filesOnSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promi
   }
 }
 
-function filesLeftMessage(files: "changed" | "unknown", targetName: string): string {
+function filesLeftMessage(files: Exclude<SourceFiles, "same">, targetName: string): string {
+  if (files === "elsewhere") {
+    return `The ${ADE_CLOUD_NAME} computer also has work from outside this lane that isn't on GitHub, so ${BRAND.NAME} kept the computer. Push it to GitHub first.`;
+  }
   return files === "changed"
     ? `Files on the lane changed on ${ADE_CLOUD_NAME} after the move, so ${BRAND.NAME} kept the computer. Push them to GitHub, then pull the branch on ${targetName}.`
-    : `The ${BRAND.NAME} on the lane's ${ADE_CLOUD_NAME} computer is too old to check for files that changed after the move, so ${BRAND.NAME} kept the computer. Push its work to GitHub, then pull the branch on ${targetName}.`;
+    : `The ${BRAND.NAME} on the lane's ${ADE_CLOUD_NAME} computer is too old to check everything on it, so ${BRAND.NAME} kept the computer. Push its work to GitHub, then pull the branch on ${targetName}.`;
+}
+
+/**
+ * The computer refuses new work for 5 minutes from the check
+ * (`CLOUD_MOVE_DELETE_FREEZE_MS`), so its answer is good for a delete a little
+ * less long. A laptop that slept in between asks again.
+ */
+const SOURCE_CHECK_HOLDS_MS = 4 * 60_000;
+const SOURCE_CHECK_TRIES = 3;
+
+/** Reads that the source holds nothing the move did not carry, else throws. The epoch ms until which that holds. */
+async function checkSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promise<number> {
+  for (let attempt = 0; attempt < SOURCE_CHECK_TRIES; attempt += 1) {
+    const holdsUntil = Date.now() + SOURCE_CHECK_HOLDS_MS;
+    const left = await chatsLeftOnSource(run);
+    if (left > 0) {
+      throw new LeftOnSourceError(left === 1
+        ? `A chat started on the lane during the move, so ${BRAND.NAME} kept the computer. Move the lane again to bring it.`
+        : `${left} chats started on the lane during the move, so ${BRAND.NAME} kept the computer. Move the lane again to bring them.`);
+    }
+    const files = await filesOnSource(run);
+    if (files !== "same") throw new FilesLeftError(filesLeftMessage(files, run.targetName));
+    if (Date.now() < holdsUntil) return holdsUntil;
+  }
+  throw new Error(CLOUD_LANE_CHECK_TOO_OLD);
 }
 
 async function deleteComputer(id: string): Promise<void> {
@@ -280,16 +311,7 @@ async function deleteComputer(id: string): Promise<void> {
   if (!run?.cloudInstanceId) return;
   update(id, (entry) => ({ ...entry, phase: "deleting", error: null }));
   try {
-    if (run.kind === "live") {
-      const left = await chatsLeftOnSource(run);
-      if (left > 0) {
-        throw new LeftOnSourceError(left === 1
-          ? `A chat started on the lane during the move, so ${BRAND.NAME} kept the computer. Move the lane again to bring it.`
-          : `${left} chats started on the lane during the move, so ${BRAND.NAME} kept the computer. Move the lane again to bring them.`);
-      }
-      const files = await filesOnSource(run);
-      if (files !== "same") throw new FilesLeftError(filesLeftMessage(files, run.targetName));
-    }
+    const onlyBefore = run.kind === "live" ? await checkSource(run) : undefined;
     // The move carried the work and its chats, and the checks above passed:
     // the work check would only find what already arrived, so it is skipped.
     // Only the saved copies of the chats that arrived go; a chat the move
@@ -297,7 +319,7 @@ async function deleteComputer(id: string): Promise<void> {
     const movedChatIds = run.kind === "live" ? run.movedChatIds ?? null : null;
     const done = await deleteCloudLane(
       run.cloudInstanceId,
-      movedChatIds ? { skipCheck: true, onlyChats: movedChatIds } : { skipCheck: true, keepChats: true },
+      { skipCheck: true, onlyBefore, ...(movedChatIds ? { onlyChats: movedChatIds } : { keepChats: true }) },
     );
     if (!done.ok) throw new Error(done.message || `${BRAND.CLOUD_NAME} did not delete the computer.`);
     update(id, (entry) => ({ ...entry, phase: "done" }));

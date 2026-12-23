@@ -2,6 +2,7 @@ import type { CloudMachineActionResult } from "../../../shared/adeCloud";
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { cloudMachineLaneFactsOf, CLOUD_LANE_NAME_METADATA } from "../../../shared/cloudLaneLaunch";
 import {
+  CLOUD_LANE_CHECK_TOO_OLD,
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
   cloudLaneJobGrowsDiskOnly,
@@ -9,6 +10,7 @@ import {
   cloudLaneJobStageIds,
   CLOUD_WORK_UNREAD_MESSAGE,
   cloudRestingWorkState,
+  type CloudLaneDeleteOptions,
   type CloudLaneDeleteResult,
   type CloudLaneFreeResult,
   type CloudLaneJobSnapshot,
@@ -269,20 +271,24 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
   /**
    * Every saved chat the lane left on ADE Cloud: the computer's own, and the
    * lane's older copies from computers a move replaced (only those the server
-   * says are deleted). How many went, or null when some are left.
+   * says are deleted). How many went, or null when some are left. `onlyChats`:
+   * a lane move's chats, and nothing else.
    */
-  const deleteSavedChatsOf = async (api: CloudApiClient, lane: { machineKey: string; formerMachineKeys: readonly string[] }): Promise<number | null> => {
+  const deleteSavedChatsOf = async (api: CloudApiClient, lane: { machineKey: string; formerMachineKeys: readonly string[]; onlyChats?: readonly string[] }): Promise<number | null> => {
     let deleted = 0;
+    const listed = (chat: { chatId: string }) => !lane.onlyChats || lane.onlyChats.includes(chat.chatId);
     const clear = async (machineKey: string, deletable: (chat: { computer?: { state?: string } | null }) => boolean): Promise<boolean> => {
-      // Each pass lists what is left, so the next page is the first page again.
+      // The cursor names the last row read, so a delete never moves the next page, and a page with none of these still leads on.
+      let cursor: string | null = null;
       for (let pass = 0; pass < SAVED_CHAT_PAGES; pass += 1) {
-        const page = await api.savedChats({ machineKey, limit: SAVED_CHAT_PAGE });
-        const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && deletable(chat));
+        const page: Awaited<ReturnType<CloudApiClient["savedChats"]>> = await api.savedChats({ machineKey, limit: SAVED_CHAT_PAGE, cursor });
+        const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && listed(chat) && deletable(chat));
         for (const chat of mine) {
           await api.deleteSavedChat(chat.machineKey, chat.chatId);
           deleted += 1;
         }
-        if (!page.nextCursor || mine.length === 0) return false;
+        cursor = page.nextCursor ?? null;
+        if (!cursor) return false;
       }
       return true;
     };
@@ -326,7 +332,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
       }
     },
 
-    deleteLane: async (args: { instanceId: string; skipCheck?: boolean; keepChats?: boolean; keepLane?: boolean; onlyIfRestedAt?: number }): Promise<CloudLaneDeleteResult> => {
+    deleteLane: async (args: { instanceId: string; skipCheck?: boolean } & CloudLaneDeleteOptions): Promise<CloudLaneDeleteResult> => {
       const api = need();
       const refuse = (message: string, state: CloudLaneWorkState | null = null, retryLater = false): CloudLaneDeleteResult => ({
         ok: false,
@@ -350,10 +356,11 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
           ? `This lane has work that isn't on GitHub, so ${BRAND.NAME} kept it. Push it first, or delete anyway.`
           : `${BRAND.NAME} couldn't check this lane for work that isn't on GitHub, so it stays: ${withoutStop(state.message ?? "no answer")}.`, state);
       }
+      if (args.onlyBefore != null && Date.now() >= args.onlyBefore) return refuse(CLOUD_LANE_CHECK_TOO_OLD, state);
       let gone: boolean;
       try {
         // A check read from the saved copy holds only while the computer still rests from that rest (the server refuses otherwise).
-        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true);
+        gone = await deleteComputerConfirmed(api, args.instanceId, keepLane, keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt, args.keepChats === true || args.onlyChats != null);
       } catch (error) {
         // A Mac still saving its drive (`try_again`), or a computer used since the check: a wait, not a failure.
         return refuse(errorText(error), state, error instanceof CloudApiError && DELETE_WAIT_CODES.has(error.code));
@@ -361,7 +368,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
       if (!gone) return refuse(DELETE_UNCONFIRMED, state);
       // The chats go after the computer, so a turn that saves a last part can't bring one back.
       const chatsDeleted = !args.keepChats && !keepLane && machineKey
-        ? await deleteSavedChatsOf(api, { machineKey, formerMachineKeys: formerMachineKeysOf(instance?.metadata) })
+        ? await deleteSavedChatsOf(api, { machineKey, formerMachineKeys: formerMachineKeysOf(instance?.metadata), onlyChats: args.onlyChats })
         : null;
       return {
         ok: true,
