@@ -274,13 +274,14 @@ it("counts registration and manual runs once and rechecks soft limits on the una
 });
 
 it.each([
-  { why: "out_of_hours", refuse: "update cloud_accounts set used_milli = included_milli" },
-  { why: "not_found", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
-])("a refused Retry keeps the failed launch and the messages that wait in it ($why)", async ({ why, refuse }) => {
+  { why: "out_of_hours", was: "failed", refuse: "update cloud_accounts set used_milli = included_milli" },
+  { why: "not_found", was: "failed", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
+  { why: "not_found", was: "making", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
+])("a refused Retry leaves a failed launch and the messages that wait in it ($was, $why)", async ({ why, was, refuse }) => {
   const { exec, rows, project, starts, launch, send } = await setup();
   const { launchId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
-  // It failed, and its computer is gone. The person wrote on meanwhile.
-  exec("update cloud_launches set state = 'failed', instance_id = null where launch_id = ?", launchId);
+  // It failed, or its start died half way, and there is no computer. The person wrote on meanwhile.
+  exec("update cloud_launches set state = ?, instance_id = null where launch_id = ?", was, launchId);
   exec("delete from cloud_computers where request_id = ?", launchId);
   exec(`insert into cloud_launch_messages (launch_id, message_id, user_id, seq, text, state, created_at, updated_at)
     values (?, 'm2', ?, 2, 'And this', 'queued', 1, 1)`, launchId, owner);

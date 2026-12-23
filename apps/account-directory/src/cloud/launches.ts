@@ -1056,27 +1056,33 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
+  const retry = body.retry === true;
   let restarted = false;
-  if (body.retry === true) {
+  if (retry) {
     const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
     if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
-  const answer = await startServerLaunch(env, userId, parsed, deps, { retry: body.retry === true, restarted, request });
-  if (restarted) await endRefusedRetry(env, parsed.launchId, answer, deps.now);
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request });
+  if (retry && !answer.ok) await endRefusedRetry(env, userId, parsed.launchId, answer, deps.now);
   return answer;
 }
 
-/** A refused Retry stays the failed launch it was, now with this reason, and keeps the messages that wait in it. */
-async function endRefusedRetry(env: CloudEnv, launchId: string, answer: Response, now: number): Promise<void> {
-  if (answer.ok) return;
-  const refusal = await answer.clone().json().catch(() => null) as { error?: { code?: string; message?: string } } | null;
-  // A create still in flight can make its computer yet.
-  if (refusal?.error?.code === "create_in_progress") return;
-  await env.DB.prepare("update cloud_launches set state = 'failed', error = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
-    .bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId).run();
+/**
+ * A refused Retry leaves a failed launch, with this reason and the messages
+ * that wait in it. While a computer is reserved for the launch, a create may
+ * still make it: then nothing changes here.
+ */
+async function endRefusedRetry(env: CloudEnv, userId: string, launchId: string, answer: Response, now: number): Promise<void> {
+  const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+  await env.DB.prepare(`
+    update cloud_launches set state = 'failed', error = ?, updated_at = ?
+    where launch_id = ? and user_id = ? and state = 'making' and instance_id is null
+      and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id
+        and c.deleted_at is null and c.mac_delete_after_save_at is null)
+  `).bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId, userId).run();
 }
 
 /** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
