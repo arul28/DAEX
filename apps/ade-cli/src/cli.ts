@@ -40464,7 +40464,8 @@ async function runServe(
         // `launchd.err.log` — never in `brain.jsonl`, so no report section and
         // no telemetry ever saw it.
         logEvent: (event, meta) => {
-          if (event === "sync.host_start_failed") {
+          const takeoverSuspended = event === "sync.host_takeover_suspended";
+          if (event === "sync.host_start_failed" || takeoverSuspended) {
             latestSyncHostStartFailure = typeof meta.message === "string" ? meta.message : null;
           } else if (event === "sync.host_started" || event === "sync.host_start_recovered") {
             latestSyncHostStartFailure = null;
@@ -40472,7 +40473,7 @@ async function runServe(
           // Failures stay warnings; progress facts (started, recovered, a
           // stale-owner takeover) are info, so they reach brain.jsonl without
           // tripping anything that counts warnings.
-          if (event.endsWith("_failed")) headlessProjectLogger.warn(event, meta);
+          if (event.endsWith("_failed") || takeoverSuspended) headlessProjectLogger.warn(event, meta);
           else headlessProjectLogger.info(event, meta);
         },
         // The machine-scoped last-failure record: the same file the recovery

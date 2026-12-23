@@ -17,6 +17,18 @@ import {
 } from "../../../../desktop/src/main/services/storage/storageErrnoClassifier";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
+/**
+ * How many stale owners one startup loop may stop within
+ * {@link STALE_OWNER_TAKEOVER_WINDOW_MS}. A crash or an update leaves one stale
+ * brain, rarely two, and each is taken over at once. An owner that is back under
+ * a new pid every time is being restarted by something: stopping it again wins
+ * nothing. In December 2026 a loop with no limit killed one 1,653 times in four
+ * minutes.
+ */
+const MAX_STALE_OWNER_TAKEOVERS = 3;
+/** After this long without a takeover the brain may stop a stale owner again. */
+const STALE_OWNER_TAKEOVER_WINDOW_MS = 30 * 60_000;
+
 export type SyncHostStartupLoopDeps = {
   startSyncHost: () => Promise<unknown>;
   isDone: () => boolean;
@@ -372,6 +384,37 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
   // loop 19,503 times in 58s on 2026-11-04 and stalled the brain's event
   // loop for up to 27s.
   let tookOverPid: number | null = null;
+  // The owners this loop stopped, oldest first, without sync having started
+  // since: the loop returns once it has. At the limit the owner is left alone.
+  let takeovers: Array<{ pid: number; at: number }> = [];
+  let takeoversSuspended = false;
+  /** Whether the takeover limit holds for this owner; says so once each time it is reached. */
+  const takeoverLimitReached = (error: SyncHostSingletonConflictError, conflictAttempt: number): boolean => {
+    const lastTakeoverAt = takeovers.at(-1)?.at;
+    if (lastTakeoverAt !== undefined && now() - lastTakeoverAt >= STALE_OWNER_TAKEOVER_WINDOW_MS) {
+      takeovers = [];
+      takeoversSuspended = false;
+    }
+    if (takeovers.length < MAX_STALE_OWNER_TAKEOVERS) return false;
+    if (takeoversSuspended) return true;
+    takeoversSuspended = true;
+    const { owner, reason } = error.conflict;
+    const holder = `pid ${owner.pid}${owner.port != null ? `, port ${owner.port}` : ""}`;
+    const message = `${BRAND.NAME} brain stopped the process that holds mobile sync ${takeovers.length} times and it came back (now ${holder}). It is left running; mobile sync starts when it exits.`;
+    deps.log(message);
+    logEvent("sync.host_takeover_suspended", {
+      attempt: conflictAttempt,
+      ownerApp: owner.appName ?? null,
+      ownerPid: owner.pid,
+      ownerPort: owner.port ?? null,
+      ownerCommandLine: owner.commandLine,
+      conflictReason: reason,
+      stoppedPids: takeovers.map((takeover) => takeover.pid),
+      retryDelayMs: slowRetryDelayMs,
+      message,
+    });
+    return true;
+  };
   // The attempt that is still running, when the previous wait on it timed out.
   // Awaited again rather than replaced, so two starts never race for the lease.
   let pendingAttempt: Promise<{ ok: true } | { ok: false; error: unknown }> | null = null;
@@ -512,6 +555,11 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
           && serviceMainPid === process.pid
           && sameChannelOwner
         ) {
+          if (takeoverLimitReached(error, attempt)) {
+            if (deps.maxAttempts != null && attempt >= deps.maxAttempts) return;
+            await sleep(slowRetryDelayMs);
+            continue;
+          }
           deps.log(
             `${BRAND.NAME} brain taking over mobile sync from stale ${owner.appName ?? BRAND.NAME} brain (pid ${owner.pid}).`,
           );
@@ -536,6 +584,7 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
             logEvent("sync.host_takeover_unverified", { attempt, ownerPid: owner.pid });
           } else {
             tookOverPid = owner.pid;
+            takeovers.push({ pid: owner.pid, at: now() });
             deps.clearHeldFailures?.();
             continue;
           }

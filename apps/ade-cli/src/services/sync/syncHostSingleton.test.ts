@@ -11,11 +11,11 @@ import {
   formatSyncHostSingletonConflictMessage,
   holdsSyncHostSingleton,
   isSameChannelSyncHostOwner,
-  looksLikeAdeWindowsSyncHostProcess,
   onSyncHostSingletonAuthorityChanged,
   type SyncHostSingletonOwner,
   WINDOWS_OWN_START_TIME_TIMEOUT_MS,
 } from "./syncHostSingleton";
+import { looksLikeAdeWindowsSyncHostProcess } from "./syncHostProcess";
 import { buildWindowsListeningPortHolderQueryArgs } from "./windowsPortHolders";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
 
@@ -503,6 +503,19 @@ describe("Windows sync-host listener scan", () => {
     expect(looksLikeAdeWindowsSyncHostProcess(String.raw`"C:\node.exe" "C:\x\cli.cjs" "doctor"`)).toBe(false);
   });
 
+  // A lane's folder is `…\.ade\worktrees\…`, and a match can stop the process.
+  it.each([
+    [true, String.raw`"C:\Users\Jo Li\AppData\Local\Programs\ADE\ADE.exe" "C:\Users\Jo Li\AppData\Local\Programs\ADE\resources\ade-cli\cli.cjs" "--role" "cto" "serve"`],
+    [true, String.raw`C:\Program Files\nodejs\node.exe C:\dev\ADE\apps\ade-cli\dist\cli.cjs --socket \\.\pipe\ade-runtime-1 serve`],
+    [true, String.raw`"C:\Users\me\.ade\bin\ade.exe" --role cto serve`],
+    [false, String.raw`C:\dev\ADE\.ade\worktrees\foo\node_modules\workerd\bin\workerd.exe serve --socket-addr=entry=127.0.0.1:8871`],
+    [false, String.raw`"C:\Program Files\nodejs\node.exe" "C:\dev\ADE\.ade\worktrees\foo\node_modules\serve\build\main.js" "-l" "8810"`],
+    [false, String.raw`"C:\Program Files\nodejs\node.exe" "C:\dev\ADE\.ade\worktrees\foo\node_modules\some-tool\dist\cli.cjs" "serve"`],
+    [false, String.raw`"C:\tools\hugo.exe" "serve" "--source" "C:\Users\me\.ade\bin\ade.exe" "--port" "8800"`],
+  ])("tells a brain from a lane's dev server (%s: %s)", (isBrain, commandLine) => {
+    expect(looksLikeAdeWindowsSyncHostProcess(commandLine)).toBe(isBrain);
+  });
+
   it("finds a listening Windows brain through Get-NetTCPConnection, not lsof", () => {
     const commands: string[] = [];
     const conflict = detectSyncHostSingletonConflict({
@@ -603,6 +616,37 @@ describe("macOS sync-host listener scan", () => {
     expect(conflict?.reason).toBe("listener");
     expect(conflict?.owner.pid).toBe(4242);
     expect(conflict?.owner.port).toBe(8787);
+  });
+
+  // The installed brain stops the owner this scan names. A lane's folder is
+  // `/.ade/worktrees/…`, and a scan that matched `ade … serve` anywhere killed a
+  // lane's `workerd serve` 1,653 times in four minutes (December 2026).
+  it.each([
+    [true, "/Volumes/My Disk/ADE Alpha.app/Contents/MacOS/DAEX Alpha Brain /Volumes/My Disk/ADE Alpha.app/Contents/Resources/ade-cli/cli.cjs --role cto serve"],
+    [true, "/Applications/ADE.app/Contents/Frameworks/ADE Helper.app/Contents/MacOS/ADE Helper /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs serve"],
+    [true, "/Applications/ADE.app/Contents/MacOS/ADE"],
+    [true, "/opt/homebrew/bin/node --max-old-space-size=8192 /Users/me/ADE/apps/ade-cli/dist/cli.cjs --role cto --socket /tmp/ade.sock serve"],
+    [true, "/Users/me/.ade/bin/daex --role cto --socket /Users/me/.ade/sock/ade.sock serve"],
+    [true, "node /usr/local/bin/ade-alpha serve"],
+    [false, "/Volumes/Dev/Projects/ADE/.ade/worktrees/look-up-yoinklabs-run-3073ae82/node_modules/wrangler/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd serve --binary --experimental --socket-addr=entry=127.0.0.1:8871"],
+    [false, "/Users/alice/my-repo/.ade/worktrees/bar/node_modules/.bin/vite serve --port 8800"],
+    [false, "/usr/local/bin/ollama serve --models /Users/alice/.ade/worktrees/bar/ade"],
+    [false, "node /Users/alice/ADE/.ade/worktrees/foo/node_modules/.bin/serve -l 8810"],
+    [false, "node /Users/alice/ADE/.ade/worktrees/foo/node_modules/some-tool/dist/cli.cjs serve"],
+    [false, "/usr/bin/make -C /Users/alice/ADE serve"],
+    [false, "/Applications/ADE.app/Contents/MacOS/ADE /Users/alice/ADE/.ade/worktrees/foo/node_modules/.bin/vite serve"],
+    [false, "/Applications/ADE.app/Contents/MacOS/ADE /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs rpc --stdio"],
+  ])("tells a brain from a lane's dev server (%s: %s)", async (isBrain, commandLine) => {
+    const conflict = await detectSyncHostSingletonConflictAsync(
+      { platform: "darwin", lockPath: tempLockPath(), pidAlive: () => true },
+      {
+        runProbe: async (command) => ({
+          stdout: command === "lsof" ? "proc 4242 me   23u  IPv4 0x1      0t0  TCP 127.0.0.1:8871 (LISTEN)" : `4242 ${commandLine}`,
+          failed: false,
+        }),
+      },
+    );
+    expect(conflict?.owner.pid ?? null).toBe(isBrain ? 4242 : null);
   });
 });
 
