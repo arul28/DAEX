@@ -52,13 +52,14 @@ async function newComputerCan(env: CloudEnv, { templateVersion, channel }: NewCo
     // Every start brings a Mac to at least this version, which moves with each release. A Mac below it says nothing.
     const minVersion = (await readSetting(env, `mac_min_version_${channel}`))?.trim();
     if (!minVersion) return null;
-    if (need.since && adeVersionAtLeast(minVersion, need.since.version)) return true;
+    const knownFrom = (version: string) => need.since != null && adeVersionAtLeast(version, need.since.version);
+    if (knownFrom(minVersion)) return true;
     const { results } = await env.DB.prepare(`
       select distinct ade_version, ade_features from cloud_computers
       where template_version = ? and channel = ? and ade_version is not null and ade_features is not null
     `).bind(templateVersion, channel).all<{ ade_version: string; ade_features: string }>();
     const current = results.filter((mac) => adeVersionAtLeast(mac.ade_version, minVersion));
-    return current.length ? current.some((mac) => namesFeature(mac.ade_features, need.feature)) : null;
+    return current.length ? current.some((mac) => knownFrom(mac.ade_version) || namesFeature(mac.ade_features, need.feature)) : null;
   }
   const build = parseAdeTemplateBuild(templateVersion);
   if (build == null) return null;
