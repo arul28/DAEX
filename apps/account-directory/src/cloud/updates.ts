@@ -475,6 +475,21 @@ export function automaticUpdateTarget(
   return target;
 }
 
+/**
+ * Whether the wake of a computer that already went back once, and gave no report there either, tries its channel's
+ * allowed image instead of going back again: only an image newer than the one that failed.
+ */
+export function triesNewerImage(
+  computer: Parameters<typeof automaticUpdateTarget>[0] & Pick<ComputerRow, "update_error">,
+  targets: CloudUpdateTargets,
+  now: number,
+): boolean {
+  if (computer.update_error !== ROLLBACK_FAILED) return false;
+  const build = templateBuild(automaticUpdateTarget(computer, targets, now));
+  const failed = templateBuild(computer.update_failed_template);
+  return build != null && failed != null && build > failed;
+}
+
 export function isBehindAutomatic(
   computer: Pick<ComputerRow, "channel" | "template_version" | "update_failed_template" | "update_state" | "update_started_at" | "provider">,
   targets: CloudUpdateTargets,

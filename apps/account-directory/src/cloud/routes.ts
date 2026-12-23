@@ -220,6 +220,7 @@ import {
   recordBootReport,
   rollbackFailedRestingUpdate,
   startCloudUpdate,
+  triesNewerImage,
   updateCheckOf,
   withUpdateFacts,
 } from "./updates";
@@ -1210,9 +1211,12 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
+    const targets = await readUpdateTargets(env);
+    await followAccountTrack(env, computer, now, { targets });
     // Stranded on a failed update image whose computer went to rest before rolling back:
     // roll it back to its compatible `previous_template` instead of booting the dead image again.
-    if (needsFailedUpdateRollbackOnWake(computer)) {
+    // When that gave no report either, a newer channel image is tried below instead.
+    if (needsFailedUpdateRollbackOnWake(computer) && !triesNewerImage(computer, targets, now)) {
       const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
       if (rolled.outcome === "already_in_flight") {
         const seen = await provider.getInstance(computer.instance_id).catch(() => null);
@@ -1243,8 +1247,6 @@ async function wakeOrUpdateComputer(
       // `blocked_db_compat`, `cooldown`, or transient `rollback_failed`: fall through to check
       // whether a newer channel image can rescue it, or fall back to a normal wake.
     }
-    const targets = await readUpdateTargets(env);
-    await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) {
       let started: { status: string; templateVersion: string } | null = null;

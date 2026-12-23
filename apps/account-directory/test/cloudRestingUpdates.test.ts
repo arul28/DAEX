@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handCopyJoinCommand } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import type { CloudProvider } from "../src/cloud/provider";
+import { prWakeComputer } from "../src/cloud/routes";
 import { statusChangeStatements, withBotLinks, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import {
   automaticUpdateTarget,
@@ -64,7 +65,7 @@ beforeEach(async () => {
     await run("insert into cloud_settings (key, value, updated_at) values (?, 'ade@70', ?)", key, NOW);
   }
 });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("a wake update whose computer went to rest", () => {
   it("is put off with no failure and tried again on the next wake", async () => {
@@ -279,6 +280,53 @@ describe("a wake update whose computer went to rest", () => {
     expect(recovered).toMatchObject({ template_version: "ade@60", update_failed_template: "ade@70", update_started_at: null });
     expect(needsFailedUpdateRollbackOnWake(recovered)).toBe(false);
     expect(automaticUpdateTarget(recovered, await readUpdateTargets(env), NOW + 30 * MINUTE)).toBeNull();
+  });
+
+  it("goes back once, gives each newer image one try, and ends usable on the version before", async () => {
+    await run(`insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
+      values ('user_1', 'free', 100000, ?, ?, ?, ?)`, NOW - 60 * MINUTE, NOW + 30 * 24 * 60 * MINUTE, NOW, NOW);
+    let starts = 0;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/update")) updates.push(JSON.parse(String(init?.body)).template);
+      if (String(url).endsWith("/start")) starts += 1;
+      return Response.json({ status: "running" });
+    });
+    const realWake = async (now: number) => {
+      expect(await prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), now)).toBe("woken");
+    };
+    /** A wake whose computer runs for 11 minutes, says nothing and goes to rest. */
+    const silentWake = async (now: number) => {
+      await realWake(now);
+      await setStatus("running", now + MINUTE, "seen_by_tick");
+      await setStatus("sleeping", now + 12 * MINUTE, "seen_by_tick");
+      await tick(now + 21 * MINUTE);
+    };
+    const channelImage = (image: string) => run("update cloud_settings set value = ?", image);
+    await silentWake(NOW);
+    // It goes back first, whatever the channel has by now.
+    await channelImage("ade@71");
+    await silentWake(NOW + 60 * MINUTE);
+    // The channel was moved to an image older than the one that failed: going back is still the only way.
+    await channelImage("ade@65");
+    await silentWake(NOW + 120 * MINUTE);
+    expect(updates).toEqual(["ade@70", "ade@60", "ade@60"]);
+
+    await channelImage("ade@71");
+    const newer = NOW + 180 * MINUTE;
+    await realWake(newer);
+    expect(updates.slice(3)).toEqual(["ade@71"]);
+    expect(await computer()).toMatchObject({ template_version: "ade@71", previous_template: "ade@60", update_state: "updating" });
+    // It stays awake and silent, on the newer image and then on the one before.
+    await tick(newer + 21 * MINUTE);
+    await tick(newer + 42 * MINUTE);
+    await setStatus("sleeping", newer + 43 * MINUTE, "user");
+    expect(updates.slice(3)).toEqual(["ade@71", "ade@60"]);
+
+    starts = 0;
+    await realWake(newer + 60 * MINUTE);
+    expect([updates.length, starts]).toEqual([5, 1]);
+    await recordBootReport(env, await computer(), "1.2.3", newer + 62 * MINUTE, { health: { dbHealthy: true } });
+    expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60", update_failed_template: "ade@71", update_started_at: null });
   });
 
   it("blocks rollback-on-wake when persistent disk db_compat_level exceeds previous_db_compat_level and suppresses stale resting alerts", async () => {
