@@ -535,7 +535,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async reportComputerUse(id): Promise<void> {
-      await request("POST", instancePath(id, "use"), { body: {} });
+      await request("POST", instancePath(id, "use"), { body: { busy: true } });
     },
 
     async resizeInstance(id, resources, options): Promise<string> {

@@ -5,7 +5,7 @@ import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
-import { MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
+import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { clientPrefixHash, spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { runJob } from "../src/cloud/jobs";
 import type { CloudProvider } from "../src/cloud/provider";
@@ -41,6 +41,7 @@ async function setup(mac = false) {
   const realFetch = globalThis.fetch;
   const starts: Record<string, unknown>[] = [];
   const githubReads: string[] = [];
+  const provider = { busy: false };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.hostname === "127.0.0.1") return realFetch(input, init);
@@ -54,6 +55,7 @@ async function setup(mac = false) {
       return Response.json({ session: { id: "ses_" + starts.length, label: body.label, state: "starting" } }, { status: 201 });
     }
     if (init?.method === "POST" && url.pathname === "/v1/instances") {
+      if (provider.busy) return Response.json({ error: { code: "rate_limited", message: "Too many requests." } }, { status: 429 });
       const body = JSON.parse(String(init.body));
       starts.push(body);
       return Response.json({ ...body, id: "linux" + starts.length, status: "running" }, { status: 201 });
@@ -76,7 +78,7 @@ async function setup(mac = false) {
   const launch = (origin: string, checkoutMode = "new-lane") => send("POST", "/cloud/launches", {
     launchId: crypto.randomUUID(), kind: "lane", os: mac ? "mac" : "linux", checkoutMode, project: { origin }, lane: { name: "Work" },
   });
-  return { DB, env, exec, rows, project, starts, githubReads, send, launch, token };
+  return { DB, env, exec, rows, project, starts, provider, githubReads, send, launch, token };
 }
 
 it("keeps an in-flight primary checkout exclusive across hosted publication and a subsequent GitHub rename", async () => {
@@ -246,6 +248,30 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
   expect(starts).toHaveLength(0);
 });
 
+it("a Mac that signed in outlives a chat that never started, and only a person's use ends its free wait", async () => {
+  const { env, exec, rows, project, launch, send } = await setup(true);
+  const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
+  const now = Date.now();
+  expect((await send("PUT", `/cloud/launches/${launchId}/stages`, { state: "joined" })).status).toBe(200);
+
+  exec("update cloud_launches set state = 'waiting_for_sign_in', sign_in_free_at = ? where launch_id = ?", now - 60_000, launchId);
+  exec("update cloud_computers set free_wake_started_at = ?, awake_since = ? where instance_id = ?", now - 60_000, now + 600_000, instanceId);
+  const freeWaitEnded = async (report: object) => {
+    expect((await send("POST", `/cloud/instances/${instanceId}/use`, report)).status).toBe(200);
+    return rows("select sign_in_used_at from cloud_launches")[0]!.sign_in_used_at != null;
+  };
+  expect(await freeWaitEnded({ busy: true })).toBe(false);
+  exec("update cloud_launches set updated_at = 0");
+  // Its last reports never came. A provider with no methods: a delete would throw.
+  expect(await failUnjoinedLaunches(env, { provider: {} as CloudProvider })).toBe(1);
+  await failUnjoinedLaunches(env, { provider: {} as CloudProvider });
+  expect(await (await send("GET", "/cloud/launches/" + launchId)).json()).toMatchObject({ state: "failed", computerInUse: true });
+  expect(rows("select deleted_at, mac_delete_after_save_at from cloud_computers")).toEqual([{ deleted_at: null, mac_delete_after_save_at: null }]);
+
+  // An older DAEX on the Mac, or a person's work: as before.
+  expect(await freeWaitEnded({})).toBe(true);
+});
+
 it("counts registration and manual runs once and rechecks soft limits on the unattended launch", async () => {
   const { exec, rows, send, starts, project } = await unverifiedProject();
   const hookId = "nightly-hook";
@@ -271,6 +297,56 @@ it("counts registration and manual runs once and rechecks soft limits on the una
   expect((await send("POST", "/cloud/automations", rule)).status).toBe(429);
   expect((await run()).status).toBe(429);
   expect(starts).toHaveLength(0);
+});
+
+it.each([
+  { why: "out_of_hours", was: "failed", refuse: "update cloud_accounts set used_milli = included_milli" },
+  { why: "not_found", was: "failed", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
+  { why: "not_found", was: "making", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
+  { why: "rate_limited", was: "failed", refuse: null },
+])("a refused Retry leaves a failed launch and the messages that wait in it ($was, $why)", async ({ why, was, refuse }) => {
+  const { exec, rows, project, provider, starts, launch, send } = await setup();
+  const { launchId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
+  // It failed, or its start died half way, and there is no computer. The person wrote on meanwhile.
+  exec("update cloud_launches set state = ?, instance_id = null where launch_id = ?", was, launchId);
+  exec("delete from cloud_computers where request_id = ?", launchId);
+  exec(`insert into cloud_launch_messages (launch_id, message_id, user_id, seq, text, state, created_at, updated_at)
+    values (?, 'm2', ?, 2, 'And this', 'queued', 1, 1)`, launchId, owner);
+  if (refuse) exec(refuse);
+  // No row to change: the computers' provider says no.
+  else provider.busy = true;
+  const refused = await send("POST", "/cloud/launches", {
+    launchId, kind: "lane", sizeId: "medium", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
+  });
+  const { error } = await refused.json() as { error: { code: string; message: string } };
+  expect(error.code).toBe(why);
+  expect(rows("select l.state, l.error, m.text, m.state as message from cloud_launches l join cloud_launch_messages m using (launch_id) where l.launch_id = ?", launchId))
+    .toEqual([{ state: "failed", error: error.message, text: "And this", message: "queued" }]);
+  expect(starts).toHaveLength(1);
+});
+
+it("a Retry of a main-folder launch says that the folder is busy when another launch has it now", async () => {
+  const { exec, rows, project, launch, send } = await setup();
+  const { launchId } = await (await launch(project.origin, "primary")).json() as CloudLaunchRecord;
+  exec("update cloud_launches set state = 'failed', error = 'It failed.' where launch_id = ?", launchId);
+  expect((await launch(project.origin, "primary")).status).toBe(201);
+  const retried = await send("POST", "/cloud/launches", {
+    launchId, kind: "lane", os: "linux", checkoutMode: "primary", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
+  });
+  expect(await retried.json()).toMatchObject({ error: { code: "primary_busy" } });
+  expect(rows("select state, error from cloud_launches where launch_id = ?", launchId)).toEqual([{ state: "failed", error: "It failed." }]);
+});
+
+it.each(["failed", "retrying"])("makes no computer for a launch that another Retry left %s a moment before", async (state) => {
+  const { exec, rows, project, starts, launch } = await setup();
+  // The other Retry lands between this start's claim and its reservation: refused, or taking the launch for its own start.
+  exec(`create trigger other_retry after insert on cloud_launches begin
+    update cloud_launches set state = '${state}', error = 'Refused.' where launch_id = new.launch_id; end`);
+  const answer = await launch(project.origin);
+  expect(await answer.json()).toMatchObject({ error: { code: "launch_closed", message: "Refused." } });
+  expect(starts).toHaveLength(0);
+  expect(rows("select instance_id from cloud_computers")).toEqual([]);
+  expect(rows("select state, error from cloud_launches")).toEqual([{ state, error: "Refused." }]);
 });
 
 it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {

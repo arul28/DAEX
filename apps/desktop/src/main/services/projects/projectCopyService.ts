@@ -15,6 +15,8 @@ import { absoluteFolder, getDefaultFolder, setDefaultFolder } from "./defaultPro
 import { isInsideTempFolder, pathKey } from "../shared/pathCompare";
 import { accountProjectOriginUrl, type AccountProjectView } from "../../../shared/accountProject";
 import { parseCodeHostRemote, canonicalCloneUrl } from "../../../shared/codeHost";
+import { isDaexCredentialRefusal } from "../../../shared/codedError";
+import { expectedErrorKind } from "../../../shared/expectedError";
 import type { CloneProjectInput, CloneProjectResult } from "../../../shared/types";
 import { isDaexCloneUrl, type CopyPlan, type CopyRequest, type CopyStatus, type EnsureCopyRequest } from "../../../shared/projectCopyPlan";
 import type { ProductAnalyticsSurface, ProjectCopyOutcome } from "../../../shared/types/productAnalytics";
@@ -312,8 +314,9 @@ export function createProjectCopyService(deps: {
     })().catch((error) => {
       job.error = error;
       if (job.state.stage !== "cancelled") {
-        logger?.warn("project_copy.failed", { placement: plan.placement });
-        update("failed", { reason: "Couldn't copy the project. Check access, disk space and the destination." });
+        const refused = isDaexCredentialRefusal(error);
+        logger?.warn("project_copy.failed", { placement: plan.placement, kind: refused ? "credential_refused" : expectedErrorKind(error) ?? "other" });
+        update("failed", { reason: refused ? error.message : "Couldn't copy the project. Check access, disk space and the destination." });
         captureCopyOutcome("failed", Date.now() - startedAt);
       }
     }).finally(() => {

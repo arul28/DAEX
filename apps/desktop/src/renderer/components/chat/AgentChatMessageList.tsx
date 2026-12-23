@@ -2224,6 +2224,9 @@ function oneLineCommand(command: string): string {
   return oneLineRedacted(command, RUNNING_COMMAND_LABEL_MAX);
 }
 
+/** The tools an agent asks the person a question with, by their bare name. */
+const ASK_TOOLS = new Set(["askuserquestion", "askuserquestions", "askuser", "requestuserinput", "askquestion", "question"]);
+
 /**
  * Name what a "Calling tool" / "Running command" wait is actually waiting on:
  * the newest entry still running in the turn. A bare "Calling tool · 2m 47s"
@@ -2238,6 +2241,7 @@ function runningToolLabel(entries: readonly ChatWorkLogEntry[]): string | null {
     if (computerUseSummaryForEntry(entry)) return null;
     if (entry.entryKind === "command" && entry.command?.trim()) return `Running ${oneLineCommand(entry.command)}`;
     if (entry.entryKind !== "tool" || !entry.toolName) continue;
+    if (ASK_TOOLS.has(entry.toolName.split(/__|\./).at(-1)!.toLowerCase().replace(/[^a-z]/g, ""))) return "Waiting for your answer";
     const args = readRecord(entry.args) ?? {};
     const meta = getToolMeta(entry.toolName);
     const command = typeof args.command === "string" ? args.command : null;

@@ -361,13 +361,15 @@ enum WorkAgentCardLabels {
   static let endedOnRestart = "This request ended when \(Brand.name) restarted"
 }
 
-struct WorkPendingQuestionOption: Hashable {
+struct WorkPendingQuestionOption: Hashable, Identifiable {
   let label: String
   let value: String
   let description: String?
   var recommended: Bool = false
   var preview: String? = nil
   var previewFormat: String? = nil
+
+  var id: String { value }
 }
 
 struct WorkPendingQuestion: Identifiable, Hashable {
@@ -380,6 +382,8 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var impact: String? = nil
   var multiSelect: Bool = false
   var isSecret: Bool = false
+  /// The agent's own example of an answer.
+  var placeholder: String? = nil
 
   var id: String { questionId }
 }

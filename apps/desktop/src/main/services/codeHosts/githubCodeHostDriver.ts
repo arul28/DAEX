@@ -1,5 +1,5 @@
 import type { CodeHostRef } from "../../../shared/codeHost";
-import type { CodeHostGitCredential, CodeHostTransportDriver } from "./codeHostRegistry";
+import type { CodeHostCredentialAnswer, CodeHostTransportDriver } from "./codeHostRegistry";
 
 export type GithubDriverTokenReader = (context?: { owner?: string | null }) => Promise<string | null | undefined>;
 
@@ -20,16 +20,18 @@ export function createGithubCodeHostDriver(
         return false;
       }
     },
-    async getGitCredential(ref: CodeHostRef): Promise<CodeHostGitCredential | null> {
+    async getGitCredential(ref: CodeHostRef): Promise<CodeHostCredentialAnswer> {
       const reader = readToken();
-      if (!reader) return null;
+      if (!reader) return { credential: null };
       const token = (await reader({ owner: ref.owner }).catch(() => null))?.trim() ?? "";
-      if (!token) return null;
+      if (!token) return { credential: null };
       return {
-        username: "x-access-token",
-        password: token,
-        httpConfigScope: "https://github.com/",
-        expiresAtMs: null,
+        credential: {
+          username: "x-access-token",
+          password: token,
+          httpConfigScope: "https://github.com/",
+          expiresAtMs: null,
+        },
       };
     },
   };

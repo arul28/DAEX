@@ -417,6 +417,13 @@ function withTokenEnv(opts: GitRunOptions, token: string): GitRunOptions {
   return { ...opts, env: { ...(opts.env ?? {}), ...githubExtraHeaderGitEnv(token) } };
 }
 
+/** Git says only that it could not sign in; DAEX knows why it had no credential to give. */
+function withRefusalReason(result: GitRunResult, refusal: { message: string } | undefined): GitRunResult {
+  const output = resultOutput(result);
+  if (!refusal || result.exitCode === 0 || !(isGitAuthFailure(output) || isGitAccessDenied(output))) return result;
+  return { ...result, stderr: `${result.stderr.trimEnd()}\n${refusal.message}\n` };
+}
+
 /**
  * Runs a git command that talks to the remote. Git's own credential goes
  * first, so a machine that signs in on its own is never changed. On a sign-in
@@ -444,8 +451,10 @@ export async function runGitWithGithubAuthFallback(
   const resolvedHost = targetRemote.url ? codeHostRegistry.resolveForUrl(targetRemote.url) : null;
   if (resolvedHost && resolvedHost.driver.kind === "daex") {
     const scope = direction === "push" ? "write" : "read";
-    const credential = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
-    if (!credential) return await runGit(args, runOpts);
+    const answer = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
+    const { credential } = answer;
+    // The repository's own helper may still sign in (a terminal's DAEX command).
+    if (!credential) return withRefusalReason(await runGit(args, runOpts), answer.refusal);
     const withDaexEnv = (base: GitRunOptions, cred: typeof credential): GitRunOptions => ({
       ...base,
       env: { ...(base.env ?? {}), ...codeHostCredentialGitEnv(cred) },
@@ -454,9 +463,10 @@ export async function runGitWithGithubAuthFallback(
     if (firstAttempt.exitCode !== 0 && !firstAttempt.timedOut && !firstAttempt.cancelled && isGitAuthFailure(resultOutput(firstAttempt))) {
       if (resolvedHost.ref.stableId) getDefaultDaexGitTokenClient()?.forgetToken(resolvedHost.ref.stableId, credential.password);
       resolvedHost.driver.invalidateCredential?.(resolvedHost.ref, scope);
-      const refreshed = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
-      if (refreshed && refreshed.password !== credential.password) {
-        return await runGit(args, withDaexEnv(runOpts, refreshed));
+      const again = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
+      if (!again.credential) return withRefusalReason(firstAttempt, again.refusal);
+      if (again.credential.password !== credential.password) {
+        return await runGit(args, withDaexEnv(runOpts, again.credential));
       }
     }
     return firstAttempt;

@@ -36971,7 +36971,9 @@ async function runServe(
   /**
    * A phone's command or terminal typing over the sync channel: the same rule
    * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard.
+   * typing, counted only within the keep-awake's guard. A live screen a person
+   * drives is told to the server too, which waits for it in a launch's sign-in
+   * wait: nothing else reports it. A chat or a terminal is in the activity report.
    */
   const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
     if (use === "terminal_input") {
@@ -36982,10 +36984,12 @@ async function runServe(
     if (!cloudKeepAwakeModule) return;
     const dot = use.action.indexOf(".");
     if (dot <= 0) return;
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(use.action.slice(0, dot), use.action.slice(dot + 1), use.args);
+    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
+    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
     if (kind === "work") {
       noteRemoteInteraction();
       if (cloudKeepAwake) void cloudKeepAwake.noteUse();
+      if (cloudKeepAwakeModule.isStillWatchingCall(domain, action)) void cloudRest?.noteRemoteWork();
     } else if (kind === "typing") {
       noteRemoteInteraction();
       if (cloudKeepAwake) cloudKeepAwake.noteTyping();

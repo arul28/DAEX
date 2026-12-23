@@ -36,6 +36,10 @@ Local-only folders have no cloud clone source.
   and 25 GB on Max.
   Retained copies count until deleted. Files are limited to 32 MiB and
   `gitProxy.ts` caps each push at 64 MiB.
+- A creation goes on when the app stops listening, and a retry with the same
+  request id waits a few seconds for it, so it gets the same project.
+- A project with `initialSeed` starts with one empty commit, `FIRST_COMMIT`
+  (`artifacts/contract.ts`): the same bytes and id wherever it is made.
 - Automatic saves can include uncommitted work under
   `refs/daex/save/<laneId>/<machineKey>`. The save service skips files
   of 31 MiB or more and suspected secrets. A failed push can leave a
@@ -47,6 +51,12 @@ Local-only folders have no cloud clone source.
   `cleanup.ts` runs hourly for expired copies and defers a published copy
   if the GitHub check returns 404. Account erasure revokes access and
   deletes repositories without a grace period.
+- A computer gets a Git token (`git-token`) only once it is on the account.
+  A new cloud computer copies its project beside its own registration, so
+  the first copy asks again for up to a minute (`cloudBootLaunch.ts`). No
+  other Git command waits. A refusal keeps its reason: a copy without a
+  token stops before Git runs and says why, and a push or fetch adds the
+  reason to Git's own output (`gitTransportAuth.ts`).
 
 ## Source file map
 
@@ -2526,6 +2536,14 @@ and cloud automations send it with no computer. Routes:
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
+- **A Mac counts as used from its first report** (it is signed in then), in that
+  report's own write: its screen and apps go past its brain, so nothing could
+  say later that nobody used it. No sweep and no Retry deletes it. One that
+  nobody needs stops by itself (no credits) and goes with the idle cleanup. A
+  Mac that never signed in is deleted, as before.
+- A Mac's brain also sends `/use` every few minutes while it is busy, so NoMac
+  does not stop it. That says `busy`, and is no use of the computer: a sign-in
+  wait stays free until a chat, a terminal or a person at its live screen.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see
   [Continue a chat whose computer is gone](#continue-a-chat-whose-computer-is-gone-fork-continue).
