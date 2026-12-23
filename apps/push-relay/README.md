@@ -271,7 +271,7 @@ Cloudflare has no hard billing cap, so the Worker keeps its own. Change these
 
 | Var | Default | Limit |
 |---|---|---|
-| `DAILY_REQUEST_BUDGET` | `1500000` | Requests per UTC day. Over it, every request gets `429` until midnight UTC. An isolate reserves the budget in blocks of 50 with one D1 upsert. A month at the cap costs about $17. |
+| `DAILY_REQUEST_BUDGET` | `1500000` | Requests per UTC day. Over it, every request gets `429` until midnight UTC. An isolate reserves the budget in blocks of 50 with one D1 upsert. A whole month at the cap costs about $70: requests, CPU and D1 rows written. |
 | `IP_RATE_LIMIT_PER_MIN` | `120` | Requests per client IP per 60 s, per isolate, in memory. |
 | `CLAIM_RATE_LIMIT_PER_MIN` | `10` | Requests per IP to `/claim`, in D1 (`rate_counters`). |
 

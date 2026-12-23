@@ -29,7 +29,7 @@
   // `npm run deploy` refuses to ship without it (verify:auth-preflight).
   //
   // Spend + abuse controls. Change these without a code change; redeploy to apply.
-  // DAILY_REQUEST_BUDGET is the hard daily request ceiling (the ~$20-a-month
+  // DAILY_REQUEST_BUDGET is the hard daily request ceiling (the ~$70-a-month
   // backstop — see DEFAULT_DAILY_REQUEST_BUDGET in spendGuards.ts for the math).
   "vars": {
     // Public Sentry DSN of the ade-workers project. Not a secret (it only lets
