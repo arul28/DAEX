@@ -563,6 +563,12 @@ struct WorkPromptCardsFixture: View {
 
   /// What each agent really sends: Claude a page, a sketch or code for a
   /// choice, Codex a line of text.
+  private static let markdown = [
+    "## New table\n\nA `saved_searches` table, one row a search.\n\n- Follows people to every device\n- Can be shared later\n  - with a team\n  - by link\n\n| Part   | Size  |\n| ------ | ----- |\n| Work   | 1 day |\n| Risk   | Low   |\n\n```sql\ncreate table saved_searches (\n  id uuid primary key,\n  query text not null\n);\n```",
+    "## User settings\n\nAdds one field to the settings we already sync.\n\n1. No migration\n2. Gets slow past **about 200** searches\n\n> Good for a first version.",
+    "| Part     | What changes |\n| :------- | :----------- |\n| API      | 4 new routes |\n| Database | Its own      |\n| Deploy   | A new job    |\n\n**About a week**, and one more thing to keep running.",
+  ]
+
   private var agentCards: [WorkPendingQuestionModel]? {
     func ask(_ id: String, _ source: String, blocking: Bool = true, _ questions: [WorkPendingQuestion]) -> WorkPendingQuestionModel {
       WorkPendingQuestionModel(id: "fixture-\(set)-\(id)", questions: questions, source: source, blocking: blocking, dismissible: !blocking)
@@ -583,6 +589,19 @@ struct WorkPromptCardsFixture: View {
       ]), question("r", "Invoices", "Which page should the invoice list copy, so moving between the two still feels like one place?", [
         option("The history table", "Rows with a status.", preview: Self.mockups[2]),
         option("The stacked cards", "One card for each month.", preview: Self.mockups[0]),
+      ])])]
+    case "agent-markdown":
+      let store = "How should the app keep its saved searches?"
+      return [ask("a", "claude", [question("q", "Storage", store, [
+        option("New table (Recommended)", "One small table in the database the project already has.", preview: Self.markdown[0]),
+        option("User settings", "A list inside the settings everyone already has.", preview: Self.markdown[1]),
+        option("Search service", "Its own small service with an API other apps can call.", preview: Self.markdown[2]),
+        option("In the browser", "Fast, works offline, and stays on one device.", preview: Self.code[0]),
+        option("A file in the project", "People can read it, edit it and check it in.", preview: Self.sketches[0]),
+        option("Don’t save them", "Keep only the last ten in memory."),
+      ])]), ask("b", "codex", [question("q", "Storage", store, [
+        option("New table (Recommended)", "One small table in the database the project already has.", preview: Self.markdown[0]),
+        option("Search service", "Its own small service with an API other apps can call.", preview: Self.markdown[2]),
       ])])]
     case "agent-sketch":
       return [ask("a", "claude", [question("q", "Layout", layout, [

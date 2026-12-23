@@ -104,7 +104,28 @@ struct WorkQuestionAnswers: View {
         }
         ForEach(numbered.filter { !$0.element.isPictured }, id: \.offset) { answer($0.element, .tile) }
       }
+    case .list:
+      VStack(spacing: 7) {
+        ForEach(numbered, id: \.offset) { _, option in
+          answer(option, .line)
+            .overlay(alignment: dynamicTypeSize.isAccessibilitySize ? .bottomTrailing : .trailing) {
+              if option.isPictured {
+                WorkViewButton(label: WorkOptionFace(option).label, colors: viewColors(option)) { onLookCloser(option) }
+                  .padding(WorkQuestionAnswer.linePadding)
+              }
+            }
+        }
+      }
     }
+  }
+
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.colorScheme) private var scheme
+
+  private func viewColors(_ option: WorkPendingQuestionOption) -> (fill: Color, label: Color) {
+    picks.contains(option.value)
+      ? (accent.label.opacity(0.18), accent.label)
+      : (accent.fill.opacity(scheme == .dark ? 0.32 : 0.22), ADEColor.textPrimary)
   }
 
   private var numbered: [EnumeratedSequence<[WorkPendingQuestionOption]>.Element] { Array(options.enumerated()) }
@@ -115,6 +136,37 @@ struct WorkQuestionAnswers: View {
       pickedBy: !option.recommended ? nil : asker.map { "\($0)’s pick" } ?? "Recommended",
       accent: accent, onTap: { onTap(option) }
     )
+    // "View" lies on top of the answer, so VoiceOver has it as the answer's action too.
+    .accessibilityActions { if option.isPictured { Button("View") { onLookCloser(option) } } }
+  }
+}
+
+/// "View": opens the choice's picture up close.
+private struct WorkViewButton: View {
+  let label: String
+  let colors: (fill: Color, label: Color)
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) { WorkViewMark(colors: colors).contentShape(Rectangle().inset(by: -7)) }
+      .buttonStyle(.plain)
+      .accessibilityLabel("View \(label)")
+  }
+}
+
+private struct WorkViewMark: View {
+  let colors: (fill: Color, label: Color)
+
+  var body: some View {
+    HStack(spacing: 5) {
+      Image(systemName: "eye").font(.caption.weight(.bold))
+      Text("View").font(.footnote.weight(.semibold)).lineLimit(1)
+    }
+    .foregroundStyle(colors.label)
+    .padding(.horizontal, 10)
+    .frame(minHeight: 32)
+    .background(colors.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .fixedSize()
   }
 }
 
@@ -150,19 +202,9 @@ private struct WorkPicturedAnswers<Answer: View>: View {
         ForEach(Array(options.enumerated()), id: \.offset) { index, option in
           answer(option, width, pictureHeight) { heights[index] = $0 }
             .overlay(alignment: .top) {
-              Button { onLookCloser(option) } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                  .font(.system(size: 11, weight: .bold))
-                  .foregroundStyle(.white)
-                  .frame(width: 28, height: 28)
-                  .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                  .padding(6)
-                  .frame(width: 44, height: 44, alignment: .bottomTrailing)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .accessibilityLabel("Look closer at \(WorkOptionFace(option).label)")
-              .frame(width: width - 10, height: pictureHeight + 5, alignment: .bottomTrailing)
+              WorkViewButton(label: WorkOptionFace(option).label, colors: (.black.opacity(0.74), .white)) { onLookCloser(option) }
+                .padding(6)
+                .frame(width: width - 10, height: pictureHeight + 5, alignment: .bottomTrailing)
             }
         }
       }
@@ -184,10 +226,13 @@ private struct WorkQuestionAnswer: View {
   enum Kind {
     case tile
     case bubble
+    /// Folded: a line in a list, with room kept for its "View" button.
+    case line
     case picture(width: CGFloat, height: CGFloat, onHeight: (CGFloat) -> Void)
   }
 
   static let pictureCap: CGFloat = 126
+  static let linePadding: CGFloat = 9
 
   let option: WorkPendingQuestionOption
   let kind: Kind
@@ -198,6 +243,7 @@ private struct WorkQuestionAnswer: View {
   let onTap: () -> Void
 
   @Environment(\.colorScheme) private var scheme
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private var face: WorkOptionFace { WorkOptionFace(option) }
   private var ink: Color { isPicked ? accent.label : ADEColor.textPrimary }
@@ -246,6 +292,20 @@ private struct WorkQuestionAnswer: View {
       }
       .padding(12)
       .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+    case .line:
+      let row = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 8)) : AnyLayout(HStackLayout(spacing: 9))
+      row {
+        HStack(spacing: 11) {
+          mark
+          WorkOptionGlyph(face: face, size: 28, edge: swatchEdge)
+          words
+          Spacer(minLength: 0)
+        }
+        if option.isPictured { WorkViewMark(colors: (.clear, .clear)).hidden() }
+      }
+      .padding(Self.linePadding)
+      .padding(.leading, 3)
+      .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
     case .picture(let width, let height, let onHeight):
       VStack(alignment: .leading, spacing: 8) {
         if let picture = WorkOptionPicture(option) {
@@ -292,8 +352,15 @@ private struct WorkQuestionAnswer: View {
         .font(.footnote)
         .foregroundStyle(quietInk)
         .multilineTextAlignment(.leading)
+        // Folded, the whole of it is beside its picture.
+        .lineLimit(isFolded ? 2 : nil)
         .fixedSize(horizontal: false, vertical: true)
     }
+  }
+
+  private var isFolded: Bool {
+    if case .line = kind { return option.isPictured }
+    return false
   }
 
   private var label: some View {

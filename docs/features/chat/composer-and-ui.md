@@ -1064,13 +1064,19 @@ what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
 `WorkQuestionOptions.swift`, which bundles the same `toolLogos.json`). The
 `value` sent back is never changed.
 
-- **Layout** (`answerLayout`): a choice with a `preview` is its picture with its
-  words under it; a choice with a description is a tile; short words alone are
-  reply bubbles, on one row with the field.
+- **Layout** (`answerLayout`): up to three choices with a `preview` are pictures
+  side by side, with their words under them. Past that (past two in a narrow
+  desktop card) the choices fold into a list, a line each with a **View**
+  button, and one picture shows at a time: beside the list on a wide desktop
+  card, which keeps its size as you look around, else up close. A choice with a
+  description is a tile; short words alone are reply bubbles, on one row with
+  the field.
 - **Picture** (`readOptionPicture`): HTML (named by `previewFormat`, or sniffed,
   since Claude names none) is a still page, scaled to its place; a fenced block
   is code in its colors; box lines and `+--` are a sketch with its columns kept;
-  the rest is Markdown. A button opens it up close.
+  the rest is Markdown (most agents send that), told from a sketch by its
+  headings, lists and tables. **View** opens it up close, where its words can be
+  read out and, on desktop, selected.
 - **A page is inert:** no script, no network (a policy ahead of the agent's own
   markup), no link to follow. Desktop: a sandboxed frame without
   `allow-scripts`. iPhone: a web view with page scripts off that refuses every

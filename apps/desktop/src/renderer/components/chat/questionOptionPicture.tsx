@@ -12,9 +12,10 @@ import { HighlightedCode } from "./CodeHighlighter";
  */
 export function OptionPictureView({ option, large = false }: { option: PendingInputOption; large?: boolean }) {
   const picture = useMemo(() => readOptionPicture(option.preview ?? "", option.previewFormat), [option.preview, option.previewFormat]);
+  // Small, or a page: looked at, never used. Up close, words can be read out, selected and followed.
+  const still = !large || picture.kind === "html" ? { "aria-hidden": !large, inert: "" } : {};
   return (
-    // Looked at, never used: nothing in it takes a press or the focus.
-    <div className="ade-qp" data-kind={picture.kind} data-large={large || undefined} aria-hidden {...{ inert: "" }}>
+    <div className="ade-qp" data-kind={picture.kind} data-large={large || undefined} {...still}>
       <PictureBody picture={picture} />
     </div>
   );

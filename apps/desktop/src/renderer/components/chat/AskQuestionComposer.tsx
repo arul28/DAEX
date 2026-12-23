@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowsOutSimple, CaretDown, CaretLeft, CaretRight, CaretUp, Check, Paperclip, Robot } from "@phosphor-icons/react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { ArrowsOutSimple, CaretDown, CaretLeft, CaretRight, CaretUp, Check, Eye, Paperclip, Robot } from "@phosphor-icons/react";
 import { waitingOnYouDescription, type PendingInputOption, type PendingInputQuestion, type PendingInputRequest } from "../../../shared/types";
 import {
   answerState,
@@ -59,7 +59,8 @@ import { isImeComposing } from "../../lib/imeComposition";
  *    which made the virtualizer re-measure and reconcile scroll — so the row
  *    walked out from under the cursor and the click landed on its neighbour.
  *    Nothing here is driven by `:hover`. A choice's picture is on the choice
- *    from the start; looking closer is a dialog, so it moves nothing here.
+ *    from the start, or in one place beside a folded list whose size it never
+ *    changes; looking closer is a dialog. None of them moves a row.
  *
  * 3. **Only the option list scrolls.** Header, note row, and footer are pinned
  *    outside the scroll region, so Decline / Next / Send are reachable at any
@@ -80,6 +81,10 @@ import { isImeComposing } from "../../lib/imeComposition";
 const OPTIONS_HEIGHT_FRACTION = 0.55;
 const OPTIONS_MIN_HEIGHT = 260;
 const OPTIONS_MAX_HEIGHT = 520;
+/** A folded list is one line a choice: about seven show, and the rest scroll. */
+const LIST_MAX_HEIGHT = 380;
+/** Below this, three pictures no longer fit side by side (`askQuestionCard.css` draws the line in the same place). */
+const NARROW_CARD = 660;
 
 /** "Questions from Claude", "Claude needs your input", "Waiting on your answers.": the card already says it. */
 function saysOnlyThatItAsks(text: string): boolean {
@@ -129,6 +134,20 @@ function useOptionsMaxHeight(anchor: HTMLElement | null): number {
   ));
 }
 
+function useIsNarrow(card: HTMLElement | null): boolean {
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    if (!card) return;
+    const read = () => setNarrow(card.clientWidth > 0 && card.clientWidth < NARROW_CARD);
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(read);
+    observer.observe(card);
+    return () => observer.disconnect();
+  }, [card]);
+  return narrow;
+}
+
 /** One answer: its picture when it has one, the real thing it names, its words, and the key that picks it. */
 function AnswerOption({
   index,
@@ -138,8 +157,10 @@ function AnswerOption({
   disabled,
   asker,
   questionId,
+  folded,
+  viewed,
   onToggle,
-  onLookCloser,
+  onView,
 }: {
   index: number;
   option: PendingInputOption;
@@ -149,29 +170,37 @@ function AnswerOption({
   /** Whose pick a recommended answer is. */
   asker: string | null;
   questionId: string;
+  /** One line in a list: "View" shows its picture. */
+  folded: boolean;
+  /** Its picture is the one beside the list. */
+  viewed: boolean;
   onToggle: () => void;
-  onLookCloser: () => void;
+  onView: () => void;
 }) {
   const face = useMemo(() => optionFace(option), [option]);
   const glyph = useOptionGlyph(face);
   const pictured = Boolean(option.preview?.trim());
+  const view = pictured ? (
+    <button
+      type="button"
+      className="ade-pq-see"
+      aria-label={`View ${face.label}`}
+      data-testid={`ask-question-picture-${questionId}-${option.value}`}
+      onClick={onView}
+    >
+      <Eye size={13} weight={viewed ? "fill" : "bold"} aria-hidden />
+      View
+    </button>
+  ) : null;
   return (
-    <div data-ask-question-option-row="" className="ade-pq-option" data-checked={checked || undefined} data-pictured={pictured || undefined}>
-      {pictured ? (
-        <span className="ade-pq-picture">
-          <OptionPictureView option={option} />
-          <button
-            type="button"
-            className="ade-pq-closer"
-            title="Look closer"
-            aria-label={`Look closer at ${face.label}`}
-            data-testid={`ask-question-picture-${questionId}-${option.value}`}
-            onClick={onLookCloser}
-          >
-            <ArrowsOutSimple size={13} weight="bold" aria-hidden />
-          </button>
-        </span>
-      ) : null}
+    <div
+      data-ask-question-option-row=""
+      className="ade-pq-option"
+      data-checked={checked || undefined}
+      data-pictured={pictured || undefined}
+      data-viewed={viewed || undefined}
+    >
+      {pictured && !folded ? <span className="ade-pq-picture"><OptionPictureView option={option} />{view}</span> : null}
       <button
         type="button"
         role={multi ? "checkbox" : "radio"}
@@ -192,7 +221,33 @@ function AnswerOption({
           <span className="ade-pq-key" aria-hidden>{checked ? <Check size={13} weight="bold" /> : index < 9 ? index + 1 : null}</span>
         </span>
       </button>
+      {folded ? view : null}
     </div>
+  );
+}
+
+/** Beside a folded list: the one choice being looked at, in a place that keeps its size. */
+function ViewedOption({ option, paneRef, onLookCloser }: {
+  option: PendingInputOption;
+  paneRef: Ref<HTMLElement>;
+  onLookCloser: () => void;
+}) {
+  const label = optionFace(option).label;
+  return (
+    <section ref={paneRef} className="ade-pq-view" aria-label={`Preview of ${label}`} data-testid="ask-question-view">
+      <header>
+        <div>
+          <b>{label}</b>
+          {option.description ? <p>{option.description}</p> : null}
+        </div>
+        <button type="button" className="ade-pc-icon" title="Look closer" aria-label={`Look closer at ${label}`} data-testid="ask-question-view-larger" onClick={onLookCloser}>
+          <ArrowsOutSimple size={13} weight="bold" aria-hidden />
+        </button>
+      </header>
+      <div key={option.value} className="ade-pq-view-body">
+        <OptionPictureView option={option} large />
+      </div>
+    </section>
   );
 }
 
@@ -283,10 +338,13 @@ export function AskQuestionComposer({
   const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
   const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
   const [closerValue, setCloserValue] = useState<string | null>(null);
+  const [viewedValue, setViewedValue] = useState<string | null>(null);
+  const viewRef = useRef<HTMLElement | null>(null);
   const [folded, setFolded] = useState(false);
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
 
   const optionsMaxHeight = useOptionsMaxHeight(rootNode);
+  const narrow = useIsNarrow(rootNode);
 
   const safePage = Math.min(Math.max(page, 0), Math.max(questions.length - 1, 0));
   const question = questions[safePage];
@@ -363,6 +421,7 @@ export function AskQuestionComposer({
      yanking the card away mid-thought is the behaviour being deleted. */
   const toggle = useCallback((value: string) => {
     if (!question) return;
+    setViewedValue(value);
     setPicks((prev) => {
       const current = ownQuestionValue(prev, question.id) ?? [];
       if (question.multiSelect) {
@@ -401,6 +460,7 @@ export function AskQuestionComposer({
     const target = Math.min(Math.max(index, 0), Math.max(questions.length - 1, 0));
     if (target === safePage) return;
     setCloserValue(null);
+    setViewedValue(null);
     if (question && richAnswerActive) {
       setNotes((prev) => ({ ...prev, [question.id]: answerValue ?? "" }));
     }
@@ -519,10 +579,10 @@ export function AskQuestionComposer({
     // sends two `chat.respondToInput` for one itemId (Codex answers the second
     // with "That request is no longer active"; OpenCode throws).
     if (event.key === "Enter" && !event.shiftKey && !inField) {
-      // A focused button keeps its own Enter: "Not now" must never send. On an
-      // answer, or on the tab already open, Enter moves on.
-      const button = target?.closest("button");
-      if (button && !button.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
+      // A focused button or link keeps its own Enter: "Not now" must never send.
+      // On an answer, or on the tab already open, Enter moves on.
+      const control = target?.closest("button, a, summary");
+      if (control && !control.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
       event.preventDefault();
       if (canAdvance) advance();
     }
@@ -592,15 +652,21 @@ export function AskQuestionComposer({
 
   const placeholder = notePlaceholder({ hasOptions: options.length > 0, picks, example: question.placeholder });
   const header = ownHeader(question);
-  const layout = answerLayout(options);
+  const layout = answerLayout(options, narrow);
+  const pictured = options.filter((option) => option.preview?.trim());
+  const viewed = layout !== "list" ? null
+    : pictured.find((option) => option.value === viewedValue)
+      ?? pictured.find((option) => picks.includes(option.value))
+      ?? pictured.find((option) => option.recommended)
+      ?? pictured[0]!;
   // Short replies share a line with the text field: a yes or no is one row, not a form.
   const answersInFoot = layout === "bubbles";
 
-  const answers = options.length > 0 ? (
+  const list = options.length > 0 ? (
     <div
       data-testid={`ask-question-options-viewport-${question.id}`}
       className="ade-pq-viewport"
-      style={{ maxHeight: optionsMaxHeight }}
+      style={{ maxHeight: layout === "list" ? Math.min(optionsMaxHeight, LIST_MAX_HEIGHT) : optionsMaxHeight }}
     >
       {/* Only this region scrolls. The answer field and the buttons stay pinned below it. */}
       <div
@@ -622,8 +688,14 @@ export function AskQuestionComposer({
             multi={question.multiSelect === true}
             checked={picks.includes(option.value)}
             disabled={responding}
+            folded={layout === "list"}
+            viewed={!narrow && option === viewed}
             onToggle={() => toggle(option.value)}
-            onLookCloser={() => setCloserValue(option.value)}
+            onView={() => {
+              setViewedValue(option.value);
+              // Beside the list where the card is wide enough to draw it there, else up close.
+              if (!viewRef.current?.offsetParent) setCloserValue(option.value);
+            }}
           />
         ))}
       </div>
@@ -643,6 +715,12 @@ export function AskQuestionComposer({
       ) : null}
     </div>
   ) : null;
+  const answers = viewed ? (
+    <div className="ade-pq-split">
+      {list}
+      <ViewedOption option={viewed} paneRef={viewRef} onLookCloser={() => setCloserValue(viewed.value)} />
+    </div>
+  ) : list;
 
   return (
     <>

@@ -28,18 +28,41 @@ enum WorkOptionPicture: Equatable {
       self = ["", "text", "txt", "plain", "ascii", "plaintext"].contains(language) ? .drawing(body) : .code(body, language: language)
       return
     }
-    self = Self.looksDrawn(text, lines) ? .drawing(text) : .markdown(text)
+    self = Self.looksDrawn(lines) ? .drawing(text) : .markdown(text)
   }
 
-  /// Text that is a drawing only while its columns line up.
-  private static func looksDrawn(_ text: String, _ lines: [Substring]) -> Bool {
-    text.contains("+--")
-      || text.contains { workWireframeGlyphs.contains($0) }
-      || lines.filter { workLineHasAlignedColumnGap($0) || $0.prefixMatch(of: /\s{2,}\S/) != nil }.count >= 2
+  /// Text whose columns only line up as written. Markdown that indents its own
+  /// lists, or pads a table, is not. Desktop twin: `looksDrawn`.
+  private static func looksDrawn(_ lines: [Substring]) -> Bool {
+    var fence: Substring?
+    var words: [Substring] = []
+    for line in lines {
+      if let open = fence {
+        if line.hasPrefix(open) { fence = nil }
+      } else if line.hasPrefix("```") || line.hasPrefix("~~~") {
+        fence = line.prefix(3)
+      } else {
+        words.append(line)
+      }
+    }
+    if words.contains(where: { $0.prefixMatch(of: /\s*\+--/) != nil || $0.contains { workWireframeGlyphs.contains($0) } }) { return true }
+    if words.count != lines.count || isMarkdown(words) { return false }
+    return words.filter { workLineHasAlignedColumnGap($0) || $0.prefixMatch(of: /\s{2,}\S/) != nil }.count >= 2
+  }
+
+  /// A heading, a quote, the rule under a table's head, bold words, or two
+  /// top-level list items. One "#" may be a comment, unless a blank line
+  /// follows; lines that also start with "+" are a diff.
+  private static func isMarkdown(_ lines: [Substring]) -> Bool {
+    for (index, line) in lines.enumerated() {
+      if line.prefixMatch(of: /#{2,6} \S|> \S|\s*\|?\s*:?-{3,}:?\s*\|/) != nil || line.firstMatch(of: /\*\*[^\s*][^*]*\*\*/) != nil { return true }
+      if line.hasPrefix("# "), index + 1 < lines.count, lines[index + 1].allSatisfy(\.isWhitespace) { return true }
+    }
+    return lines.filter { $0.prefixMatch(of: /\s?(?:[-*]|\d+[.)]) +\S/) != nil }.count >= 2 && !lines.contains { $0.hasPrefix("+") }
   }
 }
 
-/// Looked at, never used: nothing in it takes a tap.
+/// Drawn small on an answer, where nothing in it takes a tap; read up close.
 struct WorkOptionPictureView: View {
   let picture: WorkOptionPicture
   let width: CGFloat
@@ -62,21 +85,35 @@ struct WorkOptionPictureView: View {
       } else {
         drawn
           .frame(width: width, height: height, alignment: startsAtLeft ? .topLeading : .top)
+          .mask(alignment: .top) { fade }
           .background(ADEColor.pageBackground)
           .clipShape(paper)
       }
     }
     .overlay(paper.strokeBorder(ADEColor.textPrimary.opacity(0.12), lineWidth: 1))
     .allowsHitTesting(cap == nil)
-    .accessibilityHidden(true)
+    .accessibilityHidden(cap != nil)
   }
 
   fileprivate static let corner: CGFloat = 10
 
+  /// What is cut fades out, so it reads as more below.
+  @ViewBuilder
+  private var fade: some View {
+    if let cap {
+      LinearGradient(stops: [.init(color: .black, location: 1 - 38 / cap), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+        .frame(height: cap)
+    } else {
+      Rectangle()
+    }
+  }
+
   /// Code too wide for its place loses the ends of its lines, never the starts.
   private var startsAtLeft: Bool {
-    if case .code = picture { return true }
-    return false
+    switch picture {
+    case .code, .markdown: true
+    case .html, .drawing: false
+    }
   }
 
   @ViewBuilder
@@ -94,12 +131,15 @@ struct WorkOptionPictureView: View {
       mono(Text(colored(code, language, size: size)), size: size, spacing: 2.5)
         .frame(maxWidth: .infinity, alignment: .leading)
     case .markdown(let text):
+      // On an answer it is a page seen from further away, laid out wider and drawn smaller.
+      let scale: CGFloat = cap == nil ? 1 : 0.7
       WorkMarkdownRenderer(markdown: text)
-        .dynamicTypeSize(cap == nil ? .large : .xSmall)
-        .padding(10)
-        .frame(width: width, alignment: .leading)
+        .dynamicTypeSize(cap == nil ? .large : .small)
+        .padding(cap == nil ? 10 : 14)
+        .frame(width: width / scale, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self, of: \.size.height) { onHeight($0) }
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { onHeight($0 * scale) }
+        .scaleEffect(scale, anchor: .topLeading)
     }
   }
 
@@ -311,9 +351,7 @@ struct WorkQuestionPictureSheet: View {
           .buttonStyle(.plain)
           .accessibilityLabel("Close")
         }
-        WorkPillWrapLayout(spacing: 8, lineSpacing: 8, wrapsBeforeCutting: true) {
-          ForEach(question.options.filter(\.isPictured), id: \.value) { tab($0) }
-        }
+        tabs
         if let picture = WorkOptionPicture(shown) {
           GeometryReader { space in
             WorkOptionPictureView(picture: picture, width: space.size.width, height: height, onHeight: { height = $0 })
@@ -352,6 +390,22 @@ struct WorkQuestionPictureSheet: View {
 
   @State private var content: CGFloat = 480
   @State private var height: CGFloat = 240
+
+  /// On one line that scrolls, so many of them leave the room to the picture.
+  private var tabs: some View {
+    ScrollViewReader { row in
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 8) {
+          ForEach(question.options.filter(\.isPictured), id: \.value) { tab($0).id($0.value) }
+        }
+      }
+      .contentMargins(.horizontal, 16, for: .scrollContent)
+      .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+      .padding(.horizontal, -16)
+      .onAppear { row.scrollTo(shown.value, anchor: .center) }
+      .onChange(of: shown.value) { withAnimation(.smooth(duration: 0.25)) { row.scrollTo(shown.value, anchor: .center) } }
+    }
+  }
 
   private func tab(_ option: WorkPendingQuestionOption) -> some View {
     let isShown = option.value == shown.value

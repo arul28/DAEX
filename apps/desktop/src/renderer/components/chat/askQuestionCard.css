@@ -52,8 +52,7 @@
 .ade-pq-option-main:focus-visible::after { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
 .ade-pq-option[data-checked] .ade-pq-option-main:focus-visible::after { outline-color: var(--pc-accent-ink); }
 .ade-pq-tabs > button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
-.ade-pq-more:focus-visible,
-.ade-pq-folded:focus-visible { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
+:is(.ade-pq-more, .ade-pq-folded, .ade-pq-see):focus-visible { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
 
 .ade-pq-words { position: relative; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .ade-pq-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; padding-right: 25px; }
@@ -93,24 +92,26 @@
 
 /* Choices with a line about them, side by side where they fit, and no hole at the end of a row. */
 @container (min-width: 520px) {
-  .ade-pq-options:is([data-layout="tiles"], [data-layout="pictures"]):is([data-count="2"], [data-count="4"], [data-count="5"], [data-count="6"], [data-count="many"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ade-pq-options[data-layout="tiles"]:is([data-count="2"], [data-count="4"], [data-count="5"], [data-count="6"], [data-count="many"]),
+  .ade-pq-options[data-layout="pictures"][data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ade-pq-options[data-layout="tiles"][data-count="5"] > :last-child { grid-column: 1 / -1; }
 }
 @container (min-width: 660px) {
-  .ade-pq-options:is([data-layout="tiles"], [data-layout="pictures"]):is([data-count="3"], [data-count="6"], [data-count="many"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ade-pq-options[data-layout="tiles"]:is([data-count="3"], [data-count="6"], [data-count="many"]),
+  .ade-pq-options[data-layout="pictures"][data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ade-pq-options[data-layout="tiles"][data-count="5"] { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .ade-pq-options[data-layout="tiles"][data-count="5"] > * { grid-column: span 2; }
   .ade-pq-options[data-layout="tiles"][data-count="5"] > :nth-child(n + 4) { grid-column: span 3; }
 }
 @container (min-width: 1000px) {
-  .ade-pq-options:is([data-layout="tiles"], [data-layout="pictures"])[data-count="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .ade-pq-options[data-layout="tiles"][data-count="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 /* A tile's words sit close when it is narrow, so three of them still read. */
 @container (min-width: 660px) and (max-width: 900px) {
   .ade-pq-options[data-layout="tiles"][data-count="3"] .ade-pq-option-main { padding-left: 11px; }
 }
 
-/* Choices with a picture: the picture, then its words. One row of pictures shares one height. */
+/* Two or three choices with a picture: the picture, then its words. One row of pictures shares one height. */
 [data-layout="pictures"] > .ade-pq-option { display: grid; grid-template-columns: minmax(112px, 38%) minmax(0, 1fr); }
 [data-layout="pictures"] > .ade-pq-option:not([data-pictured]) { grid-template-columns: minmax(0, 1fr); }
 [data-layout="pictures"] > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { align-items: center; }
@@ -118,28 +119,62 @@
 @container (max-width: 659px) {
   [data-layout="pictures"] > .ade-pq-option:has(.ade-qp:not([data-kind="html"])) { grid-template-columns: minmax(0, 1fr); }
   [data-layout="pictures"] > .ade-pq-option:has(.ade-qp:not([data-kind="html"])) > .ade-pq-picture { margin: 5px 5px 0; }
-  .ade-pq .ade-qp:not([data-kind="html"]) { --qp-cap: 118px; }
+  .ade-pq [data-layout="pictures"] .ade-qp:not([data-kind="html"]) { --qp-cap: 118px; }
 }
 .ade-pq-picture { position: relative; display: grid; min-width: 0; margin: 5px 0 5px 5px; }
 @container (min-width: 520px) {
-  [data-layout="pictures"]:not([data-count="1"], [data-count="3"]) > .ade-pq-option { grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 2; row-gap: 0; }
-  [data-layout="pictures"]:not([data-count="1"], [data-count="3"]) > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { grid-row: span 2; }
-  [data-layout="pictures"]:not([data-count="1"], [data-count="3"]) .ade-pq-picture { margin: 5px 5px 0; }
+  [data-layout="pictures"]:not([data-count="1"]) > .ade-pq-option { grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 2; row-gap: 0; }
+  [data-layout="pictures"]:not([data-count="1"]) > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { grid-row: span 2; }
+  [data-layout="pictures"]:not([data-count="1"]) .ade-pq-picture { margin: 5px 5px 0; }
 }
+
+/* "View": its picture up close, or beside a folded list. */
+.ade-pq-see { position: relative; z-index: 1; display: inline-flex; align-items: center; align-self: center; flex: none; gap: 5px; height: 28px; margin-right: 9px; padding: 0 10px 0 9px; border: 0; border-radius: 9px; background: color-mix(in srgb, var(--pc-accent) 32%, var(--color-card)); color: var(--pc-ink); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 120ms ease; }
+.ade-pq-see:hover { background: color-mix(in srgb, var(--pc-accent) 46%, var(--color-card)); }
+.ade-pq-option[data-checked] .ade-pq-see { background: color-mix(in srgb, var(--pc-accent-ink) 18%, var(--pc-accent)); color: var(--pc-accent-ink); }
+.ade-pq-option[data-checked] .ade-pq-see:hover { background: color-mix(in srgb, var(--pc-accent-ink) 30%, var(--pc-accent)); }
+.ade-pq-option[data-checked] .ade-pq-see:focus-visible { outline-color: var(--pc-accent-ink); }
+.ade-pq-picture > .ade-pq-see,
+.ade-pq-option[data-checked] .ade-pq-picture > .ade-pq-see { position: absolute; right: 6px; bottom: 6px; height: 25px; margin: 0; padding: 0 9px 0 8px; border-radius: 8px; background: rgba(22, 22, 28, 0.78); color: #fff; }
+.ade-pq-picture > .ade-pq-see:hover { background: rgb(22, 22, 28); }
+.ade-pq-picture > .ade-pq-see:focus-visible { outline: 2px solid #fff; outline-offset: -3px; }
+
+/* ── More choices with a picture than fit side by side: a line each, and one picture at a time ── */
+.ade-pq-split { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.ade-pq-options[data-layout="list"] { flex: 1 1 auto; gap: 6px; }
+[data-layout="list"] > .ade-pq-option { align-items: center; }
+[data-layout="list"] .ade-pq-option-main { align-items: center; align-self: stretch; padding: 7px 9px 8px 13px; }
+[data-layout="list"] .ade-pq-words { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 10px; }
+[data-layout="list"] .ade-pq-label { padding-right: 0; }
+[data-layout="list"] .ade-pq-about { grid-column: 1; margin-top: 0; }
+/* The whole line is beside the list, or up close. */
+[data-layout="list"] > [data-pictured] .ade-pq-about { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+[data-layout="list"] .ade-pq-key { position: static; grid-column: 2; grid-row: 1 / span 2; }
+.ade-pq-view { display: none; }
 @container (min-width: 660px) {
-  [data-layout="pictures"][data-count="3"] > .ade-pq-option { grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 2; row-gap: 0; }
-  [data-layout="pictures"][data-count="3"] > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { grid-row: span 2; }
-  [data-layout="pictures"][data-count="3"] .ade-pq-picture { margin: 5px 5px 0; }
+  .ade-pq-split { grid-template-columns: minmax(0, 6fr) minmax(0, 7fr); gap: 8px; }
+  [data-layout="list"] > [data-pictured] .ade-pq-about { -webkit-line-clamp: 1; }
+  .ade-pq-view { display: flex; flex-direction: column; min-width: 0; min-height: 268px; overflow: hidden; border-radius: 12px; background: var(--pq-tile); box-shadow: inset 0 0 0 1px var(--pq-line); }
+  .ade-pq-option[data-viewed]:not([data-checked]) { background: var(--pq-tile-hover); }
+  .ade-pq-option[data-viewed] .ade-pq-see { background: var(--pq-tint-text); color: var(--color-card); }
+  .ade-pq-option[data-viewed][data-checked] .ade-pq-see { background: var(--pc-accent-ink); color: var(--pc-accent); }
 }
-.ade-pq-closer { position: absolute; right: 6px; bottom: 6px; z-index: 1; display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 8px; background: rgba(22, 22, 28, 0.66); color: #fff; cursor: zoom-in; opacity: 0.86; transition: opacity 120ms ease, background 120ms ease; }
-.ade-pq-closer:hover { background: rgba(22, 22, 28, 0.92); opacity: 1; }
-.ade-pq-closer:focus-visible { outline: 2px solid #fff; outline-offset: -3px; opacity: 1; }
+.ade-pq-view > header { display: flex; align-items: flex-start; flex: none; gap: 8px; padding: 8px 6px 8px 12px; }
+.ade-pq-view > header > div { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.ade-pq-view > header b { font-weight: 600; }
+.ade-pq-view > header p { margin: 0; color: var(--pq-about); }
+.ade-pq-view > header > button { margin-top: -3px; }
+/* It scrolls, and never makes the card taller. */
+.ade-pq-view-body { flex: 1 1 0; min-height: 0; margin: 0 6px 6px; overflow-y: auto; overscroll-behavior: contain; border-radius: 8px; }
+.ade-pq-view-body > .ade-qp[data-large] { --qp-font: 12.5px; min-height: 100%; border-radius: 8px; box-shadow: none; }
+.ade-pq-view-body > .ade-qp .ade-qp-markdown { font-size: 13px; }
 
 .ade-pq-more { display: flex; align-items: center; flex: none; gap: 6px; height: 28px; padding: 0 11px; border: 0; background: transparent; color: var(--pc-dim); font: inherit; font-size: 12px; cursor: pointer; }
 .ade-pq-more:hover { color: var(--pc-ink); }
 
 /* ── A choice's picture (`questionOptionPicture.tsx`), here and in the closer look ── */
 .ade-qp { --qp-cap: 180px; --qp-cap-n: 180; position: relative; display: grid; min-width: 0; overflow: hidden; container-type: inline-size; border-radius: 8px; background: var(--color-bg, var(--color-card)); color: var(--color-fg); box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-fg) 12%, transparent); user-select: none; pointer-events: none; }
+[data-theme="light"] .ade-qp { background: var(--color-card); }
 .ade-qp-page {
   --qp-fit: tan(atan2(100cqi, var(--qp-w, 480) * 1px));
   /* As wide as its place, and up to a fifth smaller when that shows all of a tall one. */
@@ -163,8 +198,12 @@
 .ade-qp[data-kind="code"]:not([data-large]) > * > div { padding: 9px 11px; }
 .ade-qp-markdown { max-height: var(--qp-cap); padding: 9px 11px; overflow: hidden; font-size: 12px; line-height: 1.45; }
 .ade-qp-markdown :is(p, ul, ol, pre) { margin: 0 0 6px; }
+/* What is cut fades out, so it reads as more below. */
+.ade-qp:not([data-large]) > :is(.ade-qp-drawing, .ade-qp-markdown),
+.ade-qp[data-kind="code"]:not([data-large]) > * { mask-image: linear-gradient(#000 calc(var(--qp-cap) - 44px), transparent var(--qp-cap)); }
 .ade-qp-markdown img { display: block; width: 100%; max-height: var(--qp-cap); object-fit: cover; border-radius: 6px; }
 
+.ade-qp[data-large]:not([data-kind="html"]) { user-select: text; pointer-events: auto; }
 .ade-qp[data-large] { --qp-cap: none; --qp-cap-n: 1e6; --qp-font: 14px; border-radius: 12px; }
 .ade-qp[data-large] .ade-qp-page { --qp-max: 1.7; min-height: var(--qp-tall); }
 .ade-qp[data-large] .ade-qp-markdown { font-size: 14px; }
@@ -180,6 +219,7 @@
 /* ── The answer in your own words, and the buttons, on one row ── */
 .ade-pq-foot { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
 .ade-pq-viewport + .ade-pq-foot,
+.ade-pq-split + .ade-pq-foot,
 [data-testid="ask-question-error"] + .ade-pq-foot { margin-top: 9px; }
 .ade-pq-foot > .ade-pq-viewport { flex: 0 1 auto; max-width: 100%; }
 /* The field and the buttons keep one line; beside short replies, or under them. */

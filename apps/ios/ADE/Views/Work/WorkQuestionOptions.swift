@@ -65,6 +65,8 @@ struct WorkOptionFace: Equatable {
 enum WorkAnswerLayout: Equatable {
   /// A choice has a picture: each is its picture, with its words under it.
   case pictures
+  /// More pictures than fit side by side: one line each, and "View" opens its picture.
+  case list
   /// A choice has a line about it.
   case tiles
   /// Short words only: replies, side by side.
@@ -73,7 +75,7 @@ enum WorkAnswerLayout: Equatable {
   case rows
 
   static func of(_ options: [WorkPendingQuestionOption]) -> WorkAnswerLayout {
-    if options.contains(where: \.isPictured) { return .pictures }
+    if options.contains(where: \.isPictured) { return options.count > 3 ? .list : .pictures }
     if options.contains(where: { !($0.description ?? "").isEmpty }) { return .tiles }
     return options.allSatisfy { WorkOptionFace($0).label.count <= 42 } ? .bubbles : .rows
   }

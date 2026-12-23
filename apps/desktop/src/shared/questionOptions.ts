@@ -81,15 +81,16 @@ export function providerNamedBy(label: string): string | null {
  * How the answers are laid out, by what they carry:
  *
  *   pictures  a choice has a picture: each is its picture, with its words under it
+ *   list      more pictures than fit side by side: one line each, and one picture at a time
  *   tiles     a choice has a line about it
  *   bubbles   short words only: replies, on one line with the text field
  *   rows      long words only
  */
-export type AnswerLayout = "pictures" | "tiles" | "bubbles" | "rows";
+export type AnswerLayout = "pictures" | "list" | "tiles" | "bubbles" | "rows";
 const BUBBLE_MAX_CHARS = 42;
 
-export function answerLayout(options: readonly PendingInputOption[]): AnswerLayout {
-  if (options.some((option) => option.preview?.trim())) return "pictures";
+export function answerLayout(options: readonly PendingInputOption[], narrow = false): AnswerLayout {
+  if (options.some((option) => option.preview?.trim())) return options.length > (narrow ? 2 : 3) ? "list" : "pictures";
   if (options.some((option) => option.description?.trim())) return "tiles";
   return options.every((option) => optionFace(option).label.length <= BUBBLE_MAX_CHARS) ? "bubbles" : "rows";
 }
@@ -107,11 +108,23 @@ export type OptionPicture =
   | { kind: "code"; code: string; language: string }
   | { kind: "markdown"; text: string };
 
-// Box lines, arrows and dots: text that is a drawing only while its columns line up.
-const DRAWING_CHARS = /[│┌┐└┘├┤┬┴┼─━┃┏┓┗┛┣┫┳┻╋╭╮╰╯║╔╗╚╝╠╣╦╩╬▸▹◂◃▪▫■□●○◦◆◇]|\+--/;
+const BOX_LINES = /[│┌┐└┘├┤┬┴┼─━┃┏┓┗┛┣┫┳┻╋╭╮╰╯║╔╗╚╝╠╣╦╩╬]|^\s*\+--/m;
+const DRAWING_MARKS = /[▸▹◂◃▪▫■□●○◦◆◇]/;
+const FENCED = /^(```|~~~)[\s\S]*?^\1.*$/gm;
+/** A heading, a quote, the rule under a table's head, or bold words. One "#" may be a comment, unless a blank line follows. */
+const MARKDOWN_BLOCK = /^#{2,6} \S|^# \S.*\n\s*\n|^> \S|^\s*\|?\s*:?-{3,}:?\s*\||\*\*[^\s*][^*\n]*\*\*/m;
 
+/** Two top-level list items. Lines that also start with "+" are a diff. */
+function isMarkdownList(text: string): boolean {
+  return (text.match(/^ ?(?:[-*]|\d+[.)]) +\S/gm) ?? []).length >= 2 && !/^\+/m.test(text);
+}
+
+/** Text whose columns only line up as written. Markdown that indents its own lists is not. */
 function looksDrawn(text: string): boolean {
-  return DRAWING_CHARS.test(text) || text.split("\n").filter((line) => /^\s{2,}\S/.test(line)).length >= 2;
+  const words = text.replace(FENCED, "");
+  if (BOX_LINES.test(words)) return true;
+  if (words !== text || MARKDOWN_BLOCK.test(words) || isMarkdownList(words)) return false;
+  return DRAWING_MARKS.test(words) || words.split("\n").filter((line) => /^\s{2,}\S/.test(line)).length >= 2;
 }
 
 /** Claude sends its HTML with no format named beside it, and an older host calls it Markdown. */
