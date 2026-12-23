@@ -15,6 +15,14 @@ const MAC_EDIT_COMMANDS: Readonly<Record<string, string>> = {
   "Meta+Shift+z": "redo",
 };
 
+/** The wire's arrow names are the ones `sendInputEvent` takes; DevTools has its own. */
+const ARROW_KEYS: Readonly<Record<string, string>> = {
+  Up: "ArrowUp",
+  Down: "ArrowDown",
+  Left: "ArrowLeft",
+  Right: "ArrowRight",
+};
+
 /** The CDP `Input.dispatchKeyEvent` pair for one key press a viewer sent. Throws for a key it does not know. */
 export function surfaceKeyEvents(
   key: string,
@@ -23,7 +31,9 @@ export function surfaceKeyEvents(
 ): { down: Record<string, unknown>; up: Record<string, unknown> } {
   const held = SURFACE_INPUT_MODIFIERS.filter((modifier) => modifiers?.includes(modifier));
   // A letter with a modifier is a shortcut: its case is Shift's business.
-  const name = key === "Space" ? "space" : held.length && [...key].length === 1 ? key.toLowerCase() : key;
+  const name = key === "Space"
+    ? "space"
+    : held.length && [...key].length === 1 ? key.toLowerCase() : ARROW_KEYS[key] ?? key;
   const combo = [...held, name].join("+");
   const { down, up } = keyEventsForAgentInput(combo);
   const command = platform === "darwin" ? MAC_EDIT_COMMANDS[combo] : undefined;

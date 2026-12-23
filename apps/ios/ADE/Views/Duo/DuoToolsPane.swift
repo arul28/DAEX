@@ -93,6 +93,7 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
     case .simulator, .cloudIphone, .android: return true
     case .macDesktop: return isRemoteTarget || seed.macDesktopStream
     case .appControl: return isRemoteTarget || seed.appControlStream
+    case .browser: return seed.browserStream
     default: return false
     }
   }
@@ -122,6 +123,10 @@ struct DuoToolSeed: Equatable {
   var appControl: WorkToolsAppControlState?
   var appControlStream = false
   var macDesktopStream = false
+  /// The lane's tools, for the browser's tabs.
+  var laneState: WorkToolsLaneState?
+  /// The host serves live pictures of a browser tab.
+  var browserStream = false
   var androidStatus: AndroidDeviceStatus?
   var cloudIphoneStatus: CloudIphoneStatus?
 }

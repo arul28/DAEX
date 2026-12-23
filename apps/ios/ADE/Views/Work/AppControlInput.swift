@@ -86,6 +86,8 @@ final class AppControlInputController: ObservableObject {
 
   private weak var session: AppControlLiveSession?
   private weak var service: SyncService?
+  /// Set while live video shows the app: every act then travels on its socket.
+  private weak var live: LiveSurfaceModel?
   private var appSessionId: String?
   private typealias Action = (event: AppControlInputEvent, frame: AppControlFrameRef)
   private let queue = LiveInputQueue<Action>()
@@ -98,15 +100,36 @@ final class AppControlInputController: ObservableObject {
   private static let maxPasteBytes = 4 * 1024
 
   /// What the host takes beyond the original four kinds. Nil: an older host.
-  var capabilities: AppControlControlCapabilities? { session?.controlCapabilities }
+  var capabilities: AppControlControlCapabilities? {
+    live == nil ? session?.controlCapabilities : .live
+  }
+
+  /// Control travels on the live video's socket.
+  var isLive: Bool { live != nil }
 
   /// The app session control is tied to, for the viewer's own app commands.
-  var controlledAppSessionId: String? { active ? appSessionId : nil }
+  var controlledAppSessionId: String? {
+    guard active else { return nil }
+    return live == nil ? appSessionId : live?.appSessionId
+  }
+
+  /// `live` drives the app now: the host granted it.
+  func begin(live: LiveSurfaceModel) {
+    guard !active || self.live !== live else { return }
+    reset()
+    session = nil
+    service = nil
+    appSessionId = nil
+    self.live = live
+    active = true
+    notice = "Tap to click. Hold to right-click, hold and move to drag."
+  }
 
   func begin(session: AppControlLiveSession, using service: SyncService) {
     guard service.supportsAppControlInput, service.connectionState == .connected,
           session.phase == .live, let frame = session.shownFrame else { return }
     reset()
+    live = nil
     self.session = session
     self.service = service
     appSessionId = frame.sessionId
@@ -122,6 +145,9 @@ final class AppControlInputController: ObservableObject {
     active = false
     session = nil
     appSessionId = nil
+    let live = live
+    self.live = nil
+    live?.endControl()
     if let notice { self.notice = notice }
   }
 
@@ -130,46 +156,61 @@ final class AppControlInputController: ObservableObject {
     scrollCarry = .zero
   }
 
-  // MARK: The person's acts (points in the unturned picture, at `size`)
+  // MARK: The person's acts
 
-  func tap(at point: CGPoint, in size: CGSize) {
-    guard let target = viewportPoint(point, in: size) else { return }
+  /// One act of a finger on the picture.
+  func perform(_ act: LiveSurfaceAct) {
+    guard active else { return }
+    if let live {
+      live.perform(act)
+      return
+    }
+    switch act {
+    case .began: scrollCarry = .zero
+    case .tap(let point): tap(at: point)
+    case .doubleTap(let point): doubleTap(at: point)
+    case .secondaryTap(let point): secondaryTap(at: point)
+    case .scroll(let point, let travel): scroll(at: point, by: travel)
+    case .drag(let points): drag(along: points)
+    // Only a live press sends these.
+    case .dragBegan, .dragMoved, .dragEnded, .dragCancelled: break
+    }
+  }
+
+  private func tap(at point: CGPoint) {
+    guard let target = viewportPoint(point) else { return }
     ADEHaptics.light()
     send(.tap(target))
   }
 
   /// The second tap of a double tap. An older host gets a second plain click.
-  func doubleTap(at point: CGPoint, in size: CGSize) {
-    guard let target = viewportPoint(point, in: size) else { return }
+  private func doubleTap(at point: CGPoint) {
+    guard let target = viewportPoint(point) else { return }
     ADEHaptics.light()
     send(capabilities?.supports("doubleTap") == true ? .doubleTap(target) : .tap(target))
   }
 
-  /// True when it went out; false says the host cannot right-click.
-  @discardableResult
-  func secondaryTap(at point: CGPoint, in size: CGSize) -> Bool {
+  private func secondaryTap(at point: CGPoint) {
     guard capabilities?.supports("secondaryTap") == true else {
       notice = "Right-click needs a newer \(Brand.name) on the computer."
-      return false
+      return
     }
-    guard let target = viewportPoint(point, in: size) else { return false }
+    guard let target = viewportPoint(point) else { return }
     ADEHaptics.medium()
     send(.secondaryTap(target))
-    return true
   }
 
   var supportsDrag: Bool { capabilities?.supports("drag") == true }
 
   /// The finger's whole path, sent once it lifts, so a dropped connection can
-  /// never leave the app's mouse button held down. Points past the picture's
-  /// edge stay on it.
-  func drag(along points: [CGPoint], in size: CGSize) {
-    guard let capabilities, capabilities.supports("drag"), let viewport, points.count >= 2,
-          size.width > 0, size.height > 0 else { return }
-    let mapped = points.map { point -> CGPoint in
-      let x = min(max(point.x, 0), size.width - 0.5) / size.width * viewport.width
-      let y = min(max(point.y, 0), size.height - 0.5) / size.height * viewport.height
-      return CGPoint(x: min(x, viewport.width - 0.5), y: min(y, viewport.height - 0.5))
+  /// never leave the app's mouse button held down.
+  private func drag(along points: [CGPoint]) {
+    guard let capabilities, capabilities.supports("drag"), let viewport, points.count >= 2 else { return }
+    let mapped = points.map { point in
+      CGPoint(
+        x: min(max(point.x, 0) * viewport.width, viewport.width - 0.5),
+        y: min(max(point.y, 0) * viewport.height, viewport.height - 0.5)
+      )
     }
     let path = Self.thinned(mapped, to: max(2, capabilities.maxDragPoints))
     guard path.count >= 2 else { return }
@@ -178,10 +219,10 @@ final class AppControlInputController: ObservableObject {
   }
 
   /// The app's content follows the finger, the way the phone scrolls.
-  func scroll(at point: CGPoint, by delta: CGSize, in size: CGSize) {
-    guard let target = viewportPoint(point, in: size), let viewport else { return }
-    scrollCarry.width -= delta.width / size.width * viewport.width
-    scrollCarry.height -= delta.height / size.height * viewport.height
+  private func scroll(at point: CGPoint, by travel: CGSize) {
+    guard let target = viewportPoint(point), let viewport else { return }
+    scrollCarry.width -= travel.width * viewport.width
+    scrollCarry.height -= travel.height * viewport.height
     let dx = Self.bounded(Int(scrollCarry.width))
     let dy = Self.bounded(Int(scrollCarry.height))
     guard dx != 0 || dy != 0 else { return }
@@ -190,10 +231,12 @@ final class AppControlInputController: ObservableObject {
     send(.scroll(target, dx: dx, dy: dy))
   }
 
-  func gestureBegan() { scrollCarry = .zero }
-
   func type(_ text: String) {
-    guard !text.isEmpty else { return }
+    guard active, !text.isEmpty else { return }
+    if let live {
+      live.type(text)
+      return
+    }
     // Keep the host's byte limit even for paste from a hardware keyboard.
     var chunk = ""
     for character in text {
@@ -279,10 +322,9 @@ final class AppControlInputController: ObservableObject {
   }
 
   /// A point in the drawn picture to the app's viewport. Nil off the picture.
-  private func viewportPoint(_ point: CGPoint, in size: CGSize) -> CGPoint? {
-    guard let viewport, size.width > 0, size.height > 0,
-          point.x >= 0, point.y >= 0, point.x < size.width, point.y < size.height else { return nil }
-    return CGPoint(x: point.x / size.width * viewport.width, y: point.y / size.height * viewport.height)
+  private func viewportPoint(_ point: CGPoint) -> CGPoint? {
+    guard let viewport, point.x >= 0, point.y >= 0, point.x < 1, point.y < 1 else { return nil }
+    return CGPoint(x: point.x * viewport.width, y: point.y * viewport.height)
   }
 
   private static func bounded(_ value: Int) -> Int { min(max(value, -maxScroll), maxScroll) }
@@ -296,6 +338,10 @@ final class AppControlInputController: ObservableObject {
 
   private func send(_ event: AppControlInputEvent) {
     guard active else { return }
+    if let live {
+      if case .key(let key, let modifiers) = event { live.press(key, modifiers: modifiers) }
+      return
+    }
     guard let session, let service, service.connectionState == .connected,
           session.phase == .live, let frame = session.shownFrame else {
       end(notice: "Control ended. The picture stopped.")
@@ -368,8 +414,8 @@ final class AppControlInputController: ObservableObject {
 
 /// Touches on the stage to intents, with time handed in so the rules are pure.
 ///
-/// Watching: a tap (shows or hides the controls), a double tap (zoom), one
-/// finger pans a zoomed picture, two fingers pinch.
+/// Watching: a tap (opens or closes the menu), a double tap (zoom), one finger
+/// pans a zoomed picture, two fingers pinch, and a finger held still takes over.
 ///
 /// Controlling: a tap clicks at once and a quick second tap makes it a double
 /// click. One finger moving scrolls from where it landed. Held still it arms:
@@ -381,8 +427,11 @@ struct AppControlTouchInterpreter {
     case tap(CGPoint)
     case doubleTap(CGPoint)
     case secondaryTap(CGPoint)
+    /// Watching, a finger was held long enough to mean it.
+    case takeOver
     case holdArmed(CGPoint)
     case scroll(from: CGPoint, by: CGSize)
+    case scrollEnded(from: CGPoint)
     case dragMoved([CGPoint])
     case dragEnded([CGPoint])
     case dragCancelled
@@ -396,6 +445,8 @@ struct AppControlTouchInterpreter {
   static let slop: CGFloat = 8
   static let tapDuration: TimeInterval = 0.35
   static let holdDuration: TimeInterval = 0.45
+  /// The device viewers' `LiveStageTouch.holdToControl`.
+  static let takeOverDuration: TimeInterval = 0.6
   static let doubleTapGap: TimeInterval = 0.32
   static let doubleTapDistance: CGFloat = 30
 
@@ -444,11 +495,21 @@ struct AppControlTouchInterpreter {
 
   /// Called on a timer while one finger is down and still.
   mutating func holdTick(at time: TimeInterval) -> [Intent] {
-    guard controlling, kind == .undecided, touches.count == 1, maxFingers == 1,
-          travel <= Self.slop, time - startedAt >= Self.holdDuration else { return [] }
+    // The timer and the touch use two clocks a few milliseconds apart.
+    let needed = (controlling ? Self.holdDuration : Self.takeOverDuration) - 0.03
+    guard kind == .undecided, touches.count == 1, maxFingers == 1,
+          travel <= Self.slop, time - startedAt >= needed else { return [] }
+    guard controlling else {
+      kind = .finished
+      return [.takeOver]
+    }
     kind = .held
     return [.holdArmed(start)]
   }
+
+  /// The finger that just landed was for something else: its tap does nothing.
+  /// It may still scroll or pinch.
+  mutating func ignoresTap() { startedAt = -.infinity }
 
   mutating func moved(_ samples: [MacDesktopTouchSample], at time: TimeInterval) -> [Intent] {
     guard !touches.isEmpty else { return [] }
@@ -520,6 +581,7 @@ struct AppControlTouchInterpreter {
     case .undecided:
       guard maxFingers == 1 else { return [] }
       let duration = time - startedAt
+      guard duration.isFinite else { return [] }
       if controlling, duration >= Self.holdDuration { return [.secondaryTap(start)] }
       guard duration <= Self.tapDuration else { return [] }
       if let lastTap, time - lastTap.time <= Self.doubleTapGap,
@@ -539,7 +601,10 @@ struct AppControlTouchInterpreter {
       return [.panEnded]
     case .pinch:
       return [.pinchEnded]
-    case .scroll, .finished:
+    case .scroll:
+      lastTap = nil
+      return [.scrollEnded(from: start)]
+    case .finished:
       lastTap = nil
       return []
     }
@@ -617,6 +682,19 @@ struct AppControlStageMapping: Equatable {
       x: min(max(size.width / 2 + vector.x, 0), max(size.width - 0.5, 0)),
       y: min(max(size.height / 2 + vector.y, 0), max(size.height - 0.5, 0))
     )
+  }
+
+  /// A content point as fractions of the picture.
+  func fraction(_ content: CGPoint) -> CGPoint {
+    let size = contentSize
+    return CGPoint(x: content.x / max(size.width, 1), y: content.y / max(size.height, 1))
+  }
+
+  /// A finger's travel on the stage as fractions of the picture.
+  func fractionDelta(fromStage delta: CGSize) -> CGSize {
+    let travel = contentDelta(fromStage: delta)
+    let size = contentSize
+    return CGSize(width: travel.width / max(size.width, 1), height: travel.height / max(size.height, 1))
   }
 
   /// A finger's travel on the stage as travel on the content.

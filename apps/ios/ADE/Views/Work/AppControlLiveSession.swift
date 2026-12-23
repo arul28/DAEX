@@ -80,6 +80,9 @@ final class AppControlLiveSession: ObservableObject {
   let laneId: String
   let subscriptionId: String
   let viewerLabel: String?
+  /// False while live video shows the app: this subscription then only backs
+  /// the app's commands and its log, and never gets a frame.
+  let pictures: Bool
 
   @Published private(set) var phase: Phase = .idle
   @Published private(set) var image: UIImage?
@@ -105,10 +108,11 @@ final class AppControlLiveSession: ObservableObject {
   /// that was torn down while it waited.
   private var generation = 0
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?) {
+  init(laneId: String, subscriptionId: String, viewerLabel: String?, pictures: Bool = true) {
     self.laneId = laneId
     self.subscriptionId = subscriptionId
     self.viewerLabel = viewerLabel
+    self.pictures = pictures
   }
 
   /// The picture's shape. A desktop app window is usually wider than tall, so
@@ -135,7 +139,8 @@ final class AppControlLiveSession: ObservableObject {
       let reply = try await service.appControlStreamSubscribe(
         laneId: laneId,
         subscriptionId: subscriptionId,
-        viewerLabel: viewerLabel
+        viewerLabel: viewerLabel,
+        pictures: pictures
       )
       guard token == generation else {
         // Stopped while the subscribe was in flight. The unsubscribe sent then
@@ -219,12 +224,14 @@ final class AppControlLiveSession: ObservableObject {
 func mountAppControlLiveSession(
   laneId: String,
   subscriptionId: String,
+  pictures: Bool = true,
   using syncService: SyncService
 ) -> AppControlLiveSession {
   let session = AppControlLiveSession(
     laneId: laneId,
     subscriptionId: subscriptionId,
-    viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
+    viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
+    pictures: pictures
   )
   syncService.registerAppControlStream(
     subscriptionId: session.subscriptionId,
@@ -257,7 +264,7 @@ struct AppControlLivePicture: View {
           .scaledToFit()
           .opacity(live ? 1 : 0.55)
       } else {
-        AppControlWaitingLine(phase: session.phase, live: live, onDark: false)
+        AppControlWaitingLine(phase: session.phase, live: live)
       }
     }
     .frame(maxWidth: .infinity)
@@ -278,17 +285,16 @@ struct AppControlLivePicture: View {
 struct AppControlWaitingLine: View {
   let phase: AppControlLiveSession.Phase
   let live: Bool
-  let onDark: Bool
 
   var body: some View {
     VStack(spacing: 6) {
       switch phase {
       case .connecting:
-        ProgressView().tint(onDark ? .white : nil)
+        ProgressView()
         Text("Connecting to the computer…")
       case .waitingForFrame:
         if live {
-          ProgressView().tint(onDark ? .white : nil)
+          ProgressView()
           Text("Waiting for the app to draw…")
         } else {
           Image(systemName: "macwindow").foregroundStyle(ADEColor.textMuted)
@@ -305,7 +311,7 @@ struct AppControlWaitingLine: View {
       }
     }
     .font(.caption)
-    .foregroundStyle(onDark ? .white.opacity(0.85) : ADEColor.textSecondary)
+    .foregroundStyle(ADEColor.textSecondary)
     .multilineTextAlignment(.center)
     .padding(8)
   }
@@ -439,74 +445,15 @@ struct AppControlPreviewPicture: View {
 }
 #endif
 
-/// The status and reconnect action shown over the App Control stream.
-struct AppControlStageMessage: View {
-  let isPreview: Bool
-  let supported: Bool
-  let hasApp: Bool
-  let loaded: Bool
-  let connected: Bool
-  let subscribed: Bool
-  let mirror: AppControlSessionSnapshot
-  let isLive: Bool
-  let reconnect: () -> Void
-
-  @ViewBuilder
-  var body: some View {
-    if isPreview {
-      EmptyView()
-    } else if !supported {
-      stageText("Live App Control isn't available from this computer.")
-    } else if !hasApp {
-      if loaded {
-        stageText("No app is attached in this lane.")
-      } else {
-        ProgressView().tint(.white)
-      }
-    } else if !subscribed {
-      if !connected {
-        stageText("Waiting for the connection to your computer…")
-      } else {
-        ProgressView().tint(.white)
-      }
-    } else if !mirror.hasFrame || mirror.offersReconnect {
-      VStack(spacing: 12) {
-        AppControlWaitingLine(phase: mirror.phase, live: isLive, onDark: true)
-        if mirror.offersReconnect {
-          Button {
-            ADEHaptics.light()
-            reconnect()
-          } label: {
-            Text("Reconnect")
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 18)
-              .padding(.vertical, 9)
-              .background(Color.white.opacity(0.16), in: Capsule())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.vertical, 14)
-      .padding(.horizontal, 10)
-      .background(.black.opacity(mirror.hasFrame ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-  }
-
-  private func stageText(_ text: String) -> some View {
-    Text(text)
-      .font(.footnote)
-      .foregroundStyle(.white.opacity(0.85))
-      .multilineTextAlignment(.center)
-      .padding(.horizontal, 32)
-  }
-}
-
 extension AppControlLiveSession {
   /// One log read, on this phone's subscription and the app it shows.
-  func logReader(service: SyncService) -> @MainActor () async throws -> AppControlLogsResult {
+  /// `appSessionId` names the app when the picture comes as live video.
+  func logReader(
+    service: SyncService,
+    appSessionId: @escaping @MainActor () -> String?
+  ) -> @MainActor () async throws -> AppControlLogsResult {
     return { @MainActor [weak session = self] in
-      guard let session, let appSessionId = session.shownFrame?.sessionId else {
+      guard let session, let appSessionId = appSessionId() ?? session.shownFrame?.sessionId else {
         throw NSError(domain: "ADE", code: 6, userInfo: [
           NSLocalizedDescriptionKey: "The app is no longer connected.",
           "ADEErrorCode": "app_control_input_not_connected",

@@ -327,6 +327,8 @@
 		E1000000000000000000AB01 /* AppleDeviceStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB01 /* AppleDeviceStream.swift */; };
 		E1000000000000000000AB02 /* AppleDeviceViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB02 /* AppleDeviceViewer.swift */; };
 		E26E217D016D48E0A565E414 /* AppControlLiveSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7454C8EE99963F1CFB4F4F4 /* AppControlLiveSession.swift */; };
+		E25F2C4E9B1D40638E52F0A2 /* LiveSurfaceStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A75F2C4E9B1D40638E52F0A2 /* LiveSurfaceStage.swift */; };
+		E25F2C4E9B1D40638E52F0A1 /* LiveSurfaceStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = A75F2C4E9B1D40638E52F0A1 /* LiveSurfaceStream.swift */; };
 		B882494378C251C13C57AE59 /* MacDesktopInputHold.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FCAD6CE1D341A9B58559687 /* MacDesktopInputHold.swift */; };
 		B3DBE42ED41AEFCB54638C52 /* AppControlLogSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 284FAEA3A075801FC79C5CFC /* AppControlLogSheet.swift */; };
 		25CC5683847CA5B11CE29E4D /* AppControlControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBCF7AF8D1DA6206DF590D07 /* AppControlControls.swift */; };
@@ -435,6 +437,7 @@
 		H10000000000000000000005 /* CtoAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = H10000000000000000000014 /* CtoAvatarView.swift */; };
 		B07A00000000000000000001 /* BotAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000002 /* BotAvatarView.swift */; };
 		B07A0000000000000000001B /* SyncService+Bots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001C /* SyncService+Bots.swift */; };
+		E25F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = A75F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift */; };
 		B07A00000000000000000019 /* BotsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001A /* BotsPreviews.swift */; };
 		B07A00000000000000000017 /* BotSettingsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000018 /* BotSettingsScreen.swift */; };
 		B07A5C000000000000000001 /* BotLookPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000002 /* BotLookPage.swift */; };
@@ -1005,6 +1008,8 @@
 		D1000000000000000000AB01 /* AppleDeviceStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceStream.swift; path = ADE/Views/Work/AppleDeviceStream.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB02 /* AppleDeviceViewer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceViewer.swift; path = ADE/Views/Work/AppleDeviceViewer.swift; sourceTree = "<group>"; };
 		A7454C8EE99963F1CFB4F4F4 /* AppControlLiveSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlLiveSession.swift; path = ADE/Views/Work/AppControlLiveSession.swift; sourceTree = "<group>"; };
+		A75F2C4E9B1D40638E52F0A2 /* LiveSurfaceStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveSurfaceStage.swift; path = ADE/Views/Work/LiveSurfaceStage.swift; sourceTree = "<group>"; };
+		A75F2C4E9B1D40638E52F0A1 /* LiveSurfaceStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveSurfaceStream.swift; path = ADE/Views/Work/LiveSurfaceStream.swift; sourceTree = "<group>"; };
 		5FCAD6CE1D341A9B58559687 /* MacDesktopInputHold.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputHold.swift; path = ADE/Views/Work/MacDesktopInputHold.swift; sourceTree = "<group>"; };
 		284FAEA3A075801FC79C5CFC /* AppControlLogSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlLogSheet.swift; path = ADE/Views/Work/AppControlLogSheet.swift; sourceTree = "<group>"; };
 		EBCF7AF8D1DA6206DF590D07 /* AppControlControls.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlControls.swift; path = ADE/Views/Work/AppControlControls.swift; sourceTree = "<group>"; };
@@ -1155,6 +1160,7 @@
 		H10000000000000000000011 /* CtoSessionDestinationView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CtoSessionDestinationView.swift; path = ADE/Views/Cto/CtoSessionDestinationView.swift; sourceTree = "<group>"; };
 		B07A00000000000000000002 /* BotAvatarView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAvatarView.swift; path = ADE/Views/Bots/BotAvatarView.swift; sourceTree = "<group>"; };
 		B07A0000000000000000001C /* SyncService+Bots.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Bots.swift"; path = "ADE/Services/SyncService+Bots.swift"; sourceTree = "<group>"; };
+		A75F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+LiveSurface.swift"; path = "ADE/Services/SyncService+LiveSurface.swift"; sourceTree = "<group>"; };
 		B07A0000000000000000001A /* BotsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsPreviews.swift; path = ADE/Views/Bots/BotsPreviews.swift; sourceTree = "<group>"; };
 		B07A00000000000000000018 /* BotSettingsScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotSettingsScreen.swift; path = ADE/Views/Bots/BotSettingsScreen.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000002 /* BotLookPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotLookPage.swift; path = ADE/Views/Bots/BotLookPage.swift; sourceTree = "<group>"; };
@@ -2051,6 +2057,8 @@
 				D1000000000000000000AB01 /* AppleDeviceStream.swift */,
 				D1000000000000000000AB02 /* AppleDeviceViewer.swift */,
 				A7454C8EE99963F1CFB4F4F4 /* AppControlLiveSession.swift */,
+				A75F2C4E9B1D40638E52F0A2 /* LiveSurfaceStage.swift */,
+				A75F2C4E9B1D40638E52F0A1 /* LiveSurfaceStream.swift */,
 				5FCAD6CE1D341A9B58559687 /* MacDesktopInputHold.swift */,
 				284FAEA3A075801FC79C5CFC /* AppControlLogSheet.swift */,
 				EBCF7AF8D1DA6206DF590D07 /* AppControlControls.swift */,
@@ -2242,6 +2250,7 @@
 				D2000000000000000000AD03 /* SyncService+AndroidDevice.swift */,
 				D20000000000000000000F33 /* SyncService+CtoHome.swift */,
 				B07A0000000000000000001C /* SyncService+Bots.swift */,
+				A75F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift */,
 				B70000000000000000000001 /* SyncRecoveryPolicy.swift */,
 				B7000000000000000000009A /* PendingSessionSettleStates.swift */,
 				B7000000000000000000009E /* PendingAttentionClearStates.swift */,
@@ -2940,6 +2949,7 @@
 				E2000000000000000000AD03 /* SyncService+AndroidDevice.swift in Sources */,
 				E20000000000000000000F33 /* SyncService+CtoHome.swift in Sources */,
 				B07A0000000000000000001B /* SyncService+Bots.swift in Sources */,
+				E25F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift in Sources */,
 				F10000000000000000000101 /* ChatToolResultCache.swift in Sources */,
 				C5B000000000000000000001 /* MobileTrustResetPolicy.swift in Sources */,
 				C5B00000000000000000001F /* PairedHostCredentialState.swift in Sources */,
@@ -3348,6 +3358,8 @@
 				E1000000000000000000AB01 /* AppleDeviceStream.swift in Sources */,
 				E1000000000000000000AB02 /* AppleDeviceViewer.swift in Sources */,
 				E26E217D016D48E0A565E414 /* AppControlLiveSession.swift in Sources */,
+				E25F2C4E9B1D40638E52F0A2 /* LiveSurfaceStage.swift in Sources */,
+				E25F2C4E9B1D40638E52F0A1 /* LiveSurfaceStream.swift in Sources */,
 				B882494378C251C13C57AE59 /* MacDesktopInputHold.swift in Sources */,
 				B3DBE42ED41AEFCB54638C52 /* AppControlLogSheet.swift in Sources */,
 				25CC5683847CA5B11CE29E4D /* AppControlControls.swift in Sources */,

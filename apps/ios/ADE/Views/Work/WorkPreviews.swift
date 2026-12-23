@@ -2578,6 +2578,7 @@ struct ADEPreviewScreenHost: View {
       WorkToolsSheet(
         laneId: WorkProofPreviewData.laneId,
         tool: .browser,
+        stage: WorkToolsBrowserStageHost(),
         previewState: WorkProofPreviewData.toolsState,
         previewFrame: WorkProofPreviewData.toolsFrame,
         previewLiveBrowser: true
@@ -2586,6 +2587,7 @@ struct ADEPreviewScreenHost: View {
       WorkToolsSheet(
         laneId: WorkProofPreviewData.laneId,
         tool: .browser,
+        stage: WorkToolsBrowserStageHost(),
         previewState: WorkProofPreviewData.toolsState,
         previewFrame: WorkProofPreviewData.toolsFrame,
         previewLiveBrowser: true,

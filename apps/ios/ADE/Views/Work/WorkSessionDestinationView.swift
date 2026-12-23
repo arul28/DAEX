@@ -791,6 +791,8 @@ struct WorkSessionDestinationView: View {
       return .macDesktop(.watching)
     case .appControl:
       return .appControl(AppControlViewerPreview())
+    case .browser:
+      return .browser(.live)
     case .android:
       return .android(.running)
     case .cloudIphone:
@@ -1988,7 +1990,12 @@ struct WorkSessionDestinationContent: View {
     case .appControl:
       duoResolvedDevicePane(kind: .app, tab: .appControl, seed: seed, overrideLaneId: targetLaneId)
     case .browser:
-      duoLaneToolSheet(.browser)
+      // A computer that serves no picture of a tab gets its tabs as a sheet.
+      if seed.browserStream || syncService.supportsWorkToolsBrowserTabFrame(laneId: duoToolLaneId) {
+        duoLiveStageSlot(.browser(seed.laneState))
+      } else {
+        WorkToolsSheet(laneId: duoToolLaneId, tool: .browser, embedded: true)
+      }
     case .pr:
       chatPullRequestView(embedded: true)
     case .createPr:
@@ -2057,17 +2064,6 @@ struct WorkSessionDestinationContent: View {
     )
   }
 
-  /// The sheet-shaped lane tools, embedded: no Done (the pane closes), same
-  /// content and same poll.
-  private func duoLaneToolSheet(_ tool: WorkToolsSheet.Tool) -> some View {
-    #if DEBUG
-    if tool == .browser, DuoPreviewRouter.requestedName == "duo-work-browser" {
-      return WorkToolsBrowserPreviewProvider.view(embedded: true)
-    }
-    #endif
-    return WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
-  }
-
   /// Builds the source-switching, ask-agent, and full-screen-to-pane docking context
   /// shared by `LiveStage`.
   private func makeLiveStageSourceContext() -> LiveStageSourceContext {
@@ -2105,6 +2101,7 @@ struct WorkSessionDestinationContent: View {
         case .android: tab = .android
         case .macDesktop: tab = .macDesktop
         case .appControl: tab = .appControl
+        case .browser: tab = .browser
         }
         let isRemote = !laneId.isEmpty && laneId != duoToolLaneId
         pane?.open(tab, targetLaneId: laneId, targetIsRemote: isRemote)
@@ -2173,7 +2170,7 @@ struct WorkSessionDestinationContent: View {
   }
 
   /// A live stream (the simulator, Cloud iPhone, the Android emulator, the lane's screen,
-  /// App Control frames) puts itself on stage over the pane, seeded with the state the chip was
+  /// App Control, a browser tab) puts itself on stage over the pane, seeded with the state the chip was
   /// already showing; the pane only holds its place. Watching stays the
   /// default, and Control is the viewer's own deliberate act.
   private func duoLiveStageSlot(_ seed: LiveStage.Seed, targetLaneId: String? = nil) -> some View {
