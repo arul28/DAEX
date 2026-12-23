@@ -98,19 +98,20 @@ function readHome(machineDir: string, key: string | null): Home | null {
   // Without it the folder was never finished: `project.json` is written last.
   const text = readText(path.join(dir, ABOUT_FILE));
   if (text === null) return null;
+  let about: About | null = null;
   try {
-    const about = JSON.parse(text) as About | null;
-    return typeof about?.root === "string" ? { key, dir, about } : null;
+    about = JSON.parse(text) as About | null;
   } catch {
-    return null;
+    // Damaged. The settings are still there: the path or the key in the project names them, and the next open writes the file again.
   }
+  return { key, dir, about: typeof about?.root === "string" ? about : { root: "", folder: null } };
 }
 
 function homeAtPath(machineDir: string, root: string): Home | null {
   const pointer = pathPointer(machineDir, root);
   const home = readHome(machineDir, readText(pointer)?.trim() ?? null);
   // The project was renamed since: this path is free for another one.
-  return home && pathPointer(machineDir, home.about.root) === pointer ? home : null;
+  return home && (!home.about.root || pathPointer(machineDir, home.about.root) === pointer) ? home : null;
 }
 
 /** The folder of the project at `root`, or null when this computer has none yet. Reads DAEX's home only, and never throws. */

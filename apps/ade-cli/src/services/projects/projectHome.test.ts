@@ -162,6 +162,12 @@ describe("a project's settings in DAEX's home", () => {
     // The folder is known by its place too, where the key in it is gone.
     fs.rmSync(path.join(root, ".ade", "project-keys"), { recursive: true });
     expect(open()).toBe(home);
+
+    // A damaged file is written again, and the settings stay.
+    const said = fs.readFileSync(about, "utf8");
+    write(about, "\0\0");
+    expect(open(root, false)).toBe(home);
+    expect(fs.readFileSync(about, "utf8")).toBe(said);
   });
 
   it("are separate for two DAEX homes that open one folder", () => {
