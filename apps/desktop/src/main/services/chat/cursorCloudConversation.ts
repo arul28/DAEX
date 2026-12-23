@@ -305,3 +305,22 @@ export function nextCursorCloudMirrorDelay(
   if (index < 0) return CURSOR_CLOUD_MIRROR_BACKOFF_MS[1] ?? floor;
   return CURSOR_CLOUD_MIRROR_BACKOFF_MS[Math.min(index + 1, CURSOR_CLOUD_MIRROR_BACKOFF_MS.length - 1)];
 }
+
+/** A `task` call that a run's conversation says ended. Its step carries no call id. */
+export type EndedCloudTask = { args: Record<string, unknown> | null; result: Record<string, unknown> };
+
+export function endedCloudTasks(conversation: unknown): EndedCloudTask[] {
+  const tasks: EndedCloudTask[] = [];
+  for (const raw of flattenCloudConversationMessages(conversation)) {
+    const turn = unwrapCloudConversationTurn(raw);
+    if (turn?.kind !== "agent") continue;
+    for (const rawStep of turn.steps) {
+      const message = asRecord(asRecord(rawStep)?.message);
+      const result = asRecord(message?.result);
+      if (message?.type === "task" && (result?.status === "success" || result?.status === "error")) {
+        tasks.push({ args: asRecord(message.args), result });
+      }
+    }
+  }
+  return tasks;
+}

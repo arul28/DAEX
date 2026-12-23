@@ -58,6 +58,8 @@ export type MuseEventMapperState = {
   commandByItemId: Map<string, string>;
   /** Muse's narration-or-answer label per agent message (deltas carry only the id). */
   phaseByItemId: Map<string, NonNullable<TextEvent["phase"]>>;
+  /** Muse's own id for a helper, per item (deltas carry only the item's id). */
+  subagentByItemId: Map<string, string>;
   /** Items that already emitted their start event. */
   startedItemIds: Set<string>;
   /** Subagent items that already announced themselves. */
@@ -132,6 +134,7 @@ export function createMuseEventMapperState(): MuseEventMapperState {
     toolItemByCallId: new Map(),
     commandByItemId: new Map(),
     phaseByItemId: new Map(),
+    subagentByItemId: new Map(),
     startedItemIds: new Set(),
     announcedSubagents: new Set(),
     turnUsage: null,
@@ -323,6 +326,9 @@ function noteItemFacts(item: Item, state: MuseEventMapperState): void {
   if (item.kind === "agentMessage") {
     const phase = museTextPhase(item.messagePhase);
     if (phase) state.phaseByItemId.set(item.itemId, phase);
+  }
+  if ((item.kind === "subagent" || item.kind === "workflow") && item.subagentId) {
+    state.subagentByItemId.set(item.itemId, item.subagentId);
   }
 }
 
@@ -819,9 +825,11 @@ function mapDelta(params: ItemDeltaParams, context: MuseMapContext, state: MuseE
     }
   }
   if ((kind === "subagent" || kind === "workflow") && params.delta.trim()) {
+    const agentId = state.subagentByItemId.get(itemId);
     return [{
       type: "subagent_progress",
       taskId: itemId,
+      ...(agentId ? { agentId } : {}),
       provider: "muse",
       summary: params.delta,
       ...(turnId ? { turnId } : {}),
@@ -884,10 +892,11 @@ export function mapMuseNotification(
       noteItemFacts(item, state);
       if (notification.method === "item/updated" || state.startedItemIds.has(item.itemId)) {
         if ((item.kind === "subagent" || item.kind === "workflow") && item.statusLine) {
+          const agentId = state.subagentByItemId.get(item.itemId);
           return [{
             type: "subagent_progress",
             taskId: item.itemId,
-            ...(item.subagentId ? { agentId: item.subagentId } : {}),
+            ...(agentId ? { agentId } : {}),
             provider: "muse",
             summary: item.statusLine,
             ...(item.turnId ? { turnId: item.turnId } : {}),

@@ -2031,6 +2031,7 @@ import {
 } from "./cursorSdkPool";
 import {
   cloudConversationHasTurns,
+  endedCloudTasks,
   CURSOR_CLOUD_CONVERSATION_RETRY_ATTEMPTS,
   CURSOR_CLOUD_CONVERSATION_RETRY_MS,
   CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT,
@@ -4081,6 +4082,8 @@ type CodexSubagentThreadState = {
   resumeExpected: boolean;
   interruptPending: boolean;
   activeTurnId: string | null;
+  /** Every turn it ran, so a late word on an earlier one says nothing about the newest. */
+  seenTurnIds: Set<string>;
   itemTurnIdByItemId: Map<string, string>;
   /** Codex `phase` per in-flight `agentMessage` item; cleared when the item or turn ends. */
   agentMessagePhaseByItemId: Map<string, AgentChatTextPhase>;
@@ -34265,6 +34268,10 @@ export function createAgentChatService(args: {
       trackTurnInFlight(managed.turnOpenWork, normalizedEvent);
     }
     processRows.observe(managed, normalizedEvent);
+    // Newer than a result of the same Codex helper that still waits for its token count.
+    if (normalizedEvent.type === "subagent_started" || normalizedEvent.type === "subagent_result") {
+      codexSubagentResults.drop(managed.session.id, normalizedEvent.taskId);
+    }
     // Every provider's turn feeds the shared quiet watchdog the same way.
     quietTurns.observe(managed.session.id, managed.session.provider, normalizedEvent);
     // A chat this one's parent started is the parent's helper: while it works,
@@ -39335,6 +39342,8 @@ export function createAgentChatService(args: {
       }
       managed.runtime = null;
     }
+    // A helper that finished is not one the process took with it.
+    if (tornDown.kind === "codex" && !managed.deleted) codexSubagentResults.flush(managed.session.id);
     // Rows still open went with the process. Not after a shutdown: the next
     // start's restart recovery closes those and tells the agent. Claude closes
     // its own once its tasks settle (`stopActiveClaudeSubagents`).
@@ -54561,6 +54570,7 @@ export function createAgentChatService(args: {
       resumeExpected: false,
       interruptPending: false,
       activeTurnId: null,
+      seenTurnIds: new Set<string>(),
       itemTurnIdByItemId: new Map<string, string>(),
       agentMessagePhaseByItemId: new Map<string, AgentChatTextPhase>(),
       commandOutputByItemId: new Map<string, string>(),
@@ -54985,6 +54995,11 @@ export function createAgentChatService(args: {
     return true;
   }
 
+  /** The end of an earlier turn, come after the helper's next one began. */
+  function codexSubagentTurnSuperseded(state: CodexSubagentThreadState, turnId: string | null): boolean {
+    return turnId != null && state.activeTurnId != null && turnId !== state.activeTurnId && state.seenTurnIds.has(turnId);
+  }
+
   function handleCodexSubagentNotification(
     managed: ManagedChatSession,
     runtime: CodexRuntime,
@@ -55012,7 +55027,7 @@ export function createAgentChatService(args: {
         return true;
       }
       const resumed = state.status !== "running";
-      if (resumed && !state.resumeExpected) {
+      if (resumed && (!state.resumeExpected || (turnId && state.seenTurnIds.has(turnId)))) {
         logger.debug("agent_chat.codex_subagent_late_turn_start_ignored", {
           sessionId: managed.session.id,
           threadId,
@@ -55023,6 +55038,7 @@ export function createAgentChatService(args: {
       }
       state.resumeExpected = false;
       state.activeTurnId = turnId ?? null;
+      if (turnId) state.seenTurnIds.add(turnId);
       state.status = "running";
       if (resumed) {
         runtime.activeSubagents.set(threadId, {
@@ -55045,6 +55061,7 @@ export function createAgentChatService(args: {
     if (method === "turn/completed") {
       const turn = asRecord(params.turn);
       const turnId = stringOrNull(turn?.id) ?? turnIdFromParams ?? state.activeTurnId;
+      if (codexSubagentTurnSuperseded(state, turnId)) return true;
       const status = mapCodexCollabAgentStatus(turn?.status) ?? "completed";
       settleCodexSubagentTurn(
         managed,
@@ -55059,6 +55076,7 @@ export function createAgentChatService(args: {
 
     if (method === "turn/aborted" || method === "codex/event/turn_aborted") {
       const turnId = turnIdFromParams ?? state.activeTurnId;
+      if (codexSubagentTurnSuperseded(state, turnId)) return true;
       settleCodexSubagentTurn(managed, runtime, state, "stopped", "Agent interrupted", turnId);
       return true;
     }
@@ -56644,6 +56662,8 @@ export function createAgentChatService(args: {
           if (threadState && (eventKind === "started" || threadState.status !== "running")) {
             threadState.resumeExpected = true;
           }
+          // A stop that found no turn to interrupt has ended; it is not about the turn this asks for.
+          if (threadState && threadState.status !== "running" && !threadState.activeTurnId) threadState.interruptPending = false;
           if (eventKind !== "completed") continue;
           if (threadState) threadState.interruptPending = false;
           emitChatEvent(managed, {
@@ -80580,12 +80600,44 @@ export function createAgentChatService(args: {
     return emittedVisible;
   };
 
+  /**
+   * A helper whose result Cursor had while DAEX was not connected ended the way
+   * Cursor says. The conversation names it by its launch, not by its row's id.
+   */
+  const settleHelpersFromCloudConversation = (
+    managed: ManagedChatSession,
+    conversation: unknown,
+    turnId: string,
+    envelopes: AgentChatEventEnvelope[],
+  ): void => {
+    const ended = endedCloudTasks(conversation);
+    if (!ended.length) return;
+    const open = new Map<string, Extract<AgentChatEvent, { type: "subagent_started" }>>();
+    for (const { event } of envelopes) {
+      if (event.type === "subagent_started") open.set(event.taskId, event);
+      if (event.type !== "subagent_result") continue;
+      for (const [id, start] of open) if (id === event.taskId || start.agentId === event.taskId) open.delete(id);
+    }
+    for (const [callId, start] of open) {
+      const index = ended.findIndex(({ args }) => args?.description === start.description);
+      if (index < 0) continue;
+      const [{ args, result }] = ended.splice(index, 1) as [(typeof ended)[number]];
+      const events = mapCursorSdkMessageToChatEvents(
+        { type: "tool_call", name: "task", call_id: callId, args, result, status: "completed" },
+        { turnId: start.turnId ?? turnId, cwd: managed.laneWorktreePath, runtime: "cloud", state: createCursorSdkEventMapperState() },
+      );
+      for (const event of events) if (event.type === "subagent_result") emitChatEvent(managed, event);
+    }
+  };
+
   const cursorCloudHydrateInFlight = new Set<string>();
   const cursorCloudHydratedRunIds = new Map<string, Set<string>>();
   /** When this session last read its agent's remote name, per session id. */
   const cursorCloudRemoteNameReadAt = new Map<string, number>();
   /** Empty conversation reads of a terminal run, per session id and run id. */
   const cursorCloudEmptyRunReads = new Map<string, Map<string, number>>();
+  /** The ended run each session last closed its open helpers for, and the failed tries to read its conversation first. */
+  const cursorCloudClosedRuns = new Map<string, { runId: string; closed: boolean; failedReads: number }>();
   /** Event-driven name reads made while the title was still a default, per session id. */
   const cursorCloudPlaceholderNameReads = new Map<string, number>();
   /** The run whose model this session last adopted, per session id. */
@@ -80601,6 +80653,7 @@ export function createAgentChatService(args: {
     cursorCloudHydratedRunIds.delete(sessionId);
     cursorCloudRemoteNameReadAt.delete(sessionId);
     cursorCloudEmptyRunReads.delete(sessionId);
+    cursorCloudClosedRuns.delete(sessionId);
     cursorCloudPlaceholderNameReads.delete(sessionId);
     cursorCloudModelAdoptedRunIds.delete(sessionId);
   };
@@ -80611,6 +80664,7 @@ export function createAgentChatService(args: {
     cursorCloudHydratedRunIds.clear();
     cursorCloudRemoteNameReadAt.clear();
     cursorCloudEmptyRunReads.clear();
+    cursorCloudClosedRuns.clear();
     cursorCloudPlaceholderNameReads.clear();
     cursorCloudModelAdoptedRunIds.clear();
   };
@@ -80809,8 +80863,24 @@ export function createAgentChatService(args: {
       // The run ended, seen for the first time: a helper it never reported on ended with it.
       // Not while a newer run goes on here: the open helpers are that run's.
       const newerRun = managed.runtime?.kind === "cursor" && (managed.runtime.busy || managed.runtime.cloudRuns.size > 0);
-      if (!newerRun && latestRun && !isCloudRunStillLive(latestRun.status) && !hydratedBefore.has(latestRun.runId) && hydrated.has(latestRun.runId)) {
-        staleRunSweep.terminalizeStaleRowsForSession(managed, { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED });
+      if (!newerRun && latestRun?.status && !isCloudRunStillLive(latestRun.status)) {
+        const known = cursorCloudClosedRuns.get(managed.session.id);
+        const ended = known?.runId === latestRun.runId ? known : { runId: latestRun.runId, closed: false, failedReads: 0 };
+        cursorCloudClosedRuns.set(managed.session.id, ended);
+        // Some ended runs never give their conversation: the run's own status is enough after a few tries.
+        if (!hydrated.has(ended.runId) && !conversationByRunId.get(ended.runId)) ended.failedReads += 1;
+        if (!ended.closed && (hydrated.has(ended.runId) || ended.failedReads >= CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT)) {
+          ended.closed = true;
+          const saved = readFullTranscriptEnvelopesForSessionId(managed.session.id);
+          // With the newest events, which may not have reached the file yet.
+          const envelopes = () => mergeEnvelopeStreams(saved, eventHistoryBySession.get(managed.session.id) ?? []);
+          settleHelpersFromCloudConversation(managed, conversationByRunId.get(ended.runId), hydrateTurnId, envelopes());
+          staleRunSweep.terminalizeStaleRowsForSession(
+            managed,
+            { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED },
+            envelopes(),
+          );
+        }
       }
 
       if (emittedVisible) {

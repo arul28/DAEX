@@ -22,6 +22,8 @@ const MAX_REMEMBERED_EVENTS = 1_500;
 type ChatRows = {
   /** Ids still open, by the id their start named. */
   open: Set<string>;
+  /** The id a helper's start named, by the provider's own id for it: an end can name either. */
+  startIdByAgentId: Map<string, string>;
   /** The first start and the newest progress and end of each row, oldest first. */
   events: Map<string, AgentChatEventEnvelope>;
 };
@@ -50,35 +52,50 @@ export function createChatProcessRows<TChat extends { session: { id: string }; d
 }): ChatProcessRows<TChat> {
   const chats = new WeakMap<TChat, ChatRows>();
 
+  /**
+   * A launch first shown under its own tool call, before the helper had an id
+   * (Codex), is the same helper: its row goes when the real one starts.
+   */
+  const retirePlaceholder = (rows: ChatRows, id: string, launchId: string | null | undefined): void => {
+    if (!launchId || launchId === id || !rows.open.has(launchId)) return;
+    const placeholder = rows.events.get(`start:${launchId}`)?.event;
+    if (placeholder?.type === "subagent_started" && placeholder.parentToolUseId === launchId) rows.open.delete(launchId);
+  };
+
   const observe = (chat: TChat, event: AgentChatEvent): void => {
     let id: string;
     let step: "start" | "progress" | "end";
+    let rows = chats.get(chat);
     if (event.type === "subagent_started" || event.type === "subagent_progress" || event.type === "subagent_result") {
-      id = event.taskId;
+      id = rows?.startIdByAgentId.get(event.taskId) ?? event.taskId;
       if (id.startsWith("chat:")) return;
       step = event.type === "subagent_started" ? "start" : event.type === "subagent_progress" ? "progress" : "end";
     } else if (event.type === "scheduled_work_update" && event.kind === "background_task") {
       id = `work:${event.id}`;
       step = event.status !== "running" && event.status !== "scheduled"
         ? "end"
-        : chats.get(chat)?.open.has(id) ? "progress" : "start";
+        : rows?.open.has(id) ? "progress" : "start";
     } else {
       return;
     }
-    let rows = chats.get(chat);
     if (!rows) {
-      rows = { open: new Set(), events: new Map() };
+      rows = { open: new Set(), startIdByAgentId: new Map(), events: new Map() };
       chats.set(chat, rows);
     }
     if (step === "start") {
       rows.open.add(id);
       rows.events.delete(`end:${id}`);
+      if (event.type === "subagent_started") {
+        retirePlaceholder(rows, id, event.parentToolUseId);
+        if (event.agentId && event.agentId !== id) rows.startIdByAgentId.set(event.agentId, id);
+      }
     } else if (!rows.open.has(id)) {
       return;
     } else if (step === "end") {
       rows.open.delete(id);
       if (rows.open.size === 0) {
         rows.events.clear();
+        rows.startIdByAgentId.clear();
         return;
       }
     }
@@ -100,6 +117,7 @@ export function createChatProcessRows<TChat extends { session: { id: string }; d
     const events = [...rows.events.values()];
     rows.open.clear();
     rows.events.clear();
+    rows.startIdByAgentId.clear();
     deps.closeRows(chat, { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED }, events);
     return events;
   };

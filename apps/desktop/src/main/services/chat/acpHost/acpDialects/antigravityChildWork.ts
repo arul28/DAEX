@@ -266,6 +266,8 @@ export function createAntigravityBackgroundWork(args: {
   /** The parent log's signature when the commands' statuses were last read. */
   let commandSignature = "";
   let inTurn = false;
+  /** The parent's log was read to its end as this turn began: a failed try past the cursor is this turn's. */
+  let turnBoundaryKnown = false;
   /** The last time a child settled or the parent's log changed outside a turn. */
   let lastSettledAt = 0;
   let timer: NodeJS.Timeout | null = null;
@@ -424,20 +426,20 @@ export function createAntigravityBackgroundWork(args: {
    *
    * The first roster read is history when the file was there as this process
    * opened: its workers belong to an earlier process and are only watched (see
-   * the file header).
+   * the file header). False when the file is there and could not be read.
    */
-  const readSwarmRoster = (events: AcpBackgroundEvent[]): void => {
-    if (!swarmFile) return;
+  const readSwarmRoster = (events: AcpBackgroundEvent[]): boolean => {
+    if (!swarmFile) return true;
     const signature = fileSignature(swarmFile);
-    if (signature === swarmSignature) return;
+    if (signature === swarmSignature) return true;
     if (signature === null) {
       swarmSignature = null;
       rosterIsHistory = false;
-      return;
+      return true;
     }
     const roster = readAntigravitySwarmRoster(args.sessionId, args.cliDir);
     // Half written: read again on the next pass, still as history if it was.
-    if (!roster) return;
+    if (!roster) return false;
     swarmSignature = signature;
     const history = rosterIsHistory;
     rosterIsHistory = false;
@@ -490,6 +492,7 @@ export function createAntigravityBackgroundWork(args: {
         settle(childId, "stopped", "Removed from swarm.", events);
       }
     }
+    return true;
   };
 
   /**
@@ -604,6 +607,8 @@ export function createAntigravityBackgroundWork(args: {
       if (caughtUp) child.signature = signature;
       const cursorBefore = child.cursor;
       const pendingBefore = child.unsettled?.mark;
+      // An earlier process's worker, its log readable only now: its old launches are history too.
+      const historyBefore = child.foundAt === 0 && !child.caughtUp ? openedAt - STEP_TIME_GRAIN_MS : 0;
       let lastTool = child.lastTool;
       if (child.unsettled) child.stoppedTail = child.unsettled.tailBefore;
       child.unsettled = null;
@@ -626,7 +631,7 @@ export function createAntigravityBackgroundWork(args: {
         }
         // Nested subagents (`/boost`, `/teamwork`): a child can spawn its own
         // children and receive their completion messages in its log.
-        if (step.kind === "tool" && step.toolCall.name === "invoke_subagent") {
+        if (step.kind === "tool" && step.toolCall.name === "invoke_subagent" && (step.atMs ?? 0) >= historyBefore) {
           launch(step, events, child.taskId, child.depth + 1);
         }
         if (step.kind === "message") deliverChildResult(step, child.taskId, events);
@@ -649,10 +654,11 @@ export function createAntigravityBackgroundWork(args: {
         child.lastActivityAt ||= child.foundAt;
       }
       // A reply partway through the log is not its end. A batch that did not
-      // reach the end reads on from the cursor, never back from a step.
+      // reach the end reads on, from its step in progress when that still moves
+      // it forward: a log can end on that step right where the batch did.
       if (!caughtUp) {
         child.endedOnReply = false;
-        child.unsettled = null;
+        if (child.unsettled?.idx === steps[0]!.idx) child.unsettled = null;
       }
       const toolChanged = lastTool !== null && lastTool !== child.lastTool;
       if (child.swarm) {
@@ -822,7 +828,9 @@ export function createAntigravityBackgroundWork(args: {
       // Track in-flight commands here too so a command started while idle is never
       // skipped past the cursor; `turnEnded()` re-checks and clears completed ones.
       const events: AcpBackgroundEvent[] = [];
-      readParent(events, { trackCommands: true });
+      const read = readParent(events, { trackCommands: true });
+      // A new chat has no log yet: all it will hold is this turn's.
+      turnBoundaryKnown = read || (parentFile !== null && fileSignature(parentFile) === null);
       readSwarmRoster(events);
       if (events.length) args.emit(events);
       inTurn = true;
@@ -843,7 +851,9 @@ export function createAntigravityBackgroundWork(args: {
         if (readCommands()) commandSignature = signature;
         pruneStaleCommands();
       }
-      readSwarmRoster(events);
+      const rosterRead = readSwarmRoster(events);
+      // The timer reads the roster again, and gives up after its grace period.
+      if (!rosterRead) lastSettledAt = now();
       workflows.poll(events, { inTurn: false });
       // A failed read leaves the signature stale, so the timer's tick reads again.
       if (read) parentSignature = signature;
@@ -882,7 +892,7 @@ export function createAntigravityBackgroundWork(args: {
         newest = Math.max(newest, inTool ? at : run.atMs);
       }
       // The parent's cursor stands where this turn began: an older failed try is an earlier turn's.
-      const failed = parentFile && cursor !== undefined ? readRetry(parentFile) : null;
+      const failed = parentFile && cursor !== undefined && turnBoundaryKnown ? readRetry(parentFile) : null;
       return {
         helperActiveAt: newest > sinceMs ? newest : null,
         retry: failed && failed.idx > cursor! ? failed.retry : null,
