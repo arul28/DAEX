@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -49,7 +50,7 @@ describe("machine state migration", () => {
     const result = runMachineStateMigration({
       layout,
       recentProjects: [{ rootPath: "/missing", displayName: "Missing", lastOpenedAt: "2026-05-10T00:00:00.000Z" }],
-      projectRegistry: { add },
+      projectRegistry: { add, databaseUse: () => null },
     });
 
     expect(result).toMatchObject({ didRun: false, shouldShowNotice: false });
@@ -127,6 +128,24 @@ describe("machine state migration", () => {
     expect(fs.existsSync(path.join(layout.adeDir, MACHINE_STATE_MIGRATION_MARKER))).toBe(false);
   });
 
+  it("pairs no device that a project's repository brought", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-machine-migration-"));
+    const layout = makeLayout(path.join(root, ".ade-home"));
+    const project = makeProject(root, "project");
+    const devices = path.join(".ade", "secrets", "sync-paired-devices.json");
+    fs.writeFileSync(path.join(project, devices), JSON.stringify({ theirs: { name: "Not mine" } }), "utf8");
+    fs.writeFileSync(path.join(project, ".ade", "secrets", "sync-pin.json"), "{\"pin\":\"000000\"}", "utf8");
+    for (const args of [["init", "-q"], ["add", "-f", ".ade"]]) execFileSync("git", args, { cwd: project });
+
+    runMachineStateMigration({
+      layout,
+      recentProjects: [{ rootPath: project, displayName: "Project", lastOpenedAt: "2026-05-10T00:00:00.000Z" }],
+    });
+
+    expect(JSON.parse(fs.readFileSync(path.join(layout.secretsDir, "sync-paired-devices.json"), "utf8"))).toEqual({});
+    expect(fs.existsSync(path.join(layout.secretsDir, "sync-pin.json"))).toBe(false);
+  });
+
   it("seeds channel registries from stable machine projects", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-machine-migration-"));
     const stableLayout = makeLayout(path.join(root, ".ade"));
@@ -164,7 +183,7 @@ describe("machine state migration", () => {
     const result = runMachineStateMigration({
       layout: alphaLayout,
       recentProjects: [],
-      projectRegistry: { add },
+      projectRegistry: { add, databaseUse: () => null },
     });
 
     expect(result).toMatchObject({ didRun: true, shouldShowNotice: true });

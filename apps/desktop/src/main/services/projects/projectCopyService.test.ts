@@ -2,10 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { codedError, PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { runGitOrThrow } from "../git/git";
 import { createProjectCopyService, type ReadAccountProjectsFn } from "./projectCopyService";
 
-function copyFixture(url: string, locked = false, readAccountProjects?: ReadAccountProjectsFn) {
+function copyFixture(url: string, locked = false, readAccountProjects?: ReadAccountProjectsFn, refusal?: Error) {
   const parentDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "copy-")));
   const add = vi.fn(() => ({ projectId: "project", displayName: "project" }));
   const registered: { rootPath: string; gitOriginUrl: string }[] = [];
@@ -22,6 +23,7 @@ function copyFixture(url: string, locked = false, readAccountProjects?: ReadAcco
       await git("remote", "add", "origin", url);
       await git("-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--no-gpg-sign", "--allow-empty", "-m", "start");
       if (locked) fs.writeFileSync(path.join(cwd, ".git", "index.lock"), "");
+      if (refusal) throw refusal;
       return { rootPath: cwd };
     },
   });
@@ -36,6 +38,25 @@ it("refuses to register a staged checkout while its index is locked", async () =
     await expect(service.legacy(input)).rejects.toThrow(/verify the copy/);
     expect(add).not.toHaveBeenCalled();
     expect(fs.existsSync(target)).toBe(false);
+  } finally {
+    cleanup();
+  }
+});
+
+it("keeps a clone that DAEX does not open, for the person to fix, and says why", async () => {
+  const refusal = codedError("Its repository has private files. Do this in the project's folder.", PROJECT_PRIVATE_FILES_CODE);
+  const { service, input, add, target, cleanup } = copyFixture("https://github.com/example/project.git", false, undefined, refusal);
+  try {
+    const plan = await service.command("projects.planCopy", {
+      source: { explicitCloneUrl: input.url }, projectName: input.name, parentOverride: input.parentDir,
+    }) as { planId: string };
+    const { jobId } = await service.command("projects.ensureCopy", { planId: plan.planId }) as { jobId: string };
+    await vi.waitFor(async () => {
+      expect(await service.command("projects.copyStatus", { jobId })).toMatchObject({ stage: "failed", reason: refusal.message });
+    });
+    expect(add).not.toHaveBeenCalled();
+    expect(fs.readdirSync(input.parentDir)).toEqual(["project"]);
+    expect(fs.existsSync(path.join(target, ".git", "HEAD"))).toBe(true);
   } finally {
     cleanup();
   }

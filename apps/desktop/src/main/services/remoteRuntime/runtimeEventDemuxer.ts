@@ -19,6 +19,37 @@ type RuntimeEventDemuxer = {
   removeListener: () => void;
 };
 
+/** The runtime ended one subscription by itself, as it closed the project. An older runtime does not say so. */
+export const RUNTIME_EVENTS_ENDED = "runtime/eventsEnded";
+
+/** Runs `onEnded` once, when the connection under a subscription closes or the runtime ends the subscription. */
+export function watchRuntimeEventsEnd(client: RuntimeRpcClient, onEnded: () => void): { activate: (subscriptionId: string) => void; remove: () => void } {
+  let ownId: string | null = null;
+  const endedEarly = new Set<string>();
+  const end = (): void => {
+    remove();
+    onEnded();
+  };
+  const removeDisconnect = client.onDisconnect(end);
+  const removeEnded = client.onNotification(RUNTIME_EVENTS_ENDED, (params) => {
+    const id = (params as { subscriptionId?: unknown } | null | undefined)?.subscriptionId;
+    if (typeof id !== "string") return;
+    if (ownId === null) endedEarly.add(id);
+    else if (id === ownId) end();
+  });
+  const remove = (): void => {
+    removeDisconnect();
+    removeEnded();
+  };
+  return {
+    activate: (subscriptionId) => {
+      ownId = subscriptionId;
+      if (endedEarly.has(subscriptionId)) end();
+    },
+    remove,
+  };
+}
+
 const runtimeEventDemuxers = new WeakMap<RuntimeRpcClient, RuntimeEventDemuxer>();
 
 function getOrCreateRuntimeEventDemuxer<TNotification extends DemuxableRuntimeEventNotification>(

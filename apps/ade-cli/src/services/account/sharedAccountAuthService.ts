@@ -18,7 +18,7 @@ import {
 } from "../../../../desktop/src/shared/accountDirectory";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
-import { holdsKnownLocalDatabase } from "../projects/projectRegistry";
+import { localDatabaseUse } from "../projects/projectRegistry";
 import { createSyncCloudRelayStore } from "../sync/syncCloudRelayStore";
 import {
   createAccountAuthService,
@@ -173,10 +173,6 @@ function readProjectSecret(projectRoot: string, name: string): string | null {
     );
   }
   let value: string | null;
-  // Not the settings of a project that is not opened because of what its repository brought.
-  if (!isDataFolderOwnNow(projectRoot, () => holdsKnownLocalDatabase(projectRoot))) {
-    return (gate && REMEMBERED_ACCOUNT_SETTING_NAMES.has(name) && accountConfigMemo(gate).get(projectRoot)?.[name]) || null;
-  }
   try {
     value = projectSecretServiceFor(projectRoot).getSignInConfig({ name }).value.trim() || null;
   } catch (error) {
@@ -185,6 +181,12 @@ function readProjectSecret(projectRoot: string, name: string): string | null {
     // so a failed read never replaces the last good one with "none".
     if (gate && expectedErrorKind(error) === "user") rememberProjectSecret(gate, projectRoot, name, null);
     return null;
+  }
+  // Not the settings of a project that is not opened because of what its
+  // repository brought. Asked only here: few projects have one of these, and
+  // the answer can take git.
+  if (value !== null && !isDataFolderOwnNow(projectRoot, () => localDatabaseUse(projectRoot))) {
+    return (gate && REMEMBERED_ACCOUNT_SETTING_NAMES.has(name) && accountConfigMemo(gate).get(projectRoot)?.[name]) || null;
   }
   if (gate) rememberProjectSecret(gate, projectRoot, name, value);
   return value;

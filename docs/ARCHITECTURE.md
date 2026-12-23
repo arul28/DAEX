@@ -647,7 +647,7 @@ that flows through clone and pull), replicated `ade.db` tables, and
 machine-local state (worktrees, caches, secrets, sockets, personal chats) that
 never leaves the device. `initializeOrRepairAdeProject(projectRoot, { mode })`
 picks `shared`, `auto` (the `openProject` default: local-only until scaffold
-files exist, with `.ade/` in `.git/info/exclude`) or `local`. A committed
+files exist, with `.ade/` kept out of git by local ignore rules) or `local`. A committed
 `.ade/ade.yaml` is carried into `local.yaml` once and then deleted. Apart from
 the scaffold, the data folder is private to a computer: a project whose
 repository has other files in it does not open, and a committed `local.yaml`

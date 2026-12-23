@@ -20,7 +20,7 @@ import { codedError } from "../../../../desktop/src/shared/codedError";
 import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
-import { assertDataFolderIsOwnNow, saveDataFolderCheck } from "../../../../desktop/src/main/services/config/dataFolderCheck";
+import { assertDataFolderIsOwnNow, CHECK_FILE, saveDataFolderCheck, type UsedHere } from "../../../../desktop/src/main/services/config/dataFolderCheck";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
@@ -149,8 +149,14 @@ function carriedAccountLinks(existing: ProjectRecord | null | undefined): Projec
   return existing ? accountLinkFields(existing) : {};
 }
 
-/** A database file's device and inode, as decimal strings. A move keeps both. */
-export type ProjectDatabaseIdentity = { dev: string; ino: string };
+/**
+ * A database file's device and inode, as decimal strings. A move keeps both.
+ * `checked`: recorded when its data folder had been checked (`dataFolderCheck.ts`).
+ */
+export type ProjectDatabaseIdentity = { dev: string; ino: string; checked?: true };
+/** Whether `known` says all there is to say of `now`. */
+const isRecorded = (known: ProjectDatabaseIdentity | null | undefined, now: ProjectDatabaseIdentity): boolean =>
+  known?.dev === now.dev && known.ino === now.ino && (known.checked === true || !now.checked);
 /** File times can be this coarse (FAT keeps every second one). */
 const FILE_TIME_GRAIN_MS = 2_000;
 
@@ -641,7 +647,7 @@ export class ProjectRegistry {
 
     const projectId = deriveProjectId(normalized);
     // Before anything in the data folder is read or its database is recorded as this machine's.
-    assertDataFolderIsOwnNow(normalized, () => this.holdsKnownDatabase(projectId, normalized));
+    assertDataFolderIsOwnNow(normalized, () => this.databaseUse(projectId, normalized));
     assertProjectNotMovedAway(normalized);
     const matches = (record: ProjectRecord) =>
       record.projectId === projectId || record.rootPath === normalized;
@@ -861,9 +867,9 @@ export class ProjectRegistry {
   }
 
   private parseAndCacheDatabaseIdentity(projectId: ProjectId, raw: string): ProjectDatabaseIdentity | null {
-    const parsed = JSON.parse(raw) as { dev?: unknown; ino?: unknown };
+    const parsed = JSON.parse(raw) as { dev?: unknown; ino?: unknown; checked?: unknown };
     if (typeof parsed.dev === "string" && typeof parsed.ino === "string") {
-      const identity = { dev: parsed.dev, ino: parsed.ino };
+      const identity: ProjectDatabaseIdentity = { dev: parsed.dev, ino: parsed.ino, ...(parsed.checked === true ? { checked: true } : {}) };
       this.databaseIdentityCache.set(projectId, identity);
       return identity;
     }
@@ -876,21 +882,23 @@ export class ProjectRegistry {
    * even before the database has a project row.
    */
   private recordDatabaseIfPresent(projectId: ProjectId, rootPath: string): void {
+    const adeDir = resolveProjectAdeDir(rootPath);
     let stat: fs.BigIntStats;
     try {
-      stat = fs.statSync(path.join(resolveProjectAdeDir(rootPath), "ade.db"), { bigint: true });
+      stat = fs.statSync(path.join(adeDir, "ade.db"), { bigint: true });
     } catch {
       return;
     }
-    const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
+    const checked = fs.existsSync(path.join(adeDir, CHECK_FILE));
+    const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString(), ...(checked ? { checked } : {}) };
     const identityPath = this.databaseIdentityPath(projectId);
     const cached = this.databaseIdentityCache.get(projectId);
-    if (cached?.dev === identity.dev && cached.ino === identity.ino && fs.existsSync(identityPath)) {
+    if (isRecorded(cached, identity) && fs.existsSync(identityPath)) {
       return;
     }
     const known = this.readDatabaseIdentity(projectId);
-    if (known?.dev === identity.dev && known.ino === identity.ino) {
-      this.databaseIdentityCache.set(projectId, identity);
+    if (known && isRecorded(known, identity)) {
+      this.databaseIdentityCache.set(projectId, known);
       return;
     }
     fs.mkdirSync(path.dirname(identityPath), { recursive: true });
@@ -902,17 +910,19 @@ export class ProjectRegistry {
   private async recordDatabaseIfPresentAsync(projectId: ProjectId, rootPath: string): Promise<void> {
     const genAtStart = this.databaseIdentityGeneration.get(projectId) ?? 0;
     const isStale = (): boolean => (this.databaseIdentityGeneration.get(projectId) ?? 0) !== genAtStart;
+    const adeDir = resolveProjectAdeDir(rootPath);
     let stat: fs.BigIntStats;
     try {
-      stat = await fs.promises.stat(path.join(resolveProjectAdeDir(rootPath), "ade.db"), { bigint: true });
+      stat = await fs.promises.stat(path.join(adeDir, "ade.db"), { bigint: true });
     } catch {
       return;
     }
+    const checked = await fs.promises.access(path.join(adeDir, CHECK_FILE)).then(() => true as const, () => false as const);
     if (isStale()) return;
-    const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString() };
+    const identity: ProjectDatabaseIdentity = { dev: stat.dev.toString(), ino: stat.ino.toString(), ...(checked ? { checked } : {}) };
     const identityPath = this.databaseIdentityPath(projectId);
     const cached = this.databaseIdentityCache.get(projectId);
-    if (cached?.dev === identity.dev && cached.ino === identity.ino) {
+    if (isRecorded(cached, identity)) {
       try {
         await fs.promises.access(identityPath);
         return;
@@ -924,8 +934,8 @@ export class ProjectRegistry {
     if (isStale()) return;
     const known = await this.readDatabaseIdentityAsync(projectId);
     if (isStale()) return;
-    if (known?.dev === identity.dev && known.ino === identity.ino) {
-      this.databaseIdentityCache.set(projectId, identity);
+    if (known && isRecorded(known, identity)) {
+      this.databaseIdentityCache.set(projectId, known);
       return;
     }
     await fs.promises.mkdir(path.dirname(identityPath), { recursive: true });
@@ -974,18 +984,19 @@ export class ProjectRegistry {
   /**
    * Whether the project's database is the one this machine opened. The inode
    * alone does not say so: the next new file can get a deleted one's. But a
-   * replacement was created after this one was recorded.
+   * replacement was created after this one was recorded. Not by the device: a
+   * disk can get another number each time it is connected.
    */
-  holdsKnownDatabase(projectId: ProjectId, rootPath: string): boolean {
+  databaseUse(projectId: ProjectId, rootPath: string): ReturnType<UsedHere> {
     const known = this.readDatabaseIdentity(projectId);
-    if (!known) return false;
+    if (!known) return null;
     try {
       const stat = fs.statSync(path.join(resolveProjectAdeDir(rootPath), "ade.db"), { bigint: true });
-      return known.dev === stat.dev.toString()
-        && known.ino === stat.ino.toString()
+      const isSame = known.ino === stat.ino.toString()
         && Number(stat.birthtimeMs) <= fs.statSync(this.databaseIdentityPath(projectId)).mtimeMs + FILE_TIME_GRAIN_MS;
+      return isSame ? (known.checked ? "checked" : "before-check") : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -1487,9 +1498,9 @@ export function readLocalProjectDatabaseIdentity(projectRoot: string): ProjectDa
   return new ProjectRegistry().readDatabaseIdentity(deriveProjectId(normalizeRoot(projectRoot)));
 }
 
-/** Whether this machine opened the database that is in the project's data folder now. */
-export function holdsKnownLocalDatabase(projectRoot: string): boolean {
-  return new ProjectRegistry().holdsKnownDatabase(deriveProjectId(normalizeRoot(projectRoot)), projectRoot);
+/** Whether this machine opened the database that is in the project's data folder now, for `dataFolderCheck.ts`. */
+export function localDatabaseUse(projectRoot: string): ReturnType<UsedHere> {
+  return new ProjectRegistry().databaseUse(deriveProjectId(normalizeRoot(projectRoot)), projectRoot);
 }
 
 /** Let the next open of this project create new ADE data. */

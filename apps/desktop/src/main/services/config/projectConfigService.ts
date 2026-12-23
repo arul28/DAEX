@@ -88,7 +88,7 @@ import {
   hasConfigKeyValue,
   sanitizeCarryOverKey,
 } from "./projectConfigCarryOver";
-import { gitStillWorking, isRepositorysFile, keepPersonsSettings, LOCAL_SETTINGS_FILE, SETTINGS_COPY } from "./dataFolderCheck";
+import { isRepositorysFile, keepPersonsSettings, LOCAL_SETTINGS_FILE, SETTINGS_COPY } from "./dataFolderCheck";
 import {
   configSets,
   localSettingsPath,
@@ -3491,7 +3491,7 @@ export function createProjectConfigService({
   let cachedLocalFile: CachedLocalFile | null = null;
   /** The file identity whose valid config was last written to `test_suites`. */
   let persistedKey: string | null = null;
-  /** The settings in use are from before: git was writing here at the last read. */
+  /** The settings in use are from before, or not all of them: git was writing here at the last read. */
   let waitsForGit = false;
 
   const fileIdentity = (filePath: string): string => {
@@ -3608,17 +3608,25 @@ export function createProjectConfigService({
     return { ...read, repository, ignored: [...read.ignored.filter((entry) => !invalid.includes(entry.split(".")[0]!)), ...invalid] };
   };
 
+  /** A pull put the repository's file where the person's was: theirs go on in their own copy. */
+  const keepReplacedSettings = (): void => {
+    if (cachedLocalFile?.repository === null && cachedLocalFile.raw && ownerOfLocalSettings(adeDir) === "repository") {
+      keepPersonsSettings(adeDir, cachedLocalFile.raw);
+    }
+  };
+
+  const ownSettingsTarget = (): string => {
+    keepReplacedSettings();
+    return localSettingsTarget(adeDir);
+  };
+
   const readLocalFile = (): CachedLocalFile => {
     if (cachedLocalFile?.key === localFileKey()) return cachedLocalFile;
     fs.mkdirSync(adeDir, { recursive: true });
-    const owner = ownerOfLocalSettings(adeDir);
-    waitsForGit = owner === "busy";
-    if (waitsForGit) {
-      if (cachedLocalFile) return cachedLocalFile;
-      throw gitStillWorking();
-    }
-    // A pull put the repository's file where the person's was: theirs go on in their own copy.
-    if (owner === "repository" && cachedLocalFile?.repository === null && cachedLocalFile.raw) keepPersonsSettings(adeDir, cachedLocalFile.raw);
+    waitsForGit = ownerOfLocalSettings(adeDir) === "busy";
+    // Not kept: what is there now is not the person's until git is done.
+    if (waitsForGit) return cachedLocalFile ?? { ...readLocalSettings(adeDir, coerceConfigFile, true), key: "waits for git" };
+    keepReplacedSettings();
     // Keyed by the identity seen before the read: a write racing the read
     // changes the files again, so the next call misses and reads afresh.
     const key = localFileKey();
@@ -3646,14 +3654,14 @@ export function createProjectConfigService({
       file.repository ? repositoryLayer(file.repository, parts.config) : emptySharedConfig(),
       parts.config,
       { sharedHash: hashContent(file.repository ? toCanonicalYaml(file.repository) : ""), localHash: parts.localHash },
-      { persistSnapshots: persistedKey !== key, savedAt: file.path },
+      { persistSnapshots: persistedKey !== key && !waitsForGit, savedAt: file.path },
     );
-    if (snapshot.validation.ok) persistedKey = key;
+    if (snapshot.validation.ok && !waitsForGit) persistedKey = key;
     stampRunsHere(snapshot);
     if (parts.notices.length > 0) snapshot.accountNotices = parts.notices;
     // A setting the person has a value for is theirs; nothing of it is missing here.
     const ignored = file.ignored.filter((entry) => !configSets(parts.config, entry.split(".")));
-    if (ignored.length > 0) {
+    if (ignored.length > 0 && !waitsForGit) {
       snapshot.repositorySettings = { file: `${path.basename(adeDir)}/${LOCAL_SETTINGS_FILE}`, ignored, savedAt: file.path };
     }
     return snapshot;
@@ -3717,7 +3725,7 @@ export function createProjectConfigService({
 
   /** The person's own settings as saved, without the account's rules. Read from disk each time; throws while git is writing. */
   const readLocalFileConfig = (): ProjectConfigFile => {
-    localSettingsTarget(adeDir);
+    ownSettingsTarget();
     return normalizeConfigFilePaths(readLocalSettings(adeDir, coerceConfigFile).config, projectRoot);
   };
 
@@ -3769,7 +3777,7 @@ export function createProjectConfigService({
   };
 
   const writeLocalFile = (local: ProjectConfigFile): void => {
-    const target = localSettingsTarget(adeDir);
+    const target = ownSettingsTarget();
     const safeLocal = withoutNewPlaintextKeys(local);
     initializeOrRepairAdeProject(projectRoot, { logger });
     saveLocalSettings(target, toCanonicalYaml(safeLocal));
@@ -3794,7 +3802,7 @@ export function createProjectConfigService({
     }
     // Before anything is written anywhere (the key store, the account's
     // rules): a save refused here must change nothing.
-    const target = localSettingsTarget(adeDir);
+    const target = ownSettingsTarget();
     // Read the file itself, not the cached parse: the cache is keyed on stat
     // identity, which a same-size edit inside the clock's resolution keeps.
     const baseLocalHash = typeof candidate.baseLocalHash === "string" ? candidate.baseLocalHash : null;

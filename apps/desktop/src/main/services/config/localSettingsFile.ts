@@ -93,9 +93,10 @@ export function ownerOfLocalSettings(adeDir: string): "person" | "repository" | 
   return stamp === null || stamp === written.get(own) ? "person" : ownerOfSettings(adeDir);
 }
 
-export function readLocalSettings(adeDir: string, coerce: Coerce): LocalSettings {
+/** `unsure`: git may be putting the file there right now, so it is read as the repository's. */
+export function readLocalSettings(adeDir: string, coerce: Coerce, unsure = false): LocalSettings {
   const own = path.join(adeDir, LOCAL_SETTINGS_FILE);
-  const persons = localSettingsPath(adeDir);
+  const persons = unsure ? path.join(adeDir, SETTINGS_COPY) : localSettingsPath(adeDir);
   const text = readText(persons);
   const read = { config: coerce(parse(text)), raw: text, path: persons };
   if (persons === own) return { ...read, repository: null, ignored: [] };

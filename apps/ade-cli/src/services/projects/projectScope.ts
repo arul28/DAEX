@@ -240,7 +240,7 @@ export class ProjectScopeRegistry {
    * previous attempt had started.
    */
   private readonly failedSyncHostPhases = new Map<string, FailedAttempt>();
-  private readonly disposeListeners = new Set<(projectId: ProjectId) => void>();
+  private readonly disposeListeners = new Set<(projectId: ProjectId, reason: RuntimeDisposeReason) => void>();
   private readonly syncScopeReadyListeners = new Set<() => void>();
   private readonly reportUnknownProjectIdOnce = createReportOnce();
   private readonly logUnknownPeerProjectIdOnce = createReportOnce();
@@ -352,14 +352,18 @@ export class ProjectScopeRegistry {
     return this.options.openStrikes?.refusal(projectId, () => this.projectRegistry.get(projectId)) ?? null;
   }
 
+  /** Whether this project was refused for the private files its repository brought, the last time it was asked for. */
+  isRefusedForFiles(projectId: ProjectId): boolean {
+    return isCodedError(this.failedScopes.get(projectId)?.error, PROJECT_PRIVATE_FILES_CODE);
+  }
+
   /**
    * Whether this project is refused right now, for the brain's readers that
    * would otherwise read its folder without opening it (roster, catalog, chat
    * owner lookup, search).
    */
   isOpenBlocked(projectId: ProjectId): boolean {
-    return Boolean(this.options.openStrikes?.blocked(projectId))
-      || isCodedError(this.failedScopes.get(projectId)?.error, PROJECT_PRIVATE_FILES_CODE);
+    return Boolean(this.options.openStrikes?.blocked(projectId)) || this.isRefusedForFiles(projectId);
   }
 
   /** The repository of an open project brought files that are private to a machine: it closes, and says why to whoever asks for it. */
@@ -502,7 +506,7 @@ export class ProjectScopeRegistry {
     }
   }
 
-  onDispose(listener: (projectId: ProjectId) => void): () => void {
+  onDispose(listener: (projectId: ProjectId, reason: RuntimeDisposeReason) => void): () => void {
     this.disposeListeners.add(listener);
     return () => {
       this.disposeListeners.delete(listener);
@@ -669,10 +673,6 @@ export class ProjectScopeRegistry {
       const prior = this.disposals.get(projectId);
       const priorDisposal = prior ? (prior.upgrade ?? prior.done) : undefined;
       if (priorDisposal) await priorDisposal.catch(() => undefined);
-      if (options.touch ?? true) {
-        // Its database is recorded once it opened: the check in there compares with the one from last time.
-        this.projectRegistry.touch(projectId, { recordDatabase: "skip" });
-      }
       const syncRuntime = this.buildSyncRuntimeOptions(
         projectId,
         this.syncHostProjectId === projectId,
@@ -707,6 +707,15 @@ export class ProjectScopeRegistry {
         openClock,
       });
       openClock.enter("identity");
+      // Not before: a project that is refused is asked for again and again. An open project does not fail for this.
+      if (options.touch ?? true) {
+        try {
+          this.projectRegistry.touch(projectId, { recordDatabase: "skip" });
+        } catch (error) {
+          this.options.logger?.warn("project_scope.touch_failed", { projectId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      // Now that it opened: the check in there compares with the one from last time.
       this.projectRegistry.scheduleRecordDatabaseIdentity(projectId);
       return new ProjectScope({
         registryProjectId: projectId,
@@ -901,7 +910,7 @@ export class ProjectScopeRegistry {
     }
     this.options.onDisposeProject?.(projectId);
     for (const listener of this.disposeListeners) {
-      listener(projectId);
+      listener(projectId, entry.reason);
     }
   }
 

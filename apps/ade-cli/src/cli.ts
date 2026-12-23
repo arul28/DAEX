@@ -32832,6 +32832,7 @@ async function createConnection(
       // The brain does not have this folder as a project: running it on an
       // in-process runtime instead would make the folder a project anyway.
       if (error instanceof CliProjectNotRegisteredError) throw error;
+      throwIfProjectRefused(error);
       if (args.machineRuntimeOnly) throw error;
       // A brain answered and was refused (a newer or foreign build, a role it
       // cannot serve, a repair blocked from inside it). Running this command
@@ -32895,6 +32896,7 @@ async function createConnection(
     } catch (error) {
       // A brain that refused this folder: an in-process runtime must not open it instead.
       if (options.requireSocket || error instanceof CliProjectNotRegisteredError) throw error;
+      throwIfProjectRefused(error);
     }
   }
 
@@ -38796,17 +38798,19 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }, { localDatabaseUse }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
+        import("./services/projects/projectRegistry"),
       ]);
       // `--scratch` folders a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
       // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
       sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
+        databaseUse: localDatabaseUse,
         logger: headlessProjectLogger,
         ownerGone: async (owner) => {
           const chatSessionId = parseForeignCallerSessionId(owner)?.chatSessionId ?? null;

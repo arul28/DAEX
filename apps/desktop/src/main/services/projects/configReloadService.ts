@@ -123,6 +123,8 @@ export function createConfigReloadService(args: ConfigReloadServiceArgs) {
           return;
         }
         watcher = next;
+        // Opened while git was writing: the rest of the settings is not in use yet.
+        if (args.projectConfigService.waitsForGit?.()) scheduleChange(localPath, WAIT_FOR_GIT_MS);
       } finally {
         starting = false;
       }

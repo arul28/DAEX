@@ -2,8 +2,8 @@ import { BRAND } from "./brand";
 import type { RepositorySettingsIgnored } from "./types/config";
 
 /**
- * What to tell the person about settings that came with their repository in its
- * `local.yaml`: DAEX does not use these. One wording for the Settings banner
+ * What to tell the person about settings in a `local.yaml` that is part of
+ * their repository: DAEX does not use these. One wording for the Settings banner
  * and `daex lanes create`.
  */
 
@@ -48,8 +48,8 @@ export function repositorySettingsNotice(notice: RepositorySettingsIgnored): { t
   return {
     title: `${BRAND.NAME} doesn't use some settings from this repository.`,
     detail: [
-      `These settings in ${notice.file} came with the repository, so ${BRAND.NAME} doesn't use them: ${named(notice.ignored)}.`,
-      ...(byHand.length < notice.ignored.length ? [`Set up the ones you want in ${BRAND.NAME}.`] : []),
+      `${notice.file} is in the repository, so ${BRAND.NAME} doesn't use these settings from it: ${named(notice.ignored)}.`,
+      ...(byHand.length < notice.ignored.length ? [`Set up the ones you want in ${BRAND.NAME}, which keeps yours in ${notice.savedAt}.`] : []),
       ...(byHand.length > 0 ? [`Your own ${named(byHand)} go in ${notice.savedAt}.`] : []),
     ].join(" "),
   };

@@ -77,7 +77,7 @@ import {
   type ProjectRegistrationSource,
 } from "../../../../../ade-cli/src/services/projects/projectRegistry";
 import { RuntimeRpcClient, type RuntimeRpcTransport } from "../remoteRuntime/runtimeRpcClient";
-import { registerRuntimeEventDemuxSubscription } from "../remoteRuntime/runtimeEventDemuxer";
+import { registerRuntimeEventDemuxSubscription, watchRuntimeEventsEnd } from "../remoteRuntime/runtimeEventDemuxer";
 import { coerceProjects } from "../remoteRuntime/remoteBootstrap";
 import type { Logger } from "../logging/logger";
 import {
@@ -4964,7 +4964,7 @@ async function subscribeToRuntimeEvents(
     },
   );
   const removeNotificationListener = demuxSubscription.remove;
-  const removeDisconnectListener = client.onDisconnect(() => {
+  const end = watchRuntimeEventsEnd(client, () => {
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(ptyDataFilter);
@@ -4989,6 +4989,7 @@ async function subscribeToRuntimeEvents(
     subscriptionId = readSubscriptionId(value);
     if (!closed) {
       demuxSubscription.activate(subscriptionId);
+      end.activate(subscriptionId);
     }
     if (ptyDataFilter && !closed) {
       const id = subscriptionId;
@@ -5014,7 +5015,7 @@ async function subscribeToRuntimeEvents(
     closed = true;
     detachRemotePtyDataFilter(ptyDataFilter);
     removeNotificationListener();
-    removeDisconnectListener();
+    end.remove();
     throw error;
   }
 
@@ -5023,7 +5024,7 @@ async function subscribeToRuntimeEvents(
     closed = true;
     detachRemotePtyDataFilter(ptyDataFilter);
     removeNotificationListener();
-    removeDisconnectListener();
+    end.remove();
     const id = subscriptionId;
     if (id != null) {
       void client.call("runtimeEvents.unsubscribe", { subscriptionId: id }).catch(() => {});

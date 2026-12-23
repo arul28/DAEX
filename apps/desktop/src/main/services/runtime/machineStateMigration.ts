@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { MachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { ProjectRegistry, type ProjectRegistry as ProjectRegistryType } from "../../../../../ade-cli/src/services/projects/projectRegistry";
+import { deriveProjectId, ProjectRegistry, type ProjectRegistry as ProjectRegistryType } from "../../../../../ade-cli/src/services/projects/projectRegistry";
+import { isDataFolderOwnNow, mayBeInRepository } from "../config/dataFolderCheck";
 import type { RecentProject } from "../state/globalState";
 import { defaultHomeSpellings, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
@@ -17,7 +18,7 @@ export type MachineStateMigrationResult = {
 type MachineStateMigrationArgs = {
   layout: MachineAdeLayout;
   recentProjects: RecentProject[];
-  projectRegistry?: Pick<ProjectRegistryType, "add">;
+  projectRegistry?: Pick<ProjectRegistryType, "add" | "databaseUse">;
 };
 
 function buildMachineLayout(adeDir: string): MachineAdeLayout {
@@ -58,16 +59,31 @@ function markerPath(layout: MachineAdeLayout): string {
   return path.join(layout.adeDir, MACHINE_STATE_MIGRATION_MARKER);
 }
 
+/**
+ * A project's own copy of one of this computer's sync secrets, or null: none,
+ * or one its repository may have brought, which must not pair a device here.
+ */
+function legacySecretIn(registry: Pick<ProjectRegistryType, "databaseUse">, { rootPath }: RecentProject, fileName: string): string | null {
+  const adeDir = resolveProjectAdeDir(rootPath);
+  const source = path.join(adeDir, "secrets", fileName);
+  if (!fs.existsSync(source)) return null;
+  return isDataFolderOwnNow(rootPath, () => registry.databaseUse(deriveProjectId(rootPath), rootPath))
+    && !mayBeInRepository(adeDir, `secrets/${fileName}`)
+    ? source
+    : null;
+}
+
 function copyFirstLegacySecret(args: {
   layout: MachineAdeLayout;
+  registry: Pick<ProjectRegistryType, "databaseUse">;
   recentProjects: RecentProject[];
   fileName: string;
 }): void {
   const target = path.join(args.layout.secretsDir, args.fileName);
   if (fs.existsSync(target)) return;
   for (const project of args.recentProjects) {
-    const source = path.join(resolveProjectAdeDir(project.rootPath), "secrets", args.fileName);
-    if (!fs.existsSync(source)) continue;
+    const source = legacySecretIn(args.registry, project, args.fileName);
+    if (!source) continue;
     try {
       fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
       fs.chmodSync(target, 0o600);
@@ -80,6 +96,7 @@ function copyFirstLegacySecret(args: {
 
 function mergePairedDevices(args: {
   layout: MachineAdeLayout;
+  registry: Pick<ProjectRegistryType, "databaseUse">;
   recentProjects: RecentProject[];
 }): void {
   const pairedDevicesPath = path.join(args.layout.secretsDir, "sync-paired-devices.json");
@@ -88,8 +105,8 @@ function mergePairedDevices(args: {
     : {};
   let pairedDevicesChanged = false;
   for (const project of args.recentProjects) {
-    const source = path.join(resolveProjectAdeDir(project.rootPath), "secrets", "sync-paired-devices.json");
-    if (!fs.existsSync(source)) continue;
+    const source = legacySecretIn(args.registry, project, "sync-paired-devices.json");
+    if (!source) continue;
     const legacy = readObjectFile(source);
     for (const [deviceId, record] of Object.entries(legacy)) {
       if (!deviceId.trim() || Object.prototype.hasOwnProperty.call(pairedDevices, deviceId)) continue;
@@ -198,11 +215,12 @@ export function runMachineStateMigration(args: MachineStateMigrationArgs): Machi
     migrationProjects.length > 0 || fs.existsSync(args.layout.secretsDir);
   fs.mkdirSync(args.layout.secretsDir, { recursive: true, mode: 0o700 });
 
-  copyFirstLegacySecret({ layout: args.layout, recentProjects: migrationProjects, fileName: "sync-bootstrap-token" });
-  copyFirstLegacySecret({ layout: args.layout, recentProjects: migrationProjects, fileName: "sync-pin.json" });
-  mergePairedDevices({ layout: args.layout, recentProjects: migrationProjects });
-
   const projectRegistry = args.projectRegistry ?? new ProjectRegistry(args.layout);
+  const from = { layout: args.layout, registry: projectRegistry, recentProjects: migrationProjects };
+  copyFirstLegacySecret({ ...from, fileName: "sync-bootstrap-token" });
+  copyFirstLegacySecret({ ...from, fileName: "sync-pin.json" });
+  mergePairedDevices(from);
+
   for (const project of migrationProjects) {
     if (!fs.existsSync(resolveProjectAdeDir(project.rootPath))) continue;
     try {

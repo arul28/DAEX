@@ -30,7 +30,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isDataFolderOwn } from "../config/dataFolderCheck";
+import { isDataFolderOwn, type UsedHere } from "../config/dataFolderCheck";
 import { runGit, type GitRunResult } from "../git/git";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
@@ -1462,14 +1462,16 @@ export function remoteWorkLaneDrivesDevice(laneId: string): boolean {
  * archived on its own machine; see `sweep`.
  */
 export async function sweepMachineRemoteWork(sweepOptions: {
+  /** What the list of projects knows of a project's database. */
+  databaseUse: (projectRoot: string) => ReturnType<UsedHere>;
   adeHome?: string;
   logger?: RemoteWorkLogger;
   ownerGone?: (owner: string) => Promise<{ gone: boolean; archived: boolean } | null>;
-} = {}): Promise<number> {
+}): Promise<number> {
   let released = 0;
   for (const entry of readMachineIndex(sweepOptions.adeHome ?? defaultAdeHome(), sweepOptions.logger).projects) {
     try {
-      if (!await isDataFolderOwn(entry.projectRoot, () => false)) continue;
+      if (!await isDataFolderOwn(entry.projectRoot, () => sweepOptions.databaseUse(entry.projectRoot))) continue;
       released += await createRemoteWorkCopyService({ projectRoot: entry.projectRoot, adeHome: sweepOptions.adeHome, logger: sweepOptions.logger })
         .sweep({ ownerGone: sweepOptions.ownerGone });
     } catch (error) {

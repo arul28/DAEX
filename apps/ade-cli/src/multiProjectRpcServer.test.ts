@@ -1308,23 +1308,16 @@ describe("multi-project RPC server", () => {
 
     function makeScopes(projectRoot: string, registry: ReturnType<typeof createRegistry>["registry"]) {
       const added = registry.add(projectRoot);
-      let service = makeFrameService();
-      const disposeListeners: Array<(projectId: string) => void> = [];
-      let nextGet: Promise<void> | null = null;
+      const service = makeFrameService();
+      const disposeListeners: Array<(projectId: string, reason: string) => void> = [];
       const scopeRegistry = {
-        get: vi.fn(async () => {
-          const gate = nextGet;
-          nextGet = null;
-          const current = service;
-          if (gate) await gate;
-          return {
-            registryProjectId: added.projectId,
-            record: added,
-            runtime: { eventBuffer: createEventBuffer(), appControlService: current, dispose: vi.fn() },
-            dispose: vi.fn(),
-          };
-        }),
-        onDispose: (listener: (projectId: string) => void) => {
+        get: vi.fn(async () => ({
+          registryProjectId: added.projectId,
+          record: added,
+          runtime: { eventBuffer: createEventBuffer(), appControlService: service, dispose: vi.fn() },
+          dispose: vi.fn(),
+        })),
+        onDispose: (listener: (projectId: string, reason: string) => void) => {
           disposeListeners.push(listener);
           return () => {};
         },
@@ -1336,21 +1329,19 @@ describe("multi-project RPC server", () => {
         added,
         scopeRegistry,
         service: () => service,
-        holdNextLookup: (gate: Promise<void>) => { nextGet = gate; },
-        restartScope: () => {
-          service = makeFrameService();
-          for (const listener of disposeListeners) listener(added.projectId);
-        },
+        endScope: (reason: string) => disposeListeners.forEach((listener) => listener(added.projectId, reason)),
       };
     }
 
     async function connect(scopeRegistry: ProjectScopeRegistry, registry: ReturnType<typeof createRegistry>["registry"]) {
       const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry });
-      handler.setNotifier(vi.fn());
+      const notify = vi.fn();
+      handler.setNotifier(notify);
       await handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: {} });
       let id = 1;
       return {
         handler,
+        notify,
         call: (method: string, params: Record<string, unknown>) => handler({ jsonrpc: "2.0", id: id++, method, params }),
       };
     }
@@ -1375,8 +1366,17 @@ describe("multi-project RPC server", () => {
       expect(scopes.service().demand.size).toBe(0);
     });
 
+    it.each([["close", 1], ["unregister", 0]] as const)("tells the client that its events ended when the project can open again: %s", async (reason, notices) => {
+      const { projectRoot, registry } = createRegistry();
+      const scopes = makeScopes(projectRoot, registry);
+      const { handler, call, notify } = await connect(scopes.scopeRegistry, registry);
+      const { subscriptionId } = await call("runtimeEvents.subscribe", { projectId: scopes.added.projectId }) as { subscriptionId: string };
+      notify.mockClear();
+      scopes.endScope(reason);
+      expect(notify.mock.calls).toEqual(Array(notices).fill(["runtime/eventsEnded", { subscriptionId }]));
+      handler.dispose();
+    });
   });
-
 });
 
 describe("machine.updateAndRestart", () => {

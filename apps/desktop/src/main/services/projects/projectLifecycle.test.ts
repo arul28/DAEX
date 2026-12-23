@@ -142,6 +142,7 @@ describe("initializeOrRepairAdeProject", () => {
     fs.mkdirSync(path.join(root, ".git", "info"), { recursive: true });
     fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\n/.ade\n", "utf8");
     fs.writeFileSync(path.join(root, ".git", "info", "exclude"), "*.tmp\n.ade/\n", "utf8");
+    fs.writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
 
     fs.mkdirSync(path.join(root, ".ade", "logs"), { recursive: true });
     fs.writeFileSync(path.join(root, ".ade", "logs", "main.jsonl"), "{\"ok\":true}\n", "utf8");
@@ -262,6 +263,43 @@ describe("initializeOrRepairAdeProject", () => {
     const status = git(root, ["status", "--porcelain=v1", "--untracked-files=all"]);
     expect(status).toContain("?? .daex/.gitignore");
     expect(status).not.toContain(".daex/cto/identity.yaml");
+  });
+
+  it.each([
+    ["its own checkout", (top: string) => top],
+    ["a repository made while it is open", () => makeTempDir("ade-project-no-git-")],
+    ["a worktree of a bare repository", (top: string) => {
+      git(top, ["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "first"]);
+      const bare = path.join(makeTempDir("ade-project-bare-"), "repo.git");
+      git(top, ["clone", "-q", "--bare", ".", bare]);
+      const worktree = path.join(path.dirname(bare), "work");
+      git(bare, ["worktree", "add", "-q", worktree, "HEAD"]);
+      return worktree;
+    }],
+    ["a folder of a larger repository", (top: string) => {
+      const folder = path.join(top, "apps", "[web] app");
+      fs.mkdirSync(folder, { recursive: true });
+      return folder;
+    }],
+    ["a checkout with the data folder on another disk", (top: string) => {
+      fs.symlinkSync(makeTempDir("ade-project-disk-"), path.join(top, ".daex"), "junction");
+      return top;
+    }],
+  ])("keeps private files out of a commit of everything: %s", (_where, projectIn) => {
+    const top = makeTempDir("ade-project-commit-all-");
+    git(top, ["init"]);
+    const project = projectIn(top);
+
+    // Again and again, as at each open.
+    for (let open = 0; open < 2; open += 1) initializeOrRepairAdeProject(project);
+    git(project, ["init"]);
+    fs.writeFileSync(path.join(resolveAdeLayout(project).adeDir, "secrets", "key"), "private", "utf8");
+    fs.writeFileSync(path.join(project, "mine.txt"), "mine", "utf8");
+    git(project, ["add", "-A"]);
+
+    const staged = git(project, ["diff", "--cached", "--name-only"]).trim().split("\n");
+    // The link between the two folder names leads nowhere else.
+    expect(staged.map((name) => path.basename(name)).filter((name) => name !== ".ade")).toEqual(["mine.txt"]);
   });
 
   // Retired with the committed file: `save` no longer has a shared scope to

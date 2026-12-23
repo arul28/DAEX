@@ -49,6 +49,9 @@ desktop.
 - Every response carries `eventEpoch`; a change resets cursor and dedupe.
   `gap: true` with `oldestCursor` triggers an authoritative re-read. Transient
   events (App Control frames) are never retained, so ids are not contiguous.
+- `runtime/eventsEnded` tells a client that the brain closed the project while
+  the subscription was open. `watchRuntimeEventsEnd` turns it into the same
+  `onEnded` as a lost connection, so the pump subscribes again.
 - Wire categories stay narrow (`orchestrator`, `dag_mutation`, `runtime`,
   `pty`); preload dispatches `runtime` events by payload `type`.
 

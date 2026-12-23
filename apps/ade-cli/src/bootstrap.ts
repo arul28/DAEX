@@ -10,7 +10,7 @@ import { registerProviderLoginRuntime } from "../../desktop/src/main/services/pr
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import {
   assertLocalProjectDataAvailable,
-  holdsKnownLocalDatabase,
+  localDatabaseUse,
   listMachineProjectsForReaders,
   recordLocalProjectDatabaseIdentity,
 } from "./services/projects/projectRegistry";
@@ -67,6 +67,7 @@ import {
 import { detectDefaultBaseRef, toProjectInfo, upsertProjectRow } from "../../desktop/src/main/services/projects/projectService";
 import {
   createAdeProjectService,
+  ignoreDataFolderInGit,
   initializeOrRepairAdeProject,
 } from "../../desktop/src/main/services/projects/adeProjectService";
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
@@ -1287,7 +1288,7 @@ export async function createAdeRuntime(args: {
   }
   // Before anything below moves, reads or writes in the data folder. Personal
   // chats and scouts live in folders of DAEX's own, which no repository fills.
-  if (!chatOnlyRuntime) await assertDataFolderIsOwn(projectRoot, () => holdsKnownLocalDatabase(projectRoot));
+  if (!chatOnlyRuntime) await assertDataFolderIsOwn(projectRoot, () => localDatabaseUse(projectRoot));
   enterBootPhase("base_ref");
   // DAEX-WINDOW: `.ade` becomes `.daex` here, before anything below opens a
   // file in it, unless a brain on another home has the project open. An
@@ -1495,7 +1496,12 @@ export async function createAdeRuntime(args: {
   // failure instead of a frozen brain.
   watchProjectRoot(projectRoot);
   teardown.push(() => unwatchProjectRoot(projectRoot));
-  if (resolvedArgs.onDataFolderRefused) teardown.push(watchDataFolder(projectRoot, resolvedArgs.onDataFolderRefused));
+  if (resolvedArgs.onDataFolderRefused) {
+    teardown.push(watchDataFolder(projectRoot, {
+      onRefused: resolvedArgs.onDataFolderRefused,
+      onNewGit: () => ignoreDataFolderInGit(projectRoot),
+    }));
+  }
   // Reads the `let` at drain time, so it clears whatever timer the reconcile
   // scheduler last armed. Both shutdown paths drain this stack, so the timer
   // cannot be forgotten on one of them.
@@ -4630,7 +4636,7 @@ export async function createAdeRuntime(args: {
     const ctoAccountCopy: CtoAccountCopyService | null = chatServiceForCtoCopy && accountVaultStore && !botsScopeArgs
       ? createCtoAccountCopyService({
           adeDir: paths.adeDir,
-          checkFolder: () => assertDataFolderIsOwn(projectRoot, () => holdsKnownLocalDatabase(projectRoot)),
+          checkFolder: () => assertDataFolderIsOwn(projectRoot, () => localDatabaseUse(projectRoot)),
           repoScope: ctoRepoScope,
           readScopes: () => ctoRepoKeys()?.read ?? [],
           vault: accountVaultStore,

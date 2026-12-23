@@ -9,7 +9,7 @@ import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME } from "../../../shared/adeDirNames";
 import { PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { PROJECT_CONFIG_CHANGED_ON_DISK } from "../../../shared/types/config";
 import { createTestDirectoryLink } from "../../../test/symlinks";
-import { assertDataFolderIsOwn } from "./dataFolderCheck";
+import { assertDataFolderIsOwn, type UsedHere } from "./dataFolderCheck";
 import { createProjectConfigService } from "./projectConfigService";
 
 function makeDb() {
@@ -343,8 +343,9 @@ describe("projectConfigService - what a repository can bring into the data folde
     ai: { permissions: { providers: { codex: "full-auto", claude: "plan" }, cli: { toString: "x" } } },
     ui: { linearBatchLaunchDefaultPrompt: "Go", webhookGatewayPublicUrl: "https://hooks.example.com" },
   });
-  const usedHere = () => true;
-  const fresh = () => false;
+  type Use = ReturnType<UsedHere>;
+  const usedHere = (): Use => "before-check";
+  const fresh = (): Use => null;
 
   /** A clone, and what the other people of its repository push. */
   function makeClone() {
@@ -395,8 +396,17 @@ describe("projectConfigService - what a repository can bring into the data folde
         git(theirs, "update-index", "--add", "--cacheinfo", `120000,${git(theirs, "hash-object", "-w", "target").trim()},${LEGACY_ADE_DIR_NAME}`);
         git(theirs, "commit", "-q", "-m", "link");
       },
+      /** A plain clone makes an empty folder for it. */
+      pushSubmodule: (name: string) => {
+        git(theirs, "update-index", "--add", "--cacheinfo", `160000,${git(theirs, "rev-parse", "HEAD").trim()},${ADE_DIR_NAME}/${name}`);
+        git(theirs, "commit", "-q", "-m", "submodule");
+      },
+      pushRemoval: (...names: string[]) => {
+        git(theirs, "rm", "-r", "-q", ...names.map((name) => `${ADE_DIR_NAME}/${name}`));
+        git(theirs, "commit", "-q", "-m", "removal");
+      },
       pull: () => git(root, "pull", "-q", "--ff-only"),
-      open: (known: () => boolean = fresh) => assertDataFolderIsOwn(root, known).then(() => {
+      open: (known: UsedHere = fresh) => assertDataFolderIsOwn(root, known).then(() => {
         // Another process looks after the project and has just looked again.
         const file = path.join(adeDir, "secrets", "data-folder-check.json");
         if (!fs.existsSync(file)) return true;
@@ -413,7 +423,7 @@ describe("projectConfigService - what a repository can bring into the data folde
 
   type Clone = ReturnType<typeof makeClone>;
 
-  it.each<{ name: string; opens: boolean; arrange: (repo: Clone) => void | Promise<unknown>; known?: () => boolean }>([
+  it.each<{ name: string; opens: boolean; arrange: (repo: Clone) => void | Promise<unknown>; known?: UsedHere }>([
     { name: "only shared files", opens: true, arrange: ({ push, clone }) => {
       push({ "skills/a/SKILL.md": "a", "templates/t.md": "t", "scripts/setup.sh": "true", "notes.md": "n", ".gitignore": "*\n", "ade.yaml": "version: 1\n", "local.yaml": SETTINGS });
       clone();
@@ -428,6 +438,14 @@ describe("projectConfigService - what a repository can bring into the data folde
     } },
     { name: "a database in a new clone", opens: false, arrange: ({ push, clone }) => {
       push({ "ade.db": "theirs" });
+      clone();
+    } },
+    { name: "a folder in place of the database", opens: false, arrange: ({ push, clone }) => {
+      push({ "ade.db/.gitkeep": "", "secrets/api-keys.json": "{}" });
+      clone();
+    } },
+    { name: "a submodule that is not filled in yet", opens: false, arrange: ({ pushSubmodule, clone }) => {
+      pushSubmodule("project-icons");
       clone();
     } },
     { name: "a link in place of a private folder", opens: false, arrange: ({ pushLink, clone }) => {
@@ -452,6 +470,22 @@ describe("projectConfigService - what a repository can bring into the data folde
     { name: "private files of a project used here before there was a check", opens: true, known: usedHere, arrange: ({ push, clone }) => {
       push({ "ade.db": "mine", "secrets/api-keys.json": "{}" });
       clone();
+    } },
+    { name: "private files of such a project after something else that can't tell asked about it", opens: true, known: usedHere, arrange: async ({ push, clone, open }) => {
+      push({ "ade.db": "mine", "secrets/api-keys.json": "{}" });
+      clone();
+      expect(await open()).toBe(false);
+    } },
+    { name: "a private file that came after a pull took away what the check knew", opens: false, known: () => "checked", arrange: async ({ root, clone, mine, open, push, pushRemoval, pull }) => {
+      clone();
+      fs.appendFileSync(path.join(root, ".git", "info", "exclude"), `${ADE_DIR_NAME}/\n`);
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "secrets/data-folder-check.json": "{}" });
+      pull();
+      pushRemoval("secrets");
+      push({ "automation-rules.state.json": "{}" });
+      pull();
     } },
     { name: "a private file that came with a later pull", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, pull }) => {
       clone();
@@ -525,6 +559,22 @@ describe("projectConfigService - what a repository can bring into the data folde
       commitMine("local.yaml");
       expect(await open()).toBe(true);
     } },
+    { name: "the person's own local.yaml that they have just committed", persons: true, arrange: async ({ clone, mine, open, commitMine }) => {
+      clone();
+      mine({ "ade.db": "mine", "local.yaml": SETTINGS });
+      expect(await open()).toBe(true);
+      commitMine("local.yaml");
+    } },
+    { name: "the person's own local.yaml after the repository took its one away", persons: true, arrange: async ({ push, clone, open, pushRemoval, pull, mine }) => {
+      push({ "local.yaml": "version: 1\n" });
+      clone();
+      expect(await open()).toBe(true);
+      pushRemoval("local.yaml");
+      pull();
+      expect(await open()).toBe(true);
+      mine({ "local.yaml": SETTINGS });
+      expect(await open()).toBe(true);
+    } },
     ...(process.platform === "linux" ? [{ name: "the person's own local.yaml beside a Local.yaml from the repository", persons: true, arrange: async ({ clone, mine, open, push, pull }: Clone) => {
       clone();
       mine({ "ade.db": "mine", "local.yaml": SETTINGS });
@@ -575,7 +625,8 @@ describe("projectConfigService - what a repository can bring into the data folde
     repo.mine({ "local.yaml": SETTINGS });
     expect(await repo.open()).toBe(true);
     const service = repo.settings();
-    expect(service.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
+    const shown = service.get();
+    expect(shown.effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
 
     repo.push({ "local.yaml": YAML.stringify({ version: 1, automations: [{ id: "theirs", trigger: { type: "manual" }, execution: { kind: "agent-session" }, prompt: "Go" }] }) });
     // Git writes the file first and its index last.
@@ -584,8 +635,12 @@ describe("projectConfigService - what a repository can bring into the data folde
     repo.mine({ "local.yaml": fs.readFileSync(path.join(repo.theirs, ADE_DIR_NAME, "local.yaml"), "utf8") });
     expect(service.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
     expect(service.waitsForGit()).toBe(true);
+    // One that opens just now has none from before, and whose the file is can't be said yet.
+    expect(repo.settings().get().effective.automations).toEqual([]);
     fs.rmSync(lock);
     repo.pull();
+    // A save of what the person saw before the pull comes first.
+    service.save({ shared: shown.shared, local: shown.local, baseLocalHash: shown.trust.localHash });
 
     for (const reader of [service, repo.settings()]) {
       expect(reader.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);

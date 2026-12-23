@@ -5126,7 +5126,8 @@ setInterval(() => {}, 1000);
 
     // A second subscription to the same project shares the connection; ending
     // the first must not stop this desktop's lanes reaching the brain.
-    const second = await pool.subscribeEventsForRoot(rootPath, { cursor: 22, category: "runtime" }, vi.fn());
+    const secondEnded = vi.fn();
+    const second = await pool.subscribeEventsForRoot(rootPath, { cursor: 22, category: "runtime" }, vi.fn(), secondEnded);
     cleanup();
     expect(call).toHaveBeenCalledWith("runtimeEvents.unsubscribe", { subscriptionId: "runtime-events-4" });
     pool.setAppControlFrameLanes(["lane-3"]);
@@ -5135,6 +5136,15 @@ setInterval(() => {}, 1000);
       { projectId: "project-1", laneIds: ["lane-3"] },
       expect.anything(),
     );
+    // The brain closed the project: whoever listens subscribes again.
+    const ended = (subscriptionId: string) => {
+      for (const callback of [...notificationListeners.get("runtime/eventsEnded") ?? []]) callback({ subscriptionId });
+    };
+    ended("runtime-events-3");
+    expect(secondEnded).not.toHaveBeenCalled();
+    ended("runtime-events-4");
+    ended("runtime-events-4");
+    expect(secondEnded).toHaveBeenCalledOnce();
     second();
     // The last subscription gone, the project's screencasts must not keep
     // streaming for a desktop that no longer listens.

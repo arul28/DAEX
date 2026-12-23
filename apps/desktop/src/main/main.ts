@@ -324,7 +324,7 @@ import {
 import { pathKey, pathsEqual } from "./services/shared/pathCompare";
 import {
   assertLocalProjectDataAvailable,
-  holdsKnownLocalDatabase,
+  localDatabaseUse,
   deriveProjectId,
   ProjectRegistry,
   recordLocalProjectDatabaseIdentity,
@@ -9256,7 +9256,7 @@ app.whenReady().then(async () => {
     // person gets the brain's message and Try again instead of a window that
     // freezes on the same drive.
     if (!refusalChecked) await localRuntimePool.assertProjectOpenable(projectRoot);
-    await assertDataFolderIsOwn(projectRoot, () => holdsKnownLocalDatabase(projectRoot));
+    await assertDataFolderIsOwn(projectRoot, () => localDatabaseUse(projectRoot));
     assertLocalProjectDataAvailable(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
@@ -9848,8 +9848,9 @@ app.whenReady().then(async () => {
         () => {
           if (machineUsageEventRoot !== root) return;
           machineUsageEventRoot = null;
+          machineUsageEventCleanup?.();
           machineUsageEventCleanup = null;
-          // A recycled brain ends the stream. Nothing else would re-arm the
+          // A recycled brain, or a project it closed, ends the stream. Nothing else would re-arm the
           // bridge until a project happened to open or close, which would leave
           // every unbound window silently frozen in the meantime.
           scheduleMachineUsageEventRetry();

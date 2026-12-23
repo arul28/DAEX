@@ -15,6 +15,7 @@ import { absoluteFolder, getDefaultFolder, setDefaultFolder } from "./defaultPro
 import { isInsideTempFolder, pathKey } from "../shared/pathCompare";
 import { accountProjectOriginUrl, type AccountProjectView } from "../../../shared/accountProject";
 import { parseCodeHostRemote, canonicalCloneUrl } from "../../../shared/codeHost";
+import { isCodedError, PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import type { CloneProjectInput, CloneProjectResult } from "../../../shared/types";
 import { isDaexCloneUrl, type CopyPlan, type CopyRequest, type CopyStatus, type EnsureCopyRequest } from "../../../shared/projectCopyPlan";
 import type { ProductAnalyticsSurface, ProjectCopyOutcome } from "../../../shared/types/productAnalytics";
@@ -295,6 +296,12 @@ export function createProjectCopyService(deps: {
             return true;
           });
           result = { ...copied, rootPath: root };
+        } catch (error) {
+          // A refused clone stays, where the person asked for it: the reason says what to do in its folder.
+          if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE) && !(await stat(root))) {
+            await renameRetryingOnWindowsAsync(path.join(stage, path.basename(root)), root, async () => !(await stat(root))).catch(() => undefined);
+          }
+          throw error;
         } finally {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }
@@ -313,7 +320,11 @@ export function createProjectCopyService(deps: {
       job.error = error;
       if (job.state.stage !== "cancelled") {
         logger?.warn("project_copy.failed", { placement: plan.placement });
-        update("failed", { reason: "Couldn't copy the project. Check access, disk space and the destination." });
+        update("failed", {
+          reason: isCodedError(error, PROJECT_PRIVATE_FILES_CODE)
+            ? error.message
+            : "Couldn't copy the project. Check access, disk space and the destination.",
+        });
         captureCopyOutcome("failed", Date.now() - startedAt);
       }
     }).finally(() => {

@@ -112,7 +112,7 @@ import {
 import { withDeadline } from "../shared/withTimeout";
 import { getSshHostKeyTrustForTarget } from "./sshTransport";
 import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
-import { registerRuntimeEventDemuxSubscription } from "./runtimeEventDemuxer";
+import { registerRuntimeEventDemuxSubscription, watchRuntimeEventsEnd } from "./runtimeEventDemuxer";
 import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { runtimeActionReplyError } from "../../../shared/runtimeActionReplyError";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
@@ -2684,7 +2684,7 @@ async function subscribeToRuntimeEvents(
     },
   );
   const removeNotificationListener = demuxSubscription.remove;
-  const removeDisconnectListener = client.onDisconnect(() => {
+  const end = watchRuntimeEventsEnd(client, () => {
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
@@ -2716,6 +2716,7 @@ async function subscribeToRuntimeEvents(
     subscriptionId = readSubscriptionId(value);
     if (!closed) {
       demuxSubscription.activate(subscriptionId);
+      end.activate(subscriptionId);
     }
     if (filter && !closed) {
       const id = subscriptionId;
@@ -2741,7 +2742,7 @@ async function subscribeToRuntimeEvents(
     closed = true;
     detachRemotePtyDataFilter(filter);
     removeNotificationListener();
-    removeDisconnectListener();
+    end.remove();
     throw error;
   }
 
@@ -2750,7 +2751,7 @@ async function subscribeToRuntimeEvents(
     closed = true;
     detachRemotePtyDataFilter(filter);
     removeNotificationListener();
-    removeDisconnectListener();
+    end.remove();
     const id = subscriptionId;
     if (id != null) {
       void client

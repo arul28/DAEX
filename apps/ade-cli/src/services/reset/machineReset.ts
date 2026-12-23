@@ -30,8 +30,9 @@ import {
   type ProjectTarget,
   type ServiceTarget,
 } from "./machineResetInventory";
+import { removeDataFolderIgnoreRules } from "../../../../desktop/src/main/services/projects/adeProjectService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { ADE_DIR_NAME_PATTERN, ADE_DIR_NAMES, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_DIR_NAMES, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
 
 export {
   defaultMachineResetDeps,
@@ -297,35 +298,6 @@ function branchIsRedundant(deps: MachineResetDeps, rootPath: string, branch: str
   return unique.status === 0 && unique.stdout.trim() === "0";
 }
 
-function scrubExcludeRule(rootPath: string): boolean {
-  let gitDir = path.join(rootPath, ".git");
-  try {
-    if (fs.statSync(gitDir).isFile()) {
-      const pointer = fs.readFileSync(gitDir, "utf8").match(/^gitdir:\s*(.+)\s*$/im)?.[1];
-      if (!pointer) return false;
-      gitDir = path.resolve(rootPath, pointer);
-    }
-  } catch {
-    return false;
-  }
-  const excludePath = path.join(gitDir, "info", "exclude");
-  let raw: string;
-  try {
-    raw = fs.readFileSync(excludePath, "utf8");
-  } catch {
-    return false;
-  }
-  // Either data folder name, and the rule that hides the `.ade` link (`/[.]ade`).
-  const ruleForDataFolder = new RegExp(String.raw`^\/?${ADE_DIR_NAME_PATTERN}(\/(\*\*?)?)?$`);
-  const isAdeRule = (line: string) => ruleForDataFolder.test(line.trim()) || line.trim() === "/[.]ade";
-  const kept = raw.split(/\r?\n/).filter((line) => !isAdeRule(line));
-  while (kept.length && kept[kept.length - 1]?.trim() === "") kept.pop();
-  const next = kept.length ? `${kept.join("\n")}\n` : "";
-  if (next === raw) return false;
-  fs.writeFileSync(excludePath, next, "utf8");
-  return true;
-}
-
 function resetProject(
   project: ProjectTarget,
   options: MachineResetOptions,
@@ -439,7 +411,7 @@ function resetProject(
       deps.run("git", ["-C", project.rootPath, "checkout", "HEAD", "--", entry.name]);
       receipt.notes.push(`Restored ${entry.files.length} file${entry.files.length === 1 ? "" : "s"} ${project.displayName} commits under ${entry.name}/.`);
     }
-    if (scrubExcludeRule(project.rootPath)) receipt.removed.push(`${project.rootPath} .git/info/exclude .daex rule`);
+    if (removeDataFolderIgnoreRules(project.rootPath)) receipt.removed.push(`${project.rootPath} .git/info/exclude .daex rule`);
   }
 }
 

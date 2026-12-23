@@ -9,6 +9,8 @@ import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
 import { recordMachinesForgotten } from "../../desktop/src/main/services/remoteRuntime/machinesForgottenMarker";
+import { RUNTIME_EVENTS_ENDED } from "../../desktop/src/main/services/remoteRuntime/runtimeEventDemuxer";
+import type { RuntimeDisposeReason } from "./services/runtime/startupTeardown";
 import { readGitOriginUrl as readCheckoutOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -116,7 +118,7 @@ import {
   type ProjectRecordNamedValue,
 } from "../../desktop/src/shared/projectRecord";
 import {
-  holdsKnownLocalDatabase,
+  localDatabaseUse,
   ProjectRegistry,
   SYSTEM_PROJECT_REGISTRATION,
   type ProjectId,
@@ -2464,7 +2466,7 @@ export function createMultiProjectRpcRequestHandler(
   let countedAsRemote = Boolean(options.peerDeviceId?.trim());
   if (countedAsRemote) noteUserClientOpened("remote");
   const frameDemand = createConnectionFrameDemand();
-  const disposeProjectRuntimeCaches = (projectId: ProjectId): void => {
+  const disposeProjectRuntimeCaches = (projectId: ProjectId, reason: RuntimeDisposeReason): void => {
     frameDemand.forgetProject(projectId);
     const cached = handlers.get(projectId);
     handlers.delete(projectId);
@@ -2480,6 +2482,8 @@ export function createMultiProjectRpcRequestHandler(
       if (subscription.projectId !== projectId) continue;
       subscription.unsubscribe();
       eventSubscriptions.delete(subscription.id);
+      // The project can open again, and its client has to subscribe to it anew.
+      if (reason === "close") notifier?.(RUNTIME_EVENTS_ENDED, { subscriptionId: subscription.id });
     }
   };
   const scopeRegistry =
@@ -2906,7 +2910,9 @@ export function createMultiProjectRpcRequestHandler(
     if (scopeRegistry.isOpenBlocked(record.projectId)) {
       return {
         status: "unavailable",
-        entry: `${record.displayName} (its folder is too slow for DAEX to open; \`daex projects retry\` opens it again)`,
+        entry: scopeRegistry.isRefusedForFiles(record.projectId)
+          ? `${record.displayName} (its repository has files that DAEX keeps private on each computer; open the project to see which)`
+          : `${record.displayName} (its folder is too slow for DAEX to open; \`daex projects retry\` opens it again)`,
       };
     }
     if (!fs.existsSync(record.rootPath)) {
@@ -3045,7 +3051,7 @@ export function createMultiProjectRpcRequestHandler(
           if (source === "live") return null;
           await yieldToEventLoop();
           if (!scopeRegistry.isOpenBlocked(record.projectId)
-              && !await isDataFolderOwn(record.rootPath, () => holdsKnownLocalDatabase(record.rootPath))) {
+              && !await isDataFolderOwn(record.rootPath, () => localDatabaseUse(record.rootPath))) {
             unavailableProjects.push(`${record.displayName} (${BRAND.NAME} does not open it now; open this project to see why)`);
             return null;
           }
