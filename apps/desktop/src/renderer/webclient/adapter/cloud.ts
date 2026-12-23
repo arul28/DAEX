@@ -666,6 +666,8 @@ export function createWebCloudNamespace(
           return resizes.has(jobId) ? resizes.cancel(jobId) : await moves.cancelJob(args);
         case "retryJob":
           return resizes.has(jobId) ? resizes.retry(jobId) : await moves.retryJob(args);
+        case "promoteJobNow":
+          return resizes.has(jobId) ? resizes.promoteNow(jobId) : null;
         case "dismissJob":
           return resizes.has(jobId) ? resizes.dismiss(jobId) : await moves.dismissJob(args);
         default:

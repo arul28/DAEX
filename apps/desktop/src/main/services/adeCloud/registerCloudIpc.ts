@@ -655,7 +655,15 @@ export function registerCloudIpc(args: {
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
-    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, reason: use.reason, adProof: use.adProof ?? null, ...(use.cause ? { cause: use.cause } : {}), ...(use.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use.notConnected === true }).catch((error: unknown) => {
+    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, {
+      logger,
+      reason: use.reason,
+      adProof: use.adProof ?? null,
+      ...(use.cause ? { cause: use.cause } : {}),
+      ...(use.onStarting ? { onStarting: use.onStarting } : {}),
+      notConnected: use.notConnected === true,
+      listInstances: () => machines.readInstances({ client, timeoutMs: 5_000 }),
+    }).catch((error: unknown) => {
       logger.warn("cloud.wake_for_use_failed", { error: getErrorMessage(error) });
       return null;
     });
@@ -674,23 +682,19 @@ export function registerCloudIpc(args: {
   });
 
   // A call to a sleeping computer times out on a relay tunnel that still looks
-  // open. One bounded read of the account's computers says whether that is why.
+  // open. One bounded, coalesced read of the account's computers says whether
+  // that is why, reusing recent snapshots and recording fresh reads so
+  // concurrent/subsequent checks do not stampede `/cloud/instances`.
   setCloudAsleepCheck((target) => {
     const machineKey = target.pairedMachine?.machineKey?.trim();
     if (!machineKey) return null;
     return (async () => {
       // Not a cloud computer: null, so the caller takes the normal failure path.
       if (!(await machines.knowsBox(machineKey))) return false;
-      // A read `knowsBox` just made is fresh enough: no second read in a row.
-      let instances = machines.recentInstances(5_000);
-      if (!instances) {
-        const client = await savedClient();
-        if (!client) return false;
-        instances = await Promise.race([
-          client.listInstances(),
-          new Promise<null>((resolve) => { setTimeout(() => resolve(null), 5_000).unref?.(); }),
-        ]);
-      }
+      // Keep the snapshot window tight (1.5s) so a recently-slept computer is
+      // never masked by a stale "running" cache; conditional ETag turns
+      // unchanged provider checks into cheap 304s.
+      const instances = await machines.readInstances({ maxAgeMs: 1_500, timeoutMs: 5_000 });
       if (!instances) return null;
       const instance = cloudInstanceForMachine(instances, machineKey, target.hostname);
       if (!instance) return false;

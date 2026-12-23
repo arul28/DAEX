@@ -32,6 +32,8 @@ export type LaneComputer = CloudMachineLaneFacts & {
   unavailable?: true;
   /** The computer is updating its image while waking or restarting. */
   updating?: true;
+  /** The computer's last image update failed (`update.state === "failed"`). */
+  updateFailed?: string;
   /** What the server refuses on it (`CloudInstance.unsupported`); absent: nothing. */
   unsupported?: CloudComputerAction[];
 };
@@ -62,7 +64,7 @@ export type LaneComputerSource = Pick<CloudLaneMachine, "instanceId" | "machineK
   status?: string;
   os?: CloudLaneMachine["os"];
   mac?: CloudLaneMachine["mac"];
-  update?: { state?: string } | null;
+  update?: { state?: string; error?: string | null } | null;
   unsupported?: CloudLaneMachine["unsupported"];
   unavailable?: CloudLaneMachine["unavailable"];
 };
@@ -88,6 +90,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
       ...(machine.unsupported?.length ? { unsupported: [...machine.unsupported] } : {}),
       ...(machine.unavailable ? { unavailable: true as const } : {}),
       ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
+      ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
     };
     const createdAtMs = machine.createdAtMs ?? 0;
     const current = byLane.get(computer.laneId);

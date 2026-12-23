@@ -31695,6 +31695,7 @@ function isMachineRuntimeScopedMethod(method: string): boolean {
     method === "cloud.workState" ||
     method === "cloud.saveForRest" ||
     method === "cloud.drainMessages" ||
+    method === "cloud.busyState" ||
     method.startsWith("providers.remoteSignIn") ||
     method === "notify.send" ||
     method.startsWith("ledger.") ||
@@ -37019,6 +37020,7 @@ async function runServe(
       ): Promise<T> => {
         const release = cloudKeepAwakeModule.holdCloudBusy(layout.adeDir, reason, ttlMs);
         cloudWorkRunning.set(reason, (cloudWorkRunning.get(reason) ?? 0) + 1);
+        cloudKeepAwake.refreshState();
         let ranOk = false;
         let outcome: T;
         try {
@@ -37032,6 +37034,7 @@ async function runServe(
             cloudWorkRunning.delete(reason);
             release();
           }
+          cloudKeepAwake.refreshState();
           const shouldNoteUse = options?.noteUse === undefined
             ? true
             : typeof options.noteUse === "function"
@@ -38207,6 +38210,86 @@ async function runServe(
   }));
   keepAwakeService?.start();
   cloudKeepAwake?.start();
+  // Wire live busy↔idle transition watchers to `cloudKeepAwake.refreshState()`
+  // so `keep-awake.json` updates within ~200 ms of turn start/end, PTY busy
+  // transitions, or session exit instead of waiting for the 60 s interval.
+  const CLOUD_BUSY_CHAT_EDGE_TYPES = new Set([
+    "user_message",
+    "done",
+    "error",
+    "approval_request",
+    "pending_input_resolved",
+    "status",
+    "delegation_state",
+  ]);
+  const cloudBusyWatchedRuntimes = new WeakSet<object>();
+  const cloudBusyWatchCleanups = new Set<() => void>();
+  const cloudBusyProjectCleanups = new Map<string, () => void>();
+  const watchRuntimeForCloudBusy = (runtime: AdeRuntime | null | undefined, projectId?: string): void => {
+    if (!cloudKeepAwake || !runtime || cloudBusyWatchedRuntimes.has(runtime)) return;
+    cloudBusyWatchedRuntimes.add(runtime);
+    const keepAwake = cloudKeepAwake;
+    const unsubs: Array<() => void> = [];
+    if (typeof runtime.agentChatService?.subscribeToEvents === "function") {
+      unsubs.push(runtime.agentChatService.subscribeToEvents((envelope) => {
+        if (CLOUD_BUSY_CHAT_EDGE_TYPES.has(envelope.event.type)) keepAwake.refreshState();
+      }));
+    }
+    if (typeof runtime.ptyService?.onTrackedCliTurnStarted === "function") {
+      unsubs.push(runtime.ptyService.onTrackedCliTurnStarted(() => keepAwake.refreshState()));
+    }
+    if (typeof runtime.ptyService?.onTrackedCliTurnEnded === "function") {
+      unsubs.push(runtime.ptyService.onTrackedCliTurnEnded(() => keepAwake.refreshState()));
+    }
+    if (typeof runtime.eventBuffer?.subscribe === "function") {
+      unsubs.push(runtime.eventBuffer.subscribe((event) => {
+        const type = event.payload?.type;
+        if (
+          (event.category === "pty" && type === "pty_exit")
+          || (event.category === "runtime" && (
+            type === "terminal_session_changed"
+            || type === "agent_chat_session_ended"
+            || type === "lane_lifecycle_event"
+          ))
+        ) {
+          keepAwake.refreshState();
+        }
+      }));
+    }
+    if (unsubs.length > 0) {
+      const cleanup = () => {
+        for (const unsub of unsubs) unsub();
+      };
+      if (projectId) {
+        cloudBusyProjectCleanups.get(projectId)?.();
+        cloudBusyProjectCleanups.set(projectId, cleanup);
+      } else {
+        cloudBusyWatchCleanups.add(cleanup);
+      }
+    }
+  };
+  const watchAllBootedCloudScopes = (): void => {
+    if (!cloudKeepAwake) return;
+    for (const scope of scopeRegistry.listReady()) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
+    void personalChatScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
+    if (scouts) {
+      void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
+    }
+  };
+  if (cloudKeepAwake) {
+    cloudBusyWatchCleanups.add(scopeRegistry.onSyncScopeReady(() => {
+      watchAllBootedCloudScopes();
+    }));
+    cloudBusyWatchCleanups.add(scopeRegistry.onDispose((projectId) => {
+      cloudBusyProjectCleanups.get(projectId)?.();
+      cloudBusyProjectCleanups.delete(projectId);
+    }));
+    cloudBusyWatchCleanups.add(() => {
+      for (const cleanup of cloudBusyProjectCleanups.values()) cleanup();
+      cloudBusyProjectCleanups.clear();
+    });
+    watchAllBootedCloudScopes();
+  }
   // What a brain report needs to explain a missing project or a lost scope
   // (`shared/sentry/diagnostics.ts`). Read when a report is sent; no-ops
   // when Sentry is off.
@@ -39820,7 +39903,22 @@ async function runServe(
       }
       // Counted for a grow's restart now; held awake once it outlasts a short wait (a push with a slow hook).
       // Typing is never held: the hold's end counts as work, and typing must not renew work.
-      return remoteWork ? await remoteWorkHold.run(() => handler(request), { holdAwake: useKind === "work" }) : await handler(request);
+      const isTierRequestAnswer = request.method === "ade/actions/call"
+        && isRecord(request.params)
+        && request.params.name === "run_ade_action"
+        && isRecord(request.params.arguments)
+        && request.params.arguments.domain === "cloud"
+        && request.params.arguments.action === "tier_request_answer";
+      const touchesNonProjectScope = request.method === "personalChats.call"
+        || request.method === "bots.call"
+        || request.method === "bots.ask";
+      if (remoteWork) keepAwake.refreshState();
+      try {
+        return remoteWork ? await remoteWorkHold.run(() => handler(request), { holdAwake: useKind === "work" }) : await handler(request);
+      } finally {
+        if (touchesNonProjectScope) watchAllBootedCloudScopes();
+        if (remoteWork || isTierRequestAnswer) keepAwake.refreshState();
+      }
     }, handler);
   };
   const createHandler = (context?: { peerDeviceId: string | null; peerDeviceName?: string | null }, localProjectSocket = false) =>
@@ -39853,6 +39951,9 @@ async function runServe(
         : null,
       drainCloudMessages: cloudKeepAwake && cloudRest
         ? async () => await cloudRest.drainAnswer()
+        : null,
+      readCloudBusyState: cloudKeepAwake
+        ? () => cloudKeepAwake.readBusyState()
         : null,
       prepareCloudStop: cloudKeepAwake
         ? async ({ timeoutMs, diskGrowToGb, growId, forDelete, forSleep, chatsOnly }) => {
@@ -40242,6 +40343,8 @@ async function runServe(
     // A stopped brain must not describe itself in later reports from this process.
     for (const unregister of unregisterBrainDiagnostics) unregister();
     keepAwakeService?.dispose();
+    for (const cleanup of cloudBusyWatchCleanups) cleanup();
+    cloudBusyWatchCleanups.clear();
     cloudKeepAwake?.dispose();
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();

@@ -2653,7 +2653,13 @@ computer is put to sleep before it could report has not failed: it is put off
 (`update_state = 'deferred'`, shown to no client), and the next wake tries it
 again or any healthy boot settles it. It fails, with an alert, once the computer
 was awake 10 minutes with no report, came up and stopped by itself, or was
-updated on three wakes in a row with no report.
+updated on three wakes in a row with no report. If a resting computer failed an
+update while asleep and was stranded on the failed image (because provider
+auto-sleep kept resetting the running rollback clock), the next wake
+(`wakeOrUpdateComputer` → `rollbackFailedRestingUpdate`, `reason: "wake_rollback"`)
+automatically rolls it back to `previous_template` when `db_compat_level` still
+allows it, keeps `update_failed_template` excluded from automatic retries, and
+leaves the recovered computer awake (`sleepWhenIdle: false`).
 Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as

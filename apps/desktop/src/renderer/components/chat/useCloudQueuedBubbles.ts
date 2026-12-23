@@ -13,6 +13,7 @@ import { useCallback, useMemo, useRef } from "react";
 import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../account-directory/src/cloud/contract";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
+import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
 
 const EMPTY_MESSAGES: CloudChatQueuedMessage[] = [];
 const EMPTY_ENVELOPES: AgentChatEventEnvelope[] = [];
@@ -107,6 +108,40 @@ export function cloudWakeWaitLabel(state: {
   return null;
 }
 
+const FAILED_UPDATE_WAKE_FRESH_MS = 60_000;
+
+/**
+ * Deadline (ms since epoch) after which an asleep computer's queued-message
+ * spinner should clear unless its state changes first, or null if no deadline
+ * applies. Used to schedule one exact expiry timer in `AgentChatPane`.
+ */
+export function cloudQueueWaitExpiresAtMs(
+  open: readonly CloudChatQueuedMessage[],
+  state: {
+    laneChange: "move" | "resize" | null;
+    wake: CloudWakeOutcome["state"] | null | undefined;
+    computerAwake?: boolean;
+    computerUpdating?: boolean;
+    computerAsleep?: boolean;
+    computerUpdateFailed?: string | null;
+    wakeRequestedAtMs?: number | null;
+    connected: boolean;
+  },
+): number | null {
+  if (open.length === 0 || open.some((message) => message.state === "waiting_for_sign_in")) return null;
+  const isLaneMoveOrLaunch = state.laneChange === "move"
+    || state.laneChange === "resize"
+    || state.wake === "moving"
+    || state.wake === "launching"
+    || open.some((message) => message.launchId);
+  const isDelivering = state.connected || open.some((message) => message.state === "sending" || message.state === "delivered");
+  if (isLaneMoveOrLaunch || isDelivering || state.computerUpdating || state.computerAwake || !state.computerAsleep) {
+    return null;
+  }
+  const latestAttemptAt = Math.max(state.wakeRequestedAtMs ?? 0, ...open.map((message) => message.createdAt));
+  return latestAttemptAt + (state.computerUpdateFailed ? FAILED_UPDATE_WAKE_FRESH_MS : QUEUE_WAKE_FRESH_MS);
+}
+
 /**
  * What the working line says while queued messages wait, and since when (the
  * oldest). Null while none waits, or while a sign-in holds the chat (one
@@ -126,6 +161,14 @@ export function cloudQueueWaitLine(
     computerAwake?: boolean;
     /** The computer is updating its image as part of waking. */
     computerUpdating?: boolean;
+    /** The computer currently reports `asleep` or `stopped` (not waking/running). */
+    computerAsleep?: boolean;
+    /** The computer's last image update failed; non-null when `update.state === "failed"`. */
+    computerUpdateFailed?: string | null;
+    /** When this window last sent a message to wake the computer. */
+    wakeRequestedAtMs?: number | null;
+    /** Current wall-clock time (ms), injectable for deterministic tests. */
+    nowMs?: number;
     /** A DAEX Cloud Mac starts rather than wakes. */
     isMac?: boolean;
     /** The chat's connection to its computer is up again. */
@@ -134,12 +177,23 @@ export function cloudQueueWaitLine(
   },
 ): { sinceMs: number; label: string | null } | null {
   if (open.length === 0 || open.some((message) => message.state === "waiting_for_sign_in")) return null;
-  const sinceMs = Math.min(...open.map((message) => message.createdAt));
+  const now = state.nowMs ?? Date.now();
+  const oldestCreatedAt = Math.min(...open.map((message) => message.createdAt));
+  const expiresAt = cloudQueueWaitExpiresAtMs(open, state);
+  // When the computer is confirmed asleep/stopped and not actively updating,
+  // never show an endless "Waking the computer…" spinner hours after a failed
+  // or stalled wake: clear the spinner once the wake window has elapsed (or
+  // after 1 minute when the computer's update is already in a failed state).
+  if (expiresAt != null && now >= expiresAt) return null;
+  const isDelivering = state.connected || open.some((message) => message.state === "sending" || message.state === "delivered");
+  const sinceMs = state.wakeRequestedAtMs != null && state.wakeRequestedAtMs > oldestCreatedAt
+    ? state.wakeRequestedAtMs
+    : oldestCreatedAt;
   let label: string | null;
   if (state.laneChange === "move" || state.wake === "moving") label = "Moving to the new computer…";
   else if (state.laneChange === "resize") label = "Changing the computer's size…";
   else if (state.wake === "launching" || open.some((message) => message.launchId)) label = "Starting a new computer…";
-  else if (state.connected || open.some((message) => message.state === "sending" || message.state === "delivered")) label = `Starting ${state.agentLabel}…`;
+  else if (isDelivering) label = `Starting ${state.agentLabel}…`;
   else if (state.computerUpdating || state.computerAwake || state.waking) {
     label = cloudWakeWaitLabel({
       connected: false,

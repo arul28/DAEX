@@ -3,10 +3,16 @@ import { ArrowRight } from "@phosphor-icons/react";
 import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneTierTiming } from "../../../shared/cloudLaneLife";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import type { TerminalSessionSummary } from "../../../shared/types/sessions";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import { cloudTierChangeRateText, cloudTierHoldsDisk, cloudTierHoursOnText, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf, cloudTierRateNowMilli, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import { ipcErrorMessage } from "../../lib/format";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import type { CrossMachineMachineLanes } from "../../state/appStore";
+import { useCrossMachineSessionById, useRetainedCrossMachineSlices, useSessionsForPin } from "../../state/crossMachineLanes";
+import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { CloudSizeCards } from "../settings/cloudDashboard/CloudSizeCards";
 import { cn } from "../ui/cn";
@@ -60,6 +66,116 @@ function hoursText(leftMilli: number | null, tier: CloudTier | null, words: Clou
   return leftMilli == null || !tier ? null : cloudTierHoursOnText({ ...tier, multiplierMilli: cloudTierRateNowMilli(tier, view) }, leftMilli, words);
 }
 
+export type CloudTierTurnState = "busy" | "idle" | "unknown";
+
+export type CloudTierSessionFacts = Pick<
+  TerminalSessionSummary,
+  "id" | "status" | "runtimeState" | "archivedAt" | "activeBackgroundTaskCount" | "backgroundWork"
+>;
+
+/** True when a session currently has an active running turn or live background work. */
+export function isCloudTierSessionBusy(session: CloudTierSessionFacts): boolean {
+  if (session.archivedAt) return false;
+  return (session.status === "running" && session.runtimeState === "running")
+    || (session.activeBackgroundTaskCount ?? 0) > 0
+    || (session.backgroundWork?.workingCount ?? 0) > 0;
+}
+
+/** True when a remote project binding belongs to the target cloud computer being resized. */
+export function bindingMatchesCloudTarget(input: {
+  binding: OpenProjectBinding | null | undefined;
+  targetInstanceId: string;
+  targetMachineKey: string | null;
+  retainedSlices: readonly Pick<CrossMachineMachineLanes, "binding" | "accountMachineKey">[];
+}): boolean {
+  const { binding, targetInstanceId, targetMachineKey, retainedSlices } = input;
+  if (!binding || binding.kind !== "remote") return false;
+  const normalizedTarget = targetInstanceId.trim().toLowerCase();
+  if (!normalizedTarget) return false;
+  if (
+    binding.hostname?.trim().toLowerCase() === normalizedTarget
+    || binding.targetId.trim().toLowerCase() === normalizedTarget
+  ) {
+    return true;
+  }
+  if (targetMachineKey) {
+    for (const slice of retainedSlices) {
+      if (slice.binding?.key === binding.key && slice.accountMachineKey && sameMachineKey(slice.accountMachineKey, targetMachineKey)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Aggregates sessions across all slices/pins verified to belong to the target
+ * cloud computer (`targetInstanceId` / `targetMachineKey`), so an idle project
+ * on another machine (or one idle slice on a multi-project box) can never mask
+ * a running turn on the computer being resized.
+ */
+export function collectCloudTargetSessions(input: {
+  targetInstanceId: string;
+  targetMachineKey: string | null;
+  pinMatchesTarget: boolean;
+  directPinSessions: readonly CloudTierSessionFacts[] | null;
+  retainedSlices: readonly Pick<CrossMachineMachineLanes, "binding" | "targetId" | "accountMachineKey" | "sessions">[];
+}): CloudTierSessionFacts[] {
+  const normalizedTarget = input.targetInstanceId.trim().toLowerCase();
+  const byId = new Map<string, CloudTierSessionFacts>();
+  const add = (sessions: readonly CloudTierSessionFacts[] | null | undefined) => {
+    if (!sessions) return;
+    for (const session of sessions) {
+      const existing = byId.get(session.id);
+      if (!existing || (!isCloudTierSessionBusy(existing) && isCloudTierSessionBusy(session))) {
+        byId.set(session.id, session);
+      }
+    }
+  };
+  if (input.pinMatchesTarget) add(input.directPinSessions);
+  for (const slice of input.retainedSlices) {
+    const hostMatch = normalizedTarget !== "" && (
+      (slice.binding?.kind === "remote" && slice.binding.hostname?.trim().toLowerCase() === normalizedTarget)
+      || slice.targetId?.trim().toLowerCase() === normalizedTarget
+    );
+    const keyMatch = Boolean(input.targetMachineKey && slice.accountMachineKey && sameMachineKey(slice.accountMachineKey, input.targetMachineKey));
+    if (hostMatch || keyMatch) add(slice.sessions);
+  }
+  return [...byId.values()];
+}
+
+/**
+ * Resolves whether the target cloud computer is currently known resting
+ * (`"idle"`), known running a turn (`"busy"`), or awake with machine-wide idle
+ * state left to the main-process live check (`"unknown"`).
+ *
+ * Renderer session slices only cover projects open in this window, so an idle
+ * list on an awake computer never skips the main-process machine-wide idle
+ * check (`cloud.busyState` / `keep-awake.json`) — another project on the same
+ * computer could still be mid-turn.
+ */
+export function resolveCloudTierTurnState(input: {
+  resting: boolean;
+  pinSessions: readonly CloudTierSessionFacts[] | null;
+  requestedSession: CloudTierSessionFacts | null;
+}): CloudTierTurnState {
+  if (input.resting) return "idle";
+  if (input.requestedSession && isCloudTierSessionBusy(input.requestedSession)) return "busy";
+  if (input.pinSessions?.some(isCloudTierSessionBusy)) return "busy";
+  return "unknown";
+}
+
+/**
+ * Effective start timing for the tier-change card: when the chat/computer is
+ * already known idle, start immediately (`"now"`) rather than parking on
+ * wait-for-idle; when a turn is active (or state is unknown on an awake box),
+ * default to `"idle"` unless the person explicitly opts into stopping now.
+ */
+export function resolveCloudTierTiming(turnState: CloudTierTurnState, stopTurn: boolean): CloudLaneTierTiming {
+  if (turnState === "idle") return "now";
+  return stopTurn ? "now" : "idle";
+}
+
 export function CloudTierChangeCard({
   facts,
   account,
@@ -109,9 +225,47 @@ export function CloudTierChangeCard({
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
   const diskMode = diskOnly;
   const [busy, setBusy] = useState<CloudLaneTierTiming | null>(null);
-  // One action: by default the change starts once the agent finishes its turn.
+  // Only shown and honored when a turn is running (or unknown on an awake box).
   const [stopTurn, setStopTurn] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const chatScope = useChatRuntimeScope();
+  const sessionPin = request?.chatPin ?? chatScope.binding;
+  const cloudIndex = useAdeCloudLaneComputers();
+  const retainedSlices = useRetainedCrossMachineSlices();
+  const targetMachineKey = useMemo(() => {
+    const targetInstanceId = facts.instanceId.trim().toLowerCase();
+    const matchedCloud = cloudIndex.cloudComputers.find((entry) => entry.instanceId.toLowerCase() === targetInstanceId)
+      ?? cloudIndex.computers.find((entry) => entry.instanceId.toLowerCase() === targetInstanceId)
+      ?? null;
+    return matchedCloud?.machineKey ?? null;
+  }, [cloudIndex.cloudComputers, cloudIndex.computers, facts.instanceId]);
+  const pinMatchesTarget = useMemo(
+    () => bindingMatchesCloudTarget({
+      binding: sessionPin,
+      targetInstanceId: facts.instanceId,
+      targetMachineKey,
+      retainedSlices,
+    }),
+    [facts.instanceId, retainedSlices, sessionPin, targetMachineKey],
+  );
+  const directPinSessions = useSessionsForPin(pinMatchesTarget ? sessionPin : null);
+  const requestedSession = useCrossMachineSessionById(pinMatchesTarget ? (request?.chatSessionId ?? null) : null);
+  const resolvedSessions = useMemo(
+    () => collectCloudTargetSessions({
+      targetInstanceId: facts.instanceId,
+      targetMachineKey,
+      pinMatchesTarget,
+      directPinSessions,
+      retainedSlices,
+    }),
+    [directPinSessions, facts.instanceId, pinMatchesTarget, retainedSlices, targetMachineKey],
+  );
+  const turnState = resolveCloudTierTurnState({
+    resting: computer?.resting === true,
+    pinSessions: resolvedSessions,
+    requestedSession,
+  });
+  const effectiveTiming = resolveCloudTierTiming(turnState, stopTurn);
   const from = tiers.find((tier) => tier.id === facts.fromSizeId) ?? null;
   // A disk-only grow stays at the size it has: the same size with a bigger disk is the server's disk grow.
   const to = tiers.find((tier) => tier.id === (diskMode ? facts.fromSizeId : picked)) ?? null;
@@ -164,7 +318,13 @@ export function CloudTierChangeCard({
     : !to || !changed
     ? `Change the size of ${facts.laneName}`
     : move ? `Move ${facts.laneName} to a ${to.label} computer?` : `Change ${facts.laneName} to ${to.label}?`;
-  const startLabel = diskMode ? (growDiskGb ? `Grow to ${growDiskGb} GB` : "Grow disk") : move ? "Move it" : "Change size";
+  const startLabel = diskMode
+    ? (growDiskGb ? `Grow to ${growDiskGb} GB` : "Grow disk")
+    : turnState === "idle"
+      ? (move ? "Move now" : "Change size now")
+      : turnState === "busy"
+        ? (stopTurn ? (move ? "Move now" : "Change size now") : "Wait for turn to finish")
+        : (move ? "Move it" : "Change size");
 
   return (
     <div className={cn("adecl-tier", className)} data-cloud-tier-card={request?.requestId ?? "person"}>
@@ -273,14 +433,14 @@ export function CloudTierChangeCard({
       {!available ? <p className="adecl-muted">{CLOUD_LANE_LIFE_UNAVAILABLE}</p> : null}
 
       <div className="adecl-tier-actions">
-        {startable && !computer?.resting ? (
+        {startable && turnState !== "idle" ? (
           <label className="adecl-tier-now-check">
             <input type="checkbox" checked={stopTurn} onChange={(event) => setStopTurn(event.target.checked)} />
-            <span>Stop the running turn and do it now</span>
+            <span>{turnState === "busy" ? "Stop the running turn and do it now" : "Stop any running turn and do it now"}</span>
           </label>
         ) : <span />}
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={busy != null || notNowBusy} onClick={onNotNow}>{notNowLabel}</button>
-        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!startable || !available || !diskFits || busy != null} onClick={() => void start(stopTurn ? "now" : "idle")}>
+        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!startable || !available || !diskFits || busy != null} onClick={() => void start(effectiveTiming)}>
           {busy ? "Starting…" : startLabel}
         </button>
       </div>

@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { generateKeyPairSync } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { DesktopPairedMachineCredentials } from "../../../shared/types/pairedRuntime";
 import {
@@ -22,6 +22,7 @@ import {
 class FakeWebSocket extends EventEmitter {
   readyState = 0;
   bufferedAmount = 0;
+  readonly rawSent: Array<string | Buffer> = [];
 
   constructor(
     private readonly onSend: (text: string, ws: FakeWebSocket) => void,
@@ -37,6 +38,7 @@ class FakeWebSocket extends EventEmitter {
   }
 
   send(data: string | Buffer): void {
+    this.rawSent.push(data);
     this.onSend(data.toString(), this);
   }
 
@@ -633,5 +635,57 @@ describe("openSyncRuntimeTransport", () => {
     expect(received).toHaveLength(1);
     expect((received[0] as { type: string; payload: { data: string } }).payload.data).toBe("B".repeat(4_096));
     connection.close();
+  });
+
+  it("sends compressed outbound ADE1 binary frames after binaryEnvelopes hello_ok and derives /prewarm URLs", async () => {
+    const { deriveRelayPrewarmUrl, openPairedSyncConnection } = await import("./syncRuntimeTransport");
+    const { parseSyncEnvelopeFrame } = await import("../sync/syncProtocol");
+
+    const hexKey = "a".repeat(48);
+    expect(deriveRelayPrewarmUrl(`wss://relay.example/connect/${hexKey}?ready=2`)).toBe(`https://relay.example/prewarm/${hexKey}`);
+    expect(deriveRelayPrewarmUrl("wss://relay.example/connect/g1.guest-token")).toBeNull();
+
+    const socket = new FakeWebSocket((frame) => {
+      if (socket.rawSent.length === 1) {
+        const hello = parseSyncEnvelopeFrame(frame);
+        socket.receive(encodeSyncEnvelope({
+          type: "hello_ok",
+          requestId: hello.requestId,
+          payload: {
+            brain: { deviceId: "host-1", deviceName: "Cloud Box", platform: "linux", siteId: "host-site-1" },
+            compression: { codec: "deflate" },
+            features: { rpcChannel: true, portForward: true, binaryEnvelopes: true },
+          },
+        }));
+      }
+    });
+    const authed = await openPairedSyncConnection({
+      endpoint: "wss://relay.example/sync",
+      credentials: credentials(),
+      createWebSocket: () => socket as unknown as WebSocket,
+    });
+    authed.send("rpc_data", { channelId: "c1", data: "Z".repeat(4_096) });
+    expect(Buffer.isBuffer(socket.rawSent[1])).toBe(true);
+    expect((parseSyncEnvelopeFrame(socket.rawSent[1]).payload as { data: string }).data).toBe("Z".repeat(4_096));
+    authed.close();
+  });
+
+  it("fast-fails non-waiting relay ready after RELAY_READY_TIMEOUT_MS instead of waiting 10s", async () => {
+    const { RELAY_READY_TIMEOUT_MS } = await import("./syncRuntimeTransport");
+    vi.useFakeTimers();
+    try {
+      const stalledSocket = new FakeWebSocket(() => {});
+      const opening = openSyncEnvelopeConnection({
+        endpoint: `wss://relay.example/connect/${"a".repeat(48)}`,
+        connectTimeoutMs: 10_000,
+        createWebSocket: () => stalledSocket as unknown as WebSocket,
+      });
+      stalledSocket.receive(JSON.stringify({ t: "accepted", v: 2 }));
+      const settled = opening.then(() => "ok", (err: Error) => err.message);
+      await vi.advanceTimersByTimeAsync(RELAY_READY_TIMEOUT_MS);
+      await expect(settled).resolves.toContain(`after ${RELAY_READY_TIMEOUT_MS}ms`);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

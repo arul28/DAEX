@@ -1,3 +1,6 @@
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { peekLocalSceneHeight, rememberLocalSceneHeight } from "./sceneLocalCache";
+
 /**
  * What a scene remembers across mounts in this window.
  *
@@ -33,11 +36,23 @@ export function hasScenePlayed(scopeKey: string | null): boolean {
 /** Last measured height per scene, so a placeholder holds the space it will take. */
 const knownHeights = new Map<string, number>();
 export function knownSceneHeight(scopeKey: string | null): number | null {
-  return (scopeKey && knownHeights.get(scopeKey)) || null;
+  if (!scopeKey) return null;
+  return knownHeights.get(scopeKey) ?? peekLocalSceneHeight(scopeKey);
 }
-export function rememberSceneHeight(scopeKey: string | null, height: number): void {
-  if (scopeKey) knownHeights.set(scopeKey, height);
+export function rememberSceneHeight(
+  scopeKey: string | null,
+  height: number,
+  options?: { isRemote?: boolean },
+): void {
+  if (!scopeKey) return;
+  knownHeights.set(scopeKey, height);
+  rememberLocalSceneHeight(scopeKey, height, options);
 }
+
+registerAccountOwnedCache("sceneDocumentCache", () => {
+  knownHeights.clear();
+  playedScopes.clear();
+});
 
 /**
  * Built documents and their prepared URLs. A remount of the same scene in the

@@ -204,6 +204,12 @@ export type CloudChatApprovals = {
    * the "ADE note:" prefix. Unset where the chat service can't.
    */
   noteForNextTurn?: (chatSessionId: string, note: string) => void;
+  /**
+   * True when the chat already has an active/accepted turn or received a non-host
+   * user message after the size-request card / host restart (anchored strictly on
+   * host-local transcript state, immune to desktop/cloud clock skew).
+   */
+  chatResumedSince?: (chatSessionId: string, requestId: string) => Promise<boolean>;
 };
 
 export type CloudAgentActionDeps = {

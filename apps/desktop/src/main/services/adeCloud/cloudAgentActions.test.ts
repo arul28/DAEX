@@ -1073,4 +1073,74 @@ describe("ADE Cloud agent actions: approvals", () => {
       }
     });
   });
+
+  it("skips queueing a late post-resize online wake when the user already resumed the chat", async () => {
+    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
+    const { buildCloudTierRequestCard, cloudTierRequestToldOfCard } = await import("../../../shared/cloudTierRequest");
+    const requestId = "req_late_wake";
+    let storedCard = buildCloudTierRequestCard(
+      {
+        requestId,
+        instanceId: "inst_1",
+        computerName: "DAEX Cloud Approval Flow",
+        fromSizeId: "medium",
+        toSizeId: "xlarge",
+        toLabel: "X-Large",
+        reason: "Needs more memory",
+        chatSessionId: "chat_1",
+      },
+      { from: "Medium", rate: "2×" },
+    );
+    const tellAgent = vi.fn(async () => undefined);
+    const notices: string[] = [];
+    let resumed = true;
+    const { actions } = buildCloudTierRequestActions({
+      resolveMachine: async () => { throw new Error("unused"); },
+      logger: {},
+      approvals: {
+        requestChatInput: async () => ({ decision: "decline", answers: {} }),
+        permissionLevel: () => null,
+        isAutomationRun: async () => false,
+        notice: (_id, message) => { notices.push(message); },
+        readCard: async () => storedCard,
+        postCard: async (_id, card) => { storedCard = card; },
+        tellAgent,
+        chatResumedSince: async () => resumed,
+      },
+    });
+
+    const skipped = await actions.tier_request_answer({
+      chatSessionId: "chat_1",
+      requestId,
+      answer: "idle",
+      outcome: "online",
+    });
+    expect(skipped).toEqual({ answered: true, toldAgent: false });
+    expect(tellAgent).not.toHaveBeenCalled();
+    expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
+    expect(notices).toEqual(["DAEX Cloud Approval Flow now runs at X-Large."]);
+
+    resumed = false;
+    storedCard = buildCloudTierRequestCard(
+      {
+        requestId: "req_normal_wake",
+        instanceId: "inst_1",
+        computerName: "DAEX Cloud Approval Flow",
+        fromSizeId: "medium",
+        toSizeId: "xlarge",
+        toLabel: "X-Large",
+        reason: "Needs more memory",
+        chatSessionId: "chat_1",
+      },
+      { from: "Medium", rate: "2×" },
+    );
+    const woke = await actions.tier_request_answer({
+      chatSessionId: "chat_1",
+      requestId: "req_normal_wake",
+      answer: "idle",
+      outcome: "online",
+    });
+    expect(woke).toEqual({ answered: true, toldAgent: true });
+    expect(tellAgent).toHaveBeenCalledTimes(1);
+  });
 });

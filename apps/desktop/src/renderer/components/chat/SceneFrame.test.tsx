@@ -6,9 +6,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ChatRuntimeScopeProvider } from "./ChatRuntimeScope";
 import { MarkdownBlock } from "./chatMarkdownBlock";
-import { SceneFrame } from "./SceneFrame";
+import { SceneAnswerContext, SceneFrame } from "./SceneFrame";
 import { SCENE_STILL_INDEX_WAIT_MS } from "./useSceneStillLatch";
+import {
+  resetSceneScrollTrackerForTests,
+  SCENE_ACTIVATE_DWELL_MS,
+  SCENE_SCROLL_QUIET_MS,
+} from "./useSceneOnScreen";
+import { knownSceneHeight } from "./sceneDocumentCache";
+import { peekLocalSceneStill } from "./sceneLocalCache";
 import { rememberSceneStill, resetSceneStillsForTest } from "./sceneStillStore";
+import { publishAccountStatus } from "../../lib/account";
+import type { AdeAccountStatus } from "../../../shared/types";
 import {
   postSceneMessage,
   SCENE_STILL_DATA_URL,
@@ -24,6 +33,15 @@ const REMOTE_BINDING = {
   runtimeName: "Remote",
   projectId: "project-1",
   rootPath: "/remote/project",
+  displayName: "Project",
+};
+
+/** A chat running on this computer: local project artifact protocol applies. */
+const LOCAL_BINDING = {
+  kind: "local" as const,
+  key: "local:project-1",
+  projectId: "project-1",
+  rootPath: "/local/project",
   displayName: "Project",
 };
 
@@ -73,7 +91,165 @@ describe("SceneFrame", () => {
     }
   });
 
-  /* ─────────────────────── settle-time still ─────────────────────── */
+  it("uses ade-scene://font protocol URLs synchronously when desktop scene.prepare is available", async () => {
+    const prepare = vi.fn(async (_html: string) => "ade-scene://view/prepared-font-test");
+    (window as unknown as { ade?: unknown }).ade = { scene: { prepare } };
+    try {
+      render(<SceneFrame source={'<div id="n">3</div>'} live scopeKey={null} />);
+      const frame = await screen.findByTestId("chat-scene-frame");
+      expect(frame.getAttribute("src")).toBe("ade-scene://view/prepared-font-test");
+      const preparedHtml = prepare.mock.calls[0]?.[0] ?? "";
+      expect(preparedHtml).toContain("url(ade-scene://font/geist.woff2)");
+      expect(preparedHtml).toContain("url(ade-scene://font/jetbrains-mono.woff2)");
+      expect(preparedHtml).not.toContain("data:font/woff2;base64,");
+    } finally {
+      delete (window as unknown as { ade?: unknown }).ade;
+    }
+  });
+
+  it("avoids ade-scene://font URLs in browserMock and rebuilds without them when prepare returns a non-ade-scene URL", async () => {
+    const prepare = vi.fn(async (_html: string) => "blob:mock-scene-1");
+    (window as unknown as { ade?: unknown; __adeBrowserMock?: boolean }).ade = { scene: { prepare } };
+    (window as unknown as { __adeBrowserMock?: boolean }).__adeBrowserMock = true;
+    try {
+      const mockView = render(<SceneFrame source={'<div id="bm">1</div>'} live scopeKey={null} />);
+      const frame = await screen.findByTestId("chat-scene-frame");
+      expect(frame.getAttribute("src")).toBe("blob:mock-scene-1");
+      expect(prepare.mock.calls[0]?.[0] ?? "").not.toContain("ade-scene://font/");
+      mockView.unmount();
+
+      // Even without __adeBrowserMock, a non-`ade-scene:` URL triggers fallback rebuild without protocol fonts.
+      delete (window as unknown as { __adeBrowserMock?: boolean }).__adeBrowserMock;
+      prepare.mockClear();
+      render(<SceneFrame source={'<div id="fb">2</div>'} live scopeKey={null} />);
+      await screen.findByTestId("chat-scene-frame");
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(prepare.mock.calls[0]?.[0] ?? "").toContain("ade-scene://font/");
+      expect(prepare.mock.calls[1]?.[0] ?? "").not.toContain("ade-scene://font/");
+    } finally {
+      delete (window as unknown as { __adeBrowserMock?: boolean }).__adeBrowserMock;
+      delete (window as unknown as { ade?: unknown }).ade;
+    }
+  });
+
+  /**
+   * Turning `sceneLive` false at turn-end or recording a reader reply must
+   * update `<SceneFrame>` in place without unmounting the live `<iframe>`.
+   */
+  it("keeps the mounted scene iframe alive across turn completion and scene answers in MarkdownBlock", async () => {
+    stubShellRect({});
+    stubSceneCaptureBridge();
+    const body = ["```scene", '<div id="n">3</div>', "```"].join("\n");
+    const { rerender } = render(
+      <SceneAnswerContext.Provider value={null}>
+        <MarkdownBlock markdown={body} sceneScopeKey="row-stable" sceneLive />
+      </SceneAnswerContext.Provider>,
+    );
+    const frameBefore = await screen.findByTestId("chat-scene-frame") as HTMLIFrameElement;
+    act(() => { postSceneMessage(frameBefore, "ready"); });
+
+    const posted: unknown[] = [];
+    const origContentWindow = frameBefore.contentWindow;
+    const postMessageSpy = vi.fn((msg: unknown) => { posted.push(msg); });
+    Object.defineProperty(frameBefore, "contentWindow", {
+      configurable: true,
+      value: { postMessage: postMessageSpy },
+    });
+
+    // Turn finishes (`sceneLive: true -> false`, `runnableCode: false -> true`) and user replies.
+    rerender(
+      <SceneAnswerContext.Provider value={new Map([["row-stable", "Ship it"]])}>
+        <MarkdownBlock markdown={body} sceneScopeKey="row-stable" sceneLive={false} runnableCode />
+      </SceneAnswerContext.Provider>,
+    );
+    const frameAfter = screen.getByTestId("chat-scene-frame") as HTMLIFrameElement;
+    expect(frameAfter).toBe(frameBefore);
+    await waitFor(() =>
+      expect(posted.some((m) => (m as { type?: string; payload?: { text?: string } })?.type === "answered"
+        && (m as { payload?: { text?: string } })?.payload?.text === "Ship it")).toBe(true),
+    );
+    Object.defineProperty(frameBefore, "contentWindow", { configurable: true, value: origContentWindow });
+    resetSceneStillsForTest();
+    delete (window as unknown as { ade?: unknown }).ade;
+  });
+
+  /**
+   * Programmatic `scrollTop` adjustments (chat open, pin-to-bottom) must not
+   * trigger the user-scroll dwell gate, while active user wheel scrolling still
+   * holds off mounting frames until scrolling pauses.
+   */
+  it("activates immediately after programmatic scroll but gates newly mounted virtualized rows during user scroll", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    resetSceneScrollTrackerForTests();
+    const originalIO = globalThis.IntersectionObserver;
+    let observerCallback: IntersectionObserverCallback | null = null;
+    class FakeIO {
+      constructor(cb: IntersectionObserverCallback) { observerCallback = cb; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() { return []; }
+      readonly root = null;
+      readonly rootMargin = "";
+      readonly thresholds = [0];
+    }
+    (globalThis as unknown as { IntersectionObserver: typeof IntersectionObserver }).IntersectionObserver =
+      FakeIO as unknown as typeof IntersectionObserver;
+    const prepare = vi.fn(async () => "ade-scene://view/scroll-test");
+    (window as unknown as { ade?: unknown }).ade = { scene: { prepare } };
+    try {
+      // 1. Programmatic scroll (no wheel/touch/key): 0 ms dwell when intersecting.
+      const first = render(
+        <div data-testid="scroller" style={{ overflowY: "auto" }}>
+          <SceneFrame source={'<div id="p">1</div>'} live={false} scopeKey={null} />
+        </div>,
+      );
+      act(() => {
+        screen.getByTestId("scroller").dispatchEvent(new Event("scroll"));
+        observerCallback?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByTestId("chat-scene-frame")).toBeTruthy();
+      first.unmount();
+
+      // 2. Virtualized row mounting MID-SCROLL inside an already-wheeling scroller:
+      // neither `scene.prepare` nor the iframe runs until user scrolling pauses.
+      prepare.mockClear();
+      const { rerender } = render(
+        <div data-testid="scroller" style={{ overflowY: "auto" }}>
+          <SceneFrame source={'<div id="anchor">0</div>'} live={false} scopeKey={null} />
+        </div>,
+      );
+      act(() => {
+        const pane = screen.getByTestId("scroller");
+        pane.dispatchEvent(new WheelEvent("wheel", { deltaY: 180, bubbles: true }));
+        pane.dispatchEvent(new Event("scroll"));
+      });
+      // Mount a brand-new virtualized row mid-scroll (fresh hook instance).
+      rerender(
+        <div data-testid="scroller" style={{ overflowY: "auto" }}>
+          <SceneFrame key="virt-2" source={'<div id="u">2</div>'} live={false} scopeKey={null} />
+        </div>,
+      );
+      act(() => {
+        observerCallback?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByTestId("chat-scene-frame")).toBeNull();
+      expect(prepare).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SCENE_ACTIVATE_DWELL_MS + SCENE_SCROLL_QUIET_MS + 20);
+      });
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("chat-scene-frame")).toBeTruthy();
+    } finally {
+      (globalThis as unknown as { IntersectionObserver: typeof IntersectionObserver }).IntersectionObserver = originalIO;
+      delete (window as unknown as { ade?: unknown }).ade;
+      resetSceneScrollTrackerForTests();
+      vi.useRealTimers();
+    }
+  });
 
   /**
    * The picture a scene leaves behind, taken when it STOPS MOVING rather than
@@ -381,6 +557,72 @@ describe("SceneFrame", () => {
       const frame = screen.getByTestId("chat-scene-frame") as HTMLIFrameElement;
       expect(frame.style.opacity).toBe("0");
     });
+
+    /**
+     * Remote chats must NOT write stills to this computer's local project
+     * artifact folder (they have no local project owner and leaked unpruned
+     * PNGs on disk). Instead they persist to the account-scoped local cache,
+     * hit at 0 ms on reopen without firing remote `listArtifacts`, and clear on
+     * account drop.
+     */
+    it("caches remote stills and heights locally without calling local storeStill, and clears on account drop", async () => {
+      stubShellRect({});
+      const bridge = stubSceneCaptureBridge();
+      const firstMount = render(
+        <ChatRuntimeScopeProvider
+          pin={REMOTE_BINDING}
+          binding={REMOTE_BINDING}
+          laneId={null}
+          sessionId="chat-remote-cache"
+        >
+          <SceneFrame source={'<div id="n">3</div>'} live scopeKey="row-remote-cache" />
+        </ChatRuntimeScopeProvider>,
+      );
+      const frame = await screen.findByTestId("chat-scene-frame");
+      act(() => {
+        postSceneMessage(frame, "ready", 360);
+        postSceneMessage(frame, "settled", 360);
+      });
+      await waitFor(() => expect(bridge.snapshot).toHaveBeenCalledTimes(1));
+      await act(async () => { await Promise.resolve(); });
+      // Remote chat never writes into local project `.ade/artifacts`.
+      expect(bridge.storeStill).not.toHaveBeenCalled();
+      expect(knownSceneHeight("row-remote-cache")).toBe(360);
+      firstMount.unmount();
+
+      // Reopen settled: hits local cache immediately with zero remote listArtifacts calls.
+      bridge.listArtifacts.mockClear();
+      const secondMount = render(
+        <ChatRuntimeScopeProvider
+          pin={REMOTE_BINDING}
+          binding={REMOTE_BINDING}
+          laneId={null}
+          sessionId="chat-remote-cache-reopen"
+        >
+          <SceneFrame source={'<div id="n">3</div>'} live={false} scopeKey="row-remote-cache" />
+        </ChatRuntimeScopeProvider>,
+      );
+      expect(screen.getByTestId("chat-scene-snapshot").getAttribute("src")).toBe(SCENE_STILL_DATA_URL);
+      expect(bridge.listArtifacts).not.toHaveBeenCalled();
+      secondMount.unmount();
+
+      // Account switch wipes local cached stills and remembered heights via `registerAccountOwnedCache`.
+      const makeStatus = (userId: string): AdeAccountStatus => ({
+        signedIn: true,
+        userId,
+        email: null,
+        name: null,
+        expiresAt: null,
+        provider: null,
+        imageUrl: null,
+      } as AdeAccountStatus);
+      act(() => {
+        publishAccountStatus(makeStatus("user-a"));
+        publishAccountStatus(makeStatus("user-b"));
+      });
+      expect(knownSceneHeight("row-remote-cache")).toBeNull();
+      expect(peekLocalSceneStill("row-remote-cache", "dark")).toBeNull();
+    });
   });
 
   /**
@@ -458,11 +700,11 @@ describe("SceneFrame", () => {
       expect(screen.queryByTestId("chat-scene-snapshot")).toBeNull();
     });
 
-    it("stops waiting for a slow index and runs the scene", async () => {
+    it("runs a remote settled scene immediately without waiting for a slow index", async () => {
       vi.useFakeTimers();
       try {
         stubSceneCaptureBridge({});
-        // Never answers: the read is in flight for the whole test.
+        // Never answers: remote chats must not hold a blank box for 1.5 s.
         (window as unknown as { ade: { computerUse: { listArtifacts: unknown } } })
           .ade.computerUse.listArtifacts = vi.fn(() => new Promise(() => {}));
         render(
@@ -470,9 +712,33 @@ describe("SceneFrame", () => {
             pin={REMOTE_BINDING}
             binding={REMOTE_BINDING}
             laneId={null}
-            sessionId="chat-slow"
+            sessionId="chat-slow-remote"
           >
-            <SceneFrame source={'<div id="n">3</div>'} live={false} scopeKey="row-slow" />
+            <SceneFrame source={'<div id="n">3</div>'} live={false} scopeKey="row-slow-remote" />
+          </ChatRuntimeScopeProvider>,
+        );
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(screen.getByTestId("chat-scene-frame")).toBeTruthy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("stops waiting for a slow local index and runs the scene", async () => {
+      vi.useFakeTimers();
+      try {
+        stubSceneCaptureBridge({});
+        // Never answers: a slow local broker still falls back after the bounded wait.
+        (window as unknown as { ade: { computerUse: { listArtifacts: unknown } } })
+          .ade.computerUse.listArtifacts = vi.fn(() => new Promise(() => {}));
+        render(
+          <ChatRuntimeScopeProvider
+            pin={LOCAL_BINDING}
+            binding={LOCAL_BINDING}
+            laneId={null}
+            sessionId="chat-slow-local"
+          >
+            <SceneFrame source={'<div id="n">3</div>'} live={false} scopeKey="row-slow-local" />
           </ChatRuntimeScopeProvider>,
         );
         expect(screen.queryByTestId("chat-scene-frame")).toBeNull();
