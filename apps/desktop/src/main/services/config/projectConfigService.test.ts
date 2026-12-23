@@ -547,6 +547,17 @@ describe("projectConfigService - what a repository can bring into the data folde
       theirGit("branch", "-q", "-M", branch);
       stopPull({ "secrets/api-keys.json": "theirs" }, "--rebase");
     } },
+    { name: "a file a stopped merge left behind with lines of the person's own in it", opens: false, known: usedHere, arrange: async ({ adeDir, clone, mine, open, push, commitMine, theirGit, stopPull }) => {
+      const lines = (first: string, last: string) => [first, ...Array.from({ length: 20 }, (_, at) => `line ${at}`), last, ""].join("\n");
+      push({ "../plan.txt": lines("first", "last") });
+      clone();
+      mine({ "ade.db": "mine", "../plan.txt": lines("mine", "last") });
+      commitMine("../plan.txt");
+      expect(await open()).toBe(true);
+      theirGit("rm", "-q", "plan.txt");
+      stopPull({ "automation-rules.state.json": lines("first", "theirs") }, "--no-rebase");
+      expect(fs.readFileSync(path.join(adeDir, "automation-rules.state.json"), "utf8").replaceAll("\r\n", "\n")).toBe(lines("mine", "theirs"));
+    } },
     { name: "files a stopped pull left behind, which the next pull finished without", opens: false, known: usedHere, arrange: async ({ clone, mine, open, stopPull, pushRepaired, pull }) => {
       clone();
       mine({ "ade.db": "mine" });

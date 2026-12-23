@@ -11,20 +11,28 @@ export function RepositorySettingsNotice({ pin }: { pin: OpenProjectBinding | nu
   const pinKey = pin?.key ?? null;
 
   useEffect(() => {
-    let cancelled = false;
+    /** The last read that counts; none after this one is gone. */
+    let current = 0;
     setIgnored(null);
     const projectConfig = window.ade?.projectConfig;
     if (!projectConfig?.get || !pin) return;
-    projectConfig
-      .get(pin)
-      .then((snapshot) => {
-        if (!cancelled) setIgnored(snapshot.repositorySettings ?? null);
-      })
-      .catch(() => {
-        // The sections below show their own load failure; this notice is extra.
-      });
+    const load = () => {
+      const read = (current += 1);
+      projectConfig
+        .get(pin)
+        .then((snapshot) => {
+          if (read === current) setIgnored(snapshot.repositorySettings ?? null);
+        })
+        .catch(() => {
+          // The sections below show their own load failure; this notice is extra.
+        });
+    };
+    load();
+    // A pull, or a save on this page, can change what is left to say.
+    const unsubscribe = window.ade.project?.onStateEvent?.(load, pin);
     return () => {
-      cancelled = true;
+      current = -1;
+      unsubscribe?.();
     };
     // Keyed on the pin's key: a rebuilt pin for the same machine is no reason to reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps

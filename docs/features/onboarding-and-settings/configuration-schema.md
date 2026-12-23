@@ -85,13 +85,17 @@ list of shared names is private to a computer.
   out. An open project closes when a pull or a checkout brings such a file. The
   same goes for a link or a submodule in place of a private folder.
 - **Left on disk by a pull that stopped** (a full disk, a name too long): git
-  names no such file, so DAEX compares. A new private file counts as the
-  repository's when its text is exactly what git writes for a commit that the
-  branch, the followed branch or the remote's main branch stood at. A file the
-  person took out of git (`git rm --cached`) stays theirs: HEAD's log shows git
-  had named it after it was written. The person moves or deletes the files and
-  opens the project again. A folder with more names than git can list in 64 MB
-  is refused too.
+  names no such file, so DAEX compares (`leftByGit.ts`). A new private file
+  counts as the repository's when its text is exactly what git writes for a
+  commit that was there to be pulled when the file was written: one the followed
+  branch or a remote's main branch stood at then, or the one that was fetched
+  last. A pull that merges can put lines of the person's own in such a file, so
+  the text is compared with git's own merge of the two as well (git 2.38 or
+  later). A file the person took out of git (`git rm --cached`) stays theirs:
+  HEAD's log shows git had named it after it was written. The error names up to
+  20 of the files. The person moves or deletes them and opens the project again.
+- **Too much to look through** is refused too: more names than git can list in
+  64 MB, or more than 200 comparisons.
 - **The person's own files in the repository** are fine. A project this computer
   used before the check existed keeps every name its repository has. The project
   list says so (`projectRegistry.databaseUse`: the database there is the one this
@@ -118,9 +122,10 @@ main checkout, and the folder's own `.gitignore` with `*` in a linked worktree
 (it shares `info/exclude` with the other checkouts), a subfolder of a checkout
 and a project with no git yet. A data folder that is a link gets a rule of its
 own in `info/exclude`, as `.daex/` does not match a link. A repository's
-`.gitignore` wins over `info/exclude`, so after the project opened and after each
-change in git the watcher asks git whether it would list private files. If so,
-`keepDataFolderOutOfGit` writes the folder's own `.gitignore`, which wins last. A
+`.gitignore` wins over `info/exclude`, so after the project opened, after each
+change in git and after each change to one of those files the watcher asks git
+whether it would list private files. If so, `keepDataFolderOutOfGit` writes the
+folder's own `.gitignore`, which wins last. A
 repository made while the project is open gets the rules at the next look.
 
 ### A `local.yaml` that is part of the repository

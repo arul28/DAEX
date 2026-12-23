@@ -68,7 +68,7 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
 }
 
-const commitFirst = (cwd: string): string => git(cwd, ["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "first"]);
+const commitFirst = (cwd: string): string => git(cwd, ["-c", "user.name=a", "-c", "user.email=a@a", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "first"]);
 
 function insertProject(
   db: AdeDb,
@@ -335,7 +335,7 @@ describe("initializeOrRepairAdeProject", () => {
     let stop = (): void => undefined;
     try {
       const kept = new Promise<void>((resolve, reject) => {
-        stop = watchDataFolder(project, { onRefused: reject, keepOutOfGit: () => resolve(keepDataFolderOutOfGit(project)) });
+        stop = watchDataFolder(project, { usedHere: () => null, onRefused: reject, keepOutOfGit: () => resolve(keepDataFolderOutOfGit(project)) });
       });
       vi.advanceTimersToNextTimer();
       await kept;

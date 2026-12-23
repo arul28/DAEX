@@ -5,7 +5,7 @@ import { YAML, isYamlMap as isMap, isYamlScalar as isScalar } from "../shared/la
 import type { PlaintextApiKeyOutcome } from "../ai/apiKeyStore";
 import { writeFileAtomic } from "../state/durableFile";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
-import { isRepositorysFile, LOCAL_SETTINGS_FILE, mayBeInRepository, SETTINGS_COPY } from "./dataFolderCheck";
+import { LOCAL_SETTINGS_FILE, mayBeInRepository, ownerOfSettings, SETTINGS_COPY } from "./dataFolderCheck";
 
 /**
  * Provider API keys out of `.ade/local.yaml` (slice Y1 of the account
@@ -39,9 +39,9 @@ export type PlaintextApiKeyAdopter = (provider: string, key: string) => Plaintex
  */
 export type KnownProviderCheck = (provider: string) => boolean;
 
-export type LocalYamlApiKeyMove = {
-  /** Provider names found in the file, by block. */
-  found: { apiKeys: string[]; providers: string[] };
+type LocalYamlApiKeyMove = {
+  /** Names in the file's `providers` block. */
+  providers: string[];
   /** Provider names whose key left the file. */
   moved: string[];
   /** Provider names whose key stayed, with the reason. */
@@ -66,7 +66,7 @@ type Candidate = {
 const KEY_FIELDS_IN_PROVIDER_ENTRY = ["apiKey", "api_key", "key"] as const;
 
 function emptyMove(): LocalYamlApiKeyMove {
-  return { found: { apiKeys: [], providers: [] }, moved: [], kept: [], untouchedProviderEntries: [] };
+  return { providers: [], moved: [], kept: [], untouchedProviderEntries: [] };
 }
 
 function scalarString(node: unknown): string | null {
@@ -87,7 +87,6 @@ function collectCandidates(doc: Document, move: LocalYamlApiKeyMove, isKnownProv
     for (const pair of apiKeys.items) {
       const provider = scalarString(pair.key);
       if (!provider) continue;
-      move.found.apiKeys.push(provider);
       const value = scalarString(pair.value);
       if (value) candidates.push({ block: "apiKeys", provider, path: ["ai", "apiKeys", provider], value });
     }
@@ -97,7 +96,7 @@ function collectCandidates(doc: Document, move: LocalYamlApiKeyMove, isKnownProv
     for (const pair of providers.items) {
       const provider = scalarString(pair.key);
       if (!provider) continue;
-      move.found.providers.push(provider);
+      move.providers.push(provider);
       if (!isKnownProvider(provider)) {
         move.untouchedProviderEntries.push(provider);
         continue;
@@ -162,26 +161,26 @@ function moveLocalYamlApiKeys(args: {
   isKnownProvider: KnownProviderCheck;
   logger?: Logger;
   /** Asked only about a file that holds a key, as git may have to answer. */
-  isRepositorys?: () => boolean;
-}): LocalYamlApiKeyMove {
+  isPersons: () => boolean;
+}): void {
   const move = emptyMove();
   const text = readText(args.localPath);
-  if (text === null || (!text.includes("apiKeys") && !text.includes("providers"))) return move;
+  if (text === null || (!text.includes("apiKeys") && !text.includes("providers"))) return;
   const doc = YAML.parseDocument(text);
   if (doc.errors.length > 0) {
     args.logger?.warn("projectConfig.api_keys_move_skipped", { localPath: args.localPath, reason: "unparsable" });
-    return move;
+    return;
   }
   const candidates = collectCandidates(doc, move, args.isKnownProvider);
   if (candidates.length === 0) {
-    if (move.found.providers.length > 0) {
-      args.logger?.info("projectConfig.providers_block_found", { localPath: args.localPath, providers: move.found.providers });
+    if (move.providers.length > 0) {
+      args.logger?.info("projectConfig.providers_block_found", { localPath: args.localPath, providers: move.providers });
     }
-    return move;
+    return;
   }
-  if (args.isRepositorys?.()) {
+  if (!args.isPersons()) {
     args.logger?.info("projectConfig.api_keys_move_skipped", { localPath: args.localPath, reason: "repository_file" });
-    return emptyMove();
+    return;
   }
 
   const removable: Candidate[] = [];
@@ -231,7 +230,6 @@ function moveLocalYamlApiKeys(args: {
   };
   if (move.kept.length > 0) args.logger?.warn("projectConfig.api_keys_kept_in_file", meta);
   else args.logger?.info("projectConfig.api_keys_moved", meta);
-  return move;
 }
 
 /**
@@ -251,19 +249,20 @@ export function moveLocalYamlApiKeysForProject(args: {
   const seen = new Set<string>();
   const projectDir = resolveProjectAdeDir(args.projectRoot);
   const files = [
-    { localPath: path.resolve(projectDir, LOCAL_SETTINGS_FILE), isRepositorys: () => isRepositorysFile(projectDir, LOCAL_SETTINGS_FILE) },
-    { localPath: path.resolve(projectDir, SETTINGS_COPY), isRepositorys: undefined },
+    { localPath: path.resolve(projectDir, LOCAL_SETTINGS_FILE), isPersons: () => ownerOfSettings(projectDir) === "person" },
+    // Theirs whenever the project is open, but a pull can have put another one there since.
+    { localPath: path.resolve(projectDir, SETTINGS_COPY), isPersons: () => ownerOfSettings(projectDir) !== "busy" },
     ...args.worktreePaths.filter(Boolean).map((root) => {
       const adeDir = resolveProjectAdeDir(root);
-      return { localPath: path.resolve(adeDir, LOCAL_SETTINGS_FILE), isRepositorys: () => mayBeInRepository(adeDir, LOCAL_SETTINGS_FILE) };
+      return { localPath: path.resolve(adeDir, LOCAL_SETTINGS_FILE), isPersons: () => !mayBeInRepository(adeDir, LOCAL_SETTINGS_FILE) };
     }),
   ];
-  for (const { localPath, isRepositorys } of files) {
+  for (const { localPath, isPersons } of files) {
     const key = process.platform === "win32" ? localPath.toLowerCase() : localPath;
     if (seen.has(key)) continue;
     seen.add(key);
     try {
-      moveLocalYamlApiKeys({ localPath, adopt: args.adopt, isKnownProvider: args.isKnownProvider, logger: args.logger, isRepositorys });
+      moveLocalYamlApiKeys({ localPath, adopt: args.adopt, isKnownProvider: args.isKnownProvider, logger: args.logger, isPersons });
     } catch (error) {
       args.logger?.warn("projectConfig.api_keys_move_failed", {
         localPath,

@@ -85,12 +85,12 @@ import {
   CARRY_OVER_EXECUTABLE_KEYS,
   CARRY_OVER_IMPORTABLE_KEYS,
   collectSkippedConfigPaths,
+  configSets,
   hasConfigKeyValue,
   sanitizeCarryOverKey,
 } from "./projectConfigCarryOver";
 import { isRepositorysFile, keepPersonsSettings, LOCAL_SETTINGS_FILE, ownerOfSettings, SETTINGS_COPY } from "./dataFolderCheck";
 import {
-  configSets,
   localSettingsPath,
   localSettingsTarget,
   readLocalSettings,
@@ -3620,7 +3620,8 @@ export function createProjectConfigService({
   };
 
   const readLocalFile = (): CachedLocalFile => {
-    if (cachedLocalFile?.key === localFileKey()) return cachedLocalFile;
+    // Git can also put back what was here, and then it is asked whether it is done.
+    if (!waitsForGit && cachedLocalFile?.key === localFileKey()) return cachedLocalFile;
     fs.mkdirSync(adeDir, { recursive: true });
     waitsForGit = ownerOfSettings(adeDir) === "busy";
     // Not kept: what is there now is not the person's until git is done.

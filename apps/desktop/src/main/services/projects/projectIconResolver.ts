@@ -1116,15 +1116,22 @@ export function resolveProjectIconOverridePath(projectRoot: string): string | nu
 
 /**
  * Drops this machine's own icon setting, so the icon is detected from the
- * project files again. Writes nothing when there is no setting, or in a
- * project that DAEX does not open. True when it changed the file.
+ * project files again. Writes nothing when there is no setting, in a project
+ * that DAEX does not open, or when the settings can't be read. True when it
+ * changed the file.
  */
 export function clearProjectIconOverride(projectRoot: string, usedHere: UsedHere): boolean {
   const root = canonicalProjectRoot(projectRoot);
   if (readProjectIconOverride(createProjectTreeScan(root)) === undefined) return false;
-  // One that the repository's file sets is not the person's to take out.
-  if (iconPathSetting(readLocalSettings(resolveProjectAdeDir(root), settingsAsWritten).config) === undefined) return false;
+  // Until this check says whose they are, the settings there can be anyone's.
   if (!isDataFolderOwnNow(root, usedHere)) return false;
+  try {
+    // One that the repository's file sets is not the person's to take out.
+    if (iconPathSetting(readLocalSettings(resolveProjectAdeDir(root), settingsAsWritten).config) === undefined) return false;
+  } catch {
+    // The settings page says what is wrong with the file.
+    return false;
+  }
   writeProjectIconPathOverride(root, undefined, usedHere);
   clearProjectIconResultCache(root);
   return true;

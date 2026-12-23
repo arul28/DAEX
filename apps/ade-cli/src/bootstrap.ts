@@ -1492,6 +1492,7 @@ export async function createAdeRuntime(args: {
   teardown.push(() => unwatchProjectRoot(projectRoot));
   if (resolvedArgs.onDataFolderRefused) {
     teardown.push(watchDataFolder(projectRoot, {
+      usedHere: localDatabaseUse,
       onRefused: resolvedArgs.onDataFolderRefused,
       keepOutOfGit: () => keepDataFolderOutOfGit(projectRoot),
     }));

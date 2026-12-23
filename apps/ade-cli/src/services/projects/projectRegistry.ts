@@ -21,6 +21,7 @@ import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/e
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { assertDataFolderIsOwnNow, CHECK_FILE, saveDataFolderCheck, type UsedHere } from "../../../../desktop/src/main/services/config/dataFolderCheck";
+import { FILE_TIME_GRAIN_MS } from "../../../../desktop/src/main/services/shared/fileTimes";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
@@ -157,8 +158,6 @@ export type ProjectDatabaseIdentity = { dev: string; ino: string; checked?: true
 /** Whether `known` says all there is to say of `now`. */
 const isRecorded = (known: ProjectDatabaseIdentity | null | undefined, now: ProjectDatabaseIdentity): boolean =>
   known?.dev === now.dev && known.ino === now.ino && (known.checked === true || !now.checked);
-/** File times can be this coarse (FAT keeps every second one). */
-const FILE_TIME_GRAIN_MS = 2_000;
 
 type ProjectRegistryFile = {
   version: 2;

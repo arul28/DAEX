@@ -4,11 +4,14 @@ import { ADE_DIR_NAMES, currentProjectAdeDir, isAdeDirName, isRealDirectory, res
 import { BRAND } from "../../../shared/brand";
 import { codedError, PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
-import { resolveGitMetadataDirectory } from "../projects/worktreeParent";
+import { captureError } from "../../../shared/sentry/capture";
+import { resolveGitMetadataDirectory, sharedGitDirOf } from "../projects/worktreeParent";
+import { changedAt, FILE_TIME_GRAIN_MS } from "../shared/fileTimes";
 import { watchFileSet, type FileSetWatcher } from "../shared/fileSetWatcher";
 import { isRecord } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
-import { ANSWER_MAX_BYTES, answerLater, answerNow, TOO_LONG, type Answer, type Asking } from "./gitAsk";
+import { answerLater, answerNow, ask, TOO_LONG, Unanswered, type Asking } from "./gitAsk";
+import { ENOUGH_LEFT, leftByGit } from "./leftByGit";
 
 /**
  * Keeps what a repository brings apart from what DAEX keeps for one person.
@@ -59,7 +62,8 @@ type Shape = "file" | "link" | null;
 
 type Outcome =
   | { kind: "ok"; known: Known; keepSettings: boolean }
-  | { kind: "refused"; error: Error }
+  /** `files`: what it goes by besides git's own state. */
+  | { kind: "refused"; error: Error; files: readonly string[] }
   /** Git is at work in the project, so what it names now is about to change. */
   | { kind: "busy" }
   /** Git gave no answer; its own words when it gave an error. */
@@ -93,8 +97,6 @@ const LOCK_WAIT_MS = 5_000;
 const WATCH_MS = 5_000;
 const SAVE_EVERY_MS = 10 * 60_000;
 const ASK_AGAIN_MS = 60_000;
-/** File times can be this coarse (FAT keeps every second one). */
-const CLOCK_GRAIN_MS = 2_000;
 
 /** Some disks treat all of these as one name; an older Mac disk also skips invisible letters. */
 const fold = (value: string): string => value.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").toLowerCase();
@@ -118,12 +120,22 @@ function realPath(target: string): string | null {
   }
 }
 
-const changedAt = (stat: fs.BigIntStats): number => Number(stat.mtimeMs > stat.ctimeMs ? stat.mtimeMs : stat.ctimeMs);
 const NOT_THERE = "-";
 const stampOf = (stat: fs.BigIntStats | null): string =>
   stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":") : NOT_THERE;
 /** Tells a file from one put in its place. Not by the inode alone: the next new file gets a deleted one's. */
 const identityOf = (stat: fs.BigIntStats | null): string => (stat ? `${stat.ino}:${stat.birthtimeNs}` : NOT_THERE);
+
+/** Like git: a `.git` without a HEAD is not a repository. With one this user can't read it is, and git can say why. */
+function isGitDir(gitDir: string): boolean {
+  try {
+    fs.lstatSync(path.join(gitDir, "HEAD"));
+    return true;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
 
 /** The checkout the project is in, from the file system alone; null without one. */
 export function findCheckout(projectRoot: string): Checkout | null {
@@ -132,8 +144,7 @@ export function findCheckout(projectRoot: string): Checkout | null {
   if (device === undefined) return null;
   for (let current = root; ;) {
     const gitDir = resolveGitMetadataDirectory(current);
-    // Like git: a `.git` without a HEAD is not a repository.
-    if (gitDir && lstatOrNull(path.join(gitDir, "HEAD"))) {
+    if (gitDir && isGitDir(gitDir)) {
       const below = path.relative(current, root).split(path.sep).filter(Boolean);
       return { root, gitDir, depth: below.length, prefix: below.map((part) => `${part}/`).join("") };
     }
@@ -263,8 +274,11 @@ const inUse = new Map<string, Known>();
 const savedAt = new Map<string, number>();
 /** By project: known before there was a data folder to keep it in. */
 const beforeFolder = new Map<string, Known>();
-/** By data folder: a refusal holds until git's index is another one, so whoever asks again does not start git. */
-const refusals = new Map<string, { index: string; marks: string; allIsHere: boolean; error: Error }>();
+/**
+ * By data folder: a refusal holds until git was at work or one of these files
+ * is another one, so whoever asks again does not start git.
+ */
+const refusals = new Map<string, { index: string; marks: string; allIsHere: boolean; stamps: ReadonlyArray<readonly [file: string, stamp: string]>; outcome: Outcome }>();
 /** By data folder: how far its disk's clock is behind this computer's, which a network drive or a VM that slept can be. */
 const clockBehind = new Map<string, number>();
 
@@ -299,9 +313,11 @@ function readKnown(folder: string): Known | null {
 }
 
 /** The moment to compare file times with, for a look that began at `at`. */
-const momentOf = (folder: string, at: number): number => at - CLOCK_GRAIN_MS - (clockBehind.get(folder) ?? 0);
+const momentOf = (folder: string, at: number): number => at - FILE_TIME_GRAIN_MS - (clockBehind.get(folder) ?? 0);
 
-/** Never throws: a project on a full or read-only disk is checked anew at each open. */
+const notSaved = new Set<string>();
+
+/** Never throws: a project on a full or read-only disk opens too. */
 function saveKnown(folder: string, known: Known): void {
   const file = path.join(folder, CHECK_FILE);
   inUse.set(folder, known);
@@ -312,13 +328,17 @@ function saveKnown(folder: string, known: Known): void {
     savedAt.set(folder, Date.now());
     const counted = clockBehind.get(folder) ?? 0;
     const behind = Date.now() - fs.statSync(file).mtimeMs;
-    if (behind > counted + CLOCK_GRAIN_MS) {
+    if (behind > counted + FILE_TIME_GRAIN_MS) {
       clockBehind.set(folder, behind);
       known.checkedAt -= behind - counted;
       write();
     }
-  } catch {
-    // Without the file the next open asks git again.
+    notSaved.delete(folder);
+  } catch (error) {
+    // Without the file the next process has to go by the list of projects
+    // alone, which takes all that git names in an older project for the person's.
+    if (!notSaved.has(folder)) captureError(error, { handled: true, fingerprint: ["data-folder-check", "not-saved"] });
+    notSaved.add(folder);
   }
 }
 
@@ -332,28 +352,10 @@ function keepUp(folder: string, known: Known): void {
 
 const listed = (stdout: string): string[] => stdout.split("\0").filter(Boolean);
 
-/** The check can't know what it has to: null when git gave no answer in time, or the disk none. */
-class Unanswered extends Error {
-  constructor(readonly answer: Answer) {
-    super("no answer");
-  }
-}
-
-const tooLong = (): Unanswered => new Unanswered({ status: TOO_LONG, stdout: "", stderr: "" });
-
-/** Git's words. Nothing when it has an error to tell, as for a ref that is not there. */
-function* ask(checkout: Checkout, args: string[], stdin?: string): Asking<string> {
-  const answer = yield { cwd: checkout.root, args, stdin };
-  if (!answer || answer.status === TOO_LONG) throw new Unanswered(answer);
-  return answer.status === 0 ? answer.stdout : "";
-}
-
 /** All that git's index names here. Without an index a checkout stopped halfway: then what it was writing. */
 function* namesInGit(checkout: Checkout, specs: readonly string[], hasIndex: boolean): Asking<Tracked[]> {
   const list = function* (more: string): Asking<string[]> {
-    const answer = yield { cwd: checkout.root, args: ["ls-files", "-z", "--full-name", more, "--", ...specs] };
-    if (answer?.status !== 0) throw new Unanswered(answer);
-    return listed(answer.stdout);
+    return listed(yield* ask(checkout.root, ["ls-files", "-z", "--full-name", more, "--", ...specs]));
   };
   if (hasIndex) {
     // `<mode> <id> <stage>`, a tab, the name.
@@ -368,141 +370,6 @@ function* namesInGit(checkout: Checkout, specs: readonly string[], hasIndex: boo
   return [];
 }
 
-/** A commit where a ref stood, and from when until when by this computer's clock. */
-type Position = { commit: string; tree: string; from: number; until: number };
-
-/** Where a ref stood, the latest first, by the log git keeps of it. */
-function* positionsOf(checkout: Checkout, ref: string, most: number): Asking<Position[]> {
-  const log = yield* ask(checkout, ["log", "-g", "-n", String(most), "--date=unix", "--format=%H %T %gd", ref, "--"]);
-  let until = Infinity;
-  return log.split("\n").flatMap((line) => {
-    const [, commit, tree, at] = /^(\w+) (\w+) .*@\{(\d+)\}$/.exec(line) ?? [];
-    if (!commit || !tree) return [];
-    const position = { commit, tree, from: Number(at) * 1000, until };
-    until = position.from;
-    return [position];
-  });
-}
-
-/** Where git can have been asked to take files from: the branch this one follows, the main one of each remote, and what was fetched last. */
-function* positionsToPull(checkout: Checkout): Asking<Position[]> {
-  const positions: Position[] = [];
-  const refs = yield* ask(checkout, ["for-each-ref", "--format=%(if)%(HEAD)%(then)%(upstream)%(end)%0a%(symref)", "refs/heads", "refs/remotes/*/HEAD"]);
-  for (const ref of new Set(refs.split("\n").filter(Boolean))) positions.push(...yield* positionsOf(checkout, ref, 50));
-  const [commit, tree] = (yield* ask(checkout, ["log", "--no-walk", "--format=%H %T", "FETCH_HEAD", "--"])).trim().split(" ");
-  // There is no log of when it stood at what.
-  if (commit && tree) positions.push({ commit, tree, from: -Infinity, until: Infinity });
-  return positions;
-}
-
-/** Git's id for a tree with nothing in it, by the length of the ids a repository has. */
-const EMPTY_TREES: Record<number, string> = {
-  40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-  64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
-};
-
-/** The files and links each of these trees has in the data folder. */
-function* namesInTrees(checkout: Checkout, specs: readonly string[], trees: readonly string[]): Asking<Map<string, Array<{ gitName: string; link: boolean }>>> {
-  const names = new Map(trees.map((tree) => [tree, [] as Array<{ gitName: string; link: boolean }>]));
-  if (names.size === 0) return names;
-  const pairs = [...names.keys()].map((tree) => `${EMPTY_TREES[tree.length]} ${tree}\n`).join("");
-  // Each pair on a line, and after it for each file `:<mode> <mode> <id> <id> A`, a NUL, the name, a NUL.
-  const fields = (yield* ask(checkout, ["diff-tree", "--stdin", "-r", "-z", "--raw", "--no-renames", "--", ...specs], pairs)).split("\0");
-  let current: string | undefined;
-  for (let at = 0; at + 1 < fields.length; at += 2) {
-    const [, tree, mode] = /^(?:\w+ (\w+)\n)*:\d+ (\d+) /.exec(fields[at]!) ?? [];
-    current = tree ?? current;
-    // Of a submodule git makes an empty folder.
-    if (current && mode !== "160000") names.get(current)?.push({ gitName: fields[at + 1]!, link: mode === "120000" });
-  }
-  return names;
-}
-
-/** A private file that is new here, and that git's index does not name. */
-type New = { entry: Named; stat: fs.BigIntStats };
-
-/** What a file says, or where a link leads; null for more than git's answer can hold. */
-function textOf(file: string, stat: fs.BigIntStats): string | null {
-  try {
-    if (stat.isSymbolicLink()) return fs.readlinkSync(file).split(path.sep).join("/");
-    return stat.size > ANSWER_MAX_BYTES ? null : fs.readFileSync(file, "utf8");
-  } catch {
-    // Gone since, or another program has it to itself: a later look can tell.
-    throw new Unanswered(null);
-  }
-}
-
-/** Whether this is, to the letter, what git writes to disk for that commit. Also true when git can't tell. */
-function* isAsGitWrites(checkout: Checkout, commit: string, { entry, stat }: New): Asking<boolean> {
-  const text = textOf(path.join(checkout.root, entry.at), stat);
-  const { root: cwd } = checkout;
-  const object = `${commit}:${entry.gitName}`;
-  // The repository says how git writes a file: its line ends, its letters.
-  let answer = yield { cwd, args: [`--attr-source=${commit}`, "cat-file", "--filters", object] };
-  if (answer?.status === 129) {
-    // A git from before 2.41 goes by the rules that are checked out.
-    const rules = yield { cwd, args: ["diff", "--name-only", "HEAD", commit, "--", ":(top,glob)**/.gitattributes"] };
-    if (rules?.status === 0 && !rules.stdout) answer = yield { cwd, args: ["cat-file", "--filters", object] };
-  }
-  if (answer?.status === 0) return answer.stdout === text;
-  if (answer?.status === TOO_LONG) return text === null;
-  // What git does not have it can't have written.
-  const has = yield { cwd, args: ["cat-file", "-e", object] };
-  return !has || has.status === 0;
-}
-
-/** A refusal names one of them and counts the rest. */
-const ENOUGH_LEFT = 20;
-/** Files of a person's own that have the name of one in the repository are few. */
-const MOST_COMPARED = 200;
-
-/**
- * Private files that git wrote and never came to name in its index. A pull, a
- * merge or a rebase can stop halfway, on its own or because the repository has
- * something this disk or git can't handle, and a later one can finish without
- * them.
- *
- * Such a file is what git writes for a commit that was there to be pulled at
- * that moment. A person's own can have the same name as one in the repository,
- * but not the same text. The one exception was named by git once it was there:
- * the person took it out of the repository, as `repositoryFilesRefused` says.
- */
-function* leftByGit(checkout: Checkout, specs: readonly string[], newFile: (gitName: string) => New | null, clockIsBehind: number): Asking<Named[]> {
-  const positions = yield* positionsToPull(checkout);
-  const names = yield* namesInTrees(checkout, specs, positions.map(({ tree }) => tree));
-  const files = new Map<string, New | null>();
-  const left = new Map<string, Named>();
-  const asked = new Set<string>();
-  /** By the clock of the disk, to compare with the times of files. */
-  const early = (at: number): number => at - clockIsBehind - CLOCK_GRAIN_MS;
-  const late = (at: number): number => at - clockIsBehind + CLOCK_GRAIN_MS + 1_000;
-  /** Until when HEAD had each name. */
-  let had: Map<string, number> | null = null;
-  for (const { commit, tree, from, until } of positions) {
-    for (const { gitName, link } of names.get(tree) ?? []) {
-      if (left.size >= ENOUGH_LEFT) return [...left.values()];
-      if (!files.has(gitName)) files.set(gitName, newFile(gitName));
-      const file = files.get(gitName);
-      const question = `${commit}:${gitName}`;
-      if (!file || left.has(gitName) || asked.has(question) || (file.stat.isSymbolicLink() && !link)) continue;
-      if (changedAt(file.stat) < early(from) || Number(file.stat.mtimeMs) > late(until)) continue;
-      if (!had) {
-        had = new Map();
-        const heads = yield* positionsOf(checkout, "HEAD", 1_000);
-        const inHeads = yield* namesInTrees(checkout, specs, heads.map((head) => head.tree));
-        for (const head of heads) {
-          for (const entry of inHeads.get(head.tree) ?? []) had.set(entry.gitName, Math.max(head.until, had.get(entry.gitName) ?? -Infinity));
-        }
-      }
-      if (changedAt(file.stat) <= late(had.get(gitName) ?? -Infinity)) continue;
-      if (asked.size >= MOST_COMPARED) throw tooLong();
-      asked.add(question);
-      if (yield* isAsGitWrites(checkout, commit, file)) left.set(gitName, file.entry);
-    }
-  }
-  return [...left.values()];
-}
-
 /**
  * Whether the project's database is the one this computer opened for it
  * before, and whether a DAEX that has this check did: by the list of projects,
@@ -513,17 +380,6 @@ const notKnown: UsedHere = () => null;
 
 /** One look at the whole data folder. `thorough`: git was at work since the last look, so nothing is taken from that one. */
 function* check(projectRoot: string, usedHere: UsedHere, thorough = false): Asking<Outcome> {
-  try {
-    return yield* checkAll(projectRoot, usedHere, thorough);
-  } catch (error) {
-    if (!(error instanceof Unanswered)) throw error;
-    const { answer } = error;
-    if (answer?.status === TOO_LONG) return { kind: "refused", error: tooManyFilesRefused(currentProjectAdeDir(projectRoot)) };
-    return { kind: "unanswered", reason: answer ? answer.stderr.trim() || `git failed (${answer.status})` : null };
-  }
-}
-
-function* checkAll(projectRoot: string, usedHere: UsedHere, thorough: boolean): Asking<Outcome> {
   const now = Date.now();
   const folder = currentProjectAdeDir(projectRoot);
   const before = readKnown(folder) ?? beforeFolder.get(projectRoot) ?? null;
@@ -550,8 +406,32 @@ function* checkAll(projectRoot: string, usedHere: UsedHere, thorough: boolean): 
   /** There was no check yet: all that is here is the person's. */
   const allIsHere = !before && usedHere(projectRoot) === "before-check";
   const last = refusals.get(folder);
-  if (last && last.index === git.index && last.marks === git.marks && (last.allIsHere || !allIsHere)) return { kind: "refused", error: last.error };
+  if (
+    last && last.index === git.index && last.marks === git.marks && (last.allIsHere || !allIsHere)
+    && last.stamps.every(([file, stamp]) => stampOf(lstatOrNull(file)) === stamp)
+  ) return last.outcome;
 
+  let outcome: Outcome;
+  try {
+    outcome = yield* lookThrough({ folder, checkout, before, known, hasIndex, allIsHere });
+  } catch (error) {
+    if (!(error instanceof Unanswered)) throw error;
+    const { answer, files } = error;
+    if (answer?.status !== TOO_LONG) return { kind: "unanswered", reason: answer ? answer.stderr.trim() || `git failed (${answer.status})` : null };
+    outcome = { kind: "refused", error: tooManyFilesRefused(folder), files };
+  }
+  if (outcome.kind === "refused") {
+    const stamps = outcome.files.map((file) => [file, stampOf(lstatOrNull(file))] as const);
+    if (hasIndex) refusals.set(folder, { index: git.index, marks: git.marks, allIsHere, stamps, outcome });
+    return outcome;
+  }
+  refusals.delete(folder);
+  return git.working ? { kind: "busy" } : outcome;
+}
+
+type Look = { folder: string; checkout: Checkout; before: Known | null; known: Known; hasIndex: boolean; allIsHere: boolean };
+
+function* lookThrough({ folder, checkout, before, known, hasIndex, allIsHere }: Look): Asking<Outcome> {
   const { root } = checkout;
   const specs = pathspecsFor(checkout, folder);
   const place = placeIn(checkout, folder);
@@ -593,15 +473,10 @@ function* checkAll(projectRoot: string, usedHere: UsedHere, thorough: boolean): 
     if (!holdsMemory(name) && (accepted.has(key) || (shape ? wasHere(entry) : allIsHere))) accepted.add(key);
     else refused.push(at);
   }
-  if (refused.length > 0) {
-    const error = repositoryFilesRefused(folder, refused);
-    if (hasIndex) refusals.set(folder, { index: git.index, marks: git.marks, allIsHere, error });
-    return { kind: "refused", error };
-  }
-  refusals.delete(folder);
+  if (refused.length > 0) return { kind: "refused", error: repositoryFilesRefused(folder, refused), files: [] };
 
   const inIndex = new Set(named.map(({ at }) => at));
-  const newFile = (gitName: string): New | null => {
+  const newFile = (gitName: string): { entry: Named; stat: fs.BigIntStats } | null => {
     const entry = place({ gitName, submodule: false });
     const stat = entry && lstatOrNull(path.join(root, entry.at));
     // An empty one says nothing, and DAEX makes those too.
@@ -612,17 +487,19 @@ function* checkAll(projectRoot: string, usedHere: UsedHere, thorough: boolean): 
     const isPersons = accepted.has(shape === "link" ? `${entry.name}@` : entry.name) || wasHere(entry);
     return isPersons && !holdsMemory(entry.name) ? null : { entry, stat };
   };
-  const left = (yield* leftByGit(checkout, specs, newFile, clockBehind.get(folder) ?? 0)).filter((entry) => {
+  const left = (yield* leftByGit(root, specs, newFile, clockBehind.get(folder) ?? 0)).filter((entry) => {
     if (!isLeftToRepository(entry, shapeOf(root, entry))) return true;
     repository.add(fold(entry.name));
     return false;
   });
-  if (left.length > 0) return { kind: "refused", error: stoppedPullRefused(folder, left.map(({ at }) => at)) };
+  if (left.length > 0) {
+    const names = left.map(({ at }) => at);
+    return { kind: "refused", error: stoppedPullRefused(folder, names), files: names.map((at) => path.join(root, at)) };
+  }
   // The repository gave the name up and its file is gone: the next one there is the person's.
   for (const name of repository) {
     if (!lstatOrNull(path.join(folder, name)) && !named.some((entry) => fold(entry.name) === name)) repository.delete(name);
   }
-  if (git.working) return { kind: "busy" };
   return { kind: "ok", known: { ...known, accepted: [...accepted].sort(), repository: [...repository].sort() }, keepSettings };
 }
 
@@ -654,8 +531,20 @@ function repositoryFilesRefused(folder: string, names: readonly string[]): Error
   );
 }
 
+/** The person has to find every one of them, and git can't tell them which. */
+function allOf(folder: string, names: readonly string[]): string {
+  const plain = names.filter(isPlain);
+  if (names.length === 1 || plain.length === 0) return someOf(folder, names);
+  const odd = names.length - plain.length;
+  return [
+    ...plain.map((name) => name.slice(0, 200)),
+    ...(odd > 0 ? [`${odd} with ${odd === 1 ? "an odd name" : "odd names"}`] : []),
+    ...(names.length >= ENOUGH_LEFT ? ["and maybe more"] : []),
+  ].join(", ");
+}
+
 const stoppedPullRefused = (folder: string, names: readonly string[]): Error => refusal(
-  `A git pull that did not finish left files from the repository where ${BRAND.NAME} keeps its private ones: ${someOf(folder, names)}. `
+  `A git pull that did not finish left files from the repository where ${BRAND.NAME} keeps its private ones: ${allOf(folder, names)}. `
     + `They can hold settings, sign-ins and commands from someone else, so ${BRAND.NAME} does not open the project. `
     + "Move these files out of the project, or delete them if you did not make them. Then open the project again.",
 );
@@ -783,15 +672,16 @@ export function ownerOfSettings(folder: string): "person" | "repository" | "busy
       // By the folder that was asked about: this process can still know it by its old name.
       if (outcome.keepSettings) keepPersonsSettings(folder);
       keepUp(folder, outcome.known);
-    } else if (outcome.kind !== "unanswered") {
+    } else if (outcome.kind !== "unanswered" || outcome.reason === null) {
+      // A git that has an error to tell has told it. One that was too slow can still say anything.
       return "busy";
     }
   }
   return isRepositorysFile(folder, LOCAL_SETTINGS_FILE) ? "repository" : "person";
 }
 
-/** Whether git names this file, or can't say. For a lane's own checkout, which has no check of its own. */
-export function mayBeInRepository(folder: string, name: string): boolean {
+/** Whether git names this file; null when it can't say. For a lane's own checkout, which has no check of its own. */
+export function isInRepository(folder: string, name: string): boolean | null {
   const checkout = findCheckout(path.dirname(folder));
   if (!checkout) return false;
   const asking = function* (): Asking<boolean> {
@@ -805,10 +695,12 @@ export function mayBeInRepository(folder: string, name: string): boolean {
   try {
     return answerNow(asking());
   } catch (error) {
-    if (error instanceof Unanswered) return true;
+    if (error instanceof Unanswered) return null;
     throw error;
   }
 }
+
+export const mayBeInRepository = (folder: string, name: string): boolean => isInRepository(folder, name) !== false;
 
 /** Whether "commit all" would take private files along: a `.gitignore` of the repository's wins over a person's own rules. */
 function* showsPrivateFiles(projectRoot: string): Asking<boolean> {
@@ -819,12 +711,20 @@ function* showsPrivateFiles(projectRoot: string): Asking<boolean> {
     cwd: checkout.root,
     args: ["ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", `:(literal)${path.basename(folder)}`],
   };
-  if (answer?.status !== 0) return false;
+  if (answer?.status === TOO_LONG) return true;
+  if (answer?.status !== 0) throw new Unanswered(answer);
   const place = placeIn(checkout, folder);
   return listed(answer.stdout).some((gitName) => {
     const found = place({ gitName, submodule: false });
     return found !== null && isPrivate(found, shapeOf(checkout.root, found), checkout.root);
   });
+}
+
+/** The files that say what git ignores in the data folder. */
+function ignoreFilesOf({ root, gitDir, depth }: Checkout, folder: string): string[] {
+  const files = [path.join(sharedGitDirOf(gitDir), "info", "exclude"), path.join(folder, ".gitignore")];
+  for (let up = 0, at = root; up <= depth; up += 1, at = path.dirname(at)) files.push(path.join(at, ".gitignore"));
+  return files;
 }
 
 /**
@@ -836,26 +736,30 @@ function* showsPrivateFiles(projectRoot: string): Asking<boolean> {
  */
 export function watchDataFolder(
   projectRoot: string,
-  { onRefused, keepOutOfGit }: { onRefused: (error: Error) => void; keepOutOfGit: () => void },
+  { usedHere, onRefused, keepOutOfGit }: { usedHere: UsedHere; onRefused: (error: Error) => void; keepOutOfGit: () => void },
 ): () => void {
   const folder = resolveProjectAdeDir(projectRoot);
   const ownGit = path.join(projectRoot, ".git");
-  let gitDir = findCheckout(projectRoot)?.gitDir ?? null;
+  let checkout = findCheckout(projectRoot);
   const repositoryOf = (own: fs.BigIntStats | null, dir: fs.BigIntStats | null): string => `${identityOf(own)} ${identityOf(dir)}`;
-  let repository = repositoryOf(lstatOrNull(ownGit), gitDir ? lstatOrNull(gitDir) : null);
+  let repository = repositoryOf(lstatOrNull(ownGit), checkout && lstatOrNull(checkout.gitDir));
   let stopped = false;
   let looking = false;
   let lookAgain = false;
   let gitWasBusy = false;
   let askAgainAt = 0;
-  /** What git ignores can have changed. */
-  let mayShow = true;
+  let ignoreFiles = checkout ? ignoreFilesOf(checkout, folder) : [];
+  const rulesNow = async (): Promise<string> => (await Promise.all(ignoreFiles.map(lstatLater))).map(stampOf).join("|");
+  /** The rules that DAEX last saw keep its private files out of git; null when git was at work since. */
+  let hiddenBy: string | null = null;
+  let hideAgainAt = 0;
+  let isReported = false;
   let watcher: FileSetWatcher | null = null;
 
   /** Whether nothing is new since the last look, which then counts as made at `at`. */
   const isQuiet = (at: number, stats: ReadonlyArray<fs.BigIntStats | null>): boolean => {
     const known = inUse.get(folder);
-    const git = gitDir ? gitStateOf(stats) : null;
+    const git = checkout ? gitStateOf(stats) : null;
     if (git?.locked) gitWasBusy = true;
     if (git?.working) return true;
     if (gitWasBusy || !known || (git && (git.index !== known.index || git.marks !== known.marks))) return false;
@@ -873,36 +777,54 @@ export function watchDataFolder(
     try {
       const at = Date.now();
       // Git can be set up, or started over, in a project that is open.
-      const [own, dir] = await Promise.all([lstatLater(ownGit), gitDir ? lstatLater(gitDir) : null]);
-      const now = repositoryOf(own, dir);
-      if (now !== repository) {
-        gitDir = findCheckout(projectRoot)?.gitDir ?? null;
+      const [own, dir] = await Promise.all([lstatLater(ownGit), checkout && lstatLater(checkout.gitDir)]);
+      if (repositoryOf(own, dir) !== repository) {
+        checkout = findCheckout(projectRoot);
         // Not yet a repository when git is still making it.
-        if (gitDir || !own) repository = repositoryOf(own, gitDir ? lstatOrNull(gitDir) : null);
-        if (gitDir) keepOutOfGit();
+        if (checkout || !own) repository = repositoryOf(own, checkout && lstatOrNull(checkout.gitDir));
+        if (checkout) {
+          ignoreFiles = ignoreFilesOf(checkout, folder);
+          hiddenBy = null;
+          hideAgainAt = 0;
+          keepOutOfGit();
+        }
       }
-      const stats = gitDir ? await Promise.all(stateFiles(gitDir).map(lstatLater)) : [];
+      const stats = checkout ? await Promise.all(stateFiles(checkout.gitDir).map(lstatLater)) : [];
       if (stopped) return;
       if (!isQuiet(at, stats)) {
         if (at < askAgainAt) return;
-        const outcome = await answerLater(check(projectRoot, notKnown, gitWasBusy));
+        const outcome = await answerLater(check(projectRoot, usedHere, gitWasBusy));
         if (stopped || outcome.kind === "busy") return;
         if (outcome.kind === "refused") {
           stop();
           onRefused(outcome.error);
           return;
         }
-        if (outcome.kind === "ok") settle(projectRoot, notKnown, outcome);
+        if (outcome.kind === "ok") settle(projectRoot, usedHere, outcome);
         // Not at every look when git gives no answer, or for a lock that stays.
-        if (outcome.kind === "unanswered" || (gitDir && gitStateOf(stats).locked)) askAgainAt = at + ASK_AGAIN_MS;
+        if (outcome.kind === "unanswered" || (checkout && gitStateOf(stats).locked)) askAgainAt = at + ASK_AGAIN_MS;
         else gitWasBusy = false;
-        mayShow = true;
+        hiddenBy = null;
+        hideAgainAt = 0;
       }
-      if (!mayShow || gitWasBusy) return;
-      mayShow = false;
-      if (await answerLater(showsPrivateFiles(projectRoot)) && !stopped) keepOutOfGit();
-    } catch {
-      // The disk did not answer: the next look tries again.
+      if (gitWasBusy) return;
+      const rules = await rulesNow();
+      if (rules === hiddenBy || at < hideAgainAt) return;
+      // Not at every look when that fails, or when something else keeps writing those files.
+      hideAgainAt = at + ASK_AGAIN_MS;
+      if (await answerLater(showsPrivateFiles(projectRoot))) {
+        if (stopped) return;
+        keepOutOfGit();
+        hiddenBy = await rulesNow();
+      } else {
+        hiddenBy = rules;
+        hideAgainAt = 0;
+      }
+    } catch (error) {
+      // A later look tries again, whether it was the disk or git that did not answer.
+      if (isReported || error instanceof Unanswered) return;
+      isReported = true;
+      captureError(error, { handled: true, fingerprint: ["data-folder-check", "look-failed"] });
     } finally {
       looking = false;
       if (lookAgain) {
@@ -922,8 +844,9 @@ export function watchDataFolder(
   saveDataFolderCheck(projectRoot);
   const timer = setInterval(() => void look(), WATCH_MS);
   timer.unref?.();
-  if (gitDir) {
-    void watchFileSet(["index", "FETCH_HEAD"].map((name) => path.join(gitDir!, name)), () => void look()).then((made) => {
+  if (checkout) {
+    const { gitDir } = checkout;
+    void watchFileSet(["index", "FETCH_HEAD"].map((name) => path.join(gitDir, name)), () => void look()).then((made) => {
       if (stopped) made.close();
       else watcher = made;
     }, () => undefined);
@@ -931,7 +854,7 @@ export function watchDataFolder(
   return () => {
     if (stopped) return;
     stop();
-    isQuiet(Date.now(), gitDir ? stateFiles(gitDir).map(lstatOrNull) : []);
+    isQuiet(Date.now(), checkout ? stateFiles(checkout.gitDir).map(lstatOrNull) : []);
     const known = inUse.get(folder);
     if (known && lstatOrNull(folder)) saveKnown(folder, known);
   };

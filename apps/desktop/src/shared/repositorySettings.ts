@@ -1,5 +1,5 @@
 import { BRAND } from "./brand";
-import type { RepositorySettingsIgnored } from "./types/config";
+import type { ProjectConfigFile, RepositorySettingsIgnored } from "./types/config";
 
 /**
  * What to tell the person about settings in a `local.yaml` that is part of
@@ -7,7 +7,7 @@ import type { RepositorySettingsIgnored } from "./types/config";
  * and `daex lanes create`.
  */
 
-const LABELS: Readonly<Record<string, string>> = {
+const LABELS: Readonly<Record<string, string> & Record<Exclude<keyof ProjectConfigFile, "version" | "ai" | "providers">, string>> = {
   laneEnvInit: "lane setup",
   laneTemplates: "lane templates",
   defaultLaneTemplate: "lane templates",
@@ -18,6 +18,8 @@ const LABELS: Readonly<Record<string, string>> = {
   automations: "automations",
   testSuites: "test suites",
   issueTrackers: "Jira projects",
+  linearSync: "Linear settings",
+  browser: "browser settings",
   ui: "app settings",
   usage: "spend cap",
   "ai.permissions": "agent permissions",
@@ -30,7 +32,7 @@ const LABELS: Readonly<Record<string, string>> = {
 };
 
 /** Only the settings file has these. */
-const NO_SCREEN = new Set(["laneOverlayPolicies", "laneHotSpares", "testSuites"]);
+const NO_SCREEN = new Set(["laneOverlayPolicies", "laneHotSpares", "linearSync", "testSuites"]);
 
 function labelOf(key: string): string {
   if (LABELS[key]) return LABELS[key];

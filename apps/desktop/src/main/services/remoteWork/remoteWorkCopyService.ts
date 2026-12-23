@@ -1488,8 +1488,8 @@ function isCopy(value: unknown): value is RemoteWorkCopy {
   return typeof record.owner === "string"
     && typeof record.path === "string"
     && typeof record.head === "string"
-    // Both become arguments of a git command.
-    && isGitObjectId(record.head)
+    // Both become arguments of a git command. A chat's machine may write its commit in capitals.
+    && isGitObjectId(record.head.toLowerCase())
     && (record.syncedTree == null || (typeof record.syncedTree === "string" && isGitObjectId(record.syncedTree)))
     && typeof record.createdAt === "string"
     && typeof record.lastUsedAt === "string";

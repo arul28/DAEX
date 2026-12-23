@@ -25,6 +25,30 @@ const SYNC_LIMIT_MS = 5_000;
 const BACKGROUND_LIMIT_MS = 15_000;
 export const ANSWER_MAX_BYTES = 64 * 1024 * 1024;
 
+/** What was asked can't be known: null when git gave no answer in time, or the disk none. */
+export class Unanswered extends Error {
+  /** `files`: what made it too much, so the same question has another answer once one of them changes. */
+  constructor(readonly answer: Answer, readonly files: readonly string[] = []) {
+    super("no answer");
+  }
+}
+
+export const tooLong = (files?: readonly string[]): Unanswered => new Unanswered({ status: TOO_LONG, stdout: "", stderr: "" }, files);
+
+/** Git's words. An error is no answer. */
+export function* ask(cwd: string, args: string[], stdin?: string): Asking<string> {
+  const answer = yield { cwd, args, stdin };
+  if (answer?.status !== 0) throw new Unanswered(answer);
+  return answer.stdout;
+}
+
+/** The same about a ref or a file that need not be there: then nothing. */
+export function* askIfThere(cwd: string, args: string[]): Asking<string> {
+  const answer = yield { cwd, args };
+  if (!answer || answer.status === TOO_LONG) throw new Unanswered(answer);
+  return answer.status === 0 ? answer.stdout : "";
+}
+
 const ASK_ENV: NodeJS.ProcessEnv = {
   ...GIT_PROJECT_ENV,
   ...GIT_READ_ENV,

@@ -297,11 +297,16 @@ export function createProjectCopyService(deps: {
           });
           result = { ...copied, rootPath: root };
         } catch (error) {
+          if (!isCodedError(error, PROJECT_PRIVATE_FILES_CODE)) throw error;
           // A refused clone stays, where the person asked for it: the reason says what to do in its folder.
-          if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE) && job.state.stage !== "cancelled" && !(await stat(root))) {
-            await renameRetryingOnWindowsAsync(path.join(stage, path.basename(root)), root, async () => !(await stat(root))).catch(() => undefined);
-          }
-          throw error;
+          const isKept = await renameRetryingOnWindowsAsync(path.join(stage, path.basename(root)), root, async () => {
+            check();
+            return !(await stat(root));
+          }).catch((renameError: NodeJS.ErrnoException) => {
+            logger?.warn("project_copy.refused_clone_not_kept", { code: renameError.code ?? null });
+            return false;
+          });
+          throw isKept ? error : new Error("The refused copy could not be moved to its folder.");
         } finally {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }

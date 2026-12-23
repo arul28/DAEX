@@ -28,6 +28,7 @@ import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, ADE_DIR_NAMES, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs, lstatOrNull } from "../../../shared/adeDirNames";
 import { findCheckout } from "../config/dataFolderCheck";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
+import { sharedGitDirOf } from "./worktreeParent";
 
 type RepairOptions = {
   logger?: Logger | null;
@@ -186,14 +187,10 @@ function hasSharedAdeScaffold(paths: AdeLayoutPaths): boolean {
  */
 function findLocalExclude(projectRoot: string): { file: string; prefix: string; own: boolean; inProject: boolean } | null {
   const checkout = findCheckout(projectRoot);
-  if (!checkout) return null;
+  // One whose HEAD this user can't read is no use to git here, and not theirs to write to.
+  if (!checkout || !fs.existsSync(path.join(checkout.gitDir, "HEAD"))) return null;
   const { root, gitDir, prefix } = checkout;
-  let common = gitDir;
-  try {
-    common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim());
-  } catch {
-    // Not a linked worktree.
-  }
+  const common = sharedGitDirOf(gitDir);
   return {
     file: path.join(common, "info", "exclude"),
     prefix,

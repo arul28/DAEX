@@ -2,10 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ProjectConfigFile } from "../../../shared/types";
 import { YAML } from "../shared/lazyPackages";
-import { isRecord } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
 import { gitStillWorking, isNewSinceLook, isRepositorysFile, LOCAL_SETTINGS_FILE, noteWritten, ownerOfSettings, SETTINGS_COPY } from "./dataFolderCheck";
-import { splitRepositoryConfig, type RefusedConfigPart } from "./projectConfigCarryOver";
+import { configSets, splitRepositoryConfig } from "./projectConfigCarryOver";
 
 /**
  * A project's `local.yaml`, read by whose it is (`dataFolderCheck.ts`).
@@ -51,20 +50,11 @@ function parseRepository(filePath: string): unknown {
   }
 }
 
-/** Whether `config` sets the value at a dotted `ignored` path (`ai.permissions`). */
-export function configSets(config: ProjectConfigFile, keyPath: readonly string[]): boolean {
-  let value: unknown = config;
-  for (const key of keyPath) value = isRecord(value) ? value[key] : undefined;
-  if (value == null) return false;
-  if (Array.isArray(value)) return value.length > 0;
-  return isRecord(value) ? Object.keys(value).length > 0 : true;
-}
-
 /** The refused parts that mean something to DAEX, as dotted paths. */
-function ignoredPaths(raw: unknown, refused: readonly RefusedConfigPart[], coerce: Coerce): string[] {
+function ignoredPaths(raw: unknown, refused: ReadonlyArray<readonly string[]>, coerce: Coerce): string[] {
   if (refused.length === 0) return [];
   const read = coerce(raw);
-  return refused.filter((part) => configSets(read, part.path)).map((part) => part.path.join("."));
+  return refused.filter((keyPath) => configSets(read, keyPath)).map((keyPath) => keyPath.join("."));
 }
 
 /** Where the person's settings are. */

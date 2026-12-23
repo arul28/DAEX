@@ -45,14 +45,18 @@ export const CARRY_OVER_EXECUTABLE_KEYS = [
   "ui",
 ] as const satisfies readonly (keyof ProjectConfigFile)[];
 
-export function hasConfigKeyValue(config: ProjectConfigFile, key: keyof ProjectConfigFile): boolean {
-  const value = config[key];
+/** Whether `config` sets anything at this path (`["ai", "permissions"]`). */
+export function configSets(config: ProjectConfigFile, keyPath: readonly string[]): boolean {
+  let value: unknown = config;
+  for (const key of keyPath) value = isRecord(value) ? value[key] : undefined;
   if (value == null) return false;
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value === "string") return value.trim().length > 0;
   if (isRecord(value)) return Object.keys(value).length > 0;
   return true;
 }
+
+export const hasConfigKeyValue = (config: ProjectConfigFile, key: keyof ProjectConfigFile): boolean => configSets(config, [key]);
 
 type CarryOverAiResult = {
   value: Record<string, unknown> | undefined;
@@ -92,9 +96,6 @@ export function sanitizeCarryOverKey(key: keyof ProjectConfigFile, value: unknow
   return { value: Object.keys(rest).length ? rest : undefined, skipped: [`${key}.${refused}`] };
 }
 
-/** A value a repository's file sets that this computer does not take from it, by key or by key and field. */
-export type RefusedConfigPart = { path: [string] | [string, string]; value: unknown };
-
 /** Each stricter than what an agent may do with nothing set, which is everything. */
 const PERMISSIONS_THAT_RESTRAIN: Record<string, Record<string, readonly string[]>> = {
   cli: { mode: ["read-only", "edit"], sandboxPermissions: ["read-only", "workspace-write"] },
@@ -126,20 +127,20 @@ function restrainingPermissions(value: unknown): { value: Record<string, unknown
 }
 
 /**
- * What a repository's `local.yaml` may set (`allowed`, as written), and the
- * rest of it. Narrower than the one-time carry-over in one way: extra models
+ * What a repository's `local.yaml` may set (`allowed`, as written), and where
+ * the rest of it is (`refused`: a key, or a key and field). Narrower than the one-time carry-over in one way: extra models
  * stay out, as a list the person clears would come back with the next read.
  */
-export function splitRepositoryConfig(raw: unknown): { allowed: Record<string, unknown>; refused: RefusedConfigPart[] } {
+export function splitRepositoryConfig(raw: unknown): { allowed: Record<string, unknown>; refused: string[][] } {
   const allowed: Record<string, unknown> = {};
-  const refused: RefusedConfigPart[] = [];
+  const refused: string[][] = [];
   for (const [key, value] of isRecord(raw) ? Object.entries(raw) : []) {
     if (key === "version") {
       allowed[key] = value;
       continue;
     }
     if (!(CARRY_OVER_IMPORTABLE_KEYS as readonly string[]).includes(key)) {
-      refused.push({ path: [key], value });
+      refused.push([key]);
       continue;
     }
     const sanitized = sanitizeCarryOverKey(key as keyof ProjectConfigFile, value);
@@ -153,8 +154,8 @@ export function splitRepositoryConfig(raw: unknown): { allowed: Record<string, u
       if (permissions.all) skippedFields.delete("permissions");
     }
     if (taken !== undefined) allowed[key] = taken;
-    for (const [field, child] of isRecord(value) ? Object.entries(value) : []) {
-      if (skippedFields.has(field)) refused.push({ path: [key, field], value: child });
+    for (const field of isRecord(value) ? Object.keys(value) : []) {
+      if (skippedFields.has(field)) refused.push([key, field]);
     }
   }
   return { allowed, refused };

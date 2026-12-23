@@ -35,6 +35,15 @@ export function resolveGitMetadataDirectory(projectRoot: string): string | null 
   }
 }
 
+/** The git folder a linked worktree shares with its repository; of any other checkout its own. */
+export function sharedGitDirOf(gitDir: string): string {
+  try {
+    return path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim());
+  } catch {
+    return gitDir;
+  }
+}
+
 /**
  * The linked worktrees Git records for the repository at `projectRoot` that
  * belong to this ADE project, read from `<common>/worktrees/<name>/gitdir` (the

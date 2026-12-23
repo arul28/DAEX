@@ -21,7 +21,7 @@ import type {
 } from "../../../shared/types/core";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { checkProjectFolderName } from "../../../shared/projectFolderName";
-import { codedError } from "../../../shared/codedError";
+import { codedError, isCodedError, PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { daexGitHostFromRef, parseCodeHostRemote, type CodeHostRef } from "../../../shared/codeHost";
 import { codeHostCredentialGitEnv } from "../codeHosts/codeHostRegistry";
 import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
@@ -465,6 +465,8 @@ export function createProjectScaffoldService({
       try {
         return await running.result;
       } catch (error) {
+        // What the repository holds is the same for both, and the clone is there for the person to mend.
+        if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE)) throw error;
         // The joined clone failed with its own settings (another GitHub
         // sign-in, say). This request runs once with its own, and never again.
         logger.info("project_scaffold.clone_join_failed_retrying", {
