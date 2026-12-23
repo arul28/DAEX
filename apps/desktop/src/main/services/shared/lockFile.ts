@@ -73,8 +73,8 @@ const YOUNG_LOCK_MS = 1_000;
 const BRIEF_LOCK_STALE_MS = 60_000;
 /** After a sleep a live holder's lock looks old, so this process first watches it for a moment. */
 const BRIEF_LOCK_WATCH_MS = 2_000;
-/** Windows only: an older build's lock that nobody has open, for work that takes seconds. */
-const CLOSED_LOCK_STALE_MS = 10 * 60_000;
+/** No work under a lock takes this long, so by then a lock that names no exact process has lost its benefit of the doubt. */
+const INEXACT_LOCK_STALE_MS = 10 * 60_000;
 /** `ps` and the Linux boot time round to a second. */
 const LOCK_START_TOLERANCE_MS = 2_000;
 /** A record of longer work: a clock that was corrected must not end that work. */
@@ -246,8 +246,10 @@ export function lockOwnerIsGone(owner: LockFileOwner, options: LockFileOptions =
   const state = writerProcessState(owner, LOCK_START_TOLERANCE_MS);
   if (state === "gone") return true;
   // An exact match is a live holder, whatever the age.
-  if (!options.heldBriefly || (state === "running" && owner.startId != null)) return false;
-  return Math.abs(ageMs) > BRIEF_LOCK_STALE_MS && watchedForMs(owner) > BRIEF_LOCK_WATCH_MS;
+  if (owner.startId != null && (state === "running" || !options.heldBriefly)) return false;
+  if (options.heldBriefly) return Math.abs(ageMs) > BRIEF_LOCK_STALE_MS && watchedForMs(owner) > BRIEF_LOCK_WATCH_MS;
+  // The tolerance also covers a later process that started right after the lock was made.
+  return Math.abs(ageMs) > INEXACT_LOCK_STALE_MS && writerProcessState(owner, 0) !== "running";
 }
 
 /** The owner in a lock file's text, or null when it names no process. Reads older builds' formats too. */
@@ -306,12 +308,9 @@ function isAbandoned(lockPath: string, seen: SeenLock, options: LockFileOptions)
   // Also old when its time is in the future: the clock was set back since.
   const ageMs = Math.abs(Date.now() - seen.mtimeMs);
   if (owner === null) return ageMs > UNREADABLE_LOCK_STALE_MS;
-  if (process.platform !== "win32") return lockOwnerIsGone(owner, options);
-  // This build never closes a lock it holds. Some older ones did, and there
-  // the age has to tell a holder from another process with its id.
-  return owner.id != null
-    || lockOwnerIsGone(owner, options)
-    || (!options.heldBriefly && ageMs > CLOSED_LOCK_STALE_MS);
+  // On Windows nobody has it open here. This build never closes a lock it
+  // holds. Some older ones did, and wrote no id into it.
+  return (process.platform === "win32" && owner.id != null) || lockOwnerIsGone(owner, options);
 }
 
 /**

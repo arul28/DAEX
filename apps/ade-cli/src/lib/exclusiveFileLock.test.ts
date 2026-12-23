@@ -118,6 +118,17 @@ describe("the owner of a lock file", () => {
     // An older build's lock names no start: written before this process began, so not by it.
     expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs })).toBe(true);
     expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() + HOUR_MS })).toBe(false);
+    // Written a moment before this process began: the clocks cannot tell, so only its age ends it.
+    const start = Number(startId!.split(":").at(-1));
+    const startedAtMs = process.platform === "linux" ? Date.now() - os.uptime() * 1000 + start * 10 : start;
+    const justBefore = { id: null, pid, startId: null, createdAtMs: startedAtMs - 1_000 };
+    expect(lockOwnerIsGone(justBefore)).toBe(false);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startedAtMs + 11 * 60_000);
+    try {
+      expect(lockOwnerIsGone(justBefore)).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("leaves a live holder's lock alone, takes it once that process is killed, and keeps it against itself", async () => {
