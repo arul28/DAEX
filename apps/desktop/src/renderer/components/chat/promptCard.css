@@ -1,0 +1,302 @@
+/*
+ * The card in the prompt box (`PromptCard.tsx`): solid, in the theme's own
+ * colors, with one window onto the sky. The controls inside keep the class
+ * names the cards share (`ade-icc-*`, `ade-cap-*`, `ade-acf-*`).
+ */
+
+.ade-pc {
+  --pc-bg: var(--color-card);
+  --pc-line: var(--color-border);
+  --pc-ink: var(--color-fg);
+  --pc-dim: color-mix(in srgb, var(--color-fg) 68%, var(--color-card));
+  --pc-field: var(--color-surface-recessed);
+  --pc-sec: color-mix(in srgb, var(--color-fg) 9%, var(--color-card));
+  --pc-sec-hover: color-mix(in srgb, var(--color-fg) 14%, var(--color-card));
+  --pc-secline: color-mix(in srgb, var(--color-fg) 17%, var(--color-card));
+  --pc-accent: var(--color-accent);
+  --pc-accent-ink: var(--color-accent-fg);
+  --pc-warn-bg: color-mix(in srgb, var(--color-warning) 20%, var(--color-card));
+  --pc-danger: #d93a40;
+  /* What the shared controls read. */
+  --ig-accent: var(--color-accent);
+  position: relative;
+  min-width: 0;
+  color-scheme: dark;
+  container-type: inline-size;
+  background: var(--pc-bg);
+  border: 1px solid var(--pc-line);
+  border-radius: var(--chat-radius-shell, 18px);
+  box-shadow: 0 16px 34px -14px rgba(0, 0, 0, 0.5);
+  color: var(--pc-ink);
+  font-size: calc(var(--chat-font-size, 14px) * 13 / 14);
+  line-height: 1.46;
+  outline: none;
+  animation: ade-pc-in 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* A light theme's recessed grey reads as switched off: a field is a tint of the ink there. */
+[data-theme="light"] .ade-pc { color-scheme: light; --pc-field: color-mix(in srgb, var(--color-fg) 3%, var(--color-card)); }
+@keyframes ade-pc-in { from { opacity: 0; transform: translateY(6px); } }
+
+/* In the prompt box the box is the card: one edge, one color, nothing behind it. */
+[data-chat-composer-mode].ade-liquid-glass-strong:has(.ade-pc) {
+  background: var(--color-card);
+  border-color: var(--color-border);
+}
+[data-chat-composer-mode]:has(.ade-pc)::before,
+[data-chat-composer-mode]:has(.ade-pc) > [data-chat-composer-sheen] { display: none; }
+[data-chat-composer-mode] .ade-pc {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* ── The window ── */
+.ade-pc-grid { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.ade-pc[data-art] .ade-pc-grid { grid-template-columns: 140px minmax(0, 1fr); }
+.ade-pc-window {
+  position: relative;
+  min-height: 116px;
+  margin: 8px 0 8px 8px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background-color: #2a3f8f;
+  /* Tall enough for its card, so the sky never repeats. */
+  background-size: auto max(318px, 100%);
+  border-radius: 12px;
+}
+.ade-pc-window::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+.ade-pc-thing { position: relative; display: block; flex: none; animation: ade-pc-settle 420ms cubic-bezier(0.2, 0.9, 0.25, 1.15) both; }
+@keyframes ade-pc-settle { from { transform: translateY(8px) scale(0.94); opacity: 0; } }
+.ade-pc-thing svg { display: block; overflow: visible; }
+.ade-pc-tilt { position: absolute; inset: 0; transform: rotate(-4deg); }
+.ade-pc-on { position: absolute; display: grid; place-items: center; }
+.ade-pc-lift { filter: drop-shadow(0 9px 10px rgba(12, 8, 50, 0.45)); }
+.ade-pc-lift-near { filter: drop-shadow(0 5px 6px rgba(12, 8, 50, 0.5)); }
+.ade-pc-app-tile { display: grid; place-items: center; }
+
+/* ── The words ── */
+.ade-pc-body { min-width: 0; padding: 12px 14px 13px 15px; }
+.ade-pc-who { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.ade-pc-asker { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--pc-dim); font-size: 12.5px; font-weight: 500; }
+.ade-pc-face { display: grid; place-items: center; flex: none; width: 20px; height: 20px; }
+.ade-pc-asker-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pc-tools { display: inline-flex; align-items: center; justify-content: flex-end; flex: none; gap: 5px; margin-left: auto; }
+.ade-pc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--pc-sec);
+  color: var(--pc-dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ade-pc-chip[data-tone="warn"] { background: var(--pc-warn-bg); color: color-mix(in srgb, var(--color-warning) 72%, var(--color-fg)); }
+.ade-pc-chip[data-tone="danger"] { background: color-mix(in srgb, var(--color-error) 22%, var(--color-card)); color: color-mix(in srgb, var(--color-error) 65%, var(--color-fg)); }
+.ade-pc-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--pc-dim);
+  cursor: pointer;
+}
+.ade-pc-icon:hover:not(:disabled) { background: var(--pc-sec); color: var(--pc-ink); }
+.ade-pc-icon:disabled { opacity: 0.4; cursor: default; }
+.ade-pc-question { margin: 5px 0 0; font-size: 1.3em; line-height: 1.35; font-weight: 600; letter-spacing: -0.012em; overflow-wrap: anywhere; text-wrap: pretty; }
+.ade-pc-question code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; font-weight: 600; }
+.ade-pc-fact { margin: 4px 0 0; color: var(--pc-dim); overflow-wrap: anywhere; }
+.ade-pc-fact + .ade-pc-fact { margin-top: 2px; }
+.ade-pc-fact b { color: var(--pc-ink); font-weight: 500; }
+.ade-pc-fact[data-tone="warn"] { color: color-mix(in srgb, var(--color-warning) 72%, var(--color-fg)); }
+
+/* ── The controls ── */
+.ade-pc-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
+.ade-pc-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; min-width: 0; margin-top: 10px; }
+.ade-pc-row > .ade-pc-chip { margin-bottom: 8px; }
+.ade-pc-push { margin-left: auto; }
+.ade-pc-btn,
+.ade-pc .ade-icc-primary,
+.ade-pc .ade-cap-btn,
+.ade-pc .ade-acf-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 7px;
+  height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--pc-sec);
+  box-shadow: inset 0 0 0 1px var(--pc-secline);
+  color: var(--pc-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, transform 120ms ease;
+}
+.ade-pc :is(.ade-pc-btn, .ade-icc-primary, .ade-cap-btn, .ade-acf-secondary):hover:not(:disabled) { background: var(--pc-sec-hover); filter: none; }
+.ade-pc :is(.ade-pc-btn, .ade-icc-primary, .ade-cap-btn, .ade-acf-secondary):active:not(:disabled) { transform: translateY(1px); }
+.ade-pc .ade-pc-btn[data-kind="primary"],
+.ade-pc .ade-icc-primary { background: var(--pc-accent); box-shadow: none; color: var(--pc-accent-ink); }
+.ade-pc .ade-pc-btn[data-kind="primary"]:hover:not(:disabled),
+.ade-pc .ade-icc-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--pc-accent) 88%, var(--color-fg)); }
+.ade-pc .ade-pc-btn[data-kind="danger"] { background: var(--pc-danger); box-shadow: none; color: #fff; }
+.ade-pc .ade-pc-btn[data-kind="danger"]:hover:not(:disabled) { background: color-mix(in srgb, var(--pc-danger) 86%, #000); }
+.ade-pc .ade-pc-btn[data-kind="quiet"] { padding: 0 8px; background: transparent; box-shadow: none; color: var(--pc-dim); font-weight: 500; }
+.ade-pc .ade-pc-btn[data-kind="quiet"]:hover:not(:disabled) { background: var(--pc-sec); color: var(--pc-ink); }
+.ade-pc :is(.ade-pc-btn, .ade-icc-primary, .ade-cap-btn, .ade-acf-secondary):disabled { cursor: default; opacity: 0.55; }
+.ade-pc .ade-icc-primary-brand:disabled { opacity: 0.8; }
+.ade-pc :is(.ade-pc-btn, .ade-pc-icon, .ade-icc-primary, .ade-icc-tab, .ade-icc-icon-button, .ade-icc-link, .ade-icc-switch, .ade-icc-code-value, .ade-cap-btn, .ade-acf-secondary):focus-visible {
+  outline: 2px solid var(--pc-accent);
+  outline-offset: 2px;
+}
+
+.ade-pc .ade-icc-tabs { padding: 2px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
+.ade-pc .ade-icc-tab { height: 30px; padding: 0 11px; border-radius: 8px; color: var(--pc-dim); font-size: 12.5px; font-weight: 500; }
+.ade-pc .ade-icc-tab:hover { color: var(--pc-ink); }
+.ade-pc .ade-icc-tab[aria-selected="true"] { background: var(--pc-sec); box-shadow: inset 0 0 0 1px var(--pc-secline); color: var(--pc-ink); }
+
+.ade-pc .ade-icc-fields { flex: 1 1 240px; }
+.ade-pc .ade-icc-fields > .ade-icc-labeled-field { flex: 1 1 128px; }
+.ade-pc .ade-icc-field-label { color: var(--pc-dim); font-size: 12px; font-weight: 500; }
+.ade-pc .ade-icc-input { height: 36px; padding: 0 6px 0 11px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
+.ade-pc .ade-icc-labeled-field > .ade-icc-input { flex: none; }
+.ade-pc .ade-icc-input:focus-within { box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
+.ade-pc .ade-icc-input > input { color: var(--pc-ink); }
+.ade-pc .ade-icc-input > input::placeholder { color: color-mix(in srgb, var(--color-fg) 56%, var(--color-card)); }
+.ade-pc .ade-icc-icon-button { border-radius: 7px; color: var(--pc-dim); }
+.ade-pc .ade-icc-icon-button:hover { background: var(--pc-sec); color: var(--pc-ink); }
+.ade-pc .ade-icc-link { height: 34px; padding: 0 6px; border-radius: 8px; color: var(--color-accent-text); font-size: 12.5px; }
+.ade-pc .ade-icc-link-dim { color: var(--pc-dim); }
+.ade-pc .ade-icc-code-value { height: 36px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
+.ade-pc .ade-icc-code-value > svg,
+.ade-pc .ade-icc-wait { color: var(--pc-dim); }
+.ade-pc .ade-icc-asc-body { margin-top: 10px; }
+.ade-pc .ade-icc-asc-local { border-top-color: var(--pc-line); }
+.ade-pc .ade-icc-asc-local-text b { font-size: 13px; }
+.ade-pc .ade-icc-asc-local-text span { color: var(--pc-dim); font-size: 12px; }
+.ade-pc [data-testid$="-error"] { margin-top: 10px; }
+
+/* A long label (a site, a provider's own choice) takes a second line instead of leaving the card. */
+.ade-pc-actions .ade-pc-btn { flex: 0 1 auto; height: auto; min-height: 34px; padding-block: 6px; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
+
+/* Two buttons that are one: the main answer, and the arrow to its wider choices. */
+.ade-pc-split { display: inline-flex; flex: none; gap: 1px; }
+.ade-pc-split > .ade-pc-btn:first-child:not(:last-child) { border-radius: 10px 3px 3px 10px; }
+.ade-pc-split > .ade-pc-btn:last-child:not(:first-child) { width: 32px; padding: 0; border-radius: 3px 10px 10px 3px; }
+
+/* A list inside the card: choices to press, or the actions one answer covers. */
+.ade-pc-options { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.ade-pc-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  padding: 7px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--pc-field);
+  box-shadow: inset 0 0 0 1px var(--pc-line);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.ade-pc-option { cursor: pointer; transition: background 120ms ease; }
+button.ade-pc-option:hover:not(:disabled) { background: var(--pc-sec); }
+button.ade-pc-option:disabled { cursor: default; opacity: 0.55; }
+button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
+.ade-pc-option-icon { display: grid; place-items: center; flex: none; width: 20px; color: var(--pc-dim); }
+.ade-pc-option-text { display: flex; align-items: baseline; flex: 1 1 auto; flex-wrap: wrap; gap: 0 10px; min-width: 0; overflow-wrap: anywhere; }
+.ade-pc-option-text > b { font-weight: 500; }
+.ade-pc-option-text > span { margin-left: auto; color: var(--pc-dim); font-size: 12px; }
+.ade-pc-action-item { flex-direction: column; align-items: stretch; gap: 2px; padding: 9px 11px; }
+.ade-pc-action-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.ade-pc-action-head > b { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.ade-pc-action-item .ade-pc-fields { margin-top: 2px; }
+
+/* Label and value, a line each. A long value shows two lines until it is all asked for. */
+.ade-pc-fields { display: grid; gap: 3px; margin: 7px 0 0; }
+.ade-pc-fields > div { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; }
+.ade-pc-fields dt { overflow: hidden; color: var(--pc-dim); text-overflow: ellipsis; }
+.ade-pc-fields dd { display: -webkit-box; margin: 0; overflow: hidden; overflow-wrap: anywhere; white-space: pre-line; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.ade-pc-fields[data-full] dd { display: block; max-height: 220px; overflow-y: auto; }
+.ade-pc-more { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 7px; }
+.ade-pc-text-link { padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--color-accent-text); font: inherit; font-size: 12.5px; cursor: pointer; }
+.ade-pc-text-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+.ade-pc-text-link:focus-visible { outline: 2px solid var(--pc-accent); outline-offset: 2px; }
+
+/* A limit reached, or what the next press takes away. */
+.ade-pc-note { display: flex; align-items: flex-start; gap: 8px; margin: 9px 0 0; padding: 8px 11px; border-radius: 10px; background: var(--pc-sec); overflow-wrap: anywhere; }
+.ade-pc-note > svg { flex: none; margin-top: 2px; }
+.ade-pc-note[data-tone="warn"] { background: var(--pc-warn-bg); }
+.ade-pc-note[data-tone="warn"] > svg { color: color-mix(in srgb, var(--color-warning) 82%, var(--color-fg)); }
+.ade-pc-note[data-tone="danger"] { background: color-mix(in srgb, var(--color-error) 18%, var(--color-card)); }
+.ade-pc-note[data-tone="danger"] > svg { color: color-mix(in srgb, var(--color-error) 72%, var(--color-fg)); }
+.ade-pc-dot { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--color-fg) 38%, var(--color-card)); }
+.ade-pc-dot[data-on] { background: var(--color-success); }
+.ade-pc-foot { margin: 9px 0 0; color: var(--pc-dim); font-size: 12px; overflow-wrap: anywhere; }
+.ade-pc-from { display: inline-flex; align-items: center; align-self: center; flex: none; gap: 4px; }
+.ade-pc-trail { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--pc-dim); font-size: 12px; }
+
+/* The words a card is about, whole: a command, a server's note, a plan. They scroll in place. */
+.ade-pc .ade-acf-detail { margin-top: 5px; color: var(--pc-dim); }
+.ade-pc :is(.ade-acf-subject, .ade-acf-note-input, .ade-mcpc-runs) { margin-top: 10px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
+.ade-pc .ade-acf-subject { padding: 9px 11px; color: var(--pc-ink); font-size: 12px; }
+.ade-pc .ade-acf-note-input { padding: 8px 11px; color: var(--pc-ink); font-size: 13px; }
+.ade-pc .ade-acf-note-input:focus { box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
+.ade-pc .ade-mcpc-runs { padding: 8px 11px; }
+.ade-pc .ade-mcpc-runs-label { color: var(--pc-dim); font-size: 12px; font-weight: 500; }
+.ade-pc-plan { max-height: min(48vh, 520px); margin-top: 10px; padding: 10px 13px; overflow-y: auto; overscroll-behavior: contain; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); font-size: 13px; line-height: 1.55; }
+
+/* A card may offer to make the value: the button that does wears the accent. */
+.ade-pc .ade-icc-icon-button[data-suggested] { background: color-mix(in srgb, var(--pc-accent) 20%, var(--color-card)); color: var(--color-accent-text); }
+
+/* The repository fields of Add a project, in this card's colors. */
+.ade-pc-publish { --project-inset: var(--pc-field); --project-edge: var(--pc-line); --project-track: var(--pc-field); display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.ade-pc-publish + .ade-pc-fact { margin-top: 10px; }
+
+/* ── The record in the transcript ── */
+.ade-pc-receipt {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 5px;
+  background-color: #2a3f8f;
+  background-position: 40% 70%;
+  background-size: 160px auto;
+  color: #fff;
+}
+
+/* A side panel or a small window: the picture becomes a strip on top. */
+@container (max-width: 480px) {
+  .ade-pc[data-art] .ade-pc-grid { grid-template-columns: minmax(0, 1fr); }
+  .ade-pc-window { height: 96px; min-height: 0; margin: 8px 8px 0; }
+  .ade-pc-thing { zoom: 0.78; }
+  .ade-pc-thing[data-tall] { zoom: 0.68; }
+  .ade-pc-chip { padding: 0 6px; }
+  .ade-pc-body { padding: 10px 12px 12px; }
+  .ade-pc-option-text > span { margin-left: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing { animation: none; } }
+html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing) { animation: none; }

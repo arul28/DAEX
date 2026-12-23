@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type Dispatch, type SetStateAction } from "react";
 import { ArrowSquareOut, Check, Copy, FileArrowUp, LockKey, SpinnerGap } from "@phosphor-icons/react";
-import type { PendingInputRequest } from "../../../shared/types";
 import { readAppStoreConnectKeyFile } from "../../../shared/appStoreConnect";
 import {
   CONNECT_FIELD_IDS,
@@ -15,19 +14,19 @@ import {
   type IntegrationConnectRequestCard,
 } from "../../../shared/integrationConnect";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { isMacRuntimeTarget } from "../../lib/platform";
-import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
+import { integrationBrand } from "../settings/integrations/integrationBrand";
 import { AppleIdSignInFlow, type ManualP8Prefill } from "../settings/integrations/AppleIdSignInFlow";
 import { AppStoreConnectP8Form } from "../settings/integrations/AppStoreConnectP8Form";
-import { SolidLogo } from "../settings/providers/ProviderHero";
 import { useSignInPoll } from "../settings/providers/signInTransport";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardError, CardFieldInput, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { PromptCard, PromptCardChip, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
+import { IntegrationTile, PlugArt } from "./promptCardArt";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 
@@ -35,9 +34,9 @@ import { BRAND } from "../../../shared/brand";
  * The connect card.
  *
  * An agent runs `ade integrations connect <provider> --reason …`. The card
- * takes the composer's place, the way the private secret card does, wearing
- * the integration's own banner and 3D logo from its Settings page. The person
- * picks a way to connect on one row: a browser or device sign-in where the
+ * takes the composer's place, the way the private secret card does, with the
+ * integration's own logo on the plug. The person picks a way to connect on one
+ * row: a browser or device sign-in where the
  * provider has one, or the key fields. Keys go back only as answers to `isSecret` questions; the
  * host on the chat's machine checks them with the provider and saves them
  * into the integration before the card closes. A refused key keeps the card
@@ -341,23 +340,18 @@ function ConnectFileButton({ field, disabled, onFile }: { field: ConnectField; d
  * not now.
  */
 export function IntegrationConnectComposer({
-  request,
   card,
   responding,
   error,
   onConnect,
   onDecline,
-  chatProvider,
 }: {
-  request: PendingInputRequest;
   card: IntegrationConnectRequestCard;
   responding: boolean;
   /** Why the last answer did not connect, from the host. */
   error: string | null;
   onConnect: (answers: Record<string, string>) => void;
   onDecline: () => void;
-  /** The chat's provider: the agent that ran the command, which the card names. */
-  chatProvider?: string | null;
 }) {
   const spec = connectProviderSpec(card.provider);
   const brand = integrationBrand(card.provider);
@@ -479,6 +473,14 @@ export function IntegrationConnectComposer({
 
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn, responding, onDecline });
 
+  // "Your agent", never which model provider runs it; in a scout's chat, the scout.
+  const asker = usePromptCardAsker(null);
+  // Not now stops a running sign-in first, so one that finishes later saves nothing.
+  const decline = useCallback(() => {
+    if (signingIn) cancelSignIn();
+    onDecline();
+  }, [cancelSignIn, onDecline, signingIn]);
+
   const [codeCopied, setCodeCopied] = useState(false);
   const copyCode = useCallback((code: string) => {
     void navigator.clipboard?.writeText(code).then(() => setCodeCopied(true), () => {});
@@ -506,9 +508,6 @@ export function IntegrationConnectComposer({
   }, [localAscBusy, responding, runsHere, signedInWith]);
 
   const shownError = localAscError ?? files.fileError ?? oauth.error ?? device.error ?? error;
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  // The person reads "Your agent", never which model provider runs it.
-  const asker = "Your agent";
   const savedTitle = `${card.savedNote ?? spec.savedWhere} Never shown to the agent.`;
   const waitingCode = device.state.phase === "waiting" ? device.state : null;
   const hasLocalAscOption = card.provider === "appstore" && methods.some((candidate) => candidate.id === "local_asc");
@@ -520,46 +519,34 @@ export function IntegrationConnectComposer({
   const localAscLabel = `Use this ${localAscHost}'s local asc login`;
 
   return (
-    <div
-      role="group"
-      aria-label={`${asker} asks to connect ${spec.label}`}
-      data-testid="integration-connect-composer"
-      data-provider={card.provider}
-      className="ade-icc"
-      data-light={brand.lightBanner ? "true" : undefined}
-      style={integrationThemeVars(brand.accent)}
+    <PromptCard
+      testId="integration-connect-composer"
+      label={`${asker.name} asks to connect ${spec.label}`}
+      asker={asker}
+      question={`Connect ${spec.label}?`}
+      art={<PlugArt app={<IntegrationTile brand={brand} size={56} />} />}
+      sky="54% 58%"
+      rootProps={{ "data-provider": card.provider }}
+      chips={
+        <>
+          {card.current ? <PromptCardChip testId="integration-connect-current">{card.current}</PromptCardChip> : null}
+          {card.savedNote ? <PromptCardChip tone="warn" title={card.savedNote}>This computer only</PromptCardChip> : null}
+        </>
+      }
+      onOpenSettings={openSettings}
+      settingsLabel={card.provider === "appstore" ? "Open guided setup" : "Open settings"}
+      settingsTestId="integration-connect-settings"
+      onClose={decline}
+      closeDisabled={responding}
+      closeTestId="integration-connect-decline"
       onKeyDown={onKeyDown}
       onDragOver={files.onDragOver}
       onDrop={files.onDrop}
-      tabIndex={-1}
     >
-      <div className="ade-icc-banner" style={brand.banner}>
-        <img className="ade-icc-banner-art" src={brand.art} alt="" draggable={false} />
-        <div className="ade-icc-banner-shade" aria-hidden />
-        <span className="ade-icc-logo"><SolidLogo spec={{ ...brand.logo, size: 25 }} straight /></span>
-        <CardHeading askerFamily={askerFamily} asker={asker} verb="asks to connect" title={spec.label} neutral />
-        <span className="ade-icc-banner-tools">
-          {card.current ? <span className="ade-icc-chip" data-testid="integration-connect-current">{card.current}</span> : null}
-          {card.savedNote ? (
-            <span className="ade-icc-chip" data-tone="warn" title={card.savedNote}>This computer only</span>
-          ) : null}
-          <CardBannerButtons
-            onOpenSettings={openSettings}
-            onDecline={onDecline}
-            responding={responding}
-            signingIn={signingIn}
-            cancelSignIn={cancelSignIn}
-            testIdPrefix="integration-connect"
-            settingsLabel={card.provider === "appstore" ? "Open guided setup" : "Open settings"}
-          />
-        </span>
-      </div>
-
-      <div className="ade-icc-body">
-        {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
+        {card.reason ? <PromptCardFact>{card.reason}</PromptCardFact> : null}
 
         {method == null ? (
-          <p className="ade-icc-reason">
+          <p className="ade-pc-fact">
             GitHub CLI only is enabled in Settings › GitHub. Sign in with <code>gh auth login</code> on this computer, or change the setting in GitHub settings.
           </p>
         ) : card.provider === "appstore" ? (
@@ -665,29 +652,80 @@ export function IntegrationConnectComposer({
             ) : null}
           </div>
         ) : (
-        <div className="ade-icc-row" data-fields={method.fields.length}>
-          {methods.length > 1 ? (
-            <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>
-              {methods.map((candidate) => (
-                <button
-                  key={candidate.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={candidate.id === method.id}
-                  className="ade-icc-tab"
-                  disabled={busy}
-                  title={candidate.hint}
-                  data-testid={`integration-connect-method-${candidate.id}`}
-                  onClick={() => setMethodId(candidate.id)}
-                >
-                  {candidate.label}
-                </button>
-              ))}
-            </span>
+        <>
+          {methods.length > 1 || !selfRun ? (
+            <div className="ade-pc-row" data-fields={method.fields.length}>
+              {methods.length > 1 ? (
+                <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>
+                  {methods.map((candidate) => (
+                    <button
+                      key={candidate.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={candidate.id === method.id}
+                      className="ade-icc-tab"
+                      disabled={busy}
+                      title={candidate.hint}
+                      data-testid={`integration-connect-method-${candidate.id}`}
+                      onClick={() => setMethodId(candidate.id)}
+                    >
+                      {candidate.label}
+                    </button>
+                  ))}
+                </span>
+              ) : null}
+              {selfRun ? null : (
+                <span className="ade-icc-fields" title={savedTitle}>
+                  {method.fields.map((field, index) => (
+                    <CardFieldInput
+                      key={field.id}
+                      kind={field.kind}
+                      label={field.label}
+                      showLabel={method.fields.length > 1}
+                      placeholder={field.placeholder}
+                      value={values[field.id] ?? ""}
+                      onChange={(next) => {
+                        if (field.file) files.clearFile();
+                        setValues((prev) => ({ ...prev, [field.id]: next }));
+                      }}
+                      onSubmit={connect}
+                      disabled={busy}
+                      autoFocus={index === 0}
+                      testId={`integration-connect-field-${field.id}`}
+                      title={field.file && files.fileName ? files.fileName : undefined}
+                      tools={field.file
+                        ? () => <ConnectFileButton field={field} disabled={busy} onFile={files.readFile} />
+                        : undefined}
+                    />
+                  ))}
+                </span>
+              )}
+            </div>
           ) : null}
 
-          {selfRun ? (
-            waitingCode ? (
+          <div className="ade-pc-actions">
+            {!selfRun ? (
+              <>
+                <button
+                  type="button"
+                  className="ade-icc-primary"
+                  disabled={!canConnect}
+                  title={savedTitle}
+                  data-testid="integration-connect-submit"
+                  onClick={connect}
+                >
+                  {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
+                  {responding ? spec.checkingLabel ?? "Checking…" : "Connect"}
+                </button>
+                <button type="button" className="ade-pc-btn" disabled={responding} onClick={decline}>Not now</button>
+                {method.help ? (
+                  <button type="button" className="ade-icc-link ade-pc-push" onClick={() => openExternalUrl(method.help?.url)}>
+                    {method.help.label}
+                    <ArrowSquareOut size={10} weight="bold" />
+                  </button>
+                ) : null}
+              </>
+            ) : waitingCode ? (
               <span className="ade-icc-code" data-testid="integration-connect-device-code">
                 <button
                   type="button"
@@ -704,7 +742,7 @@ export function IntegrationConnectComposer({
                   <ArrowSquareOut size={10} weight="bold" />
                 </button>
                 <SpinnerGap size={13} weight="bold" className="ade-icc-wait motion-safe:animate-spin" aria-label="Waiting for GitHub" />
-                <button type="button" className="ade-icc-link ade-icc-link-dim" onClick={cancelSignIn}>Cancel</button>
+                <button type="button" className="ade-pc-btn" data-kind="quiet" onClick={cancelSignIn}>Cancel</button>
               </span>
             ) : (
               <>
@@ -728,61 +766,18 @@ export function IntegrationConnectComposer({
                       : `Continue with ${spec.label}`}
                 </button>
                 {oauth.state.phase === "waiting" ? (
-                  <button type="button" className="ade-icc-link ade-icc-link-dim" onClick={cancelSignIn}>Cancel</button>
-                ) : null}
+                  <button type="button" className="ade-pc-btn" data-kind="quiet" onClick={cancelSignIn}>Cancel</button>
+                ) : (
+                  <button type="button" className="ade-pc-btn" disabled={busy} onClick={decline}>Not now</button>
+                )}
               </>
-            )
-          ) : (
-            <>
-              <span className="ade-icc-fields" title={savedTitle}>
-                {method.fields.map((field, index) => (
-                  <CardFieldInput
-                    key={field.id}
-                    kind={field.kind}
-                    label={field.label}
-                    showLabel={method.fields.length > 1}
-                    placeholder={field.placeholder}
-                    value={values[field.id] ?? ""}
-                    onChange={(next) => {
-                      if (field.file) files.clearFile();
-                      setValues((prev) => ({ ...prev, [field.id]: next }));
-                    }}
-                    onSubmit={connect}
-                    disabled={busy}
-                    autoFocus={index === 0}
-                    testId={`integration-connect-field-${field.id}`}
-                    title={field.file && files.fileName ? files.fileName : undefined}
-                    tools={field.file
-                      ? () => <ConnectFileButton field={field} disabled={busy} onFile={files.readFile} />
-                      : undefined}
-                  />
-                ))}
-              </span>
-              {method.help ? (
-                <button type="button" className="ade-icc-link" onClick={() => openExternalUrl(method.help?.url)}>
-                  {method.help.label}
-                  <ArrowSquareOut size={10} weight="bold" />
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="ade-icc-primary"
-                disabled={!canConnect}
-                title={savedTitle}
-                data-testid="integration-connect-submit"
-                onClick={connect}
-              >
-                {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
-                {responding ? spec.checkingLabel ?? "Checking…" : "Connect"}
-              </button>
-            </>
-          )}
-        </div>
+            )}
+          </div>
+        </>
         )}
 
         {shownError ? <CardError id="integration-connect-error" message={shownError} /> : null}
-      </div>
-    </div>
+    </PromptCard>
   );
 }
 
@@ -813,9 +808,7 @@ export function IntegrationConnectReceipt({
   const spec = connectProviderSpec(card.provider);
   const brand = integrationBrand(card.provider);
   const logo = (
-    <span className="ade-icc-receipt-logo" style={brand.banner} data-light={brand.lightBanner ? "true" : undefined} aria-hidden>
-      <span style={{ color: brand.logo.face }}>{brand.logo.mark(11)}</span>
-    </span>
+    <PromptCardReceiptMark><IntegrationTile brand={brand} size={14} /></PromptCardReceiptMark>
   );
   if (resolution === null) {
     return <CardReceipt testId="integration-connect-receipt-open" logo={logo} state="open" before="Connect " name={spec.label} />;

@@ -3,7 +3,7 @@ import {
   AGENT_LEDGER_KEY_PATTERN,
   AGENT_LEDGER_MACHINE_KEY_MAX,
   AGENT_LEDGER_MAX_BATCH,
-  AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
+  AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY,
   AGENT_LEDGER_MAX_WRITES_PER_DAY,
   AGENT_LEDGER_META_MAX,
   AGENT_LEDGER_NOTE_MAX,
@@ -12,6 +12,7 @@ import {
   AGENT_LEDGER_SENTIMENT_MAX,
   AGENT_LEDGER_SESSION_ID_MAX,
   AGENT_LEDGER_SESSION_ID_PATTERN,
+  AGENT_LEDGER_SESSION_WINDOW_MS,
   AGENT_LEDGER_SUMMARY_MAX,
   AGENT_LEDGER_SURFACE_MAX,
   AGENT_LEDGER_WISH_MAX,
@@ -343,7 +344,7 @@ async function handleReportEntries(
   const deferredKeys = deferredEntries.map((entry) => ({ sessionId: entry.sessionId, key: entry.key }));
 
   // Enforce opt-in access, server-issued `clear_generation` (clock-skew safe),
-  // and per-session distinct-key cap atomically inside SQL, and guard conflict
+  // and the per-session cap on new keys a day atomically inside SQL, and guard conflict
   // updates by `excluded.updated_at >= agent_feedback_ledger.updated_at` so
   // delayed out-of-order retries never overwrite newer state.
   const statements: D1PreparedStatement[] = toProcess.map((entry) =>
@@ -368,7 +369,7 @@ async function handleReportEntries(
         )
         or (
           select count(*) from agent_feedback_ledger
-          where user_id = ? and session_id = ?
+          where user_id = ? and session_id = ? and first_seen_at > ? and first_seen_at <= ?
         ) < ?
       )
       on conflict (user_id, session_id, entry_key) do update set
@@ -433,7 +434,9 @@ async function handleReportEntries(
       entry.key,
       userId,
       entry.sessionId,
-      AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
+      entry.firstSeenAt - AGENT_LEDGER_SESSION_WINDOW_MS,
+      entry.firstSeenAt,
+      AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY,
     ),
   );
 

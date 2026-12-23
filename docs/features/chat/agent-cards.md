@@ -23,6 +23,29 @@ DAEX's own cards (secret, connect, mcp-server, machine-removal, login,
 connection-approval, composio-connect, cloud-lane-approval) stay in
 `shared/nativeInputCards.ts`. agentCard covers provider-raised cards.
 
+## How a card looks
+
+A card that asks for something sits at the prompt box, is solid, and takes its
+colors from the theme. On top of its words it has a window onto the DAEX sky
+with the thing it is about.
+
+- **Desktop:** `PromptCard.tsx` is the frame and `promptCardArt.tsx` the
+  drawings. Inside `ChatComposerShell` the prompt box itself becomes the card,
+  so there is never a box in a box; elsewhere (`CliAgentPane`) it draws its own
+  edge. In a narrow pane the window becomes a strip on top. Used by the
+  connect card, questions, publish and `daex apple plan`.
+- **iPhone:** `WorkPromptCard.swift` holds both. The window is a strip on top.
+  Used by questions, DAEX Cloud computers and `daex apple plan`. The picture
+  never costs an answer its place: it is left out when the card would have to
+  scroll, while the person types, and at accessibility text sizes.
+- **A drawing says something true:** the price, the app, who asks. No price in
+  the card's words, no price tag.
+- **Real marks only.** An app, a computer's maker or a service wears its own
+  logo, from the assets already in the app; with none, the object stays plain.
+- **No picture** on commands and plans, which people see all day, or on
+  settings.
+- **Every option stays.** A new look never drops a control.
+
 ## Data: `providerMetadata.agentCard`
 
 `apps/desktop/src/shared/agentCard.ts` holds the type, the reader and the

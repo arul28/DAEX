@@ -60,8 +60,12 @@ export const AGENT_LEDGER_COMMAND_MAX = 400;
 export const AGENT_LEDGER_META_MAX = 80;
 export const AGENT_LEDGER_NOTE_MAX = 200;
 
-/** Distinct ledger keys kept per chat session (prevents a looping model from flooding). */
-export const AGENT_LEDGER_MAX_ENTRIES_PER_SESSION = 25;
+/**
+ * New ledger keys one chat may add in a rolling day (stops a looping model
+ * from flooding). Per day, not per chat: a scout keeps one chat for good.
+ */
+export const AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY = 25;
+export const AGENT_LEDGER_SESSION_WINDOW_MS = 24 * 60 * 60_000;
 /** Entries accepted per upload batch. */
 export const AGENT_LEDGER_MAX_BATCH = 50;
 /** Max ledger writes an account may upload per UTC day. */
