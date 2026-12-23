@@ -21,7 +21,7 @@ import type {
 } from "../../../shared/types/core";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { checkProjectFolderName } from "../../../shared/projectFolderName";
-import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../shared/codedError";
+import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE, isCodedError } from "../../../shared/codedError";
 import { daexGitHostFromRef, parseCodeHostRemote, type CodeHostRef } from "../../../shared/codeHost";
 import { codeHostCredentialGitEnv } from "../codeHosts/codeHostRegistry";
 import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
@@ -48,7 +48,7 @@ import { redactGitOutput } from "../../utils/redaction";
 import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
 import { BRAND } from "../../../shared/brand";
 import { GITHUB_NOT_CONNECTED_MESSAGE } from "../github/githubConnectMode";
-import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
+import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, snapshotNotUpdated, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
 
@@ -501,30 +501,35 @@ export function createProjectScaffoldService({
         if (options.reuseExistingCheckout) {
           if (await isCompleteCheckoutOf(target.rootPath, target, logger)) {
             if (options.snapshotSync && isAdeCloudComputer()) {
-              // The sync below runs once only, so a computer that isn't registered yet is told apart before it.
-              if (target.codeHostRef.kind === "daex") await daexReadCredential(target.codeHostRef);
-              const delta = await syncSnapshotCheckout(target.rootPath, {
-                expectedOrigin: target.url,
-                prepareCredentials: async () => {
-                  const launcher = cloudAdeLauncherPath(resolveMachineAdeDir());
-                  if (target.codeHostRef.kind === "daex") {
-                    await recordDaexCredentialHelper(target.rootPath, daexGitHostFromRef(target.codeHostRef) ?? "git.ade-app.dev", launcher);
-                  } else {
-                    await recordCloudCredentialHelper(target.rootPath, launcher);
-                  }
-                },
-                snapshotCommit: options.snapshotSync.commitSha ?? null,
-                snapshotLockfileHash: options.snapshotSync.lockfileFingerprint ?? null,
-                logger,
-              });
+              let delta: SnapshotDeltaSyncResult;
+              try {
+                // A saved copy has no sign-in in it, as a clone gets one: a plain `git push` there needs it too.
+                const launcher = cloudAdeLauncherPath(resolveMachineAdeDir());
+                if (target.codeHostRef.kind === "daex") {
+                  await recordDaexCredentialHelper(target.rootPath, daexGitHostFromRef(target.codeHostRef) ?? "git.ade-app.dev", launcher);
+                  await daexReadCredential(target.codeHostRef);
+                } else {
+                  await recordCloudCredentialHelper(target.rootPath, launcher);
+                }
+                delta = await syncSnapshotCheckout(target.rootPath, {
+                  snapshotCommit: options.snapshotSync.commitSha ?? null,
+                  snapshotLockfileHash: options.snapshotSync.lockfileFingerprint ?? null,
+                  logger,
+                });
+              } catch (error) {
+                // This computer isn't registered yet: the caller asks again.
+                if (isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE)) throw error;
+                const reason = redactGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 240);
+                logger.warn("project_scaffold.snapshot_delta_failed", { rootPath: target.rootPath, error: reason });
+                delta = snapshotNotUpdated(reason);
+              }
               if (delta.ok) {
                 await primeTrackedDataFiles(target.rootPath);
                 initializeOrRepairAdeProject(target.rootPath, { logger, mode: "auto" });
                 await warmLocalDatabase(target.rootPath, "project_scaffold.snapshot_local_db_warm_failed");
-                options.onSnapshotSync?.(delta);
-                return { rootPath: target.rootPath };
               }
-              throw new Error("Snapshot preserved at " + target.rootPath + ". " + delta.error + ". Choose another folder for a clean clone.");
+              // Not up to date: the caller says so. The folder stays as it is.
+              options.onSnapshotSync?.(delta);
             }
             return { rootPath: target.rootPath };
           } else if (options.snapshotSync && isAdeCloudComputer() && fs.existsSync(target.rootPath)) {

@@ -969,6 +969,7 @@ import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./s
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
+import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
@@ -14586,6 +14587,9 @@ export function formatChatLaunch(value: unknown): string {
     ["template", snapshot.templateName],
     ["stages", formatChatLaunchStages(snapshot)],
     ["now", liveDetail ? `${asString(live!.id) ?? "?"}: ${liveDetail}` : null],
+    // A step that ended with a warning, and why ("clone: … It may be missing recent changes.").
+    ["warning", (Array.isArray(snapshot.stages) ? snapshot.stages.filter(isRecord) : [])
+      .flatMap((stage) => (stage.status === "warning" && asString(stage.error) ? [`${asString(stage.id) ?? "?"}: ${asString(stage.error)}`] : [])).join(" ") || null],
     ["queued", queued > 0 ? `${queued} message${queued === 1 ? "" : "s"}` : null],
     // Someone used its computer meanwhile: `launch-cancel` keeps it, and only `--delete-computer` deletes that work too.
     ["cancel", isRecord(snapshot.cloud) && snapshot.cloud.computerInUse === true && (snapshot.phase === "running" || snapshot.phase === "failed") ? `${CLOUD_LAUNCH_IN_USE_CANCEL_NOTE.replace(/; that work is deleted too\.$/, ".")} launch-cancel keeps the computer; launch-cancel --delete-computer deletes it and that work.` : null],
@@ -39288,17 +39292,18 @@ async function runServe(
   const sendCloudChatMessage = async (
     projectId: string,
     sessionId: string,
-    message: { text: string; clientSendId: string; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
+    message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
   ) => {
     const chat = (await cloudChatRuntime(projectId)).agentChatService;
     if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
-    await chat.sendMessage({
+    assertSendTaken(await chat.sendMessage({
       sessionId,
       text: message.text,
       clientSendId: message.clientSendId,
+      ...(message.clientSubmittedAtMs !== undefined ? { clientSubmittedAtMs: message.clientSubmittedAtMs } : {}),
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       ...(message.compactFirst !== undefined ? { compactFirst: message.compactFirst } : {}),
-    });
+    }));
   };
   // A queued message waits until the chat's running turn is over (an event wait, at most 30 minutes).
   // A tracked agent CLI takes a queued message at its prompt, held for a running turn.

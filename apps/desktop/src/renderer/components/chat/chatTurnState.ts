@@ -165,6 +165,10 @@ export function resolveCloudTurnCutShort(args: {
   optimisticOutgoing: boolean;
   isCloudChat: boolean;
   computerResting: boolean;
+  /** The account says the computer is on: a window that lost its link must not call it asleep. */
+  computerOn?: boolean;
+  /** It goes through a planned change, or just came back from one: its own strip speaks, and DAEX there continues the turn. */
+  changing?: boolean;
   /**
    * True while an awake cloud chat has not yet settled a live history read for
    * its current open/connection (e.g. showing a stale disk/RAM/saved-copy tail
@@ -188,6 +192,7 @@ export function resolveCloudTurnCutShort(args: {
     || args.awaitingInput
     || args.closingInput
     || args.computerGone
+    || args.changing
     || args.chatCold
     || args.detachedFromTail
     || args.cloudConversationPending
@@ -199,7 +204,7 @@ export function resolveCloudTurnCutShort(args: {
     return null;
   }
   if (!transcriptHasUnfinishedTurn(args.events)) return null;
-  if (args.computerResting) return "slept";
+  if (args.computerResting) return args.computerOn ? null : "slept";
   if (args.awaitingLiveHistory) return null;
   return "stopped";
 }

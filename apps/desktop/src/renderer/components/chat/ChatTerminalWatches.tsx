@@ -6,7 +6,7 @@ import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { keepEmptyArray, reuseStructurallyEqualArray } from "../../lib/stableIdentity";
 import { showToast } from "../app/toast/toastStore";
-import { chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
+import { chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatComputerAway, type ChatReadFailure } from "./chatMachinePin";
 import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -24,8 +24,8 @@ export function useChatTerminalWatches(
   sessionId: string | null | undefined,
   pin: OpenProjectBinding | null,
   pinKey: string | null,
-  /** The chat's ADE Cloud computer is asleep or deleted: nothing is read (a read never wakes it). */
-  away: "asleep" | "gone" | null = null,
+  /** The chat's ADE Cloud computer is asleep, restarting or deleted: nothing is read (a read never wakes it). */
+  away: ChatComputerAway | null = null,
 ): {
   watches: TerminalWatchSummary[];
   /** The read failed: the pane says so instead of showing no watches. */

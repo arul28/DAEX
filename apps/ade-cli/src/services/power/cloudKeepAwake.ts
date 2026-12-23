@@ -159,6 +159,11 @@ export const CLOUD_IDLE_SLEEP_AFTER_MS = 3 * 60_000;
  * stuck key, a bug) can't hold a machine awake past it.
  */
 export const CLOUD_TYPING_KEEPS_AWAKE_MS = 5 * 60_000;
+/**
+ * One busy reason that held at every check this long is reported once
+ * (`cloud.long_hold`), and once more when it ends. Reporting only: no limit.
+ */
+const CLOUD_LONG_HOLD_MS = 3 * 60 * 60_000;
 /** A command or turn this silent, with nothing typed, counts as idle. */
 export const CLOUD_UNTOUCHED_IDLE_MS = 60 * 60_000;
 /**
@@ -762,6 +767,38 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   } | null = null;
   const freezeLimitMs = onMac ? CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS : CLOUD_IDLE_SLEEP_FREEZE_LIMIT_MS;
 
+  /** The busy reasons of the last check: since when each has held, and whether its long hold was reported. */
+  const heldReasons = new Map<string, { since: number; lastSeenAt: number; reported: boolean }>();
+  /** One check's reasons (none at a wake: every hold ended with the sleep). */
+  const noteHeldReasons = (reasons: readonly string[], at: number): void => {
+    // A hold file can hold any text, so the line names only the reasons DAEX knows.
+    const named = (reason: string): string => (Object.hasOwn(MOVE_DELETE_WAITS_FOR, reason) ? reason : "other");
+    const report = (reason: string, held: { since: number; lastSeenAt: number }, ended: boolean): void => {
+      options.logger?.warn("cloud.long_hold", {
+        reason: named(reason),
+        since: new Date(held.since).toISOString(),
+        minutes: Math.round((held.lastSeenAt - held.since) / 60_000),
+        ended,
+        otherReasons: reasons.filter((other) => other !== reason).map(named),
+      });
+    };
+    for (const [reason, held] of heldReasons) {
+      if (reasons.includes(reason)) continue;
+      heldReasons.delete(reason);
+      if (held.reported) report(reason, held, true);
+    }
+    for (const reason of reasons) {
+      const held = heldReasons.get(reason);
+      if (held) held.lastSeenAt = at;
+      else heldReasons.set(reason, { since: at, lastSeenAt: at, reported: false });
+    }
+    for (const [reason, held] of heldReasons) {
+      if (held.reported || at - held.since < CLOUD_LONG_HOLD_MS) continue;
+      held.reported = true;
+      report(reason, held, false);
+    }
+  };
+
   const wakeSign = (): void => {
     try {
       options.onWakeSign?.();
@@ -776,6 +813,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    */
   const woke = (at: number): void => {
     wakeSign();
+    noteHeldReasons([], at);
     lastBusyAt = at;
     awakeSince = at;
     askedToSleep = false;
@@ -1398,6 +1436,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Time spent asleep doesn't count: woken, the machine gets its full three
       // minutes. A short sleep leaves no gap, so a check after an ask counts too.
       const gapWake = lastTickAt != null && at - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS;
+      if (gapWake) noteHeldReasons([], at);
       // While the idle sleep's freeze holds, the server said yes and the sleep
       // (on a Mac, the stop) is still coming: only a gap is a wake. It ends
       // the freeze, if its watch has not seen the wake yet.
@@ -1409,6 +1448,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         woke(at);
       }
       lastTickAt = at;
+      noteHeldReasons(state.reasons, at);
       // Work ends between checks. The first idle check still counts it, so a
       // machine sleeps at least three minutes after its last work, never less.
       if (state.busy || wasBusy) lastBusyAt = at;
@@ -1681,13 +1721,19 @@ export function cloudBusyHolds(adeHome: string, now: number = Date.now()): strin
   return reasons;
 }
 
+/** The desktop that starts the setup job waits 30 minutes for it at most. */
+const CLOUD_READY_SETUP_COUNTS_MS = 60 * 60_000;
+
 /**
  * The template's setup job is running (`$ADE_HOME/ready/job.sh`, which the entrypoint runs). Only an older
  * ADE's ready machines wrote one; ADE no longer does, so on a new computer this is false.
+ * It counts for an hour after its start: a job that was cut off never writes `job.exit`, and it would keep
+ * the computer awake for good.
  * Remove after 2026-12-31, with the template's `ready/job.sh` hook
  * (`infra/ade-cloud/template/ade-entrypoint.sh`): by then no computer an older ADE prepared is left.
  */
-export function cloudReadySetupRunning(adeHome: string): boolean {
+export function cloudReadySetupRunning(adeHome: string, now: number = Date.now()): boolean {
   const dir = path.join(adeHome, "ready");
-  return fs.existsSync(path.join(dir, "job.started")) && !fs.existsSync(path.join(dir, "job.exit"));
+  const started = fs.statSync(path.join(dir, "job.started"), { throwIfNoEntry: false });
+  return started !== undefined && now - started.mtimeMs < CLOUD_READY_SETUP_COUNTS_MS && !fs.existsSync(path.join(dir, "job.exit"));
 }

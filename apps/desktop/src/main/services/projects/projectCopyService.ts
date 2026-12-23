@@ -134,12 +134,14 @@ export function createProjectCopyService(deps: {
   registry: ProjectCopyRegistry;
   user: () => string | null;
   clone: Clone;
+  /** Brings a folder that is here already up to date, before it is registered. Never one that is a project here: a chat or a person can work in it. */
+  refresh?: Clone;
   readAccountProjects?: ReadAccountProjectsFn;
   analytics?: FeatureAnalytics | null;
   analyticsSurface?: ProductAnalyticsSurface;
   logger?: Pick<Logger, "warn">;
 }) {
-  const { registry, user, clone, readAccountProjects = readCachedAccountProjects, analytics, analyticsSurface = "api", logger } = deps;
+  const { registry, user, clone, refresh, readAccountProjects = readCachedAccountProjects, analytics, analyticsSurface = "api", logger } = deps;
   const captureCopyOutcome = (outcome: ProjectCopyOutcome, durationMs: number): void => {
     analytics?.captureInternal({
       event: "ade_feature_used",
@@ -300,6 +302,9 @@ export function createProjectCopyService(deps: {
         } finally {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }
+      } else if (refresh && plan.placement === "found") {
+        update("setting_up");
+        await refresh({ url: plan.url, parentDir: path.dirname(root), name: path.basename(root) });
       }
       if (!(await matches(root, plan.aliases, freshMatchOpts))) throw new Error("The existing checkout changed. Check again.");
       check();

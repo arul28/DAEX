@@ -391,6 +391,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
 import type { ContextWindowChoice } from "./modelHint";
+import type { OutgoingMessage } from "./outgoingMessages";
 import { PENDING_STEER_DND_MIME, usePendingSteerReorder, type PendingSteerReorder } from "./usePendingSteerReorder";
 import { ChatAttachmentDropOverlay } from "./ChatAttachmentDropOverlay";
 import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
@@ -1750,6 +1751,8 @@ function resolveCursorModeOption(snapshot: AgentChatCursorModeSnapshot | null | 
   return snapshot.configOptions.find((option) => option.id === snapshot.modeConfigId || option.category === "mode") ?? null;
 }
 
+const NO_OUTGOING_MESSAGES: readonly OutgoingMessage[] = [];
+
 /** Inline display of a single pending (queued) steer message with cancel and edit controls. */
 function PendingSteerItem({
   steer,
@@ -1771,7 +1774,8 @@ function PendingSteerItem({
   };
   capability: ActiveTurnSendCapability;
   onCancel: () => void;
-  onEdit: () => void;
+  /** Left out while the message is still on its way: there is nothing to edit yet. */
+  onEdit?: () => void;
   onSendNow?: () => void;
   onInterrupt?: () => void;
   /** Present only when the queue can be reordered and holds more than one row. */
@@ -1904,16 +1908,18 @@ function PendingSteerItem({
               </button>
             </SmartTooltip>
           ) : null}
-          <SmartTooltip forceEnabled content={{ label: "Edit queued message", description: "Move this message back to the composer so you can edit it and choose how to send it again." }}>
-            <button
-              type="button"
-              onClick={onEdit}
-              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-fg/[0.06] hover:text-fg/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
-              aria-label="Edit queued message"
-            >
-              <PencilSimple size={11} />
-            </button>
-          </SmartTooltip>
+          {onEdit ? (
+            <SmartTooltip forceEnabled content={{ label: "Edit queued message", description: "Move this message back to the composer so you can edit it and choose how to send it again." }}>
+              <button
+                type="button"
+                onClick={onEdit}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-fg/[0.06] hover:text-fg/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+                aria-label="Edit queued message"
+              >
+                <PencilSimple size={11} />
+              </button>
+            </SmartTooltip>
+          ) : null}
           <SmartTooltip forceEnabled content={{ label: "Remove queued message", description: "Remove this steer message from the queue without interrupting the active turn." }}>
             <button
               type="button"
@@ -2608,6 +2614,7 @@ function AgentChatComposerImpl({
   onLaunchAccountChange,
   availableModelIds,
   mentionModelIds,
+  readSavedMentionModels,
   constrainModelSelection = false,
   skipRuntimeCatalogFilter = false,
   cursorAvailabilityMode,
@@ -2751,6 +2758,8 @@ function AgentChatComposerImpl({
   promptSuggestion,
   onDismissPromptSuggestion,
   pendingSteers = [],
+  outgoingMessages = NO_OUTGOING_MESSAGES,
+  onCancelOutgoingMessage,
   onCancelSteer,
   onEditSteer,
   onDispatchSteerInline,
@@ -2867,6 +2876,11 @@ function AgentChatComposerImpl({
    * `availableModelIds`, which a running chat narrows to what it can switch to.
    */
   mentionModelIds?: string[];
+  /**
+   * Set while the chat's DAEX Cloud computer can't be asked (asleep, deleted):
+   * reads the models it saved. Answers whether the list is whole.
+   */
+  readSavedMentionModels?: () => Promise<boolean>;
   constrainModelSelection?: boolean;
   /** Passed to ModelPicker when the constrained allow-list belongs to a cloud catalog. */
   skipRuntimeCatalogFilter?: boolean;
@@ -3158,6 +3172,9 @@ function AgentChatComposerImpl({
     attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[];
   }>;
+  /** Messages for that list that are still on their way to the chat's computer, oldest first. */
+  outgoingMessages?: readonly OutgoingMessage[];
+  onCancelOutgoingMessage?: (clientSendId: string) => void;
   onCancelSteer?: (steerId: string) => void;
   onEditSteer?: (
     steerId: string,
@@ -3809,25 +3826,37 @@ function AgentChatComposerImpl({
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
-  // quiet row. A read only: it never wakes a sleeping computer.
+  // quiet row. A read only: it never wakes a sleeping computer, whose saved
+  // list answers instead. A list that may lack some models says so.
   const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
+  const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
   useEffect(() => {
-    if (!modelMentionMenuOpen || !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) return;
+    if (!modelMentionMenuOpen) return;
+    if (!readSavedMentionModels && !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) {
+      setModelMentionsPartial(false);
+      return;
+    }
     let cancelled = false;
     const pin = modelRuntimePinRef.current;
+    const read = readSavedMentionModels
+      ? readSavedMentionModels()
+      : refreshRuntimeCatalogScope({
+        scopeKey: modelCatalogScopeKey,
+        ...(pin ? { pin } : {}),
+      // No answer, and this window never had the list: a computer that is off, or a lost connection.
+      }).then((result) => result.status !== "error" || getSharedRuntimeCatalog(modelCatalogScopeKey) != null);
     setModelMentionsLoading(true);
-    void refreshRuntimeCatalogScope({
-      scopeKey: modelCatalogScopeKey,
-      ...(pin ? { pin } : {}),
-    }).finally(() => {
-      if (!cancelled) setModelMentionsLoading(false);
+    void read.catch(() => false).then((whole) => {
+      if (cancelled) return;
+      setModelMentionsPartial(!whole);
+      setModelMentionsLoading(false);
     });
     return () => {
       cancelled = true;
       setModelMentionsLoading(false);
     };
-  }, [modelCatalogScopeKey, modelMentionMenuOpen]);
+  }, [modelCatalogScopeKey, modelMentionMenuOpen, readSavedMentionModels]);
   // A model chip being edited: which chip, which part, which option is lit.
   // `engaged` becomes true once the user clicks, Tabs, or uses Arrow keys in
   // the popover; before that (auto-opened right after picking the chip), typing
@@ -10542,6 +10571,7 @@ function AgentChatComposerImpl({
       onPrSearch={onSearchPullRequests}
       modelOptions={modelMentionOptions}
       modelsLoading={modelMentionsLoading}
+      modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
       cloudOption={cloudEnabledForMention ? { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" } : null}
       anchor={commandMenuAnchor}
@@ -10549,7 +10579,7 @@ function AgentChatComposerImpl({
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {
@@ -11817,12 +11847,12 @@ function AgentChatComposerImpl({
         return (
           <>
       {/* Pending steers queue — shows queued messages above the input */}
-      {pendingSteers.length > 0 ? (
+      {pendingSteers.length + outgoingMessages.length > 0 ? (
         <div className="px-2 pb-1 pt-2">
         <div
           className="space-y-1"
           role="list"
-          aria-label={pendingSteers.length === 1 ? "Queued message" : `${pendingSteers.length} queued messages`}
+          aria-label={pendingSteers.length + outgoingMessages.length === 1 ? "Queued message" : `${pendingSteers.length + outgoingMessages.length} queued messages`}
         >
           {orderedPendingSteers.map((steer, index) => (
             <PendingSteerItem
@@ -11858,6 +11888,25 @@ function AgentChatComposerImpl({
                 ? () => onDispatchSteerInline(steer.steerId)
                 : undefined}
               onInterrupt={onDispatchSteerInterrupt ? () => onDispatchSteerInterrupt(steer.steerId) : undefined}
+            />
+          ))}
+          {outgoingMessages.map((message) => (
+            <PendingSteerItem
+              key={message.clientSendId}
+              steer={{ ...message, steerId: message.clientSendId }}
+              capability={activeTurnSendCapability}
+              statusLabel={message.state === "sending" ? "Sending…" : "Queued"}
+              statusHint={message.state === "sending" ? "On its way to the chat's computer." : "Sent when this turn ends."}
+              attachmentTray={message.attachments.length || message.contextAttachments.length ? (
+                <ChatAttachmentTray
+                  attachments={message.attachments}
+                  contextAttachments={message.contextAttachments}
+                  machinePin={composerMachineBinding}
+                  mode={surfaceMode}
+                  className="mt-1 gap-1.5 px-0 py-0"
+                />
+              ) : null}
+              onCancel={() => onCancelOutgoingMessage?.(message.clientSendId)}
             />
           ))}
         </div>

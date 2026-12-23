@@ -10,8 +10,9 @@
  * 3. A Git summary per lane (`PUT /cloud/git/:m/:lane`), sent only when it
  *    changed.
  * 3b. The `@` menu per project (`PUT /cloud/mentions/:m`,
- *    `cloudMentionSnapshot.ts`): the rows the menu lists and each lane's file
- *    names, so a chat's menu reads the same while the computer sleeps. Sent
+ *    `cloudMentionSnapshot.ts`): the rows the menu lists, the models it
+ *    offers and each lane's file names, so a chat's menu reads the same while
+ *    the computer sleeps. Sent
  *    only when it changed.
  * 0. A backup of each lane's work that is not on GitHub yet
  *    (`cloudLaneBackup.ts`), then a report of every lane's state, which a
@@ -70,7 +71,7 @@ import {
   routineEventFilterFromTrigger,
   type RoutineEventFilter,
 } from "../../../../desktop/src/shared/routineEventFilter";
-import { buildCloudMentionSnapshot } from "../../../../desktop/src/shared/cloudMentionSnapshot";
+import { buildCloudMentionSnapshot, savedMentionModels, type CloudMentionSnapshotModels } from "../../../../desktop/src/shared/cloudMentionSnapshot";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/files";
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
@@ -104,6 +105,8 @@ type Logger = {
 const UPLOAD_PARALLEL = 4;
 /** File names read per lane for the `@` menu's copy; the copy keeps what fits its size. */
 const MENTION_FILES_READ = 30_000;
+/** The wait for the models of that copy: a computer whose model list nobody opened yet builds it now. */
+const MENTION_MODELS_READ_MS = 15_000;
 /** A shell's tail is read at most this large before it is cut to its last lines. */
 const SHELL_TAIL_READ_BYTES = 4 * 1024 * 1024;
 /** Chat providers whose own history travels in a capsule (CONTRACTS §8). */
@@ -195,6 +198,8 @@ type RestSaveState = {
   git: Record<string, string>;
   /** Project key → hash of the `@` menu saved (its time left out). */
   mentions?: Record<string, string>;
+  /** Project key → the last model list its agents gave. It stands in for one that is late, also after a restart. */
+  mentionModels?: Record<string, CloudMentionSnapshotModels>;
   /** Chat or CLI id → the activity mark its capsule was made at. */
   capsules: Record<string, string>;
   /** The event-wake topics the server holds for this computer, sorted; null before the first write. */
@@ -924,6 +929,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           proofs: parsed.proofs ?? {},
           proofScans: parsed.proofScans ?? {},
           mentions: parsed.mentions ?? {},
+          mentionModels: parsed.mentionModels ?? {},
         };
       }
     } catch {
@@ -1177,7 +1183,21 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const timeLeft = () => deadline - Date.now();
         if (!idle() || timeLeft() <= 0) return;
         try {
-          const read = await withinMs(chat.listMentionSnapshotRows(), timeLeft());
+          const [read, modelsNow] = await Promise.all([
+            withinMs(chat.listMentionSnapshotRows(), timeLeft()),
+            withinMs(chat.listMentionSnapshotModels().then((list) => (
+              // No agent was asked for its models since the start, so agents' own are missing: a whole list saved before says more.
+              list.mayLackSome && state.mentionModels?.[key]?.truncated === false ? null : savedMentionModels(list)
+            )).catch((error: unknown) => {
+              logger.warn("cloud.rest_save_models_failed", { error: errorText(error) });
+              return null;
+            }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
+          ]);
+          if (modelsNow) (state.mentionModels ??= {})[key] = modelsNow;
+          // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
+          // The last list is older than this save, so it says so too, and takes no newer list's place.
+          const kept = state.mentionModels?.[key];
+          const models = modelsNow ?? (kept ? { ...kept, truncated: true } : null);
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;
@@ -1195,7 +1215,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!listed) return;
             files[lane.id] = listed;
           }
-          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files });
+          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, models });
           const { savedAt: _savedAt, ...shape } = snapshot;
           const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
           if (state.mentions?.[key] === hash || !idle() || timeLeft() <= 0) return;

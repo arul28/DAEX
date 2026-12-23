@@ -255,7 +255,7 @@ import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/na
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
-import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
+import { snapshotNotUpdated, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 import { afterWakeSettles } from "../../desktop/src/main/services/power/wakeSettle";
 
 type HandlerEntry = {
@@ -2222,6 +2222,8 @@ async function cloneRepositoryForRemoteAgent(
   cloneIntoFolder: (input: CloneProjectInput, beforeClone?: () => Promise<void>) => Promise<CloneProjectResult>,
   cloneDir?: string,
   name?: string,
+  /** Also runs `cloneIntoFolder` on a folder that is here already (a saved copy, `setUpRepositoryOnThisMachine`). */
+  refreshFound = false,
 ): Promise<ProjectRecord> {
   const identity = peerGitRemoteIdentity(originUrl);
   if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
@@ -2232,6 +2234,7 @@ async function cloneRepositoryForRemoteAgent(
       const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
       if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
     }),
+    ...(refreshFound ? { refresh: cloneIntoFolder } : {}),
   });
   const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
@@ -2295,7 +2298,12 @@ export async function setUpRepositoryOnThisMachine(
       snapshotSync: options.snapshotSync ?? null,
       onSnapshotSync: (delta) => { snapshotSyncResult = delta; },
     }),
+    undefined,
+    undefined,
+    Boolean(options.snapshotSync),
   );
+  // The folder was a project here already (a stop right after it became one, another device's copy): nobody knows how new it is.
+  if (options.snapshotSync && !freshClone && !snapshotSyncResult) snapshotSyncResult = snapshotNotUpdated("the folder was registered before the update");
   return { ...record, freshClone, ...(snapshotSyncResult ? { snapshotSync: snapshotSyncResult } : {}) };
 }
 

@@ -159,6 +159,7 @@ import type {
   AgentChatLaunchCliResult,
   AgentChatParallelLaunchState,
   AgentChatSetParallelLaunchStateArgs,
+  AgentChatSteerResult,
   AgentChatTurnFileDiff,
   DraftClaimArgs,
   DraftCreateArgs,
@@ -433,6 +434,7 @@ import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../../../../../ad
 import { readLocalDeviceId } from "../mcp/mcpRegistryCache";
 import { machineSecretTempFiles } from "../secrets/secretTempFiles";
 import { BRAND } from "../../../shared/brand";
+import { CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 
 export { ADE_ACTION_DOMAIN_NAMES } from "./domains";
@@ -1501,11 +1503,12 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const text = readSendText(record);
       // Which desktop is talking to this chat: "show this" requests go there.
       noteSessionInputOrigin(sessionId, inputOrigin);
-      await agentChatService.sendMessage({
+      const sent = await agentChatService.sendMessage({
         ...withoutHostOnlyChatMetadata(record),
         sessionId,
         text,
-      } as never);
+      } as never) as AgentChatSteerResult | void;
+      if (sent?.reason === "queue_full") return { ok: false, accepted: false, sessionId, reason: sent.reason, note: CHAT_QUEUE_FULL_MESSAGE };
       return {
         ok: true,
         accepted: true,
