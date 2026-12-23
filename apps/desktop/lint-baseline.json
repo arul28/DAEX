@@ -481,6 +481,9 @@
     "apps/desktop/src/main/services/projects/projectBrowserService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/projects/projectHome.ts": {
+      "ade-ui/no-cross-app-relative-import": 3
+    },
     "apps/desktop/src/main/services/projects/projectMoveController.ts": {
       "ade-ui/no-cross-app-relative-import": 4
     },
