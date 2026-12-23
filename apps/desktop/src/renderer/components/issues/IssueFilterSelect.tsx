@@ -1,3 +1,5 @@
+import { MagnifyingGlass } from "@phosphor-icons/react";
+
 /** No filter: every value of a `<select>` in a list of issues passes. */
 export const ANY_ISSUE = "";
 
@@ -24,5 +26,21 @@ export function IssueFilterSelect({
       <option value={ANY_ISSUE}>{label}: any</option>
       {options.map((option) => <option key={option} value={option}>{option}</option>)}
     </select>
+  );
+}
+
+/** The words over a list of issues. */
+export function IssueSearchField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  return (
+    <label className="flex h-8 items-center gap-2 rounded-md border border-[color:var(--kit-rule)] px-2 text-[12px] focus-within:border-[color:var(--color-accent)]">
+      <MagnifyingGlass size={13} className="shrink-0 text-[color:var(--kit-text-3)]" />
+      <input
+        className="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-[color:var(--kit-text-3)]"
+        placeholder="Filter issues…"
+        aria-label="Filter issues"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
   );
 }

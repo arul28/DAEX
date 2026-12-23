@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Check, CircleNotch, MagnifyingGlass, Rocket } from "@phosphor-icons/react";
+import { Check, CircleNotch, Rocket } from "@phosphor-icons/react";
 import { subscribeIssueCreated } from "../../lib/issueCreateRequests";
 import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
 import { isMissingGithubAuthError } from "../../lib/githubIntegrationStatus";
@@ -20,7 +20,7 @@ import {
 import { buildGitHubLaunchIssue } from "../../lib/linearBatchLaunch";
 import { useIssueLaunchSelection } from "./useIssueLaunchSelection";
 import { GitHubIssueRowContent } from "./GitHubIssueRow";
-import { ANY_ISSUE, IssueFilterSelect } from "./IssueFilterSelect";
+import { ANY_ISSUE, IssueFilterSelect, IssueSearchField } from "./IssueFilterSelect";
 import { IssueNoMachineNotice } from "./issueViewerParts";
 import { DirectIssuesList } from "../prs/DirectPrsList";
 import { useActiveProjectRoot } from "../../state/appStore";
@@ -144,16 +144,7 @@ export function GitHubIssuesPane({
     <div className="grid h-full min-h-0 grid-cols-[minmax(320px,420px)_minmax(0,1fr)]">
       <div className="relative flex min-h-0 flex-col border-r border-[color:var(--kit-rule)]">
         <div className="flex shrink-0 flex-col gap-2 border-b border-[color:var(--kit-rule)] p-3">
-          <label className="flex h-8 items-center gap-2 rounded-md border border-[color:var(--kit-rule)] px-2 text-[12px] focus-within:border-[color:var(--color-accent)]">
-            <MagnifyingGlass size={13} className="shrink-0 text-[color:var(--kit-text-3)]" />
-            <input
-              className="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-[color:var(--kit-text-3)]"
-              placeholder="Filter issues…"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              aria-label="Filter issues"
-            />
-          </label>
+          <IssueSearchField value={query} onChange={setQuery} />
           <div className="flex flex-wrap items-center gap-1.5">
             <div className="kit-seg" data-case="sentence" role="group" aria-label="Issue state">
               {STATE_FILTERS.map((option) => (

@@ -35,7 +35,7 @@ function readTold(): number {
  * the news, then the work. Each says only what GitHub or the chat reports:
  * "merged" is GitHub's word, and an agent that stopped is not "finished".
  */
-export function upstreamSay(home: CloudUpstreamHome, tasks: UpstreamTaskView[], issues: CloudUpstreamIssue[], toldAt: number): Say {
+function upstreamSay(home: CloudUpstreamHome, tasks: UpstreamTaskView[], issues: CloudUpstreamIssue[], toldAt: number): Say {
   const name = ({ task }: UpstreamTaskView) => `${home.projects.find((project) => project.repo === task.repo)?.name ?? task.repo.split("/")[1]} #${task.number}`;
   const inState = (state: UpstreamTaskState) => tasks.filter((view) => view.state === state);
   const [asks] = inState("needs_you");

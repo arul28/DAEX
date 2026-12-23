@@ -19,6 +19,7 @@ import {
 } from "../../../../../account-directory/src/cloud/contract";
 import { CLOUD_LAUNCH_IN_PROGRESS } from "../../../shared/accountCloudLaunches";
 import { cloudCatalogOf, normalizeCloudMachineName } from "../../../shared/adeCloud";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, isChatLaunchTerminal, toQueuedMessage } from "../../../shared/chatLaunch";
 import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
@@ -41,6 +42,7 @@ import {
   LEFT_COMPUTER_RETRY_MS,
   markCloudLaunchCancelled,
   MAX_QUEUED_MESSAGES,
+  newCloudLaunchState,
   SERVER_LAUNCH_BIND_WAIT_MS,
   SERVER_LAUNCH_POLL_MS,
   SERVER_LAUNCH_SLOW_POLL_MS,
@@ -50,25 +52,18 @@ import {
   withKeptComputerSentence,
   type CloudChatLaunchSnapshot,
 } from "../../../shared/cloudLaunchCard";
-import {
-  CLOUD_LAUNCH_CONTENT_TYPES,
-  CLOUD_LAUNCH_TOO_BIG_MESSAGE,
-  cloudLaneLaunchStartRefusal,
-  HELD_ATTACHMENT_PATH_PREFIX,
-  heldAttachmentGoneMessage,
-  type CloudLaneLaunchAttachmentSource,
-} from "../../../shared/cloudLaneLaunch";
+import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaneLaunchStartRefusal } from "../../../shared/cloudLaneLaunch";
 import { cloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
-import { base64ToBytes } from "../../lib/base64";
 import { createBackoffPoller } from "../../lib/backoffPoller";
 import { captureCloudComputerCreate, classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { pinKey } from "../../state/pinKey";
+import { createLaunchFiles, type AttachmentSources } from "./cloudChatLaunchFiles";
+import { foundLaunchSnapshot } from "./cloudChatLaunchFound";
 import type { AdeNamespace } from "./types";
 
 /**
@@ -92,9 +87,8 @@ import type { AdeNamespace } from "./types";
 
 type RemoteBinding = Extract<OpenProjectBinding, { kind: "remote" }>;
 type LaunchBridge = Required<AdeNamespace<"chatLaunch">>;
-type AttachmentSources = Record<string, CloudLaneLaunchAttachmentSource> | null | undefined;
 
-export type CloudChatLaunchHostDeps = {
+export type CloudChatLaunchHostDeps = Pick<Parameters<typeof createLaunchFiles>[0], "readImage" | "stageFile"> & {
   /** The account server's cloud API, or null while signed out. */
   cloud: () => CloudApiClient | null;
   /** The account's cloud computers, read now; null when the server didn't answer. */
@@ -105,10 +99,6 @@ export type CloudChatLaunchHostDeps = {
   projectOn: (targetId: string, projectOrigin: string) => Promise<RemoteBinding | null>;
   /** The calls to a machine's own brain. */
   brain: LaunchBridge;
-  /** An image a machine holds, by its path there. */
-  readImage: (path: string, pin: OpenProjectBinding) => Promise<{ dataUrl: string }>;
-  /** Saves a file on the machine of `pin`; the path it has there. */
-  stageFile: (file: { bytes: Uint8Array<ArrayBuffer>; filename: string; contentType: string }, pin: OpenProjectBinding) => Promise<{ path: string }>;
   /** The server made, or finished with, a cloud computer. */
   onComputersChanged?: () => void;
   /** The server took a start sent from this tab. */
@@ -118,7 +108,14 @@ export type CloudChatLaunchHostDeps = {
 };
 
 /** A message that waits in this tab for the chat's computer: one with files or issues, or one the server couldn't take. */
-type WaitingMessage = { message: ChatLaunchQueuedMessage; sources: AttachmentSources };
+type WaitingMessage = {
+  message: ChatLaunchQueuedMessage;
+  sources: AttachmentSources;
+  /** Its files on the computer, once they are there: a second try doesn't send them again. */
+  staged: AgentChatFileRef[] | null;
+  /** The tries that failed since the person last sent something. */
+  tries: number;
+};
 
 type HeldLaunch = {
   snapshot: CloudChatLaunchSnapshot;
@@ -157,12 +154,14 @@ type HeldLaunch = {
   expiry: ReturnType<typeof setTimeout> | null;
 };
 
-/** A found launch starts here, so it is never older than a copy a window kept. */
-const FOUND_SEQUENCE = 1_000;
 /** The server's list of active launches is read again at most this often. */
 const FIND_ACTIVE_MIN_MS = 10_000;
 /** A list never waits longer than this for the server; what it finds later comes as events. */
 const FIND_ACTIVE_WAIT_MS = 5_000;
+/** A message the computer refuses this often in a row waits for the person: they send again, or press Retry. */
+const MAX_DELIVERY_TRIES = 10;
+/** The server's messages are read this long after the launch ended. */
+const SERVER_MESSAGES_READ_MS = 10 * 60_000;
 /** The brain sends its own events; this read is for the ones a dropped connection lost. */
 const BRAIN_READ_MS = 15_000;
 /** A server that only fails (no "still creating", no "busy") gets this long, not the whole create. */
@@ -179,6 +178,8 @@ const nowIso = (): string => new Date().toISOString();
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const originOf = (pin: OpenProjectBinding | null | undefined): string | null => normalizeGitRemoteIdentity(pin?.gitOriginUrl);
+/** It still goes on, or a Retry can make it go on. */
+const isUnfinished = ({ state }: Pick<CloudLaunchRecord, "state">): boolean => state === "failed" || state === "running" || CLOUD_LAUNCH_IN_PROGRESS.has(state);
 const isServerWaiting = (message: CloudLaunchMessage): boolean => message.state === "queued" || message.state === "sending";
 /** Words only, which the server can keep. The composer names what it shows also when that is the text itself. */
 const isPlainMessage = (message: Pick<ChatLaunchQueueMessageArgs, "text" | "displayText" | "attachments" | "contextAttachments">): boolean => (
@@ -215,6 +216,8 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     if (!api) throw new LaunchFailure(`Sign in to ${BRAND.NAME} first. The new computer joins your account.`);
     return api;
   };
+
+  const launchFiles = createLaunchFiles({ readImage: deps.readImage, stageFile: deps.stageFile, cloud });
 
   /* ---- What the page sees ---- */
 
@@ -412,59 +415,6 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     record.timers.add(timer);
   };
 
-  /* ---- Files ---- */
-
-  const contentTypeOf = (file: AgentChatFileRef, filename: string, given?: string | null): string => {
-    const dot = filename.lastIndexOf(".");
-    return given?.trim() || (dot >= 0 ? CLOUD_LAUNCH_CONTENT_TYPES[filename.slice(dot).toLowerCase()] : undefined)
-      || (file.type === "image" ? "image/png" : "application/octet-stream");
-  };
-
-  /** A file's bytes: the ones this window kept, else (an image) read back from the machine that has it. */
-  const readFile = async (file: AgentChatFileRef, record: HeldLaunch, sources: AttachmentSources): Promise<{ bytes: Uint8Array<ArrayBuffer>; filename: string; contentType: string }> => {
-    const source = sources && Object.hasOwn(sources, file.path) ? sources[file.path]! : null;
-    if (source?.kind === "bytes") {
-      return { bytes: base64ToBytes(source.data), filename: source.filename, contentType: contentTypeOf(file, source.filename, source.mimeType) };
-    }
-    if (file.path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) throw new Error(heldAttachmentGoneMessage(file.path));
-    const pin: OpenProjectBinding | null = source?.kind === "remote"
-      ? { kind: "remote", key: `remote:${source.targetId}:${source.projectId}`, targetId: source.targetId, projectId: source.projectId, rootPath: source.rootPath, runtimeName: "", displayName: "" }
-      : record.pin;
-    if (!pin) throw new Error("the machine it was attached on is not connected");
-    const { dataUrl } = await deps.readImage(file.path, pin);
-    const [, mimeType, base64, data] = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(dataUrl) ?? [];
-    if (!data) throw new Error("its file couldn't be read");
-    const filename = basenameCrossPlatform(file.path) || "file";
-    return {
-      bytes: base64 ? base64ToBytes(data) : new TextEncoder().encode(decodeURIComponent(data)),
-      filename,
-      contentType: contentTypeOf(file, filename, mimeType),
-    };
-  };
-
-  /** The first message's files, each sent once: a Retry names the ones the server already has. */
-  const uploadFiles = async (record: HeldLaunch, launch: NonNullable<HeldLaunch["launch"]>): Promise<CloudLaunchAttachment[]> => {
-    const { launchId } = record.snapshot;
-    const files = (launch.chat?.message.attachments ?? launch.attachments ?? []).filter((file) => file.type !== "image-url");
-    const out: CloudLaunchAttachment[] = [];
-    for (const [index, file] of files.entries()) {
-      let sent = record.serverFiles.get(file.path);
-      if (!sent) {
-        const name = basenameCrossPlatform(file.path) || "a file";
-        try {
-          const { bytes, filename, contentType } = await readFile(file, record, record.sources);
-          const { fileId, sizeBytes } = await cloud().uploadLaunchFile(launchId, `f${index}-${launchId.slice(0, 8)}`, bytes, contentType);
-          sent = { fileId, name: filename, contentType, sizeBytes, ...(file.type === "file" && file.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}) };
-        } catch (error) {
-          throw new LaunchFailure(`${BRAND.NAME} couldn't send ${name} to ${BRAND.CLOUD_NAME}: ${messageOf(error).replace(/\.$/, "")}. Retry to send it again.`);
-        }
-        record.serverFiles.set(file.path, sent);
-      }
-      out.push(sent);
-    }
-    return out;
-  };
-
   /* ---- The start ---- */
 
   const requestOf = async (record: HeldLaunch, retry: boolean): Promise<CloudServerLaunchRequest> => {
@@ -473,7 +423,8 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       if (!known) throw new LaunchFailure(`${BRAND.CLOUD_NAME} no longer has this launch. Cancel it and send again.`);
       return { ...known, ...(retry ? { retry: true } : {}) };
     }
-    const files = await uploadFiles(record, record.launch);
+    const attached = record.launch.chat?.message.attachments ?? record.launch.attachments ?? [];
+    const files = await launchFiles.upload(record.snapshot.launchId, attached, { sources: record.sources, pin: record.pin, sent: record.serverFiles });
     const request = cloudServerLaunchRequestOf(record.launch, record.snapshot, { files, madeBy: { kind: "person" }, retry });
     if (!request) throw new LaunchFailure(CLOUD_LAUNCH_TOO_BIG_MESSAGE);
     return request;
@@ -533,6 +484,12 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
 
   const computerWords = (record: HeldLaunch): string | null =>
     cloudLaunchComputerWords(record.snapshot.cloud, cloudTier(cloudCatalogOf(cloudAccountNow()), record.snapshot.cloud.sizeId));
+
+  /** The computer's row says its size as it is now. */
+  const showSize = (record: HeldLaunch): void => {
+    const computer = record.snapshot.stages.find((stage) => stage.id === "computer");
+    if (computer) computer.detail = computerWords(record) ?? computer.detail;
+  };
 
   /** Puts the server's record on the card, and goes on from it. True when it moved, or the hand-off is near. */
   const take = (record: HeldLaunch, server: CloudLaunchRecord): boolean => {
@@ -669,8 +626,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     record.snapshot = adoptBrainLaunchSnapshot(record.snapshot, brain, { sequenceBase: record.sequenceBase, stillHere: stillHere(record) });
     record.computerName = normalizeCloudMachineName(brain.laneName || record.computerName);
     const state = record.snapshot.cloud;
-    const computer = record.snapshot.stages.find((stage) => stage.id === "computer");
-    if (state.sizeNote && computer) computer.detail = computerWords(record) ?? computer.detail;
+    if (state.sizeNote) showSize(record);
     // Setup moved the computer up: its new size comes from the server, asked at most once a minute.
     const movedUp = brain.stages.find((stage) => stage.id === "environment")?.detail === cloudAutoSizeSentence("setup_memory");
     if (movedUp && state.sizeId !== CLOUD_AUTO_SIZE.to && Date.now() - record.sizeReadAt > 60_000) {
@@ -684,8 +640,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     try {
       const server = await cloud().launchStatus(record.snapshot.launchId);
       if (held.get(record.snapshot.launchId) !== record || !takeCloudLaunchSize(record.snapshot, server)) return;
-      const computer = record.snapshot.stages.find((stage) => stage.id === "computer");
-      if (computer) computer.detail = computerWords(record) ?? computer.detail;
+      showSize(record);
       publish(record);
     } catch (error) {
       noteFailure("size", error);
@@ -832,6 +787,13 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     }
   };
 
+  const tryWaitingAgain = (record: HeldLaunch): void => {
+    for (const entry of record.waiting) {
+      entry.tries = 0;
+      delete entry.message.deliveryError;
+    }
+  };
+
   /** Gives this tab's waiting messages to the computer, in order, once the ones before them on the server are sent. */
   const deliver = async (record: HeldLaunch): Promise<void> => {
     const { binding, handedOff } = record.snapshot.cloud;
@@ -843,13 +805,14 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       while (record.waiting.length && isCurrent(record, attempt)) {
         const entry = record.waiting[0]!;
         const { message } = entry;
+        if (entry.tries >= MAX_DELIVERY_TRIES) return;
         try {
-          const attachments = await stageFiles(record, message.attachments, entry.sources, binding);
+          entry.staged ??= await launchFiles.stage(message.attachments ?? [], { sources: entry.sources, pin: record.pin }, binding);
           const brain = await deps.brain.queueMessage({
             launchId: record.snapshot.launchId,
             text: message.text,
             ...(message.displayText ? { displayText: message.displayText } : {}),
-            ...(attachments?.length ? { attachments } : {}),
+            ...(entry.staged.length ? { attachments: entry.staged } : {}),
             ...(message.contextAttachments?.length ? { contextAttachments: message.contextAttachments } : {}),
             // The same id if this is sent again: the computer queues it once.
             clientSendId: message.id,
@@ -861,6 +824,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
         } catch (error) {
           if (!isCurrent(record, attempt)) return;
           noteFailure("message", error);
+          entry.tries += 1;
           if (message.deliveryError !== messageOf(error)) {
             message.deliveryError = messageOf(error);
             publish(record);
@@ -873,29 +837,25 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     }
   };
 
-  const stageFiles = async (
-    record: HeldLaunch,
-    attachments: AgentChatFileRef[] | undefined,
-    sources: AttachmentSources,
-    binding: RemoteBinding,
-  ): Promise<AgentChatFileRef[] | undefined> => attachments && await Promise.all(attachments.map(async (file) => (
-    file.type === "image-url" ? file : { ...file, path: (await deps.stageFile(await readFile(file, record, sources), binding)).path }
-  )));
-
   /* ---- One poll for every launch ---- */
 
-  const needsRead = (record: HeldLaunch): boolean => {
-    if (record.starting) return false;
-    if (record.snapshot.phase === "running" || record.snapshot.phase === "awaiting-client") return true;
-    return record.serverMessages.some(isServerWaiting) || (record.snapshot.cloud.handedOff && record.waiting.length > 0);
+  const goesOn = ({ snapshot }: HeldLaunch): boolean => snapshot.phase === "running" || snapshot.phase === "awaiting-client";
+
+  /** The server still has messages to send. Long after the launch ended it says nothing new about them. */
+  const awaitsServerMessages = (record: HeldLaunch): boolean => {
+    const endedAt = Date.parse(record.snapshot.endedAt ?? "");
+    return record.serverMessages.some(isServerWaiting) && !(Date.now() - endedAt > SERVER_MESSAGES_READ_MS);
   };
+
+  const needsRead = (record: HeldLaunch): boolean => !record.starting
+    && (goesOn(record) || awaitsServerMessages(record) || (record.snapshot.cloud.handedOff && record.waiting.length > 0 && record.waiting[0]!.tries < MAX_DELIVERY_TRIES));
 
   const readOne = async (record: HeldLaunch): Promise<boolean> => {
     let changed = false;
-    if (record.snapshot.phase === "running" || record.snapshot.phase === "awaiting-client") {
+    if (goesOn(record)) {
       changed = record.snapshot.cloud.handedOff ? await readHandedOff(record) : await readServer(record);
     }
-    if (record.serverMessages.some(isServerWaiting)) changed = (await readMessages(record)) || changed;
+    if (awaitsServerMessages(record)) changed = (await readMessages(record)) || changed;
     void deliver(record);
     return changed;
   };
@@ -915,68 +875,6 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
 
   /* ---- Launches this tab didn't start ---- */
 
-  /** A launch from the server's record alone: after a reload, or one another device started. */
-  const foundSnapshot = (server: CloudLaunchRecord): CloudChatLaunchSnapshot | null => {
-    const { request, laneId } = server;
-    const projectOrigin = normalizeGitRemoteIdentity(server.projectOrigin);
-    if (!request || !laneId || !projectOrigin) return null;
-    const app = (request.launch && typeof request.launch === "object" ? request.launch : {}) as Partial<ChatLaunchArgs>;
-    // A CLI session is started by the window that launched it.
-    if (app.kind === "cli") return null;
-    const kind = server.kind === "chat" ? "chat" as const : "lane" as const;
-    const facts = request.chat;
-    const prompt = facts?.prompt ?? app.prompt ?? "";
-    const attachments: AgentChatFileRef[] = [
-      ...(app.chat?.message?.attachments ?? app.attachments ?? []),
-      ...(facts?.attachments ?? []).map((file) => ({ type: "file" as const, path: file.name })),
-    ];
-    const snapshot = createChatLaunchSnapshot({
-      launch: {
-        ...app,
-        kind,
-        mode: app.mode ?? "foreground",
-        launchId: server.launchId,
-        prompt,
-        modelId: facts?.modelId ?? app.modelId ?? null,
-        attachments,
-        ...(kind === "chat" && facts
-          ? {
-            chat: {
-              create: app.chat?.create ?? {
-                provider: facts.provider,
-                model: facts.modelId,
-                modelId: facts.modelId,
-                ...(facts.effort ? { reasoningEffort: facts.effort } : {}),
-                ...(facts.fast ? { fastMode: true } : {}),
-              } as NonNullable<ChatLaunchArgs["chat"]>["create"],
-              message: { ...app.chat?.message, text: prompt, attachments },
-            },
-          }
-          : {}),
-      },
-      laneId,
-      laneName: server.laneName ?? request.lane.name,
-      includeCloud: true,
-      includeFetch: true,
-      includeEnvironment: true,
-      nowIso: new Date(server.createdAt).toISOString(),
-    });
-    return {
-      ...snapshot,
-      sequence: FOUND_SEQUENCE,
-      cloud: {
-        sizeId: server.sizeId ?? request.sizeId,
-        ...(request.sizeChoice ? { sizeChoice: request.sizeChoice } : {}),
-        ...(server.os ? { os: server.os } : {}),
-        projectOrigin,
-        instanceId: null,
-        machineKey: null,
-        binding: null,
-        handedOff: false,
-      },
-    };
-  };
-
   const activeRows = (): Promise<CloudLaunchSummary[]> => {
     if (active && Date.now() - active.readAt < FIND_ACTIVE_MIN_MS) return Promise.resolve(active.rows);
     const api = deps.cloud();
@@ -992,13 +890,25 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     return activeRead;
   };
 
+  const holdFound = async (server: CloudLaunchRecord): Promise<void> => {
+    if (held.has(server.launchId)) return;
+    const snapshot = foundLaunchSnapshot(server);
+    if (!snapshot) return;
+    const record = hold(snapshot, { launch: null, sources: null, pin: null });
+    take(record, server);
+    // These rows ended before this tab looked, so it has no times for them.
+    for (const stage of record.snapshot.stages) if (isFinishedStage(stage)) stage.startedAt = stage.endedAt = null;
+    publish(record);
+    if (snapshot.kind === "chat") await readMessages(record);
+  };
+
   /** Holds the account's launches of this project that this tab doesn't know, and sees which failed ones go on. */
   const findActive = async (pin: OpenProjectBinding | null | undefined): Promise<void> => {
     const startEpoch = epoch;
     const rows = await activeRows();
     for (const row of rows) {
       if (row.kind !== "chat" && row.kind !== "lane") continue;
-      if (row.state !== "failed" && !(row.state === "running" || CLOUD_LAUNCH_IN_PROGRESS.has(row.state))) continue;
+      if (!isUnfinished(row)) continue;
       if (pin && !sameRepositoryNow(originOf(pin), normalizeGitRemoteIdentity(row.projectOrigin))) continue;
       const known = held.get(row.launchId);
       // Retried on another device: this tab's failed card follows it again.
@@ -1012,17 +922,23 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
         take(known, server);
         continue;
       }
-      if (held.has(row.launchId)) continue;
-      const snapshot = foundSnapshot(server);
-      if (!snapshot) continue;
-      const record = hold(snapshot, { launch: null, sources: null, pin: null });
-      take(record, server);
-      // These rows ended before this tab looked, so it has no times for them.
-      for (const stage of record.snapshot.stages) if (isFinishedStage(stage)) stage.startedAt = stage.endedAt = null;
-      publish(record);
-      if (snapshot.kind === "chat") await readMessages(record);
+      await holdFound(server);
     }
     poller.kick();
+  };
+
+  /** One launch by its id, for a page that opens its chat: after a reload nothing here knows it yet. */
+  const findOne = async (launchId: string): Promise<HeldLaunch | null> => {
+    const startEpoch = epoch;
+    try {
+      const server = await cloud().launchStatus(launchId);
+      if (epoch !== startEpoch || !isUnfinished(server)) return null;
+      await holdFound(server);
+      poller.kick();
+    } catch (error) {
+      if (!(error instanceof CloudApiError && error.status === 404)) noteFailure("status", error);
+    }
+    return held.get(launchId) ?? null;
   };
 
   const beginAgain = (record: HeldLaunch): void => {
@@ -1070,16 +986,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       });
       const record = hold({
         ...snapshot,
-        cloud: {
-          sizeId: target.sizeId,
-          ...(target.sizeChoice ? { sizeChoice: target.sizeChoice } : {}),
-          ...(target.os ? { os: target.os } : {}),
-          projectOrigin: normalizeGitRemoteIdentity(originUrl)!,
-          instanceId: null,
-          machineKey: null,
-          binding: null,
-          handedOff: false,
-        },
+        cloud: newCloudLaunchState(target, normalizeGitRemoteIdentity(originUrl)!),
       }, { launch, sources: attachmentSources, pin });
       setChatLaunchStage(record.snapshot, "computer", "running", nowIso(), { detail: computerWords(record) });
       publish(record);
@@ -1088,7 +995,8 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     },
 
     get: async (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => {
-      const record = held.get(args.launchId);
+      // DAEX Cloud itself has no brain to ask: the account server knows the launch.
+      const record = held.get(args.launchId) ?? (isAdeCloudBinding(pin) ? await findOne(args.launchId) : null);
       return record ? served(record) : await deps.brain.get(args, pin);
     },
 
@@ -1138,6 +1046,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       const state = record.snapshot.cloud;
       if (state.computerGone) throw new AdeExpectedError(COMPUTER_DELETED_SENTENCE, "user");
       if (state.handedOff) {
+        tryWaitingAgain(record);
         const brain = await deps.brain.retry({ launchId: args.launchId }, state.binding!);
         if (brain) takeBrain(record, brain);
         poller.kick();
@@ -1182,10 +1091,11 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
         }
       }
       if (record.waiting.length >= MAX_QUEUED_MESSAGES) throw new Error(`At most ${MAX_QUEUED_MESSAGES} messages can wait for the lane.`);
-      record.waiting.push({ message: toQueuedMessage({ ...args, text }, { id, createdAt: nowIso() }), sources: attachmentSources });
-      for (const entry of record.waiting) delete entry.message.deliveryError;
+      record.waiting.push({ message: toQueuedMessage({ ...args, text }, { id, createdAt: nowIso() }), sources: attachmentSources, staged: null, tries: 0 });
+      tryWaitingAgain(record);
       publish(record);
       await deliver(record);
+      poller.kick();
       return served(record);
     },
 
@@ -1235,6 +1145,6 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
 
 /** A provider account, a saved preset and a key live on one machine: a new computer can't look them up. */
 function withoutMachineIds(create: NonNullable<ChatLaunchArgs["chat"]>["create"]): NonNullable<ChatLaunchArgs["chat"]>["create"] {
-  const { instanceId: _instanceId, presetId: _presetId, presetSnapshot: _presetSnapshot, credentialId: _credentialId, ...rest } = create as typeof create & Record<"instanceId" | "presetId" | "presetSnapshot" | "credentialId", unknown>;
-  return rest as typeof create;
+  const { instanceId: _instanceId, presetId: _presetId, presetSnapshot: _presetSnapshot, credentialId: _credentialId, ...rest } = create;
+  return rest;
 }

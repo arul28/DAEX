@@ -145,7 +145,7 @@ moment give one task.
 ## Limits
 
 - GitHub's answers are kept for five minutes (a project's own facts for six
-  hours). One open pull request of the person is read again after 20 seconds
+  hours). One open pull request of the person is read again after 30 seconds
   (`pullRead`), and the open page asks every 35 seconds, so a merge shows in
   less than a minute.
 - The issues of a project are read in at most three pages.

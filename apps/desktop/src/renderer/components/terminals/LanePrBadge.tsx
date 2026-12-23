@@ -51,7 +51,7 @@ function reviewStatusLabel(status: PrSummary["reviewStatus"]): string {
 }
 
 /** A small link in a row of work, at the scale of the row's live status. */
-export const WORK_BADGE_CLASS =
+const WORK_BADGE_CLASS =
   "-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg";
 
 function handleActivateKeyDown(
@@ -64,7 +64,7 @@ function handleActivateKeyDown(
   }
 }
 
-function PrStateGlyph({
+export function PrStateGlyph({
   state,
   color,
   size = 11,
@@ -75,6 +75,35 @@ function PrStateGlyph({
 }) {
   const Icon = state === "merged" ? GitMerge : GitPullRequest;
   return <Icon size={size} weight="bold" className="shrink-0" style={{ color }} aria-hidden />;
+}
+
+/**
+ * A small link in a row of work. It has its own one-line tooltip, and the
+ * row's detail card stays away while the pointer is here: it opens what it
+ * names, not the chat.
+ */
+export function WorkBadge({ role = "button", label, tooltip, onOpen, children }: {
+  role?: "button" | "link";
+  label: string;
+  tooltip: string;
+  onOpen: (event: React.SyntheticEvent) => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <PaneTooltip label={tooltip} side="bottom" className="shrink-0">
+      <span
+        {...rowHoverSuppressProps}
+        role={role}
+        tabIndex={0}
+        onClick={onOpen}
+        onKeyDown={(event) => handleActivateKeyDown(event, onOpen)}
+        className={WORK_BADGE_CLASS}
+        aria-label={label}
+      >
+        {children}
+      </span>
+    </PaneTooltip>
+  );
 }
 
 type BadgePr = Pick<PrSummary, "state" | "githubPrNumber" | "stack">;
@@ -115,21 +144,9 @@ export function PrBadge({ pr, tooltip, bare = false, onOpen }: {
     ? `, position ${pr.stack.position} of ${pr.stack.size} in GitHub Stack #${pr.stack.number}`
     : "";
   return (
-    // Its own one-line tooltip, and the row's detail card stays away while
-    // the pointer is here: this trigger opens the PR, not the chat.
-    <PaneTooltip label={tooltip} side="bottom" className="shrink-0">
-      <span
-        {...rowHoverSuppressProps}
-        role="button"
-        tabIndex={0}
-        onClick={onOpen}
-        onKeyDown={(event) => handleActivateKeyDown(event, onOpen)}
-        className={WORK_BADGE_CLASS}
-        aria-label={`Pull request #${pr.githubPrNumber}, ${lanePrStateLabel(pr.state)}${stackDescription}`}
-      >
-        <PrBadgeContent pr={pr} iconColor={color} labelColor={bare ? null : color} />
-      </span>
-    </PaneTooltip>
+    <WorkBadge label={`Pull request #${pr.githubPrNumber}, ${lanePrStateLabel(pr.state)}${stackDescription}`} tooltip={tooltip} onOpen={onOpen}>
+      <PrBadgeContent pr={pr} iconColor={color} labelColor={bare ? null : color} />
+    </WorkBadge>
   );
 }
 

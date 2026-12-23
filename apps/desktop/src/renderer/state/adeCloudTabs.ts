@@ -173,7 +173,7 @@ export function useOneAdeCloudTabPerRepository(): void {
  * stays online, so a copy that refuses the open does not loop. A copy that
  * goes offline is forgotten, so its next return tries again.
  *
- * A message on its way to this tab (from Home or DAEX Upstream) names the tab
+ * A message on its way to this tab (from Home) names the tab
  * it is for. The tab stays until its chat has the message; a move before that
  * would lose it.
  */

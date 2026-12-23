@@ -129,7 +129,7 @@ import {
   musicTabAvailable,
 } from "../music/musicTab";
 import { setMusicTabOpener } from "../music/musicStore";
-import { isUpstreamRoute as isUpstreamPath } from "../../../shared/upstreamRoutes";
+import { UPSTREAM_ROUTE, isUpstreamRoute as isUpstreamPath } from "../../../shared/upstreamRoutes";
 import { isImeComposing } from "../../lib/imeComposition";
 import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
 
@@ -201,7 +201,7 @@ const PRODUCT_ANALYTICS_ROUTE_ROOTS = [
   "/bots",
   "/browser",
   "/music",
-  "/upstream",
+  UPSTREAM_ROUTE,
 ] as const;
 
 /**
@@ -740,7 +740,7 @@ ${githubReaderPin.key}`;
   }, [isMusicRoute, setMusicTabOpen]);
 
   // The Upstream tab comes back to the page it was on: a chat, an issue.
-  const upstreamPageRef = useRef("/upstream");
+  const upstreamPageRef = useRef(UPSTREAM_ROUTE);
   if (isUpstreamRoute) upstreamPageRef.current = location.pathname;
   const setUpstreamTabOpen = useAppStore((s) => s.setUpstreamTabOpen);
   useEffect(() => {
@@ -1575,7 +1575,7 @@ ${githubReaderPin.key}`;
       "/bots": "tab-tint-work",
       "/browser": "tab-tint-work",
       "/music": "tab-tint-work",
-      "/upstream": "tab-tint-work",
+      [UPSTREAM_ROUTE]: "tab-tint-work",
     };
     return tintMap[primaryTabPath(location.pathname)] ?? "";
   }, [location.pathname]);
@@ -1601,7 +1601,7 @@ ${githubReaderPin.key}`;
           accountRouteActive={isAccountRoute}
           settingsRouteActive={location.pathname === "/settings"}
           projectSidebarLocked={isSettingsRoute(location.pathname)}
-          onNavigate={(path, opts) => navigate(path === "/upstream" ? upstreamPageRef.current : path, opts)}
+          onNavigate={(path, opts) => navigate(path === UPSTREAM_ROUTE ? upstreamPageRef.current : path, opts)}
           onOpenActivityPane={() => setActivityPaneOpen(true)}
         />
       </div>

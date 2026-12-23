@@ -8,7 +8,7 @@ import { useActivityStore } from "../../state/activityStore";
 import { chatLaunchStore } from "../../state/chatLaunchStore";
 import { activityCardPreview, activityItemFailed } from "../activity/activityPresentation";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
-import { upstreamChatRoute, type UpstreamIssueRef } from "../../../shared/upstreamRoutes";
+import { upstreamChatRoute, upstreamIssueKey, type UpstreamIssueRef } from "../../../shared/upstreamRoutes";
 
 /** A task and its chat, as Activity knows it. The chat is null while its computer never reported one here. */
 export type UpstreamTaskView = { task: CloudUpstreamTask; chat: AttentionItem | null; state: UpstreamTaskState };
@@ -155,8 +155,8 @@ export function upstreamTaskRoute({ task, chat }: UpstreamTaskView): string {
 
 /** The issues a person can start now. */
 export function startableUpstreamIssues(home: CloudUpstreamHome): CloudUpstreamIssue[] {
-  const mine = new Set(home.tasks.filter((task) => task.pull?.state !== "closed").map((task) => `${task.repo}#${task.number}`));
-  return home.issues.filter((issue) => issue.taken === null && !mine.has(`${issue.repo}#${issue.number}`));
+  const mine = new Set(home.tasks.filter((task) => task.pull?.state !== "closed").map(upstreamIssueKey));
+  return home.issues.filter((issue) => issue.taken === null && !mine.has(upstreamIssueKey(issue)));
 }
 
 /** One of these at random, never the one already in front while there is another. */
@@ -173,7 +173,7 @@ export function randomUpstreamIssue(issues: readonly CloudUpstreamIssue[], excep
 export function suggestedUpstreamIssues(issues: readonly CloudUpstreamIssue[], count: number, seed: number): CloudUpstreamIssue[] {
   const turns = new Map<string, number>();
   return issues
-    .map((issue) => ({ issue, place: placeOf(`${seed} ${issue.repo}#${issue.number}`) }))
+    .map((issue) => ({ issue, place: placeOf(`${seed} ${upstreamIssueKey(issue)}`) }))
     .sort((a, b) => a.place - b.place)
     .map((entry) => {
       const turn = turns.get(entry.issue.repo) ?? 0;

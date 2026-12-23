@@ -1161,7 +1161,7 @@ function removeWorkViewStateForProject(
  * lanes, wins, and a list on screen is never replaced.
  */
 function applyPendingLaneCacheRestore(projectKey: string, cache: WarmLaneCache): void {
-  const stores = new Set<AppStoreApi>([rootAppStore, ..._projectSurfaceStores.values()]);
+  const stores = new Set<AppStoreApi>([rootAppStore, ...openSurfaceStores()]);
   for (const store of stores) {
     store.setState((prev) => {
       if (normalizeProjectKey(selectActiveProjectStateKey(prev)) !== projectKey) return prev;
@@ -1201,7 +1201,7 @@ onPendingLaneCacheRestore(applyPendingLaneCacheRestore);
  * clear and read again in `useWorkSessions`). This computer's own folders stay.
  */
 function dropAccountOwnedLaneCaches(): void {
-  const stores = new Set<AppStoreApi>([rootAppStore, ..._projectSurfaceStores.values()]);
+  const stores = new Set<AppStoreApi>([rootAppStore, ...openSurfaceStores()]);
   const rereads: AppStoreApi[] = [];
   for (const store of stores) {
     store.setState((prev) => {
@@ -5046,6 +5046,7 @@ function createLocalProjectBinding(project: ProjectInfo): OpenProjectBinding {
 export function createProjectAppStore(
   project: ProjectInfo,
   projectBinding: OpenProjectBinding = createLocalProjectBinding(project),
+  options: { /** False: the caller registers it, once its page is on screen. */ register?: boolean } = {},
 ): AppStoreApi {
   const store = createSyncedAppStore();
   const rootState = rootAppStore.getState();
@@ -5084,32 +5085,8 @@ export function createProjectAppStore(
     browserTabOpen: false,
     musicTabOpen: false,
     upstreamTabOpen: false,
-    theme: rootState.theme,
-    themeId: rootState.themeId,
-    customThemes: rootState.customThemes,
-    themeFollowsSystem: rootState.themeFollowsSystem,
-    interfacePreferences: rootState.interfacePreferences,
-    systemColorScheme: rootState.systemColorScheme,
-    terminalPreferences: rootState.terminalPreferences,
-    codeBlockCopyButtonPosition: rootState.codeBlockCopyButtonPosition,
-    agentTurnCompletionSound: rootState.agentTurnCompletionSound,
-    agentTurnCompletionSoundVolume: rootState.agentTurnCompletionSoundVolume,
-    agentTurnCompletionSoundQuietWhenFocused: rootState.agentTurnCompletionSoundQuietWhenFocused,
-    chatFontSizePx: rootState.chatFontSizePx,
-    chatUserMinimapEnabled: rootState.chatUserMinimapEnabled,
-    chatTranscriptDensity: rootState.chatTranscriptDensity,
-    chatChromeTint: rootState.chatChromeTint,
-    chatUserBubbleFill: rootState.chatUserBubbleFill,
-    chatShellGeometry: rootState.chatShellGeometry,
+    ...projectSurfacePreferences(rootState),
     harnessPresets: rootState.harnessPresets,
-    appleDevice: rootState.appleDevice,
-    androidDevice: rootState.androidDevice,
-    smartTooltipsEnabled: rootState.smartTooltipsEnabled,
-    promptClipboardCopyEnabled: rootState.promptClipboardCopyEnabled,
-    launchPromptClipboardNoticeEnabled: rootState.launchPromptClipboardNoticeEnabled,
-    draftsButtonEnabled: rootState.draftsButtonEnabled,
-    voiceInputEnabled: rootState.voiceInputEnabled,
-    codexVoice: rootState.codexVoice,
     setTheme: rootState.setTheme,
     setCustomThemes: rootState.setCustomThemes,
     setThemeFollowsSystem: rootState.setThemeFollowsSystem,
@@ -5155,7 +5132,7 @@ export function createProjectAppStore(
     selectedLaneId: restoredSelection.laneId,
     focusedSessionId: restoredSelection.sessionId,
   });
-  registerProjectSurfaceStore(projectKey, store);
+  if (options.register !== false) registerProjectSurfaceStore(projectKey, store);
   return store;
 }
 
@@ -5170,24 +5147,50 @@ export function createProjectAppStore(
  * that actually owns the project.
  */
 const _projectSurfaceStores = new Map<string, AppStoreApi>();
+/**
+ * The store that each store took the place of: an Upstream chat has the key of
+ * a DAEX Cloud tab of the same repository while it is open. The tab gets its
+ * place back when the chat closes.
+ */
+const _coveredSurfaceStores = new Map<AppStoreApi, AppStoreApi>();
 
 // A save in Settings › Keyboard, or in another window, reaches the shell and
 // every open project at once: shortcuts are the same everywhere.
 subscribeKeybindings((keybindings) => {
   rootAppStore.setState({ keybindings });
-  for (const store of _projectSurfaceStores.values()) store.setState({ keybindings });
+  for (const store of openSurfaceStores()) store.setState({ keybindings });
 });
+
+function openSurfaceStores(): AppStoreApi[] {
+  return [..._projectSurfaceStores.values(), ..._coveredSurfaceStores.values()];
+}
 
 export function registerProjectSurfaceStore(projectKey: string, store: AppStoreApi): void {
   const key = normalizeProjectKey(projectKey);
   if (!key) return;
+  // It comes in front again: its old place goes first, so no store covers itself.
+  unregisterProjectSurfaceStore(key, store);
+  const covered = _projectSurfaceStores.get(key);
+  if (covered) _coveredSurfaceStores.set(store, covered);
   _projectSurfaceStores.set(key, store);
 }
 
 export function unregisterProjectSurfaceStore(projectKey: string, store: AppStoreApi): void {
   const key = normalizeProjectKey(projectKey);
   if (!key) return;
-  if (_projectSurfaceStores.get(key) === store) _projectSurfaceStores.delete(key);
+  const covered = _coveredSurfaceStores.get(store);
+  _coveredSurfaceStores.delete(store);
+  if (_projectSurfaceStores.get(key) === store) {
+    if (covered) _projectSurfaceStores.set(key, covered);
+    else _projectSurfaceStores.delete(key);
+    return;
+  }
+  // It closed while another one had its place.
+  for (const [front, behind] of _coveredSurfaceStores) {
+    if (behind !== store) continue;
+    if (covered) _coveredSurfaceStores.set(front, covered);
+    else _coveredSurfaceStores.delete(front);
+  }
 }
 
 /**
@@ -5393,31 +5396,31 @@ export function retainProjectAppStoreState(
 /** What every open surface takes from the window: the look, the sounds and the switches of the person. */
 export function projectSurfacePreferences(s: AppState): Partial<AppState> {
   return {
-  theme: s.theme,
-  themeId: s.themeId,
-  customThemes: s.customThemes,
-  themeFollowsSystem: s.themeFollowsSystem,
-  interfacePreferences: s.interfacePreferences,
-  systemColorScheme: s.systemColorScheme,
-  terminalPreferences: s.terminalPreferences,
-  codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
-  agentTurnCompletionSound: s.agentTurnCompletionSound,
-  agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
-  agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
-  chatFontSizePx: s.chatFontSizePx,
-  chatUserMinimapEnabled: s.chatUserMinimapEnabled,
-  chatTranscriptDensity: s.chatTranscriptDensity,
-  chatChromeTint: s.chatChromeTint,
-  chatUserBubbleFill: s.chatUserBubbleFill,
-  chatShellGeometry: s.chatShellGeometry,
-  smartTooltipsEnabled: s.smartTooltipsEnabled,
-  promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
-  launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
-  draftsButtonEnabled: s.draftsButtonEnabled,
-  voiceInputEnabled: s.voiceInputEnabled,
-  codexVoice: s.codexVoice,
-  appleDevice: s.appleDevice,
-  androidDevice: s.androidDevice,
+    theme: s.theme,
+    themeId: s.themeId,
+    customThemes: s.customThemes,
+    themeFollowsSystem: s.themeFollowsSystem,
+    interfacePreferences: s.interfacePreferences,
+    systemColorScheme: s.systemColorScheme,
+    terminalPreferences: s.terminalPreferences,
+    codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
+    agentTurnCompletionSound: s.agentTurnCompletionSound,
+    agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
+    agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
+    chatFontSizePx: s.chatFontSizePx,
+    chatUserMinimapEnabled: s.chatUserMinimapEnabled,
+    chatTranscriptDensity: s.chatTranscriptDensity,
+    chatChromeTint: s.chatChromeTint,
+    chatUserBubbleFill: s.chatUserBubbleFill,
+    chatShellGeometry: s.chatShellGeometry,
+    smartTooltipsEnabled: s.smartTooltipsEnabled,
+    promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
+    launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
+    draftsButtonEnabled: s.draftsButtonEnabled,
+    voiceInputEnabled: s.voiceInputEnabled,
+    codexVoice: s.codexVoice,
+    appleDevice: s.appleDevice,
+    androidDevice: s.androidDevice,
   };
 }
 

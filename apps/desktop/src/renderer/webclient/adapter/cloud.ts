@@ -86,7 +86,7 @@ function personIsHere(): boolean {
  * server too (`/cloud/instances/:id/...`), as the desktop's main process
  * sends them (`cloudMachines.ts`), so they need no computer of the person's.
  * A chat on a new computer starts there as well (`POST /cloud/launches`,
- * `accountCloudLaunches.ts`).
+ * `cloudChatLaunches.ts`).
  *
  * The life of a lane's computer goes through the account server too
  * (`laneLife`): the work check, push all work, delete lane, free it (the

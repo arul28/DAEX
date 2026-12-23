@@ -54,7 +54,7 @@ it("preserves SSH transport when installing a verified checkout", async () => {
 it("copies a repository when the account's project list comes in after the plan", async () => {
   // A new cloud computer reads that list while its launch clones.
   const row = { id: "account-project", name: "project", repoKey: "repo:github.com/example/project", aliases: [] } as unknown as ReturnType<ReadAccountProjectsFn>[number];
-  const read = vi.fn<ReadAccountProjectsFn>(() => [row]).mockReturnValueOnce([]);
+  const read = vi.fn<Parameters<ReadAccountProjectsFn>, ReturnType<ReadAccountProjectsFn>>(() => [row]).mockReturnValueOnce([]);
   const { service, input, target, cleanup } = copyFixture("https://github.com/example/project.git", false, read);
   try {
     expect(await service.legacy(input)).toMatchObject({ rootPath: target });

@@ -1,4 +1,5 @@
 import { BRAND } from "../../../shared/brand";
+import { upstreamIssueKey } from "../../../shared/upstreamRoutes";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 /** The first message of an Upstream chat. The person can change it before the launch. */
@@ -22,5 +23,5 @@ registerAccountOwnedCache("upstream: messages", () => editedUpstreamMessages.cle
 /** A cancelled launch gives its message back to its issue, when the person had changed it. */
 export function keepUpstreamMessage(task: { repo: string; number: number }, sent: string): void {
   const text = sent.trim();
-  if (text && text !== defaultUpstreamMessage(task).trim()) editedUpstreamMessages.set(`${task.repo}#${task.number}`, text);
+  if (text && text !== defaultUpstreamMessage(task).trim()) editedUpstreamMessages.set(upstreamIssueKey(task), text);
 }

@@ -201,6 +201,7 @@ import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingSt
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
+import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
 
@@ -3444,7 +3445,7 @@ export function TopBar({
                   label={BRAND.UPSTREAM_TAB_LABEL}
                   onActivate={() => {
                     if (remoteOpenPending) cancelRemoteOpen();
-                    if (!upstreamRouteActive) onNavigate?.("/upstream");
+                    if (!upstreamRouteActive) onNavigate?.(UPSTREAM_ROUTE);
                   }}
                   onClose={() => {
                     setUpstreamTabOpen(false);
@@ -3494,7 +3495,7 @@ export function TopBar({
                         [personalChatsTabOpen, "/bots"],
                         [browserTabOpen, "/browser"],
                         [musicTabOpen, "/music"],
-                        [upstreamTabOpen, "/upstream"],
+                        [upstreamTabOpen, UPSTREAM_ROUTE],
                       ] as const).find(([open]) => open)?.[1];
                     if (machineTabRoute) onNavigate?.(machineTabRoute);
                   }}

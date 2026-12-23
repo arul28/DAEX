@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo } from "react";
 import type { LaneSummary, TerminalSessionSummary } from "../../shared/types";
+import { useRootAppStore } from "./appStore";
 import { NO_LANE_IDS, useUpstreamTaskLaneIds } from "./cloudAccountStore";
 
 /** True around Upstream's own chat page: the one place that lists its lanes. */
@@ -20,7 +21,7 @@ type MachineRows = { machineId: string; lanes: LaneSummary[]; sessions?: Termina
  * repository lists none of its lanes. A computer that has only such lanes is
  * not one of the project's computers either. The same list when nothing is hidden.
  */
-export function withoutUpstreamLanes<S extends MachineRows>(machines: readonly S[], laneIds: ReadonlySet<string>): readonly S[] {
+function withoutUpstreamLanes<S extends MachineRows>(machines: readonly S[], laneIds: ReadonlySet<string>): readonly S[] {
   if (!laneIds.size) return machines;
   let changed = false;
   const shown = machines.flatMap((machine) => {
@@ -49,11 +50,28 @@ export function useMachinesWithoutUpstream<S extends MachineRows>(machines: Reco
   }, [laneIds, machines]);
 }
 
-/** The same for rows that each name their lane (the Files tab's workspaces). */
-export function useRowsWithoutUpstream<T extends { laneId?: string | null }>(rows: T[]): T[] {
+/** The machines that have lanes of the project, by id: to pick one of them, or to find a lane's own. */
+export function useLaneCatalogMachines() {
+  return useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachineLaneCatalogByMachineId));
+}
+
+const laneIdOfRow = (row: { laneId?: string | null }) => row.laneId;
+const laneIdOfLaunch = (launch: { snapshot: { laneId: string } }) => launch.snapshot.laneId;
+
+function useShownRows<T>(rows: T[], laneIdOf: (row: T) => string | null | undefined): T[] {
   const laneIds = useHiddenUpstreamLaneIds();
   return useMemo(() => {
-    const hidden = (row: T) => row.laneId != null && laneIds.has(row.laneId);
+    const hidden = (row: T) => laneIds.has(laneIdOf(row) ?? "");
     return rows.some(hidden) ? rows.filter((row) => !hidden(row)) : rows;
-  }, [laneIds, rows]);
+  }, [laneIdOf, laneIds, rows]);
+}
+
+/** The same for rows that each name their lane (the Files tab's workspaces). */
+export function useRowsWithoutUpstream<T extends { laneId?: string | null }>(rows: T[]): T[] {
+  return useShownRows(rows, laneIdOfRow);
+}
+
+/** The same for launches, whose lane no machine lists yet. */
+export function useLaunchesWithoutUpstream<T extends { snapshot: { laneId: string } }>(launches: T[]): T[] {
+  return useShownRows(launches, laneIdOfLaunch);
 }

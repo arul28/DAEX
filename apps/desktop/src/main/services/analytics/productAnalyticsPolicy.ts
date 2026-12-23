@@ -1309,7 +1309,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // What a saved computer-use sequence did (`cua_replay`).
     ...CUA_REPLAY_OUTCOMES,
     // Focus Home prompt blocked & auto-open cloud chat outcomes.
-    "blocked", "deferred_hidden", "connect_failed",
+    "blocked",
     // Artifacts auto-save skipped-file categories (never file names or paths).
     "large_file", "secret_file", "large_and_secret",
     // On-demand project copy outcomes (`project_copy`).

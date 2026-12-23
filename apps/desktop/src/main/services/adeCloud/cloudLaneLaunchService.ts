@@ -8,8 +8,20 @@ import {
   isChatLaunchTerminal,
   toQueuedMessage,
 } from "../../../shared/chatLaunch";
-import type { CloudAgentMaker } from "../../../shared/adeCloud";
-import { adoptBrainLaunchSnapshot, failingChatLaunchStage, markCloudLaunchCancelled, setChatLaunchStage, withKeptComputerSentence } from "../../../shared/cloudLaunchCard";
+import { normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
+import {
+  adoptBrainLaunchSnapshot,
+  COMPUTER_DELETED_SENTENCE,
+  COMPUTER_GONE_CHECK_MS,
+  DEFAULT_FINISHED_RETENTION_MS,
+  failingChatLaunchStage,
+  LEFT_COMPUTER_RETRY_MS,
+  markCloudLaunchCancelled,
+  MAX_QUEUED_MESSAGES,
+  newCloudLaunchState,
+  setChatLaunchStage,
+  withKeptComputerSentence,
+} from "../../../shared/cloudLaunchCard";
 import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal, daexCloudClone } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { deriveDeterministicLaneNameFromPrompt, deriveDeterministicLaneTitleFromPrompt } from "../../../shared/laneNameFallback";
@@ -32,7 +44,7 @@ import type {
 } from "../../../shared/types";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { getErrorMessage } from "../shared/utils";
-import { CloudCreateCancelled, normalizeCloudMachineName } from "./cloudMachineCreator";
+import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { lookUpCloudInstance } from "./cloudPendingCreates";
 import { createCloudLaneComputerStages } from "./cloudLaneComputerStages";
 import { CLOUD_AUTO_SIZE, CLOUD_LAUNCH_DELETE_OWED, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
@@ -43,16 +55,11 @@ import {
   CANCELLED_CREATE_FOLLOW_MS,
   CANCELLED_CREATE_FOLLOW_POLL_MS,
   CANT_CARRY_FILES,
-  COMPUTER_DELETED_SENTENCE,
-  COMPUTER_GONE_CHECK_MS,
   cantDeleteComputer,
-  LEFT_COMPUTER_RETRY_MS,
-  DEFAULT_FINISHED_RETENTION_MS,
   DEFAULT_RESUME_DELAY_MS,
   LaunchCancelled,
   LaunchCancelledOnServer,
   LaunchStepError,
-  MAX_QUEUED_MESSAGES,
   RESUBSCRIBE_ATTEMPTS,
   RESUBSCRIBE_MS,
   clip,
@@ -920,14 +927,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       snapshot: {
         ...snapshot,
         cloud: {
-          sizeId: cloud.sizeId,
-          ...(cloud.sizeChoice ? { sizeChoice: cloud.sizeChoice } : {}),
-          ...(cloud.os === "mac" ? { os: "mac" as const } : {}),
-          projectOrigin: project.identity,
-          instanceId: null,
-          machineKey: null,
-          binding: null,
-          handedOff: false,
+          ...newCloudLaunchState(cloud, project.identity),
           ...(gitWarning ? { warning: gitWarning } : {}),
         },
       },

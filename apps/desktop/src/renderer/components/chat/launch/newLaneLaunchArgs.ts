@@ -11,7 +11,7 @@ export function buildNewLaneLaunchArgs(input: {
   kind: DraftLaunchKind;
   mode: DraftLaunchMode;
   launchId: string;
-  laneId?: string;
+  laneId: string;
   laneName: string;
   prepared: Pick<PreparedDraftLaunch, "finalText" | "finalDisplayText" | "selectedAttachments" | "modelId">;
   /** ADE provider of the chat, or the CLI profile. */
@@ -24,14 +24,14 @@ export function buildNewLaneLaunchArgs(input: {
   baseBranch?: string | null;
   /** Explicit lane recipe (child/import/template/color), when the user configured one. */
   laneConfig?: ChatLaunchLaneConfig | null;
-  originClientId?: string;
+  originClientId: string;
 }): ChatLaunchArgs {
   const { prepared } = input;
   return {
     kind: input.kind,
     mode: input.mode,
     launchId: input.launchId,
-    ...(input.laneId ? { laneId: input.laneId } : {}),
+    laneId: input.laneId,
     laneName: input.laneName,
     prompt: prepared.finalText,
     displayPrompt: prepared.finalDisplayText,
@@ -41,7 +41,7 @@ export function buildNewLaneLaunchArgs(input: {
     modelId: prepared.modelId || null,
     provider: input.provider,
     title: input.cliTitle,
-    ...(input.originClientId ? { originClientId: input.originClientId } : {}),
+    originClientId: input.originClientId,
     ...(input.chat ? { chat: input.chat } : {}),
   };
 }

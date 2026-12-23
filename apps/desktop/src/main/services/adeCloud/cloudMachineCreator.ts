@@ -293,8 +293,6 @@ function approvalErrorMessage(status: number, code: string | null): string {
   return `${BRAND.NAME}'s account service refused the sign-in (${status}).`;
 }
 
-export { normalizeCloudMachineName };
-
 /** A published release a machine can install (`ade brain update --version`), or null. */
 export function cloudMinAdeVersion(version: string | null | undefined): string | null {
   const trimmed = version?.trim().replace(/^v/, "") ?? "";

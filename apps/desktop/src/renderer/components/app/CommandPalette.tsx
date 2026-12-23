@@ -174,6 +174,7 @@ import { isImeComposing } from "../../lib/imeComposition";
 import { InlineErrorNotice } from "../ui/notice";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { brandSearchQueries } from "../../../shared/brandSearch";
 
 export type CommandPaletteIntent =
@@ -892,7 +893,7 @@ function CommandPaletteBody({
               hint: "Work on open source issues with your own AI plan",
               keywords: ["upstream", "open source", "oss", "donate", "issues", "contribute"],
               group: "Navigation" as const,
-              run: () => navigate("/upstream"),
+              run: () => navigate(UPSTREAM_ROUTE),
             },
           ]
         : []),

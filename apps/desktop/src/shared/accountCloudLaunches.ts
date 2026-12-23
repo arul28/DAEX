@@ -1,18 +1,12 @@
 /**
- * ADE Cloud launches straight from the account server, for a client with no
- * computer of its own (the web app; the iPhone has its own copy in Swift).
- * The routes are in `account-directory/src/cloud/contract.ts`
- * ("Launches from the web and the phone"). Account-level: no pin. These
- * calls go to the account server, never to the tab's machine.
+ * The account server's sign-ins and models for DAEX Cloud chats, for every
+ * client. Account-level: no pin. These calls go to the account server, never
+ * to the tab's machine.
  */
 
 import type {
   CloudAccountSignIns,
   CloudAccountSignInsWithCarried,
-  CloudLaunchList,
-  CloudLaunchMessage,
-  CloudLaunchRecord,
-  CloudLaunchStartRequest,
   CloudLaunchState,
   CloudModelCatalog,
 } from "../../../account-directory/src/cloud/contract";
@@ -20,24 +14,13 @@ import type {
 export type {
   CloudAccountSignIn,
   CloudAccountSignIns,
-  CloudCatalogModel,
   CloudCatalogProvider,
-  CloudLaunchList,
-  CloudLaunchMessage,
   CloudLaunchRecord,
-  CloudLaunchSignIn,
-  CloudLaunchSnapshotInfo,
-  CloudLaunchStage,
-  CloudLaunchStartRequest,
-  CloudLaunchState,
-  CloudLaunchSummary,
   CloudModelCatalog,
-  CloudRemoteSignInKind,
   CloudRemoteSignInStatus,
 } from "../../../account-directory/src/cloud/contract";
 export {
   CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE,
-  CLOUD_REMOTE_SIGN_IN,
   CLOUD_WARM_SNAPSHOT_LABEL,
   cloudRemoteSignInOf,
   cloudRemoteSignInRefusal,

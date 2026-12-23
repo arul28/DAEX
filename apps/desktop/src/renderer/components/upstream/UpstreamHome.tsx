@@ -8,13 +8,15 @@ import { openExternalUrl } from "../../lib/openExternal";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { FitList } from "../home/HomeFitList";
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
+import { PrStateGlyph } from "../terminals/LanePrBadge";
 import { WelcomeCardHead } from "../projects/ProjectWelcomeSidePanels";
 import ContributionSkyline, { ContributionSkylineToggle, type ContributionDay } from "../ui/ContributionSkyline";
 import { Dialog } from "../ui/dialog";
+import { IssueTitleText } from "../issues/issueViewerParts";
 import { UpstreamHero } from "./UpstreamHero";
-import { UpstreamCard, UpstreamProjectAvatar, UpstreamPullIcon, UpstreamTitle } from "./upstreamParts";
+import { UpstreamCard, UpstreamProjectAvatar } from "./upstreamParts";
 import { UpstreamTaskRow } from "./UpstreamTaskRow";
-import { UPSTREAM_TASKS_ROUTE, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
+import { UPSTREAM_TASKS_ROUTE, upstreamIssueKey, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
 import {
   isUpstreamTaskOpen,
   startableUpstreamIssues,
@@ -90,10 +92,10 @@ function QuickTasks({ issues, projects, waiting, taken, active }: { issues: Clou
         {picks.map((issue) => {
           const project = projects.get(issue.repo);
           return (
-            <button key={`${issue.repo}#${issue.number}`} type="button" role="listitem" className="kit-row ade-welcome-item up-item up-pick" title={issue.title} onClick={() => navigate(upstreamIssueRoute(issue))}>
+            <button key={upstreamIssueKey(issue)} type="button" role="listitem" className="kit-row ade-welcome-item up-item up-pick" title={issue.title} onClick={() => navigate(upstreamIssueRoute(issue))}>
               {projects.size > 1 && project ? <UpstreamProjectAvatar project={project} size={24} /> : <GitHubIssueStateIcon state="open" size={15} />}
               <span className="ade-welcome-item-text">
-                <span className="ade-welcome-item-title"><UpstreamTitle>{issue.title}</UpstreamTitle></span>
+                <span className="ade-welcome-item-title"><IssueTitleText>{issue.title}</IssueTitleText></span>
                 <span className="ade-welcome-item-sub">{project?.name ?? issue.repo} #{issue.number}</span>
               </span>
             </button>
@@ -159,9 +161,9 @@ function Merged({ tasks, projects }: { tasks: UpstreamTaskView[]; projects: Proj
               title={view.chat ? `Open the chat: ${task.title}` : `Open pull request #${pull.number} on GitHub`}
               onClick={() => (view.chat ? navigate(upstreamTaskRoute(view)) : openExternalUrl(pull.url))}
             >
-              <span className="ade-welcome-item-glyph"><UpstreamPullIcon state={pull.state} /></span>
+              <span className="ade-welcome-item-glyph"><PrStateGlyph state={pull.state} color={`var(--pr-${pull.state})`} size={14} /></span>
               <span className="ade-welcome-item-text">
-                <span className="ade-welcome-item-title"><UpstreamTitle>{task.title}</UpstreamTitle></span>
+                <span className="ade-welcome-item-title"><IssueTitleText>{task.title}</IssueTitleText></span>
                 <span className="ade-welcome-item-sub">{projects.get(task.repo)?.name ?? task.repo} #{task.number}</span>
               </span>
               <span className="ade-welcome-item-state">

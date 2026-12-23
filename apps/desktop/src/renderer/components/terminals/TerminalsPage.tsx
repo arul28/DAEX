@@ -135,7 +135,6 @@ import {
   seedCrossMachineOptimisticChatSession,
   useRetainedCrossMachineSlices,
 } from "../../state/crossMachineLanes";
-import { useSlicesWithoutUpstream } from "../../state/upstreamLanes";
 import { useLifecycleDecoratedSlices } from "../../state/sessionLifecycleOptimism";
 import { writeClientLayout } from "../ui/clientLayoutStore";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
@@ -404,7 +403,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // contract that kept them out no longer applies.
   // Painted like the rows the sidebar shows, so a bulk action right after a
   // settle or snooze sees the row as the user does.
-  const crossMachineSlices = useLifecycleDecoratedSlices(useSlicesWithoutUpstream(useRetainedCrossMachineSlices()));
+  const crossMachineSlices = useLifecycleDecoratedSlices(useRetainedCrossMachineSlices());
   const selectableSessionsById = useMemo(() => {
     const byId = new Map<string, TerminalSessionSummary>();
     for (const session of selectableSessions) byId.set(session.id, session);
@@ -1603,6 +1602,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     lanePin: workToolsLanePin,
     contextTarget,
     view: work,
+    scopeKey: surfaceScopeKey,
     paneShown: work.workViewMode !== "board",
     focusGrid: focusGridMode ? { activeId: focus.activeId, openChat: openFocusChatInWork } : null,
   });
@@ -1842,14 +1842,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const workViewWithSidebar = useMemo(
     () => (
       <WorkToolsFrame
-        active={workContentActive}
         tools={workTools}
-        view={work}
-        activeSession={activeWorkSession}
-        laneId={activeLaneId}
-        runtimePin={activeWorkSessionRuntimePin}
         lanes={sortedLanes}
-        contextTarget={contextTarget}
         contextDisabledReason={contextDisabledReason}
         showOwner={Boolean(activeWorkSession && findGridSetForSession(work.gridSets, activeWorkSession.id))}
         overlay={activeLaneDeleteProgress ? (
@@ -1869,13 +1863,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       </WorkToolsFrame>
     ),
     [
-      work,
+      work.gridSets,
       workTools,
-      activeLaneId,
       activeWorkSession,
-      activeWorkSessionRuntimePin,
-      workContentActive,
-      contextTarget,
       contextDisabledReason,
       sortedLanes,
       workViewArea,

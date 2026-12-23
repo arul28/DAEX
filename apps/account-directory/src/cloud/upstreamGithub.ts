@@ -20,7 +20,7 @@ import type { CloudWaitUntil } from "./analytics";
 import type { CloudUpstreamPerson, CloudUpstreamPullState } from "./contract";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
-export type UpstreamGithubEnv = Pick<CloudEnv, "DB" | "GITHUB_API_BASE_URL" | "GITHUB_WEB_BASE_URL" | "UPSTREAM_GITHUB_CLIENT_ID" | "UPSTREAM_GITHUB_CLIENT_SECRET">;
+type UpstreamGithubEnv = Pick<CloudEnv, "DB" | "GITHUB_API_BASE_URL" | "GITHUB_WEB_BASE_URL" | "UPSTREAM_GITHUB_CLIENT_ID" | "UPSTREAM_GITHUB_CLIENT_SECRET">;
 
 const MINUTE = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -84,8 +84,8 @@ export type UpstreamPullFacts = {
 /** One page of a list. `full`: GitHub may have more. */
 export type UpstreamPage<T> = { items: T[]; full: boolean };
 
-export type UpstreamIssueText = { open: boolean; pull: boolean; issue: UpstreamIssueFacts; body: string; shortened: boolean };
-export type UpstreamCommentFacts = { id: number; author: CloudUpstreamPerson; body: string; createdAt: number; shortened: boolean };
+type UpstreamIssueText = { open: boolean; pull: boolean; issue: UpstreamIssueFacts; body: string; shortened: boolean };
+type UpstreamCommentFacts = { id: number; author: CloudUpstreamPerson; body: string; createdAt: number; shortened: boolean };
 
 type Json = Record<string, unknown>;
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
@@ -101,7 +101,7 @@ const person = (value: unknown): CloudUpstreamPerson => {
 const withoutHtmlComments = (markdown: string): string => markdown.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
 
 /** The start of an issue in plain words: no headings, links, images, code fences or list marks. */
-export function excerptOf(markdown: string): string {
+function excerptOf(markdown: string): string {
   const plain = withoutHtmlComments(markdown.slice(0, 4_000))
     .replace(/```[\s\S]*?(?:```|$)/g, " ")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
@@ -121,7 +121,7 @@ export function excerptOf(markdown: string): string {
 }
 
 /** The issues of `repo` a pull request says it closes, by GitHub's own words. Template text in HTML comments does not count. */
-export function closedIssuesOf(repo: string, body: string): number[] {
+function closedIssuesOf(repo: string, body: string): number[] {
   const found = new Set<number>();
   const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|([\w.-]+\/[\w.-]+)?#)(\d{1,9})\b/gi;
   for (const match of withoutHtmlComments(body).matchAll(pattern)) {
@@ -201,7 +201,7 @@ export const latestPullsRead = (repo: string): Read<UpstreamPage<UpstreamPullFac
 export const pullRead = (repo: string, number: number): Read<UpstreamPullFacts> => ({
   key: `pull:${repo.toLowerCase()}#${number}`,
   path: `/repos/${repo}/pulls/${number}`,
-  freshMs: 20_000,
+  freshMs: LEASE_MS,
   compact: (body) => pullFacts(repo, body as Json),
 });
 
@@ -251,15 +251,15 @@ const answerOf = <T>(row: Pick<Row, "body"> | undefined): UpstreamAnswer<T> =>
 /**
  * Reads every key at once: kept answers in one query, then GitHub only for
  * those there is no answer for. An old answer is returned as it is and
- * renewed behind the reply. With `fresh`, the reply waits for the new one:
- * always, or this many milliseconds and then with the old one.
+ * renewed behind the reply. With `waitMs`, the reply waits this long for the
+ * new one, then goes with the old one. `Infinity`: only the new one will do.
  */
 export async function readGithub<const Reads extends ReadonlyArray<Read<unknown>>>(
   env: UpstreamGithubEnv,
   reads: Reads,
   now: number,
   waitUntil?: CloudWaitUntil,
-  fresh: boolean | number = false,
+  waitMs = 0,
 ): Promise<{ [K in keyof Reads]: Reads[K] extends Read<infer T> ? UpstreamAnswer<T> : never }> {
   const rows = reads.length
     ? (await env.DB.prepare("select key, etag, body, fetched_at, tried_at from cloud_upstream_github where key in (select value from json_each(?))")
@@ -269,13 +269,13 @@ export async function readGithub<const Reads extends ReadonlyArray<Read<unknown>
   const answers = await Promise.all(reads.map(async (read) => {
     const row = kept.get(read.key);
     if (row?.body && now - (row.fetched_at ?? 0) < read.freshMs) return answerOf(row);
-    if (!row?.body || fresh === true) return renew(env, read, row, now);
+    if (!row?.body || waitMs === Infinity) return renew(env, read, row, now);
     const renewal = renew(env, read, row, now).catch((error: unknown) => {
       reportCloudFailure("cloud.upstream.github_renew_failed", { message: error instanceof Error ? error.message : "unknown" });
       return answerOf(row);
     });
     if (waitUntil) waitUntil(renewal);
-    if (fresh) return Promise.race([renewal, new Promise<UpstreamAnswer<unknown>>((resolve) => setTimeout(() => resolve(answerOf(row)), fresh))]);
+    if (waitMs) return Promise.race([renewal, new Promise<UpstreamAnswer<unknown>>((resolve) => setTimeout(() => resolve(answerOf(row)), waitMs))]);
     if (!waitUntil) await renewal;
     return answerOf(row);
   }));

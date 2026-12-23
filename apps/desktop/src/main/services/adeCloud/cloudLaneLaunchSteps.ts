@@ -106,18 +106,6 @@ export type CloudLaneLaunchStartInput = {
   localCopies?: Record<string, string>;
 };
 
-export {
-  COMPUTER_DELETED_SENTENCE,
-  COMPUTER_GONE_CHECK_MS,
-  CREATE_IN_PROGRESS_POLL_MS,
-  CREATE_IN_PROGRESS_WAIT_MS,
-  DEFAULT_FINISHED_RETENTION_MS,
-  LEFT_COMPUTER_RETRY_MS,
-  MAX_QUEUED_MESSAGES,
-  SERVER_LAUNCH_BIND_WAIT_MS,
-  SERVER_LAUNCH_POLL_MS,
-  SERVER_LAUNCH_SLOW_POLL_MS,
-} from "../../../shared/cloudLaunchCard";
 export const CANCEL_PIPELINE_WAIT_MS = 15_000;
 export const DEFAULT_RESUME_DELAY_MS = 15_000;
 /** A cancel that found no computer yet keeps looking this long in case ADE Cloud still makes it. */

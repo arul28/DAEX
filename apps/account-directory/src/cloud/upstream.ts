@@ -29,7 +29,7 @@ import {
   type CloudUpstreamTaken,
   type CloudUpstreamTask,
 } from "./contract";
-import { badRequest, fail, json, jsonWithEtag, readJson, tooManyRequests } from "./http";
+import { badRequest, fail, json, jsonWithEtag, readJson, tooManyRequests, UUID_PATTERN } from "./http";
 import { handleOwnerTesterList } from "./phoneBeta";
 import { ownerLogStatement, readCloudSettings, type CloudSettings } from "./settings";
 import { UPSTREAM_TESTERS, logCloud, takeRequest, type CloudEnv } from "./store";
@@ -61,7 +61,6 @@ const MAX_SINGLE_PULLS = 5;
 const SINGLE_PULLS_WAIT_MS = 2_500;
 
 const REPO = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
-const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 /** GitHub's `author_association` for a person with no work in the project. A private team member reads as `CONTRIBUTOR`. */
 const STRANGERS = new Set(["NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", ""]);
 
@@ -379,11 +378,11 @@ async function settleTasks(env: CloudEnv, rows: readonly OwnTaskRow[], pullsByRe
 
 type FoundIssue = { repo: string; facts: UpstreamRepoFacts; issue: UpstreamIssueFacts; body: string; shortened: boolean; taken: CloudUpstreamTaken | null; writes: D1PreparedStatement[] };
 
-/** An issue that Upstream offers, as it stands, or why there is none. `fresh`: never an older answer than a few minutes. */
-async function readIssue(env: CloudEnv, userId: string, named: NamedIssue, now: number, waitUntil?: CloudWaitUntil, fresh = false): Promise<FoundIssue | Response> {
+/** An issue that Upstream offers, as it stands, or why there is none. `waitMs` as in `readGithub`. */
+async function readIssue(env: CloudEnv, userId: string, named: NamedIssue, now: number, waitUntil?: CloudWaitUntil, waitMs = 0): Promise<FoundIssue | Response> {
   const others = heldSql(userId, now, named);
   const [[facts, found, firstPulls, latest], heldRows] = await Promise.all([
-    readGithub(env, [repoRead(named.repo), issueRead(named.repo, named.number), openPullsRead(named.repo), latestPullsRead(named.repo)], now, waitUntil, fresh),
+    readGithub(env, [repoRead(named.repo), issueRead(named.repo, named.number), openPullsRead(named.repo), latestPullsRead(named.repo)], now, waitUntil, waitMs),
     env.DB.prepare(others.sql).bind(...others.binds).all<TaskRow>(),
   ]);
   const [open] = await readAllPages(env, [{ first: firstPulls, read: (at) => openPullsRead(named.repo, at) }], now, waitUntil);
@@ -419,10 +418,10 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
   const named = await namedIssue(env, start.repo, start.number);
   if (named instanceof Response) return named;
   const launchId = typeof start.launchId === "string" ? start.launchId.toLowerCase() : "";
-  if (!UUID.test(launchId)) return badRequest("Name the launch.");
+  if (!UUID_PATTERN.test(launchId)) return badRequest("Name the launch.");
   const known = await env.DB.prepare("select * from cloud_upstream_tasks where user_id = ? and launch_id = ?").bind(userId, launchId).first<TaskRow>();
   if (known) return issueKey(known.repo, known.issue_number) === issueKey(named.repo, named.number) ? json(taskOf(known)) : badRequest("That launch works on another issue.");
-  const found = await readIssue(env, userId, named, now, waitUntil, true);
+  const found = await readIssue(env, userId, named, now, waitUntil, Infinity);
   if (found instanceof Response) return found;
   if (found.taken) return fail("issue_taken", takenMessage(found.taken), 409);
   const going = goingSql(now);
@@ -510,8 +509,9 @@ async function ownerProject(env: CloudEnv, repo: string, enabled: boolean, now: 
   await env.DB.prepare("delete from cloud_upstream_github where key = ?").bind(read.key).run();
   const [facts] = await readGithub(env, [read], now);
   if (facts.state === "waiting") return fail("unavailable", "GitHub did not answer. Try again in a minute.", 503);
-  const refusal = facts.state === "gone" ? "GitHub has no public repository with that name." : refusalOf(facts.value);
-  if (refusal || facts.state === "gone") return fail("refused", refusal!, 409);
+  if (facts.state === "gone") return fail("refused", "GitHub has no public repository with that name.", 409);
+  const refusal = refusalOf(facts.value);
+  if (refusal) return fail("refused", refusal, 409);
   await env.DB.batch([
     env.DB.prepare("insert into cloud_upstream_projects (repo, github_id, added_at) values (?, ?, ?) on conflict (repo) do update set github_id = excluded.github_id").bind(facts.value.repo, facts.value.id, now),
     ownerLogStatement(env, now, "upstream_project_on", null, { repo: facts.value.repo }),

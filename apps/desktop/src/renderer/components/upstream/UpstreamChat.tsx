@@ -5,7 +5,7 @@ import type { CloudUpstreamHome, CloudUpstreamTask } from "../../../../../accoun
 import { BRAND } from "../../../shared/brand";
 import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import type { AgentChatSession, LaneSummary, TerminalSessionSummary } from "../../../shared/types";
-import { UPSTREAM_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamChatRoute, upstreamIssueRoute, type UpstreamChatRef } from "../../../shared/upstreamRoutes";
+import { UPSTREAM_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamChatRoute, upstreamIssueKey, upstreamIssueRoute, type UpstreamChatRef } from "../../../shared/upstreamRoutes";
 import { openExternalUrl } from "../../lib/openExternal";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType } from "../../lib/sessions";
@@ -13,7 +13,7 @@ import { useLatestCallback } from "../../lib/stableIdentity";
 import { acknowledgeActivityItem } from "../../state/activityStore";
 import { UPSTREAM_SCENE } from "../../scene/sceneLibrary";
 import { AppStoreProvider, selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
-import { useChatLaunchBinding, useChatLaunchSnapshot } from "../../state/chatLaunchStore";
+import { hydrateChatLaunchFromHost, useChatLaunchBinding, useChatLaunchSnapshot } from "../../state/chatLaunchStore";
 import { useStableBinding } from "../../state/laneMachineRouting";
 import { useCrossMachineLaneSync, useRetainedCrossMachineSlices } from "../../state/crossMachineLanes";
 import { UpstreamLanesListed } from "../../state/upstreamLanes";
@@ -27,7 +27,7 @@ import { WorkToolsFrame, useWorkToolsPane, type WorkToolsPaneView } from "../ter
 import { clampWorkSidebarWidthPct } from "../terminals/workSidebarSplitter";
 import { UpstreamChatLinks } from "./upstreamChatLinks";
 import { UPSTREAM_OTTER, UpstreamBack } from "./upstreamParts";
-import { useUpstreamStore } from "./upstreamStore";
+import { upstreamBinding, useUpstreamStore } from "./upstreamStore";
 import { UpstreamTaskCard } from "./UpstreamTaskCard";
 import { isUpstreamTaskOpen, upstreamTaskRoute, useReadWhenTasksMove, useUpstreamTasks, type UpstreamTaskView } from "./upstreamTaskState";
 
@@ -113,7 +113,7 @@ function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; hom
 
   const view = useToolsView();
   const contextTarget = useMemo<WorkSidebarContextTarget>(() => ({ kind: "chat", sessionId }), [sessionId]);
-  const tools = useWorkToolsPane({ active: true, activeSession: session, laneId, runtimePin: pin, lanePin: pin, contextTarget, view, anyScope: true });
+  const tools = useWorkToolsPane({ active: true, activeSession: session, laneId, runtimePin: pin, lanePin: pin, contextTarget, view, scopeKey: null });
   const openChat = useLatestCallback((created: AgentChatSession) => navigate(upstreamChatRoute(target, created.id)));
 
   return (
@@ -123,17 +123,7 @@ function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; hom
       <div className="ade-work-surface up-chat-main">
         {pin ? (
           <UpstreamChatLinks chat={target} pin={pin}>
-          <WorkToolsFrame
-            active
-            tools={tools}
-            view={view}
-            activeSession={session}
-            laneId={laneId}
-            runtimePin={pin}
-            lanes={lanes}
-            contextTarget={contextTarget}
-            contextDisabledReason={null}
-          >
+          <WorkToolsFrame tools={tools} lanes={lanes} contextDisabledReason={null}>
             <RemoteMachineUpdateGate binding={pin}>
               <AgentChatPane
                 key={sessionId}
@@ -158,7 +148,7 @@ function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; hom
             </RemoteMachineUpdateGate>
           </WorkToolsFrame>
           </UpstreamChatLinks>
-        ) : <ChatOnItsWay key={sessionId} repo={repo} number={number} task={home?.tasks.find((task) => task.laneId === laneId) ?? null} />}
+        ) : <ChatOnItsWay key={sessionId} target={target} task={home?.tasks.find((task) => task.laneId === laneId) ?? null} />}
       </div>
     </div>
   );
@@ -194,13 +184,13 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
   useEffect(() => {
     if (chatItemId) void acknowledgeActivityItem(chatItemId, "seen").catch(() => undefined);
   }, [chatItemId]);
-  const issues = useMemo(() => new Set((home?.issues ?? []).map((issue) => `${issue.repo}#${issue.number}`)), [home]);
+  const issues = useMemo(() => new Set((home?.issues ?? []).map(upstreamIssueKey)), [home]);
   const card = (view: UpstreamTaskView) => (
     <UpstreamTaskCard
       key={view.task.laneId}
       view={view}
       project={projects.get(view.task.repo) ?? null}
-      issueOpen={issues.has(`${view.task.repo}#${view.task.number}`)}
+      issueOpen={issues.has(upstreamIssueKey(view.task))}
       current={view.task.laneId === laneId}
       // From one chat to the next, Back still leaves the chats.
       onOpen={() => navigate(upstreamTaskRoute(view), { replace: true })}
@@ -224,7 +214,7 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
 });
 
 /** No list names the chat yet. After a while, or at once when the chat was deleted, it says so, with the ways that still work. */
-function ChatOnItsWay({ repo, number, task }: { repo: string; number: number; task: CloudUpstreamTask | null }) {
+function ChatOnItsWay({ target, task }: { target: UpstreamChatRef; task: CloudUpstreamTask | null }) {
   const navigate = useNavigate();
   const [late, setLate] = useState(false);
   // A hidden page reads no computers, so its time does not count.
@@ -235,6 +225,11 @@ function ChatOnItsWay({ repo, number, task }: { repo: string; number: number; ta
     const timer = window.setTimeout(() => setLate(true), CHAT_WAIT_MS);
     return () => window.clearTimeout(timer);
   }, [visible]);
+  // After a restart no list has a launch that failed or still runs: whoever made it is asked, so its card and Retry come back.
+  const { laneId, repo } = target;
+  useEffect(() => {
+    if (visible) hydrateChatLaunchFromHost(laneId, upstreamBinding(repo));
+  }, [laneId, late, repo, visible]);
   const pull = task?.gone ? task.pull : null;
   if (pull) {
     return (
@@ -248,7 +243,7 @@ function ChatOnItsWay({ repo, number, task }: { repo: string; number: number; ta
   return (
     <div className="up-chat-wait" role="alert">
       <p><b>Can't find this chat</b>{BRAND.NAME} has no computer and no saved copy for it. It opens here when one answers.</p>
-      <button type="button" className="kit-btn" onClick={() => navigate(upstreamIssueRoute({ repo, number }))}>See the issue</button>
+      <button type="button" className="kit-btn" onClick={() => navigate(upstreamIssueRoute(target))}>See the issue</button>
     </div>
   );
 }

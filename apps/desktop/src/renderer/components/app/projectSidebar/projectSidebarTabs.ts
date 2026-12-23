@@ -11,6 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import type { KeybindingsSnapshot } from "../../../../shared/types";
+import { UPSTREAM_ROUTE } from "../../../../shared/upstreamRoutes";
 import { getEffectiveBinding } from "../../../lib/keybindings";
 import { isMac } from "../../../lib/platform";
 import { isWebClientMode, WEB_CLIENT_TAB_PATHS } from "../../../lib/webClientMode";
@@ -42,7 +43,7 @@ export const PROJECT_SIDEBAR_FOOTER_TABS: ProjectSidebarTab[] = [
   // DAEX Scouts: drawn as the person's own scouts (`BotsCluster`), not this icon.
   { to: "/bots", label: BRAND.BOTS_TAB_LABEL, icon: Robot },
   // Shown only to an account DAEX Upstream reaches (`useUpstreamReaches`).
-  { to: "/upstream", label: BRAND.UPSTREAM_TAB_LABEL, icon: GitFork },
+  { to: UPSTREAM_ROUTE, label: BRAND.UPSTREAM_TAB_LABEL, icon: GitFork },
 ];
 
 export const PROJECT_SIDEBAR_TOGGLE_KEYBINDING = { id: "shell.sidebar.toggle", fallback: "Mod+B" };

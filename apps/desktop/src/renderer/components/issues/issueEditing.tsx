@@ -4,6 +4,7 @@ import { isMacRuntimeTarget } from "../../lib/platform";
 import { showToast } from "../app/toast/toastStore";
 import { cn } from "../ui/cn";
 import { IssueMarkdown } from "./issueMarkdown";
+import { IssueTitleText } from "./issueViewerParts";
 import { isImeComposing } from "../../lib/imeComposition";
 
 /**
@@ -108,7 +109,7 @@ export function EditableIssueTitle({
       title={onSave ? "Click to edit the title" : readOnlyReason ?? undefined}
       onClick={onSave ? () => setDraft(value) : undefined}
     >
-      {value}
+      <IssueTitleText>{value}</IssueTitleText>
       {suffix}
     </h2>
   );

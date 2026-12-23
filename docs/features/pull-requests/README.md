@@ -369,7 +369,7 @@ with full merge controls, a "From chat … · lane" line and **Go to chat** (or
   says "Looking for pull request #123…" while nothing can be placed, never a
   bare "Select a pull request".
 - Only the chat or CLI session whose PR tool the active Work page serves can host a visiting
-  PR (`registerVisitingPrHost` in `TerminalsPage`). The Focus grid and the board
+  PR (`registerVisitingPrHost` in `useWorkToolsPane`, `WorkToolsPane.tsx`). The Focus grid and the board
   show no tools pane, so they host none. A chat on another page
   (Browser, personal chats, a side chat) keeps the old route: the lane's most
   recent chat with the PR.

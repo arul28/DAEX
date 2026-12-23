@@ -119,7 +119,7 @@ import {
   useForeignSettledPagingState,
   useRetainedCrossMachineSlices,
 } from "../../state/crossMachineLanes";
-import { useSlicesWithoutUpstream } from "../../state/upstreamLanes";
+import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
 import { cachedGitRemoteIdentity, originUrlForBinding } from "../lanes/laneMachines";
 import { useWorkMachineRouter } from "./useWorkMachineRouter";
 import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
@@ -938,7 +938,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const refreshLanes = useAppStore((s) => s.refreshLanes);
   const workViewByProject = useAppStore((s) => s.workViewByProject);
   const setWorkViewState = useAppStore((s) => s.setWorkViewState);
-  const rawCrossMachineSlices = useSlicesWithoutUpstream(useRetainedCrossMachineSlices());
+  const rawCrossMachineSlices = useRetainedCrossMachineSlices();
   // Another machine's rows, with a settle, snooze or wake pressed a moment ago
   // painted on (`sessionLifecycleOptimism`); retired against the raw slices.
   const retainedCrossMachineSlices = useLifecycleDecoratedSlices(rawCrossMachineSlices);
@@ -954,7 +954,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
-  const chatLaunchRowSources = useChatLaunchRowSources();
+  const chatLaunchRowSources = useLaunchesWithoutUpstream(useChatLaunchRowSources());
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);
   useEffect(() => {

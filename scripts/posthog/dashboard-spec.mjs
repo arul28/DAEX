@@ -2019,7 +2019,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "instant-zero-github-project-outcomes",
           "Instant zero-GitHub hosted projects and auto-open chat",
-          "Daily instant hosted project creations (completed vs failed) alongside auto-open cloud chat outcomes (opened, deferred_hidden, timed_out, connect_failed).",
+          "Daily instant hosted project creations (completed vs failed) alongside auto-open cloud chat outcomes (opened, timed_out).",
           trends({
             series: [
               eventNode(EVENTS.FEATURE_USED, "Instant project created", {

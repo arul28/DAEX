@@ -118,7 +118,7 @@ import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
-import { useMachinesWithoutUpstream } from "./upstreamLanes";
+import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
 import { claimSessionsLiveFirst, machineIsCloudResting, rowShowsConnected } from "./cloudRestingRows";
 import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { useStableBinding } from "./laneMachineRouting";
@@ -954,9 +954,9 @@ function useRetainedScopeInputs(enabled: boolean): {
  */
 export function useRetainedCrossMachineSlices(): readonly CrossMachineMachineLanes[] {
   const { projectStateKey, projectBinding } = useRetainedScopeInputs(true);
-  return useRootAppStore((state) => (
+  return useSlicesWithoutUpstream(useRootAppStore((state) => (
     reconcileRetainedSlot(state, projectStateKey, resolveRepoKeyForScope(projectStateKey, projectBinding)).slices
-  ));
+  )));
 }
 
 function machineEntryForBindingKey(
@@ -4808,11 +4808,11 @@ function frontScopeHolder(): (typeof scopeHolders)[number] | null {
 export function startCrossMachineLaneSync(ownScope: CrossMachineLaneScope, options: { front?: boolean } = {}): () => void {
   const holder = { scope: ownScope, front: options.front === true };
   scopeHolders = [...scopeHolders, holder];
-  joinScope(frontScopeHolder()?.scope ?? ownScope, true);
+  joinScope(frontScopeHolder()?.scope ?? ownScope);
   return () => {
     if (!scopeHolders.includes(holder)) return;
     scopeHolders = scopeHolders.filter((entry) => entry !== holder);
-    runtime.refCount = Math.max(0, runtime.refCount - 1);
+    runtime.refCount = scopeHolders.length;
     if (runtime.refCount === 0) {
       detach();
       return;
@@ -4821,13 +4821,13 @@ export function startCrossMachineLaneSync(ownScope: CrossMachineLaneScope, optio
     // After this commit: an effect that only restarts, or the tab that comes in front, starts its own first.
     queueMicrotask(() => {
       const next = frontScopeHolder() ?? scopeHolders.at(-1);
-      if (next && !sameScope(runtime.scope, next.scope)) joinScope(next.scope, false);
+      if (next && !sameScope(runtime.scope, next.scope)) joinScope(next.scope);
     });
   };
 }
 
-/** Points the shared runtime at a scope: for a new consumer (`starting`), or for those that stay. */
-function joinScope(scope: CrossMachineLaneScope, starting: boolean): void {
+/** Points the shared runtime at a scope, for everyone in `scopeHolders`. */
+function joinScope(scope: CrossMachineLaneScope): void {
   const scopeChanged = !sameScope(runtime.scope, scope);
   if (scopeChanged) {
     const preserveExistingIntent = runtime.scope.scopeKey === scope.scopeKey;
@@ -4858,8 +4858,8 @@ function joinScope(scope: CrossMachineLaneScope, starting: boolean): void {
     takeSavedSeedPending();
   }
   runtime.scope = scope;
-  if (starting) runtime.refCount += 1;
-  const first = starting && runtime.refCount === 1;
+  const first = runtime.refCount === 0;
+  runtime.refCount = scopeHolders.length;
   if (first) attach();
   else if (scopeChanged) retargetTabFeed();
   // The saved copy came back while the union was detached on this same scope.

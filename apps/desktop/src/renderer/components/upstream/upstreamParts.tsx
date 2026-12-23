@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { CaretLeft, GitMerge, GitPullRequest } from "@phosphor-icons/react";
+import { CaretLeft } from "@phosphor-icons/react";
 import type { CloudUpstreamProject, CloudUpstreamTaken } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { SceneFrost } from "../../scene/SceneFrost";
@@ -45,23 +45,11 @@ export function UpstreamBack({ to }: { to: string }) {
   );
 }
 
-/** GitHub draws `code` in a title as code; so does DAEX. */
-export function UpstreamTitle({ children }: { children: string }) {
-  const parts = children.split(/`([^`]+)`/g);
-  if (parts.length === 1) return <>{children}</>;
-  return <>{parts.map((part, index) => (index % 2 ? <code key={index} className="up-code">{part}</code> : part))}</>;
-}
-
 /** Why an issue can't be started, in one short line. */
 export function upstreamTakenText(taken: CloudUpstreamTaken): string {
   if (taken.by === "pull") return `Pull request #${taken.number} is open for it`;
   if (taken.by === "person") return `${taken.login} is working on it`;
   return `Someone on ${BRAND.UPSTREAM_TAB_LABEL} started it`;
-}
-
-export function UpstreamPullIcon({ state, size = 14 }: { state: "open" | "draft" | "merged" | "closed"; size?: number }) {
-  const Glyph = state === "merged" ? GitMerge : GitPullRequest;
-  return <Glyph size={size} weight="bold" color={`var(--pr-${state})`} aria-hidden className="shrink-0" />;
 }
 
 /** The page has nothing to draw yet: why, and what to do about it. */

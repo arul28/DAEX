@@ -13,7 +13,8 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { SessionLaunchModelControls } from "../shared/SessionLaunchModelControls";
 import { Button } from "../ui/Button";
 import { Dialog } from "../ui/dialog";
-import { Banner } from "../ui/notice";
+import { Banner, type BannerModel } from "../ui/notice";
+import { upstreamIssueKey } from "../../../shared/upstreamRoutes";
 import { launchUpstreamTask } from "./launchUpstreamTask";
 import { defaultUpstreamMessage, editedUpstreamMessages } from "./upstreamMessages";
 import { upstreamTakenText } from "./upstreamParts";
@@ -30,7 +31,7 @@ export const UpstreamIssue = memo(function UpstreamIssue({ repo, number, started
   const detail = state.data;
   const issue = useMemo(() => (detail ? issueOf(detail) : null), [detail]);
   const comments = useMemo<GitHubIssueComment[]>(() => (detail?.comments ?? []).map((comment) => ({ ...comment, url: null, createdAt: iso(comment.createdAt) })), [detail]);
-  const name = `${repo}#${number}`;
+  const name = upstreamIssueKey({ repo, number });
   const url = issue?.url ?? `https://github.com/${repo}/issues/${number}`;
   const failed = state.status === "failed" ? state : null;
   const gone = failed?.code === "not_found" || failed?.code === "issue_closed";
@@ -122,7 +123,7 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
   const setup = useUpstreamLaunchSetup();
   const { repo, taken } = detail.issue;
   const cloud = useAdeCloudDraft({ enabled: true, originUrl: `https://github.com/${repo}` });
-  const name = `${repo}#${issue.number}`;
+  const name = upstreamIssueKey(detail.issue);
   const [message, setMessage] = useState<string | null>(() => editedUpstreamMessages.get(name) ?? null);
   const edit = (next: string | null) => {
     if (next == null) editedUpstreamMessages.delete(name);
@@ -134,9 +135,13 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
   const [error, setError] = useState<string | null>(null);
   const standard = defaultUpstreamMessage(detail.issue);
   const text = message ?? standard;
-  const notice = adeCloudAccountBlock(cloud.account, { newLane: true, personMessage: true, sizeId: cloud.tierId, os: cloud.os });
+  const notice = taken ? null : adeCloudAccountBlock(cloud.account, { newLane: true, personMessage: true, sizeId: cloud.tierId, os: cloud.os });
   // What stops the launch, in the person's words. The account's own reasons show in the tray.
   const blocked = taken ? `${upstreamTakenText(taken)}.` : cloud.doBlock ?? null;
+  const problem: BannerModel | null = error ? { id: "upstream-launch", tone: "error", title: `Couldn't start ${name}`, detail: error }
+    : blocked ? { id: "upstream-blocked", tone: "warning", title: blocked }
+    : setup.modelsFailed ? { id: "upstream-models", tone: "error", title: "Couldn't load the models", actions: [{ label: "Try again", onClick: setup.modelsFailed }] }
+    : null;
   const ready = Boolean(setup.config.modelId && text.trim() && !blocked && !notice);
 
   const here = useRef(false);
@@ -170,12 +175,13 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
     }
   };
 
-  const problem = error ?? blocked;
   return (
     <div className="ade-issue-frame-dock up-dock">
-      {notice ? <AdeCloudTray notice={notice} entry="home_composer" onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} /> : null}
-      {problem ? <p role="alert">{problem}</p> : setup.modelsFailed ? (
-        <p role="alert">Couldn't load the models. <button type="button" className="up-link" onClick={setup.modelsFailed}>Try again</button></p>
+      {notice || problem ? (
+        <div className="up-dock-notices">
+          {notice ? <AdeCloudTray notice={notice} entry="home_composer" onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} /> : null}
+          {problem ? <Banner model={problem} /> : null}
+        </div>
       ) : null}
       <SessionLaunchModelControls
         config={setup.config}

@@ -89,12 +89,11 @@ export async function resolvePendingTesters(env: CloudEnv, list: TesterList, now
 /** Every list's waiting emails (the owner check, about hourly). */
 export async function resolvePendingPhoneBeta(env: CloudEnv, now: number): Promise<void> {
   await resolvePendingTesters(env, PHONE_TESTERS, now);
-  await resolvePendingTesters(env, MAC_TESTERS, now).catch((error: unknown) => {
-    reportCloudFailure("cloud.mac_tester_pending_failed", { message: error instanceof Error ? error.message : "unknown" });
-  });
-  await resolvePendingTesters(env, UPSTREAM_TESTERS, now).catch((error: unknown) => {
-    reportCloudFailure("cloud.upstream_tester_pending_failed", { message: error instanceof Error ? error.message : "unknown" });
-  });
+  for (const list of [MAC_TESTERS, UPSTREAM_TESTERS]) {
+    await resolvePendingTesters(env, list, now).catch((error: unknown) => {
+      reportCloudFailure(`cloud.${list.event}_pending_failed`, { message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
 }
 
 /**

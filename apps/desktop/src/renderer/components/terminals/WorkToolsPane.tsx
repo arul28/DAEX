@@ -100,7 +100,7 @@ export function useWorkToolsPane({
   lanePin: workToolsLanePin,
   contextTarget,
   view: work,
-  anyScope = false,
+  scopeKey,
   paneShown = true,
   focusGrid = null,
 }: {
@@ -115,18 +115,18 @@ export function useWorkToolsPane({
   contextTarget: WorkSidebarContextTarget | null;
   view: WorkToolsPaneView;
   /**
-   * The page is not a project tab: a request names the project tab behind it,
-   * and still means the chat in front.
+   * The project tab whose requests this pane answers. Null on a page that is
+   * no project tab: a request there names the tab behind it, and still means
+   * the chat in front.
    */
-  anyScope?: boolean;
-  /** False in a view of the page that draws no tools pane (the Focus grid, the board). */
+  scopeKey: string | null;
+  /** False on the board, which draws no tools pane. The Focus grid says so itself (`focusGrid`). */
   paneShown?: boolean;
   /** The page shows the Focus grid: its chat in front, and how to open that chat in the normal view. */
   focusGrid?: { activeId: string | null; openChat: (sessionId: string) => void } | null;
 }) {
   const projectBinding = useAppStore((state) => state.projectBinding);
   const projectRoot = useAppStore(selectActiveProjectRoot);
-  const surfaceScopeKey = anyScope ? null : projectBinding?.key?.trim() || projectRoot?.trim() || null;
   const workContentPaneRef = useRef<HTMLDivElement | null>(null);
   const browserCheckoutRoot = useMemo(
     () => effectiveRuntimeBinding(activeWorkSessionRuntimePin, projectBinding)?.rootPath ?? projectRoot,
@@ -293,7 +293,7 @@ export function useWorkToolsPane({
     if (!workContentActive) return undefined;
     const matchesToolRequest = (req: { projectScopeKey?: string | null }) => {
       const target = req.projectScopeKey?.trim() || null;
-      return !target || !surfaceScopeKey || target === surfaceScopeKey;
+      return !target || !scopeKey || target === scopeKey;
     };
     const pending = takePendingWorkToolRequest(matchesToolRequest);
     if (pending) setWorkSidebarTool(pending.tool);
@@ -304,7 +304,7 @@ export function useWorkToolsPane({
       if (request.tool && request.tool === toolAfterGridRef.current?.tool) return;
       setWorkSidebarTool(request.tool);
     });
-  }, [setWorkSidebarTool, surfaceScopeKey, workContentActive]);
+  }, [setWorkSidebarTool, scopeKey, workContentActive]);
 
   // A filename clicked in a chat opens in the tools-pane Files panel, which
   // means the panel has to exist first. The request itself is held in the
@@ -314,10 +314,10 @@ export function useWorkToolsPane({
     if (!workContentActive) return undefined;
     return subscribeFilesOpenInTools((request) => {
       const target = request.projectScopeKey?.trim() || null;
-      if (target && surfaceScopeKey && target !== surfaceScopeKey) return;
+      if (target && scopeKey && target !== scopeKey) return;
       showToolForClick("files");
     });
-  }, [showToolForClick, surfaceScopeKey, workContentActive]);
+  }, [showToolForClick, scopeKey, workContentActive]);
 
   // Open the Git tools pane once Work is showing the matching lane and machine
   // for a pending `open_diff` request (including retained voice calls returning
@@ -327,7 +327,7 @@ export function useWorkToolsPane({
     const matchesActive = (req: { laneId: string | null; pin: OpenProjectBinding | null; projectScopeKey?: string | null }) => {
       if (req.laneId && req.laneId !== activeLaneId) return false;
       const targetScope = req.projectScopeKey?.trim() || null;
-      if (!req.pin && targetScope && surfaceScopeKey && targetScope !== surfaceScopeKey) return false;
+      if (!req.pin && targetScope && scopeKey && targetScope !== scopeKey) return false;
       const reqKey = projectStateKeyForBinding(
         effectiveRuntimeBinding(req.pin, projectBinding),
         projectRoot,
@@ -352,7 +352,7 @@ export function useWorkToolsPane({
     projectBinding,
     projectRoot,
     setWorkSidebarTool,
-    surfaceScopeKey,
+    scopeKey,
     workContentActive,
     workToolsLanePin,
   ]);
@@ -401,9 +401,9 @@ export function useWorkToolsPane({
       setWorkSidebarTool("terminal");
     }
   });
-  const closeWorkSidebar = useCallback(() => {
+  const closeWorkSidebar = useLatestCallback(() => {
     work.setWorkSidebarOpen(false);
-  }, [work]);
+  });
 
   /**
    * Teardown for a splitter drag that is currently in flight.
@@ -420,7 +420,7 @@ export function useWorkToolsPane({
     workSidebarDragEndRef.current?.();
     workSidebarDragEndRef.current = null;
   }, []);
-  const handleWorkSidebarResizeMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+  const handleWorkSidebarResizeMouseDown = useLatestCallback((event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
     const container = event.currentTarget.parentElement;
     if (!container) return;
@@ -505,7 +505,7 @@ export function useWorkToolsPane({
     document.addEventListener("pointercancel", onPointerCancel);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", onBlur);
-  }, [work, workSidebarTool]);
+  });
 
   /**
    * The same drag, from the keyboard.
@@ -514,17 +514,24 @@ export function useWorkToolsPane({
    * focusable and it has to move. Without this the pane's width was reachable
    * only by mouse, which is the one input a resize handle must not require.
    */
-  const handleWorkSidebarResizeKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+  const handleWorkSidebarResizeKeyDown = useLatestCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     const containerWidth = event.currentTarget.parentElement?.getBoundingClientRect().width ?? null;
     const next = nextWorkSidebarWidthPctForKey(event.key, work.workSidebarWidthPct, containerWidth);
     if (next == null) return;
     event.preventDefault();
     if (next === work.workSidebarWidthPct) return;
     work.setWorkSidebarWidthPct(next);
-  }, [work]);
+  });
 
   // One object while nothing in it changed: the page keeps its element, and the chat in it does not draw again.
+  const widthPct = work.workSidebarWidthPct;
   return useMemo(() => ({
+    active: workContentActive,
+    activeSession: activeWorkSession,
+    laneId: activeLaneId,
+    runtimePin: activeWorkSessionRuntimePin,
+    contextTarget,
+    widthPct,
     workSidebarTool,
     workSidebarOpenTools,
     setWorkSidebarTool,
@@ -546,6 +553,12 @@ export function useWorkToolsPane({
     handleWorkSidebarResizeMouseDown,
     handleWorkSidebarResizeKeyDown,
   }), [
+    workContentActive,
+    activeWorkSession,
+    activeLaneId,
+    activeWorkSessionRuntimePin,
+    contextTarget,
+    widthPct,
     workSidebarTool,
     workSidebarOpenTools,
     setWorkSidebarTool,
@@ -577,27 +590,15 @@ export function useWorkToolsPane({
  * two `offline` values that disagreed. Both read `useNativeToolFeeds()`.
  */
 export function WorkToolsFrame({
-  active: workContentActive,
   tools,
-  view: work,
-  activeSession: activeWorkSession,
-  laneId: activeLaneId,
-  runtimePin: activeWorkSessionRuntimePin,
-  lanes: sortedLanes,
-  contextTarget,
+  lanes,
   contextDisabledReason,
   showOwner = false,
   overlay,
   children,
 }: {
-  active: boolean;
   tools: ReturnType<typeof useWorkToolsPane>;
-  view: WorkToolsPaneView;
-  activeSession: TerminalSessionSummary | null;
-  laneId: string | null;
-  runtimePin: OpenProjectBinding | null;
   lanes: LaneSummary[];
-  contextTarget: WorkSidebarContextTarget | null;
   contextDisabledReason: string | null;
   showOwner?: boolean;
   /** Over the chat and the pane (a lane being deleted). */
@@ -605,6 +606,12 @@ export function WorkToolsFrame({
   children: ReactNode;
 }) {
   const {
+    active,
+    activeSession,
+    laneId,
+    runtimePin,
+    contextTarget,
+    widthPct,
     workSidebarTool,
     workSidebarOpenTools,
     setWorkSidebarTool,
@@ -623,7 +630,7 @@ export function WorkToolsFrame({
     handleWorkSidebarResizeKeyDown,
   } = tools;
   return (
-    <NativeToolFeedsProvider active={workContentActive} runtimePin={activeWorkSessionRuntimePin} laneId={activeLaneId}>
+    <NativeToolFeedsProvider active={active} runtimePin={runtimePin} laneId={laneId}>
       <div
         className="relative flex h-full min-h-0 min-w-0 overflow-hidden"
         data-work-tools-maximized={workToolsMaximized ? "true" : undefined}
@@ -636,7 +643,7 @@ export function WorkToolsFrame({
             // under a maximised tools pane and come straight back.
             workToolsMaximized && "hidden",
           )}
-          style={{ flexGrow: 100 - work.workSidebarWidthPct }}
+          style={{ flexGrow: 100 - widthPct }}
         >
           {children}
           {/*
@@ -646,18 +653,18 @@ export function WorkToolsFrame({
             anything may show.
           */}
           <WorkLiveCornerCard
-            active={workContentActive}
-            laneId={activeLaneId}
+            active={active}
+            laneId={laneId}
             activeTool={workSidebarVisible ? workSidebarTool : null}
             closedTools={closedWorkTools}
             onToolEnded={noteWorkToolEnded}
             // The chat you are reading. The card only shows sessions owned by
             // it; a CLI session is not a chat, so its tools are held back too.
-            chatSessionId={activeWorkSession && isChatToolType(activeWorkSession.toolType)
-              ? activeWorkSession.id
+            chatSessionId={activeSession && isChatToolType(activeSession.toolType)
+              ? activeSession.id
               : null}
-            sessionLaneId={activeWorkSession?.laneId || null}
-            runtimePin={activeWorkSessionRuntimePin}
+            sessionLaneId={activeSession?.laneId || null}
+            runtimePin={runtimePin}
             onPick={setWorkSidebarTool}
           />
           {/*
@@ -675,10 +682,10 @@ export function WorkToolsFrame({
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize tools pane"
-            aria-valuenow={Math.round(work.workSidebarWidthPct)}
+            aria-valuenow={Math.round(widthPct)}
             aria-valuemin={MIN_WORK_SIDEBAR_WIDTH_PCT}
             aria-valuemax={MAX_WORK_SIDEBAR_WIDTH_PCT}
-            aria-valuetext={`Tools pane ${Math.round(work.workSidebarWidthPct)}% of the window`}
+            aria-valuetext={`Tools pane ${Math.round(widthPct)}% of the window`}
             tabIndex={0}
             onMouseDown={handleWorkSidebarResizeMouseDown}
             onKeyDown={handleWorkSidebarResizeKeyDown}
@@ -702,15 +709,15 @@ export function WorkToolsFrame({
               // the case where the ceiling would otherwise clip its close button.
               style={{ maxWidth: workToolsMaximized ? "100%" : "max(55%, 280px)" }}
               initial={{ flexGrow: 0 }}
-              animate={{ flexGrow: workToolsMaximized ? 100 : work.workSidebarWidthPct }}
+              animate={{ flexGrow: workToolsMaximized ? 100 : widthPct }}
               exit={{ flexGrow: 0 }}
               transition={paneTransition}
             >
               <WorkSidebar
-                active={workContentActive}
-                laneId={activeLaneId}
-                lanes={sortedLanes}
-                activeSession={activeWorkSession}
+                active={active}
+                laneId={laneId}
+                lanes={lanes}
+                activeSession={activeSession}
                 tool={workSidebarTool}
                 openTools={workSidebarOpenTools}
                 onToolChange={setWorkSidebarTool}
@@ -718,7 +725,7 @@ export function WorkToolsFrame({
                 onClose={closeWorkSidebar}
                 contextTarget={contextTarget}
                 contextDisabledReason={contextDisabledReason}
-                runtimePin={activeWorkSessionRuntimePin}
+                runtimePin={runtimePin}
                 maximized={workToolsMaximized}
                 onMaximizedChange={setWorkToolsMaximized}
                 showOwner={showOwner}

@@ -1,23 +1,23 @@
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useNavigate } from "react-router-dom";
-import { CircleNotch, MagnifyingGlass, Shuffle } from "@phosphor-icons/react";
+import { CircleNotch, Shuffle } from "@phosphor-icons/react";
 import type { CloudUpstreamHome, CloudUpstreamIssue } from "../../../../../account-directory/src/cloud/contract";
 import { GitHubIssueRowContent } from "../issues/GitHubIssueRow";
-import { ANY_ISSUE, IssueFilterSelect } from "../issues/IssueFilterSelect";
+import { ANY_ISSUE, IssueFilterSelect, IssueSearchField } from "../issues/IssueFilterSelect";
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
+import { IssueTitleText } from "../issues/issueViewerParts";
 import { UpstreamIssue } from "./UpstreamIssue";
-import { UpstreamBack, UpstreamCard, UpstreamTitle, upstreamTakenText } from "./upstreamParts";
-import { UPSTREAM_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamIssueRoute, type UpstreamIssueRef } from "../../../shared/upstreamRoutes";
+import { UpstreamBack, UpstreamCard, upstreamTakenText } from "./upstreamParts";
+import { UPSTREAM_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamIssueKey, upstreamIssueRoute, type UpstreamIssueRef } from "../../../shared/upstreamRoutes";
 import { randomUpstreamIssue, startableUpstreamIssues } from "./upstreamTaskState";
 
 const NO_FILTER = { project: ANY_ISSUE, label: ANY_ISSUE, assignee: ANY_ISSUE, milestone: ANY_ISSUE };
 type Filter = typeof NO_FILTER;
 
-const same = (a: UpstreamIssueRef | null, b: UpstreamIssueRef) => a?.repo === b.repo && a.number === b.number;
-const keyOf = (issue: UpstreamIssueRef) => `${issue.repo}#${issue.number}`;
+const same = (a: UpstreamIssueRef | null, b: UpstreamIssueRef) => a != null && upstreamIssueKey(a) === upstreamIssueKey(b);
 /** A row before it was measured: a title of one line. */
 const ROW_HEIGHT = 50;
 
@@ -67,16 +67,7 @@ export function UpstreamBrowse({ home, target }: { home: CloudUpstreamHome | nul
       <UpstreamCard className="up-browse" label="Open issues">
         <div className="up-browse-list">
           <div className="flex shrink-0 flex-col gap-2 border-b border-[color:var(--kit-rule)] p-3">
-            <label className="flex h-8 items-center gap-2 rounded-md border border-[color:var(--kit-rule)] px-2 text-[12px] focus-within:border-[color:var(--color-accent)]">
-              <MagnifyingGlass size={13} className="shrink-0 text-[color:var(--kit-text-3)]" />
-              <input
-                className="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-[color:var(--kit-text-3)]"
-                placeholder="Filter issues…"
-                aria-label="Filter issues"
-                value={words}
-                onChange={(event) => setWords(event.target.value)}
-              />
-            </label>
+            <IssueSearchField value={words} onChange={setWords} />
             <div className="flex flex-wrap items-center gap-1.5">
               {select("project", "Project")}
               {select("label", "Label")}
@@ -94,7 +85,7 @@ export function UpstreamBrowse({ home, target }: { home: CloudUpstreamHome | nul
           )}
         </div>
         <div className="up-browse-issue">
-          {shown ? <UpstreamIssue key={keyOf(shown)} repo={shown.repo} number={shown.number} started={started} onViewAll={viewAll} /> : null}
+          {shown ? <UpstreamIssue key={upstreamIssueKey(shown)} repo={shown.repo} number={shown.number} started={started} onViewAll={viewAll} /> : null}
         </div>
       </UpstreamCard>
     </div>
@@ -150,7 +141,7 @@ function IssueList({ issues, startable, names, shown, draw, onOpen }: {
     count: issues.length,
     getScrollElement: () => scroller.current,
     estimateSize: () => ROW_HEIGHT,
-    getItemKey: (index) => (issues[index] ? keyOf(issues[index]) : index),
+    getItemKey: (index) => (issues[index] ? upstreamIssueKey(issues[index]) : index),
     initialRect: { width: 0, height: 720 },
     overscan: 8,
     paddingStart: 6,
@@ -200,7 +191,7 @@ const IssueRow = memo(function IssueRow({ issue, project, mine, current, onOpen 
     >
       <GitHubIssueRowContent
         icon={<GitHubIssueStateIcon state="open" />}
-        title={<UpstreamTitle>{issue.title}</UpstreamTitle>}
+        title={<IssueTitleText>{issue.title}</IssueTitleText>}
         number={issue.number}
         project={project}
         when={new Date(issue.createdAt).toISOString()}

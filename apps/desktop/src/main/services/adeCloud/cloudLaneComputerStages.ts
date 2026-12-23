@@ -9,8 +9,13 @@ import {
   cloudLaunchOnSignIn,
   cloudLaunchRefusalOf,
   cloudServerLaunchRequestOf,
+  CREATE_IN_PROGRESS_POLL_MS,
+  CREATE_IN_PROGRESS_WAIT_MS,
   isCloudLaunchCloned,
   isCloudLaunchStartRetryable,
+  SERVER_LAUNCH_BIND_WAIT_MS,
+  SERVER_LAUNCH_POLL_MS,
+  SERVER_LAUNCH_SLOW_POLL_MS,
   showCloudLaunchRecord,
   takeCloudLaunchSize,
 } from "../../../shared/cloudLaunchCard";
@@ -43,14 +48,9 @@ import {
 } from "./cloudLaunchDesktopApproval";
 import type { CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
-  CREATE_IN_PROGRESS_POLL_MS,
-  CREATE_IN_PROGRESS_WAIT_MS,
   LaunchCancelled,
   LaunchCancelledOnServer,
   LaunchStepError,
-  SERVER_LAUNCH_POLL_MS,
-  SERVER_LAUNCH_SLOW_POLL_MS,
-  SERVER_LAUNCH_BIND_WAIT_MS,
   githubClone,
   type CloudLaneLaunchDeps,
   type Logger,
@@ -309,12 +309,7 @@ export function createCloudLaneComputerStages(
           const phase = desktopApproval.phaseFor(userCode);
           // This app approves the code itself, or did: no raw /device link and no Approve button for it.
           if (phase && phase !== "browser_fallback") return { detail: desktopApprovalJoinDetail(phase, record.computerName), url: null };
-          return {
-            detail: deps.creator.approveInWindow
-              ? "Confirm this computer joining your account."
-              : `Approve "${record.computerName}" joining your account: open ${url} on your phone or in a browser signed in to ${BRAND.NAME}.`,
-            url,
-          };
+          return deps.creator.approveInWindow ? { detail: "Confirm this computer joining your account.", url } : null;
         },
       },
       handle.nowIso,

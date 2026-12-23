@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useLayoutEffect, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { adeCloudBinding, type AdeCloudOpenProjectBinding } from "../../../shared/adeCloud/binding";
 import {
@@ -26,9 +26,9 @@ export function upstreamBinding(repo: string): AdeCloudOpenProjectBinding {
 export function useUpstreamStore(repo: string): AppStoreApi {
   const { store, binding } = useMemo(() => {
     const binding = upstreamBinding(repo);
-    return { binding, store: createProjectAppStore({ rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" }, binding) };
+    return { binding, store: createProjectAppStore({ rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" }, binding, { register: false }) };
   }, [repo]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const key = projectStateKeyForBinding(binding);
     if (key) registerProjectSurfaceStore(key, store);
     return () => {

@@ -16,6 +16,11 @@ export type UpstreamIssueRef = { repo: string; number: number };
 /** A chat of a task. The task's lane has the id of its first chat. */
 export type UpstreamChatRef = UpstreamIssueRef & { laneId: string; sessionId: string };
 
+/** An issue's name on GitHub, and its key in every list here. */
+export function upstreamIssueKey({ repo, number }: UpstreamIssueRef): string {
+  return `${repo}#${number}`;
+}
+
 export function isUpstreamRoute(pathname: string): boolean {
   return pathname === UPSTREAM_ROUTE || pathname.startsWith(`${UPSTREAM_ROUTE}/`);
 }

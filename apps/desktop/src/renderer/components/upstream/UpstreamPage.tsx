@@ -112,9 +112,7 @@ function UpstreamPageOfAccount() {
       : null;
   } else if (chat) {
     page = <UpstreamChat target={chat} home={home} onTasksMoved={retry} />;
-  } else if (home || (browsing && state.status !== "failed" && state.status !== "unsupported")) {
-    page = browsing ? <UpstreamBrowse home={home} target={issue} /> : home ? <UpstreamHome home={home} onTasksMoved={retry} /> : null;
-  } else if (state.status === "failed" || state.status === "unsupported") {
+  } else if (!home && (state.status === "failed" || state.status === "unsupported")) {
     page = (
       <UpstreamMessage
         title={`Couldn't load ${BRAND.UPSTREAM_TAB_LABEL}`}
@@ -123,8 +121,10 @@ function UpstreamPageOfAccount() {
         {state.status === "failed" ? state.message : null}
       </UpstreamMessage>
     );
+  } else if (browsing) {
+    page = <UpstreamBrowse home={home} target={issue} />;
   } else {
-    page = loading;
+    page = home ? <UpstreamHome home={home} onTasksMoved={retry} /> : loading;
   }
 
   return (

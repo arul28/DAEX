@@ -84,7 +84,7 @@ export function openTargetBesideUpstreamChat(chat: UpstreamChatRef, target: AppN
 }
 
 /** Keeps the links of the chat inside it on this page. Other pages (Settings) open as always. */
-export function UpstreamChatLinks({ chat, pin, children }: { chat: UpstreamChatRef; pin: OpenProjectBinding | null; children: ReactNode }) {
+export function UpstreamChatLinks({ chat, pin, children }: { chat: UpstreamChatRef; pin: OpenProjectBinding; children: ReactNode }) {
   const router = useContext(RouterNavigationContext);
   const { navigator } = router;
   const stays = useLatestCallback((to: To, state: unknown) =>

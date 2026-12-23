@@ -34,6 +34,7 @@ import { useUpstreamReaches } from "../../../state/cloudAccountStore";
 import { BotsCluster } from "../../bots/BotsCluster";
 import { BotsTabBadge } from "../../bots/BotsTabBadge";
 import { BRAND } from "../../../../shared/brand";
+import { UPSTREAM_ROUTE } from "../../../../shared/upstreamRoutes";
 import { useGithubProjectRemote } from "../../../lib/useGithubProjectRemote";
 
 export { projectSidebarTabForPath };
@@ -114,7 +115,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   const settingsVisible = !isWebClientMode() || WEB_CLIENT_TAB_PATHS.has("/settings");
   const upstreamReaches = useUpstreamReaches(!hidden);
   const footerTabs = useMemo(
-    () => visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).filter((tab) => tab.to !== "/upstream" || upstreamReaches),
+    () => visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).filter((tab) => tab.to !== UPSTREAM_ROUTE || upstreamReaches),
     [upstreamReaches],
   );
   const [footerRef, compactFooter] = useCompactFooter(`${settingsVisible ? "settings" : ""} ${footerTabs.length}`);

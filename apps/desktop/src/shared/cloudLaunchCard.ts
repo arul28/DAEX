@@ -55,6 +55,20 @@ export const COMPUTER_DELETED_SENTENCE = `This lane's ${BRAND.CLOUD_NAME} comput
  */
 export const LEFT_COMPUTER_RETRY_MS = [30_000, 60_000, 2 * 60_000, 3 * 60_000, 4 * 60_000] as const;
 
+/** The DAEX Cloud part of a launch that has no computer yet. An `os` that is not a Mac is the default, and stays out. */
+export function newCloudLaunchState(target: Pick<ChatLaunchCloudState, "sizeId" | "sizeChoice" | "os">, projectOrigin: string): ChatLaunchCloudState {
+  return {
+    sizeId: target.sizeId,
+    ...(target.sizeChoice ? { sizeChoice: target.sizeChoice } : {}),
+    ...(target.os === "mac" ? { os: "mac" as const } : {}),
+    projectOrigin,
+    instanceId: null,
+    machineKey: null,
+    binding: null,
+    handedOff: false,
+  };
+}
+
 /** A start that may still land (no answer, a busy server, a create in flight): the same id is sent again. */
 export const isCloudLaunchStartRetryable = (error: unknown): boolean =>
   error instanceof CloudApiError && (error.status === 0 || error.status === 429 || error.status >= 500 || error.code === "create_in_progress");
@@ -241,12 +255,13 @@ export function cloudServerLaunchRequestOf(
 
 /**
  * What the join row says while the computer waits for an approval, for an app
- * that can approve it itself. `url: null` offers no link and no button.
+ * that can approve it itself. `url: null` offers no link and no button. Null:
+ * the person approves it, in the card's own words.
  */
-export type CloudLaunchApprovalWords = (approval: NonNullable<CloudLaunchRecord["approval"]>) => { detail: string | null; url: string | null };
+type CloudLaunchApprovalWords = (approval: NonNullable<CloudLaunchRecord["approval"]>) => { detail: string | null; url: string | null } | null;
 
 /** What one read of the server's record moved on the card. */
-export type CloudLaunchShown = {
+type CloudLaunchShown = {
   changed: boolean;
   /** Worth writing down: a row settled, or the chat's model moved. A row that started or a sign-in link is not. */
   settled: boolean;

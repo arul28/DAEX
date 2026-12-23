@@ -207,7 +207,7 @@ export function createAcpSessionPool(): AcpSessionPool {
   /** No new lease gets this process, and it ends with its last one. The chats on it go on. */
   const retireEntry = (entry: PoolEntry) => {
     entries.delete(entry.poolKey);
-    entry.poolKey = `${entry.poolKey}:retired:${entry.generation}`;
+    entry.poolKey = `retired:${entry.generation}`;
     entry.idleTtlMs = 0;
     entries.set(entry.poolKey, entry);
   };

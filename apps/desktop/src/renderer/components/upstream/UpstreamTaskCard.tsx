@@ -1,4 +1,4 @@
-import type { CSSProperties, KeyboardEvent, SyntheticEvent } from "react";
+import type { CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 import type { CloudUpstreamProject } from "../../../../../account-directory/src/cloud/contract";
 import { upstreamIssueRoute } from "../../../shared/upstreamRoutes";
@@ -9,11 +9,11 @@ import { WorkCardLines } from "../activity/ActivityCard";
 import { activityRowStatus } from "../activity/activityPresentation";
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
 import { ProviderLogo } from "../shared/ProviderLogos";
-import { PrBadge, WORK_BADGE_CLASS } from "../terminals/LanePrBadge";
+import { PrBadge, WorkBadge } from "../terminals/LanePrBadge";
 import { SessionStatusLabel } from "../terminals/SessionStatusLabel";
 import { cn } from "../ui/cn";
-import { PaneTooltip } from "../ui/PaneTooltip";
-import { UpstreamProjectAvatar, UpstreamTitle } from "./upstreamParts";
+import { IssueTitleText } from "../issues/issueViewerParts";
+import { UpstreamProjectAvatar } from "./upstreamParts";
 import { UPSTREAM_TASK_STATE_TEXT, upstreamTaskChatMoves, upstreamTaskNote, type UpstreamTaskView } from "./upstreamTaskState";
 
 /**
@@ -50,12 +50,10 @@ export function UpstreamTaskCard({ view, project, issueOpen, current, onOpen }: 
           <span className="activity-card-lane inline-flex min-w-0 flex-1 items-center gap-1.5 text-[12px] font-semibold">
             {project ? <UpstreamProjectAvatar project={project} size={16} /> : null}
             <span className="min-w-0 truncate">{project?.name ?? task.repo}</span>
-            <PaneTooltip label={issueOpen ? "Show the issue" : "Show the issue on GitHub"} side="bottom" className="shrink-0">
-              <span role="link" tabIndex={0} className={WORK_BADGE_CLASS} aria-label={`Issue #${task.number}`} onClick={openIssue} onKeyDown={(event) => onEnter(event, openIssue)}>
-                <GitHubIssueStateIcon state={issueOpen || state !== "merged" ? "open" : "closed"} size={11} />
-                <span className="tabular-nums">#{task.number}</span>
-              </span>
-            </PaneTooltip>
+            <WorkBadge role="link" label={`Issue #${task.number}`} tooltip={issueOpen ? "Show the issue" : "Show the issue on GitHub"} onOpen={openIssue}>
+              <GitHubIssueStateIcon state={issueOpen || state !== "merged" ? "open" : "closed"} size={11} />
+              <span className="tabular-nums">#{task.number}</span>
+            </WorkBadge>
           </span>
         }
         status={
@@ -73,16 +71,10 @@ export function UpstreamTaskCard({ view, project, issueOpen, current, onOpen }: 
             ) : null}
           </>
         }
-        title={<span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-[1.35] text-fg"><UpstreamTitle>{task.title}</UpstreamTitle></span>}
+        title={<span className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-[1.35] text-fg"><IssueTitleText>{task.title}</IssueTitleText></span>}
         marks={chat ? <ProviderLogo family={chat.provider || "agent"} size={16} className="shrink-0 opacity-75" /> : null}
         note={upstreamTaskNote(view)}
       />
     </div>
   );
-}
-
-function onEnter(event: KeyboardEvent, open: (event: SyntheticEvent) => void) {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  open(event);
 }

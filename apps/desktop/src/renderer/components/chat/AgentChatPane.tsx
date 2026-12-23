@@ -901,7 +901,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
-import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
+import { useLaneCatalogMachines } from "../../state/upstreamLanes";
 import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -5645,7 +5645,7 @@ function AgentChatPaneContent({
   // unchanged unpinned path.
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot);
   const laneCacheByProject = useAppStore((s) => s.laneCacheByProject);
-  const crossMachineLanesByMachineId = useMachinesWithoutUpstream(useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId));
+  const crossMachineLanesByMachineId = useLaneCatalogMachines();
   /**
    * The machines the union intends to read. `null` while it has not resolved
    * that set yet; once it has, a machine missing from it will never get a lane
