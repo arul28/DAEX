@@ -54,6 +54,7 @@ export type StorageSendHold = {
   }): Promise<T>;
   /** Stop: no waiting message of the chat is sent any more. Answers how many waited. */
   stop(sessionId: string): number;
+  stopAll(): void;
 };
 
 export function createStorageSendHold(options: {
@@ -74,14 +75,41 @@ export function createStorageSendHold(options: {
     options.onHeldChange?.(sessionId, false);
   };
 
+  /** Waits for the messages before this one, but never past its own limit or a Stop. */
+  const waitForTurn = (before: Promise<void>, deadline: number, signal: AbortSignal): Promise<UnsentReason | null> =>
+    new Promise((resolve) => {
+      const finish = (reason: UnsentReason | null): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        resolve(reason);
+      };
+      const onAbort = (): void => finish("stopped");
+      const timer = setTimeout(() => finish("timeout"), Math.max(0, deadline - Date.now()));
+      timer.unref?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+      void before.then(() => finish(null));
+    });
+
   const waitForDrive = async (roots: readonly string[], deadline: number, signal: AbortSignal): Promise<UnsentReason | null> => {
     for (;;) {
       if (signal.aborted) return "stopped";
+      // Also when the drive answers: past the limit the client may have sent it again.
+      if (Date.now() >= deadline) return "timeout";
       const marked = roots.find((root) => unansweringRootOf(root) !== null);
       if (marked === undefined) return null;
       const outcome = await whenStorageAnswers(marked, { timeoutMs: deadline - Date.now(), signal });
       if (outcome === "timeout") return "timeout";
     }
+  };
+
+  const stop = (sessionId: string): number => {
+    const line = lines.get(sessionId);
+    if (!line) return 0;
+    // A message sent after the Stop starts a line of its own.
+    lines.delete(sessionId);
+    endAnnounce(sessionId, line);
+    line.stop.abort();
+    return line.waiting;
   };
 
   return {
@@ -105,8 +133,8 @@ export function createStorageSendHold(options: {
       held.waiting += 1;
       const result = scopes.run(own, async () => {
         try {
-          await before;
-          const reason = await waitForDrive(roots, deadline, held.stop.signal);
+          const reason = await waitForTurn(before, deadline, held.stop.signal)
+            ?? await waitForDrive(roots, deadline, held.stop.signal);
           endAnnounce(sessionId, held);
           return await (reason ? unsent(reason) : send(true));
         } finally {
@@ -117,17 +145,13 @@ export function createStorageSendHold(options: {
         }
       });
       if (id) held.byId.set(id, result);
-      held.tail = result.then(() => undefined, () => undefined);
+      // One that gives up early does not let the next one pass those before it.
+      held.tail = Promise.allSettled([before, result]).then(() => undefined);
       return result;
     },
-    stop(sessionId) {
-      const line = lines.get(sessionId);
-      if (!line) return 0;
-      // A message sent after the Stop starts a line of its own.
-      lines.delete(sessionId);
-      endAnnounce(sessionId, line);
-      line.stop.abort();
-      return line.waiting;
+    stop,
+    stopAll() {
+      for (const sessionId of [...lines.keys()]) stop(sessionId);
     },
   };
 }

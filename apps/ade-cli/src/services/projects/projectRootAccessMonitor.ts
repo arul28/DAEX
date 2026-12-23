@@ -43,9 +43,10 @@ export const PROJECT_ROOT_PROBE_TIMEOUT_MS = 3_000;
 /**
  * The deadline fired this late or later: this process was busy, so the time
  * that passed says nothing about the drive. The listing gets a short extra
- * window in which the process can hear its answer.
+ * window in which the process can hear its answer. Small, because a process
+ * stuck for the whole 3 s fires its deadline only a little late.
  */
-const PROBE_TIMER_LATE_MS = 500;
+const PROBE_TIMER_LATE_MS = 50;
 const PROBE_EXTRA_WINDOW_MS = 1_000;
 /** At most this many windows: a busy process must not keep a hung drive unmarked. */
 const PROBE_EXTRA_WINDOWS = 3;

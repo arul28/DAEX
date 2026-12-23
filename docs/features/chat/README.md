@@ -849,10 +849,16 @@ fails at once (see
 - **A message waits** up to `HELD_SEND_LIMIT_MS` (110 s, under every client's own
   limit) before anything of it is written. Messages of a chat keep their order,
   a retry with the same `clientSendId` joins the first copy, and the chat reads
-  Working (`turnAcceptedAt`). A Stop gives the message back to its client. At
-  the limit the message stays in the chat with one failed turn; Retry sends it.
+  Working (`turnAcceptedAt`). A Stop, an archive or a shutdown gives the message
+  back to its client. At the limit the message stays in the chat with one failed
+  turn; Retry sends it. The limit also ends the wait behind a slow message
+  before it, and a message sent later still waits for that one.
+- **The server waits too** where it reads the drive before the chat does: for an
+  agent's message (`adeRpcServer.ts`) and for the CLI's project lookup
+  (`projects.add` with `requireRegistered`).
 - **Queued messages stay queued**, and scheduled wakes and waits go back to
-  their scheduler until the drive answers.
+  their scheduler until the drive answers. No idle agent is stopped meanwhile.
+- **Stop works at once**, for a running turn and for the queue.
 - **A turn's `done` goes to clients at once.** Its side effects (the parent's
   report, the row's verdict, the fallback chain) and the chat's saved state are
   owed, and run once, in order, when the drive answers. A restart before that

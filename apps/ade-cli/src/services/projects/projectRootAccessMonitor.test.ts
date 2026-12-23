@@ -152,6 +152,15 @@ describe("projectRootAccessMonitor", () => {
       await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_TIMEOUT_MS);
       expect(unansweringRootOf(project)).toBeNull();
 
+      // Stuck from the start of the listing: its deadline is only a little late.
+      answer();
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_INTERVAL_MS);
+      vi.setSystemTime(Date.now() + 200);
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_TIMEOUT_MS - 500);
+      expect(unansweringRootOf(project)).toBeNull();
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+
       // The next listing never answers: marked at its deadline.
       await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_INTERVAL_MS + PROJECT_ROOT_PROBE_TIMEOUT_MS);
       expect(unansweringRootOf(project)).not.toBeNull();

@@ -4,7 +4,7 @@ import {
   mockState,
   tmpRoot,
 } from "./agentChatService.testHarness";
-import { HELD_SEND_LIMIT_MS } from "./chatStorageWait";
+import { createStorageSendHold, HELD_SEND_LIMIT_MS } from "./chatStorageWait";
 import { setUnansweringRoots, StorageNotAnsweringError } from "../state/unansweringRoots";
 import { TURN_ACCEPTED_START_TIMEOUT_MS } from "./agentChatService";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
@@ -222,6 +222,9 @@ describe("a project drive that does not answer", () => {
       if (marked) throw new StorageNotAnsweringError(tmpRoot, tmpRoot);
       return readRow(id);
     });
+    vi.mocked(harness.sessionService.clearLastTurnFailed).mockImplementation(() => {
+      if (marked) throw new StorageNotAnsweringError(tmpRoot, tmpRoot);
+    });
     let marked = false;
     const setDrive = (answers: boolean) => {
       marked = !answers;
@@ -263,20 +266,61 @@ describe("a project drive that does not answer", () => {
       expect(written("status").filter((event) => event.turnStatus === "started")).toEqual([]);
       expect(mockState.openCodePromptCalls).toEqual([]);
 
+      // Kept too when the chat's last turn failed, the usual state after a stall.
       setDrive(false);
+      const later = service.sendMessage({ sessionId, text: "later", clientSendId: "e" });
+      await vi.advanceTimersByTimeAsync(HELD_SEND_LIMIT_MS);
+      await later;
+      expect(texts()).toEqual(["late", "later"]);
+
       const first = service.sendMessage({ sessionId, text: "first", clientSendId: "a" });
       const second = service.sendMessage({ sessionId, text: "second", clientSendId: "b" });
       // A client that gave up on the answer asks again with the same id.
       const again = service.sendMessage({ sessionId, text: "first", clientSendId: "a" });
       await vi.advanceTimersByTimeAsync(40_000);
-      expect(texts()).toEqual(["late"]);
+      expect(texts()).toEqual(["late", "later"]);
       setDrive(true);
       await vi.advanceTimersByTimeAsync(1_000);
       await Promise.all([first, second, again]);
-      expect([...new Set(texts().slice(1))]).toEqual(["first", "second"]);
+      expect([...new Set(texts().slice(2))]).toEqual(["first", "second"]);
       expect(written("user_message").filter((event) => event.clientSendId === "a")).toHaveLength(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("gives up on a message behind a slow one at its own limit, and keeps the order of the next", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      setUnansweringRoots([tmpRoot]);
+      const hold = createStorageSendHold();
+      const sent: string[] = [];
+      const send = (text: string, work?: Promise<void>) => hold.run<string>({
+        sessionId: "s",
+        roots: [tmpRoot],
+        send: async () => {
+          sent.push(text);
+          await work;
+          return "sent";
+        },
+        unsent: async (reason) => reason,
+      });
+      let started!: () => void;
+      const first = send("first", new Promise<void>((resolve) => { started = resolve; }));
+      const second = send("second");
+      setUnansweringRoots([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const third = send("third");
+      await vi.advanceTimersByTimeAsync(HELD_SEND_LIMIT_MS - 60_000);
+      // Its client gives the text back soon: sent later, it would be sent twice.
+      await expect(second).resolves.toBe("timeout");
+      expect(sent).toEqual(["first"]);
+      started();
+      await expect(Promise.all([first, third])).resolves.toEqual(["sent", "sent"]);
+      expect(sent).toEqual(["first", "third"]);
+    } finally {
+      vi.useRealTimers();
+      setUnansweringRoots([]);
     }
   });
 

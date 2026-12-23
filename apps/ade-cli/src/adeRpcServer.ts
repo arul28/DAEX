@@ -5361,7 +5361,8 @@ function withTrustedAgentProvenance(
   // and for how long. Never trust the caller's copy; derive it from the bound
   // session and the target's persisted direct-parent relationship.
   stripHostAuthoredMessageProvenance(existingMetadata);
-  const targetParentSessionId = targetSessionId ? directParentSessionId(runtime, targetSessionId) : null;
+  // Only for an agent: it reads the project's database, and a person's message must reach the chat's own wait for a slow drive.
+  const targetParentSessionId = callerSessionId && targetSessionId ? directParentSessionId(runtime, targetSessionId) : null;
   if (callerSessionId && targetParentSessionId === callerSessionId) {
     existingMetadata.spawnDispatch = {
       parentSessionId: callerSessionId,
@@ -8172,6 +8173,12 @@ async function runTool(args: {
     if (domain === "chat" && agentCaller && USER_ONLY_CHAT_ACTIONS.has(action)) {
       scopeAccessDenied(`chat.${action} is limited to user clients`, `run_ade_action:chat.${action}`);
     }
+    // The checks on an agent's message read the project's database, before the
+    // chat service's own wait for a drive that does not answer. Nothing is sent
+    // yet, so a drive that never answers refuses the call and loses nothing.
+    if ((stampedChatAction || stampedOpeningMessageAction) && asOptionalTrimmedString(session.identity.chatSessionId)) {
+      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
+    }
     // Stripped here, at the source, because the chat scoping below rebuilds
     // its arguments from these raw ones.
     const providedObjectArgs = stampedChatAction
@@ -8210,12 +8217,6 @@ async function runTool(args: {
       if (isRecord(first) && "repairClippedMessages" in first) {
         externalSessionsAccessDenied("run_ade_action:external-sessions.import");
       }
-    }
-    // The checks on an agent's message read the project's database, before the
-    // chat service's own wait for a drive that does not answer. Nothing is sent
-    // yet, so a drive that never answers refuses the call and loses nothing.
-    if (domain === "chat" && THREAD_COMMENT_SEND_ACTIONS.has(action) && asOptionalTrimmedString(session.identity.chatSessionId)) {
-      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
     }
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
