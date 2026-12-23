@@ -90245,30 +90245,23 @@ export function createAgentChatService(args: {
    * A Stop while the agent's events wait for the drive. The agent hears it now
    * and the person gets the answer now. The rest of the Stop runs behind the
    * held events, so the chat shows what the agent did before it stopped, once,
-   * and then one end. Null when nothing is held: the Stop then runs at once.
+   * and then one end. False when nothing is held: the Stop then runs at once.
    */
   const stopBehindHeldEvents = (
-    args: AgentChatInterruptArgs,
+    managed: ManagedChatSession,
+    mode: AgentChatStopMode,
     internalOptions: { requireClaudeProviderInterrupt?: boolean; keepProviderQueue?: boolean },
-  ): AgentChatInterruptResult | null => {
-    const { sessionId } = args;
-    const managed = managedSessions.get(sessionId);
-    const runtime = managed?.runtime;
-    const gate = managed ? eventGates.get(managed) : undefined;
-    if (!managed || !gate || internalOptions.requireClaudeProviderInterrupt) return null;
-    if (runtime?.kind !== "claude" && runtime?.kind !== "codex") return null;
+  ): boolean => {
+    const sessionId = managed.session.id;
+    if (stopsBehindHeldEvents.has(sessionId)) return true;
+    const runtime = managed.runtime;
+    const gate = eventGates.get(managed);
+    if (!gate || internalOptions.requireClaudeProviderInterrupt) return false;
+    if (runtime?.kind !== "claude" && runtime?.kind !== "codex") return false;
     // Codex answers a Stop through the gate, so its Stop waits for the drive with nothing held too.
-    if (!stopsBehindHeldEvents.has(sessionId) && !(runtime.kind === "codex" ? gate.isClosed() : gate.isHolding())) return null;
-    assertChatRuntimeOwnedHere(sessionId, "interrupt");
-    assertExpectedTurn(managed, args.expectedTurnId);
-    const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
-    const answer: AgentChatInterruptResult = { mode, cancelledQueuedCount: 0 };
-    heldSends.stop(sessionId);
-    if (stopsBehindHeldEvents.has(sessionId)) return answer;
+    if (!(runtime.kind === "codex" ? gate.isClosed() : gate.isHolding())) return false;
     const turnId = runtime.activeTurnId;
     logger.info("agent_chat.stop_behind_held_events", { sessionId, provider: managed.session.provider, turnId });
-    // The messages on their way in now are the ones this Stop takes back, not those sent while it waits.
-    if (!internalOptions.keepProviderQueue && stopModeClearsQueue(mode)) managed.queueClears = (managed.queueClears ?? 0) + 1;
     const tellFailed = (error: unknown): undefined => {
       logger.warn("agent_chat.stop_behind_held_events_failed", { sessionId, error: getErrorMessage(error) });
       return undefined;
@@ -90309,12 +90302,15 @@ export function createAgentChatService(args: {
         emitClaudeInterruptReceipt(managed, runtime, await claudeReceipt, mode);
       }
       if (managed.deleted || managed.runtime !== runtime) return;
-      await interruptTree({ sessionId, mode }, { ...internalOptions, cancelAutoResume: true, afterHeldEvents: { codexInterrupt } }, new Set());
+      // A held usage limit can have armed a resume since the Stop.
+      await autoResume.cancelForSession(sessionId, "stopped");
+      chatFallbackChains.forgetFailureRetry(sessionId);
+      await interruptProviderTurn({ sessionId, mode }, { ...internalOptions, codexInterrupt });
     })().catch(tellFailed).then(() => {
       stopsBehindHeldEvents.delete(sessionId);
     });
     stopsBehindHeldEvents.set(sessionId, finish);
-    return answer;
+    return true;
   };
 
   /** The public Stop: a tracked agent CLI gets its provider's cancel key (`agentCliSessionActions.ts`). */
@@ -90323,8 +90319,6 @@ export function createAgentChatService(args: {
     internalOptions: { requireClaudeProviderInterrupt?: boolean; keepProviderQueue?: boolean } = {},
   ): Promise<AgentChatInterruptResult> => {
     const unsent = heldSends.stop(args?.sessionId);
-    const behind = stopBehindHeldEvents(args, internalOptions);
-    if (behind) return { ...behind, cancelledQueuedCount: unsent };
     if (storageOwed.isMarked()) {
       const managed = managedSessions.get(args.sessionId);
       // A chat with an agent stops now, its queue too: the lookup below reads the drive, and only for a CLI.
@@ -90341,13 +90335,7 @@ export function createAgentChatService(args: {
   /** `interrupt`, carrying the chats already stopped so a cycle cannot loop. */
   const interruptTree = async (
     args: AgentChatInterruptArgs,
-    internalOptions: {
-      requireClaudeProviderInterrupt?: boolean;
-      keepProviderQueue?: boolean;
-      cancelAutoResume?: boolean;
-      /** The rest of `stopBehindHeldEvents`: messages sent since that Stop are not taken back. */
-      afterHeldEvents?: { codexInterrupt?: { turnId: string; answer: Promise<unknown> } };
-    },
+    internalOptions: { requireClaudeProviderInterrupt?: boolean; keepProviderQueue?: boolean; cancelAutoResume?: boolean },
     visited: Set<string>,
   ): Promise<AgentChatInterruptResult> => {
     const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
@@ -90357,12 +90345,12 @@ export function createAgentChatService(args: {
     // The messages on their way in now are the ones this Stop takes back. DAEX's own stops (turn recovery, a
     // redirect) take none.
     const takeBackIncoming = (): void => {
-      if (stopped && internalOptions.cancelAutoResume && !internalOptions.afterHeldEvents && !internalOptions.keepProviderQueue && stopModeClearsQueue(mode)) {
+      if (stopped && internalOptions.cancelAutoResume && !internalOptions.keepProviderQueue && stopModeClearsQueue(mode)) {
         stopped.queueClears = (stopped.queueClears ?? 0) + 1;
       }
     };
     // Those that wait for the drive are not sent either, in a child chat too.
-    if (internalOptions.cancelAutoResume && !internalOptions.afterHeldEvents) heldSends.stop(args.sessionId);
+    if (internalOptions.cancelAutoResume) heldSends.stop(args.sessionId);
     // Before the first await, so a message sent after the Stop is not one of them.
     if (args.expectedTurnId === undefined) takeBackIncoming();
     // Stop also cancels a keychain retry that is waiting to run.
@@ -90379,7 +90367,10 @@ export function createAgentChatService(args: {
       if (named) assertExpectedTurn(named, args.expectedTurnId);
       takeBackIncoming();
     }
-    const result = await interruptProviderTurn(
+    // DAEX's own stops need the agent stopped when they go on, so only a Stop is answered before that.
+    const waits = Boolean(stopped && internalOptions.cancelAutoResume
+      && stopBehindHeldEvents(stopped, stopModeProviderMode(mode), internalOptions));
+    const result: AgentChatInterruptResult = waits ? { mode, cancelledQueuedCount: 0 } : await interruptProviderTurn(
       { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
       internalOptions,
     );
@@ -90395,9 +90386,8 @@ export function createAgentChatService(args: {
         || totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0;
       try {
         child.stoppedByParentStopAt = Date.now();
-        const childArgs = { sessionId: child.session.id, mode };
-        const childResult = (internalOptions.cancelAutoResume ? stopBehindHeldEvents(childArgs, {}) : null) ?? await interruptTree(
-          childArgs,
+        const childResult = await interruptTree(
+          { sessionId: child.session.id, mode },
           internalOptions.cancelAutoResume ? { cancelAutoResume: true } : {},
           visited,
         );
@@ -90420,7 +90410,8 @@ export function createAgentChatService(args: {
       requireClaudeProviderInterrupt?: boolean;
       /** ADE's own stops (turn recovery, a headless turn limit) leave Codex's queue alone. */
       keepProviderQueue?: boolean;
-      afterHeldEvents?: { codexInterrupt?: { turnId: string; answer: Promise<unknown> } };
+      /** `stopBehindHeldEvents` sent this turn its interrupt already. */
+      codexInterrupt?: { turnId: string; answer: Promise<unknown> };
     } = {},
   ): Promise<AgentChatInterruptResult> => {
     const mode = parseAgentChatStopMode(rawMode);
@@ -90863,7 +90854,7 @@ export function createAgentChatService(args: {
       let interruptedTurnId = runtime.activeTurnId;
       const interruptActiveTurn = async (turnId: string): Promise<void> => {
         rememberInterruptedCodexTurn(runtime, turnId);
-        const sent = internalOptions.afterHeldEvents?.codexInterrupt;
+        const sent = internalOptions.codexInterrupt;
         if (sent?.turnId === turnId) {
           await sent.answer;
           return;
