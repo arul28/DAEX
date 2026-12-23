@@ -871,6 +871,23 @@ const SIGNED_OUT_AT_SQL = `(
   )
 )`;
 
+/** When each of these computers (a JSON list of ids) was found signed out. A failed read says none: it never fails its caller. */
+async function readSignedOutAt(env: CloudDb, idsJson: string): Promise<Map<string, number | null>> {
+  try {
+    const rows = await env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`)
+      .bind(idsJson).all<{ instance_id: string; signed_out_at: number | null }>();
+    return new Map((rows.results ?? []).map((row) => [row.instance_id, row.signed_out_at]));
+  } catch (error) {
+    reportCloudFailure("cloud.signed_out_read_failed", { message: error instanceof Error ? error.message : String(error) });
+    return new Map();
+  }
+}
+
+/** Whether the computer is known to be signed out, read now: a row read without `withBotLinks` doesn't say. */
+export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boolean> {
+  return (await readSignedOutAt(env, JSON.stringify([instanceId]))).get(instanceId) != null;
+}
+
 /**
  * Puts what side tables keep about each computer on its row: its bot (`cloud_bot_computers`, `botComputers.ts`),
  * the chat it is a runner of (`cloud_chat_runners`), and a lost sign-in (`cloud_computer_sign_ins`,
@@ -885,7 +902,7 @@ export async function withBotLinks<
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
   const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
-  const [botRes, runnerRes, signedOutRes] = await Promise.all([
+  const [botRes, runnerRes, signedOutById] = await Promise.all([
     env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
@@ -898,17 +915,10 @@ export async function withBotLinks<
         reportCloudFailure("cloud.runner_links_read_failed", { message });
         throw error;
       }),
-    // A fact to show, so a failed read never fails the caller's.
-    env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`)
-      .bind(idsJson).all<{ instance_id: string; signed_out_at: number | null }>()
-      .catch((error: unknown) => {
-        reportCloudFailure("cloud.signed_out_read_failed", { message: error instanceof Error ? error.message : String(error) });
-        return { results: [] as Array<{ instance_id: string; signed_out_at: number | null }> };
-      }),
+    readSignedOutAt(env, idsJson),
   ]);
   const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
   const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
-  const signedOutById = new Map((signedOutRes.results ?? []).map((row) => [row.instance_id, row.signed_out_at]));
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;

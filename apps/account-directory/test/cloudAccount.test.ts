@@ -474,42 +474,40 @@ describe("ADE Cloud account", () => {
     ["another account setting a computer's event wakes", OTHER, "PUT", `${instancePath}/event-wakes`, { topics: [] }],
     ["another account setting a computer's pull request wakes", OTHER, "PUT", `${instancePath}/pr-wakes`, { watches: [] }],
   ])("%s is refused as if it weren't there", async (_label, caller, method, url, body) => {
-    const data = harness;
-    data.env.CLOUD_CHATS = {} as R2Bucket;
-    data.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
-    seedAccount(data, OWNER);
-    seedComputer(data);
-    provide(data);
-    const before = computer(data);
+    harness.env.CLOUD_CHATS = {} as R2Bucket;
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    seedAccount(harness, OWNER);
+    seedComputer(harness);
+    provide(harness);
+    const before = computer(harness);
 
-    const response = await data.send(caller, method, url, body);
+    const response = await harness.send(caller, method, url, body);
 
     expect(response.status).toBe(404);
     expect((await response.json() as { error: { code: string } }).error.code).toBe("not_found");
     // Not one call out, so the provider never heard about it and nothing was spent.
-    expect(data.net.calls).toEqual([]);
-    expect(computer(data)).toEqual(before);
-    expect(usedMilli(data)).toBe(0);
+    expect(harness.net.calls).toEqual([]);
+    expect(computer(harness)).toEqual(before);
+    expect(usedMilli(harness)).toBe(0);
 
     // The refusal is about this caller: the owner still reaches the same computer.
-    const owners = await data.send(OWNER, "GET", instancePath);
+    const owners = await harness.send(OWNER, "GET", instancePath);
     expect(owners.status).toBe(200);
     // ADE Cloud is open to every account: builds that still ask are told yes, even for an account it has never seen.
-    const access = await (await data.send(NEWCOMER, "GET", "/cloud/access")).json() as { enabled: boolean };
+    const access = await (await harness.send(NEWCOMER, "GET", "/cloud/access")).json() as { enabled: boolean };
     expect(access.enabled).toBe(true);
   });
 
   it("a computer's new name reaches the provider and the dashboard without control or bidi characters", async () => {
-    const data = harness;
-    seedAccount(data, OWNER);
-    seedComputer(data);
-    provide(data);
+    seedAccount(harness, OWNER);
+    seedComputer(harness);
+    provide(harness);
 
-    const response = await data.send(OWNER, "PUT", `${instancePath}/name`, { name: "  Fix\u202e the\u0007\nlogin  " });
+    const response = await harness.send(OWNER, "PUT", `${instancePath}/name`, { name: "  Fix\u202e the\u0007\nlogin  " });
 
     expect(response.status).toBe(200);
-    expect(providerCalls(data, /^PATCH /).map((call) => call.body)).toEqual([{ name: "Fix the login" }]);
-    expect(computer(data).name).toBe("Fix the login");
+    expect(providerCalls(harness, /^PATCH /).map((call) => call.body)).toEqual([{ name: "Fix the login" }]);
+    expect(computer(harness).name).toBe("Fix the login");
   });
 
   it.each<[string, () => Promise<void>, number]>([
@@ -2357,19 +2355,18 @@ describe("ADE Cloud account", () => {
  */
 describe("ADE Cloud saved chats list", () => {
   it("says whether each chat's computer still exists, and why a deleted one went", async () => {
-    const data = harness;
-    data.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
-    seedAccount(data, OWNER);
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
+    seedAccount(harness, OWNER);
     // Live; deleted by the person (a later provider close must not hide that); deleted by the idle cleanup; a computer whose key a live computer has again (its chat, saved by the deleted one, still exists).
-    seedComputer(data, { instance_id: "live0000001", machine_key: "key-live" });
-    seedComputer(data, { instance_id: "gone0000001", machine_key: "key-mine", status: "deleted", awake_since: null, deleted_at: NOW - DAY });
-    seedComputer(data, { instance_id: "gone0000002", machine_key: "key-idle", status: "deleted", awake_since: null, deleted_at: NOW - 2 * DAY });
-    seedComputer(data, { instance_id: "gone0000003", machine_key: "key-moved", status: "deleted", awake_since: null, deleted_at: NOW - 3 * DAY });
-    seedComputer(data, { instance_id: "live0000002", machine_key: "KEY-MOVED" });
-    data.insert("cloud_delete_log", { instance_id: "gone0000001", user_id: OWNER, who: "Studio", reason: "user", created_at: NOW - DAY });
-    data.insert("cloud_delete_log", { instance_id: "gone0000001", user_id: OWNER, who: null, reason: "gone_from_provider", created_at: NOW - DAY + 60_000 });
-    data.insert("cloud_delete_log", { instance_id: "gone0000002", user_id: OWNER, who: "system", reason: "idle_cleanup", created_at: NOW - 2 * DAY });
-    const chat = (machineKey: string, chatId: string, instanceId: string | null) => data.insert("cloud_chat_copies", {
+    seedComputer(harness, { instance_id: "live0000001", machine_key: "key-live" });
+    seedComputer(harness, { instance_id: "gone0000001", machine_key: "key-mine", status: "deleted", awake_since: null, deleted_at: NOW - DAY });
+    seedComputer(harness, { instance_id: "gone0000002", machine_key: "key-idle", status: "deleted", awake_since: null, deleted_at: NOW - 2 * DAY });
+    seedComputer(harness, { instance_id: "gone0000003", machine_key: "key-moved", status: "deleted", awake_since: null, deleted_at: NOW - 3 * DAY });
+    seedComputer(harness, { instance_id: "live0000002", machine_key: "KEY-MOVED" });
+    harness.insert("cloud_delete_log", { instance_id: "gone0000001", user_id: OWNER, who: "Studio", reason: "user", created_at: NOW - DAY });
+    harness.insert("cloud_delete_log", { instance_id: "gone0000001", user_id: OWNER, who: null, reason: "gone_from_provider", created_at: NOW - DAY + 60_000 });
+    harness.insert("cloud_delete_log", { instance_id: "gone0000002", user_id: OWNER, who: "system", reason: "idle_cleanup", created_at: NOW - 2 * DAY });
+    const chat = (machineKey: string, chatId: string, instanceId: string | null) => harness.insert("cloud_chat_copies", {
       user_id: OWNER, machine_key: machineKey, chat_id: chatId, instance_id: instanceId, r2_key: `chats/${OWNER}/${machineKey}/${chatId}/`, updated_at: NOW - HOUR,
     });
     chat("key-live", "chat-live", "live0000001");
@@ -2378,7 +2375,7 @@ describe("ADE Cloud saved chats list", () => {
     chat("key-moved", "chat-moved", "gone0000003");
     chat("key-unknown", "chat-unknown", null);
 
-    const response = await data.send(OWNER, "GET", "/cloud/chats");
+    const response = await harness.send(OWNER, "GET", "/cloud/chats");
     expect(response.status).toBe(200);
     const { chats } = await response.json() as { chats: Array<{ chatId: string; computer: unknown }> };
     expect(Object.fromEntries(chats.map((row) => [row.chatId, row.computer]))).toEqual({
@@ -5860,10 +5857,9 @@ describe("ADE Cloud account data and event wakes", () => {
   it.each([["a relay with the keys read", true], ["an older relay (full read)", false]])(
     "lists saved secrets by name only, never a value, from %s",
     async (_label, narrowRoutes) => {
-      const data = harness;
-      seedAccount(data, OWNER);
-      withRelay(data, narrowRoutes);
-      const response = await data.send(OWNER, "GET", "/cloud/account-secrets");
+      seedAccount(harness, OWNER);
+      withRelay(harness, narrowRoutes);
+      const response = await harness.send(OWNER, "GET", "/cloud/account-secrets");
       expect(response.status).toBe(200);
       const text = await response.text();
       expect(JSON.parse(text)).toEqual({
@@ -6067,26 +6063,24 @@ describe("ADE Cloud account data and event wakes", () => {
   }), harness.env);
 
   it("wakes a listening computer only for the webhook relay's secret, once per cooldown", async () => {
-    const data = harness;
-    seedAccount(data, OWNER);
-    seedComputer(data, { status: "sleeping", awake_since: null });
-    provide(data, INSTANCE, "sleeping");
-    const set = await data.send(OWNER, "PUT", `/cloud/instances/${INSTANCE}/event-wakes`, { topics: [`hooks-account:${OWNER}`] });
-    expect(set.status).toBe(200);
-    const starts = () => providerCalls(data, new RegExp(`POST .*/instances/${INSTANCE}/start$`)).length;
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null });
+    provide(harness, INSTANCE, "sleeping");
+    expect((await harness.send(OWNER, "PUT", `/cloud/instances/${INSTANCE}/event-wakes`, { topics: [`hooks-account:${OWNER}`] })).status).toBe(200);
+    const starts = () => providerCalls(harness, new RegExp(`POST .*/instances/${INSTANCE}/start$`)).length;
+    const sleepAgain = () => {
+      harness.exec("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?", INSTANCE);
+      harness.net.instances.get(INSTANCE)!.status = "sleeping";
+    };
 
     expect((await wake(null)).status).toBe(503);
-    (data.env as CloudEnv & { CLOUD_EVENT_WAKE_SECRET?: string }).CLOUD_EVENT_WAKE_SECRET = SECRET;
-    expect((await wake(null)).status).toBe(404);
-    expect((await wake("not-the-secret")).status).toBe(404);
-    expect(starts()).toBe(0);
+    (harness.env as CloudEnv & { CLOUD_EVENT_WAKE_SECRET?: string }).CLOUD_EVENT_WAKE_SECRET = SECRET;
+    expect([(await wake(null)).status, (await wake("not-the-secret")).status, starts()]).toEqual([404, 404, 0]);
 
-    const first = await wake(SECRET);
-    expect(await first.json()).toEqual({ subscribed: true, woken: 1 });
+    expect(await (await wake(SECRET)).json()).toEqual({ subscribed: true, woken: 1 });
     expect(starts()).toBe(1);
     // Asleep again, a second delivery inside the cooldown wakes nothing.
-    data.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", INSTANCE);
-    data.net.instances.get(INSTANCE)!.status = "sleeping";
+    sleepAgain();
     clock = NOW + 60_000;
     await wake(SECRET);
     expect(starts()).toBe(1);
@@ -6095,29 +6089,33 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(starts()).toBe(2);
     expect(await (await wake(SECRET, "linear-org:org-unknown")).json()).toEqual({ subscribed: false, woken: 0 });
 
-    // A move from the saved copy claims the delete after this wake read the computer: the wake starts nothing.
-    data.exec("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?", INSTANCE);
-    data.net.instances.get(INSTANCE)!.status = "sleeping";
+    // Signed out of DAEX, it could run nothing: the wake starts nothing.
+    sleepAgain();
+    harness.insert("cloud_computer_sign_ins", { instance_id: INSTANCE, user_id: OWNER, signed_out_at: clock, created_at: clock, updated_at: clock });
     clock = NOW + 12 * 60_000;
-    data.injectFault((sql) => {
-      if (/insert into cloud_event_wake_state/.test(sql)) data.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, INSTANCE);
+    expect([await (await wake(SECRET)).json(), starts()]).toEqual([{ subscribed: true, woken: 0 }, 2]);
+    harness.exec("delete from cloud_computer_sign_ins");
+
+    // A move from the saved copy claims the delete after this wake read the computer: the wake starts nothing.
+    clock = NOW + 18 * 60_000;
+    harness.injectFault((sql) => {
+      if (/insert into cloud_event_wake_state/.test(sql)) harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock, INSTANCE);
       return false;
     });
     expect(await (await wake(SECRET)).json()).toEqual({ subscribed: true, woken: 0 });
-    data.injectFault(null);
+    harness.injectFault(null);
     expect(starts()).toBe(2);
   });
 
   it("a computer listens to a Linear workspace only when its lane's own Linear connection is in it, and every account's newest listener wakes first", async () => {
-    const data = harness;
-    seedAccount(data, OWNER);
-    seedAccount(data, OTHER);
-    seedComputer(data, { status: "sleeping", awake_since: null, lane_project_origin: "https://github.com/acme/widgets" });
-    provide(data, INSTANCE, "sleeping");
-    (data.env as CloudEnv & { CLOUD_EVENT_WAKE_SECRET?: string }).CLOUD_EVENT_WAKE_SECRET = SECRET;
+    seedAccount(harness, OWNER);
+    seedAccount(harness, OTHER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, lane_project_origin: "https://github.com/acme/widgets" });
+    provide(harness, INSTANCE, "sleeping");
+    (harness.env as CloudEnv & { CLOUD_EVENT_WAKE_SECRET?: string }).CLOUD_EVENT_WAKE_SECRET = SECRET;
     let vaultUp = true;
     let linearCalls = 0;
-    Object.assign(data.env, {
+    Object.assign(harness.env, {
       PUSH_RELAY_URL: RELAY,
       ACTIVITY_RELAY: {
         fetch: async (input: RequestInfo | URL) => {
@@ -6135,8 +6133,8 @@ describe("ADE Cloud account data and event wakes", () => {
       linearCalls += 1;
       return new Response(JSON.stringify({ data: { organization: { id: "org-own" } } }), { status: 200 });
     });
-    const put = (topics: string[]) => data.send(OWNER, "PUT", `/cloud/instances/${INSTANCE}/event-wakes`, { topics });
-    const stored = () => data.rows("select topic from cloud_event_wakes where instance_id = ? order by topic", INSTANCE).map((row) => row.topic);
+    const put = (topics: string[]) => harness.send(OWNER, "PUT", `/cloud/instances/${INSTANCE}/event-wakes`, { topics });
+    const stored = () => harness.rows("select topic from cloud_event_wakes where instance_id = ? order by topic", INSTANCE).map((row) => row.topic);
 
     // Another team's workspace is left out; the lane's own is kept, and the account topic as it is.
     // Not a success, so the computer sends the list again later instead of recording it as sent.
@@ -6148,20 +6146,20 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(stored()).toEqual(["linear-org:org-own"]);
     vaultUp = true;
     // The same account's lane of another project has no Linear connection: it doesn't borrow the first one's workspace.
-    seedComputer(data, { instance_id: SECOND, machine_key: "key-other-lane", status: "sleeping", awake_since: null, lane_project_origin: "https://github.com/acme/gadgets" });
-    expect((await data.send(OWNER, "PUT", `/cloud/instances/${SECOND}/event-wakes`, { topics: ["linear-org:org-own"] })).status).toBe(409);
-    expect(data.rows("select topic from cloud_event_wakes where instance_id = ?", SECOND)).toEqual([]);
+    seedComputer(harness, { instance_id: SECOND, machine_key: "key-other-lane", status: "sleeping", awake_since: null, lane_project_origin: "https://github.com/acme/gadgets" });
+    expect((await harness.send(OWNER, "PUT", `/cloud/instances/${SECOND}/event-wakes`, { topics: ["linear-org:org-own"] })).status).toBe(409);
+    expect(harness.rows("select topic from cloud_event_wakes where instance_id = ?", SECOND)).toEqual([]);
 
     // Twenty newer rows of another account on the topic still leave this computer in a delivery's twenty.
     for (let n = 0; n < 20; n += 1) {
-      seedComputer(data, { instance_id: `othr${String(n).padStart(6, "0")}`, user_id: OTHER, machine_key: `key-o${n}`, status: "sleeping", awake_since: null });
-      data.insert("cloud_event_wakes", { instance_id: `othr${String(n).padStart(6, "0")}`, topic: "linear-org:org-own", user_id: OTHER, updated_at: NOW + 1 + n });
+      seedComputer(harness, { instance_id: `othr${String(n).padStart(6, "0")}`, user_id: OTHER, machine_key: `key-o${n}`, status: "sleeping", awake_since: null });
+      harness.insert("cloud_event_wakes", { instance_id: `othr${String(n).padStart(6, "0")}`, topic: "linear-org:org-own", user_id: OTHER, updated_at: NOW + 1 + n });
     }
     // Sent again as it rests, the workspace Linear named this week for this project is not asked for again.
     expect((await put(["linear-org:org-own"])).status).toBe(200);
     expect(linearCalls).toBe(1);
     await wake(SECRET, "linear-org:org-own");
-    expect(providerCalls(data, new RegExp(`POST .*/instances/${INSTANCE}/start$`))).toHaveLength(1);
+    expect(providerCalls(harness, new RegExp(`POST .*/instances/${INSTANCE}/start$`))).toHaveLength(1);
   });
 
   it("refuses an event topic of another account", async () => {
@@ -6491,6 +6489,13 @@ describe("ADE Cloud without a computer", () => {
   const savePart = (instanceId: string, machineKey: string, seq: number, text: string, row: Record<string, unknown> = {}) => harness.send(OWNER, "PUT", `/cloud/chats/${machineKey}/c1/parts/${seq}`, {
     instanceId, text, row: { lastSeq: seq, laneId: LANE, projectKey: "github.com/acme/widgets", provider: "claude", model: "claude-sonnet", ...row },
   });
+  /** A sleeping computer that saved its chat `c1`. */
+  const restingChat = async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { machine_key: "key-a", status: "sleeping", awake_since: null });
+    provide(harness, INSTANCE, "sleeping");
+    expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+  };
 
   it("a resting computer's @ menu: only it saves it, sealed; an older save never replaces a newer one; a client reads one lane's files once per sleep; it goes with its lane and with the account", async () => {
     seedAccount(harness, OWNER);
@@ -6672,12 +6677,13 @@ describe("ADE Cloud without a computer", () => {
   });
 
   it("a computer with no boot report yet keeps a message (not known yet) and wakes; a report without chat_queue then fails it with the update's words", async () => {
-    seedAccount(harness, OWNER);
-    seedComputer(harness, { machine_key: "key-a", status: "sleeping", awake_since: null });
-    provide(harness, INSTANCE, "sleeping");
-    expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
-    const sent = await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId: "m1", text: "Fix the footer." });
-    expect([sent.status, providerCalls(harness, /POST .*\/start$/).length]).toEqual([201, 1]);
+    await restingChat();
+    const send = async (messageId: string) => [(await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId, text: "Fix the footer." })).status, providerCalls(harness, /POST .*\/start$/).length];
+    // Signed out of DAEX, it could not read one: kept for its sign-in, with no wake.
+    harness.insert("cloud_computer_sign_ins", { instance_id: INSTANCE, user_id: OWNER, signed_out_at: NOW, created_at: NOW, updated_at: NOW });
+    expect(await send("m0")).toEqual([201, 0]);
+    harness.exec("delete from cloud_computer_sign_ins");
+    expect(await send("m1")).toEqual([201, 1]);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.100" })).status).toBe(200);
     const row = harness.row("select state, error from cloud_chat_messages where message_id = 'm1'") as { state: string; error: string };
     expect([row.state, row.error.startsWith("This computer runs an older DAEX")]).toEqual(["failed", true]);
@@ -6737,10 +6743,7 @@ describe("ADE Cloud without a computer", () => {
   });
 
   it("a pick that changes a chat's access level goes only to a computer that applies it: an older image is refused before any wake, and a computer that reads without the feature never gets it", async () => {
-    seedAccount(harness, OWNER);
-    seedComputer(harness, { machine_key: "key-a", status: "sleeping", awake_since: null });
-    provide(harness, INSTANCE, "sleeping");
-    expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+    await restingChat();
     const messages = "/cloud/chats/key-a/c1/messages";
     const lowered = { controls: { claudePermissionMode: "default", permissionMode: "default" }, controlsRequired: true };
     const same = { controls: { claudePermissionMode: "bypassPermissions" } };
@@ -6780,10 +6783,7 @@ describe("ADE Cloud without a computer", () => {
   });
 
   it("remote child wake handoff (/messages/wake) requires remote_wake support, stays hidden from UI message lists, and drains only on computers advertising remote_wake", async () => {
-    seedAccount(harness, OWNER);
-    seedComputer(harness, { machine_key: "key-a", status: "sleeping", awake_since: null });
-    provide(harness, INSTANCE, "sleeping");
-    expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+    await restingChat();
     const wakeUrl = "/cloud/chats/key-a/c1/messages/wake";
     const remoteWake = {
       parentChatSessionId: "c1",

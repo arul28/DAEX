@@ -193,6 +193,7 @@ import {
   SAVED_DELETE_CLAIM_STALE_MS,
   takeFromDeletes,
   takeRequest,
+  isSignedOut,
   withBotLinks,
   type AccountRow,
   type CloudEnv,
@@ -769,7 +770,7 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
 async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
   if (!provider) return "failed";
-  if (wakesForNothing(computer)) return "refused:computer_unavailable";
+  if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
   if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return `refused:${blocked.refusal}`;
@@ -857,7 +858,7 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
     }
-    if (wakesForNothing(computer)) return "refused:computer_unavailable";
+    if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
     if (blocked) return `refused:${blocked.refusal}`;
@@ -2090,7 +2091,9 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
  * refused for a resting computer that lost it (`computerSignIn.ts`). "Sign in
  * again" is what wakes one.
  */
-const wakesForNothing = (computer: ComputerRow): boolean => computer.signed_out_at != null && isRestingStatus(computer.status);
+async function wakesForNothing(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
+  return isRestingStatus(computer.status) && await isSignedOut(env, computer.instance_id);
+}
 
 /**
  * "Sign in again" on a computer that lost its DAEX sign-in (`computerSignIn.ts`),
@@ -2693,7 +2696,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     return slept;
   },
   "POST start": async (request, env, computer, provider, ctx) =>
-    wakesForNothing(computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),
+    await wakesForNothing(env, computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),
   "POST sign-in": handleSignIn,
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
@@ -3280,7 +3283,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         return;
       }
       // Kept, and sent when its brain starts after "Sign in again".
-      if (wakesForNothing(computer)) return;
+      if (await wakesForNothing(env, computer)) return;
       if (isWakeBootUpdateInFlight(computer)) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to
