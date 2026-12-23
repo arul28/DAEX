@@ -2,9 +2,7 @@ import type { AccountProjectView } from "../../../shared/accountProject";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import {
   buildRepositoryCopies,
-  copyComputers,
   repositoryTabFromAccountProject,
-  type CopyComputers,
   type RepositoryCopy,
   type RepositoryCopyInputs,
 } from "../../../shared/repositoryTab";
@@ -13,7 +11,8 @@ import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdent
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
-import { isSystemTempPath } from "../../lib/pathUtils";
+import { canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
+import { arePathsEqual, isSystemTempPath, normalizePathForComparison } from "../../lib/pathUtils";
 import type { RemovalCopy, RemoveProjectTarget } from "./RemoveProjectDialog";
 import { repoKeyForUrl } from "./projectCopies";
 import {
@@ -28,13 +27,13 @@ import {
 } from "../app/projectTabGrouping";
 
 /**
- * Home's project list (one source). The account's project list decides which
- * projects show and how many: one row per account project, on every client,
- * with or without a machine connection. This computer's recents only add
- * order ("last opened"), pins and the folders to open. A folder that is no
- * account project (no GitHub repository, or a lane worktree opened as a
- * project) shows in a second group, "Only on <computer>". Such a folder inside
- * a system temp location (tests and agents leave many) never shows.
+ * Home's project list (one source): one flat list, in one order. Each account
+ * project is one row, on every client, with or without a machine connection.
+ * This computer's recents add order ("last opened"), pins and the folders to
+ * open. A folder that is no account project (kept on one computer, or a lane
+ * worktree opened as a project) is a row of the same list, and its subtitle
+ * says where it is. Such a folder inside a system temp location (tests and
+ * agents leave many) never shows.
  *
  * Pure: the page and its hook feed it state they already hold.
  */
@@ -57,40 +56,30 @@ export type HomeProjectRow = {
   group: RecentProjectGroup;
   /** The row's primary location, with the group's pin. */
   rp: RecentProjectSummary;
-  /** `owner/name` of an account project; null for a local folder (its path shows). */
+  /** `owner/name` of a GitHub project, "Synced privately" for a DAEX-hosted one; null for a local folder. */
   repository: string | null;
-  /** The shared count (`copyComputers`); null for a local folder. */
-  computers: CopyComputers | null;
+  /** The other computer that alone has this local folder; null when it is on this one (its path shows). */
+  onlyOn: string | null;
+  /** The last open any computer reports (epoch ms), else when the account got the project: the list's order. */
+  activeAt: number;
   /** Every copy of an account project, as the copies menu and Location list them. */
   copies: readonly RepositoryCopy[];
   /** The project's icon from any source, kept while its computer is offline. */
   iconDataUrl: string | null;
-};
-
-export type HomeLocalGroup = {
-  key: string;
-  /** "Only on <computer>"; null when the list has no account rows (signed out). */
-  label: string | null;
-  /** The computer the folders are on. */
-  computerName: string;
-  rows: HomeProjectRow[];
+  /** Explicit storage kind for account projects ("local" | "daex" | "github"). */
+  storageKind?: AccountProjectView["storageKind"];
+  /** Owning machine key when this is a local-only account project. */
+  owningMachineKey?: string | null;
 };
 
 export type HomeProjectList = {
-  accountRows: HomeProjectRow[];
+  /** Every project this Home lists: pinned first, then the most recently active, then by name. */
+  rows: HomeProjectRow[];
   /**
-   * What this computer's Home does not list: account projects ("From this
-   * list"), in the same order, then folders hidden by "Hide all" or a
-   * remove. The header shows "N hidden" and can show them again.
+   * What this computer's Home does not list ("From this list", or a removed
+   * folder), in the same order. The header shows "N hidden" and can show them again.
    */
   hiddenRows: HomeProjectRow[];
-  localGroups: HomeLocalGroup[];
-  /**
-   * The account's project count, hidden ones included: the header count, the
-   * same number as `ade projects list --account` and every other client.
-   * Null when the account list is not read.
-   */
-  accountCount: number | null;
 };
 
 export type HomeProjectListInput = {
@@ -112,7 +101,6 @@ export type HomeProjectListInput = {
   hidden: ReadonlyMap<string, number>;
   /** Folders on this disk that are another machine's copy (F6). */
   foreignPaths: ReadonlySet<string>;
-  thisMachineName: string;
   /** Icons seen earlier this session, by account project id. */
   rememberedIcons: ReadonlyMap<string, string>;
 };
@@ -143,6 +131,18 @@ type RecentFacts = {
   iconDataUrl: string | null;
 };
 
+function owningMachineKeyOfLocalProject(project: AccountProjectView): string | null {
+  if (project.copies.length > 0 && project.copies[0]?.machineKey) {
+    return project.copies[0].machineKey;
+  }
+  if (project.repoKey.startsWith("local:")) {
+    const rest = project.repoKey.slice("local:".length);
+    const colon = rest.indexOf(":");
+    if (colon > 0) return rest.slice(0, colon);
+  }
+  return null;
+}
+
 function locationsOfCopies(
   project: AccountProjectView,
   copies: readonly RepositoryCopy[],
@@ -150,11 +150,10 @@ function locationsOfCopies(
   input: HomeProjectListInput,
   iconDataUrl: string | null,
 ): RecentProjectLocation[] {
-  const address = project.repoKey.startsWith("repo:") ? project.repoKey.slice("repo:".length) : project.repoKey;
-  const gitOriginUrl = `https://${address}`;
+  const gitOriginUrl = canonicalAccountProjectOrigin(project) ?? undefined;
   const connections = input.sources.connections;
   const openedAt = (rootPath: string): number => {
-    const recent = facts?.recents.find((entry) => entry.kind !== "remote" && entry.rootPath === rootPath);
+    const recent = facts?.recents.find((entry) => entry.kind !== "remote" && arePathsEqual(entry.rootPath, rootPath));
     return recent ? ms(recent.lastOpenedAt) : 0;
   };
   return copies.map((copy): RecentProjectLocation => {
@@ -163,7 +162,7 @@ function locationsOfCopies(
       return {
         summary: {
           rootPath: copy.rootPath,
-          displayName: project.name,
+          displayName: project.displayName ?? project.name,
           lastOpenedAt: iso(opened || (copy.lastSeenAt ?? 0)),
           exists: copy.address != null,
           kind: "local",
@@ -195,7 +194,7 @@ function locationsOfCopies(
     return {
       summary: {
         rootPath: copy.rootPath,
-        displayName: project.name,
+        displayName: project.displayName ?? project.name,
         lastOpenedAt: iso(copy.lastSeenAt ?? 0),
         exists: true,
         kind: "remote",
@@ -219,29 +218,36 @@ function locationsOfCopies(
   });
 }
 
-function noCopyLocation(project: AccountProjectView, iconDataUrl: string | null): RecentProjectLocation {
-  const address = project.repoKey.startsWith("repo:") ? project.repoKey.slice("repo:".length) : project.repoKey;
-  const gitOriginUrl = `https://${address}`;
+/** The name of a computer this client only knows by its account key. */
+function machineNameOfKey(input: HomeProjectListInput, machineKey: string | null): string {
+  return (machineKey ? input.sources.machineNames?.[machineKey]?.trim() : null) || "another computer";
+}
+
+function noCopyLocation(project: AccountProjectView, iconDataUrl: string | null, input: HomeProjectListInput): RecentProjectLocation {
+  const gitOriginUrl = canonicalAccountProjectOrigin(project) ?? undefined;
+  const owningMachineKey = project.storageKind === "local" ? owningMachineKeyOfLocalProject(project) : null;
+  const machineName = owningMachineKey ? machineNameOfKey(input, owningMachineKey) : "No computer";
+  const targetId = owningMachineKey ? `${ACCOUNT_MACHINE_TARGET_PREFIX}${owningMachineKey}` : ACCOUNT_NO_COPY_TARGET_ID;
   return {
     summary: {
       rootPath: "",
-      displayName: project.name,
+      displayName: project.displayName ?? project.name,
       lastOpenedAt: iso(project.addedAt),
       exists: true,
       kind: "remote",
-      gitOriginUrl,
+      ...(gitOriginUrl ? { gitOriginUrl } : {}),
       remote: {
-        targetId: ACCOUNT_NO_COPY_TARGET_ID,
+        targetId,
         projectId: project.id,
-        runtimeName: "No computer",
+        runtimeName: machineName,
         hostname: "",
-        gitOriginUrl,
+        ...(gitOriginUrl ? { gitOriginUrl } : {}),
         iconDataUrl,
       },
     },
     recentKey: null,
-    machineId: ACCOUNT_NO_COPY_TARGET_ID,
-    machineName: "No computer",
+    machineId: targetId,
+    machineName,
     connectionState: null,
     reachable: false,
   };
@@ -274,8 +280,18 @@ function webOpenable(copy: RepositoryCopy, webComputers: ReadonlyMap<string, Hom
   return computer ? computer.reachable : copy.online;
 }
 
+/** Pinned first, then the most recently active, then by name. */
+function sortRows(rows: HomeProjectRow[]): HomeProjectRow[] {
+  return rows.sort((left, right) =>
+    Number(right.group.pinned) - Number(left.group.pinned)
+    || right.activeAt - left.activeAt
+    || left.group.displayName.localeCompare(right.group.displayName));
+}
+
 export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectList {
   const { projects, recents, webMode } = input;
+  const localRows = (summaries: RecentProjectSummary[]): HomeProjectRow[] =>
+    groupRecentProjects({ recentProjects: summaries, remoteSnapshot: webMode ? null : input.remoteSnapshot }).map(localRow);
   // Rows the page never shows: a missing folder, ADE's own scratch projects,
   // another machine's copy at a path on this disk (F6).
   const usable = recents.filter((recent) => {
@@ -286,33 +302,36 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
 
   if (!projects) {
     // No account list (signed out, or not read yet): the recents, as before.
-    const loose = usable.filter((recent) => !isSystemTempPath(recent.rootPath));
-    const groups = groupRecentProjects({ recentProjects: loose, remoteSnapshot: webMode ? null : input.remoteSnapshot });
-    return {
-      accountRows: [],
-      hiddenRows: [],
-      localGroups: groups.length > 0 ? [{ key: "recents", label: null, computerName: input.thisMachineName, rows: groups.map(localRow) }] : [],
-      accountCount: null,
-    };
+    return { rows: sortRows(localRows(usable.filter((recent) => !isSystemTempPath(recent.rootPath)))), hiddenRows: [] };
   }
 
   const projectByOrigin = new Map<string, AccountProjectView>();
   for (const project of projects) {
     for (const origin of originsOf(project)) if (!projectByOrigin.has(origin)) projectByOrigin.set(origin, project);
   }
-  // This computer's folders that the account lists as its copies, by path: a
-  // folder whose origin is not known yet still joins its project's row. A
-  // folder with a known origin joins by origin only: it can hold another
-  // repository now than the one the account lists at its path.
+  // The folders that the account lists as copies, by computer and path: a
+  // folder whose origin is not known (or that has none) still joins its
+  // project's row. A folder with a known origin joins by origin only: it can
+  // hold another repository now than the one the account lists at its path.
   const thisMachineKey = input.sources.thisMachine?.machineKey ?? null;
-  const projectByThisPath = new Map<string, AccountProjectView>();
-  if (thisMachineKey) {
-    for (const project of projects) {
-      for (const copy of project.copies) {
-        if (copy.machineKey === thisMachineKey && !projectByThisPath.has(copy.rootPath)) projectByThisPath.set(copy.rootPath, project);
-      }
+  const placeKey = (computer: string, rootPath: string) => `${computer}\u0000${normalizePathForComparison(rootPath)}`;
+  const projectByPlace = new Map<string, AccountProjectView>();
+  for (const project of projects) {
+    for (const copy of project.copies) {
+      const computer = webMode ? input.webComputers?.get(copy.machineKey)?.key : copy.machineKey;
+      const key = computer ? placeKey(computer, copy.rootPath) : null;
+      if (key && !projectByPlace.has(key)) projectByPlace.set(key, project);
     }
   }
+  const machineKeyByTarget = new Map(input.sources.connections.map((connection) =>
+    [connection.target.id, connection.target.pairedMachine?.machineKey ?? null]));
+  const projectAtPlaceOf = (recent: RecentProjectSummary): AccountProjectView | undefined => {
+    const targetId = recent.remote?.targetId;
+    const computer = !targetId ? thisMachineKey
+      : webMode ? input.webComputersByKey?.get(targetId)?.key
+        : machineKeyByTarget.get(targetId);
+    return computer ? projectByPlace.get(placeKey(computer, recent.rootPath)) : undefined;
+  };
   const factsById = new Map<string, RecentFacts>();
   const localCandidates: RecentProjectSummary[] = [];
   /** Folders hidden from this list: listed under "N hidden", where they can show again. */
@@ -322,7 +341,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
     const project = recent.worktreeOf
       ? undefined
       : (origin ? projectByOrigin.get(origin) : undefined)
-        ?? (!origin && recent.kind !== "remote" ? projectByThisPath.get(recent.rootPath) : undefined);
+        ?? (!origin ? projectAtPlaceOf(recent) : undefined);
     if (!project) {
       // A throwaway folder in a temp location is no project anyone returns to.
       if (isSystemTempPath(recent.rootPath)) continue;
@@ -331,8 +350,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
         const computer = recent.remote ? input.webComputersByKey?.get(recent.remote.targetId) : undefined;
         if (!computer?.live) continue;
       }
-      // Hidden from this list here ("Hide all" on its group, or a removed
-      // folder of another computer), and not opened since.
+      // Hidden from this list here, and not opened since.
       const hiddenAt = input.hidden.get(recentProjectLocationKey(recent));
       (hiddenAt != null && ms(recent.lastOpenedAt) <= hiddenAt ? hiddenLocal : localCandidates).push(recent);
       continue;
@@ -344,9 +362,8 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
     facts.iconDataUrl ??= recent.remote?.iconDataUrl ?? null;
     factsById.set(project.id, facts);
   }
-  // A connected computer's folders that are no account project show in its
-  // "Only on" group, as on the web, opened from here before or not. They
-  // never add an account row or change the count. A folder of an account
+  // A connected computer's folders that are no account project are rows too,
+  // as on the web, opened from here before or not. A folder of an account
   // project joins that project's row through its copies instead.
   if (!webMode) {
     const projectIds = new Set(projects.map((project) => project.id));
@@ -376,7 +393,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
           },
         };
         const key = recentProjectLocationKey(summary);
-        if (listed.has(key)) continue;
+        if (listed.has(key) || (!origin && projectAtPlaceOf(summary))) continue;
         // Removed from this list here, and not opened since.
         const hiddenAt = input.hidden.get(key);
         listed.add(key);
@@ -385,19 +402,23 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
     }
   }
 
-  // Icons the connected computers report, by account project.
+  // The icons and the last opens the connected computers report, by account project.
   const liveIconById = new Map<string, string>();
+  const liveOpenById = new Map<string, number>();
   for (const connection of input.sources.connections) {
     for (const row of connection.projects ?? []) {
-      const dataUrl = row.icon?.dataUrl;
-      if (!dataUrl) continue;
       const origin = cachedGitRemoteIdentity(row.gitOriginUrl ?? null);
       const id = row.accountProjectId ?? (origin ? projectByOrigin.get(origin)?.id : undefined);
-      if (id && !liveIconById.has(id)) liveIconById.set(id, dataUrl);
+      if (!id) continue;
+      const dataUrl = row.icon?.dataUrl;
+      if (dataUrl && !liveIconById.has(id)) liveIconById.set(id, dataUrl);
+      const openedAt = row.lastOpenedAt ? new Date(row.lastOpenedAt).getTime() : 0;
+      if (openedAt > (liveOpenById.get(id) ?? 0)) liveOpenById.set(id, openedAt);
     }
   }
 
-  const accountRows: Array<HomeProjectRow & { sortSeen: number; hidden: boolean }> = [];
+  const rows = localRows(localCandidates);
+  const hiddenRows = localRows(hiddenLocal);
   for (const project of projects) {
     // Hidden from this list, unless it was opened again after that.
     const hiddenAt = input.hidden.get(project.id);
@@ -407,80 +428,55 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
       .filter((copy) => !copy.isAdeCloud);
     const copies = webMode ? webOnline(built, input.webComputers) : built;
     const facts = factsById.get(project.id);
-    const iconDataUrl = facts?.iconDataUrl ?? liveIconById.get(project.id) ?? input.rememberedIcons.get(project.id) ?? null;
+    const iconDataUrl = project.iconSource ? project.iconDataUrl ?? null
+      : facts?.iconDataUrl ?? liveIconById.get(project.id) ?? input.rememberedIcons.get(project.id) ?? null;
     const located = locationsOfCopies(project, copies, facts, input, iconDataUrl);
-    const locations = located.length > 0 ? located : [noCopyLocation(project, iconDataUrl)];
+    const locations = located.length > 0 ? located : [noCopyLocation(project, iconDataUrl, input)];
     const primary = primaryOf(locations, copies);
+    const openedAt = Math.max(facts?.lastOpenedAt ?? 0, liveOpenById.get(project.id) ?? 0);
     const group: RecentProjectGroup = {
       id: project.id,
-      displayName: project.name,
+      displayName: project.displayName ?? project.name,
       locations,
       primary,
       recentKeys: (facts?.recents ?? []).map(recentProjectLocationKey),
       pinned: facts?.pinned ?? false,
-      lastOpenedAt: iso(facts?.lastOpenedAt ?? 0),
+      lastOpenedAt: iso(openedAt),
     };
-    accountRows.push({
+    (hidden ? hiddenRows : rows).push({
       key: project.id,
       kind: "account",
       group,
-      rp: { ...primary.summary, pinned: group.pinned },
-      repository: `${project.owner}/${project.name}`,
-      computers: copyComputers(copies),
+      rp: { ...primary.summary, displayName: group.displayName, pinned: group.pinned },
+      // A private DAEX project's address is a server path (`p/<id>`), so it reads as words.
+      repository: project.storageKind === "local" ? null
+        : project.storageKind === "daex" ? "Synced privately"
+          : `${project.owner}/${project.name}`,
+      onlyOn: project.storageKind === "local" && primary.summary.kind === "remote" ? primary.machineName : null,
+      activeAt: openedAt || (project.addedAt ?? 0),
       copies,
       iconDataUrl,
-      sortSeen: Math.max(0, ...project.copies.map((copy) => copy.lastSeenAt)),
-      hidden,
+      storageKind: project.storageKind,
+      owningMachineKey: project.storageKind === "local" ? owningMachineKeyOfLocalProject(project) : null,
     });
   }
-  accountRows.sort((left, right) =>
-    Number(right.group.pinned) - Number(left.group.pinned)
-    || ms(right.group.lastOpenedAt) - ms(left.group.lastOpenedAt)
-    || right.sortSeen - left.sortSeen
-    || left.group.displayName.localeCompare(right.group.displayName));
-
-  // The folders that are no account project, one group per computer.
-  const localGroups = new Map<string, HomeLocalGroup>();
-  const grouped = groupRecentProjects({ recentProjects: localCandidates, remoteSnapshot: webMode ? null : input.remoteSnapshot });
-  for (const group of grouped) {
-    const primary = group.primary;
-    const machineKey = primary.summary.kind === "remote" ? primary.machineId : LOCAL_MACHINE_ID;
-    const name = primary.summary.kind === "remote" ? primary.machineName : input.thisMachineName;
-    const entry = localGroups.get(machineKey) ?? { key: `local:${machineKey}`, label: `Only on ${name}`, computerName: name, rows: [] };
-    entry.rows.push(localRow(group));
-    localGroups.set(machineKey, entry);
-  }
-  // This computer's group first.
-  const ordered = [...localGroups.entries()]
-    .sort(([left], [right]) => Number(right === LOCAL_MACHINE_ID) - Number(left === LOCAL_MACHINE_ID))
-    .map(([, entry]) => entry);
-
-  const shown: HomeProjectRow[] = [];
-  const hiddenRows: HomeProjectRow[] = [];
-  for (const { sortSeen: _sortSeen, hidden, ...row } of accountRows) (hidden ? hiddenRows : shown).push(row);
-  if (hiddenLocal.length > 0) {
-    const hiddenGroups = groupRecentProjects({ recentProjects: hiddenLocal, remoteSnapshot: webMode ? null : input.remoteSnapshot });
-    for (const group of hiddenGroups) hiddenRows.push(localRow(group));
-  }
-  return {
-    accountRows: shown,
-    hiddenRows,
-    localGroups: ordered,
-    accountCount: projects.length,
-  };
+  return { rows: sortRows(rows), hiddenRows: sortRows(hiddenRows) };
 }
 
 function localRow(group: RecentProjectGroup): HomeProjectRow {
   const iconDataUrl = group.locations
     .map((location) => location.summary.remote?.iconDataUrl ?? null)
     .find((value): value is string => Boolean(value)) ?? null;
+  // A folder with copies on several computers (signed out, by its repository) is not "only on" one.
+  const oneComputer = new Set(group.locations.map((location) => location.machineId)).size === 1;
   return {
     key: group.id,
     kind: "local",
     group,
     rp: { ...group.primary.summary, pinned: group.pinned },
     repository: null,
-    computers: null,
+    onlyOn: oneComputer && group.primary.summary.kind === "remote" ? group.primary.machineName : null,
+    activeAt: ms(group.lastOpenedAt),
     copies: [],
     iconDataUrl,
   };
@@ -586,6 +582,7 @@ export function withHomeDisplayNames(
   const cleared = names.cleared ?? new Set<string>();
   if (names.byScope.size === 0 && names.byRoot.size === 0 && cleared.size === 0) return list;
   const named = (row: HomeProjectRow): HomeProjectRow => {
+    if (row.kind === "account") return row;
     const scope = homeRowRecordScope(row);
     // A cleared name is final: the folder's, never this computer's own.
     const folder = row.rp.rootPath ? basenameCrossPlatform(row.rp.rootPath) || undefined : undefined;
@@ -595,10 +592,5 @@ export function withHomeDisplayNames(
     if (!name || name === row.group.displayName) return row;
     return { ...row, group: { ...row.group, displayName: name }, rp: { ...row.rp, displayName: name } };
   };
-  return {
-    ...list,
-    accountRows: list.accountRows.map(named),
-    hiddenRows: list.hiddenRows.map(named),
-    localGroups: list.localGroups.map((group) => ({ ...group, rows: group.rows.map(named) })),
-  };
+  return { rows: list.rows.map(named), hiddenRows: list.hiddenRows.map(named) };
 }

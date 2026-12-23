@@ -164,9 +164,32 @@ struct AndroidDeviceViewer: View {
     }
   }
 
+  /// The phone in the hand folds: its hinge goes to a foldable emulator at the
+  /// sensor's own rate, while controlling in full screen. A host that does not
+  /// take live input gets the folds as commands.
+  private func phoneModifiers<Content: View>(_ content: Content) -> some View {
+    content
+      .phoneLeads(model.live, PhoneLead(inner: duo.hasFold, mirrors: mirrorsPhone), roundedAngle: duo.hingeAngle)
+      .onChange(of: commandedFold) { _, angle in
+        if let angle { model.mirrorFold(angle: angle) }
+      }
+  }
+
+  private var phoneFolds: Bool { PhoneInHand.folds || duo.hasFold || duo.hingeAngle != nil }
+
+  /// The phone in the hand drives a foldable emulator.
+  private var mirrorsPhone: Bool {
+    controlling && presentation.isFullScreen && phoneFolds && model.deviceFolds
+  }
+
+  /// The angle to fold the emulator to by command, or nil when none is wanted.
+  private var commandedFold: Double? {
+    mirrorsPhone && model.liveInput == .unavailable ? foldAngle : nil
+  }
+
   /// The stream's lifetime.
   private func lifecycleModifiers<Content: View>(_ content: Content) -> some View {
-    content
+    phoneModifiers(content)
       .task(id: laneId) {
         #if DEBUG
         if let preview {
@@ -224,18 +247,18 @@ struct AndroidDeviceViewer: View {
       .onChange(of: scenePhase) { _, phase in
         guard inspect == nil else { return }
         switch phase {
+        // A finger on the emulator is the touch surface's, which lifts it itself.
         case .background:
-          cancelActiveTouchState()
+          stageTouch.resetHold()
           model.setVisible(false)
         case .inactive:
           // Keep the stream and control mode alive across brief `.inactive`
-          // transitions (Duo fold/unfold, Control Center, system sheets), but
-          // lift any held finger and cancel pending hold timers immediately.
-          cancelActiveTouchState()
+          // transitions (Duo fold/unfold, Control Center, system sheets).
+          stageTouch.resetHold()
         case .active:
           model.setVisible(true)
         @unknown default:
-          cancelActiveTouchState()
+          stageTouch.resetHold()
         }
       }
       .onChange(of: focusedPane) { _, focused in
@@ -249,38 +272,19 @@ struct AndroidDeviceViewer: View {
       .onChange(of: model.mode) { _, mode in
         updateIdleTimer()
         if mode == .watching {
-          tracker.resetHold()
-          holdLocation = nil
-          holdProgress = 0
+          stageTouch.resetHold()
           showsKeyboard = false
           keyboardFocused = false
-          // Control ended under a held finger: lift it, never leave it down.
-          if let held = tracker.gesture, held.isLive {
-            model.touch(.end, at: held.last)
-          }
-          tracker.gesture = nil
         } else {
           menuOpen = false
-          if presentation.isFullScreen, let angle = foldAngle { model.mirrorFold(angle: angle) }
         }
       }
-      // The phone in the hand folds: mirror it into a foldable emulator while
-      // controlling in full screen.
       .onChange(of: duo.hasFold || duo.hingeAngle != nil, initial: true) { _, folds in
         if folds { PhoneInHand.folds = true }
       }
-      .onChange(of: foldAngle) { _, angle in
-        if presentation.isFullScreen, let angle { model.mirrorFold(angle: angle) }
-      }
-      .onChange(of: model.deviceFolds) { _, folds in
-        if folds, presentation.isFullScreen, let angle = foldAngle { model.mirrorFold(angle: angle) }
-      }
-      .onChange(of: presentation) { _, next in
+      .onChange(of: presentation) { _, _ in
         updateIdleTimer()
         menuOpen = false
-        if next.isFullScreen, controlling, let angle = foldAngle {
-          model.mirrorFold(angle: angle)
-        }
       }
       .onChange(of: model.notice) { _, notice in
         if let notice { stageTouch.flashHint(notice, haptic: .warning) }
@@ -294,34 +298,16 @@ struct AndroidDeviceViewer: View {
       }
       .notesLaneWatching(laneId: laneId, tool: "android", using: syncService)
       .onDisappear {
-        cancelActiveTouchState()
+        stageTouch.resetHold()
         model.stop()
         if !secondary { UIApplication.shared.isIdleTimerDisabled = false }
       }
   }
 
-  /// Cancels pending hold timers and lifts any active live touch so a brief
-  /// `.inactive` transition or view teardown never leaves a finger stuck down.
-  private func cancelActiveTouchState() {
-    tracker.cancelTasks()
-    tracker.resetHold()
-    holdLocation = nil
-    holdProgress = 0
-    if let held = tracker.gesture, held.isLive {
-      model.touch(.end, at: held.last)
-    }
-    tracker.gesture = nil
-    tracker.gestureIgnored = false
-  }
-
   /// The hinge angle the phone in the hand asks for, or nil on a phone that
   /// does not fold.
   private var foldAngle: Double? {
-    androidFoldAngle(
-      isInnerDisplay: duo.hasFold,
-      hingeAngle: duo.hingeAngle,
-      phoneFolds: PhoneInHand.folds || duo.hasFold || duo.hingeAngle != nil
-    )
+    androidFoldAngle(isInnerDisplay: duo.hasFold, hingeAngle: duo.hingeAngle, phoneFolds: phoneFolds)
   }
 
   /// The actions read the model at each call: the claim, the device and the
@@ -364,7 +350,7 @@ struct AndroidDeviceViewer: View {
     #if DEBUG
     if preview != nil { return true }
     #endif
-    return model.health.sawFrame && !model.deviceOff
+    return model.hasRenderedPicture
   }
 
   /// The whole view takes the finger (a tap beside the picture counts as one
@@ -404,7 +390,20 @@ struct AndroidDeviceViewer: View {
     }
     .frame(width: size.width, height: size.height)
     .contentShape(Rectangle())
-    .gesture(stageGesture(picture: rect))
+    .gesture(watchingGesture, isEnabled: !controlling)
+    .overlay {
+      if controlling, let rect {
+        let size = model.contentPixelSize
+        DeviceTouchSurface(
+          model: model,
+          rect: rect,
+          rotation: .upright,
+          // A fold or a turn makes the same place another one.
+          panel: "\(Int(size.width))x\(Int(size.height))",
+          mark: { stageTouch.addTouchMark(at: $0) }
+        )
+      }
+    }
     .accessibilityElement()
     .accessibilityLabel(
       controlling
@@ -423,7 +422,7 @@ struct AndroidDeviceViewer: View {
       .frame(width: rect.width, height: rect.height)
       .clipShape(RoundedRectangle(cornerRadius: corners, style: .continuous))
       .position(x: rect.midX, y: rect.midY)
-      .opacity(model.health.phase == .streaming ? 1 : 0.4)
+      .opacity(model.health.phase == .streaming || model.health.phase == .reconnecting ? 1 : 0.45)
       .allowsHitTesting(false)
   }
 
@@ -442,47 +441,14 @@ struct AndroidDeviceViewer: View {
     #endif
   }
 
-  private func stageGesture(picture rect: CGRect?) -> some Gesture {
+  /// While watching: a tap opens the menu, a hold takes control.
+  private var watchingGesture: some Gesture {
     DragGesture(minimumDistance: 0, coordinateSpace: .local)
       .onChanged { value in
-        guard !tracker.holdFired else { return }
-        guard model.mode == .controlling else {
-          stageTouch.watchingChanged(value)
-          return
-        }
-        guard let rect, !tracker.gestureIgnored else { return }
-        if tracker.gesture == nil {
-          guard rect.contains(value.startLocation),
-                let start = model.devicePoint(for: value.startLocation, in: rect, rotation: .upright)
-          else {
-            tracker.gestureIgnored = true
-            return
-          }
-          var next = AppleDeviceGesture(start: start, at: Date())
-          next.isLive = true
-          tracker.gesture = next
-          stageTouch.addTouchMark(at: value.startLocation)
-          model.touch(.begin, at: start)
-        }
-        if let point = model.devicePoint(for: value.location, in: rect, rotation: .upright),
-           point != tracker.gesture?.last {
-          tracker.gesture?.move(to: point)
-          model.touch(.move, at: point)
-        }
+        if !tracker.holdFired { stageTouch.watchingChanged(value) }
       }
       .onEnded { value in
-        defer {
-          tracker.gesture = nil
-          tracker.gestureIgnored = false
-        }
-        if stageTouch.liftAfterHold() { return }
-        guard model.mode == .controlling else {
-          stageTouch.watchingEnded(value)
-          return
-        }
-        guard let started = tracker.gesture else { return }
-        let end = rect.flatMap { model.devicePoint(for: value.location, in: $0, rotation: .upright) }
-        model.touch(.end, at: end ?? started.last)
+        if !stageTouch.liftAfterHold() { stageTouch.watchingEnded(value) }
       }
   }
 
@@ -726,20 +692,7 @@ struct AndroidDeviceViewer: View {
   }
 
   private func takeOver() {
-    let hold = hold
-    guard hold.isWaiting else {
-      stageTouch.takeControl()
-      return
-    }
-    // The agent waits for this: its claim ends first, then control can begin.
-    Task {
-      guard await hold.takeOver() else {
-        stageTouch.flashHint(holds.lastError ?? "The agent still has the emulator. Try again.", haptic: .warning)
-        return
-      }
-      await model.refreshStatus()
-      stageTouch.takeControl()
-    }
+    stageTouch.takeOver(hold, noun: "emulator") { await model.refreshStatus() }
   }
 
   private func returnToAgent() {

@@ -11,10 +11,8 @@ private let accountProjectsLog = Logger(subsystem: "com.ade.ios", category: "acc
 // failed connection never hides them. Shapes mirror
 // `apps/account-directory/src/accountProjects/contract.ts`.
 //
-// The list is read on events only (sign-in, the app coming to the
-// foreground, the Hub appearing, pull to refresh, a repository the list does
-// not know yet). There is no timer. Each read sends the last cursor, so an
-// unchanged list answers with no rows.
+// Foreground, Hub and account change notifications read only the delta
+// since the last cursor. A missed notification is safe across reconnects.
 
 // MARK: - Wire types
 
@@ -47,12 +45,114 @@ struct AccountProject: Codable, Equatable, Hashable, Identifiable {
   let mergedInto: String?
   let aliases: [String]
   let copies: [AccountProjectCopy]
+  var displayName: String? = nil
+  var displayNameUpdatedAt: Double? = nil
+  var iconSource: String? = nil
+  var iconDataUrl: String? = nil
+  var iconUpdatedAt: Double? = nil
+  var shownName: String { displayName ?? name }
+  func shownIcon(_ fallback: String?) -> String? {
+    iconSource == "none" ? nil : iconDataUrl ?? fallback
+  }
+  var stableId: String? = nil
+  var storageKind: String = "github"
+  var isGitHub: Bool { storageKind == "github" }
+  /// The GitHub repository the phone can read straight from GitHub: nil for a
+  /// project DAEX hosts, a local folder and a GitHub Enterprise host.
+  var gitHubRepo: GitHubDirectRepoRef? {
+    isGitHub && host == "github.com" ? GitHubDirectRepoRef(owner: owner, name: name) : nil
+  }
+  /// Another computer can get a copy only of a project with a shared home; a
+  /// local folder must be published or synced from its own computer first.
+  var supportsCrossMachineCopy: Bool { isGitHub || storageKind == "daex" }
+  var localMachineKey: String? {
+    guard storageKind == "local" else { return nil }
+    return copies.first?.machineKey ?? stableId?.split(separator: ":").first.map(String.init)
+  }
 
   var isLive: Bool { removedAt == nil && mergedInto == nil }
 
   /// `owner/name` on github.com, `host/owner/name` on another GitHub host.
   var addressLabel: String {
-    host == "github.com" ? "\(owner)/\(name)" : "\(host)/\(owner)/\(name)"
+    if storageKind == "local" { return "Local folder" }
+    if storageKind == "daex" { return "Synced privately" }
+    return host == "github.com" ? "\(owner)/\(name)" : "\(host)/\(owner)/\(name)"
+  }
+
+  /// Canonical lowercased repository origin (`github.com/owner/repo` or
+  /// `git.ade-app.dev/p/<slug>`). Nil for local-only projects; never returns
+  /// `daex/p/<display-name>`.
+  var canonicalCloudOrigin: String? {
+    if storageKind == "local" || host.lowercased() == "local" || repoKey.lowercased().hasPrefix("local:") {
+      return nil
+    }
+    let normalizedKey = Self.normalizeCloudOrigin(repoKey)
+    if !normalizedKey.isEmpty,
+       !normalizedKey.hasPrefix("local:"),
+       !normalizedKey.hasPrefix("daex/"),
+       normalizedKey.contains("/") {
+      return normalizedKey
+    }
+    if storageKind == "daex" || host.lowercased() == "daex" {
+      if let slug = stableId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         slug.range(of: "^[a-z0-9]{24}$", options: .regularExpression) != nil {
+        return "git.ade-app.dev/p/\(slug)"
+      }
+      return nil
+    }
+    let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanOwner = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanHost.isEmpty, !cleanOwner.isEmpty, !cleanName.isEmpty else { return nil }
+    return "\(cleanHost)/\(cleanOwner)/\(cleanName)".lowercased()
+  }
+
+  /// Normalizes a repoKey or HTTPS/Git remote URL to `host/path` (lowercased, no `.git`).
+  static func normalizeCloudOrigin(_ raw: String) -> String {
+    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.lowercased().hasPrefix("repo:") {
+      value = String(value.dropFirst("repo:".count))
+    }
+    if value.lowercased().hasPrefix("https://") {
+      value = String(value.dropFirst("https://".count))
+    } else if value.lowercased().hasPrefix("http://") {
+      value = String(value.dropFirst("http://".count))
+    }
+    while value.hasSuffix("/") { value.removeLast() }
+    if value.lowercased().hasSuffix(".git") {
+      value = String(value.dropLast(4))
+    }
+    while value.hasSuffix("/") { value.removeLast() }
+    return value.lowercased()
+  }
+}
+
+extension AccountProject {
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    id = try values.decode(String.self, forKey: .id)
+    repoKey = try values.decode(String.self, forKey: .repoKey)
+    name = try values.decode(String.self, forKey: .name)
+    displayName = try values.decodeIfPresent(String.self, forKey: .displayName)
+    displayNameUpdatedAt = try values.decodeIfPresent(Double.self, forKey: .displayNameUpdatedAt)
+    iconSource = try values.decodeIfPresent(String.self, forKey: .iconSource)
+    iconUpdatedAt = try values.decodeIfPresent(Double.self, forKey: .iconUpdatedAt)
+    if let url = try values.decodeIfPresent(String.self, forKey: .iconDataUrl),
+       url.utf8.count <= 24 * 1024, url.hasPrefix("data:image/png;base64,"), iconSource != "none" {
+      iconDataUrl = url
+    }
+    host = try values.decodeIfPresent(String.self, forKey: .host) ?? "github.com"
+    owner = try values.decodeIfPresent(String.self, forKey: .owner) ?? ""
+    repoId = try values.decodeIfPresent(Int.self, forKey: .repoId)
+    stableId = try values.decodeIfPresent(String.self, forKey: .stableId) ?? repoId.map(String.init)
+    storageKind = try values.decodeIfPresent(String.self, forKey: .storageKind)
+      ?? (host == "local" || host == "daex" ? host : "github")
+    defaultBranch = try values.decodeIfPresent(String.self, forKey: .defaultBranch)
+    addedAt = try values.decode(Double.self, forKey: .addedAt)
+    removedAt = try values.decodeIfPresent(Double.self, forKey: .removedAt)
+    mergedInto = try values.decodeIfPresent(String.self, forKey: .mergedInto)
+    aliases = try values.decodeIfPresent([String].self, forKey: .aliases) ?? []
+    copies = try values.decodeIfPresent([AccountProjectCopy].self, forKey: .copies) ?? []
   }
 }
 
@@ -91,10 +191,29 @@ struct AccountProjectIdentity: Encodable, Equatable {
   }
 }
 
-/// An error answer: `{error: {code, message}}`.
+/// An error answer: `{error: {code, message}}`, or `{error: "message", code}`
+/// from the sign-in checks in front of the routes.
 struct AccountProjectChangeFailure: Decodable {
-  struct Body: Decodable { let message: String? }
+  struct Body: Decodable {
+    let message: String?
+    let code: String?
+    let manageUrl: String?
+    let githubNewUrl: String?
+    let fallback: String?
+  }
   let error: Body?
+
+  private enum CodingKeys: String, CodingKey { case error, code }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    if let message = try? values.decode(String.self, forKey: .error) {
+      error = Body(message: message, code: try values.decodeIfPresent(String.self, forKey: .code),
+                   manageUrl: nil, githubNewUrl: nil, fallback: nil)
+    } else {
+      error = try values.decodeIfPresent(Body.self, forKey: .error)
+    }
+  }
 }
 
 /// The answer of an add: the project, and whether it is new to the account,
@@ -225,7 +344,9 @@ struct AccountProjectsClient {
       url: baseURL.appendingPathComponent("account/projects"),
       resolvingAgainstBaseURL: false
     )
-    if let since { components?.queryItems = [URLQueryItem(name: "since", value: String(since))] }
+    var query = [URLQueryItem(name: "hosted", value: "1")]
+    if let since { query.append(URLQueryItem(name: "since", value: String(since))) }
+    components?.queryItems = query
     guard let url = components?.url else { throw ListError.transport }
 
     func send(_ accessToken: String) async throws -> (Data, HTTPURLResponse) {
@@ -272,6 +393,48 @@ struct AccountProjectsClient {
     }
   }
 
+  private struct ChangesAnswer: Decodable { let cursor: Int }
+
+  /// Waits (up to 45 s on the server) for a change after `since` and answers
+  /// the account's cursor. A connection failure keeps its `URLError`.
+  func changes(
+    baseURL: URL, token: String, since: Int, refreshToken: () async -> String?
+  ) async throws -> Int {
+    let url = baseURL.appendingPathComponent("account/projects/changes")
+      .appending(queryItems: [URLQueryItem(name: "since", value: String(since))])
+    func send(_ accessToken: String) async throws -> (Data, Int) {
+      var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 55)
+      request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+      let (data, response) = try await session.data(for: request)
+      guard let http = response as? HTTPURLResponse else { throw ListError.transport }
+      return (data, http.statusCode)
+    }
+    var (data, status) = try await send(token)
+    if status == 401 {
+      // No fresh token (offline) proves nothing about the sign-in.
+      guard let fresh = await refreshToken() else { throw ListError.transport }
+      (data, status) = try await send(fresh)
+    }
+    switch status {
+    case 200:
+      guard let answer = try? JSONDecoder().decode(ChangesAnswer.self, from: data) else { throw ListError.unreadable }
+      return answer.cursor
+    case 401: throw ListError.unauthorized
+    case 404: throw ListError.unsupported
+    default: throw ListError.server(status)
+    }
+  }
+
+  /// The same wait would fail the same way again: only a new sign-in or a
+  /// changed list is worth another one.
+  static func changesFailureRepeats(_ error: Error) -> Bool {
+    switch error as? ListError {
+    case .unauthorized, .unsupported, .unreadable: return true
+    case .server(let status): return (400..<500).contains(status) && ![408, 425, 429].contains(status)
+    case .transport, nil: return false
+    }
+  }
+
   /// A change the account refused or could not make, with the server's own
   /// sentence when it sent one.
   struct ChangeError: Error, Equatable {
@@ -280,6 +443,62 @@ struct AccountProjectsClient {
     /// The request may have reached the account and the answer was lost or
     /// unreadable: the change may have happened.
     var unconfirmed: Bool = false
+    var code: String? = nil
+    var manageUrl: String? = nil
+    var githubNewUrl: String? = nil
+    var fallback: String? = nil
+  }
+
+  func setIcon(baseURL: URL, token: String, id: String, url: String,
+               refreshToken: @escaping () async -> String?) async throws -> AccountProjectRemoveResponse {
+    try await change(
+      url: baseURL.appendingPathComponent("account/projects").appendingPathComponent(id).appendingPathComponent("metadata"),
+      body: try JSONSerialization.data(withJSONObject: ["iconSource": "custom", "iconDataUrl": url]),
+      token: token, refreshToken: refreshToken
+    )
+  }
+
+  struct PublishedProject: Decodable {
+    let result: MobilePublishProjectResult
+    let project: AccountProject
+    let cursor: Int
+
+    init(from decoder: Decoder) throws {
+      result = try MobilePublishProjectResult(from: decoder)
+      let change = try AccountProjectRemoveResponse(from: decoder)
+      project = change.project
+      cursor = change.cursor
+    }
+  }
+
+  func publishDirect(baseURL: URL, token: String, projectId: String, owner: String?, name: String,
+                     description: String?, isPrivate: Bool, existingEmptyRepo: Bool = false,
+                     refreshToken: @escaping () async -> String?) async throws -> PublishedProject {
+    guard projectId.range(of: #"^ap_[0-9a-f]{32}$"#, options: .regularExpression) != nil else {
+      throw ChangeError(status: nil, message: "Refresh this project before publishing.")
+    }
+    var fields: [String: Any] = ["name": name, "isPrivate": isPrivate]
+    if let owner, !owner.isEmpty { fields["owner"] = owner }
+    if let description { fields["description"] = description }
+    if existingEmptyRepo { fields["existingEmptyRepo"] = true }
+    let answer: PublishedProject = try await change(
+      url: baseURL.appendingPathComponent("account/projects").appendingPathComponent(projectId).appendingPathComponent("publish-direct"),
+      body: try JSONSerialization.data(withJSONObject: fields), token: token, refreshToken: refreshToken, timeout: 120
+    )
+    guard answer.project.id == projectId, answer.project.isGitHub, answer.result.state == "pushed" else {
+      throw ChangeError(status: nil, message: "Refresh your projects to check whether publishing finished.", unconfirmed: true)
+    }
+    return answer
+  }
+
+  /// The same `requestId` again answers with the project the first request made.
+  func createHosted(baseURL: URL, token: String, name: String, requestId: String? = nil,
+                    refreshToken: @escaping () async -> String?) async throws -> AccountProjectRemoveResponse {
+    var fields: [String: Any] = ["name": name, "initialSeed": true]
+    if let requestId { fields["requestId"] = requestId }
+    return try await change(url: baseURL.appendingPathComponent("account/projects/hosted"),
+      body: try JSONSerialization.data(withJSONObject: fields),
+      token: token, refreshToken: refreshToken)
   }
 
   func add(baseURL: URL, token: String, identity: AccountProjectIdentity,
@@ -306,7 +525,8 @@ struct AccountProjectsClient {
     url: URL,
     body: Data,
     token: String,
-    refreshToken: (() async -> String?)?
+    refreshToken: (() async -> String?)?,
+    timeout: TimeInterval = 12
   ) async throws -> Response {
     let correlationID = UUID().uuidString.lowercased()
     func send(_ accessToken: String) async throws -> (Data, HTTPURLResponse) {
@@ -317,7 +537,7 @@ struct AccountProjectsClient {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.setValue("application/json", forHTTPHeaderField: "Accept")
       request.setValue(correlationID, forHTTPHeaderField: "X-ADE-Correlation-ID")
-      request.timeoutInterval = 12
+      request.timeoutInterval = timeout
       do {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -338,19 +558,24 @@ struct AccountProjectsClient {
       (data, http) = try await send(refreshed)
     }
     guard (200..<300).contains(http.statusCode) else {
-      let message = (try? JSONDecoder().decode(AccountProjectChangeFailure.self, from: data))?.error?.message
-      switch http.statusCode {
-      case 401, 403:
-        throw ChangeError(status: http.statusCode, message: "Sign in to \(Brand.name) again, then try again.")
-      default:
+      let failure = (try? JSONDecoder().decode(AccountProjectChangeFailure.self, from: data))?.error
+      // Only a refused sign-in asks for a new one. Every other refusal says
+      // what the server said: a 403 can ask for GitHub or a card.
+      let signedOut = http.statusCode == 401 || failure?.code == "unauthorized"
+      let guidance = failure?.manageUrl.map { " " + $0 } ?? ""
+      throw ChangeError(
+        status: http.statusCode,
+        message: signedOut
+          ? "Sign in to \(Brand.name) again, then try again."
+          : (failure?.message ?? "Your \(Brand.name) account could not make that change. Try again.") + guidance,
         // A server error can come after the change was saved, or from a proxy
         // in front of the account: the change may have happened.
-        throw ChangeError(
-          status: http.statusCode,
-          message: message ?? "Your \(Brand.name) account could not make that change. Try again.",
-          unconfirmed: http.statusCode >= 500
-        )
-      }
+        unconfirmed: http.statusCode >= 500,
+        code: failure?.code,
+        manageUrl: failure?.manageUrl,
+        githubNewUrl: failure?.githubNewUrl,
+        fallback: failure?.fallback
+      )
     }
     do {
       return try JSONDecoder().decode(Response.self, from: data)
@@ -391,7 +616,7 @@ final class AccountProjectStore: ObservableObject {
   static let unsupportedRetryFloor: TimeInterval = 60 * 60
   private static let failureFloors: [TimeInterval] = [5, 10, 20, 40, 80, 160, 300]
   /// Icons larger than this are not cached: 500 projects must stay small.
-  private static let maxCachedIconBytes = 48 * 1024
+  private static let maxCachedIconBytes = 24 * 1024
 
   @Published private(set) var phase: Phase = .inactive
   @Published private(set) var liveProjects: [AccountProject] = []
@@ -420,6 +645,15 @@ final class AccountProjectStore: ObservableObject {
   /// Activated from the device owner before Clerk restored the session.
   private var awaitingSession = false
   private var inFlight: Task<Void, Never>?
+  /// The one wait for changes (`watchChanges`), with the number that tells it
+  /// from a wait it replaced.
+  private var changes: Task<Void, Never>?
+  private var changesGeneration = 0
+  /// The wait sleeps after a failure. A list read that succeeds ends the sleep.
+  private var changesBackingOff = false
+  private var changesFailures = 0
+  /// The sign-in and cursor of a wait that failed for good.
+  private var changesStoppedAt: (authorization: AccountPairingAuthorization, cursor: Int)?
   /// Rows this phone added or removed, with the list cursor after each
   /// change. A read that answers an older cursor started before the change,
   /// so the row stays as the change left it until a read includes it.
@@ -428,6 +662,13 @@ final class AccountProjectStore: ObservableObject {
   /// about, so one unpublished folder does not cause a read on every rebuild.
   private var askedUnknownIdentities = Set<String>()
   private let client = AccountProjectsClient()
+  /// The request id of each private project whose create has no final answer
+  /// yet, by account and name. It outlives the sheet, so opening the sheet
+  /// again cannot make a second project. Sign-out drops it.
+  private var hostedRequestIds: [String: String] = [:]
+  /// Repositories the phone began to make on GitHub that are not on the
+  /// account yet, by account, owner and name. Sign-out drops them.
+  @Published private var unfinishedRepositories: [String: UnfinishedRepository] = [:]
   /// Cache writes and deletes run in order, off the main thread.
   private nonisolated static let cacheQueue = DispatchQueue(label: "com.ade.ios.account-projects-cache", qos: .utility)
   private let fileManager = FileManager.default
@@ -460,6 +701,7 @@ final class AccountProjectStore: ObservableObject {
       return
     }
     awaitingSession = beforeSession
+    stopWatchingChanges()
     inFlight?.cancel()
     inFlight = nil
     lastSuccessStartedAt = nil
@@ -485,10 +727,13 @@ final class AccountProjectStore: ObservableObject {
   /// account that left.
   func deactivate(deletingCacheOf ownerId: String?) {
     awaitingSession = false
+    stopWatchingChanges()
     inFlight?.cancel()
     inFlight = nil
     lastSuccessStartedAt = nil
     pendingChanges = [:]
+    hostedRequestIds = [:]
+    unfinishedRepositories = [:]
     if let ownerId { deleteCache(userId: ownerId) }
     userId = nil
     lastAttemptAt = nil
@@ -561,7 +806,7 @@ final class AccountProjectStore: ObservableObject {
   func recordDisplay(_ entries: [String: AccountProjectDisplay]) {
     guard userId != nil else { return }
     var next = display
-    for (id, entry) in entries where state.rows[id] != nil {
+    for (id, entry) in entries where state.rows[id]?.isLive == true && state.rows[id]?.iconSource == nil {
       var stored = entry
       if let icon = stored.iconDataUrl, icon.utf8.count > Self.maxCachedIconBytes { stored.iconDataUrl = next[id]?.iconDataUrl }
       next[id] = stored
@@ -573,6 +818,81 @@ final class AccountProjectStore: ObservableObject {
     if isPreviewSeeded { return }
 #endif
     writeCache()
+  }
+
+  private static let changesBackoff: [TimeInterval] = [15, 30, 60, 120, 300]
+  /// Failures in a row before a passing one (a slow server) is reported.
+  private static let changesFailuresToReport = 3
+  /// Least time between two waits that answered "nothing changed".
+  private static let changesQuietFloor: TimeInterval = 5
+
+  private func stopWatchingChanges() {
+    changes?.cancel()
+    changes = nil
+    changesGeneration &+= 1
+    changesBackingOff = false
+    changesFailures = 0
+    changesStoppedAt = nil
+  }
+
+  // A cursor notification contains no project data. Fetch the authenticated
+  // delta, just as on foreground, and stop on an account change. Every list
+  // read that succeeds calls this, so a wait that ended starts again there.
+  private func watchChanges(baseURL: URL, authorization: AccountPairingAuthorization) {
+    if let stopped = changesStoppedAt, stopped.authorization == authorization, stopped.cursor == state.cursor { return }
+    if changes != nil {
+      guard changesBackingOff else { return }
+      changes?.cancel()
+    }
+    changesStoppedAt = nil
+    changesBackingOff = false
+    changesGeneration &+= 1
+    let generation = changesGeneration
+    let owner = authorization.ownerId
+    changes = Task {
+      defer { if changesGeneration == generation { changes = nil } }
+      while !Task.isCancelled, changesGeneration == generation, userId == owner, let cursor = state.cursor {
+        var asked: AccountPairingAuthorization?
+        do {
+          let account = AccountService.shared
+          guard let session = await account.pairingSession() else { throw AccountProjectsClient.ListError.transport }
+          guard changesGeneration == generation, session.authorization.ownerId == owner else { return }
+          asked = session.authorization
+          let startedAt = Date()
+          let next = try await client.changes(baseURL: baseURL, token: session.token, since: cursor) {
+            try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
+          }
+          guard !Task.isCancelled, changesGeneration == generation, userId == owner else { return }
+          if next != cursor {
+            await refresh(after: next)
+            // The list read reports its own failure.
+            if state.cursor == cursor { throw AccountProjectsClient.ListError.transport }
+          } else if Date().timeIntervalSince(startedAt) < Self.changesQuietFloor {
+            try await Task.sleep(for: .seconds(Self.changesQuietFloor))
+          }
+          changesFailures = 0
+        } catch {
+          guard !Task.isCancelled, changesGeneration == generation, userId == owner else { return }
+          let repeats = AccountProjectsClient.changesFailureRepeats(error)
+          changesFailures += 1
+          let unexpected = error as? AccountProjectsClient.ListError != .unsupported
+            && error as? AccountProjectsClient.ListError != .transport
+          if unexpected, repeats || changesFailures == Self.changesFailuresToReport {
+            var context = ["area": "account-projects-watch", "category": repeats ? "stopped" : "retrying"]
+            if case .server(let status)? = error as? AccountProjectsClient.ListError { context["status"] = String(status) }
+            CrashReporting.capture(error, context: context, withText: false)
+          }
+          if repeats {
+            changesStoppedAt = asked.map { ($0, cursor) }
+            return
+          }
+          changesBackingOff = true
+          try? await Task.sleep(for: .seconds(Self.changesBackoff[min(changesFailures, Self.changesBackoff.count) - 1]))
+          guard changesGeneration == generation else { return }
+          changesBackingOff = false
+        }
+      }
+    }
   }
 
   private func performRefresh() async {
@@ -618,6 +938,7 @@ final class AccountProjectStore: ObservableObject {
       let changed = next != state || phase != .ready
       lastSuccessStartedAt = startedAt
       publish(state: next, display: display, lastSuccessAt: Date(), phase: .ready)
+      watchChanges(baseURL: baseURL, authorization: session.authorization)
       // An unchanged list (most foreground reads) writes nothing: the cache
       // only needs a time to say it holds a list.
       guard changed else { return }
@@ -646,10 +967,88 @@ final class AccountProjectStore: ObservableObject {
     }
   }
 
-  /// Adds a repository to the account (or finds it there) and shows the
-  /// answer at once, before the next read; then reads the changes since the
-  /// cursor, so the rest of the list catches up. The cursor itself moves only
-  /// with a read, so no other change is skipped.
+  /// Show the saved icon immediately. Only a delta read advances the cursor.
+  func setIcon(projectId: String, png: Data) async throws {
+    let url = "data:image/png;base64," + png.base64EncodedString()
+    guard state.rows[projectId]?.isLive == true, url.utf8.count <= 24 * 1024 else {
+      throw AccountProjectsClient.ChangeError(status: nil, message: "Could not save this project icon.")
+    }
+    let response = try await performChange { client, baseURL, token, refresh in
+      try await client.setIcon(baseURL: baseURL, token: token, id: projectId, url: url, refreshToken: refresh)
+    }
+    applyChanged(response.project, cursor: response.cursor)
+    Task { await refresh(after: response.cursor) }
+  }
+
+  @discardableResult
+  func publishDirect(projectId: String, owner: String? = nil, name: String, description: String? = nil,
+                     isPrivate: Bool, existingEmptyRepo: Bool = false) async throws -> MobilePublishProjectResult {
+    let response = try await performChange { client, baseURL, token, refresh in
+      try await client.publishDirect(baseURL: baseURL, token: token, projectId: projectId, owner: owner,
+                                     name: name, description: description, isPrivate: isPrivate,
+                                     existingEmptyRepo: existingEmptyRepo, refreshToken: refresh)
+    }
+    applyChanged(response.project, cursor: response.cursor)
+    Task { await refresh(after: response.cursor) }
+    return response.result
+  }
+
+  func createHosted(name: String, requestId: String? = nil) async throws -> AccountProject {
+    let response = try await performChange { client, baseURL, token, refresh in
+      try await client.createHosted(baseURL: baseURL, token: token, name: name, requestId: requestId, refreshToken: refresh)
+    }
+    applyChanged(response.project, cursor: response.cursor)
+    Task { await refresh(after: response.cursor) }
+    return response.project
+  }
+
+  /// Makes a private project once per name: a try after a lost answer sends
+  /// the first try's id, so the server answers with the project it made. The
+  /// id goes when the server gave a final answer.
+  func createHostedOnce(name: String) async throws -> AccountProject {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+    let key = "\(userId ?? "")\n\(trimmed)"
+    let requestId = hostedRequestIds[key] ?? UUID().uuidString
+    hostedRequestIds[key] = requestId
+    do {
+      let project = try await createHosted(name: trimmed, requestId: requestId)
+      hostedRequestIds[key] = nil
+      return project
+    } catch {
+      // A sign-in, timeout or rate refusal says nothing about an earlier try.
+      if let status = (error as? AccountProjectsClient.ChangeError)?.status,
+         (400..<500).contains(status), ![401, 408, 429].contains(status) {
+        hostedRequestIds[key] = nil
+      }
+      throw error
+    }
+  }
+
+  /// Where making a GitHub repository stopped.
+  enum UnfinishedRepository: Equatable {
+    /// GitHub's answer was lost: it may exist.
+    case unconfirmed
+    /// Unconfirmed, then GitHub did not show it: the person may create it.
+    case notFound
+    /// It exists, but the account does not list it yet.
+    case created(GitHubDirectClient.CreatedProjectRepository)
+  }
+
+  func unfinishedRepository(owner: String, name: String) -> UnfinishedRepository? {
+    unfinishedRepositories[repositoryKey(owner: owner, name: name)]
+  }
+
+  /// `account`: who was signed in when the work began. A result that arrives
+  /// after a sign-out or a switch is not the next account's.
+  func setUnfinishedRepository(_ next: UnfinishedRepository?, owner: String, name: String, account: String?) {
+    guard let account, account == userId else { return }
+    unfinishedRepositories[repositoryKey(owner: owner, name: name)] = next
+  }
+
+  private func repositoryKey(owner: String, name: String) -> String {
+    "\(userId ?? "")\n\(owner)/\(name)".lowercased()
+  }
+
   func add(_ identity: AccountProjectIdentity) async throws -> AccountProjectAddResponse {
     let response = try await performChange { client, baseURL, token, refresh in
       try await client.add(baseURL: baseURL, token: token, identity: identity, refreshToken: refresh)
@@ -728,7 +1127,8 @@ final class AccountProjectStore: ObservableObject {
       mergedTargets = next.mergedTargets
       readMachinesForUnknownCopies()
     }
-    if nextDisplay != display { display = nextDisplay }
+    let fallback = nextDisplay.filter { next.rows[$0.key]?.isLive == true && next.rows[$0.key]?.iconSource == nil }
+    if fallback != display { display = fallback }
     if nextSuccess != lastSuccessAt { lastSuccessAt = nextSuccess }
     let phaseChanged = phase != nextPhase
     if phaseChanged { phase = nextPhase }
@@ -777,18 +1177,29 @@ final class AccountProjectStore: ObservableObject {
   private func readCache(userId: String) -> (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)? {
     guard let url = cacheURL(userId: userId),
           let data = try? Data(contentsOf: url) else { return nil }
-    guard let file = try? JSONDecoder().decode(CacheFile.self, from: data),
-          file.version == 1, file.userId == userId else {
+    guard let cached = Self.decodeCache(data, userId: userId) else {
       accountProjectsLog.notice("account_projects.cache_unreadable")
       try? fileManager.removeItem(at: url)
       return nil
     }
+    return cached
+  }
+
+  /// A version 1 file is from before the projects DAEX hosts. Its rows still
+  /// show offline; without its cursor the next read gets the whole list.
+  nonisolated static func decodeCache(
+    _ data: Data,
+    userId: String
+  ) -> (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)? {
+    guard var file = try? JSONDecoder().decode(CacheFile.self, from: data),
+          (1...2).contains(file.version), file.userId == userId else { return nil }
+    if file.version == 1 { file.state.cursor = nil }
     return (file.state, file.display, file.fetchedAt)
   }
 
   private func writeCache() {
     guard let userId, let url = cacheURL(userId: userId) else { return }
-    let file = CacheFile(version: 1, userId: userId, fetchedAt: lastSuccessAt, state: state, display: display)
+    let file = CacheFile(version: 2, userId: userId, fetchedAt: lastSuccessAt, state: state, display: display)
     Self.cacheQueue.async {
       do {
         let data = try JSONEncoder().encode(file)

@@ -86,9 +86,9 @@ const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 250;
 /** A keyframe that has not come this long after the request is asked for again. */
 const KEYFRAME_ANSWER_TIMEOUT_MS = 400;
 /**
- * A source without a keyframe command (Android) rebuilds its encoder for a new
- * cap, and the rebuild starts with a keyframe. Wait this long for it before a
- * probe asks for another.
+ * A source that rebuilds its encoder for a new cap (Android, an older helper)
+ * starts the rebuild with a keyframe. Wait this long for it before asking for
+ * another.
  */
 const CAP_KEYFRAME_FALLBACK_MS = 100;
 /** How often a skipping viewer that does not ack has its send buffer read. */
@@ -184,11 +184,8 @@ export type AppleStreamRelayDeps = AppleStreamLiveInputDeps & {
   bitrateCapKbps?: () => number | null;
   /** Re-cap the lane's live encoder. It may answer without a keyframe, so recovery asks for one itself. */
   applyBitrateCap?: (args: { laneId: string; bitrateKbps: number }) => Promise<unknown> | unknown;
-  /**
-   * Whether the cap may move in small steps while no frame is lost. False when
-   * each change restarts the encoder. Default true.
-   */
-  softBitrateSteps?: boolean;
+  /** A cap change restarts the encoder, at most once in this time, and the restart starts with a keyframe. */
+  capRestartIntervalMs?: number;
   /** Whether the lane's machine can take live input at all. Absent: it can when the callbacks are there. */
   supportsLiveInput?: () => boolean;
   now?: () => number;
@@ -240,8 +237,8 @@ export type AppleStreamRelay = {
   liveInputAvailable(): boolean;
   /**
    * Allow live input from one viewer for a short time, or renew it. The caller
-   * has already checked that the asker is a controller who may drive the
-   * device. Throws when the viewer is not this lane's and this asker's.
+   * has already checked that the asker is a controller. Throws when the viewer
+   * is not this lane's and this asker's, or this chat may not drive the device.
    */
   grantControl(args: AppleControlGrantArgs): { ok: true; expiresInMs: number };
   /** End a viewer's live input now and lift a finger it holds. */
@@ -420,6 +417,9 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     return maxEdge;
   };
 
+  /** No small step is worth a restart, and the restart brings the keyframe. */
+  const capRestartsEncoder = deps.capRestartIntervalMs != null || !deps.requestKeyframe;
+
   const liveInput = createAppleStreamLiveInput({
     now,
     warn,
@@ -481,6 +481,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         // change that never happened.
         ceilingKbps: () => (deps.applyBitrateCap ? (deps.bitrateCapKbps?.() ?? null) : null),
         apply: (kbps, generation) => applyBitrateCap(created, kbps, generation),
+        lowerIntervalMs: deps.capRestartIntervalMs,
       }),
     };
     lanes.set(laneId, created);
@@ -763,7 +764,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     // stalls again.
     const capChanged = stream.bitrate.adaptToThroughput(viewer.pacer.estimatedKbps);
     const upstream = stream.upstream;
-    if (!capChanged || deps.requestKeyframe || !upstream) {
+    if (!capChanged || !capRestartsEncoder || !upstream) {
       requestKeyframe(stream);
       return;
     }
@@ -829,7 +830,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         else watchBacklog(stream, viewer);
         return;
       }
-      if (admission.lagging && deps.softBitrateSteps !== false) {
+      if (admission.lagging && !capRestartsEncoder) {
         stream.bitrate.lagging(viewer.pacer.estimatedKbps);
       }
     }

@@ -531,6 +531,9 @@ final class CloudIphoneModel: ObservableObject {
     return service.supportsCloudIphone(sessionId: sessionId)
   }
 
+  /// The phone's own page can be shown: it is on, and its computer answers.
+  var showsPhone: Bool { status?.isReady == true && !viaAccount }
+
   /// A DEBUG preview's seeded model: no live page behind it.
   var isPreview: Bool {
     #if DEBUG

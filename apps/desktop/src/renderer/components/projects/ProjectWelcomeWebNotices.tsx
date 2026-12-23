@@ -53,7 +53,7 @@ export function webZeroMachinesNotice(args: {
     case "signed_out":
       return {
         kind: "signed_out",
-        headline: "Sign in to see the machines on your account.",
+        headline: "Sign in to see your projects.",
         detail: account.message,
         action: { label: "Sign in", onSelect: args.onSignIn, busy: false },
       };
@@ -68,29 +68,29 @@ export function webZeroMachinesNotice(args: {
     case "auth_expired":
       return {
         kind: "unavailable",
-        headline: "Couldn't load your machines.",
+        headline: "Couldn't load your projects.",
         detail: account.message ?? `Your ${BRAND.NAME} account session expired.`,
-        reassurance: "Your machines and their projects are untouched — signing in again brings the list back.",
+        reassurance: "Your projects are untouched. Sign in again to bring the list back.",
         action: { label: "Sign in again", onSelect: args.onSignIn, busy: false },
       };
     case "loading":
       // Nothing has failed yet — the directory read is still in flight. Saying
-      // "Couldn't load your machines" here reported a failure that had not
+      // "Couldn't load your projects" here reported a failure that had not
       // happened, and offered a Retry for a request already running.
       return {
         kind: "loading",
-        headline: "Looking for your machines…",
+        headline: "Loading your projects\u2026",
         detail: null,
         action: null,
       };
     case "directory_unavailable":
       return {
         kind: "unavailable",
-        headline: "Couldn't load your machines.",
+        headline: "Couldn't load your projects.",
         detail: args.retryError
           ?? account.message
-          ?? "The machine directory didn't answer.",
-        reassurance: "Only the list failed to load. Your machines and their projects are still running.",
+          ?? `${BRAND.NAME} didn't answer.`,
+        reassurance: "Only the list failed to load. Your projects are still there, and running work continues.",
         action: {
           label: directoryLoading ? "Retrying…" : "Retry",
           onSelect: args.onRetry,

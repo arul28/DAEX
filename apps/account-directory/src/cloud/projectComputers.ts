@@ -6,9 +6,8 @@ import {
   type CloudProjectComputersJob,
   type CloudProjectComputersPreview,
 } from "./contract";
-import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
+import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
-import { githubOriginOf } from "./launches";
 import { laneWorkOfRow } from "./diskUsage";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
 import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
@@ -69,7 +68,7 @@ const notFound = () => fail("not_found", "DAEX Cloud has no such job.", 404);
 async function computersOf(env: CloudEnv, userId: string, origin: string): Promise<ComputerRow[]> {
   const addresses = new Set(await projectKeysOf(env.DB, userId, origin));
   return (await listComputers(env, userId)).filter((computer) => {
-    const own = githubOriginOf(laneFactsOfRow(computer).projectOrigin);
+    const own = launchOriginOf(laneFactsOfRow(computer).projectOrigin);
     return own != null && addresses.has(own);
   });
 }
@@ -79,8 +78,8 @@ export async function routeProjectComputersDelete(request: Request, path: string
     if (request.method !== "POST") return notFound();
     const body = await readJson(request);
     if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-    const origin = githubOriginOf(body.origin);
-    if (!origin) return fail("bad_request", "Name the project by its GitHub origin.", 400);
+    const origin = launchOriginOf(body.origin);
+    if (!origin) return fail("bad_request", "Name the project by its repository origin.", 400);
     const all = await computersOf(env, userId, origin);
     if (body.dryRun === true) {
       const list: CloudProjectComputer[] = all.slice(0, MAX_COMPUTERS_PER_JOB).map((computer) => ({

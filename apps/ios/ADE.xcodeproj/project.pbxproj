@@ -341,6 +341,7 @@
 		BD72E25379D5281737F3308A /* WorkToolsBrowserPreviewFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */; };
 		70C8970411A89B854EEF21C9 /* DevicePaneControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */; };
 		E2000000000000000000AD02 /* AndroidDeviceViewerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */; };
+		E2000000000000000000AD04 /* DeviceLiveInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD04 /* DeviceLiveInput.swift */; };
 		E2000000000000000000AD1A /* AppleStreamSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD1A /* AppleStreamSession.swift */; };
 		E1000000000000000000AB0C /* AppleDeviceControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB0C /* AppleDeviceControl.swift */; };
 		E1000000000000000000FE01 /* LiveStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE01 /* LiveStage.swift */; };
@@ -1022,6 +1023,7 @@
 		3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsBrowserPreviewFixture.swift; path = ADE/Views/Work/WorkToolsBrowserPreviewFixture.swift; sourceTree = "<group>"; };
 		3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DevicePaneControls.swift; path = ADE/Views/Work/DevicePaneControls.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AndroidDeviceViewerModel.swift; path = ADE/Views/Work/AndroidDeviceViewerModel.swift; sourceTree = "<group>"; };
+		D2000000000000000000AD04 /* DeviceLiveInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DeviceLiveInput.swift; path = ADE/Views/Work/DeviceLiveInput.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD1A /* AppleStreamSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleStreamSession.swift; path = ADE/Views/Work/AppleStreamSession.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB0C /* AppleDeviceControl.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceControl.swift; path = ADE/Views/Work/AppleDeviceControl.swift; sourceTree = "<group>"; };
 		D1000000000000000000FE01 /* LiveStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStage.swift; path = ADE/Views/Work/LiveStage.swift; sourceTree = "<group>"; };
@@ -2071,6 +2073,7 @@
 				3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */,
 				3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */,
 				D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */,
+				D2000000000000000000AD04 /* DeviceLiveInput.swift */,
 				D2000000000000000000AD1A /* AppleStreamSession.swift */,
 				D1000000000000000000AB0C /* AppleDeviceControl.swift */,
 				D1000000000000000000FE01 /* LiveStage.swift */,
@@ -3372,6 +3375,7 @@
 				BD72E25379D5281737F3308A /* WorkToolsBrowserPreviewFixture.swift in Sources */,
 				70C8970411A89B854EEF21C9 /* DevicePaneControls.swift in Sources */,
 				E2000000000000000000AD02 /* AndroidDeviceViewerModel.swift in Sources */,
+				E2000000000000000000AD04 /* DeviceLiveInput.swift in Sources */,
 				E2000000000000000000AD1A /* AppleStreamSession.swift in Sources */,
 				E1000000000000000000AB0C /* AppleDeviceControl.swift in Sources */,
 				E1000000000000000000FE01 /* LiveStage.swift in Sources */,

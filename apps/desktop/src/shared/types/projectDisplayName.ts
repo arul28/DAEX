@@ -40,6 +40,7 @@ export type ProjectDisplayNameSetArgs = {
 export type ProjectDisplayNameSetResult = {
   /** `account`: every computer of the account shows it. `this-computer`: only this one. */
   saved: "account" | "this-computer";
+  project?: import("../accountProject").AccountProjectView;
   /** The name now, or null for the folder's name. */
   name: string | null;
   /** Why a project with a repository was saved on this computer only. */

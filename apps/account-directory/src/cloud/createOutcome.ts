@@ -27,6 +27,7 @@ export type CreateComputerOutcome =
  * the adoption's batch, so they hold exactly when the computer was made.
  */
 export type CreateComputerExtras = {
+  clientRequest?: Request;
   body: Record<string, unknown>;
   serverEnv?: Record<string, string>;
   onMade?: (instance: CloudInstance) => D1PreparedStatement[];

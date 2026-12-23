@@ -173,6 +173,8 @@ import {
   resolveProductAnalyticsEndpoint,
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
 import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "./services/adeCloud/cloudAccess";
 import { registerSurveyIpc } from "./services/analytics/registerSurveyIpc";
@@ -336,6 +338,7 @@ import {
 } from "./services/projects/projectService";
 import {
   inspectRecentProject,
+  readGitOriginUrlWithoutGit,
   readGitOriginUrl,
   type RecentProjectInspection,
 } from "./services/projects/recentProjectSummary";
@@ -345,6 +348,7 @@ import {
   parseSavedRemoteProjectBinding as parseSavedRemoteProjectBindingWith,
   sanitizeRendererProjectBinding as sanitizeRendererProjectBindingWith,
 } from "../shared/projectBinding";
+import { createAccountProjectMetadata } from "./services/projects/accountProjectMetadata";
 import { resolveMobileProjectIconDataUrl } from "./services/projects/projectIconThumbnail";
 import { decodeProjectIconUpload, importProjectIconBytes } from "./services/projects/projectIconResolver";
 import { normalizeStartupProjectState, resolveStartupProject } from "./services/projects/startupProjectResolver";
@@ -446,6 +450,10 @@ import {
   registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { isDaexHostedRemote } from "../shared/codeHost";
+import { machineGitTokenClient } from "./services/codeHosts/daexGitTokenClient";
+import { localAccountProjectId, resolveAccountProjectIdByDaexSlugFromCache } from "./services/projects/accountProjectMetadata";
+import { noteGuestTurnForGitTokens } from "./services/github/githubShellShim";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
@@ -3418,6 +3426,14 @@ app.whenReady().then(async () => {
   const localRuntimeLogger = createFileLogger(path.join(app.getPath("userData"), "local-runtime.jsonl"));
   const envAliasConflicts = describeDaexEnvAliasConflicts(takeDaexEnvAliasConflicts());
   if (envAliasConflicts) localRuntimeLogger.warn("env.daex_alias_conflict", { detail: envAliasConflicts });
+  const desktopGitTokenClient = (auth: AccountAuthService, logger: Logger) => machineGitTokenClient(auth, {
+    getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
+    resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
+    getAccountAccessToken: (options) => getSignedInAccountAccessToken(auth, options),
+    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    logger,
+  });
+
   /**
    * The signed-in account owner, once there is an auth service to ask.
    *
@@ -3452,6 +3468,14 @@ app.whenReady().then(async () => {
     lastReadableAccountOwnerId = null;
     return null;
   };
+  const mobileMetadata = createAccountProjectMetadata({
+    adeDir: machineAdeLayout.adeDir,
+    userId: readAccountOwnerId,
+    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    token: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getAccessToken(),
+    warn: (event) => localRuntimeLogger.warn(event),
+  });
+  const mobileAccountRow = (root: string) => mobileMetadata.linked(new ProjectRegistry(machineAdeLayout).findAtRootPath(root));
   /** The last account notification settings any window loaded, for this computer's alerts. */
   let attentionPreferencesForAlerts: { ownerId: string; preferences: AttentionPreferences } | null = null;
   let notificationPushStore: ReturnType<typeof createPushRegistrationStore> | undefined;
@@ -6115,6 +6139,17 @@ app.whenReady().then(async () => {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const daexGitTokenClient = desktopGitTokenClient(accountAuthService, logger);
+    const oldOrigin = readGitOriginUrlWithoutGit(projectRoot);
+    if (oldOrigin && isDaexHostedRemote(oldOrigin)) {
+      const { migratePublishedOrigin } = await import("./services/projects/publishedOrigin");
+      const list = await ipcBridge?.readAccountProjectList().catch(() => {
+        logger.warn("project.origin_inventory_failed");
+        return null;
+      });
+      await migratePublishedOrigin(projectRoot, oldOrigin, list?.projects ?? [])
+        .catch(() => logger.warn("project.origin_migration_failed", { projectRoot }));
+    }
     const diskPressureMonitor = createDiskPressureMonitor({
       roots: [projectRoot, machineAdeLayout.adeDir],
       logger,
@@ -6657,6 +6692,15 @@ app.whenReady().then(async () => {
       getAccountUserId: () => accountAuthService.getStatus().userId,
       // The account's GitHub App sign-in (`account_app`), served by the account directory.
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = accountAuthService.getStatus().userId;
+        if (!uid) return null;
+        if (daexSlug) return daexGitTokenClient.resolveProjectIdBySlug(daexSlug);
+        const record = new ProjectRegistry(machineAdeLayout).findByRootPath(projectRoot);
+        if (record?.accountProjectUserId === uid && record.accountProjectId) return record.accountProjectId;
+        return localAccountProjectId(machineAdeLayout.adeDir, uid, ipcBridge?.getLocalMachineIdentity().machineKey, projectRoot);
+      },
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
       // A repaired or removed App credential ends the relay's auth-pending
       // cooldown at once. Wired here rather than inside either service: the
       // ingress loop must stay free of GitHub internals, and only this owner
@@ -7269,6 +7313,7 @@ app.whenReady().then(async () => {
       getLocalGitHubToken: () => githubService.getGitTransportTokenOrThrowAsync(),
       onLinearIssueChatLinked: publishLinearChatLink,
       onEvent: (event) => {
+        noteGuestTurnForGitTokens(projectRoot, event.sessionId, event.event);
         feedDemoTrackFromChatEvent(event);
         emitProjectChatEvent(projectRoot, event);
       },
@@ -8404,14 +8449,14 @@ app.whenReady().then(async () => {
       },
       projectCatalogProvider: {
         listProjects: listMobileSyncProjects,
+        copyCommand: createProjectCopyService({ registry: new ProjectRegistry(machineAdeLayout), user: readAccountOwnerId, logger, clone: projectScaffoldService.cloneRepository }).command,
         prepareProjectConnection: prepareMobileSyncProjectConnection,
         completeProjectConnection: completeMobileSyncProjectConnection,
         browseDirectories: async (input: ProjectBrowseInput) => {
           const { browseProjectDirectories } = await import("./services/projects/projectBrowserService");
           return browseProjectDirectories(input);
         },
-        getDefaultParentDir: async () =>
-          projectScaffoldService.getDefaultParentDir(readLocalRecentProjects()),
+        getDefaultParentDir: () => getDefaultFolder(machineAdeLayout.adeDir),
         openProject: openMobileSyncProject,
         createProject: (input: CreateProjectInput) =>
           createMobileSyncProject(input, projectScaffoldService),
@@ -9305,11 +9350,19 @@ app.whenReady().then(async () => {
         getSignedInAccountAccessToken(dormantAccountAuthService, options),
       getAccountUserId: () => dormantAccountAuthService.getStatus().userId,
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = dormantAccountAuthService.getStatus().userId;
+        return daexSlug && uid
+          ? resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, uid, daexSlug)
+          : null;
+      },
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
       productAnalyticsService,
     });
     const dormantProjectScaffoldService = createProjectScaffoldService({
       logger,
       githubService: dormantGithubService,
+      getDaexGitTokenClient: () => desktopGitTokenClient(dormantAccountAuthService, logger),
     });
     const adeCliService = createAdeCliService({
       isPackaged: app.isPackaged,
@@ -10139,7 +10192,7 @@ app.whenReady().then(async () => {
       ...repositoryIdentity,
       defaultBaseRef: ctx.project.baseRef,
       lastOpenedAt: recent?.summary.lastOpenedAt ?? null,
-      iconDataUrl: mobileProjectIconDataUrl(ctx.project.rootPath),
+      ...mobileProjectMetadata(ctx.project.rootPath),
       laneCount,
       isAvailable: fs.existsSync(ctx.project.rootPath),
       isCached: false,
@@ -10159,12 +10212,20 @@ app.whenReady().then(async () => {
       ...mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
-      iconDataUrl: mobileProjectIconDataUrl(recent.summary.rootPath),
+      ...mobileProjectMetadata(recent.summary.rootPath),
       laneCount: recent.summary.laneCount ?? 0,
       isAvailable: recent.summary.exists,
       isCached: false,
       isOpen: false,
     };
+  }
+
+  function mobileProjectMetadata(root: string) {
+    const row = mobileAccountRow(root);
+    if (!row) return { iconDataUrl: mobileProjectIconDataUrl(root) };
+    const iconDataUrl = row.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
+    mobileMetadata.detect(row, iconDataUrl);
+    return { accountProjectId: row.id, displayName: row.displayName ?? row.name, iconDataUrl };
   }
 
   function mobileProjectIconDataUrl(projectRoot: string): string | null {
@@ -10287,7 +10348,7 @@ app.whenReady().then(async () => {
     input: CloneProjectInput,
     scaffoldService: ReturnType<typeof createProjectScaffoldService>,
   ): Promise<SyncMobileProjectSummary> {
-    const result = await scaffoldService.cloneRepository(input);
+    const result = await createProjectCopyService({ registry: new ProjectRegistry(machineAdeLayout), user: readAccountOwnerId, clone: scaffoldService.cloneRepository }).legacy(input);
     return await mobileProjectSummaryForRoot(result.rootPath);
   }
 
@@ -10324,6 +10385,12 @@ app.whenReady().then(async () => {
     try {
       const upload = decodeProjectIconUpload(input, "project_set_icon_request");
       importProjectIconBytes(root, upload.fileName, upload.data);
+      const row = mobileAccountRow(root);
+      if (row) {
+        const iconDataUrl = mobileProjectIconDataUrl(root);
+        if (!iconDataUrl) throw new Error("Could not make a PNG thumbnail for this icon.");
+        await mobileMetadata.update(row, { iconSource: "custom", iconDataUrl });
+      }
     } catch (error) {
       return {
         ok: false,
@@ -13924,6 +13991,7 @@ app.whenReady().then(async () => {
 
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
+    surveyService,
     onScoutScreenControl: (event) => onScoutScreenControl?.(event),
     initialLaunchGateResolved: desktopLaunchGateResolved,
     onLaunchGateResolved: () => {

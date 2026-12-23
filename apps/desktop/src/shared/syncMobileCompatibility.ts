@@ -463,6 +463,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // P1 brain) the viewer shows screenshots in place of the live picture.
   "android.status",
   "android.streamTicket",
+  // Live touch and hinge input on the stream socket. Without it the phone
+  // sends each touch as `android.input`.
+  "android.controlGrant",
   "android.input",
   "android.invoke",
   "android.deviceList",

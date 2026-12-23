@@ -2,6 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { supportsPullRequests } from "../../../shared/codeHost";
+import { codedError } from "../../../shared/codedError";
+import { readGitOriginUrlWithoutGit } from "../projects/recentProjectSummary";
 import type {
   AgentChatSessionSummary,
   BranchPullRequest,
@@ -9340,6 +9343,24 @@ export function createPrService({
     const allLanes = await laneService.list({ includeArchived: true, includeStatus: false });
     const recorded = allLanes.find((entry) => entry.id === args.laneId);
     if (!recorded) throw new Error(`Lane not found: ${args.laneId}`);
+
+    // Deterministic refusal BEFORE pushing the branch for non-GitHub projects.
+    // Read `.git/config` directly (zero subprocess spawn) when the worktree
+    // exists on disk so local-only, DAEX-hosted, and non-GitHub remotes fail
+    // fast before `adoptWorktreeBranch` or `git push`.
+    if (recorded.worktreePath && fs.existsSync(path.join(recorded.worktreePath, ".git"))) {
+      const originUrl = readGitOriginUrlWithoutGit(recorded.worktreePath) ?? "";
+      if (!supportsPullRequests(originUrl)) {
+        const currentBranch = branchNameFromRef(recorded.branchRef) || recorded.name;
+        throw markExpected(
+          codedError(
+            `This project has no pull requests. Your work is saved on branch ${currentBranch}. Stop here, or run \`daex lanes finish ${recorded.id}\` if the person asked to merge, or \`daex projects publish-github --reason "..."\` to move to GitHub.`,
+            "non_github_project",
+          ),
+          "user",
+        );
+      }
+    }
     if (!args.allowDirtyWorktree) {
       const targetWithStatus = typeof laneService.getSummary === "function"
         ? (await laneService.getSummary(recorded.id, { includeStatus: true })) ?? recorded

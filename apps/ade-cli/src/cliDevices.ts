@@ -647,7 +647,8 @@ async function listDevices(options: GlobalOptions, only: DeviceKind | null): Pro
         here: false, machine: machine.name, machineKey: machine.key, idSource: idSourceOf(machine), platform: machine.platform,
       }, chat);
       if (repoMissing && row.state !== "can't run") {
-        row.needs = row.needs ? `${row.needs}; repository missing there: --clone` : "repository missing there: --clone";
+        const hint = "Repository missing there. Use --clone for its default Projects folder or --clone --clone-dir <path>.";
+        row.needs = row.needs ? row.needs + ". " + hint : hint;
       }
       return row;
     });

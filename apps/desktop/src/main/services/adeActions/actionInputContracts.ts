@@ -293,6 +293,13 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex integrations status --text",
     },
   },
+  project_publish: {
+    request: {
+      description: "Show an in-chat Publish to GitHub card for a DAEX-hosted or local-only project. Returns {published: false, reason: \"already_github\"} immediately if the project is already on GitHub; otherwise waits for the person to approve or decline and publishes all branches and tags seamlessly when approved.",
+      input: "object { reason: string, name?: string, owner?: string, isPrivate?: boolean, timeoutMs?: number }",
+      example: "daex projects publish-github --reason \"Share this project on GitHub and enable pull requests\"",
+    },
+  },
   cloud: {
     status: {
       description: "Read this first. The whole DAEX Cloud account in one call, with no wake and no spend: canStartLane {ok, reason, code} (can a new lane start now; when not, reason is the one sentence to tell the person, code is out_of_hours | computer_limit | signed_out | not_available | unreadable | unreachable | account_unknown), plan {id, label, rulesId, pastDue, includes {computers, smallComputers: unlimited, hours, outsideAgents}}, hours {left, included, used, percentUsed, state, resetsAt, extraHours, unit}, credits {iphonePerMinute} | null (hours is one balance of credits: a Medium computer uses one an hour, the DAEX Cloud iPhone iphonePerMinute a minute), iphone {access: on, creditsUsed, resetsAt} | null (only when this account has the DAEX Cloud iPhone, ios@cloud), plans [{id, label, priceUsdMonth, computers, hours, hoursOnSizes, outsideAgents, extraHourCents (null: bigger sizes stop), current}], smallComputers, computers {inUse, awake, limit} (cloud computers asleep or not, and the plan's limit), lanes [{instanceId, name, machineKey, lane {id, name, projectOrigin} | null, size {id, label}, sizeLabel, hoursRate, state, lastUsedAt, deletesAt, disk {sizeGb, full}, update {image, channel, target, state (auto = updates itself when idle | updating | failed), error} | null}], sizes [{id, label, kind, cpu, memoryGb, hoursRate, usesHours, isDefault}], defaultSize (null when unreadable), agents {unattendedSpend, newComputersPerDay, newComputersToday, newComputersLeftToday, sizesAllowed, preset, setting}, message, pricing {creditScale, ads {available, on, discountPct, sentence, setting}, sizes [{id, price}], computers [{instanceId, now: ad | full, price, reason, adUntil}], iphone {price, reason, adUntil} | null} | null. When pricing is present (Pricing v3), the numbers above stay in Medium-hour units: multiply by pricing.creditScale for the credits the person sees, and quote prices from pricing (its words are at that scale): each size has a price with ads and one with no ads, computers[].now says which one a computer pays and reason why it pays the full price; only the person turns ads on or off (ads.setting). Without pricing: Small computers are unlimited and never use credits; a credit is an hour on a Medium computer (Large uses 2.5 an hour, X-Large 4). Say credits as time on each size (plans[].hoursOnSizes), never as a multiplier. Never returns a key or token.",
@@ -809,6 +816,16 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Restore an archived lane and safely recreate its managed worktree when it was reclaimed.",
       input: "object { laneId: string }",
       example: "daex lanes unarchive lane-123 --text",
+    },
+    finish: {
+      description: "Safely merge a lane into the default branch off-worktree via git merge-tree (non-force push, returns conflict files without touching main on overlap).",
+      input: "object { laneId: string, commitMessage?: string, autoCommit?: boolean }",
+      example: "daex lanes finish lane-123 --json",
+    },
+    undoFinish: {
+      description: "Non-destructively undo a prior lane merge on the default branch via a revert commit (never rewrites main history).",
+      input: "object { laneId: string, mergeCommitSha?: string }",
+      example: "daex lanes undo-finish lane-123 --json",
     },
   },
   chat: {

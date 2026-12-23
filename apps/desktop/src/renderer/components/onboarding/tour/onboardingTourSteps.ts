@@ -64,6 +64,21 @@ export type TourStepDef = TourCopy & {
 /** How many cards one person sees, the closing one included: "Send your first chat" and "Open a chat" never both apply. */
 export const TOUR_CARD_COUNT = 5;
 
+/** Automatic post-reply entry starts on `sidebar` -> `tools` -> `finish` (3 cards total). */
+export const POST_REPLY_TOUR_START_ID = "sidebar";
+export const POST_REPLY_TOUR_CARD_COUNT = 3;
+
+export function tourStepDisplayCount(
+  step: TourStepDef,
+  entry?: "after-reply" | "full",
+): { number: number; total: number } {
+  if (entry === "after-reply") {
+    if (step.id === "sidebar") return { number: 1, total: POST_REPLY_TOUR_CARD_COUNT };
+    if (step.id === "tools") return { number: 2, total: POST_REPLY_TOUR_CARD_COUNT };
+  }
+  return { number: step.number, total: TOUR_CARD_COUNT };
+}
+
 /** The id the tour's progress holds while the closing "You're all set" card is up. */
 export const TOUR_FINISH_ID = "finish";
 

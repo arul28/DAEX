@@ -1,92 +1,69 @@
-/* "Connect GitHub" in "Choose your projects" (`FirstRunGithubStrip.tsx`): one
-   row across the card, icon · text · Connect. The line under the title holds
-   the other ways in, and the one picked takes that line, so the card is the
-   same height whatever is open. */
+/* GitHub in "Choose your projects" (`FirstRunGithubStrip.tsx`): one quiet line
+   under the ways to add a project. Whichever way in is open takes the same
+   line, so the card keeps its height. */
 .ade-fr-github {
-  margin: 22px calc(-1 * var(--choose-pad)) 0;
-  padding: 14px var(--choose-pad);
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 4px;
   min-width: 0;
-  border-top: 1px solid var(--gate-rule);
-  transition: background-color 220ms ease;
+  min-height: 30px;
+  font-size: 12px;
+  color: var(--gate-text-3);
 }
 
-.ade-fr-github-mark { flex: 0 0 auto; color: var(--color-fg); }
+.ade-fr-github > svg {
+  flex-shrink: 0;
+  margin-right: 5px;
+}
+
+/* The last button's words end where the rows above do. */
+.ade-fr-github > .ade-fr-text-btn:last-child { margin-right: -6px; }
 
 .ade-fr-github-text {
   flex: 1 1 auto;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.ade-fr-github-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--color-fg);
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.ade-fr-github-sub {
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--gate-text-2);
-}
-
-/* The gate's own button, sized for a row. Quiet when another one is the primary. */
-.ade-fr-github-connect:is(.ade-glass-primary, .ade-glass-secondary) {
-  flex: 0 0 auto;
-  width: auto;
-  height: 32px;
-  padding: 0 14px;
-  border-radius: 9px;
-  font-size: 12.5px;
-}
-
-/* The line under the title: the other ways, or the gh hint or token field once one is picked. */
-.ade-fr-github-panel {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  line-height: 1.4;
-  font-size: 11.5px;
-  color: var(--gate-text-2);
-}
-
-.ade-fr-github-panel > span {
-  margin-right: 2px;
   white-space: nowrap;
 }
 
-/* The other ways read as links on the muted line. */
-.ade-fr-github-panel .ade-fr-text-btn {
-  padding: 1px 4px;
+.ade-fr-github strong {
+  font-weight: 600;
+  color: var(--color-fg);
+}
+
+.ade-fr-github code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-fg);
+}
+
+.ade-fr-github .ade-fr-text-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--gate-text-3);
+}
+
+.ade-fr-github .ade-fr-text-btn:hover {
+  color: var(--color-fg);
+}
+
+.ade-fr-github .ade-fr-text-btn[data-accent="true"] {
+  font-weight: 550;
   color: var(--gate-accent-text);
 }
 
-.ade-fr-github-panel .ade-fr-text-btn:first-child { padding-left: 0; }
-
-.ade-fr-github-panel .ade-fr-text-btn:hover {
-  color: var(--color-fg);
-}
-
-.ade-fr-github-panel code {
-  font-family: var(--font-mono);
-  font-size: 11px;
+.ade-fr-github .ade-fr-text-btn[data-accent="true"]:hover {
   color: var(--color-fg);
 }
 
 .ade-fr-github-token {
   flex: 1 1 auto;
   min-width: 0;
-  height: 20px;
-  margin-right: 4px;
+  height: 24px;
   padding: 0 8px;
   border: 1px solid var(--gate-rule);
   border-radius: 7px;
@@ -103,97 +80,21 @@
 }
 
 .ade-fr-github-note {
-  margin-left: 4px;
+  flex: 0 1 auto;
   min-width: 0;
-  font-size: 11px;
-  color: var(--gate-text-2);
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-@media (max-width: 560px) {
-  .ade-fr-github {
-    flex-wrap: wrap;
-  }
-}
-
-.ade-fr-github.ade-fr-github--loading {
-  min-height: 64px;
-}
-
-/* Connected: one quiet line, no nag. */
-.ade-fr-github.ade-fr-github--done {
-  gap: 9px;
-  padding-block: 11px;
-  font-size: 12.5px;
+  white-space: nowrap;
   color: var(--gate-text-2);
-}
-
-.ade-fr-github--done strong {
-  font-weight: 600;
-  color: var(--color-fg);
 }
 
 .ade-fr-github-done-mark {
-  flex-shrink: 0;
-  color: var(--color-success, #22c55e);
-}
-
-/* "Open from GitHub" before GitHub is connected draws the eye here once. */
-.ade-fr-github[data-cue="true"] {
-  background-color: color-mix(in srgb, var(--gate-violet) 16%, transparent);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .ade-fr-github[data-cue="true"] {
-    animation: ade-fr-github-cue 700ms ease-out 2;
-  }
-}
-
-@keyframes ade-fr-github-cue {
-  50% { background-color: color-mix(in srgb, var(--gate-violet) 34%, transparent); }
-}
-
-/* While GitHub's page is open: where to finish, and the ways out beside it. */
-.ade-fr-github-waiting {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-}
-
-.ade-fr-github-finish {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
-
-.ade-fr-github-waiting-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.ade-fr-github-waiting-actions .ade-fr-text-btn {
-  padding: 1px 4px;
-  font-size: 11.5px;
-  color: var(--gate-accent-text);
-}
-
-.ade-fr-github-cue {
-  order: 1;
-  flex: 1 0 100%;
-  padding: 0 10px 5px;
-  font-size: 11.5px;
-  color: var(--gate-accent-text);
+  color: var(--color-success);
 }
 
 @media (max-width: 560px) {
-  .ade-fr-github-waiting { align-items: flex-start; }
+  .ade-fr-github { flex-wrap: wrap; }
+  .ade-fr-github-text { flex-basis: calc(100% - 23px); white-space: normal; }
+  /* Under the text, not under the mark. */
+  .ade-fr-github-text + .ade-fr-text-btn { margin-left: 17px; }
 }

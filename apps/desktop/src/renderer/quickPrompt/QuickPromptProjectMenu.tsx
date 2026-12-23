@@ -4,7 +4,6 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { adeCloudBinding, isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { QUICK_PROMPT_COPY, type QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { OpenProjectBinding, RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../shared/types";
-import { BRAND } from "../../shared/brand";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../components/app/projectTabGrouping";
 import { showToast } from "../components/app/toast/toastStore";
 import { homeRowRecordScope, withHomeDisplayNames, type HomeProjectRow } from "../components/projects/homeProjectRows";
@@ -43,13 +42,6 @@ function picksFor(row: HomeProjectRow): QuickPromptProjectPick[] {
     });
   }
   return picks;
-}
-
-/** Where the row opens, when that is not this computer. */
-function rowPlace(row: HomeProjectRow): string | null {
-  const remote = row.rp.kind === "remote" ? row.rp.remote : null;
-  if (!remote) return null;
-  return remote.targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX) ? BRAND.CLOUD_NAME : remote.runtimeName;
 }
 
 function isCurrentRow(row: HomeProjectRow, binding: OpenProjectBinding | null, rootPath: string | null): boolean {
@@ -93,16 +85,13 @@ function ProjectRows({ onPick }: { onPick: (row: HomeProjectRow) => void }) {
     remoteSnapshot,
     pendingForgetKeys: NO_KEYS,
   });
-  const listed = useMemo(() => [...list.accountRows, ...list.localGroups.flatMap((group) => group.rows)], [list]);
+  const listed = list.rows;
   const names = useProjectRecords(
     useMemo(() => listed.flatMap((row) => homeRowRecordScope(row) ?? []), [listed]),
     null,
     useMemo(() => listed.flatMap((row) => (row.rp.kind !== "remote" && row.rp.rootPath ? [row.rp.rootPath] : [])), [listed]),
   );
-  const rows = useMemo(() => {
-    const named = withHomeDisplayNames(list, names);
-    return [...named.accountRows, ...named.localGroups.flatMap((group) => group.rows)];
-  }, [list, names]);
+  const { rows } = useMemo(() => withHomeDisplayNames(list, names), [list, names]);
   const current = useCurrentProject();
 
   if (rows.length === 0 && !failed) {
@@ -127,7 +116,6 @@ function ProjectRows({ onPick }: { onPick: (row: HomeProjectRow) => void }) {
         </DropdownMenu.Item>
       ) : null}
       {rows.map((row) => {
-        const place = rowPlace(row);
         const isCurrent = isCurrentRow(row, current.binding, current.rootPath);
         const missing = row.rp.kind !== "remote" && !row.rp.exists;
         return (
@@ -142,7 +130,6 @@ function ProjectRows({ onPick }: { onPick: (row: HomeProjectRow) => void }) {
           >
             <ProjectGlyph iconDataUrl={row.iconDataUrl} rootPath={row.rp.kind === "remote" || missing ? null : row.rp.rootPath} />
             <span className="min-w-0 flex-1 truncate">{row.group.displayName}</span>
-            {place ? <span className="max-w-[130px] shrink-0 truncate text-[11px] text-muted-fg">{place}</span> : null}
             {isCurrent ? <Check size={12} weight="bold" className="shrink-0 text-accent" aria-label="Current project" /> : null}
           </DropdownMenu.Item>
         );

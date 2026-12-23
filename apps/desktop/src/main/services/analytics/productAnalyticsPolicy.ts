@@ -53,6 +53,15 @@ import {
   GITHUB_AUTH_METHOD_VALUES,
   GITHUB_GH_EXPIRING_VALUES,
   GITHUB_WRITE_METHOD_VALUES,
+  HOME_CHECKOUT_MODES,
+  HOME_LANDING_GATE_MODES,
+  HOME_PROMPT_DESTINATIONS,
+  PROJECT_COPY_OUTCOMES,
+  PUBLISH_CREDENTIAL_SOURCES,
+  PUBLISH_FAILURE_KINDS,
+  PUBLISH_STORAGE_KINDS,
+  PUBLISH_TRIGGERS,
+  TOUR_TRIGGERS,
   type ProductAnalyticsCapture,
   type ProductAnalyticsEventName,
   type ProductAnalyticsPropertyValue,
@@ -243,13 +252,15 @@ const STRING_PROPERTIES = new Set([
   "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
   "auth_method", "write_method", "gh_expiring", "connect_mode",
   "banner_id", "banner_action", "banner_tone",
+  "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
+  "storage_kind", "credential_source",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
   "terminal_session_count", "active_lane_count", "lanes_created", "lanes_archived", "commits_created",
   "push_operations", "pr_landings", "files_changed", "artifacts_captured", "automation_runs", "worker_runs",
   "active_days", "current_streak_days", "token_count", "input_token_count", "output_token_count", "call_count",
-  "duration_ms", "provider_count", "model_count", "error_count", "bytes_freed", "files_compressed", "blocked_ms",
+  "duration_ms", "wait_ms", "provider_count", "model_count", "error_count", "bytes_freed", "files_compressed", "blocked_ms",
   "failing_minutes", "attempt",
   "time_since_install_seconds",
   "available_pct", "ade_mb", "ade_pct_of_ram",
@@ -261,6 +272,7 @@ const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
   "dev_brain_running", "replay_active", "layer_applied",
   "unchanged", "cached", "safety_blocked",
+  "has_projects",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -792,9 +804,30 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "onboarding_projects_shown",
   "onboarding_completed",
   "onboarding_skipped",
-  // The in-project tour: its finish card closed, or Skip tour.
+  // The in-project tour: started, finish card closed, or Skip tour.
+  "onboarding_tour_started",
   "onboarding_tour_completed",
   "onboarding_tour_skipped",
+  // Focus Home zero-GitHub onboarding funnel (feature "home"):
+  // landing seen, first prompt attempted/blocked/sent, instant hosted project
+  // created, and cloud chat auto-opened. Closed enums and numeric ms only.
+  "home_landing_seen",
+  "home_prompt_attempted",
+  "home_prompt_blocked",
+  "home_prompt_sent",
+  "instant_project_created",
+  "cloud_chat_auto_opened",
+  // Publish to GitHub funnel (feature "projects"): started, completed, failed
+  // with closed storage_kind, credential_source, trigger, and failure_kind.
+  "publish_started",
+  "publish_completed",
+  "publish_failed",
+  // Artifacts auto-save health (feature "artifacts") and on-demand project
+  // copy outcomes (feature "projects"). Never file names, repo names, or paths.
+  "auto_save_skipped_file",
+  "auto_save_approaching_limit",
+  "auto_save_cap_hit",
+  "project_copy",
   // Onboarding & activation funnel telemetry:
   // - `provider_setup` (feature "onboarding"): provider/model setup shown,
   //   completed, or failed (with `provider` and coarse `reason`/`error_code`,
@@ -849,6 +882,10 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     ...GITHUB_CONNECT_FUNNEL_KEYS,
     // App-wide banner impression/click/dismissal (`bannerAnalytics.ts`): closed values only.
     "banner_id", "banner_action", "banner_tone",
+    // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
+    "has_projects", "project_count_bucket", "free_github_gate_mode",
+    "destination", "checkout_mode", "wait_ms", "trigger",
+    "storage_kind", "credential_source",
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -1065,8 +1102,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Reports to ADE: the error screens' report dialog and its send, the
     // public GitHub issue after a send, and ADE's automatic sends.
     "issue_report",
-    // Adding a project to this computer (action "project_clone").
+    // Adding a project to this computer (action "project_clone", "project_copy", "publish_*").
     "projects",
+    // DAEX-hosted Artifacts auto-save health (skipped files, storage limits).
+    "artifacts",
     // App-wide banners (`bannerAnalytics.ts`: shown, clicked, dismissed).
     "app_banner",
   ]),
@@ -1272,6 +1311,12 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "refused_at_sign_in_code_used_up", "refused_at_sign_in_computer_used",
     // What a saved computer-use sequence did (`cua_replay`).
     ...CUA_REPLAY_OUTCOMES,
+    // Focus Home prompt blocked & auto-open cloud chat outcomes.
+    "blocked", "deferred_hidden", "connect_failed",
+    // Artifacts auto-save skipped-file categories (never file names or paths).
+    "large_file", "secret_file", "large_and_secret",
+    // On-demand project copy outcomes (`project_copy`).
+    ...PROJECT_COPY_OUTCOMES,
   ]),
   provider: PROVIDER_VALUES,
   model_family: new Set([
@@ -1324,6 +1369,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "work_session_completed", "cli_session_started",
     // What started an agent turn (`TURN_TRIGGERS`, on the turn events).
     "user", "restart_resume", "scheduled_wake", "automation", "other",
+    // Onboarding tour triggers and Publish to GitHub entry triggers.
+    ...TOUR_TRIGGERS,
+    ...PUBLISH_TRIGGERS,
   ]),
   user_action: new Set(["accepted", "deferred", "dismissed"]),
   // A closed, code-authored vocabulary with no user data in it, which is why it
@@ -1349,7 +1397,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   // build has never heard of. The brain's user-facing sentence is NOT a
   // fallback: it is free text.
   refusal_code: new Set<string>([...ACCOUNT_MACHINE_REFUSAL_CODES, "other"]),
-  failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other"]),
+  failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other", ...PUBLISH_FAILURE_KINDS]),
   busy_reason: new Set<string>(["writer_lock", "turn_active"]),
   cause: new Set<string>([...ACCOUNT_PUBLISH_FAILURE_CAUSES, "fallback_from_daex", "fallback_from_codex"]),
   kind: new Set<string>(["memory", "swap", "wal", "cpu"]),
@@ -1378,6 +1426,12 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   banner_id: new Set<string>(APP_BANNER_ANALYTICS_IDS),
   banner_action: new Set<string>(APP_BANNER_ANALYTICS_ACTIONS),
   banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
+  project_count_bucket: new Set<string>(["0", "1", "2_5", "6_plus"]),
+  free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
+  destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
+  checkout_mode: new Set<string>(HOME_CHECKOUT_MODES),
+  storage_kind: new Set<string>(PUBLISH_STORAGE_KINDS),
+  credential_source: new Set<string>(PUBLISH_CREDENTIAL_SOURCES),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {
@@ -1424,6 +1478,9 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
   // Voice call end reasons (`voice_conversation_ended`, feature "chat").
   "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
+  // Focus Home prompt block & instant project failure reasons, plus Artifacts auto-save cap reasons.
+  "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+  "push_too_large", "file_too_large", "storage_quota",
 ]);
 
 const GITHUB_AUTH_CONNECT_MODE_SET: ReadonlySet<string> = new Set(GITHUB_AUTH_CONNECT_MODE_VALUES);

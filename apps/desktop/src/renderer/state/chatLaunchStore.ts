@@ -15,6 +15,8 @@ import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot,
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
+import type { StartCopyJobInput } from "../components/projects/projectCopyJobs";
+import type { CopyOpenTarget } from "../components/projects/projectCopies";
 import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
@@ -116,6 +118,27 @@ export const chatLaunchStore = createStore<ChatLaunchState>(() => ({
   watched: {},
 }));
 
+/**
+ * Runs `taken` once the computer holds the chat `sessionId`. A chat with no
+ * launch entry exists already. A launch only this window knows waits for its
+ * computer's first answer; one that is dropped before that never runs it.
+ */
+export function whenChatLaunchTaken(sessionId: string, taken: () => void): void {
+  const entryOf = (state: ChatLaunchState) => state.entries[sessionId]
+    ?? Object.values(state.entries).find((entry) => entry.snapshot.sessionId === sessionId);
+  const first = entryOf(chatLaunchStore.getState());
+  if (!first || first.hostSeen) {
+    taken();
+    return;
+  }
+  const stop = chatLaunchStore.subscribe((state) => {
+    const entry = state.entries[first.launchId];
+    if (entry && !entry.hostSeen) return;
+    stop();
+    if (entry) taken();
+  });
+}
+
 export function chatLaunchBindingKey(binding: OpenProjectBinding | null | undefined): string {
   return binding?.key ?? UNBOUND_CHAT_LAUNCH_BINDING_KEY;
 }
@@ -161,7 +184,26 @@ export function getChatLaunchOriginClientId(): string {
 
 export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "disposition">;
 
+/**
+ * A launch on a computer that has no copy of the project yet: this window
+ * copies the project there first, as the card's first step, then sends `start`
+ * to that computer. Null once the copy is there.
+ */
+export type ChatLaunchCopyFirst = {
+  /** Names the folder the person agreed to at Send (`destination`). */
+  job: StartCopyJobInput;
+  /** The folder is already there: nothing is copied. */
+  found: boolean;
+  /** What `start` needs once the copy is there: its address, and the args with the files saved on it. */
+  finish: (copy: CopyOpenTarget) => Promise<{
+    binding: OpenProjectBinding;
+    args: ChatLaunchArgs;
+    cli: ChatLaunchCliParams | null;
+  }>;
+};
+
 export type ChatLaunchLocalRecord = {
+  copyFirst?: ChatLaunchCopyFirst | null;
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
   /** The originating project surface that started this launch (may differ from `pin` for cross-machine launches). */
@@ -481,6 +523,68 @@ export function chatLaunchAckMark(): number {
   return hostSeenCount;
 }
 
+/**
+ * The binding whose host lists a launch. A DAEX Cloud launch is listed by the
+ * computer that started it. A launch whose project was copied to another
+ * computer first keeps its place in the tab it started in (`bindingKey`), but
+ * that other computer lists it.
+ */
+export function chatLaunchHostKey(entry: Pick<ChatLaunchEntry, "binding" | "bindingKey" | "snapshot">): string {
+  return entry.snapshot.cloud || !entry.binding ? entry.bindingKey : chatLaunchBindingKey(entry.binding);
+}
+
+/** The project copy that runs in this window before the launch has a host. */
+function chatLaunchCopyRuns(entry: ChatLaunchEntry): boolean {
+  return !entry.hostSeen
+    && !entry.snapshot.cloud
+    && entry.snapshot.stages.some((stage) => stage.id === "clone" && stage.status === "running");
+}
+
+/**
+ * Moves the copy step of a launch this window still owns. A failed copy fails
+ * the launch, and its Retry copies again; `binding` is where the launch goes
+ * on once the copy is there. Returns the step as it now stands.
+ */
+export function setChatLaunchCopyStep(
+  launchId: string,
+  step: { status: "running" | "done"; detail: string; binding?: OpenProjectBinding } | { status: "failed"; error: string },
+): ChatLaunchStage | null {
+  let result: ChatLaunchStage | null = null;
+  setEntries((entries) => {
+    const current = entries[launchId];
+    const clone = current?.snapshot.stages.find((stage) => stage.id === "clone");
+    if (!current || current.hostSeen || !clone) return null;
+    const nowIso = new Date().toISOString();
+    const running = step.status === "running";
+    const error = step.status === "failed" ? chatLaunchErrorMessage(step.error) : null;
+    result = {
+      ...clone,
+      status: step.status,
+      startedAt: running ? nowIso : clone.startedAt,
+      endedAt: running ? null : nowIso,
+      ...(step.status === "failed" ? {} : { detail: step.detail }),
+      error,
+    };
+    return {
+      ...entries,
+      [launchId]: {
+        ...current,
+        ...(step.status === "done" && step.binding ? { binding: step.binding } : {}),
+        startError: error,
+        snapshot: {
+          ...current.snapshot,
+          phase: error ? "failed" : "running",
+          error,
+          stages: current.snapshot.stages.map((stage) => (stage.id === "clone" ? result! : stage)),
+          endedAt: error ? nowIso : null,
+          updatedAt: nowIso,
+        },
+      },
+    };
+  });
+  return result;
+}
+
 /** A launch this window is about to start, shown before the host answers. */
 export function insertOptimisticChatLaunch(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
   if (snapshot.cloud) recordLaunchHeldPaths(snapshot.launchId, snapshot.prompt.attachments);
@@ -651,7 +755,7 @@ export function hydrateChatLaunches(
   setEntries((entries) => {
     const next: Record<string, ChatLaunchEntry> = {};
     for (const entry of Object.values(entries)) {
-      if (entry.bindingKey !== bindingKey || !entry.hostSeen || listMayPredate(entry)) next[entry.launchId] = entry;
+      if (chatLaunchHostKey(entry) !== bindingKey || !entry.hostSeen || listMayPredate(entry)) next[entry.launchId] = entry;
     }
     for (const snapshot of snapshots) {
       const current = entries[snapshot.launchId];
@@ -716,7 +820,8 @@ export function markChatLaunchStartFailed(launchId: string, error: unknown): voi
           ...current.snapshot,
           phase: "failed",
           error: message,
-          stages: current.snapshot.stages.map((stage) => (stage.status === "pending"
+          // A step this window finished itself (the project copy) stays done.
+          stages: current.snapshot.stages.map((stage) => (stage.status === "pending" || stage.status === "done"
             ? stage
             : { ...stage, status: "pending", error: null, startedAt: null, endedAt: null, percent: null })),
           // The clock stops at the refusal, not at whenever the card is next drawn.
@@ -1124,6 +1229,8 @@ export function resetChatLaunchStoreForTests(): void {
 export function buildOptimisticChatLaunchSnapshot(args: {
   launch: ChatLaunchArgs & { laneId: string; laneName: string };
   includeFetch: boolean;
+  /** Steps this window runs before the host has the launch (the project copy). */
+  priorStages?: ChatLaunchStage[];
   nowIso?: string;
 }): ChatLaunchSnapshot {
   return createChatLaunchSnapshot({
@@ -1131,6 +1238,7 @@ export function buildOptimisticChatLaunchSnapshot(args: {
     laneId: args.launch.laneId,
     laneName: args.launch.laneName,
     includeFetch: args.includeFetch,
+    ...(args.priorStages?.length ? { priorStages: args.priorStages } : {}),
     // The client cannot know whether a template or environment config applies;
     // the host's first snapshot adds the stage when one does.
     includeEnvironment: false,
@@ -1140,11 +1248,25 @@ export function buildOptimisticChatLaunchSnapshot(args: {
 
 /* ── Hooks ─────────────────────────────────────────────────────────────── */
 
-/** Before the host answers, a launch has nothing to cancel yet — unless `start` itself failed. */
+/** Before the host answers, a launch has nothing to cancel yet, unless `start` itself failed or this window copies the project first. */
 export function useChatLaunchHostReady(launchId: string | null | undefined): boolean {
   return useStore(chatLaunchStore, (state) => {
     const entry = launchId ? state.entries[launchId] : undefined;
-    return entry ? entry.hostSeen || entry.startError != null : true;
+    return entry ? entry.hostSeen || entry.startError != null || chatLaunchCopyRuns(entry) : true;
+  });
+}
+
+/**
+ * The computer a launch copies its project to, while the launch runs. The chat
+ * has no pin to it until the copy is there, so its label comes from here.
+ */
+export function useChatLaunchCopyComputer(launchId: string | null | undefined): string | null {
+  return useStore(chatLaunchStore, (state) => {
+    const entry = launchId ? state.entries[launchId] : undefined;
+    if (!entry || entry.snapshot.cloud || !entry.snapshot.stages.some((stage) => stage.id === "clone")) return null;
+    if (entry.binding?.kind === "remote" && entry.hostSeen) return entry.binding.runtimeName;
+    return localRecords.get(entry.launchId)?.copyFirst?.job.machine.name
+      ?? (entry.binding?.kind === "remote" ? entry.binding.runtimeName : null);
   });
 }
 

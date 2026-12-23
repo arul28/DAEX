@@ -28,7 +28,7 @@ func cloudIphoneIdleSeconds(_ phone: CloudIphoneStatus.Phone?) -> Int {
 }
 
 /// Shared live state of the account's DAEX Cloud iPhone (mirroring Desktop's
-/// `cloudPhoneLive.ts`). Tracks `personAt` driving state and provider-aware
+/// `cloudPhoneLive.ts`). Tracks `personAt` and provider-aware
 /// idle deadlines (NoMac 120 s vs Revyl 300 s) without polling on its own.
 @MainActor
 final class CloudIphoneLiveStore: ObservableObject {
@@ -42,11 +42,6 @@ final class CloudIphoneLiveStore: ObservableObject {
   private(set) var readAt: Date?
   /// When the person last tapped/drove the Cloud iPhone or tapped Keep on.
   @Published private(set) var personAt: Date?
-  /// True when the person interacted within the last 12 s.
-  var isPersonDriving: Bool {
-    guard let personAt else { return false }
-    return Date().timeIntervalSince(personAt) < 12
-  }
 
   /// Monotonic counter incremented on `clear()` (account sign-out/switch) so
   /// in-flight status polls started before sign-out cannot repopulate state.
@@ -114,11 +109,70 @@ final class CloudIphoneLiveStore: ObservableObject {
   }
 }
 
+// MARK: - Control
+
+/// Whether this viewer only watches the Cloud iPhone or drives it: the same two
+/// modes, and the same way in, as the simulator's and the emulator's viewers.
+/// While it watches, the page takes no touches.
+@MainActor
+final class CloudIphoneControl: ObservableObject, LiveStageControlModel {
+  @Published private(set) var mode: AppleDeviceViewerMode = .watching
+  private let model: CloudIphoneModel
+  private let agentHold = DeviceAgentHold()
+  private var startedAt = Date.distantPast
+
+  init(model: CloudIphoneModel) {
+    self.model = model
+  }
+
+  /// Why the picture takes no touches yet, or nil when it can.
+  var controlBlocker: String? {
+    if model.isPreview { return nil }
+    guard model.showsPhone, model.link != nil, model.linkError == nil else {
+      return "Control turns on once the picture is live."
+    }
+    return nil
+  }
+
+  func beginControl() {
+    guard mode == .watching, controlBlocker == nil else { return }
+    startedAt = Date()
+    set(.controlling)
+  }
+
+  func endControl() {
+    guard mode == .controlling else { return }
+    set(.watching)
+  }
+
+  /// Control hands itself back after five minutes without a touch, as in the
+  /// other viewers. The phone's own idle stop is sooner, unless an agent uses it.
+  func endIfIdle(lastTouch: Date?, now: Date = Date()) -> Bool {
+    let last = max(startedAt, lastTouch ?? .distantPast)
+    guard mode == .controlling, now.timeIntervalSince(last) >= AppleDeviceViewerModel.controlIdleTimeout else { return false }
+    endControl()
+    return true
+  }
+
+  func clearNotice() {}
+
+  private func set(_ next: AppleDeviceViewerMode) {
+    mode = next
+    agentHold.set(
+      next == .controlling,
+      chatSessionId: model.sessionId,
+      noun: "\(Brand.cloudName) iPhone",
+      using: model.syncService
+    )
+  }
+}
+
 // MARK: - LiveStage Cloud iPhone Viewer
 
 /// Edge-to-edge DAEX Cloud iPhone viewer hosted directly on `LiveStage`
 /// (full-screen on iPhone, beside/above/fullScreen on iPad & foldable Duo —
-/// zero reconnects on fold, rotation, or placement changes).
+/// zero reconnects on fold, rotation, or placement changes). One Floating Orb
+/// opens the shared 6-slot `LiveStageOrbMenu`; nothing else stays on the stage.
 struct CloudIphoneLiveViewer: View {
   let laneId: String
   let sessionId: String
@@ -130,19 +184,24 @@ struct CloudIphoneLiveViewer: View {
   #endif
 
   @StateObject private var model: CloudIphoneModel
+  @StateObject private var control: CloudIphoneControl
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @ObservedObject private var liveStore = CloudIphoneLiveStore.shared
-  @ObservedObject private var turns = LiveStageTurns.shared
+  @ObservedObject private var holds = WorkChatToolHoldsStore.shared
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.liveStageClose) private var stageClose
   @Environment(\.liveStageContext) private var stageContext
-  @Environment(\.duoLayout) private var duo
+  @Environment(\.livePaneFocused) private var focusedPane
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
 
   @State private var menuOpen = false
   @State private var pollGeneration = 0
   @State private var hint: String?
-  @State private var hintTask: Task<Void, Never>?
+  /// A finger held on the picture while watching, filling toward Control.
+  @State private var holdLocation: CGPoint?
+  @State private var holdProgress: CGFloat = 0
+  @State private var touchMarks: [AppleTouchMark] = []
+  @State private var tracker = LiveStageTouchTracker()
   @State private var keepingAlive = false
   @State private var cloudInspectorPresented = false
 
@@ -175,6 +234,7 @@ struct CloudIphoneLiveViewer: View {
       self.reads = true
     }
     _model = StateObject(wrappedValue: created)
+    _control = StateObject(wrappedValue: CloudIphoneControl(model: created))
   }
   #else
   init(
@@ -195,19 +255,38 @@ struct CloudIphoneLiveViewer: View {
     if let initialStatus { created.seedInitial(initialStatus) }
     self.reads = true
     _model = StateObject(wrappedValue: created)
+    _control = StateObject(wrappedValue: CloudIphoneControl(model: created))
   }
   #endif
 
   private var pollKey: String { "\(scenePhase == .active)-\(pollGeneration)" }
-  private var turnKey: String { LiveStageTurns.key("cloudIphone", context: stageContext, layout: duo) }
-  private var turned: Bool { turns.isTurned(turnKey) }
   private var status: CloudIphoneStatus? { model.status }
   private var devicePoints: CGSize { cloudIphonePointSize(status?.phone?.device) }
-  private var baseAspect: CGFloat {
+  private var drawnAspect: CGFloat {
     guard devicePoints.height > 0 else { return 402.0 / 874.0 }
     return devicePoints.width / devicePoints.height
   }
-  private var drawnAspect: CGFloat { turned ? (1.0 / baseAspect) : baseAspect }
+  private var controlling: Bool { control.mode == .controlling }
+  private var showsPhone: Bool { model.showsPhone }
+
+  private var hold: DeviceToolHold {
+    DeviceToolHold(platform: .apple, sessionId: sessionId, laneId: laneId, store: holds, syncService: syncService)
+  }
+
+  /// The hold-to-control, tap-for-orb-menu rules and the passing hint, shared
+  /// with the simulator's and the emulator's viewers.
+  private var stageTouch: LiveStageTouch {
+    LiveStageTouch(
+      hint: $hint,
+      holdLocation: $holdLocation,
+      holdProgress: $holdProgress,
+      touchMarks: $touchMarks,
+      menuOpen: $menuOpen,
+      tracker: tracker,
+      model: control
+    )
+  }
+
   private var words: CloudBalanceWords { CloudBalanceWords(accountStore.account) }
   private var minutesLeft: CloudIphoneStatus.Minutes? {
     cloudPhoneMinutesShown(status?.minutes, account: accountStore.account)
@@ -226,14 +305,12 @@ struct CloudIphoneLiveViewer: View {
   }
 
   var body: some View {
+    controlModifiers(lifecycleModifiers(viewerBody))
+  }
+
+  private var viewerBody: some View {
     GeometryReader { proxy in
       let insets = chromeInsets ?? proxy.safeAreaInsets
-      let hintBesideButton = LiveStageButtonSpot.besidePicture(
-        container: proxy.size,
-        insets: insets,
-        aspect: drawnAspect,
-        gap: presentation.pictureGap
-      ) != nil
       ZStack(alignment: .topLeading) {
         LiveStageBackdrop(presentation: presentation)
         stageContent(size: proxy.size)
@@ -242,10 +319,10 @@ struct CloudIphoneLiveViewer: View {
         // Idle countdown warning & toast/hints at bottom of stage.
         VStack(spacing: 8) {
           Spacer(minLength: 0)
-          if status?.isReady == true, !model.viaAccount {
+          if showsPhone {
             idleCountdownOverlay
           }
-          if let hint, !hintBesideButton {
+          if let hint, !menuOpen {
             LiveStageHintChip(text: hint)
           }
         }
@@ -256,11 +333,12 @@ struct CloudIphoneLiveViewer: View {
           container: proxy.size,
           insets: insets,
           storageKey: LiveStageButtonSpot.storageKey(presentation: presentation, size: proxy.size),
-          symbolName: liveStore.isPersonDriving ? "hand.point.up.left.fill" : "ellipsis",
-          alert: liveStore.isPersonDriving,
-          pictureAspect: status?.isReady == true ? drawnAspect : nil,
+          symbolName: controlling ? "hand.point.up.left.fill" : "ellipsis",
+          alert: controlling,
+          badge: hold.isWaiting,
+          defaultY: presentation.isPane ? 0.88 : 0.14,
+          pictureAspect: showsPhone ? drawnAspect : nil,
           pictureGap: presentation.pictureGap,
-          note: hintBesideButton ? hint : nil,
           isOpen: $menuOpen
         ) {
           menuPanel
@@ -274,39 +352,89 @@ struct CloudIphoneLiveViewer: View {
     .environment(\.colorScheme, .dark)
     .statusBarHidden(hidesStatusBar || presentation.isFullScreen)
     .liveStageReportsAspect(drawnAspect)
+    // While controlling, a swipe up from the bottom edge reaches the phone on
+    // the stage, not this app.
+    .defersSystemGestures(on: controlling ? .all : [])
+    .persistentSystemOverlays(presentation.isFullScreen && (controlling || !menuOpen) ? .hidden : .automatic)
     .adeToast($model.toast)
-    .task(id: pollKey) {
-      guard reads, scenePhase == .active else { return }
-      await model.run()
-    }
-    .task(id: priceReadKey) {
-      guard reads, let phoneId = status?.phone?.id,
-            accountStore.account?.pricing?.phone?.phoneId != phoneId || status?.isReady == true,
-            let client = await syncService.cloudServerClient(),
-            let owner = AccountService.shared.currentPairingAuthorization else { return }
-      if accountStore.account != nil {
-        _ = await accountStore.readAccountForPage(client)
-      } else {
-        await accountStore.refresh(client: client, owner: owner)
-      }
-    }
-    .onAppear {
-      if status?.isReady == true {
-        UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen
-      }
-    }
-    .onChange(of: status?.isReady) { _, ready in
-      UIApplication.shared.isIdleTimerDisabled = (ready == true) && presentation.isFullScreen
-    }
-    .onDisappear {
-      hintTask?.cancel()
-      UIApplication.shared.isIdleTimerDisabled = false
-    }
     .sheet(isPresented: $cloudInspectorPresented) {
       CloudPaneSheet(syncService: syncService)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
+  }
+
+  /// What is read while the viewer is up: the phone, its price, and whether an
+  /// agent waits for it.
+  private func lifecycleModifiers<Content: View>(_ content: Content) -> some View {
+    content
+      .task(id: pollKey) {
+        guard reads, scenePhase == .active else { return }
+        await model.run()
+      }
+      .task(id: priceReadKey) {
+        guard reads, let phoneId = status?.phone?.id,
+              accountStore.account?.pricing?.phone?.phoneId != phoneId || status?.isReady == true,
+              let client = await syncService.cloudServerClient(),
+              let owner = AccountService.shared.currentPairingAuthorization else { return }
+        if accountStore.account != nil {
+          _ = await accountStore.readAccountForPage(client)
+        } else {
+          await accountStore.refresh(client: client, owner: owner)
+        }
+      }
+      .task(id: scenePhase == .active) {
+        guard reads, scenePhase == .active else { return }
+        // An agent can begin to wait for the person at any time.
+        while !Task.isCancelled {
+          await hold.refresh()
+          try? await Task.sleep(for: .seconds(10))
+        }
+      }
+  }
+
+  /// When Control ends by itself, and what it changes around the picture.
+  private func controlModifiers<Content: View>(_ content: Content) -> some View {
+    content
+      .task(id: controlling) {
+        while controlling, !Task.isCancelled {
+          try? await Task.sleep(for: .seconds(15))
+          guard !Task.isCancelled else { return }
+          if control.endIfIdle(lastTouch: liveStore.personAt) {
+            stageTouch.flashHint("Control ended after 5 idle minutes.", haptic: .warning)
+          }
+        }
+      }
+      .onChange(of: control.controlBlocker) { _, blocker in
+        // The phone stopped, or its page is gone: the next touch has nowhere to go.
+        if blocker != nil { control.endControl() }
+      }
+      .onChange(of: control.mode) { _, mode in
+        if mode == .watching { stageTouch.resetHold() }
+      }
+      .onChange(of: scenePhase) { _, phase in
+        if phase != .active { stageTouch.resetHold() }
+        if phase == .background { control.endControl() }
+      }
+      .onChange(of: focusedPane) { _, focused in
+        guard !focused else { return }
+        stageTouch.resetHold()
+        control.endControl()
+      }
+      .onChange(of: hold.isWaiting, initial: true) { _, waiting in
+        guard waiting else { return }
+        stageTouch.flashHint(hold.reason.map { "The agent needs you: \($0)" } ?? "The agent needs you.", haptic: .warning, seconds: 4)
+      }
+      // The screen stays awake while the phone has it: full screen, or while
+      // controlling.
+      .onChange(of: status?.isReady == true && (presentation.isFullScreen || controlling), initial: true) { _, awake in
+        UIApplication.shared.isIdleTimerDisabled = awake
+      }
+      .onDisappear {
+        stageTouch.resetHold()
+        control.endControl()
+        UIApplication.shared.isIdleTimerDisabled = false
+      }
   }
 
   private var priceReadKey: String {
@@ -346,9 +474,9 @@ struct CloudIphoneLiveViewer: View {
 
   private func readyPicture(size: CGSize, status: CloudIphoneStatus) -> some View {
     let gap = presentation.pictureGap
-    let container = CGSize(width: max(1, size.width - gap * 2), height: max(1, size.height - gap * 2))
-    let fitted = LiveStageFit.rect(aspect: drawnAspect, in: container)
-    let innerSize = turned ? CGSize(width: fitted.height, height: fitted.width) : fitted.size
+    // A stage that opens or closes is smaller than its margins for a moment.
+    let stage = CGRect(x: gap, y: gap, width: max(0, size.width - gap * 2), height: max(0, size.height - gap * 2))
+    let fitted = LiveStageFit.rect(aspect: drawnAspect, in: stage.size)
     let radius = presentation.cornerRadius(for: fitted.size)
 
     return ZStack {
@@ -356,48 +484,71 @@ struct CloudIphoneLiveViewer: View {
       #if DEBUG
       if previewStatus != nil {
         AppleViewerPreviewPicture()
-      } else if let link = model.link, let url = cloudIphoneViewURL(link.url), model.linkError == nil {
-        NoMacViewerWebView(
-          url: url,
-          interactive: true,
-          allowsNavigation: cloudIphoneAllowsNavigation,
-          onLoadError: { model.pageFailed($0) },
-          onInteraction: { liveStore.notePersonInteraction() }
-        )
-      } else if model.linkLoading {
-        ProgressView().tint(.white)
-      } else if let error = model.linkError {
-        linkErrorView(error)
       } else {
-        ProgressView().tint(.white)
+        page
       }
       #else
-      if let link = model.link, let url = cloudIphoneViewURL(link.url), model.linkError == nil {
-        NoMacViewerWebView(
-          url: url,
-          interactive: true,
-          allowsNavigation: cloudIphoneAllowsNavigation,
-          onLoadError: { model.pageFailed($0) },
-          onInteraction: { liveStore.notePersonInteraction() }
-        )
-      } else if model.linkLoading {
-        ProgressView().tint(.white)
-      } else if let error = model.linkError {
-        linkErrorView(error)
-      } else {
-        ProgressView().tint(.white)
-      }
+      page
       #endif
     }
-    .frame(width: innerSize.width, height: innerSize.height)
-    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-    .rotationEffect(.degrees(turned ? 90 : 0))
     .frame(width: fitted.width, height: fitted.height)
-    .position(x: gap + fitted.midX, y: gap + fitted.midY)
+    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+    .overlay {
+      if controlling, presentation.isPane {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+          .strokeBorder(ADEColor.warning.opacity(0.85), lineWidth: 2)
+          .allowsHitTesting(false)
+      }
+    }
+    .position(x: stage.minX + fitted.midX, y: stage.minY + fitted.midY)
     .frame(width: size.width, height: size.height)
+    .contentShape(Rectangle())
+    .gesture(watchingGesture, isEnabled: !controlling)
+    .overlay {
+      if let holdLocation {
+        LiveStageHoldRing(progress: holdProgress)
+          .position(holdLocation)
+          .transition(.scale(scale: 0.6).combined(with: .opacity))
+          .allowsHitTesting(false)
+      }
+    }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(cloudIphoneDeviceName(status.phone?.device)) cloud screen")
+    .accessibilityHint(controlling ? "" : (menuOpen ? "Double-tap to close stream controls." : "Double-tap to open stream controls."))
+    .accessibilityAction { if !controlling { menuOpen.toggle() } }
+    .accessibilityAction(named: "Take over") { takeOver() }
     .accessibilityIdentifier("LiveStage.CloudIphone.Screen")
+  }
+
+  /// The phone's own page. It takes touches only while the person controls.
+  @ViewBuilder
+  private var page: some View {
+    if let link = model.link, let url = cloudIphoneViewURL(link.url), model.linkError == nil {
+      NoMacViewerWebView(
+        url: url,
+        interactive: controlling,
+        allowsNavigation: cloudIphoneAllowsNavigation,
+        onLoadError: { model.pageFailed($0) },
+        onInteraction: { liveStore.notePersonInteraction() }
+      )
+      .allowsHitTesting(controlling)
+    } else if let error = model.linkError, !model.linkLoading {
+      linkErrorView(error)
+    } else {
+      ProgressView().tint(.white)
+    }
+  }
+
+  /// While watching: a tap opens the menu, a hold takes control. While
+  /// controlling the page has every touch.
+  private var watchingGesture: some Gesture {
+    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+      .onChanged { value in
+        if !tracker.holdFired { stageTouch.watchingChanged(value) }
+      }
+      .onEnded { value in
+        if !stageTouch.liftAfterHold() { stageTouch.watchingEnded(value) }
+      }
   }
 
   private func linkErrorView(_ error: String) -> some View {
@@ -422,7 +573,7 @@ struct CloudIphoneLiveViewer: View {
   @ViewBuilder
   private var idleCountdownOverlay: some View {
     if let stopAt = liveStore.idleStopDate(for: status) {
-      TimelineView(.periodic(from: .now, by: 1)) { ctx in
+      TimelineView(CloudIdleCountdownSchedule(deadline: stopAt)) { ctx in
         let remaining = stopAt.timeIntervalSince(ctx.date)
         if remaining > 0, remaining <= 90 {
           let sec = Int(remaining.rounded())
@@ -619,74 +770,80 @@ struct CloudIphoneLiveViewer: View {
   // MARK: - Unified Floating Orb Menu
 
   private var orbStatusTone: LiveStageOrbStatusTone {
-    if status?.isReady == true {
-      return liveStore.isPersonDriving ? .controlling : .live
-    }
-    return .neutral
+    LiveStageDeviceOrbBuilder.statusTone(
+      deviceOff: status?.isReady != true,
+      starting: false,
+      hasAttention: hold.isWaiting,
+      controlling: controlling,
+      streaming: showsPhone
+    )
   }
 
+  /// Nothing while the phone is off or starting: the card on the stage has
+  /// Start, next to what it costs. An agent that waits is always answered.
   private var orbHero: LiveStageOrbHero {
-    guard status?.isReady == true, !model.viaAccount,
-          syncService.supportsCloudIphoneKeepAlive(sessionId: sessionId) else {
-      return .none
-    }
-    return .primary(
-      title: keepingAlive ? "Keeping on…" : "Keep on (+\(cloudIphoneIdleMinutes(status?.phone))m idle)",
-      symbol: "bolt.heart.fill",
-      tint: ADEColor.warning,
-      busy: keepingAlive,
-      disabled: model.stopping,
-      identifier: "CloudIphone.KeepOn",
-      action: keepOn
+    guard showsPhone || hold.isWaiting else { return .none }
+    return LiveStageDeviceOrbBuilder.hero(
+      deviceNoun: "iPhone",
+      idPrefix: "CloudIphone",
+      starting: false,
+      deviceOff: false,
+      canStart: false,
+      startTitle: "",
+      offReason: "",
+      offersReconnect: model.linkError != nil,
+      controlling: controlling,
+      heldByAgent: hold.isHeld,
+      agentWaiting: hold.isWaiting,
+      holdReason: hold.reason,
+      controlBlocker: control.controlBlocker,
+      onStart: {},
+      onReconnect: retry,
+      onStopControl: returnToAgent,
+      onTakeOver: takeOver
     )
   }
 
   private var orbTiles: [LiveStageOrbTile] {
-    guard status?.isReady == true, !model.viaAccount else {
-      return [
-        LiveStageOrbTile(
-          id: "status",
-          title: "Status",
-          systemImage: "cloud.fill",
-          identifier: "CloudIphone.OpenInspector"
-        ) {
-          cloudInspectorPresented = true
-        },
-      ]
-    }
-    return [
-      LiveStageOrbTile(
+    var tiles: [LiveStageOrbTile] = []
+    if showsPhone {
+      if syncService.supportsCloudIphoneKeepAlive(sessionId: sessionId) {
+        tiles.append(LiveStageOrbTile(
+          id: "keepOn",
+          title: "Keep on",
+          systemImage: "bolt.heart.fill",
+          busy: keepingAlive,
+          dimmed: model.stopping,
+          identifier: "CloudIphone.KeepOn",
+          hint: "Keeps it on for another \(cloudIphoneIdleMinutes(status?.phone)) idle minutes.",
+          action: keepOn
+        ))
+      }
+      tiles.append(LiveStageOrbTile(
         id: "screenshot",
-        title: model.screenshotting ? "Saving…" : "Screenshot",
+        title: "Screenshot",
         systemImage: "camera",
         busy: model.screenshotting,
-        dimmed: model.stopping
+        dimmed: model.stopping,
+        hint: "Saves the screen to Proof."
       ) {
         Task { await model.screenshot() }
-      },
-      LiveStageOrbTile(
-        id: "turn",
-        title: turned ? "Upright" : "Turn",
-        systemImage: turned ? "rotate.left" : "rotate.right",
-        dismissesMenu: false
-      ) {
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-          turns.toggle(turnKey)
-        }
-      },
-      LiveStageOrbTile(
-        id: "status",
-        title: "Status",
-        systemImage: "cloud.fill",
-        identifier: "CloudIphone.OpenInspector"
-      ) {
-        cloudInspectorPresented = true
-      },
-    ]
+      })
+    }
+    tiles.append(LiveStageOrbTile(
+      id: "status",
+      title: "Status",
+      systemImage: "cloud.fill",
+      identifier: "CloudIphone.OpenInspector"
+    ) {
+      cloudInspectorPresented = true
+    })
+    return tiles
   }
 
   private var menuPanel: some View {
     let canStop = status?.isReady == true || status?.isStarting == true
+    let canReturn = !controlling && hold.isHeld
     return LiveStageOrbMenu(
       title: cloudIphoneDeviceName(status?.phone?.device),
       subtitle: headerDetail,
@@ -695,7 +852,7 @@ struct CloudIphoneLiveViewer: View {
       statusHint: hint,
       placementContext: stageContext,
       tiles: orbTiles,
-      showsMore: canStop,
+      showsMore: canStop || canReturn,
       closeID: "CloudIphone.Close",
       onDismiss: { menuOpen = false },
       onClose: { stageClose?() }
@@ -709,13 +866,14 @@ struct CloudIphoneLiveViewer: View {
         orbStyle: true,
         onMenuDismiss: { menuOpen = false }
       )
-      LiveStageHoldMenuRow(
-        holdKind: "ios",
-        sessionId: sessionId,
-        laneId: laneId,
-        onActionDone: { menuOpen = false }
-      )
     } more: {
+      if canReturn {
+        Button("Return to agent", systemImage: "arrow.uturn.backward") {
+          menuOpen = false
+          returnToAgent()
+        }
+        .accessibilityIdentifier("LiveStage.HoldReturnToAgent")
+      }
       if canStop {
         Button(model.stopping ? "Stopping…" : "Stop \(Brand.cloudName) iPhone", systemImage: "stop.fill", role: .destructive) {
           menuOpen = false
@@ -733,9 +891,7 @@ struct CloudIphoneLiveViewer: View {
   /// True when an agent in this chat is actively driving the Cloud iPhone (so
   /// picking another source asks the agent instead of switching mid-turn).
   private var isAgentDrivingPhone: Bool {
-    if WorkChatToolHoldsStore.shared.hold(sessionId: sessionId, kind: "ios")?.isWaiting == true {
-      return true
-    }
+    if hold.isWaiting { return true }
     guard status?.isReady == true else { return false }
     if LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true {
       return true
@@ -750,7 +906,7 @@ struct CloudIphoneLiveViewer: View {
   private var headerDetail: String {
     var parts: [String] = []
     if status?.isReady == true {
-      parts.append(liveStore.isPersonDriving ? "You're driving" : "Live")
+      parts.append(controlling ? "Controlling" : (hold.isWaiting ? "Agent waiting" : "Watching"))
     } else if status?.isStarting == true || model.starting {
       parts.append("Starting…")
     } else {
@@ -767,6 +923,15 @@ struct CloudIphoneLiveViewer: View {
 
   // MARK: - Actions
 
+  private func takeOver() {
+    stageTouch.takeOver(hold, noun: "phone")
+  }
+
+  private func returnToAgent() {
+    control.endControl()
+    hold.handBack()
+  }
+
   private func keepOn() {
     guard !keepingAlive else { return }
     keepingAlive = true
@@ -776,9 +941,9 @@ struct CloudIphoneLiveViewer: View {
       let ok = await model.keepAlive()
       if ok {
         liveStore.notePersonInteraction()
-        flashHint("Kept on for another \(cloudIphoneIdleMinutes(status?.phone)) minutes")
+        stageTouch.flashHint("Kept on for another \(cloudIphoneIdleMinutes(status?.phone)) minutes", haptic: nil)
       } else {
-        flashHint("The phone already stopped.")
+        stageTouch.flashHint("The phone already stopped.", haptic: .warning)
       }
     }
   }
@@ -786,15 +951,5 @@ struct CloudIphoneLiveViewer: View {
   private func retry() {
     model.prepareToRetry()
     pollGeneration += 1
-  }
-
-  private func flashHint(_ text: String) {
-    hintTask?.cancel()
-    withAnimation(.easeOut(duration: 0.18)) { hint = text }
-    hintTask = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(2.4))
-      guard !Task.isCancelled else { return }
-      withAnimation(.easeOut(duration: 0.2)) { hint = nil }
-    }
   }
 }

@@ -20,11 +20,12 @@ import {
   type CloudLaunchRecord,
   type CloudTierId,
 } from "./contract";
-import { UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
+import { GIT_ORIGIN } from "../artifacts/contract";
+import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked } from "./blocks";
-import { githubOriginOf, startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
+import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
 import { cloudSizeForTier } from "./plans";
@@ -204,8 +205,8 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
   const name = multilineShortString(spec?.name, 200);
   if (!spec || !name) return "A registration needs the rule's name.";
   const project = spec.project && typeof spec.project === "object" ? spec.project as Record<string, unknown> : null;
-  const origin = githubOriginOf(project?.origin);
-  if (!origin) return "Only rules in GitHub repositories can run on DAEX Cloud.";
+  const origin = launchOriginOf(project?.origin);
+  if (!origin) return "Choose a DAEX or GitHub repository to run this rule.";
   if (!Array.isArray(spec.triggers) || spec.triggers.length === 0 || spec.triggers.length > 8) return "A rule on DAEX Cloud needs a trigger.";
   const triggers: CloudAutomationTrigger[] = [];
   for (const entry of spec.triggers) {
@@ -502,9 +503,13 @@ async function forwardOf(env: RelayEnv, row: RuleRow, origin: string): Promise<C
  */
 async function vaultColumns(facts: VaultFacts, origin: string, existing: RuleRow | null): Promise<Pick<RuleRow, "git_ok" | "limits_json" | "repo_visibility">> {
   const gitOk = facts.git === "ok" ? 1 : facts.git === "none" ? 0 : existing?.git_ok ?? null;
-  const visibility = gitOk === 0
-    ? await githubRepoVisibility(origin).then((value) => (value === "unknown" ? existing?.repo_visibility ?? null : value))
-    : existing?.repo_visibility ?? null;
+  // Never send a private hosted slug to GitHub or inherit another repository's visibility.
+  let visibility = existing?.project_origin === origin ? existing.repo_visibility : null;
+  if (GIT_ORIGIN.test(origin)) visibility = null;
+  else if (gitOk === 0) {
+    const checked = await githubRepoVisibility(origin);
+    if (checked !== "unknown") visibility = checked;
+  }
   return { git_ok: gitOk, repo_visibility: visibility, limits_json: facts.limits ? JSON.stringify(facts.limits) : existing?.limits_json ?? null };
 }
 
@@ -762,8 +767,9 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
   if (!withinShape(spec.sizeId, limits.maxShape)) {
     return failRun(env, { rule }, run.run_id, `This rule's computer is bigger than your agent limits allow (${limits.maxShape.replace("x", " CPU, ")} GB). Pick a smaller size or raise the limit in Settings › DAEX Cloud.`, now, { email: true });
   }
-  if (rule.git_ok === 0 && rule.repo_visibility === "private") {
-    return failRun(env, { rule }, run.run_id, connectGitHubSentence(spec.project.origin), now, { email: true });
+  const origin = await cloneOriginOf(env.DB, rule.user_id, spec.project.origin) ?? spec.project.origin;
+  if (!GIT_ORIGIN.test(origin) && rule.git_ok === 0 && rule.repo_visibility === "private") {
+    return failRun(env, { rule }, run.run_id, connectGitHubSentence(origin), now, { email: true });
   }
   // The day's computers, claimed in one conditional write (`started_at` is the claim): two runs of
   // the account at once can't both take the last one. A start tried again keeps the claim it made,
@@ -806,8 +812,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     launchId: run.run_id,
     kind: "chat",
     sizeId: spec.sizeId,
-    // A rule saved before a rename clones the repository's current address (`cloneOriginOf`).
-    project: { origin: (await cloneOriginOf(env.DB, rule.user_id, spec.project.origin)) ?? spec.project.origin },
+    project: { origin },
     lane: { id: laneId, name: spec.name.slice(0, 120), ...(spec.lane?.from ? { from: spec.lane.from } : {}) },
     chat: {
       provider: spec.chat.provider,
@@ -1200,7 +1205,8 @@ function decodedSegment(raw: string): string | null {
 export async function routeAutomations(request: Request, url: URL, path: string, env: RelayEnv, userId: string, deps: AutomationDeps): Promise<Response> {
   if (path === CLOUD_PATHS.automations) {
     if (request.method !== "GET") return notFound();
-    const origin = githubOriginOf(url.searchParams.get("origin"));
+    const origin = launchOriginOf(url.searchParams.get("origin"));
+    if (!origin && url.searchParams.has("origin")) return badRequest("Choose a DAEX or GitHub repository.");
     // Every address of the repository: rules registered before a rename, or by a machine that reads the other name.
     const origins = origin ? await projectKeysOf(env.DB, userId, origin) : null;
     const rules = (await env.DB.prepare(`select * from cloud_automations where user_id = ?${origins ? " and project_origin in (select value from json_each(?))" : ""} order by name limit ?`)

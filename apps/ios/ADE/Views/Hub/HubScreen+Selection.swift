@@ -38,15 +38,10 @@ extension HubScreen {
     return folders
   }
 
-  /// The cards the list shows now, under the status filter: the projects,
-  /// then the local folders. Select mode ticks and acts on these only, never
-  /// on a card the filter hides.
-  var visibleSelectablePresentations: [HubProjectPresentation] {
-    filteredHubProjectPresentations + filteredLocalSections.flatMap(\.presentations)
-  }
-
+  /// The cards the list shows now, under the status filter. Select mode ticks
+  /// and acts on these only, never on a card the filter hides.
   var selectableIds: [String] {
-    visibleSelectablePresentations.map(\.project.id)
+    filteredHubProjectPresentations.map(\.project.id)
   }
 
   func toggleSelecting() {
@@ -69,16 +64,12 @@ extension HubScreen {
     selectedIds = all.isSubset(of: selectedIds) ? [] : all
   }
 
-  /// The header's count. With the account list, the account's count: a
-  /// project hidden on this phone still counts. Without it, what the
-  /// computers show, hidden folders included.
-  var hubListCount: Int {
-    if accountProjects.governsHub { return accountProjects.liveProjects.count }
-    return hubProjectPresentations.count + hiddenEntries.filter { $0.computerKey == nil }.count
-  }
+  /// The header's count: every project in the one list, the ones hidden on
+  /// this phone included.
+  var hubListCount: Int { hubProjectPresentations.count + hiddenEntries.count }
 
   var selectedPresentations: [HubProjectPresentation] {
-    visibleSelectablePresentations.filter { selectedIds.contains($0.project.id) }
+    filteredHubProjectPresentations.filter { selectedIds.contains($0.project.id) }
   }
 
   func removeSelected() {
@@ -156,7 +147,13 @@ extension HubScreen {
       let name = machine?.displayName
         ?? (key == syncService.focusedMachineKey ? syncService.focusedMachineDisplayName : machineFleet.machine(for: key)?.name)
         ?? "Another computer"
-      index[key] = HubBuildComputer(accountKey: machine?.machineKey, name: name, reachable: syncService.startOnIsLive(key))
+      index[key] = HubBuildComputer(
+        accountKey: machine?.machineKey,
+        name: name,
+        reachable: syncService.startOnIsLive(key),
+        online: machine?.online == true,
+        isCloud: syncService.isCloudFleetKey(key)
+      )
     }
     return index
   }
@@ -266,10 +263,10 @@ extension HubScreen {
     )
   }
 
-  /// The agent page's cards: the projects, the second folders of a project,
-  /// and the local folders, so every working chat shows there.
+  /// The agent page's cards: the projects and the second folders of a
+  /// project, so every working chat shows there.
   var hubOverviewPresentations: [HubProjectPresentation] {
-    hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations)
+    hubProjectPresentations + shownDuplicateFolders
   }
 
   /// Whose hidden list loads: the account, else the machine. The account
