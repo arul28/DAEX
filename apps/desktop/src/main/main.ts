@@ -12667,7 +12667,8 @@ app.whenReady().then(async () => {
     while (postUpdateTransactionDone && !shutdownRequested) {
       const refusedForMs = localRuntimePool.updateWindowRemainingMs();
       if (refusedForMs <= 0) break;
-      await settledWithin(postUpdateTransactionDone, refusedForMs, undefined);
+      // The refusal can end early (a brain update's status file): ask again.
+      await settledWithin(postUpdateTransactionDone, Math.min(refusedForMs, 2_000), undefined);
     }
     return !shutdownRequested;
   };
@@ -12952,8 +12953,9 @@ app.whenReady().then(async () => {
         error: error instanceof Error ? error.message : String(error),
       });
       // Why it didn't open, as a notice in a window: never a dialog that
-      // holds the whole app until it is closed. With no window, one opens.
-      if (ownership) {
+      // holds the whole app until it is closed. With no window, one opens,
+      // but never while DAEX quits.
+      if (ownership && !shutdownRequested) {
         const copy = ownerNavigationFailureCopy(error);
         void (async () => {
           let win = linkNoticeWindow();

@@ -36083,6 +36083,8 @@ async function runServe(
         ...publicAccountProjectFields(record, brainAccountUserId),
         ...(withMainFolders([record], brainAccountUserId())[0]?.isMain ? { isMain: true } : {}),
         ...(record.holdsCto ? { holdsCto: true } : {}),
+        // Its folder was not read: null would tell the phone "not on GitHub".
+        ...(!record.gitOriginUrl && scopeRegistry.isOpenBlocked(record.projectId) ? { repoOwner: undefined, repoName: undefined } : {}),
         ...overrides,
       },
     );
