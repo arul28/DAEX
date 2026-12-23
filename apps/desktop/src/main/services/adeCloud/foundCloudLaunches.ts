@@ -14,16 +14,21 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { createBackoffPoller } from "../../../renderer/lib/backoffPoller";
+import type { MachineConnector } from "../machines/machineConnector";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLaneLaunchDeps, RemoteBinding } from "./cloudLaneLaunchSteps";
 import { launchFileName } from "./cloudLaunchFileCopies";
 
 type FoundCloudLaunchDeps =
-  & Pick<CloudLaneLaunchDeps, "creator" | "logger" | "emit" | "pairMachine" | "connect" | "listProjects" | "resolveBinding" | "callChatAction" | "subscribeChatLaunchEvents" | "forgetMachineConnections">
+  & Pick<CloudLaneLaunchDeps, "creator" | "logger" | "emit" | "listProjects" | "resolveBinding" | "callChatAction" | "subscribeChatLaunchEvents" | "forgetMachineConnections">
   & Required<Pick<CloudLaneLaunchDeps, "uploadAttachment">>
   & {
     /** `cloudLaneLaunchService.ts` has it: a launch sent from this app. */
     isOwn: (launchId: string) => boolean;
+    /** Reaches a machine of the account: in the background it wakes nothing and leaves alone what the person disconnected. */
+    connectMachine: MachineConnector["connect"];
+    /** Deletes this app's copies of the files that waited to go to the launch's computer. */
+    dropFiles: (launchId: string) => void;
   };
 
 /** A dropped event stream is opened again this often in a row; the host's own reads go on beside it. */
@@ -45,6 +50,8 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
   const { creator, logger } = deps;
   let account: CloudAccountState | null = null;
   let accountRead: Promise<void> | null = null;
+  /** The account every launch held here belongs to. */
+  let owner: string | null = null;
   /** The projects a window asked for since the app started. */
   const projects = new Set<string>();
 
@@ -121,16 +128,29 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
     },
   };
 
+  /** Another account signed in, or this one signed out, in this app or in a terminal: nothing of the one before stays. */
+  const checkAccount = (): void => {
+    const now = creator.getAccountUserId?.() ?? null;
+    if (now === owner) return;
+    owner = now;
+    account = null;
+    accountRead = null;
+    host.reset();
+  };
+
   const host = createCloudChatLaunchHost({
     files: () => files,
     cloud: () => {
+      checkAccount();
       const baseUrl = creator.directoryBaseUrl();
       return baseUrl ? createCloudApiClient({ baseUrl, accessToken: creator.getAccountToken, ...(creator.fetch ? { fetch: creator.fetch } : {}) }) : null;
     },
-    computers: async () => await (await creator.client()).listInstances().catch(() => null),
+    computers: () => creator.client().then((client) => client.listInstances()).catch(() => null),
     connect: async (machineKey, options) => {
-      const { targetId } = await deps.pairMachine(machineKey);
-      return await deps.connect(targetId, options) ? targetId : null;
+      const result = await deps.connectMachine(machineKey, options);
+      if (result.ok) return result.address.kind === "remote" ? result.address.targetId : null;
+      if (options.background) return null;
+      throw new Error(result.message);
     },
     projectOn: async (targetId, projectOrigin) => {
       const project = (await deps.listProjects(targetId)).find((entry) =>
@@ -143,10 +163,12 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
     catalog: () => {
       // The words of the first read come from the sizes this build knows.
       if (!account) {
+        const asked = owner;
         accountRead ??= creator.client()
-          .then(async (client) => { account = await client.getAccount(); })
+          .then((client) => client.getAccount())
+          .then((read) => { if (owner === asked) account = read; })
           .catch((error: unknown) => logger.info("cloud_found_launch.sizes_read_failed", { error: getErrorMessage(error) }))
-          .finally(() => { accountRead = null; });
+          .finally(() => { if (owner === asked) accountRead = null; });
       }
       return cloudCatalogOf(account);
     },
@@ -157,7 +179,11 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
       error: getErrorMessage(error),
     }),
     isElsewhere: deps.isOwn,
-    onEvent: deps.emit,
+    onEvent: (event) => {
+      if (event.type === "launch-removed") deps.dropFiles(event.launchId);
+      else if (event.launch.phase === "cancelled") deps.dropFiles(event.launch.launchId);
+      deps.emit(event);
+    },
     onComputerDeleted: (computer) => {
       try {
         deps.forgetMachineConnections?.(computer);
@@ -175,15 +201,20 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
   /** Known launches are asked for by their id alone. */
   const noPin = projectPin("");
   return {
-    owns: host.owns,
+    owns: (launchId: string): boolean => {
+      checkAccount();
+      return host.owns(launchId);
+    },
     /** This project's launches that are known now. A look on the account runs beside it: what it finds comes as events. */
     list: (projectOrigin: string): ChatLaunchSnapshot[] => {
+      checkAccount();
       projects.add(projectOrigin);
       void look(projectOrigin);
       return host.held(projectPin(projectOrigin));
     },
-    /** The person came back to the app: another device can have started one meanwhile. */
+    /** The person came back to the app, or the account changed: another device can have started one meanwhile. */
     lookAgain: (): void => {
+      checkAccount();
       for (const projectOrigin of projects) void look(projectOrigin);
     },
     get: (args: ChatLaunchIdArgs) => chatLaunch.get(args, noPin),
@@ -196,11 +227,6 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
       Object.fromEntries(Object.entries(localCopies).map(([file, sourcePath]) => [file, { kind: "local" as const, sourcePath }])),
     ),
     completeClient: (args: ChatLaunchCompleteClientArgs) => chatLaunch.completeClient(args, noPin),
-    /** Another account signed in, or this one signed out: nothing of it stays. */
-    reset: (): void => {
-      account = null;
-      host.reset();
-    },
     dispose: host.dispose,
   };
 }

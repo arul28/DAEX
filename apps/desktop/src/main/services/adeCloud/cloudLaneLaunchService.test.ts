@@ -1037,27 +1037,31 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     } as unknown as CloudLaunchRecord;
   }
 
-  it("shows a start another device sent, says at once that its setup failed, and starts the chat without it", async () => {
+  it("follows a start another device sent, reaches its computer after a failed setup only on a press, and keeps nothing for another account", async () => {
     let server = launchOnServer(PHONE);
-    let reachable = false;
+    let user = "me";
+    let sequence = 0;
+    let computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
+    const cancels: Array<string | null> = [];
     const events: ChatLaunchEvent[] = [];
     const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
-    const callChatAction = vi.fn(async (_binding: unknown, action: string) => ({
-      ...last()!, cloud: undefined, sequence: action === "startLaunchNow" ? 9 : 8, laneCreated: true, phase: action === "startLaunchNow" ? "running" : "failed",
+    const callChatAction = vi.fn(async (_binding: unknown, action: string) => (action === "getLaunch" && server.state === "running" ? null : {
+      ...last()!, cloud: undefined, sequence: ++sequence, laneCreated: true, phase: action === "startLaunchNow" ? "running" : "failed",
     }) as unknown as ChatLaunchSnapshot);
-    const connect = vi.fn(async () => {
-      if (!reachable) throw new Error("asleep");
-      return true;
-    });
+    const connectMachine = vi.fn(async () => ({ ok: true, address: { kind: "remote", machineKey: "k1", targetId: "box", name: "box" } }) as const);
+    const forgetMachineConnections = vi.fn();
+    const dropFiles = vi.fn();
     const found = createFoundCloudLaunches({
       creator: {
         directoryBaseUrl: () => "https://account.example",
         getAccountToken: async () => "token",
-        client: async () => ({ listInstances: async () => [{ id: "box-1", metadata: { ade_machine_key: "k1" } }], getAccount: async () => null }),
-        fetch: async (url: string) => {
-          const { pathname } = new URL(url);
+        getAccountUserId: () => user,
+        client: async () => ({ listInstances: async () => computers, getAccount: async () => null }),
+        fetch: async (url: string, init?: RequestInit) => {
+          const { pathname, searchParams } = new URL(url);
+          if (init?.method === "DELETE") cancels.push(searchParams.get("deleteComputer"));
           const body = pathname.endsWith("/messages") ? { messages: [] }
-            : pathname.endsWith(PHONE) ? server
+            : pathname.includes(PHONE) ? server
               : { launches: [server, launchOnServer(OWN), launchOnServer("33333333-3333-4333-8333-333333333333", { projectOrigin: "github.com/acme/other" })] };
           return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
         },
@@ -1065,13 +1069,18 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
       logger: { info: () => undefined, warn: () => undefined },
       emit: (event) => events.push(event),
       isOwn: (launchId) => launchId === OWN,
-      pairMachine: async () => ({ targetId: "box" }),
-      connect,
+      connectMachine,
+      dropFiles,
+      forgetMachineConnections,
       listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
       resolveBinding: async () => BINDING as never,
       callChatAction,
       subscribeChatLaunchEvents: async () => () => undefined,
       uploadAttachment: vi.fn(),
+    });
+    const failedSetup = (instanceId: string, updatedAt: number) => launchOnServer(PHONE, {
+      state: "failed", updatedAt, instanceId, error: "npm ci failed",
+      stages: launchOnServer(PHONE).stages.map((stage) => (stage.id === "environment" ? { ...stage, status: "failed", error: "npm ci failed" } : stage)),
     });
 
     // The list never waits for the account server: the launch comes as an event. This app's own launch and another project's don't.
@@ -1079,29 +1088,37 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(found.list(ORIGIN)).toMatchObject([{ launchId: PHONE, phase: "running", prompt: { text: "Fix the login" } }]);
     expect(new Set(events.map((event) => (event.type === "launch-updated" ? event.launch.launchId : event.launchId)))).toEqual(new Set([PHONE]));
-    // Nobody pressed anything: a sleeping computer is not woken for it.
-    expect(connect).toHaveBeenLastCalledWith("box", { background: true });
+    expect(connectMachine).toHaveBeenLastCalledWith("k1", { background: true });
 
-    server = launchOnServer(PHONE, {
-      state: "failed", updatedAt: 2, error: "npm ci failed",
-      stages: server.stages.map((stage) => (stage.id === "environment" ? { ...stage, status: "failed", error: "npm ci failed" } : stage)),
-    });
+    // Its setup failed: said at once, and nothing reaches for the computer, which can sleep by now, until the person does.
+    server = failedSetup("box-1", 2);
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(last()).toMatchObject({ phase: "failed", laneCreated: false });
-
-    // The person comes back to the app, and the computer answers now.
-    reachable = true;
+    expect(last()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { handedOff: false } });
+    connectMachine.mockClear();
     found.lookAgain();
-    await vi.advanceTimersByTimeAsync(100);
-    expect(last()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { handedOff: true } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connectMachine).not.toHaveBeenCalled();
     await found.startNow({ launchId: PHONE });
+    expect(connectMachine.mock.calls).toEqual([["k1", { background: false }]]);
     expect(callChatAction).toHaveBeenLastCalledWith(BINDING, "startLaunchNow", { args: { launchId: PHONE } });
-    expect(last()).toMatchObject({ phase: "running" });
+    expect(last()).toMatchObject({ phase: "running", cloud: { handedOff: true } });
 
-    // Another account: nothing of the one before stays.
-    found.reset();
-    expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
+    // It fails again, and the phone's Retry moves it to a new computer. The first one was kept for its work, so its connection stays.
+    await found.retry({ launchId: PHONE });
+    expect(last()).toMatchObject({ phase: "failed" });
+    computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
+    server = failedSetup("box-2", 4);
+    // A yes to delete the first computer's work, given on the old card, never deletes the second one's.
+    await found.cancel({ launchId: PHONE, deleteComputer: true });
+    expect(cancels).toEqual([null]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(forgetMachineConnections).not.toHaveBeenCalled();
+    expect(dropFiles).toHaveBeenCalledWith(PHONE);
+
+    // Another account signed in, in a terminal: nothing of the one before stays.
+    user = "somebody else";
     expect(found.owns(PHONE)).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
     found.dispose();
   });
 });

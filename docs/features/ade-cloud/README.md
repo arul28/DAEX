@@ -2436,9 +2436,17 @@ The words, the rows and the hand-off to the computer's brain are shared
   computer has the repository, and one that failed before that shows at the next
   focus. The list itself never waits for the account server: what is found comes
   as events. A found launch connects in the background, so it wakes no computer.
-- **A failed setup can be skipped from every host.** A launch that failed in its
-  environment step is still taken over from the computer
-  (`cloudLaunchFailedOnComputer`), and then the card has **Start anyway**.
+- **A failed setup can be skipped.** The server's record says that the lane is
+  there and only its setup failed (`cloudLaunchSetupFailed`), so the web, and
+  the desktop for a found launch, offer **Start anyway**. Nothing reaches the
+  computer until that press: it wakes the computer, takes its launch and starts
+  the agent. **Retry** before a hand-off begins again on a new computer.
+- **Nothing of one account stays for the next.** The desktop compares the
+  signed-in user before each list, call and read of found launches, so a
+  sign-out in a terminal counts too.
+- **A saved connection goes only with its computer.** A cancel or a Retry can
+  keep a computer someone used. The desktop forgets its connection after it read
+  that the account no longer has that computer.
 
 - **`running` is not "over".** The server's record says it from the moment the
   computer starts the lane, some time before it names the chat (`sessionId`).

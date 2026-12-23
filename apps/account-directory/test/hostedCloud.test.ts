@@ -41,7 +41,7 @@ async function setup(mac = false) {
   const realFetch = globalThis.fetch;
   const starts: Record<string, unknown>[] = [];
   const githubReads: string[] = [];
-  const provider = { busy: false };
+  const provider = { busy: false, deletes: false };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.hostname === "127.0.0.1") return realFetch(input, init);
@@ -68,6 +68,7 @@ async function setup(mac = false) {
       starts.push({ path: url.pathname });
       return Response.json({ status: "running" });
     }
+    if (provider.deletes && init?.method === "DELETE") return Response.json({});
     throw new Error("Unexpected provider request " + url.pathname);
   });
   const send = (method: string, path: string, body?: unknown, extra?: Record<string, string>) =>
@@ -246,6 +247,31 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
     expect(await response.json()).toMatchObject({ error: { code: gate === "on" ? "github_required" : "unverified_ip_rate_limited" } });
   }
   expect(starts).toHaveLength(0);
+});
+
+it("Cancel after the computer stopped the launch deletes the computer, and keeps one somebody used however often it is sent", async () => {
+  const { exec, rows, project, provider, launch, send } = await setup();
+  provider.deletes = true;
+  const stopped = async () => {
+    const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
+    // An app asks the computer first: its report that the launch stopped is here before the app's own cancel.
+    const report = { state: "failed", error: "The launch was stopped on the computer.", stages: [{ id: "lane", status: "done" }, { id: "agent", status: "skipped" }] };
+    expect((await send("PUT", `/cloud/launches/${launchId}/stages`, report)).status).toBe(200);
+    return { launchId, instanceId };
+  };
+  const cancel = async (launchId: string) => await (await send("DELETE", `/cloud/launches/${launchId}`)).json();
+  const deletedAt = (instanceId: string | null) => rows("select deleted_at from cloud_computers where instance_id = ?", instanceId)[0]!.deleted_at;
+
+  const unused = await stopped();
+  expect(await cancel(unused.launchId)).toMatchObject({ state: "cancelled", keptComputerId: null });
+  expect(deletedAt(unused.instanceId)).not.toBeNull();
+
+  const used = await stopped();
+  expect((await send("POST", `/cloud/instances/${used.instanceId}/use`, {})).status).toBe(200);
+  // A second window's Cancel, between the first one's two writes.
+  exec("update cloud_launches set state = 'cancelled', error = null where launch_id = ?", used.launchId);
+  for (let times = 0; times < 2; times += 1) expect(await cancel(used.launchId)).toMatchObject({ state: "cancelled", keptComputerId: used.instanceId });
+  expect(deletedAt(used.instanceId)).toBeNull();
 });
 
 it("a Mac that signed in outlives a chat that never started, and only a person's use ends its free wait", async () => {

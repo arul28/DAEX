@@ -30,6 +30,7 @@ import { requireLaunchId, type CloudLaneLaunchDeps } from "./cloudLaneLaunchStep
 import { createCtoCloudHomeService } from "./ctoCloudHomeService";
 import { createFoundCloudLaunches } from "./foundCloudLaunches";
 import { onCloudAccountChanged } from "./registerCloudIpc";
+import type { MachineConnector } from "../machines/machineConnector";
 import type { CtoCloudHomeCallRequest } from "../../../shared/ctoCloudHome";
 import { cloudLaneLaunchOutcomes, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
@@ -62,6 +63,8 @@ export function registerCloudLaneLaunchIpc(args: {
   /** Forgets this app's saved connections to a computer a cancel deleted. */
   forgetMachineConnections: (machine: { machineKey: string | null; instanceId: string }) => void;
   pairMachine: (machineKey: string) => Promise<{ targetId: string }>;
+  /** Reaches a machine of the account, for the launches other devices sent. */
+  connectMachine: MachineConnector["connect"];
   remote: RuntimeBridgeRegistration["remoteForMain"];
   /** How each launch ends, one coarse outcome (cloudLaneAnalytics.ts). */
   analytics?: CloudLaneAnalyticsCapture;
@@ -188,11 +191,18 @@ export function registerCloudLaneLaunchIpc(args: {
   /** Starts not yet held by the service (their files still copying), by launch id. */
   const starting = new Map<string, Promise<CloudLaneLaunchCallResult>>();
   // The account's other launches. Not counted: the app that sent one counts how it ends.
-  const found = createFoundCloudLaunches({ ...transport, emit: show, isOwn: (launchId) => service.owns(launchId) || starting.has(launchId) });
-  const stopAccountWatch = onCloudAccountChanged(() => {
-    found.reset();
-    found.lookAgain();
+  const found = createFoundCloudLaunches({
+    ...transport,
+    connectMachine: args.connectMachine,
+    emit: show,
+    isOwn: (launchId) => service.owns(launchId) || starting.has(launchId),
+    dropFiles: (launchId) => {
+      void fs.rm(cloudLaunchFilesDir(recordsDir, launchId), { recursive: true, force: true }).catch((error: unknown) => {
+        logger.warn("cloud_found_launch.files_left", { launchId, error: error instanceof Error ? error.message : String(error) });
+      });
+    },
   });
+  const stopAccountWatch = onCloudAccountChanged(found.lookAgain);
   app.on("browser-window-focus", found.lookAgain);
   const startLaunch = async (
     request: Partial<CloudLaneLaunchCallRequest>,

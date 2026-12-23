@@ -14261,6 +14261,7 @@ export function registerIpc({
       runtimeBridge.removeTargetsForMachine({ machineKey: machine.machineKey, hostname: machine.instanceId });
     },
     pairMachine: (machineKey) => accountBridge.pairMachine(machineKey),
+    connectMachine: machineConnector.connect,
     remote: runtimeBridge.remoteForMain,
     analytics: productAnalyticsService ?? null,
     // C4: the account's GitHub sign-in, checked before a computer is made.
