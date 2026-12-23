@@ -50,6 +50,7 @@ import { antigravityCliDir } from "../../../ai/antigravityAuth";
 import { getMachineMainLogger } from "../../../logging/machineLogger";
 import { pathKey } from "../../../shared/pathCompare";
 import type { AgentChatProviderRetry } from "../../../../../shared/types";
+import { SESSION_STALE_AFTER_MS } from "../../../../../shared/sessionCanonicalState";
 import { isAgentConversationId } from "../../../../../shared/types/teamBoard";
 
 /** One step's payload is read up to this many bytes. */
@@ -179,12 +180,18 @@ export function antigravitySwarmMemberRecord(member: Record<string, unknown>): A
     removed: member.killed === true || desired === "KILLED" || phase === "KILLED"
       ? "killed"
       : desired === "STOPPED" || phase === "STOPPED" ? "stopped" : null,
-    waits: phase === "WAITING" || wake === "MENTIONS" || wake === "ANYTHING",
+    // What would wake it says nothing about one agy has just started.
+    waits: phase === "WAITING" || (phase !== "RUNNING" && (wake === "MENTIONS" || wake === "ANYTHING")),
   };
 }
 
-/** A worker with no new step for this long is not counted as working. */
-export const ANTIGRAVITY_HELPER_SILENCE_MS = 30 * 60_000;
+/**
+ * A helper with no new step for this long is not counted as working. One inside
+ * a tool writes nothing until that tool ends, so it gets as long as a command.
+ */
+export function antigravityHelperSilenceLimitMs(inTool: boolean): number {
+  return inTool ? SESSION_STALE_AFTER_MS : 30 * 60_000;
+}
 
 /**
  * The one answer to "is this swarm worker really working", for the chat's
@@ -193,22 +200,18 @@ export const ANTIGRAVITY_HELPER_SILENCE_MS = 30 * 60_000;
  * `phase: "RUNNING"` in the roster does not mean working: agy keeps it on a
  * worker parked in `swarm_wait` (seen 1.5.32: six parked workers, all RUNNING).
  * So the worker's own log decides (`readAntigravityRunState`), and the roster
- * only while there is no log. A log that ends mid-work also needs a step newer
- * than `since`, when the process that would run the worker opened: a worker
- * cut off by a restart ends its log that way for good.
+ * only while there is no log. `silentMs` is how long ago the worker last did
+ * something in the process that runs it now, null when it did nothing there: a
+ * worker cut off by a restart ends its log mid-work for good.
  */
 export function antigravitySwarmWorkerState(
   record: AntigravitySwarmMemberRecord,
   run: AntigravityRunState | null,
-  activity: { at: number | null; since: number; now: number },
+  silentMs: number | null,
 ): AntigravitySwarmMemberState {
   if (record.removed) return record.removed;
   if (run ? run.state === "waiting" : record.waits) return "parked";
-  // Step times are whole seconds.
-  const fresh = activity.at !== null
-    && activity.at >= activity.since - 1_000
-    && activity.now - activity.at <= ANTIGRAVITY_HELPER_SILENCE_MS;
-  return fresh ? "working" : "parked";
+  return silentMs !== null && silentMs <= antigravityHelperSilenceLimitMs(run?.toolRunning === true) ? "working" : "parked";
 }
 
 /**

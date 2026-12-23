@@ -202,6 +202,7 @@ export function mapOpenCodeChildEvent(
       // A finished child continued by id is running again.
       if (!child.settled) return [];
       child.settled = false;
+      child.lastText = null;
       return [{
         type: "subagent_started",
         resumed: true,

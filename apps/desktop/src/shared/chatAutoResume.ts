@@ -852,7 +852,7 @@ export function collectRestartCancelledWork(
     const live = snapshot.status === "running";
     if (!live && !closedByRestart(snapshot.summary, snapshot.endedAt, snapshot.id)) continue;
     // A helper that stood by had nothing to lose.
-    if (snapshot.kind === "subagent" && snapshot.standby) continue;
+    if (snapshot.standby) continue;
     if (snapshot.id.startsWith("chat:") || spawnedChatRowIds.has(snapshot.id)) continue;
     const key = `subagent:${snapshot.id}`;
     if (seen.has(key)) continue;

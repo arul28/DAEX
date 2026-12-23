@@ -51,8 +51,8 @@ export type StaleRunSweepManagedSession = {
   session: { id: string };
   runtime: unknown;
   closed?: boolean;
-  /** Restart recovery ran for this chat in this process; it closes the rows the restart left open. */
-  restartRecoveryDone?: boolean;
+  /** Restart recovery read this chat's transcript and closed the rows the restart left open. */
+  restartRecoveryClosedRows?: boolean;
 };
 
 /** The child-chat row fields the verdict reads, plus what the report comes from. */
@@ -409,7 +409,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
       return { ...EMPTY_OUTCOME, subagentsLeftRunning: stale.background.length + stale.subagents.length };
     }
     // Loading it ran its restart recovery, which closed these rows already.
-    if (loadedHere && managed.restartRecoveryDone) {
+    if (loadedHere && managed.restartRecoveryClosedRows) {
       return { ...EMPTY_OUTCOME, subagentsLeftRunning: liveDelegateRowIds(sessionId, envelopes).length };
     }
 

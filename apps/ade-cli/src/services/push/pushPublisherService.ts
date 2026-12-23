@@ -4,6 +4,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import { createRepeatedFailureGate } from "../../../../desktop/src/main/services/logging/repeatedFailure";
 import { GOAL_BLOCKED_NOTICE_STATUS, GOAL_REACHED_NOTICE_STATUS } from "../../../../desktop/src/shared/chatGoals";
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../../../desktop/src/shared/types/chat";
+import { isSubagentStandbyProgress } from "../../../../desktop/src/shared/chatSubagents";
 import { approvalRequestKind, isQuestionKind } from "../../../../desktop/src/shared/pendingInputAnswers";
 import { readPendingInputSubagent } from "../../../../desktop/src/shared/pendingInputRequest";
 import {
@@ -189,6 +190,9 @@ const CHAT_REPORT_EVENT_TYPES: ReadonlySet<string> = new Set([
   "system_notice",
   "error",
   "subagent_result",
+  // Mirrors of a helper's events. The original beside each one is what counts.
+  "subagent.started",
+  "subagent.progress",
   "subagent.completed",
   "completion_report",
   "user_message_resolution",
@@ -998,6 +1002,31 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     return run.phase !== before;
   };
 
+  /** The chat has been at rest longer than a turn's trailing events take. */
+  const isRestingRun = (run: AgentRunState): boolean =>
+    isTerminalPhase(run.phase) && run.phase !== "failed" && run.lastActiveAt - run.statusSinceAt >= TERMINAL_RESUME_GRACE_MS;
+
+  /**
+   * A helper works, stands by or ended. After the chat's own turn it is
+   * background work like any other: the run is working while the helper is, and
+   * lands where the turn ended when it stops, which nothing else would say.
+   */
+  const applyHelperEvent = (
+    run: AgentRunState,
+    event: Extract<AgentChatEventEnvelope["event"], { type: "subagent_started" | "subagent_progress" | "subagent_result" }>,
+  ): void => {
+    const working = event.type === "subagent_started" || (event.type === "subagent_progress" && !isSubagentStandbyProgress(event));
+    if (!working) {
+      for (const id of [event.taskId, event.agentId]) if (id) applyBackgroundTaskUpdate(run, id, "completed");
+    } else if (isRestingRun(run) || (run.deferredTerminalPhase && run.phase === "running")) {
+      applyBackgroundTaskUpdate(run, event.taskId, "running");
+    } else if (run.phase === "starting") {
+      // The first word of this chat is a helper's: the chat itself is at rest.
+      setRunPhase(run, "completed");
+      applyBackgroundTaskUpdate(run, event.taskId, "running");
+    }
+  };
+
   /**
    * A run that keeps emitting transcript events is working, even if a provider
    * bookend already declared it done — a frozen `completed` row is precisely
@@ -1011,8 +1040,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       setRunPhase(run, "running");
       return;
     }
-    if (!isTerminalPhase(run.phase) || run.phase === "failed") return;
-    if (run.lastActiveAt - run.statusSinceAt < TERMINAL_RESUME_GRACE_MS) return;
+    if (!isRestingRun(run)) return;
     run.deferredTerminalPhase = null;
     setRunPhase(run, "running");
   };
@@ -2305,11 +2333,20 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     const goalNotice = event.type === "system_notice"
       && (event.status === GOAL_REACHED_NOTICE_STATUS || event.status === GOAL_BLOCKED_NOTICE_STATUS);
     if (!goalNotice && CHAT_REPORT_EVENT_TYPES.has(event.type)) {
-      // Reported, not worked on: the run (if any) keeps its phase.
-      if (runs.has(sessionId)) scheduleFlush(false);
+      // Reported, not worked on: the run (if any) keeps its phase, unless only this helper kept it going.
+      const reported = runs.get(sessionId);
+      if (!reported) return;
+      if (event.type === "subagent_result") {
+        markRunUpdated(reported);
+        applyHelperEvent(reported, event);
+        if (isTerminalPhase(reported.phase)) recentRuns.set(sessionId, snapshotRun(reported));
+      }
+      scheduleFlush(false);
       return;
     }
     const wasNew = !runs.has(sessionId);
+    // A helper that parked is no news of a chat nobody follows.
+    if (wasNew && event.type === "subagent_progress" && isSubagentStandbyProgress(event)) return;
     if (goalNotice && wasNew) {
       // A goal verdict lands after the turn that reached it. With no run left
       // to attach it to, the chat is at rest: alert from a settled run.
@@ -2437,6 +2474,11 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
         } else {
           settleRun(run, "completed");
         }
+        break;
+      }
+      case "subagent_started":
+      case "subagent_progress": {
+        applyHelperEvent(run, event);
         break;
       }
       case "scheduled_work_update": {

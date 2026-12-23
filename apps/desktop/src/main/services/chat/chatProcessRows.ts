@@ -67,7 +67,8 @@ export function createChatProcessRows<TChat extends { session: { id: string }; d
     let step: "start" | "progress" | "end";
     let rows = chats.get(chat);
     if (event.type === "subagent_started" || event.type === "subagent_progress" || event.type === "subagent_result") {
-      id = rows?.startIdByAgentId.get(event.taskId) ?? event.taskId;
+      id = event.taskId;
+      if (rows && !rows.open.has(id)) id = rows.startIdByAgentId.get(id) ?? rows.startIdByAgentId.get(event.agentId ?? "") ?? id;
       if (id.startsWith("chat:")) return;
       step = event.type === "subagent_started" ? "start" : event.type === "subagent_progress" ? "progress" : "end";
     } else if (event.type === "scheduled_work_update" && event.kind === "background_task") {

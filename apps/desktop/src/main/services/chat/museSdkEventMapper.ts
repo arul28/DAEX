@@ -895,8 +895,10 @@ export function mapMuseNotification(
       if (typeof item.turnId === "string" && item.turnId) state.turnByItemId.set(item.itemId, item.turnId);
       if (item.kind === "toolCall" && item.tool) state.toolByItemId.set(item.itemId, item.tool);
       noteItemFacts(item, state);
-      if (notification.method === "item/updated" || state.startedItemIds.has(item.itemId)) {
-        if ((item.kind === "subagent" || item.kind === "workflow") && item.statusLine) {
+      const helper = item.kind === "subagent" || item.kind === "workflow";
+      // An update can be the first word of a helper that started before this view opened: that opens its row.
+      if (state.startedItemIds.has(item.itemId) || (notification.method === "item/updated" && !helper)) {
+        if (helper && item.statusLine) {
           return [{
             type: "subagent_progress",
             taskId: item.itemId,

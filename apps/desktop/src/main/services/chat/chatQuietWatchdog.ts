@@ -1,3 +1,4 @@
+import { isSubagentStandbyProgress } from "../../../shared/chatSubagents";
 import type { AgentChatProviderRetry } from "../../../shared/types";
 import { CODEX_COMPACTION_STALL_MS } from "./codexAppServerFeatures";
 
@@ -125,13 +126,6 @@ const AGENT_ACTIVITY: ReadonlySet<string> = new Set([
   "structured_question",
   "pending_input_resolved",
   "subagent_started",
-  "subagent_progress",
-  "subagent_result",
-  // The canonical mirrors the chat service emits beside `subagent_started` /
-  // `subagent_progress` (`buildCanonicalAgentChatRuntimeEvent`). There is no
-  // live `subagent.completed`: `subagent_result` is a subagent's one end event.
-  "subagent.started",
-  "subagent.progress",
   "step_boundary",
   "web_search",
   "sources",
@@ -148,7 +142,25 @@ const AGENT_ACTIVITY: ReadonlySet<string> = new Set([
 export function isAgentActivityEvent(event: QuietObservedEvent): boolean {
   // ADE posts `activity: thinking/working` itself the moment a turn starts,
   // so it is not the agent answering. A provider retry or reconnect is.
-  return AGENT_ACTIVITY.has(event.type) || (event.type === "activity" && event.providerRetry === true);
+  return AGENT_ACTIVITY.has(event.type)
+    || (event.type === "activity" && event.providerRetry === true)
+    || helperWordOf(event) !== null;
+}
+
+/**
+ * What an event says of a helper or a background command: it works, or it
+ * ended. Null for one that parked, for an end DAEX's own sweep wrote, and for
+ * the canonical mirrors (`subagent.progress`), whose original says it already.
+ */
+function helperWordOf(event: QuietObservedEvent): "helper" | "helper_ended" | null {
+  if (event.stopSource === "system" || event.stopSource === "foreign-brain") return null;
+  if (event.type === "subagent_progress") return isSubagentStandbyProgress(event as Record<string, unknown>) ? null : "helper";
+  if (event.type === "subagent_result") return "helper_ended";
+  // Only its end: a monitor that keeps reporting must not hide an agent that hangs.
+  if (event.type === "scheduled_work_update" && event.kind === "background_task") {
+    return event.status === "running" || event.status === "scheduled" ? null : "helper_ended";
+  }
+  return null;
 }
 
 const COMPACTION_EVENTS: ReadonlySet<string> = new Set(["context_compact", "codex_context_compaction"]);
@@ -160,8 +172,8 @@ const COMPACTION_EVENTS: ReadonlySet<string> = new Set(["context_compact", "code
  */
 const SUSPENDED_LATENESS_MS = 60_000;
 
-/** How a silence `onQuiet` reported ended: the agent did something, one of its helpers did, or the turn is over. */
-export type QuietResolution = "activity" | "helper" | "ended";
+/** How a silence `onQuiet` reported ended: the agent did something, a helper works, a helper's work ended, or the turn is over. */
+export type QuietResolution = "activity" | "helper" | "helper_ended" | "ended";
 
 /** What an agent's own records say about a silence DAEX was told nothing about. */
 export type QuietEvidence = {
@@ -223,6 +235,8 @@ export function createChatQuietWatchdog(options: {
     watch.timer = null;
     const at = now();
     const thresholdMs = thresholdOf(watch);
+    // The clock was set back since: the wait starts over on the new time.
+    if (at < watch.waitingSince) watch.waitingSince = watch.silentSince = at;
     // Activity moved the deadline after this timer was set (throttled re-arm).
     if (at < watch.waitingSince + thresholdMs - granularity) {
       schedule(sessionId);
@@ -248,7 +262,7 @@ export function createChatQuietWatchdog(options: {
   };
 
   /** Something happened at `at`: the wait starts there, and a silence `onQuiet` reported is over. */
-  const restartWait = (watch: Watch, at: number, by: "activity" | "helper"): void => {
+  const restartWait = (watch: Watch, at: number, by: Exclude<QuietResolution, "ended">): void => {
     watch.waitingSince = at;
     watch.silentSince = at;
     if (!watch.quiet) return;
@@ -299,10 +313,10 @@ export function createChatQuietWatchdog(options: {
    * a chat this one started, or work only the provider's own log shows. The
    * chat is not quiet, though its main agent has still not answered.
    */
-  const helperActivity = (sessionId: string, at: number = now()): void => {
+  const helperActivity = (sessionId: string, at?: number, by: "helper" | "helper_ended" = "helper"): void => {
     const watch = watches.get(sessionId);
-    if (!watch || at <= watch.silentSince) return;
-    restartWait(watch, Math.min(at, now()), "helper");
+    if (!watch || (at !== undefined && at <= watch.silentSince)) return;
+    restartWait(watch, Math.min(at ?? now(), now()), by);
     schedule(sessionId);
   };
 
@@ -383,9 +397,16 @@ export function createChatQuietWatchdog(options: {
       return;
     }
     if (!isAgentActivityEvent(event)) return;
-    // A helper started in an earlier turn reports under that turn.
-    if (turnId && event.type.startsWith("subagent") && watches.get(sessionId)?.turnId !== turnId) helperActivity(sessionId);
-    else activity(sessionId, turnId);
+    const watch = watches.get(sessionId);
+    const thisTurn = !turnId || watch?.turnId === turnId;
+    // A helper's word, or a helper started by an earlier turn: the main agent has still not answered.
+    const word = helperWordOf(event) ?? (thisTurn || event.type !== "subagent_started" ? null : "helper");
+    if (!word) {
+      activity(sessionId, turnId);
+      return;
+    }
+    if (watch && thisTurn) watch.sawActivity = true;
+    helperActivity(sessionId, undefined, word);
   };
 
   return {

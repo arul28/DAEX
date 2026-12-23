@@ -101,6 +101,7 @@ export type QuietTurnSession = {
 const QUIET_ENDED_COPY: Record<QuietResolution, (name: string) => string> = {
   activity: (name) => `${name} is answering again.`,
   helper: (name) => `${name}'s subagent is working.`,
+  helper_ended: (name) => `${name}'s background work ended.`,
   ended: (name) => `${name}'s turn ended.`,
 };
 
@@ -486,7 +487,9 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       silentMs: info.silentMs,
       providerRetry: evidence?.retry ?? null,
     });
-    if (evidence) watchEvidenceBehindCard(info.sessionId, info.turnId, Date.now());
+    // From the silence's start, not from now: step times are whole seconds, and
+    // every step since then is new, since the evidence above held none.
+    if (evidence) watchEvidenceBehindCard(info.sessionId, info.turnId, info.waitingSince);
   };
 
   /**

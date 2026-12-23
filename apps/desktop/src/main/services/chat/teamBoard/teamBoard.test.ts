@@ -140,7 +140,7 @@ describe("team board readers", () => {
     writeJson(path.join(root, "config.json"), { leadSessionId: lead, members: [{ name: "escapee" }] });
     writeJson(path.join(root, "teams", "orders", "config.json"), { leadSessionId: "someone-else", members: [{ name: "migration" }] });
 
-    const read = () => readClaudeTeamBoard({ claudeSessionId: lead, cwd: null, configHomes: [root], cursor: null });
+    const read = () => readClaudeTeamBoard({ claudeSessionId: lead, cwd: null, configHomes: [root], cursor: null, activeSince: 0, leadWorking: true });
     const stale = await read();
     expect(stale?.teamId).toBe("orders");
     expect(stale?.members.map((member) => member.name)).toEqual(["team-lead", "migration"]);

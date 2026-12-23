@@ -164,7 +164,7 @@ async function memberOf(name: string, raw: RawMember, args: { coordinatorId: str
   const atMs = run?.atMs ?? null;
   const worker = record.removed
     ?? args.liveState?.(conversationId)
-    ?? antigravitySwarmWorkerState(record, run, { at: atMs, since: args.activeSince, now: Date.now() });
+    ?? antigravitySwarmWorkerState(record, run, atMs !== null && atMs >= args.activeSince ? Date.now() - atMs : null);
   const state: TeamBoardMemberState = worker === "working" ? "working" : worker === "parked" ? "waiting" : "retired";
   const readable = Boolean(conversationId) && isAgentConversationId(conversationId) && !lead;
   return {

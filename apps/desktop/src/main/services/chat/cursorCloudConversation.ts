@@ -309,6 +309,23 @@ export function nextCursorCloudMirrorDelay(
 /** One `task` call in a run's conversation, with its result once it ended. Its step carries no call id. */
 export type CloudTask = { args: Record<string, unknown> | null; result: Record<string, unknown> | null };
 
+/**
+ * How every helper call of this description ended. The record names no ids, so
+ * two calls of one description cannot be told apart: null unless all of them
+ * ended the same way, and Cursor's own report only when there is one call.
+ */
+export function cloudTaskOutcome(tasks: readonly CloudTask[], description: string): CloudTask | null {
+  const calls = tasks.filter((task) => task.args?.description === description);
+  const [first, ...rest] = calls;
+  if (!first?.result) return null;
+  if (!rest.length) return first;
+  const inBackground = (task: CloudTask) => asRecord(task.result?.value)?.isBackground === true;
+  const agree = rest.every((task) => task.result?.status === first.result?.status && inBackground(task) === inBackground(first));
+  return agree
+    ? { args: { description }, result: { status: first.result.status, value: { isBackground: inBackground(first) } } }
+    : null;
+}
+
 export function cloudTasks(conversation: unknown): CloudTask[] {
   const tasks: CloudTask[] = [];
   for (const raw of flattenCloudConversationMessages(conversation)) {
