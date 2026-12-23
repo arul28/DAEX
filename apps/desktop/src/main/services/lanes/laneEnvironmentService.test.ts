@@ -181,6 +181,24 @@ describePosix("laneEnvironmentService setup steps", () => {
   });
 });
 
+describe("laneEnvironmentService template copies", () => {
+  it.each([
+    { step: "copy-paths", config: { copyPaths: [{ source: ".claude/settings.local.json" }, { source: "present.txt" }] }, missing: "settings.local.json" },
+    { step: "env-files", config: { envFiles: [{ source: ".env", dest: ".env" }, { source: "present.txt", dest: "present.txt" }] }, missing: ".env" },
+  ])("$step: a file the project folder doesn't have is skipped and named, and the rest is copied", async ({ step, config, missing }) => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.projectRoot, "present.txt"), "here");
+
+    const progress = await f.make().initLaneEnvironment(f.lane, config, {});
+
+    expect(progress.overallStatus).toBe("completed");
+    expect(statuses(progress)).toEqual([`${step}:completed`]);
+    // First in the label: the iPhone's launch card cuts it to one line.
+    expect(progress.steps[0]!.label.startsWith(missing)).toBe(true);
+    expect(fs.readFileSync(path.join(f.worktreePath, "present.txt"), "utf8")).toBe("here");
+  });
+});
+
 describe("lane setup CPU throttling", () => {
   it("applies PRIORITY_BELOW_NORMAL best-effort and swallows sandbox/exited-pid errors", () => {
     const calls: Array<{ pid: number; priority: number }> = [];
