@@ -44,6 +44,9 @@ import {
   type CloudMacViewLink,
   type CloudScoutTexts,
   type CloudSessionCopy,
+  type CloudUpstreamHome,
+  type CloudUpstreamIssueDetail,
+  type CloudUpstreamTask,
   CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
 } from "../../../../account-directory/src/cloud/contract";
 import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
@@ -89,6 +92,11 @@ export type AdeCloudAccountCall =
   | { call: "activeLaunches" }
   /** Cancels an in-flight launch (`DELETE /cloud/launches/:id`). */
   | { call: "cancelLaunch"; launchId: string }
+  /** DAEX Upstream (`GET /cloud/upstream`): its projects, their open issues, and what this account started. */
+  | { call: "upstreamHome" }
+  | { call: "upstreamIssue"; repo: string; number: number }
+  /** Takes an Upstream issue for a launch about to begin. The same launch again is the same task. */
+  | { call: "upstreamStart"; repo: string; number: number; launchId: string }
   /** Texting a scout from the phone's Messages app (`/cloud/scout-texts`). Wakes nothing. */
   | { call: "scoutTexts" }
   /** Sets texting up, or moves it to another scout. `phone` may be left out for a move. `photo`: base64 JPEG for the contact. */
@@ -122,6 +130,9 @@ export type AdeCloudAccountResults = {
   botLaunchStatus: CloudLaunchRecord | null;
   activeLaunches: CloudLaunchList | null;
   cancelLaunch: CloudLaunchRecord | null;
+  upstreamHome: CloudUpstreamHome | null;
+  upstreamIssue: CloudUpstreamIssueDetail;
+  upstreamStart: CloudUpstreamTask;
   scoutTexts: CloudScoutTexts | null;
   setUpScoutTexts: CloudScoutTexts;
   turnOffScoutTexts: CloudScoutTexts | null;
@@ -168,6 +179,12 @@ function id(value: unknown, what: string): string {
   const parsed = text(value, 128);
   if (!parsed || !ID.test(parsed)) throw new InvalidCall(`${BRAND.NAME} couldn't read the ${what} for this request.`);
   return parsed;
+}
+
+function upstreamIssueOf(call: Record<string, unknown>): { repo: string; number: number } {
+  const repo = required(call.repo, 200, "project");
+  if (typeof call.number !== "number" || !Number.isSafeInteger(call.number) || call.number <= 0) throw new InvalidCall(`${BRAND.NAME} couldn't read the issue for this request.`);
+  return { repo, number: call.number };
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -253,6 +270,14 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
   switch (call.call) {
     case "account":
       return await api.account();
+    case "upstreamHome":
+      return await api.upstreamHome();
+    case "upstreamIssue": {
+      const issue = upstreamIssueOf(call);
+      return await api.upstreamIssue(issue.repo, issue.number);
+    }
+    case "upstreamStart":
+      return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
     case "signIns":
       return await api.accountSignIns();
     case "automations":

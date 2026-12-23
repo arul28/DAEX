@@ -59,6 +59,7 @@ export const EVENTS = Object.freeze({
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
   SCOUT_TEXTS: "ade_scout_texts",
+  UPSTREAM_TASK: "ade_upstream_task",
   ARTIFACTS: "ade_artifacts",
   FREE_MODELS_REFUSED: "ade_free_models_refused",
   FREE_MODELS_BAR: "ade_free_models_bar",
@@ -423,7 +424,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
-  EVENTS.ARTIFACTS, EVENTS.SCOUT_TEXTS,
+  EVENTS.ARTIFACTS, EVENTS.SCOUT_TEXTS, EVENTS.UPSTREAM_TASK,
   EVENTS.GITHUB_APP_CONNECT,
   EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
 ]);
@@ -2019,7 +2020,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "instant-zero-github-project-outcomes",
           "Instant zero-GitHub hosted projects and auto-open chat",
-          "Daily instant hosted project creations (completed vs failed) alongside auto-open cloud chat outcomes (opened, deferred_hidden, timed_out, connect_failed).",
+          "Daily instant hosted project creations (completed vs failed) alongside auto-open cloud chat outcomes (opened, timed_out).",
           trends({
             series: [
               eventNode(EVENTS.FEATURE_USED, "Instant project created", {

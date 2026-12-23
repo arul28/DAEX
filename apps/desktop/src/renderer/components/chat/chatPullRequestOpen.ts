@@ -111,11 +111,19 @@ export async function openPullRequest(
     return;
   }
   const lane = context.lanes?.find((row) => row.id === pr.laneId) ?? null;
-  if (lane) {
+  // The chat's own PR needs no lane row: the window's lists leave some lanes out (`state/upstreamLanes`).
+  const ownPr = Boolean(scope.sessionId) && scope.laneId === pr.laneId;
+  const host = ownPr ? visitingPrHostOnScreen() : null;
+  if (host) {
+    // A side chat has no tools of its own: the chat of this lane beside it takes the PR.
+    openPrInChatToolsPane({ laneId: pr.laneId, sessionId: host === scope.sessionId ? host : null, prId: pr.id });
+    return;
+  }
+  if (lane && !ownPr) {
     const chats = (context.sessions ?? []).filter((row) => row.laneId === lane.id && !row.ptyId);
     const latestChat = [...chats].sort((a, b) =>
       Date.parse(b.lastActivityAt ?? b.startedAt) - Date.parse(a.lastActivityAt ?? a.startedAt))[0] ?? null;
-    if (scope.sessionId && scope.laneId !== lane.id && canHostVisitingPr(scope.sessionId)) {
+    if (scope.sessionId && canHostVisitingPr(scope.sessionId)) {
       // Another lane's PR: a tab in THIS chat's PR tool, on this chat's machine.
       openVisitingPr(scope.sessionId, {
         prId: pr.id,
@@ -134,14 +142,7 @@ export async function openPullRequest(
       requestWorkTool("pr");
       return;
     }
-    if (scope.sessionId && scope.laneId === lane.id) {
-      const host = visitingPrHostOnScreen();
-      if (host) {
-        // A side chat has no tools of its own: the chat of this lane beside it takes the PR.
-        openPrInChatToolsPane({ laneId: lane.id, sessionId: host === scope.sessionId ? host : null, prId: pr.id });
-        return;
-      }
-    } else if (latestChat && !isPoppedOutWindow()) {
+    if (latestChat && !isPoppedOutWindow()) {
       navigateToAppTarget({ kind: "chat", sessionId: latestChat.id, laneId: lane.id });
       openPrInChatToolsPane({ laneId: lane.id, sessionId: latestChat.id, prId: pr.id });
       return;

@@ -18,7 +18,7 @@ import {
   readUnifiedPermissionFromNativeControls,
   claudeSelectionMode,
 } from "../../lib/nativeLaunchControls";
-import { ModelPicker } from "./ModelPicker/ModelPicker";
+import { ModelPicker, type ModelPickerProps } from "./ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "./ModelPicker/ReasoningEffortPicker";
 import { resolveModelDescriptorWithRuntimeCatalog } from "./ModelPicker/modelCatalog";
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
@@ -263,12 +263,18 @@ export function SessionLaunchModelControls({
   onChange,
   disabled = false,
   showSessionType = true,
+  pickerProps,
   onOpenHarnessSettings,
 }: {
   config: SessionLaunchModelConfig;
   onChange: (patch: Partial<SessionLaunchModelConfig>) => void;
   disabled?: boolean;
   showSessionType?: boolean;
+  /** Which models the picker lists, for a launch that does not run on this window's machine (DAEX Cloud). */
+  pickerProps?: Pick<
+    ModelPickerProps,
+    "availableModelIds" | "constrainToAvailableModelIds" | "skipRuntimeCatalogFilter" | "providerAuthStatus" | "offersAdeFreeModels" | "openCodeAssumed" | "emptyLabel"
+  >;
   /** Opens Settings › Providers › Custom from the Custom empty state. */
   onOpenHarnessSettings?: () => void;
 }) {
@@ -307,6 +313,7 @@ export function SessionLaunchModelControls({
         />
       ) : null}
       <ModelPicker
+        {...pickerProps}
         value={config.modelId}
         onChange={(modelId, options) => onChange({
           modelId,

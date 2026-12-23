@@ -12,7 +12,7 @@ private let cloudLaunchLog = Logger(subsystem: "com.ade.ios", category: "cloud-l
 // account project's id. The server makes the computer, clones the repo, waits
 // for the provider sign-in and sends the first message, which it keeps, so
 // the app may close. The web app sends the same request
-// (`apps/desktop/src/renderer/state/accountCloudLaunches.ts`); the contract
+// (`apps/desktop/src/renderer/webclient/adapter/cloudChatLaunches.ts`); the contract
 // is `apps/account-directory/src/cloud/contract.ts` (read in
 // `CloudLaunchContract.swift`; start args in `CloudLaunchArgs.swift`, setup
 // steps in `CloudSetupSteps.swift`).
@@ -130,8 +130,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// refusal never makes it discardable.
   private var startsMaybeMade: Set<String> = []
   /// Finished or failed launches the person hid on this phone, kept per
-  /// account for two weeks (the server lists a failure for a day), as the
-  /// desktop keeps them (`accountCloudLaunches.ts`). Never shared between accounts.
+  /// account for two weeks (the server lists a failure for a day). Never shared
+  /// between accounts.
   @Published private var hiddenIds: Set<String> = []
   /// The account whose hidden ids `hiddenIds` holds; nil before the first read.
   private var hiddenIdsUserId: String?
@@ -193,7 +193,7 @@ final class AccountCloudLaunchStore: ObservableObject {
 
   /// A failed launch whose lane runs on another computer now: a later launch
   /// replaced it, so it is nothing to retry (a Retry would give the lane a
-  /// second computer). The web's rule (`WebCloudSetupCards`).
+  /// second computer).
   func isReplaced(_ launchId: String, instances: [CloudServerInstance]) -> Bool {
     guard let record = entries.first(where: { $0.launchId == launchId })?.record,
           record.state == "failed",

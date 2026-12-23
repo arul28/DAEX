@@ -105,6 +105,9 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from account_lane_index_state where user_id = ?").bind(userId),
     // The model picker's favorites (model ids only).
     env.DB.prepare("delete from account_model_favorites where user_id = ?").bind(userId),
+    // DAEX Upstream: the issues it started and its place on the testers list. The pull requests are the person's own, on GitHub.
+    env.DB.prepare("delete from cloud_upstream_tasks where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_upstream_testers where user_id = ?").bind(userId),
     // The spend cap's counted turns (repository addresses, providers, costs) and day counts.
     env.DB.prepare("delete from account_spend_turns where user_id = ?").bind(userId),
     env.DB.prepare("delete from account_spend_days where user_id = ?").bind(userId),

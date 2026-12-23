@@ -3,15 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { runGitOrThrow } from "../git/git";
-import { createProjectCopyService } from "./projectCopyService";
+import { createProjectCopyService, type ReadAccountProjectsFn } from "./projectCopyService";
 
-function copyFixture(url: string, locked = false) {
+function copyFixture(url: string, locked = false, readAccountProjects?: ReadAccountProjectsFn) {
   const parentDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "copy-")));
   const add = vi.fn(() => ({ projectId: "project", displayName: "project" }));
   const registered: { rootPath: string; gitOriginUrl: string }[] = [];
   const service = createProjectCopyService({
     registry: { path: path.join(parentDir, "registry.json"), list: () => registered, add },
     user: () => null,
+    readAccountProjects,
     clone: async (input) => {
       expect(input.url).toBe(url);
       const cwd = path.join(input.parentDir, "project");
@@ -45,6 +46,18 @@ it("preserves SSH transport when installing a verified checkout", async () => {
   try {
     expect(await service.legacy(input)).toMatchObject({ rootPath: target });
     expect(fs.existsSync(path.join(target, ".git", "HEAD"))).toBe(true);
+  } finally {
+    cleanup();
+  }
+});
+
+it("copies a repository when the account's project list comes in after the plan", async () => {
+  // A new cloud computer reads that list while its launch clones.
+  const row = { id: "account-project", name: "project", repoKey: "repo:github.com/example/project", aliases: [] } as unknown as ReturnType<ReadAccountProjectsFn>[number];
+  const read = vi.fn<Parameters<ReadAccountProjectsFn>, ReturnType<ReadAccountProjectsFn>>(() => [row]).mockReturnValueOnce([]);
+  const { service, input, target, cleanup } = copyFixture("https://github.com/example/project.git", false, read);
+  try {
+    expect(await service.legacy(input)).toMatchObject({ rootPath: target });
   } finally {
     cleanup();
   }

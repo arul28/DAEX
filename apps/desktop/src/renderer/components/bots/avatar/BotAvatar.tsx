@@ -13,6 +13,7 @@ import {
   isBotOneShotClip,
   loadBotSheet,
   watchBotMotion,
+  type BotAvatarAnimal,
   type BotClip,
   type BotSheet,
 } from "./botSprites";
@@ -47,8 +48,11 @@ import "./botAvatar.css";
  *   sheet only when it is about to play. `natural` draws the shipped files.
  */
 
+/** What an avatar can draw: a scout's look, or one with Upstream's otter. */
+export type BotAvatarLook = Omit<BotLook, "animal"> & { animal: BotAvatarAnimal };
+
 export type BotAvatarProps = {
-  look: BotLook;
+  look: BotAvatarLook;
   /** Width and height in CSS px. Use whole numbers: a sheet frame is stepped by its own width. */
   size: number;
   /**
@@ -82,7 +86,7 @@ export type BotAvatarProps = {
 const DEFAULT_GROUP = "window";
 
 /** The animals dark enough to lose their outline on a dark surface (`botAvatar.css` gives them a faint rim). */
-const DARK_ANIMALS: ReadonlySet<BotLook["animal"]> = new Set(["bear"]);
+const DARK_ANIMALS: ReadonlySet<BotAvatarAnimal> = new Set(["bear"]);
 
 function rootStyle(size: number): React.CSSProperties {
   return { width: size, height: size };
@@ -143,7 +147,7 @@ function SkinnedStill({ url, hue, size }: { url: string; hue: number; size: numb
 }
 
 /** The still image: a plain `<img>` for `natural`, the recoloured copy for any other skin. */
-function StillImage({ look, size }: { look: BotLook; size: number }) {
+function StillImage({ look, size }: { look: BotAvatarLook; size: number }) {
   const url = botStillUrl(look.animal, size);
   const hue = botSkinHue(look.skin);
   if (hue === 0) return <img className="bot-av-still" src={url} width={size} height={size} alt="" draggable={false} decoding="async" />;

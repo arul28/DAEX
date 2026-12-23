@@ -118,6 +118,7 @@ import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
+import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
 import { claimSessionsLiveFirst, machineIsCloudResting, rowShowsConnected } from "./cloudRestingRows";
 import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { useStableBinding } from "./laneMachineRouting";
@@ -953,9 +954,9 @@ function useRetainedScopeInputs(enabled: boolean): {
  */
 export function useRetainedCrossMachineSlices(): readonly CrossMachineMachineLanes[] {
   const { projectStateKey, projectBinding } = useRetainedScopeInputs(true);
-  return useRootAppStore((state) => (
+  return useSlicesWithoutUpstream(useRootAppStore((state) => (
     reconcileRetainedSlot(state, projectStateKey, resolveRepoKeyForScope(projectStateKey, projectBinding)).slices
-  ));
+  )));
 }
 
 function machineEntryForBindingKey(
@@ -4791,11 +4792,42 @@ export async function confirmForeignLaneDeleted(machineId: string, laneId: strin
   }
 }
 
+/** Everyone who uses the union now, oldest first. `front`: a page over the project tabs, with a repository of its own. */
+let scopeHolders: readonly { scope: CrossMachineLaneScope; front: boolean }[] = [];
+
+function frontScopeHolder(): (typeof scopeHolders)[number] | null {
+  return scopeHolders.filter((holder) => holder.front).at(-1) ?? null;
+}
+
 /**
  * Starts (or joins) the union sync for a repo scope. Ref-counted: many mounted
- * consumers share ONE set of subscriptions and one fetch path.
+ * consumers share ONE set of subscriptions and one fetch path, on the scope of
+ * the newest. A `front` consumer keeps its scope until it stops: the shell
+ * reads for the project tab behind it all the time, and starts at any moment.
  */
-export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => void {
+export function startCrossMachineLaneSync(ownScope: CrossMachineLaneScope, options: { front?: boolean } = {}): () => void {
+  const holder = { scope: ownScope, front: options.front === true };
+  scopeHolders = [...scopeHolders, holder];
+  joinScope(frontScopeHolder()?.scope ?? ownScope);
+  return () => {
+    if (!scopeHolders.includes(holder)) return;
+    scopeHolders = scopeHolders.filter((entry) => entry !== holder);
+    runtime.refCount = scopeHolders.length;
+    if (runtime.refCount === 0) {
+      detach();
+      return;
+    }
+    if (!holder.front) return;
+    // After this commit: an effect that only restarts, or the tab that comes in front, starts its own first.
+    queueMicrotask(() => {
+      const next = frontScopeHolder() ?? scopeHolders.at(-1);
+      if (next && !sameScope(runtime.scope, next.scope)) joinScope(next.scope);
+    });
+  };
+}
+
+/** Points the shared runtime at a scope, for everyone in `scopeHolders`. */
+function joinScope(scope: CrossMachineLaneScope): void {
   const scopeChanged = !sameScope(runtime.scope, scope);
   if (scopeChanged) {
     const preserveExistingIntent = runtime.scope.scopeKey === scope.scopeKey;
@@ -4826,12 +4858,13 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     takeSavedSeedPending();
   }
   runtime.scope = scope;
-  runtime.refCount += 1;
-  if (runtime.refCount === 1) attach();
+  const first = runtime.refCount === 0;
+  runtime.refCount = scopeHolders.length;
+  if (first) attach();
   else if (scopeChanged) retargetTabFeed();
   // The saved copy came back while the union was detached on this same scope.
   if (!scopeChanged && takeSavedSeedPending()) seedKeptSlices(scope, undefined, { savedOnly: true });
-  if (scopeChanged || runtime.refCount === 1) {
+  if (scopeChanged || first) {
     scheduleRefresh("status");
     // Before a first connection snapshot every saved computer would look deleted.
     if (connectionSnapshotSeen) {
@@ -4839,10 +4872,6 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
       connectUnpairedRunningCloudLanes();
     }
   }
-  return () => {
-    runtime.refCount = Math.max(0, runtime.refCount - 1);
-    if (runtime.refCount === 0) detach();
-  };
 }
 
 /** Test seam — the sync engine is a module singleton. */
@@ -4856,6 +4885,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   keptReadClocks = null;
   resetSliceFreshness();
   runtime.refCount = 0;
+  scopeHolders = [];
   forgetKeptSlices();
   runtime.connections = [];
   pendingForeignOptimisticSessionsByBinding.clear();
@@ -4885,9 +4915,10 @@ export function resetCrossMachineLaneSyncForTest(): void {
  * without deriving any rows. Every surface that shows other machines' lanes
  * (Work, Lanes, Files) mounts this while visible; the runtime below keeps ONE
  * set of subscriptions and one bounded refresh across all of them, so a second
- * consumer adds no reads.
+ * consumer adds no reads. `front`: the surface covers the project tabs and has a
+ * repository of its own, so no surface of a tab behind it may take the sync.
  */
-export function useCrossMachineLaneSync(active = true): void {
+export function useCrossMachineLaneSync(active = true, front = false): void {
   const projectBinding = useAppStore((state) => state.projectBinding);
   const tabBinding = useStableBinding(projectBinding);
   // Read by the identity effect below, which restarts only on the binding's ids.
@@ -5122,7 +5153,7 @@ export function useCrossMachineLaneSync(active = true): void {
     () => {
       if (!active) return undefined;
       if (repoOriginUrl === undefined) {
-        rootAppStoreApi.getState().applyCrossMachineLaneScope(scopeKey);
+        if (!frontScopeHolder()) rootAppStoreApi.getState().applyCrossMachineLaneScope(scopeKey);
         return undefined;
       }
       return startCrossMachineLaneSync({
@@ -5135,9 +5166,9 @@ export function useCrossMachineLaneSync(active = true): void {
         thisMachineBinding,
         thisMachineOtherBindings,
         tabBinding,
-      });
+      }, { front });
     },
-    [active, boundProjectId, boundTargetId, repoAccountProjectId, repoDisplayName, repoOriginUrl, scopeKey, tabBinding, thisMachineBinding, thisMachineOtherBindings],
+    [active, front, boundProjectId, boundTargetId, repoAccountProjectId, repoDisplayName, repoOriginUrl, scopeKey, tabBinding, thisMachineBinding, thisMachineOtherBindings],
   );
 }
 
@@ -5180,7 +5211,7 @@ export function useCrossMachineLaneUnion(
   }, [localSessions]);
   const localLanes = useAppStore((state) => state.lanes);
   const projectBinding = useAppStore((state) => state.projectBinding);
-  const rawMachines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const rawMachines = useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachineLanesByMachineId));
   // A settle, snooze or wake pressed on another machine's row reads on its card
   // and menu at once, as it does in the filing (`sessionLifecycleOptimism`).
   const decorateLifecycle = useLifecycleRowDecorator();

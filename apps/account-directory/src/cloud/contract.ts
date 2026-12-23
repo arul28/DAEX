@@ -265,6 +265,10 @@ export const CLOUD_PATHS = {
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
   snapshots: "/cloud/snapshots",
+  /** DAEX Upstream (`upstream.ts`): `GET` its page, one issue (`?repo=&number=`), and `POST CloudUpstreamStart`. 404 for an account it does not reach. */
+  upstream: "/cloud/upstream",
+  upstreamIssue: "/cloud/upstream/issue",
+  upstreamTasks: "/cloud/upstream/tasks",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -1240,6 +1244,12 @@ export type CloudDiskRefusalReason = "plan_disk" | "needs_approval" | "extra_off
 
 export type CloudAccountState = {
   freeGithubGate?: "on" | "open";
+  /**
+   * DAEX Upstream reaches this account (`upstream.ts`): the client shows its
+   * page. `chats` are its latest tasks, so a click on one of their chats
+   * anywhere opens it on that page. Absent: it does not reach it, or an older server.
+   */
+  upstream?: { chats: CloudUpstreamChat[] };
   /**
    * Pricing v3: the ad price, what each computer and the iPhone cost now, and
    * the ads switch (`adPrice.ts`). Sent only when the server's `pricing_v3`
@@ -3231,6 +3241,95 @@ export type CloudProjectOverview = {
   deletingSoon: Array<{ instanceId: string; laneId: string | null; deletesAt: number }>;
   checkedAt: number;
 };
+
+/* ---- DAEX Upstream (`upstream.ts`): a person's own AI plan on the issues of open source projects ---- */
+
+export type CloudUpstreamPerson = { login: string; avatarUrl: string | null };
+
+export type CloudUpstreamProject = {
+  /** GitHub's own spelling of `owner/name`. */
+  repo: string;
+  name: string;
+  owner: CloudUpstreamPerson;
+  description: string | null;
+};
+
+/** Why an issue is not offered: a pull request is open for it, somebody has it, or another person works on it with Upstream. */
+export type CloudUpstreamTaken =
+  | { by: "pull"; number: number; url: string }
+  | { by: "person"; login: string }
+  | { by: "upstream" };
+
+export type CloudUpstreamIssue = {
+  repo: string;
+  number: number;
+  title: string;
+  /** The start of the issue in plain words, one line. */
+  excerpt: string;
+  url: string;
+  author: CloudUpstreamPerson;
+  /** `color` is GitHub's hex without `#`. */
+  labels: Array<{ name: string; color: string }>;
+  assignees: CloudUpstreamPerson[];
+  milestone: string | null;
+  comments: number;
+  createdAt: number;
+  updatedAt: number;
+  taken: CloudUpstreamTaken | null;
+};
+
+export type CloudUpstreamPullState = "open" | "draft" | "merged" | "closed";
+
+/** Which chat works on which issue. The chat and its lane have the id of the launch that made them. */
+export type CloudUpstreamChat = { laneId: string; repo: string; number: number };
+
+/** One issue this account started. */
+export type CloudUpstreamTask = {
+  /** The task's lane, which has the id of the launch that made it. */
+  laneId: string;
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  startedAt: number;
+  pull: { number: number; url: string; state: CloudUpstreamPullState; closedAt: number | null } | null;
+  /** How its launch stands until the agent runs: `failed` can be tried again from its chat, and holds the issue for nobody. Null once it ran. */
+  launch: "starting" | "failed" | null;
+  /** Its lane and chats were deleted. Only a task with a pull request outlives them. */
+  gone: boolean;
+};
+
+/** `GET /cloud/upstream`. */
+export type CloudUpstreamHome = {
+  projects: CloudUpstreamProject[];
+  /** Newest first in each project. The taken ones are here too, each with its reason. */
+  issues: CloudUpstreamIssue[];
+  /** Newest first. */
+  tasks: CloudUpstreamTask[];
+  /** Projects GitHub did not answer for yet: the client asks again. */
+  waiting: string[];
+};
+
+export type CloudUpstreamComment = { id: number; author: CloudUpstreamPerson; body: string; createdAt: number };
+
+/** `GET /cloud/upstream/issue?repo=&number=`. `body` and the comments are GitHub Markdown, cut when very long (`shortened`). */
+export type CloudUpstreamIssueDetail = {
+  issue: CloudUpstreamIssue;
+  project: CloudUpstreamProject;
+  body: string;
+  comments: CloudUpstreamComment[];
+  shortened: boolean;
+};
+
+/**
+ * `POST /cloud/upstream/tasks`: takes the issue for a launch that is about to
+ * begin, before it does. Refused (409) when the issue is closed or somebody has
+ * it. The launch must start its lane with the same id. The same launch again
+ * answers the same task; one that never starts gives the issue back.
+ */
+export type CloudUpstreamStart = { repo: string; number: number; launchId: string };
+/** How long an issue waits for the launch that took it. */
+export const CLOUD_UPSTREAM_CLAIM_MS = 30 * 60_000;
 
 /* ---- The account lane index (every machine; used only where something mentions a lane) ---- */
 

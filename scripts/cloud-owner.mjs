@@ -34,6 +34,10 @@ Accounts (an email, or a Clerk user id that starts with user_):
   mac <account> <on|off>                 on the DAEX Cloud Mac's testers list (switch mac_computers "testers");
                                          off stops their Macs and keeps the drives
   mac-testers                            the Mac's testers and the emails still waiting for an account
+  upstream                               DAEX Upstream: the switch, its testers, the emails still waiting, its projects
+  upstream-tester <account> <on|off>     on DAEX Upstream's testers list (switch upstream "testers")
+  upstream-project <owner/name> <on|off> approves a public GitHub project for DAEX Upstream, or takes it out.
+                                         Refused when it is private, archived, or closed to issues or pull requests
   mac-template [stable|beta] [--drive <name>] [--min-version <x.y.z>]
                                          a channel's Mac template drive and DAEX release ("" clears); no channel: both
   ad-format <account> <below_reply|above_prompt|inline|switch>
@@ -79,6 +83,7 @@ Switches:
                                          ad_discount_pct 0-50 in steps of 5 (start 20),
                                          ad_window_minutes 5|10|15|30|45|60|90|120|240|480|720|1440 (start 60),
                                          mac_computers off|testers|all, mac_idle_stop_minutes 5|3|10|15,
+                                         upstream off|testers|all,
                                          gravity_format below_reply|above_prompt|inline|split,
                                          gravity_format_split 70-20-10|80-15-5|60-25-15|50-30-20|34-33-33
                                          (under the reply - inline - above the prompt box),
@@ -379,6 +384,25 @@ switch (command) {
     console.log(`Switch mac_computers in force: ${list.mode}`);
     console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: new Date(user.added_at).toISOString() })));
     if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: new Date(entry.added_at).toISOString() })));
+    break;
+  }
+  case "upstream": {
+    const list = await call("upstream", {});
+    console.log(`Switch upstream in force: ${list.mode}`);
+    const added = (at) => new Date(at).toISOString();
+    console.table(list.projects.map((row) => ({ project: row.repo, started: row.started, merged: row.merged, added: added(row.added_at) })));
+    console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: added(user.added_at) })));
+    if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: added(entry.added_at) })));
+    break;
+  }
+  case "upstream-tester": {
+    if (rest[1] !== "on" && rest[1] !== "off") fail(`upstream-tester takes on or off.\n\n${USAGE}`);
+    console.log(JSON.stringify(await call("upstream", { ...accountRef(rest[0]), enabled: rest[1] === "on" }), null, 2));
+    break;
+  }
+  case "upstream-project": {
+    if (!rest[0]?.includes("/") || (rest[1] !== "on" && rest[1] !== "off")) fail(`upstream-project takes owner/name, then on or off.\n\n${USAGE}`);
+    console.log(JSON.stringify(await call("upstream", { repo: rest[0], enabled: rest[1] === "on" }), null, 2));
     break;
   }
   case "promo": {

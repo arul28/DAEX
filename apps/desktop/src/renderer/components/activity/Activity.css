@@ -41,8 +41,9 @@
 
 /* ── Row chrome (the card body itself is Tailwind) ──────────────────── */
 
+/* The default, below every tone class above. */
+:where(.activity-card) { --tone-color: #a1a1aa; }
 .activity-card {
-  --tone-color: #a1a1aa;
   transition: background-color 120ms ease, box-shadow 120ms ease;
 }
 

@@ -20,12 +20,12 @@
  */
 
 import {
-  CLOUD_MACHINE_DEFAULT_NAME,
   CLOUD_WAKE_PORT,
   CLOUD_WAKE_PORT_LABEL,
   cloudInstanceType,
   cloudShape,
   isCloudMachineKind,
+  normalizeCloudMachineName,
   type CloudApprovalWindowResult,
   type CloudCreateMachineArgs,
   type CloudCreateMachineResult,
@@ -291,11 +291,6 @@ function approvalErrorMessage(status: number, code: string | null): string {
   if (code === "rate_limited") return "Too many sign-in approvals in a row. Wait a minute and try again.";
   if (status === 503 || code === "unavailable") return `${BRAND.NAME}'s account service can't approve sign-ins right now. Try again in a moment.`;
   return `${BRAND.NAME}'s account service refused the sign-in (${status}).`;
-}
-
-export function normalizeCloudMachineName(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
-  return cleaned || CLOUD_MACHINE_DEFAULT_NAME;
 }
 
 /** A published release a machine can install (`ade brain update --version`), or null. */

@@ -29,7 +29,6 @@ import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { markExpected } from "../../../shared/expectedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
-import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { personActiveWithin } from "../../state/sponsoredPresence";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
@@ -87,7 +86,7 @@ function personIsHere(): boolean {
  * server too (`/cloud/instances/:id/...`), as the desktop's main process
  * sends them (`cloudMachines.ts`), so they need no computer of the person's.
  * A chat on a new computer starts there as well (`POST /cloud/launches`,
- * `accountCloudLaunches.ts`).
+ * `cloudChatLaunches.ts`).
  *
  * The life of a lane's computer goes through the account server too
  * (`laneLife`): the work check, push all work, delete lane, free it (the
@@ -454,9 +453,8 @@ export function createWebCloudNamespace(
    * Ads follow where this browser is (its country, its Global Privacy
    * Control), so the page reads them itself: a computer's answer says where
    * that computer is, and an older computer's brain may omit `pricing`,
-   * `sponsoredCards`, or `freeModels` altogether. Always read the browser's
-   * own `/cloud/account` so `sponsored`, `pricing`, `sponsoredCards`, and
-   * `freeModels` stay fresh and accurate for this browser's country.
+   * `sponsoredCards`, `freeModels`, or `upstream` altogether. Always read the
+   * browser's own `/cloud/account` so they stay fresh and accurate.
    * A failed read shows no ads: no `sponsored`, no `sponsoredCards`, and the
    * computer's prices with ads not offered.
    */
@@ -478,6 +476,7 @@ export function createWebCloudNamespace(
         pricing,
         sponsoredCards: own?.sponsoredCards,
         freeModels: own?.freeModels ?? account.freeModels,
+        upstream: own ? own.upstream : account.upstream,
       },
     };
   };
@@ -916,32 +915,18 @@ export function createWebCloudNamespace(
 }
 
 /**
- * `window.ade.cloudLaunches` for the web app: a chat on ADE Cloud started
- * straight from the account server (`POST /cloud/launches`), with no
- * computer of the person's own. The first message is stored with the launch,
- * so the tab may close. Account-level: no pin, and never the tab's machine.
+ * `window.ade.cloudLaunches` for the web app: the account's own provider
+ * sign-ins and models on the account server, read with no computer of the
+ * person's own. Account-level: no pin. The launches themselves are
+ * `window.ade.chatLaunch` (`cloudChatLaunches.ts`), as on the desktop.
  */
-export function createWebCloudLaunchesNamespace(
-  accountClient: WebCloudApiHost & Partial<Pick<BrowserAccountClient, "getSnapshot">>,
-): AccountCloudLaunchesBridge {
+export function createWebCloudLaunchesNamespace(accountClient: WebCloudApiHost): AccountCloudLaunchesBridge {
   const api = () => {
     const client = webAccountCloudApi(accountClient);
     if (!client) throw new Error("Account sign-in isn't configured for this web client.");
     return client;
   };
   return {
-    // The account server took the launch: a DAEX Cloud chat started with no computer of the person's own.
-    start: async (launch) => {
-      const started = await api().startLaunch(launch);
-      captureWebPreConnectStep("cloud_started", accountClient.getSnapshot?.().userId ?? null);
-      return started;
-    },
-    uploadFile: (launchId, fileId, bytes, contentType) => api().uploadLaunchFile(launchId, fileId, bytes, contentType),
-    status: (launchId) => api().launchStatus(launchId),
-    active: () => api().activeLaunches(),
-    cancel: (launchId, options) => api().cancelLaunch(launchId, options),
-    messages: (launchId) => api().launchMessages(launchId),
-    addMessage: (launchId, message) => api().addLaunchMessage(launchId, message),
     signIns: () => api().accountSignIns(),
     saveSignIn: (signInId, key) => api().saveAccountSignIn(signInId, key),
     removeSignIn: (signInId) => api().removeAccountSignIn(signInId),
