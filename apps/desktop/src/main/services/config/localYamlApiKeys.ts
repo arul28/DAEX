@@ -65,10 +65,6 @@ type Candidate = {
 
 const KEY_FIELDS_IN_PROVIDER_ENTRY = ["apiKey", "api_key", "key"] as const;
 
-function emptyMove(): LocalYamlApiKeyMove {
-  return { providers: [], moved: [], kept: [], untouchedProviderEntries: [] };
-}
-
 function scalarString(node: unknown): string | null {
   if (!isScalar(node) || typeof node.value !== "string") return null;
   const value = node.value.trim();
@@ -163,7 +159,7 @@ function moveLocalYamlApiKeys(args: {
   /** Asked only about a file that holds a key, as git may have to answer. */
   isPersons: () => boolean;
 }): void {
-  const move = emptyMove();
+  const move: LocalYamlApiKeyMove = { providers: [], moved: [], kept: [], untouchedProviderEntries: [] };
   const text = readText(args.localPath);
   if (text === null || (!text.includes("apiKeys") && !text.includes("providers"))) return;
   const doc = YAML.parseDocument(text);
@@ -179,7 +175,7 @@ function moveLocalYamlApiKeys(args: {
     return;
   }
   if (!args.isPersons()) {
-    args.logger?.info("projectConfig.api_keys_move_skipped", { localPath: args.localPath, reason: "repository_file" });
+    args.logger?.info("projectConfig.api_keys_move_skipped", { localPath: args.localPath, reason: "not_known_as_the_persons" });
     return;
   }
 
@@ -250,7 +246,7 @@ export function moveLocalYamlApiKeysForProject(args: {
   const projectDir = resolveProjectAdeDir(args.projectRoot);
   const files = [
     { localPath: path.resolve(projectDir, LOCAL_SETTINGS_FILE), isPersons: () => ownerOfSettings(projectDir) === "person" },
-    // Theirs whenever the project is open, but a pull can have put another one there since.
+    // The person's whenever the project is open, but a pull can have put another one there since.
     { localPath: path.resolve(projectDir, SETTINGS_COPY), isPersons: () => ownerOfSettings(projectDir) !== "busy" },
     ...args.worktreePaths.filter(Boolean).map((root) => {
       const adeDir = resolveProjectAdeDir(root);

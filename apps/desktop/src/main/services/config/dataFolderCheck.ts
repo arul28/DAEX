@@ -660,13 +660,17 @@ export function isNewSinceLook(folder: string, name: string): boolean {
   return known !== null && stat !== null && changedAt(stat) > known.checkedAt && stampOf(stat) !== written.get(file);
 }
 
+/** By data folder: until when git is not asked again with the thread waiting, as it was too slow. */
+const tooSlowUntil = new Map<string, number>();
+
 /**
  * Whose the project's `local.yaml` is. `busy`: git may be putting it or the
- * person's own copy there at this moment, or put them there with files that
- * are refused.
+ * person's own copy there at this moment, put them there with files that are
+ * refused, or was too slow to say.
  */
 export function ownerOfSettings(folder: string): "person" | "repository" | "busy" {
   if (isNewSinceLook(folder, LOCAL_SETTINGS_FILE) || isNewSinceLook(folder, SETTINGS_COPY)) {
+    if (Date.now() < (tooSlowUntil.get(folder) ?? 0)) return "busy";
     const outcome = answerNow(check(path.dirname(folder), notKnown));
     if (outcome.kind === "ok") {
       // By the folder that was asked about: this process can still know it by its old name.
@@ -674,14 +678,15 @@ export function ownerOfSettings(folder: string): "person" | "repository" | "busy
       keepUp(folder, outcome.known);
     } else if (outcome.kind !== "unanswered" || outcome.reason === null) {
       // A git that has an error to tell has told it. One that was too slow can still say anything.
+      if (outcome.kind === "unanswered") tooSlowUntil.set(folder, Date.now() + ASK_AGAIN_MS);
       return "busy";
     }
   }
   return isRepositorysFile(folder, LOCAL_SETTINGS_FILE) ? "repository" : "person";
 }
 
-/** Whether git names this file; null when it can't say. For a lane's own checkout, which has no check of its own. */
-export function isInRepository(folder: string, name: string): boolean | null {
+/** Whether git names this file, or can't say: also one that the check took as the person's own. */
+export function mayBeInRepository(folder: string, name: string): boolean {
   const checkout = findCheckout(path.dirname(folder));
   if (!checkout) return false;
   const asking = function* (): Asking<boolean> {
@@ -695,12 +700,10 @@ export function isInRepository(folder: string, name: string): boolean | null {
   try {
     return answerNow(asking());
   } catch (error) {
-    if (error instanceof Unanswered) return null;
+    if (error instanceof Unanswered) return true;
     throw error;
   }
 }
-
-export const mayBeInRepository = (folder: string, name: string): boolean => isInRepository(folder, name) !== false;
 
 /** Whether "commit all" would take private files along: a `.gitignore` of the repository's wins over a person's own rules. */
 function* showsPrivateFiles(projectRoot: string): Asking<boolean> {

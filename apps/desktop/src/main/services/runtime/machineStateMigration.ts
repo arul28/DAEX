@@ -3,8 +3,7 @@ import path from "node:path";
 
 import type { MachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { deriveProjectId, ProjectRegistry, type ProjectRegistry as ProjectRegistryType } from "../../../../../ade-cli/src/services/projects/projectRegistry";
-import { isCodedError, PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
-import { assertDataFolderIsOwnNow, isInRepository } from "../config/dataFolderCheck";
+import { isDataFolderOwnNow, mayBeInRepository } from "../config/dataFolderCheck";
 import type { RecentProject } from "../state/globalState";
 import { defaultHomeSpellings, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
@@ -12,8 +11,6 @@ export const MACHINE_STATE_MIGRATION_MARKER = ".migrated-v2";
 
 export type MachineStateMigrationResult = {
   didRun: boolean;
-  /** Git could not say whose a secret is, so it was left where it is: the next launch has to run this again. */
-  isUndecided: boolean;
   shouldShowNotice: boolean;
   markerPath: string;
 };
@@ -62,38 +59,30 @@ function markerPath(layout: MachineAdeLayout): string {
   return path.join(layout.adeDir, MACHINE_STATE_MIGRATION_MARKER);
 }
 
-type LegacySecrets = {
-  layout: MachineAdeLayout;
-  registry: Pick<ProjectRegistryType, "databaseUse">;
-  recentProjects: RecentProject[];
-  /** Whether git could not say whose one of them is. */
-  isUndecided: boolean;
-};
-
 /**
  * A project's own copy of one of this computer's sync secrets, or null: none,
  * or one its repository may have brought, which must not pair a device here.
  */
-function legacySecretIn(from: LegacySecrets, { rootPath }: RecentProject, fileName: string): string | null {
+function legacySecretIn(registry: Pick<ProjectRegistryType, "databaseUse">, { rootPath }: RecentProject, fileName: string): string | null {
   const adeDir = resolveProjectAdeDir(rootPath);
   const source = path.join(adeDir, "secrets", fileName);
   if (!fs.existsSync(source)) return null;
-  let isTheirs: boolean | null;
-  try {
-    assertDataFolderIsOwnNow(rootPath, () => from.registry.databaseUse(deriveProjectId(rootPath), rootPath));
-    isTheirs = isInRepository(adeDir, `secrets/${fileName}`);
-  } catch (error) {
-    isTheirs = isCodedError(error, PROJECT_PRIVATE_FILES_CODE) ? true : null;
-  }
-  from.isUndecided ||= isTheirs === null;
-  return isTheirs === false ? source : null;
+  return isDataFolderOwnNow(rootPath, () => registry.databaseUse(deriveProjectId(rootPath), rootPath))
+    && !mayBeInRepository(adeDir, `secrets/${fileName}`)
+    ? source
+    : null;
 }
 
-function copyFirstLegacySecret(from: LegacySecrets, fileName: string): void {
-  const target = path.join(from.layout.secretsDir, fileName);
+function copyFirstLegacySecret(args: {
+  layout: MachineAdeLayout;
+  registry: Pick<ProjectRegistryType, "databaseUse">;
+  recentProjects: RecentProject[];
+  fileName: string;
+}): void {
+  const target = path.join(args.layout.secretsDir, args.fileName);
   if (fs.existsSync(target)) return;
-  for (const project of from.recentProjects) {
-    const source = legacySecretIn(from, project, fileName);
+  for (const project of args.recentProjects) {
+    const source = legacySecretIn(args.registry, project, args.fileName);
     if (!source) continue;
     try {
       fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
@@ -105,14 +94,18 @@ function copyFirstLegacySecret(from: LegacySecrets, fileName: string): void {
   }
 }
 
-function mergePairedDevices(from: LegacySecrets): void {
-  const pairedDevicesPath = path.join(from.layout.secretsDir, "sync-paired-devices.json");
+function mergePairedDevices(args: {
+  layout: MachineAdeLayout;
+  registry: Pick<ProjectRegistryType, "databaseUse">;
+  recentProjects: RecentProject[];
+}): void {
+  const pairedDevicesPath = path.join(args.layout.secretsDir, "sync-paired-devices.json");
   const pairedDevices = fs.existsSync(pairedDevicesPath)
     ? readObjectFile(pairedDevicesPath)
     : {};
   let pairedDevicesChanged = false;
-  for (const project of from.recentProjects) {
-    const source = legacySecretIn(from, project, "sync-paired-devices.json");
+  for (const project of args.recentProjects) {
+    const source = legacySecretIn(args.registry, project, "sync-paired-devices.json");
     if (!source) continue;
     const legacy = readObjectFile(source);
     for (const [deviceId, record] of Object.entries(legacy)) {
@@ -208,7 +201,7 @@ function uniqueProjects(projects: RecentProject[]): RecentProject[] {
 export function runMachineStateMigration(args: MachineStateMigrationArgs): MachineStateMigrationResult {
   const marker = markerPath(args.layout);
   if (fs.existsSync(marker)) {
-    return { didRun: false, isUndecided: false, shouldShowNotice: false, markerPath: marker };
+    return { didRun: false, shouldShowNotice: false, markerPath: marker };
   }
 
   // Only this computer's projects. A recent project on another computer keeps
@@ -223,9 +216,9 @@ export function runMachineStateMigration(args: MachineStateMigrationArgs): Machi
   fs.mkdirSync(args.layout.secretsDir, { recursive: true, mode: 0o700 });
 
   const projectRegistry = args.projectRegistry ?? new ProjectRegistry(args.layout);
-  const from: LegacySecrets = { layout: args.layout, registry: projectRegistry, recentProjects: migrationProjects, isUndecided: false };
-  copyFirstLegacySecret(from, "sync-bootstrap-token");
-  copyFirstLegacySecret(from, "sync-pin.json");
+  const from = { layout: args.layout, registry: projectRegistry, recentProjects: migrationProjects };
+  copyFirstLegacySecret({ ...from, fileName: "sync-bootstrap-token" });
+  copyFirstLegacySecret({ ...from, fileName: "sync-pin.json" });
   mergePairedDevices(from);
 
   for (const project of migrationProjects) {
@@ -240,7 +233,7 @@ export function runMachineStateMigration(args: MachineStateMigrationArgs): Machi
     }
   }
 
-  return { didRun: true, isUndecided: from.isUndecided, shouldShowNotice: hadExistingUserState, markerPath: marker };
+  return { didRun: true, shouldShowNotice: hadExistingUserState, markerPath: marker };
 }
 
 export function markMachineStateMigrationComplete(args: {

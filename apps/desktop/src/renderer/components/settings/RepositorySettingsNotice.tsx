@@ -28,7 +28,7 @@ export function RepositorySettingsNotice({ pin }: { pin: OpenProjectBinding | nu
         });
     };
     load();
-    // A pull, or a save on this page, can change what is left to say.
+    // A pull, or a save on this page, can change what is left to say. The web client gets no such event: it reads when the page opens.
     const unsubscribe = window.ade.project?.onStateEvent?.(load, pin);
     return () => {
       current = -1;

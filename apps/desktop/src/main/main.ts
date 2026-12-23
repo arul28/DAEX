@@ -2756,9 +2756,6 @@ app.whenReady().then(async () => {
     layout: machineAdeLayout,
     recentProjects: cleanedRecentProjects,
   });
-  const finishMachineStateMigration = (): void => {
-    if (!machineStateMigration.isUndecided) markMachineStateMigrationComplete({ layout: machineAdeLayout });
-  };
   // Ship the clarified connection trust model with a clean slate. Development
   // launches never touch a developer's saved machine list; each packaged
   // Stable/Beta/Alpha home owns an independent one-time marker.
@@ -3830,7 +3827,7 @@ app.whenReady().then(async () => {
       .then(() => {
         const status = localRuntimePool.getStatus().serviceInstall;
         if (status.state === "installed") {
-          finishMachineStateMigration();
+          markMachineStateMigrationComplete({ layout: machineAdeLayout });
           // The reset is complete only once the brain has actually been
           // replaced. A forced install may legitimately decline to restart a
           // brain that is still starting up (it waits for it instead), and
@@ -3849,7 +3846,7 @@ app.whenReady().then(async () => {
   } else if (process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL === "1") {
     localRuntimePool.noteServiceInstallSkipped("Background service installation is disabled by ADE_DISABLE_RUNTIME_SERVICE_INSTALL.");
     if (machineStateMigration.didRun && app.isPackaged && packagedChannel) {
-      finishMachineStateMigration();
+      markMachineStateMigrationComplete({ layout: machineAdeLayout });
     }
   } else if (!app.isPackaged) {
     localRuntimePool.noteServiceInstallSkipped("Background service installation is skipped in dev builds.");
@@ -5842,7 +5839,7 @@ app.whenReady().then(async () => {
         await localRuntimePool.installServiceBestEffort();
         const status = localRuntimePool.getStatus().serviceInstall;
         if (status.state === "installed") {
-          finishMachineStateMigration();
+          markMachineStateMigrationComplete({ layout: machineAdeLayout });
         }
         // "skipped" is a legitimate no-op (a protocol-compatible newer brain is
         // already running); only a real failure is a failed step. The

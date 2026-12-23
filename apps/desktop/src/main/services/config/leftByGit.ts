@@ -48,17 +48,16 @@ const EMPTY_TREES: Record<number, string> = {
   64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
 };
 const emptyTreeLike = (tree: string): string => EMPTY_TREES[tree.length]!;
-/** Names to keep in memory for all trees together. */
+/** Names copied from one tree to the next, for all trees together. */
 const MOST_COPIED = 1_000_000;
 
-/** `in`: by tree, every file by its name, and whether it is a link. `ever`: the names in any of them. */
-type NamesInTrees = { in: ReadonlyMap<string, ReadonlyMap<string, boolean>>; ever: ReadonlySet<string> };
+/** By tree: the files it has, by name, and whether each is a link. */
+type NamesInTrees = ReadonlyMap<string, ReadonlyMap<string, boolean>>;
 
-/** What each of these trees has in the places `specs` names. */
-function* namesInTrees(root: string, specs: readonly string[], trees: readonly string[]): Asking<NamesInTrees> {
+/** What each of these trees has in the places `specs` names. There can be very many files: only the `wanted` ones are kept. */
+function* namesInTrees(root: string, specs: readonly string[], trees: readonly string[], wanted: (gitName: string) => boolean): Asking<NamesInTrees> {
   const all = [...new Set(trees)];
   const found = new Map<string, Map<string, boolean>>();
-  const ever = new Set<string>();
   let copied = 0;
   const compare = function* (pairs: ReadonlyArray<readonly [from: string, to: string]>): Asking<void> {
     if (pairs.length === 0) return;
@@ -84,7 +83,7 @@ function* namesInTrees(root: string, specs: readonly string[], trees: readonly s
       const name = fields[at + 1]!;
       // Gone, or a submodule: of that git makes an empty folder.
       const link = mode === "000000" || mode === "160000" ? undefined : mode === "120000";
-      if (names.get(name) === link) continue;
+      if (names.get(name) === link || (link !== undefined && !wanted(name))) continue;
       if (!isOwn) {
         copied += names.size;
         if (copied > MOST_COPIED) throw tooLong();
@@ -92,19 +91,15 @@ function* namesInTrees(root: string, specs: readonly string[], trees: readonly s
         found.set(tree, names);
         isOwn = true;
       }
-      if (link === undefined) {
-        names.delete(name);
-      } else {
-        names.set(name, link);
-        ever.add(name);
-      }
+      if (link === undefined) names.delete(name);
+      else names.set(name, link);
     }
   };
   // Each against the one before it: git skips the folders that two trees share.
   yield* compare(all.map((tree, at) => [all[at - 1] ?? emptyTreeLike(tree), tree]));
   // Git says nothing for a pair when it lacks one of the two.
   yield* compare(all.filter((tree) => !found.has(tree)).map((tree) => [emptyTreeLike(tree), tree]));
-  return { in: found, ever };
+  return found;
 }
 
 /** A file that is new here, and that git's index does not name. `at`: from the project's folder. `gitName`: from the checkout's. */
@@ -172,9 +167,14 @@ export function* leftByGit<Entry extends NamedByGit>(
   clockIsBehind: number,
 ): Asking<Entry[]> {
   const positions = yield* positionsToPull(root);
-  const names = yield* namesInTrees(root, specs, positions.map(({ tree }) => tree));
-  // There can be very many names, and hardly any is that of a new file.
-  const files = [...names.ever].flatMap((gitName) => newFile(gitName) ?? []);
+  const seen = new Set<string>();
+  const files = new Map<string, NewFile<Entry>>();
+  const names = yield* namesInTrees(root, specs, positions.map(({ tree }) => tree), (gitName) => {
+    const file = seen.has(gitName) ? null : newFile(gitName);
+    seen.add(gitName);
+    if (file) files.set(gitName, file);
+    return files.has(gitName);
+  });
   const left = new Map<string, Entry>();
   const pathOf = (entry: Entry): string => path.join(root, entry.at);
   /** When git wrote a file, if it did. The disk dates it, and `cp -p` or a `chmod` since then changes only the other time. */
@@ -191,11 +191,9 @@ export function* leftByGit<Entry extends NamedByGit>(
   const readHeads = function* (): Asking<Position[]> {
     if (heads) return heads;
     heads = yield* positionsOf(root, "HEAD", 1_000);
-    const inHeads = yield* namesInTrees(root, specs, heads.map(({ tree }) => tree));
+    const inHeads = yield* namesInTrees(root, specs, heads.map(({ tree }) => tree), (gitName) => files.has(gitName));
     for (const { tree, until } of heads) {
-      for (const { entry: { gitName } } of files) {
-        if (inHeads.in.get(tree)?.has(gitName)) had.set(gitName, Math.max(until, had.get(gitName) ?? -Infinity));
-      }
+      for (const gitName of inHeads.get(tree)?.keys() ?? []) had.set(gitName, Math.max(until, had.get(gitName) ?? -Infinity));
     }
     return heads;
   };
@@ -205,7 +203,7 @@ export function* leftByGit<Entry extends NamedByGit>(
     const question = `${source}:${entry.gitName}`;
     let answer = compared.get(question);
     if (answer === undefined) {
-      if (compared.size >= MOST_COMPARED) throw tooLong(files.map((file) => pathOf(file.entry)));
+      if (compared.size >= MOST_COMPARED) throw tooLong([...files.values()].map((file) => pathOf(file.entry)));
       answer = yield* isAsGitWrites(root, source, pathOf(entry), entry.gitName, stat, isMerge);
       compared.set(question, answer);
     }
@@ -219,10 +217,10 @@ export function* leftByGit<Entry extends NamedByGit>(
   };
 
   for (const position of positions) {
-    for (const file of files) {
-      const { entry: { gitName }, stat } = file;
+    for (const [gitName, file] of files) {
+      const { stat } = file;
       if (left.size >= ENOUGH_LEFT) return [...left.values()];
-      const isLink = names.in.get(position.tree)?.get(gitName);
+      const isLink = names.get(position.tree)?.get(gitName);
       if (isLink === undefined || left.has(gitName) || (stat.isSymbolicLink() && !isLink) || !isFrom(position, stat)) continue;
       const inHeads = yield* readHeads();
       // Git named it once it was there: the person took it out of the repository and kept it.

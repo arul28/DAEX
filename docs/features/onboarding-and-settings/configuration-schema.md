@@ -95,7 +95,8 @@ list of shared names is private to a computer.
   HEAD's log shows git had named it after it was written. The error names up to
   20 of the files. The person moves or deletes them and opens the project again.
 - **Too much to look through** is refused too: more names than git can list in
-  64 MB, or more than 200 comparisons.
+  64 MB, more than 200 comparisons, or new files with more than a million names
+  over all the versions of the folder.
 - **The person's own files in the repository** are fine. A project this computer
   used before the check existed keeps every name its repository has. The project
   list says so (`projectRegistry.databaseUse`: the database there is the one this
