@@ -764,7 +764,9 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     ),
     a: ({ children, href }) => {
       // Antigravity's own Swarm UI link: DAEX draws the swarm as its team board.
-      if (isSwarmBoardLink(href)) return <SwarmBoardLink>{children}</SwarmBoardLink>;
+      if (isSwarmBoardLink(href)) {
+        return <SwarmBoardLink><EnclosingLinkContext.Provider value="site">{children}</EnclosingLinkContext.Provider></SwarmBoardLink>;
+      }
       // An `ade://` link is a typed pointer (a lane, a PR, a chat). Draw it as
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;

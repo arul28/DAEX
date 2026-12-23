@@ -3594,7 +3594,7 @@ describe("account Attention contract", () => {
     }
   });
 
-  it("gives a first read every live item, however many tombstones came before", async () => {
+  it("gives live items at once, and skips no tombstone, however many came before", async () => {
     const database = new SqliteD1Database();
     const item = attentionTestInternals.parseAttentionItem(validAgentItem(), MACHINE_KEY);
     if (!item) throw new Error("setup precondition: the Attention item must parse");
@@ -3616,17 +3616,16 @@ describe("account Attention contract", () => {
         now: "2026-07-28T08:00:00.000Z",
       });
 
-      const read = async (query: string) => await (
-        await accountRoute(database, "account-a", "GET", `/attention/account/snapshot?${query}`)
+      const read = async (since: number) => await (
+        await accountRoute(database, "account-a", "GET", `/attention/account/snapshot?since=${since}&streamId=account-a`)
       ).json() as { revision: number; items: Array<{ id: string }>; tombstones: Array<{ id: string }> };
-      const first = await read("since=0");
+      const first = await read(0);
+      const second = await read(first.revision);
       expect(first.items.map((entry) => entry.id)).toEqual([item.id]);
-      expect(first.revision).toBe(head);
-      expect(first.tombstones[0]?.id).toBe(`gone-${deleted}`);
-      // A reader that follows along still gets every tombstone, page by page.
-      const next = await read("since=1&streamId=account-a");
-      expect(next.tombstones[0]?.id).toBe("gone-2");
-      expect(next.revision).toBeLessThan(deleted);
+      expect(second.revision).toBe(head);
+      // An iPhone with saved items also reads from 0, so it needs the oldest one too.
+      expect([...first.tombstones, ...second.tombstones].map((entry) => entry.id))
+        .toEqual(Array.from({ length: deleted }, (_unused, index) => `gone-${index + 1}`));
     } finally {
       database.close();
     }

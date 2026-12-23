@@ -3446,10 +3446,6 @@ async function handleSnapshot(
     requestedStreamId,
     userId,
   );
-  // A first read holds no items that a tombstone could delete. Old tombstones
-  // never cut its page short, or the newest items would wait for the reader's
-  // next poll. The newest tombstones go along for a reader that merges.
-  const firstRead = since === 0;
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const linkResults = (linksBatch?.results ?? []) as Array<{
@@ -3491,7 +3487,7 @@ async function handleSnapshot(
         select item_id, source_revision, account_revision, deleted_at
         from attention_tombstones
         where user_id = ? and account_revision > ?
-        order by account_revision ${firstRead ? "desc" : "asc"}
+        order by account_revision asc
         limit ?
       `).bind(userId, since, pageSize),
     ];
@@ -3516,15 +3512,20 @@ async function handleSnapshot(
   const itemBoundary = itemRowResults.length === pageSize
     ? Math.max(since, Number(itemRowResults.at(-1)?.account_revision ?? since) - 1)
     : Number.POSITIVE_INFINITY;
-  const tombstoneBoundary = !firstRead && tombstoneRowResults.length === pageSize
+  const tombstoneBoundary = tombstoneRowResults.length === pageSize
     ? Math.max(since, Number(tombstoneRowResults.at(-1)?.account_revision ?? since) - 1)
     : Number.POSITIVE_INFINITY;
   const boundary = Math.min(itemBoundary, tombstoneBoundary);
   const responseRevision = Number.isFinite(boundary)
     ? Math.min(headRevision, boundary)
     : headRevision;
+  // Live items never wait for old tombstones: with many of them, a new reader
+  // would get its newest chats only with a later poll. The cursor stays at the
+  // last tombstone sent, so the next read repeats these items (readers merge
+  // by id) and no tombstone is skipped.
+  const itemRevision = Math.min(headRevision, itemBoundary);
   const responseItemRows = itemRowResults.filter(
-    (row) => row.account_revision <= responseRevision,
+    (row) => row.account_revision <= itemRevision,
   );
   const responseTombstoneRows = tombstoneRowResults.filter(
     (row) => row.account_revision <= responseRevision,
