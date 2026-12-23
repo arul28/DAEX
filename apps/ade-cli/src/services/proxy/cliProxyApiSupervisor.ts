@@ -10,6 +10,7 @@ import {
   resolveCliSpawnInvocation,
   terminateProcessTree,
 } from "../../../../desktop/src/main/services/shared/processExecution";
+import { writerProcessIsGone } from "../../../../desktop/src/main/services/shared/lockFile";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { isEmbeddedAdeRuntime } from "../../../../desktop/src/main/services/shared/processExecution";
 import {
@@ -86,7 +87,7 @@ export type CliProxyApiSupervisorOptions = {
   sleep?: (milliseconds: number) => Promise<void>;
   aclRunner?: WindowsAclRunner;
   currentUser?: string;
-  isLivePid?: (pid: unknown) => boolean;
+  isLivePid?: (pid: unknown, startedAtMs?: number) => boolean;
   processKill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   killProcessTree?: (pid: number) => boolean;
   healthProbe?: (port: number) => boolean;
@@ -118,15 +119,16 @@ function readPersistedManagementKey(filePath: string): string | null {
  * Is a pid still a process on this machine?
  *
  * `EPERM` counts as alive: the pid exists, this process just may not signal it.
+ * With `startedAtMs`, a process that has the pid but started later is not it.
  */
-export function isLiveProxyPid(pid: unknown): boolean {
+export function isLiveProxyPid(pid: unknown, startedAtMs?: number): boolean {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
   }
+  return startedAtMs === undefined || !writerProcessIsGone({ pid, createdAtMs: startedAtMs });
 }
 
 /** The default bound on a synchronous health probe. Blocking, so: short. */
@@ -326,15 +328,14 @@ export class CliProxyApiSupervisor {
   private readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly aclRunner?: WindowsAclRunner;
   private readonly currentUser?: string;
-  private readonly isLivePid: (pid: unknown) => boolean;
+  private readonly isLivePid: (pid: unknown, startedAtMs?: number) => boolean;
   private readonly processKill: (pid: number, signal: NodeJS.Signals | 0) => void;
   private readonly killProcessTree: (pid: number) => boolean;
   private readonly healthProbe: (port: number) => boolean;
   private child: ChildProcess | null = null;
   /** A healthy proxy that was started by an earlier supervisor instance. */
   private adoptedPid: number | null = null;
-  /** The last health check of the adopted proxy got no answer. */
-  private adoptedPidInDoubt = false;
+  private adoptedStartedAtMs: number | undefined;
   /**
    * The plaintext management key THIS run wrote into the config before the
    * proxy hashed it. It is also mirrored in `<adeHome>/proxy/.management-key`
@@ -401,7 +402,7 @@ export class CliProxyApiSupervisor {
         config = null;
       }
     }
-    const adoptedRunning = this.adoptedPid !== null && this.isLivePid(this.adoptedPid);
+    const adoptedRunning = this.adoptedPid !== null && this.isLivePid(this.adoptedPid, this.adoptedStartedAtMs);
     if (!adoptedRunning) this.adoptedPid = null;
     const running = isLiveChild(this.child) || adoptedRunning;
     return {
@@ -445,13 +446,12 @@ export class CliProxyApiSupervisor {
 
   async ensureRunning(): Promise<CliProxyApiSupervisorStatus> {
     if (isLiveChild(this.child)) return this.getStatus();
-    if (this.adoptedPid !== null && !this.adoptedPidInDoubt && this.isLivePid(this.adoptedPid)) return this.getStatus();
+    if (this.adoptedPid !== null && this.isLivePid(this.adoptedPid, this.adoptedStartedAtMs)) return this.getStatus();
     const persisted = readCliProxyApiState(this.paths.statePath);
     const persistedPidIsLive = persisted?.pid !== null
       && persisted?.pid !== undefined
-      && this.isLivePid(persisted.pid);
-    const persistedHealthIsRecent = !this.adoptedPidInDoubt
-      && persisted?.healthyAt !== null
+      && this.isLivePid(persisted.pid, persisted.startedAt);
+    const persistedHealthIsRecent = persisted?.healthyAt !== null
       && persisted?.healthyAt !== undefined
       && Date.now() >= persisted.healthyAt
       && Date.now() - persisted.healthyAt <= PROXY_HEALTH_MAX_AGE_MS;
@@ -465,7 +465,7 @@ export class CliProxyApiSupervisor {
     if (persisted && persistedPidIsLive && (persistedHealthIsRecent || persistedHealthIsLive)) {
       this.managementKey = readPersistedManagementKey(this.paths.managementKeyPath);
       this.adoptedPid = persisted.pid;
-      this.adoptedPidInDoubt = false;
+      this.adoptedStartedAtMs = persisted.startedAt;
       if (persistedHealthIsLive) {
         writeCliProxyApiState(this.paths.statePath, {
           ...persisted,
@@ -488,8 +488,6 @@ export class CliProxyApiSupervisor {
       this.restartTimer = null;
     }
     this.stopping = false;
-    this.adoptedPid = null;
-    this.adoptedPidInDoubt = false;
     this.startPromise = this.startProcess();
     try {
       await this.startPromise;
@@ -669,7 +667,7 @@ export class CliProxyApiSupervisor {
       || pid === null
       || !state
       || state.pid !== pid
-      || (child ? !isLiveChild(child) : !this.isLivePid(pid))
+      || (child ? !isLiveChild(child) : !this.isLivePid(pid, state.startedAt))
       || this.healthCheckPromise
     ) return;
     this.healthCheckPromise = waitForHealth({
@@ -683,17 +681,10 @@ export class CliProxyApiSupervisor {
       if (
         !this.stopping
         && (this.child === child || (child === null && this.adoptedPid === pid))
-      ) {
-        this.adoptedPidInDoubt = false;
-        this.markStateHealthy(pid);
-      }
+      ) this.markStateHealthy(pid);
     }).catch(() => {
       // Keep the previous timestamp. The resolver will reject this state once
-      // it ages out, even if a stale PID is still present. An adopted pid may
-      // be another process that reused it, so the next `ensureRunning` asks
-      // the endpoint again. It stays adopted: a slow answer is no proof, and
-      // `stop` must still end the proxy.
-      if (child === null && this.adoptedPid === pid) this.adoptedPidInDoubt = true;
+      // it ages out, even if a stale PID is still present.
     }).finally(() => {
       this.healthCheckPromise = null;
     });
@@ -716,7 +707,7 @@ export class CliProxyApiSupervisor {
 
   private adoptedProcessStillMatchesProxy(pid: number): boolean {
     const state = readCliProxyApiState(this.paths.statePath);
-    if (!state || state.pid !== pid || !this.isLivePid(pid)) return false;
+    if (!state || state.pid !== pid || !this.isLivePid(pid, state.startedAt)) return false;
     try {
       return this.healthProbe(state.port);
     } catch {
