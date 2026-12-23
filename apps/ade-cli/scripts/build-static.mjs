@@ -288,14 +288,13 @@ async function adHocSignIfNeeded(binaryPath, identifier) {
   await run("codesign", args);
 }
 
-async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
+async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target, { packagesBeside }) {
   if (!canExecuteTarget(target)) return;
+  // Run it as a person does: a V8 flag in NODE_OPTIONS decides if the code cache fits.
+  const env = { ...process.env, NODE_OPTIONS: "" };
   const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
     cwd: packageRoot,
-    env: {
-      ...process.env,
-      ADE_CLI_VERSION: "",
-    },
+    env: { ...env, ADE_CLI_VERSION: "" },
   });
   const actual = stdout.trim().replace(/^(?:daex|ade)\s+/i, "");
   if (actual !== expectedVersion) {
@@ -311,10 +310,13 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   // and 24.24). This command loads an SDK, then stops at the unknown name before any network call.
   const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
     cwd: packageRoot,
-    env: { ...process.env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
+    env: { ...env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
   }).catch((error) => error);
-  if (/dynamic import callback/i.test(`${probe.stdout}${probe.stderr}`)) {
-    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${probe.stderr}`);
+  const answer = `${probe.stdout}${probe.stderr}`;
+  // Without the packages beside the binary, a failed load is an answer too.
+  const loaded = packagesBeside ? /subcommand 'import-probe'/ : /subcommand 'import-probe'|@cursor\/sdk/;
+  if (/dynamic import callback/i.test(answer) || !loaded.test(answer)) {
+    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${answer}`);
   }
 }
 
@@ -706,7 +708,8 @@ async function main() {
     },
   };
   await fs.writeFile(seaConfigPath, `${JSON.stringify(seaConfig, null, 2)}\n`, "utf8");
-  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath]);
+  // A V8 flag in NODE_OPTIONS here would make a code cache that no person's `daex` accepts.
+  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath], { env: { ...process.env, NODE_OPTIONS: "" } });
 
   const binaryName = `ade-${args.target}${args.target.startsWith("win32-") ? ".exe" : ""}`;
   let nativeArchivePath = null;
@@ -781,7 +784,7 @@ async function main() {
           nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
         }
 
-        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target);
+        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target, { packagesBeside: !args.skipNativeDeps });
       },
     }));
   } finally {

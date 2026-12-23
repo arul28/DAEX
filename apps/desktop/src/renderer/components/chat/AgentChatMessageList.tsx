@@ -7715,7 +7715,8 @@ function AgentChatMessageListMain({
    */
   const olderHistoryRoomFrom = useCallback((): number | null => {
     const el = scrollRef.current;
-    if (!el || stickToBottomRef.current) return null;
+    // A hidden list has no height: nothing says what its reader looks at.
+    if (!el || stickToBottomRef.current || el.clientHeight === 0) return null;
     const keep = el.scrollTop + el.clientHeight + resolveOlderHistoryPrefetchTriggerPx(el.clientHeight);
     let top = 0;
     let latest = 0;

@@ -547,7 +547,7 @@ export async function enqueueRepoSnapshotForComputer(
   }
   const targets = await readUpdateTargets(env);
   const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
-  const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
+  const baseTemplateVersion = computer.template_version;
   if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
   // Its row already names the image it is moving to, so a copy taken now could hold the old DAEX under the new name.
   if (computer.update_state === "updating") return { queued: false, reason: "computer_updating" };

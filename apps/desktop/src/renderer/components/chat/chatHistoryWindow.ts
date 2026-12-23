@@ -562,8 +562,8 @@ function sitsAtLaterSend(held: AgentChatEventEnvelope, send: AgentChatEventEnvel
 
 /**
  * An older page at the resident cap makes room by dropping the newest rows.
- * It may only drop rows the reader is not looking at: those from `roomFrom`
- * on, the time of the first row past what is on screen or close below it
+ * It may only drop rows the reader is not looking at: those after `roomFrom`,
+ * the time of the first row past what is on screen or close below it
  * (null: the end of the chat is that close, so nothing may go).
  *
  * A turn of many megabytes can fold to one row. The top and the end of the
@@ -572,7 +572,7 @@ function sitsAtLaterSend(held: AgentChatEventEnvelope, send: AgentChatEventEnvel
  * thread jumped between an old turn and the latest one.
  */
 export function olderPageMayDrop(droppedFrom: string | null, roomFrom: number | null): boolean {
-  return droppedFrom != null && roomFrom != null && Date.parse(droppedFrom) >= roomFrom;
+  return droppedFrom != null && roomFrom != null && Date.parse(droppedFrom) > roomFrom;
 }
 
 export function mergeOlderChatHistoryPageWithCap(args: {
@@ -1026,6 +1026,8 @@ export async function readOlderHistoryBatch(args: {
   for (let attempt = 0; attempt < maxPages; attempt += 1) {
     const page = await args.readPage(currentOffset);
     if (!args.isCurrent()) return null;
+    // A full window drops its newest rows for this page: their place lets it page back down.
+    noteChatHistoryRowOffsets(page.events, page.envelopeStartOffsets);
     if (page.unavailable === true) {
       throw new Error("Chat runtime is temporarily unavailable.");
     }
