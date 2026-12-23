@@ -12,7 +12,6 @@ import { parseSustainedCpuReport, recordSustainedCpu } from "./abuseSignals";
 import { buildAccountState } from "./accountState";
 import { handleCloudBootstrap } from "./bootstrap";
 import { deleteSavedChatsForLaneEverywhere, routeSavedChats } from "./chats";
-import { newComputerRefusal } from "./newComputerNeeds";
 import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { freePlanGithubOf, isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
@@ -1467,11 +1466,6 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
-  // A move is no new work: its computer already has the project.
-  const imageTooOld = isMove ? null : await newComputerRefusal(env, userId, {
-    templateVersion: recordedTemplateVersion, channel, projectOrigins: [lane.projectOrigin, bot.projectOrigin, runner?.projectOrigin],
-  });
-  if (imageTooOld) return refused(imageTooOld);
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
   const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });

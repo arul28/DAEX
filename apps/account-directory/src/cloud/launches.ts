@@ -1064,7 +1064,19 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
-  return await startServerLaunch(env, userId, parsed, deps, { restarted, request });
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry: body.retry === true, restarted, request });
+  if (restarted) await endRefusedRetry(env, parsed.launchId, answer, deps.now);
+  return answer;
+}
+
+/** A refused Retry stays the failed launch it was, now with this reason, and keeps the messages that wait in it. */
+async function endRefusedRetry(env: CloudEnv, launchId: string, answer: Response, now: number): Promise<void> {
+  if (answer.ok) return;
+  const refusal = await answer.clone().json().catch(() => null) as { error?: { code?: string; message?: string } } | null;
+  // A create still in flight can make its computer yet.
+  if (refusal?.error?.code === "create_in_progress") return;
+  await env.DB.prepare("update cloud_launches set state = 'failed', error = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
+    .bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId).run();
 }
 
 /** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
@@ -1180,10 +1192,11 @@ export async function startServerLaunch(
   parsed: ParsedLaunchRequest,
   deps: LaunchRouteDeps,
   /**
+   * `retry`: a Retry, whose refusal never deletes a launch that was there before it, nor its messages.
    * `restarted`: this start follows a Retry that deleted the launch's failed computer (`restartFailedLaunch`).
    * `request`: a person's own start (the route), whose first message is its new computer's ad-price proof.
    */
-  options: { restarted?: boolean; request?: Request } = {},
+  options: { retry?: boolean; restarted?: boolean; request?: Request } = {},
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
@@ -1507,12 +1520,7 @@ export async function startServerLaunch(
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
         ]);
-      } else if (options.restarted) {
-        // A refused Retry stays the failed launch it was, now with this reason, and keeps the messages that wait in it.
-        const refusal = await outcome.response.clone().json().catch(() => null) as { error?: { message?: string } } | null;
-        await env.DB.prepare("update cloud_launches set state = 'failed', error = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
-          .bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId).run();
-      } else {
+      } else if (!options.retry || !existing) {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "all"),

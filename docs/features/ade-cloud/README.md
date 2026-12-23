@@ -2410,16 +2410,6 @@ and cloud automations send it with no computer. Routes:
 - **Git access** is checked before creation. DAEX origins require an active
   repository on the account. Private GitHub origins require vault or App
   access (`git_credential_missing`, `github_app_not_installed`).
-- **What the new computer can do** is checked where every computer is made
-  (`createComputer`, `newComputerNeeds.ts`): the web app and the server go live
-  at a merge, the image comes with a release. Work that needs a feature
-  (`CLOUD_COMPUTER_FEATURES`, in each computer's boot report) is refused with
-  409 `computer_image_too_old` while every computer that runs what a new one
-  gets says it lacks the feature: a Linux computer made from the channel's
-  current image and never updated, a Mac on at least `mac_min_version_<channel>`.
-  With no such report yet, or a read that fails, the work starts as usual. A
-  move is not checked. A new feature needs its name in the list and one line in
-  `NEEDS`.
 - **Join**: the computer's env carries `ADE_LAUNCH_ID` and a one-time
   `ADE_LAUNCH_JOIN` code (HMAC under `CLOUD_LAUNCH_JOIN_KEY`, valid 30 minutes);
   `cloudBootLaunch.ts` / `cloudBootJoin.ts` call `POST /cloud/launches/:id/join`
