@@ -517,7 +517,7 @@ function progressStatus(run: LaneMoveRun, arrived: number, total: number): strin
     case "moveAgain":
       return `Everything the move carried arrived. The lane on ${ADE_CLOUD_NAME} has more since, so its computer is kept. Move the lane again to bring it.`;
     case "pushFirst":
-      return `Everything the move carried arrived, but its ${ADE_CLOUD_NAME} computer may have files that aren't on GitHub, so it is kept. Push to GitHub and delete commits the files in its lanes, pushes them to their branches, checks nothing is left off GitHub, then deletes the computer. Then pull the branch on ${run.targetName}.`;
+      return `Everything the move carried arrived. Its ${ADE_CLOUD_NAME} computer is kept: it may have work that isn't on GitHub. Push to GitHub and delete commits and pushes its lanes, checks nothing is left, then deletes it. Work in its main checkout you push yourself. Then pull the branch on ${run.targetName}.`;
     default:
       if (run.cloudInstanceId) return `Not all of it arrived. The ${ADE_CLOUD_NAME} computer is kept, so nothing is lost.`;
       if (run.kind === "restore" && run.fromComputer) return "Not all of it arrived. The lane stays in your account, so nothing is lost.";

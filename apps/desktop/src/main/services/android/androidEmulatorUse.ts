@@ -203,8 +203,10 @@ export function createAndroidEmulatorUse(deps: AndroidEmulatorUseDeps) {
       const laneId = deps.laneDevices.holder(emulator.avdName);
       if (!laneId) continue;
       const described = await deps.describe(emulator.avdName);
-      // Another call may have taken it in during the read.
-      if (lifecycle.recordFor(emulator.avdName)) continue;
+      // During the read, another call may have taken it in, or it stopped or left the lane.
+      const stillHere = deps.laneDevices.holder(emulator.avdName) === laneId
+        && deps.startedHere().some((entry) => entry.avdName === emulator.avdName && entry.pid === emulator.pid && entry.consolePort === emulator.consolePort);
+      if (!stillHere || lifecycle.recordFor(emulator.avdName)) continue;
       lifecycle.recordLaunch({
         avdName: emulator.avdName,
         consolePort: emulator.consolePort,

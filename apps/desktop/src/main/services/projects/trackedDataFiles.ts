@@ -21,6 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { buildAdeGitignore } from "../../../shared/adeLayout";
+import { foldsCase } from "../../../shared/pathCase";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { runGit } from "../git/git";
 import { GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
@@ -53,9 +54,11 @@ function indexIdentity(projectRoot: string): string | null {
   }
 }
 
-/** Compared without case, so a file a case-insensitive disk opens under another spelling still counts. */
+/** A Mac or Windows disk opens a file under another spelling too, so that one counts there. */
+const comparable = (file: string): string => (foldsCase(process.platform) ? file.toLowerCase() : file);
+
 const parseList = (stdout: string): ReadonlySet<string> =>
-  new Set(stdout.split("\0").filter(Boolean).map((file) => file.toLowerCase()));
+  new Set(stdout.split("\0").filter(Boolean).map(comparable));
 
 /** DAEX then leaves every file there alone, so nobody would notice. The answer is kept a minute, and one fingerprint is one budget. */
 function reportUnreadable(step: "list" | "check_ignore", projectRoot: string, reason: string): void {
@@ -112,12 +115,15 @@ export function repositoryTracks(projectRoot: string, target: string): boolean {
   const files = trackedDataFiles(projectRoot);
   if (files === null) return true;
   if (files.size === 0) return false;
-  const relative = path.relative(projectRoot, target).replace(/\\/g, "/").toLowerCase();
+  const relative = comparable(path.relative(projectRoot, target).replace(/\\/g, "/"));
   if (files.has(relative)) return true;
   const inside = `${relative}/`;
   for (const file of files) if (file.startsWith(inside)) return true;
   return false;
 }
+
+/** False when git could not say which files the repository tracks, so `repositoryTracks` answers true for all of them. */
+export const knowsTrackedFiles = (projectRoot: string): boolean => trackedDataFiles(projectRoot) !== null;
 
 /**
  * Whether git would show `target` when DAEX writes it: the repository tracks
@@ -139,7 +145,18 @@ export function gitWouldShow(projectRoot: string, target: string): boolean {
 /** Rules an older build wrote in the data folder's `.gitignore`; they show none of these. */
 const RETIRED_SHOW_RULES = ["!ade.yaml", "!cto/", "!cto/identity.yaml"];
 /** What a commit of everything must never carry. */
-const NEVER_IN_GIT = ["secrets/key.json", "local.secret.yaml", "local.yaml", "ade.db"];
+const NEVER_IN_GIT = [
+  "secrets/key.json",
+  "secrets/api-keys.v1.bin",
+  "secrets/api-keys.json",
+  "secrets/linear-token.v1.bin",
+  "secrets/linear-oauth-client.v1.bin",
+  "secrets/linear-credential-provenance.v1.bin",
+  "secrets/lane-template-secrets.json",
+  "local.secret.yaml",
+  "local.yaml",
+  "ade.db",
+];
 
 /**
  * Whether the repository's own ignore rules let git see the person's keys and
@@ -181,15 +198,18 @@ export function gitWouldShowSecrets(projectRoot: string, adeDir: string): boolea
 export async function removeUntrackedData(projectRoot: string, dir: string): Promise<void> {
   await primeTrackedDataFiles(projectRoot);
   if (trackedDataFiles(projectRoot) === null) throw new Error("git could not list the files the repository tracks");
-  const remove = async (target: string, isFolder: boolean): Promise<void> => {
+  const remove = async (target: string): Promise<void> => {
     if (!repositoryTracks(projectRoot, target)) {
       await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
       return;
     }
-    if (!isFolder) return;
-    for (const entry of await fs.promises.readdir(target, { withFileTypes: true }).catch(() => [])) {
-      await remove(path.join(target, entry.name), entry.isDirectory());
-    }
+    // Never through a link: what it points at is not in this folder.
+    const stat = await fs.promises.lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!stat?.isDirectory()) return;
+    for (const name of await fs.promises.readdir(target)) await remove(path.join(target, name));
   };
-  await remove(dir, true);
+  await remove(dir);
 }

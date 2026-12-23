@@ -504,11 +504,10 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       // A save of the branch alone would replace the only copy of files that were never committed.
       if (lane.branchOnly && backup?.snapshotSha) throw new LaneBackupRefused(FOLDER_GONE_FILES_SAVED_SENTENCE, "failed");
       if (read.clean) {
-        // All on GitHub: its backup, and any backup of the lane it restored, go. One that stays is only old: the next save tries again.
+        // All on GitHub: its backup, and any backup of the lane it restored, go. One that stays
+        // could bring back edits the person undid, so the lane is not clean until it is gone.
         if (!lane.branchOnly && (backup || restoredHere.has(lane.laneId))) {
-          await twice(() => api.deleteLaneBackup(machineKey, lane.laneId, instanceId)).catch((error: unknown) => {
-            logger.warn("cloud.lane_backup_prune_failed", { laneId: lane.laneId, error: errorText(error) });
-          });
+          await twice(() => api.deleteLaneBackup(machineKey, lane.laneId, instanceId));
         }
         nothingToSave();
         continue;

@@ -6242,6 +6242,8 @@ export type AgentChatCrossMachineBatchSourceChangedResult = {
   reason?: string | null;
   /** The work is not on the moved lanes: another lane, the computer's main folder or another project has work that isn't on GitHub. */
   elsewhere?: boolean;
+  /** The answer covers everything on the computer. Older builds read the moved lanes only and do not send it, so their "not changed" allows no delete. */
+  wholeComputer?: boolean;
 };
 export type AgentChatResolveCrossMachineBatchMoveApprovalArgs = { batchId: string; approve: boolean };
 

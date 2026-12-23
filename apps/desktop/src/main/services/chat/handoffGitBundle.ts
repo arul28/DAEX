@@ -11,6 +11,7 @@ import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { foldsCase } from "../../../shared/pathCase";
 import { isVolatileAdeRuntimePath, volatileAdeRuntimePaths } from "../../../shared/adeLayout";
 import { isAdeScaffoldFile } from "../git/worktreeState";
 import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
@@ -224,15 +225,20 @@ async function isAncestor(cwd: string, ancestor: string, descendant: string): Pr
   return null;
 }
 
-const DATA_FOLDER_PATHSPECS = ADE_DIR_NAMES.map((name) => `:(icase)${name}`);
-const OUTSIDE_DATA_FOLDER_PATHSPECS = [".", ...ADE_DIR_NAMES.map((name) => `:(exclude,icase)${name}`)];
+/** Linux keeps `.ade/Secrets` apart from DAEX's `.ade/secrets`; a Mac and Windows open one folder for both. */
+const FOLDS_CASE = foldsCase(process.platform);
+const dataPathspec = (entry: string): string => (FOLDS_CASE ? `:(icase)${entry}` : entry);
+const DATA_FOLDER_PATHSPECS = ADE_DIR_NAMES.map(dataPathspec);
+const OUTSIDE_DATA_FOLDER_PATHSPECS = [".", ...ADE_DIR_NAMES.map((name) => `:(exclude${FOLDS_CASE ? ",icase" : ""})${name}`)];
 const LIVE_DATA = volatileAdeRuntimePaths("live");
-const LIVE_DATA_PATHSPECS = [...LIVE_DATA.dirs, ...LIVE_DATA.files.map((file) => `${file}*`)].map((entry) => `:(icase)${entry}`);
+const LIVE_DATA_PATHSPECS = [...LIVE_DATA.dirs, ...LIVE_DATA.files.map((file) => `${file}*`)].map(dataPathspec);
 /** The live folders a repository can keep files of its own in (`.ade/runtime/`, say). Never the lanes or the secrets. */
-const SHARED_LIVE_DIR_PATHSPECS = LIVE_DATA.dirs.filter((dir) => !/\/(?:secrets|worktrees)$/.test(dir)).map((dir) => `:(icase)${dir}`);
+const SHARED_LIVE_DIR_PATHSPECS = LIVE_DATA.dirs.filter((dir) => !/\/(?:secrets|worktrees)$/.test(dir)).map(dataPathspec);
+/** What a person may keep in the repository and DAEX never copies: keys. */
+const SECRET_PATHSPECS = ADE_DIR_NAMES.flatMap((name) => [`${name}/secrets`, `${name}/local.secret.yaml*`]).map(dataPathspec);
 
 /** DAEX's live state (databases, sockets, secrets, caches, lanes): never the person's work, and never safe to write over on another computer. */
-const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(file.toLowerCase(), "live");
+const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(FOLDS_CASE ? file.toLowerCase() : file, "live");
 
 /**
  * Stages every change in a private index but those in the data folders. They
@@ -307,6 +313,9 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
     else await gitOut(topLevel, ["read-tree", "HEAD"], env);
+    // An edit left out without a word would be lost with the computer.
+    const [secret] = await gitFiles(topLevel, ["diff", "--name-only", "--diff-filter=MT", "-z", "HEAD", "--", ...SECRET_PATHSPECS], env);
+    if (secret) throw new Error(`${secret} has changes, and ${BRAND.NAME} doesn't copy keys. Commit or undo them first.`);
     await stageOutsideDataFolders(topLevel, env);
     await recordInIndex(topLevel, env, await unstagedDataFolderChanges(topLevel, env));
     await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);

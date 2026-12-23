@@ -1206,7 +1206,9 @@ describe("handoff git bundle", () => {
     });
 
     change(source);
-    expect((await batchSource.batchSourceChanged("batch-1")).changed).toBe(changed);
+    const answer = await batchSource.batchSourceChanged("batch-1");
+    // Only an answer about everything on the computer lets a client delete it.
+    expect([answer.changed, answer.wholeComputer === true]).toEqual([changed, !changed]);
     // A project that would not open may hold work: no answer, so the computer stays.
     others.failed = 1;
     if (!changed) await expect(batchSource.batchSourceChanged("batch-1")).rejects.toThrow(/couldn't read all the work/);

@@ -13,7 +13,7 @@ import { createCtoOpenWork } from "./ctoOpenWork";
 export type { CtoLinkedWorkResolver, CtoOpenWorkResult } from "./ctoOpenWork";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { clipText, nowIso, redactSecrets, writeTextAtomic } from "../shared/utils";
-import { repositoryTracks } from "../projects/trackedDataFiles";
+import { knowsTrackedFiles, repositoryTracks } from "../projects/trackedDataFiles";
 import { resolveAdeHomeForOwnership } from "../chat/chatRuntimeOwnership";
 import type { CtoStoryRecord } from "./ctoStory";
 import { createCtoLearningService } from "./ctoLearningService";
@@ -842,6 +842,8 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
     try {
       const entries = fs.existsSync(ctoDir) ? fs.readdirSync(ctoDir) : [];
       const hasV1 = entries.some((entry) => LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json"));
+      // git could not say which files are the repository's: the next open tries again.
+      if (hasV1 && !knowsTrackedFiles(path.dirname(args.adeDir))) return;
       for (const entry of entries) {
         const isLegacy = LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json")
           || (hasV1 && entry === "MEMORY.md");

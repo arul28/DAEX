@@ -725,6 +725,9 @@ export function createCrossMachineBatchSource(deps: {
   const batchSourceChanged = async (batchId: string): Promise<AgentChatCrossMachineBatchSourceChangedResult> => {
     const batch = store.readBatch(batchId);
     if (!batch) throw new Error("Batch move not found.");
+    if (!deps.readComputerWork) throw new Error(`This ${BRAND.NAME} can't check the whole computer.`);
+    // First, because it takes the longest: an edit in a moved lane meanwhile is seen below.
+    const work = await deps.readComputerWork();
     for (const item of batch.items) {
       if (item.kind !== "lane") continue;
       if (!item.carriedHeadSha || !item.carriedTreeSha) {
@@ -748,8 +751,6 @@ export function createCrossMachineBatchSource(deps: {
       }
     }
     const moved = new Set(batch.items.flatMap((item) => (item.kind === "lane" ? [item.sourceLaneId] : [])));
-    if (!deps.readComputerWork) throw new Error(`This ${BRAND.NAME} can't check the whole computer.`);
-    const work = await deps.readComputerWork();
     // The moved lanes travelled, and were compared with what arrived above.
     const others = work.lanes.filter((lane) => !moved.has(lane.laneId));
     const unsaved = others.find((lane) => lane.state === "unpushed");
@@ -759,7 +760,7 @@ export function createCrossMachineBatchSource(deps: {
     // A failure with no lane of its own is a project that didn't open.
     const movedFailures = work.lanes.filter((lane) => moved.has(lane.laneId) && lane.state === "failed").length;
     if (work.failed > movedFailures) throw new Error(`${BRAND.NAME} couldn't read all the work on this computer.`);
-    return { changed: false };
+    return { changed: false, wholeComputer: true };
   };
 
   return {

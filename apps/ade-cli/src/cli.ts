@@ -38076,7 +38076,20 @@ async function runServe(
   const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
     ? await import("./services/cloudChats/cloudRestSave")
     : null;
-  const everyProjectRuntime = () => projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime);
+  /** Reads (`check`) or pushes the work of every project on this computer. A project added meanwhile, or open but missing from the list, was not read: it counts as failed. */
+  const pushEveryProject = async (args: Omit<Parameters<typeof import("./services/power/cloudPushWork").pushCloudComputerWork>[0], "projects" | "logger">) => {
+    const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
+    const read = new Set(projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId));
+    const tally = await pushCloudComputerWork({
+      ...args,
+      projects: [...read].map((projectId) => async () => (await scopeRegistry.get(projectId)).runtime),
+      logger: headlessProjectLogger,
+    });
+    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady().map((scope) => scope.registryProjectId)];
+    const unread = new Set(here.filter((projectId) => !read.has(projectId))).size;
+    if (unread) headlessProjectLogger.warn("cloud.push_work_projects_unread", { unread });
+    return { ...tally, failed: tally.failed + unread };
+  };
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -38115,10 +38128,7 @@ async function runServe(
     // its chat services never sweep any).
     ...(embedded ? {} : { crossMachineHandoffTransport: () => crossMachineHandoffTransport }),
     ...(embedded ? {} : {
-      readComputerWork: async () => {
-        const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
-        return await pushCloudComputerWork({ check: true, projects: everyProjectRuntime(), logger: headlessProjectLogger });
-      },
+      readComputerWork: async () => await pushEveryProject({ check: true }),
     }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),
     ...(embedded ? {} : { releaseRemoteWorkOfEndedChat: (event: RemoteWorkChatEnded) => releaseRemoteWorkOfEndedChat?.(event) }),
@@ -39914,18 +39924,15 @@ async function runServe(
       remoteProviderSignIn,
       pushCloudWork: holdCloudWork
         ? async ({ check, message }: { check: boolean; message?: string | null }) => {
-            const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
             return await holdCloudWork(
               "push_work",
               10 * 60_000,
-              () => pushCloudComputerWork({
+              () => pushEveryProject({
                 check,
                 message,
                 ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-                projects: everyProjectRuntime(),
-                logger: headlessProjectLogger,
               }),
               { noteUse: !check },
             );

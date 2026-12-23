@@ -496,10 +496,11 @@ final class LaneMoveRuns: ObservableObject {
         : "\(left) chats started on the lane during the move, so \(Brand.name) kept the computer. Move the lane again to bring them.")
     }
     do {
-      guard let change = try await sync.laneMoveBatchSourceChanged(route: run.route, batchId: run.id) else {
-        // An older ADE on the computer can't check its files: never a silent delete.
+      guard let change = try await sync.laneMoveBatchSourceChanged(route: run.route, batchId: run.id),
+            change.changed || change.wholeComputer == true else {
+        // An older DAEX on the computer can't check it, or read the moved lanes only: never a silent delete.
         laneMoveLog.notice("lane_move source_files_check=unsupported")
-        return .pushFirst("The \(Brand.name) on the lane's \(cloud) computer is too old to check for files that changed after the move, so \(Brand.name) kept the computer. Push its work to GitHub, then pull the branch on \(run.targetName).")
+        return .pushFirst("The \(Brand.name) on the lane's \(cloud) computer is too old to check everything on it, so \(Brand.name) kept the computer. Push its work to GitHub, then pull the branch on \(run.targetName).")
       }
       if change.changed {
         laneMoveLog.notice("lane_move source_files_check=changed")

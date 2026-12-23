@@ -137,6 +137,11 @@ enum CloudAtRestPreviews {
       return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.deleteFailed)))
     case "duo-lane-move-push-first":
       return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.pushFirst)))
+    case "duo-lane-move-push-first-restarted":
+      // The app started again since: the run keeps its reason, not its rows.
+      var restarted = LaneMoveData.run(.pushFirst)
+      restarted.batch = nil
+      return AnyView(LaneMoveProgressFixture(run: restarted))
     case "duo-lane-move-tag":
       // The prompt box's machine label, as a control and as a plain label.
       return AnyView(LaneMoveTagFixture())

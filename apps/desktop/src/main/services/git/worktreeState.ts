@@ -84,7 +84,7 @@ const ROOT_GITIGNORE_LINE = " M .gitignore";
  * opened as a project (it keeps no database there), and one that left part of
  * the CTO's folder in place (DAEX took all of it).
  */
-async function isOldBuildOpenChange(checkoutPath: string, line: string): Promise<boolean> {
+async function isOldBuildOpenChange(checkoutPath: string, line: string, folderGone: (folder: string) => Promise<boolean>): Promise<boolean> {
   if (line === ROOT_GITIGNORE_LINE) {
     const [committed, onDisk] = await Promise.all([
       runGit(["show", "HEAD:.gitignore"], { cwd: checkoutPath, timeoutMs: 8_000 }),
@@ -96,8 +96,12 @@ async function isOldBuildOpenChange(checkoutPath: string, line: string): Promise
   if (rewritten) return await isAdeScaffoldFile(checkoutPath, rewritten);
   const [, folder, cto] = OLD_BUILD_DELETE_LINE.exec(line) ?? [];
   if (!folder || !ADE_DIR_NAMES.some((name) => fs.existsSync(path.join(checkoutPath, name, "ade.db")))) return false;
-  if (!cto) return true;
-  const tracked = await runGit(["ls-files", "-z", "--", `${folder}/${cto}`], { cwd: checkoutPath, timeoutMs: 8_000 });
+  return cto ? await folderGone(`${folder}/${cto}`) : true;
+}
+
+/** Whether every file the repository tracks in `folder` is gone from disk. */
+async function trackedFolderGone(checkoutPath: string, folder: string): Promise<boolean> {
+  const tracked = await runGit(["ls-files", "-z", "--", folder], { cwd: checkoutPath, timeoutMs: 8_000 });
   return tracked.exitCode === 0 && tracked.stdout.split("\0").every((file) => !file || !fs.existsSync(path.join(checkoutPath, file)));
 }
 
@@ -114,7 +118,14 @@ async function isOldBuildOpenChange(checkoutPath: string, line: string): Promise
 export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, statusStdout: string, timeoutMs: number): Promise<number | null> {
   const linkIsOurs = legacyFolderIsLink(checkoutPath);
   const listed = nonEmptyLines(statusStdout).filter((line) => !(linkIsOurs && UNTRACKED_LEGACY_LINK_LINE.test(line)));
-  const oldBuild = await Promise.all(listed.map((line) => isOldBuildOpenChange(checkoutPath, line)));
+  // One look per folder, however many of its files are gone.
+  const looks = new Map<string, Promise<boolean>>();
+  const folderGone = (folder: string): Promise<boolean> => {
+    const look = looks.get(folder) ?? trackedFolderGone(checkoutPath, folder);
+    looks.set(folder, look);
+    return look;
+  };
+  const oldBuild = await Promise.all(listed.map((line) => isOldBuildOpenChange(checkoutPath, line, folderGone)));
   const lines = listed.filter((_, index) => !oldBuild[index]);
   const others = lines.filter((line) => !UNTRACKED_ADE_LINE.test(line));
   if (others.length === lines.length) return lines.length;

@@ -252,14 +252,14 @@ type SourceFiles = "same" | "changed" | "elsewhere" | "unknown";
  * Whether the lane's Git work on the source changed after the batch carried
  * it (a new commit or an edited file). `elsewhere`: another lane, the main
  * folder or another project on that computer has work that isn't on GitHub.
- * `unknown`: the source's ADE is older and has no such check, which keeps the
- * computer too. Throws when the source can't be read, which keeps the computer.
+ * `unknown`: the source's DAEX is older and has no such check, or looked at
+ * the moved lanes only, which keeps the computer too. Throws when the source can't be read, which keeps the computer.
  */
 async function filesOnSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promise<SourceFiles> {
   try {
     const result = await window.ade.agentChat.crossMachineBatchSourceChanged({ batchId: run.id }, run.pin);
     if (result.changed) console.warn("[laneMove] the source has work the move did not carry", { batchId: run.id, reason: result.reason ?? null });
-    if (result.changed !== true) return "same";
+    if (result.changed !== true) return result.wholeComputer === true ? "same" : "unknown";
     return result.elsewhere === true ? "elsewhere" : "changed";
   } catch (error) {
     if (isMissingSourceCheck(error)) {
@@ -277,7 +277,7 @@ function filesLeftMessage(files: Exclude<SourceFiles, "same">, targetName: strin
   }
   return files === "changed"
     ? `Files on the lane changed on ${ADE_CLOUD_NAME} after the move, so ${BRAND.NAME} kept the computer. Push them to GitHub, then pull the branch on ${targetName}.`
-    : `The ${BRAND.NAME} on the lane's ${ADE_CLOUD_NAME} computer is too old to check for files that changed after the move, so ${BRAND.NAME} kept the computer. Push its work to GitHub, then pull the branch on ${targetName}.`;
+    : `The ${BRAND.NAME} on the lane's ${ADE_CLOUD_NAME} computer is too old to check everything on it, so ${BRAND.NAME} kept the computer. Push its work to GitHub, then pull the branch on ${targetName}.`;
 }
 
 async function deleteComputer(id: string): Promise<void> {

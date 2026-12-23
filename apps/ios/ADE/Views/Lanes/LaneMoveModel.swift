@@ -151,6 +151,8 @@ struct LaneMoveSourceChange: Decodable, Equatable {
   let reason: String?
   /// The work is outside the moved lane: another lane, the main folder or another project.
   let elsewhere: Bool?
+  /// The answer covers everything on the computer. An older build reads the moved lanes only and does not send it.
+  let wholeComputer: Bool?
 }
 
 /// One lane or chat of a batch move. `id`, `kind` and `state` are required:

@@ -513,6 +513,14 @@ describe("lane backups", () => {
     expect(Object.keys(opened).filter((file) => file.includes("ade.db"))).toEqual([]);
     expect(treeOf(target)).toEqual(expected);
 
+    // Keys the repository tracks are never copied, so an edit to one is refused, never left behind in silence.
+    git(source, "add", "-f", ".ade/secrets/key.bin");
+    git(source, "commit", "-q", "-m", "keys", "--", ".ade/secrets/key.bin");
+    write(source, ".ade/secrets/key.bin", "changed\n");
+    expect(await save(server, source)).toMatchObject({ state: "failed", failed: 1 });
+    expect(server.reports.at(-1)!.lanes[0]!.reason).toContain(".ade/secrets/key.bin");
+    git(source, "checkout", "-q", "--", ".ade/secrets/key.bin");
+
     // A repository inside the shared folder is not in the saved files, so the lane is refused, never called clean.
     git(source, "init", "-q", ".ade/skills/nested");
     write(source, ".ade/skills/nested/SKILL.md", "only here\n");
