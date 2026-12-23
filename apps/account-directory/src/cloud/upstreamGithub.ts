@@ -19,7 +19,7 @@ import { githubBases } from "../githubApp/oauth";
 import type { CloudWaitUntil } from "./analytics";
 import type { CloudUpstreamPerson, CloudUpstreamPullState } from "./contract";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
-import { parseUpstreamRules, UPSTREAM_RULES_PATH, type UpstreamRules } from "./upstreamRules";
+import { parseUpstreamRules, UPSTREAM_RULES_PATH, type UpstreamRulesAnswer } from "./upstreamRules";
 
 type UpstreamGithubEnv = Pick<CloudEnv, "DB" | "GITHUB_API_BASE_URL" | "GITHUB_WEB_BASE_URL" | "UPSTREAM_GITHUB_CLIENT_ID" | "UPSTREAM_GITHUB_CLIENT_SECRET">;
 
@@ -184,7 +184,7 @@ export const repoRead = (repo: string): Read<UpstreamRepoFacts> => ({
 });
 
 /** The project's rules on its default branch, or what is wrong with the file. No file is `gone`. */
-export const rulesRead = (repo: string): Read<{ rules: UpstreamRules } | { problem: string }> => ({
+export const rulesRead = (repo: string): Read<UpstreamRulesAnswer> => ({
   key: `rules:${repo.toLowerCase()}`,
   path: `/repos/${repo}/contents/${UPSTREAM_RULES_PATH}`,
   freshMs: 5 * MINUTE,

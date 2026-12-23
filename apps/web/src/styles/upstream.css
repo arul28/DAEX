@@ -21,7 +21,6 @@
 
 .ups-btn { background: var(--ups-glow); color: #21140a; }
 .ups-btn:hover { background: #ffc396; transform: translateY(-1px); }
-.ups-btn:disabled { background: #d9d5cb; color: #6a6680; transform: none; cursor: default; }
 
 /* Hero: the painting fills it; its dark meadow holds the words and its floor runs into the page. */
 .ups-hero { position: relative; overflow: clip; color: #fff; }

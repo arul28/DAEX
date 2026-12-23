@@ -25,7 +25,7 @@ export const ADE_DEEPLINK_FOOTER_RECOGNIZED_LOGO_URLS: ReadonlySet<string> = new
  * The project is somebody else's, and this line is all that DAEX says there: a
  * text with it gets no "Open in" footer and no list of linked issues.
  */
-export const UPSTREAM_PR_LINE = `Made using ${BRAND.NAME} Upstream`;
+export const UPSTREAM_PR_LINE = `Made using ${BRAND.UPSTREAM_NAME}`;
 
 const MARKER_OPEN_RE = /<!--\s*ade:link\s+v=\d+[^>]*-->/i;
 const MARKER_CLOSE = "<!-- /ade:link -->";

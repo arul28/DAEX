@@ -17,10 +17,11 @@ describe("ensureCloudGitIdentity", () => {
     }
   };
   const setConfig = (key: string, value: string) => execFileSync("git", ["config", "--global", key, value]);
-  const run = (user: GithubUser | null) => ensureCloudGitIdentity({
+  const run = (user: GithubUser | null, upstream: GithubUser | null = null) => ensureCloudGitIdentity({
     adeHome: path.join(dir, "ade"),
     readAppUser: async () => user,
     readGithubToken: async () => null,
+    readUpstreamUser: async () => upstream,
   });
 
   beforeEach(() => {
@@ -50,6 +51,12 @@ describe("ensureCloudGitIdentity", () => {
   it("writes the neutral identity, replaces only its own value once GitHub is known, and keeps a later change by a person", async () => {
     expect(await run(null)).toEqual({ state: "written", source: "neutral" });
     expect(config("user.email")).toBe(NEUTRAL_GIT_IDENTITY.email);
+
+    // The GitHub of DAEX Upstream follows the person's change, and an unknown one never undoes it.
+    expect(await run(null, { login: "first", id: 1 })).toEqual({ state: "written", source: "upstream" });
+    expect(await run(null, { login: "second", id: 2 })).toEqual({ state: "written", source: "upstream" });
+    expect(await run(null)).toEqual({ state: "current", source: "upstream" });
+    expect(config("user.email")).toBe("2+second@users.noreply.github.com");
 
     expect(await run({ login: "octo", id: 42 })).toEqual({ state: "written", source: "github" });
     expect(config("user.name")).toBe("octo");

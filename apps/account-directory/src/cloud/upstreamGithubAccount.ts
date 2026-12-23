@@ -3,13 +3,15 @@
  * comes from the person's GitHub account, and the DAEX GitHub App can't open
  * one in a repository whose owner did not install it. So Upstream has its own
  * small sign-in (`UPSTREAM_GITHUB_APP`, public repositories only). It stays on
- * this server: a computer gets the token only for a project the account has a
- * task in, and only when the account keeps no other GitHub login.
+ * this server, which gives the token out only for a project the account has a
+ * task in, and never to a browser. Every other GitHub login goes first: a
+ * computer asks for this one only when the account keeps none
+ * (`githubUpstreamCredential.ts`).
  */
 
-import { answerToken, githubNotConnected, handleDisconnect, handleSignInRead, openSignIn } from "../githubApp/routes";
+import { answerToken, githubNotConnected, handleDisconnect, openSignIn, readSignIn } from "../githubApp/routes";
 import { githubAppRuntime, loadGrant, overLimit, UPSTREAM_GITHUB_APP, type GithubAppEnv } from "../githubApp/grants";
-import { GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN, type GithubAppSignInReadResponse } from "../githubApp/contract";
+import { GITHUB_APP_SIGN_IN_LIMIT_PER_10_MIN } from "../githubApp/contract";
 import { parseReturnTo } from "../githubApp/signInHelpers";
 import { trustedWebClientOrigins } from "../trustedOrigin";
 import { readVaultFacts, type RelayEnv } from "./accountVault";
@@ -46,10 +48,8 @@ export async function routeUpstreamGithub(
       return json({ signInId, authorizeUrl } satisfies CloudUpstreamGithubStarted, 201);
     }
     case `GET ${CLOUD_PATHS.upstreamGithubSignIn}`: {
-      const read = await handleSignInRead(rt, userId, url.searchParams.get("id") ?? "", now);
-      if (!read.ok) return read;
-      const { status, resultCode } = await read.json<GithubAppSignInReadResponse>();
-      return json({ status, denied: resultCode === "denied" } satisfies CloudUpstreamGithubSignIn);
+      const read = await readSignIn(rt, userId, url.searchParams.get("id") ?? "", now);
+      return read ? json({ status: read.status, denied: read.resultCode === "denied" } satisfies CloudUpstreamGithubSignIn) : fail("not_found", "That sign-in is not there any more.", 404);
     }
     case `DELETE ${CLOUD_PATHS.upstreamGithub}`:
       return handleDisconnect(rt, userId);

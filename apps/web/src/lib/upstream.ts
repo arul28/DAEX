@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { accountDirectoryBase } from "./accountDirectory";
 import { LINKS } from "./links";
+import { BRAND } from "../../../desktop/src/shared/brand";
 import { CLOUD_PUBLIC_UPSTREAM_PATH, CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH, type CloudUpstreamJoin, type CloudUpstreamJoinAnswer, type CloudUpstreamPublic } from "../../../account-directory/src/cloud/contract";
 import type { JoinResult } from "../../../desktop/src/shared/upstreamJoin/upstreamJoinModel";
 
@@ -77,6 +78,6 @@ export async function joinUpstream(repo: string): Promise<JoinResult> {
     if (response.ok && "state" in body) return body;
     return { state: "refused", message: ("error" in body && body.error?.message) || "That did not work. Try again in a minute." };
   } catch {
-    return { state: "refused", message: "DAEX did not answer. Check your connection and try again." };
+    return { state: "refused", message: `${BRAND.NAME} did not answer. Check your connection and try again.` };
   }
 }

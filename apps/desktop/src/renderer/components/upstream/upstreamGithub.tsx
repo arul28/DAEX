@@ -8,6 +8,7 @@ import { runAccountCall, useAdeCloudAccountRead } from "../../lib/adeCloudAccoun
 import { openExternalUrl } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { GITHUB_SIGN_IN_PARAM, GITHUB_SIGN_IN_STATUS_PARAM } from "../../webclient/shell/githubCloudLink";
 import { showToast } from "../app/toast/toastStore";
 import { Button } from "../ui/Button";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "../ui/paneMenuTokens";
@@ -25,16 +26,15 @@ const useStore = create<GithubStore>(() => ({ github: null, signIn: null }));
 registerAccountOwnedCache("upstream: github", () => useStore.setState({ github: null, signIn: null }));
 
 const SIGN_IN_POLL_MS = 2_000;
-/** The web's own address: GitHub sends the person back to it with these. */
-const RETURN_PARAM = "githubSignIn";
+/** A page that stays open on GitHub is asked about less often. */
+const SIGN_IN_SLOW_AFTER_MS = 10 * 60_000;
+const SIGN_IN_SLOW_POLL_MS = 10_000;
 
-function refused(message: string | undefined, denied = false): void {
-  showToast({
-    tone: denied ? "info" : "error",
-    report: false,
-    title: "GitHub isn't connected",
-    message: denied ? "You stopped it on GitHub." : message ?? "Try again.",
-  });
+const STOPPED = "You stopped it on GitHub.";
+const EXPIRED = "The GitHub page was open too long. Try again.";
+
+function refused(message = "Try again."): void {
+  showToast({ tone: message === STOPPED ? "info" : "error", report: false, title: "GitHub isn't connected", message });
 }
 
 async function readGithub(): Promise<void> {
@@ -44,8 +44,9 @@ async function readGithub(): Promise<void> {
 
 /** Until the sign-in ends, a newer one takes its place, or another account signs in to DAEX. */
 async function waitForSignIn(id: string): Promise<void> {
+  const slowAt = Date.now() + SIGN_IN_SLOW_AFTER_MS;
   while (useStore.getState().signIn?.id === id) {
-    await new Promise((done) => window.setTimeout(done, SIGN_IN_POLL_MS));
+    await new Promise((done) => window.setTimeout(done, Date.now() < slowAt ? SIGN_IN_POLL_MS : SIGN_IN_SLOW_POLL_MS));
     if (useStore.getState().signIn?.id !== id) return;
     const answer = await runAccountCall({ call: "upstreamGithubSignIn", id });
     // One read that fails says nothing about the sign-in.
@@ -53,22 +54,31 @@ async function waitForSignIn(id: string): Promise<void> {
     if (answer.ok && answer.result.status === "done") await readGithub();
     if (useStore.getState().signIn?.id !== id) return;
     useStore.setState({ signIn: null });
-    if (answer.ok && answer.result.status === "failed") refused(undefined, answer.result.denied);
+    if (!answer.ok || answer.result.status === "expired") refused(EXPIRED);
+    else if (answer.result.status === "failed") refused(answer.result.denied ? STOPPED : undefined);
   }
 }
 
-async function connect(pickAccount: boolean): Promise<void> {
+/** True when this page goes to GitHub: on the web, unless the start failed. */
+async function connect(pickAccount: boolean): Promise<boolean> {
   const web = isWebClientMode();
   const answer = await runAccountCall({
     call: "upstreamGithubConnect",
     start: { client: web ? "web" : "desktop", pickAccount, ...(web ? { returnTo: `${window.location.origin}${window.location.pathname}` } : {}) },
   });
-  if (!answer?.ok) return refused(answer?.message);
+  if (!answer?.ok) {
+    refused(answer?.message);
+    return false;
+  }
   const { signInId, authorizeUrl } = answer.result;
-  if (web) return window.location.assign(authorizeUrl);
+  if (web) {
+    window.location.assign(authorizeUrl);
+    return true;
+  }
   useStore.setState({ signIn: { id: signInId, url: authorizeUrl } });
   openExternalUrl(authorizeUrl);
   void waitForSignIn(signInId);
+  return false;
 }
 
 /** `needed`: nothing can open a pull request for the person yet. Null while DAEX finds out. */
@@ -96,9 +106,8 @@ export function ConnectGithubButton({ size = "md" }: { size?: "sm" | "md" }) {
   const start = async () => {
     if (signIn) return openExternalUrl(signIn.url);
     setStarting(true);
-    await connect(false);
     // The web leaves for GitHub: its button stays busy until the page is gone.
-    if (!isWebClientMode()) setStarting(false);
+    if (!await connect(false)) setStarting(false);
   };
   return (
     <Button variant="primary" size={size} casing="sentence" className="gap-1.5" disabled={starting} aria-busy={starting} onClick={() => void start()}>
@@ -141,11 +150,11 @@ export function useGithubReturn(): void {
   const navigate = useNavigate();
   useEffect(() => {
     const params = new URLSearchParams(search);
-    if (!params.get(RETURN_PARAM)?.startsWith("gu_")) return;
-    const status = params.get("status");
-    params.delete(RETURN_PARAM);
-    params.delete("status");
+    if (!params.get(GITHUB_SIGN_IN_PARAM)?.startsWith("gu_")) return;
+    const status = params.get(GITHUB_SIGN_IN_STATUS_PARAM);
+    params.delete(GITHUB_SIGN_IN_PARAM);
+    params.delete(GITHUB_SIGN_IN_STATUS_PARAM);
     navigate({ pathname, search: params.toString() }, { replace: true });
-    if (status !== "ok") refused(undefined, status === "denied");
+    if (status !== "ok") refused(status === "denied" ? STOPPED : status === "expired" ? EXPIRED : undefined);
   }, [navigate, pathname, search]);
 }

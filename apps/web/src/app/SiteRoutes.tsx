@@ -118,6 +118,9 @@ function scrollToHashTarget(hash: string): boolean {
   return true;
 }
 
+const SETTLE_MS = 3_000;
+const VISITOR_SCROLLS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+
 /**
  * Mounted as a sibling of `<Lazy />` inside `<Suspense>` so its mount effect
  * runs immediately after a suspended chunk commits its DOM and can land on
@@ -125,9 +128,6 @@ function scrollToHashTarget(hash: string): boolean {
  * Fonts and live lists still move the page for a moment, so it aims again on
  * each change of the page's height until the visitor scrolls.
  */
-const SETTLE_MS = 3_000;
-const VISITOR_SCROLLS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
-
 function LazyRouteMountScroll() {
   const { hash } = useLocation();
   const hashRef = useRef(hash);

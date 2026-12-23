@@ -4,10 +4,11 @@
  * reads with no sign-in, so each answer can be missing and the form still works.
  */
 import type { CloudUpstreamJoinAnswer } from "../../../../account-directory/src/cloud/contract";
-import { UPSTREAM_RULES_PATH } from "../../../../account-directory/src/cloud/upstreamRules";
+import { UPSTREAM_RULES_PATH, UPSTREAM_STRANGERS } from "../../../../account-directory/src/cloud/upstreamRules";
+import { githubAvatarAt } from "../githubAvatar";
 
 export type JoinLabel = { name: string; color: string | null };
-export type JoinProject = { repo: string; branch: string; avatar: string; description: string; labels: JoinLabel[] };
+export type JoinProject = { repo: string; branch: string; avatar: string | undefined; description: string; labels: JoinLabel[] };
 export type JoinIssue = { number: number; title: string; labels: JoinLabel[] };
 /** `total`: every open issue with these labels. `issues`: the newest of them that people may start. */
 export type JoinIssues = { total: number; issues: JoinIssue[] };
@@ -15,8 +16,6 @@ export type JoinResult = CloudUpstreamJoinAnswer | { state: "refused"; message: 
 
 const API = "https://api.github.com";
 const PREVIEW_READ = 60;
-/** People with no work in the project: the server does not offer their issues (`upstream.ts`). */
-const STRANGERS = new Set(["NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", ""]);
 
 /** The labels most projects have for new people. */
 export const USUAL_LABELS: JoinLabel[] = [
@@ -55,7 +54,7 @@ export async function readJoinProject(repo: string, signal: AbortSignal): Promis
     return {
       repo: facts.full_name,
       branch: facts.default_branch,
-      avatar: `${facts.owner.avatar_url}${facts.owner.avatar_url.includes("?") ? "&" : "?"}s=96`,
+      avatar: githubAvatarAt(facts.owner.avatar_url, 96),
       description: facts.description ?? "",
       labels: labels.ok ? ((await labels.json()) as RawLabel[]).map(labelOf) : [],
     };
@@ -78,7 +77,7 @@ export async function readJoinIssues(repo: string, labels: string[], signal: Abo
     const found = (await response.json()) as { total_count: number; items: Array<{ number: number; title: string; labels: RawLabel[]; author_association?: string }> };
     const answer: JoinIssues = {
       total: found.total_count,
-      issues: found.items.filter((issue) => !STRANGERS.has(issue.author_association ?? "")).map(({ number, title, labels: own }) => ({ number, title, labels: own.map(labelOf) })),
+      issues: found.items.filter((issue) => !UPSTREAM_STRANGERS.has(issue.author_association ?? "")).map(({ number, title, labels: own }) => ({ number, title, labels: own.map(labelOf) })),
     };
     searched.set(query, answer);
     return answer;

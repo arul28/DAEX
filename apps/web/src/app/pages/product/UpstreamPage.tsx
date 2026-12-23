@@ -120,6 +120,7 @@ export function UpstreamPage() {
           />
           <div className="ups-join mt-[clamp(36px,4vw,60px)]">
             <UpstreamJoin
+              heading="h3"
               send={joinUpstream}
               otter={<img src={`${IMAGES}/otter.webp`} width={104} height={104} alt="" />}
               githubProps={{ [ANALYTICS_FEATURE_ATTRIBUTE]: MARKETING_FEATURES.UPSTREAM_CREATE_RULES }}

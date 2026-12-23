@@ -1059,7 +1059,7 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
   let restarted = false;
   if (body.retry === true) {
-    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
+    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now, deps.waitUntil);
     if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;

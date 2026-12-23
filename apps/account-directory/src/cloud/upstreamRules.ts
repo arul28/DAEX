@@ -16,6 +16,16 @@ export type UpstreamRules = {
   openPulls: number | null;
 };
 
+/** What a rules file says, or what is wrong with it in one sentence. */
+export type UpstreamRulesAnswer = { rules: UpstreamRules } | { problem: string };
+
+/**
+ * GitHub's `author_association` for a person with no work in the project. An
+ * issue's text goes to an agent, so an issue of theirs is not offered. A
+ * private team member reads as `CONTRIBUTOR`.
+ */
+export const UPSTREAM_STRANGERS: ReadonlySet<string> = new Set(["NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", ""]);
+
 /** A label as YAML: quoted only when it has more than plain words. */
 const yaml = (label: string): string => (/^[A-Za-z][\w ./()-]*$/.test(label) ? label : JSON.stringify(label));
 
@@ -44,8 +54,8 @@ function listOf(raw: string): string[] {
   return (inner.match(/\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,]+)/g) ?? []).map(scalar);
 }
 
-/** The rules in the file, or what is wrong with it in one sentence. A key it does not know is left alone. */
-export function parseUpstreamRules(text: string): { rules: UpstreamRules } | { problem: string } {
+/** The rules in the file. A key it does not know is left alone; labels it can't read are a problem, never "every issue". */
+export function parseUpstreamRules(text: string): UpstreamRulesAnswer {
   const rules: UpstreamRules = { labels: [], openPulls: null };
   let inLabels = false;
   for (const line of text.replace(/^\ufeff/, "").split(/\r?\n/)) {
@@ -57,7 +67,7 @@ export function parseUpstreamRules(text: string): { rules: UpstreamRules } | { p
     }
     const pair = /^([A-Za-z][\w-]*)\s*:(?:\s+(.*))?$/.exec(line);
     if (!pair) {
-      if (/^\s/.test(line)) continue;
+      if (/^\s/.test(line) && !inLabels) continue;
       return { problem: `DAEX can't read this line: ${line.trim().slice(0, 80)}` };
     }
     const value = pair[2] ?? "";

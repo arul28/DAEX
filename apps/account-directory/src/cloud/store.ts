@@ -527,8 +527,10 @@ const REQUESTS_PER_HOUR = {
   sponsored_consent: 20,
   /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
   survey_reward: 6,
-  /** Projects that ask to join DAEX Upstream, all callers together: each asks GitHub, on the budget the page lives on. */
-  upstream_joins: 300,
+  /** Projects that ask to join DAEX Upstream from the website, all callers together: each asks GitHub, on the budget the page lives on. */
+  upstream_joins: 1_000,
+  /** The same from one account, in the app: a flood on the website never closes this way in. */
+  upstream_joins_own: 30,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
 } as const;

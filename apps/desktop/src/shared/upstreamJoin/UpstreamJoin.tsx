@@ -1,5 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { BRAND } from "../brand";
+import { TitleWithCode } from "../TitleWithCode";
 import { UPSTREAM_MAX_LABELS, UPSTREAM_MAX_OPEN_PULLS, UPSTREAM_RULES_PATH, upstreamRepoOf, upstreamRulesText } from "../../../../account-directory/src/cloud/upstreamRules";
 import { USUAL_LABELS, invites, labelWords, newRulesFileUrl, rankLabels, readJoinIssues, readJoinProject, type JoinIssues, type JoinLabel, type JoinProject, type JoinResult } from "./upstreamJoinModel";
 import "./upstreamJoin.css";
@@ -23,9 +24,6 @@ const Icon = ({ name, size = 16 }: { name: keyof typeof PATHS; size?: number }) 
 
 const dot = (label: JoinLabel): CSSProperties => ({ "--c": label.color ? `#${label.color}` : "currentColor" }) as CSSProperties;
 
-/** An issue's title: GitHub draws the words between backticks as code. */
-const titleOf = (title: string) => title.split(/`([^`]+)`/).map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part));
-
 /** One answer of GitHub for `key`, read a moment after the person stops. Undefined while it is read. */
 function useGithub<T>(key: string | null, read: (signal: AbortSignal) => Promise<T>): T | undefined {
   const [answer, setAnswer] = useState<{ key: string; value: T } | null>(null);
@@ -45,12 +43,15 @@ function useGithub<T>(key: string | null, read: (signal: AbortSignal) => Promise
 
 type DataAttributes = Record<`data-${string}`, string>;
 type StepState = "todo" | "now" | "done";
+/** The steps' heading: one level below the host's own title. */
+const Heading = createContext<"h2" | "h3">("h2");
 
 function Step({ at, state, title, children }: { at: number; state: StepState; title: string; children: ReactNode }) {
+  const Title = useContext(Heading);
   return (
     <li className="uj-step" data-state={state} style={{ gridArea: `s${at}` }}>
       <span className="uj-mark" aria-hidden>{state === "done" ? <Icon name="check" size={17} /> : at}</span>
-      <h3 className="uj-title">{title}</h3>
+      <Title className="uj-title">{title}</Title>
       <div className="uj-fold"><div className="uj-body">{children}</div></div>
     </li>
   );
@@ -91,8 +92,9 @@ function otterSays({ typed, repo, facts, issues, needsLabel, opened, busy, resul
  * host gives the colours with the `--uj-*` variables, the otter's picture, and
  * the call that sends the project.
  */
-export function UpstreamJoin({ otter, send, openUrl, githubProps, submitProps }: {
+export function UpstreamJoin({ otter, heading = "h2", send, openUrl, githubProps, submitProps }: {
   otter: ReactNode;
+  heading?: "h2" | "h3";
   send: (repo: string) => Promise<JoinResult>;
   /** The app opens GitHub in the person's browser. The website uses a plain link. */
   openUrl?: (url: string) => void;
@@ -164,7 +166,7 @@ export function UpstreamJoin({ otter, send, openUrl, githubProps, submitProps }:
 
   return (
     <div className="uj"><div className="uj-grid">
-      <ol className="uj-steps">
+      <Heading.Provider value={heading}><ol className="uj-steps">
         <Step at={1} state={step(1)} title="Your project">
           <div className="uj-field">
             {project ? <img src={project.avatar} alt="" width={30} height={30} /> : null}
@@ -200,8 +202,8 @@ export function UpstreamJoin({ otter, send, openUrl, githubProps, submitProps }:
               {!more && offered.length > FIRST_LABELS && <button type="button" className="uj-more" onClick={() => setMore(true)}>All {offered.length} labels</button>}
             </div>
           )}
-          <div className="uj-limit" role="group" aria-label="Open pull requests at one time">
-            <span>Pull requests at one time</span>
+          <div className="uj-limit" role="group" aria-label="People at one time">
+            <span>People at one time</span>
             <span className="uj-count">
               <button type="button" aria-label="Fewer" disabled={openPulls <= 1} onClick={() => setOpenPulls((n) => n - 1)}><Icon name="minus" /></button>
               <output aria-live="polite">{openPulls}</output>
@@ -259,7 +261,7 @@ export function UpstreamJoin({ otter, send, openUrl, githubProps, submitProps }:
             {result?.state === "no_rules" ? `${UPSTREAM_RULES_PATH} is not on ${result.branch} yet. Merge the pull request, then submit again.` : result?.state === "refused" ? result.message : null}
           </p>
         </Step>
-      </ol>
+      </ol></Heading.Provider>
 
       <div className="uj-view">
         <div className="uj-otter">
@@ -297,7 +299,7 @@ function Preview({ repo, project, issues, openPulls }: { repo: string | null; pr
               <li key={issue?.number ?? i}>
                 {issue ? (
                   <>
-                    <b>{titleOf(issue.title)}</b>
+                    <b><TitleWithCode>{issue.title}</TitleWithCode></b>
                     <p>
                       <span>#{issue.number}</span>
                       {issue.labels.slice(0, 2).map((label) => <span key={label.name} className="uj-dot" style={dot(label)}>{labelWords(label.name)}</span>)}

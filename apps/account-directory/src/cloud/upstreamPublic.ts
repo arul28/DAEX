@@ -27,7 +27,7 @@ export async function handlePublicUpstream(request: Request, env: CloudEnv, wait
   const joining = pathOf(new URL(request.url)) === CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH;
   const response = request.method === "OPTIONS" ? new Response(null, { status: 204 })
     : request.method !== (joining ? "POST" : "GET") ? fail("not_found", "Not found.", 404)
-      : await (joining ? joinProject(request, env, Date.now()) : openTasks(request, env, Date.now(), waitUntil)).catch((error: unknown) => {
+      : await (joining ? joinProject(request, env, Date.now(), null) : openTasks(request, env, Date.now(), waitUntil)).catch((error: unknown) => {
         reportCloudFailure("cloud.upstream.public_failed", { joining, message: error instanceof Error ? error.message : "unknown" });
         return fail("unavailable", "DAEX did not answer. Try again in a minute.", 503);
       });
@@ -60,9 +60,9 @@ async function openTasks(request: Request, env: CloudEnv, now: number, waitUntil
   return json(answer);
 }
 
-/** Tells the owner which projects ask to join: one email for all of them, and at most one in a day. */
+/** Tells the owner which projects ask to join, the new ones first: one email for all of them, and at most one in a day. */
 export async function tellOwnerAboutJoins(env: OwnerAlertEnv, now: number): Promise<void> {
-  const { results } = await env.DB.prepare("select repo, told_at from cloud_upstream_joins order by asked_at limit 100").all<{ repo: string; told_at: number | null }>();
+  const { results } = await env.DB.prepare("select repo, told_at from cloud_upstream_joins order by told_at is not null, asked_at limit 100").all<{ repo: string; told_at: number | null }>();
   const waiting = results ?? [];
   if (!waiting.some((row) => row.told_at == null) || await alertedSince(env, `${ALERT}:`, now - DAY)) return;
   const key = `${ALERT}:${now}`;
@@ -73,5 +73,6 @@ export async function tellOwnerAboutJoins(env: OwnerAlertEnv, now: number): Prom
     subject: waiting.length === 1 ? `${waiting[0]!.repo} asks to join Upstream` : `${waiting.length} projects ask to join Upstream`,
     reason: ["Look at each one, then answer it:", ...waiting.map(({ repo }) => `node scripts/cloud-owner.mjs upstream-project ${repo} on`)].join("\n"),
   }, now);
-  await env.DB.prepare("update cloud_upstream_joins set told_at = ? where told_at is null and asked_at <= ? and exists (select 1 from cloud_owner_alerts where alert_key = ? and sent_at is not null)").bind(now, now, key).run();
+  await env.DB.prepare("update cloud_upstream_joins set told_at = ? where told_at is null and repo in (select value from json_each(?)) and exists (select 1 from cloud_owner_alerts where alert_key = ? and sent_at is not null)")
+    .bind(now, JSON.stringify(waiting.map(({ repo }) => repo)), key).run();
 }

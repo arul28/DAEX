@@ -38,7 +38,7 @@ const storeFor = (repo: string): AccountAppTokenStore => ({
 
 let onConnected: (() => void) | null = null;
 let announced: string | null = null;
-/** The brain names the person in commits as soon as their GitHub is known. */
+/** The brain names the person in commits once this computer works as their GitHub, and again when they change it. */
 export function onUpstreamGithubConnected(listener: () => void): void {
   onConnected = listener;
 }
@@ -52,18 +52,20 @@ export function createGithubUpstreamCredential(deps: {
   logger: { warn(message: string, meta?: Record<string, unknown>): void };
 }) {
   const { getAccountAccessToken, getAccountUserId, getAccountDirectoryBaseUrl } = deps;
-  const enabled = Boolean(isAdeCloudComputer() && getAccountAccessToken && getAccountUserId && getAccountDirectoryBaseUrl);
+  const account = isAdeCloudComputer() && getAccountAccessToken && getAccountUserId && getAccountDirectoryBaseUrl
+    ? { getAccountAccessToken, getAccountUserId, getAccountDirectoryBaseUrl }
+    : null;
   let current: { repo: string; client: ReturnType<typeof createAccountAppTokenClient> } | null = null;
 
-  const clientFor = (repo: string) => {
+  const clientFor = (from: NonNullable<typeof account>, repo: string) => {
     if (current?.repo === repo) return current.client;
     const client = createAccountAppTokenClient({
       fetchImpl: deps.fetchImpl,
-      getAccountAccessToken: (options) => getAccountAccessToken!(options),
-      getAccountUserId: () => getAccountUserId!(),
+      getAccountAccessToken: (options) => from.getAccountAccessToken(options),
+      getAccountUserId: () => from.getAccountUserId(),
       getDirectoryBaseUrl: () => {
         try {
-          return resolveTrustedAccountDirectoryBaseUrl(getAccountDirectoryBaseUrl!() ?? null);
+          return resolveTrustedAccountDirectoryBaseUrl(from.getAccountDirectoryBaseUrl() ?? null);
         } catch {
           return null;
         }
@@ -80,11 +82,11 @@ export function createGithubUpstreamCredential(deps: {
 
   /** The token for this project, or null. `rejected`: GitHub refused this one. Never throws. */
   const readToken = async (rejected?: string): Promise<string | null> => {
-    if (!enabled) return null;
+    if (!account) return null;
     try {
       const repo = await deps.readRepo();
       if (!repo) return null;
-      const answer = await clientFor(`${repo.owner}/${repo.name}`.toLowerCase()).getToken(rejected ? { afterRejected: rejected } : {});
+      const answer = await clientFor(account, `${repo.owner}/${repo.name}`.toLowerCase()).getToken(rejected ? { afterRejected: rejected } : {});
       if (!answer.ok) return null;
       if (answer.token !== announced) {
         announced = answer.token;
@@ -98,7 +100,7 @@ export function createGithubUpstreamCredential(deps: {
   };
 
   return {
-    enabled,
+    enabled: account !== null,
     readToken,
     /** The token of the last read, with no request. */
     peekToken: (): string | null => current?.client.peek().usableToken ?? null,

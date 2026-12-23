@@ -57,7 +57,7 @@ export function UpstreamChat({ target, home, onTasksMoved }: { target: UpstreamC
 }
 
 function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; home: CloudUpstreamHome | null; onTasksMoved: () => void }) {
-  const { repo, number, laneId, sessionId } = target;
+  const { laneId, sessionId } = target;
   const navigate = useNavigate();
   // This page's repository is the one whose computers DAEX reads while it is in front.
   useCrossMachineLaneSync(true, true);

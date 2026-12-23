@@ -31,5 +31,5 @@ export const PRODUCT_ROUTE_META: readonly ProductRouteMeta[] = [
   { path: "/testing", title: "Let agents test your app", description: "Agents use real browsers, simulators and screens, sign in for you and bring back proof." },
   { path: "/desktop", title: `${BRAND.NAME} for Mac, Windows and Linux`, description: "One app for every coding agent, on every computer you own. Free on your own computers." },
   { path: "/web", title: `${BRAND.NAME} in any browser`, description: "Every chat, computer and pull request in a browser tab. Nothing to install." },
-  { path: "/upstream", title: `${BRAND.NAME} Upstream: give your spare AI to open source`, description: "Pick an open issue from an open source project. Your agent fixes it on a free cloud computer, and the pull request comes from your GitHub account." },
+  { path: "/upstream", title: `${BRAND.UPSTREAM_NAME}: give your spare AI to open source`, description: "Pick an open issue from an open source project. Your agent fixes it on a free cloud computer, and the pull request comes from your GitHub account." },
 ];

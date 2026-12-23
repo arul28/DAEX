@@ -4,8 +4,10 @@ import { logGithubApp } from "../logging";
 import {
   GITHUB_APP_CLIENT_SAFETY_SEC,
   GITHUB_APP_PATHS,
+  GITHUB_APP_SIGN_IN_ID_PATTERN,
   GITHUB_APP_TOKEN_MARGIN_MS,
   UPSTREAM_GITHUB_CALLBACK_PATH,
+  UPSTREAM_GITHUB_SIGN_IN_ID_PATTERN,
   type GithubAppNeedsReauthReason,
 } from "./contract";
 import {
@@ -72,8 +74,9 @@ export type GithubSignInApp = {
   grants: "github_app_grants" | "upstream_github_grants";
   signIns: "github_app_sign_ins" | "upstream_github_sign_ins";
   callbackPath: string;
-  /** What its sign-in ids start with (`GITHUB_APP_SIGN_IN_ID_PATTERN`, `UPSTREAM_GITHUB_SIGN_IN_ID_PATTERN`). */
+  /** What its sign-in ids start with, and a whole one: 32 hex characters follow. */
   idPrefix: "gs_" | "gu_";
+  idPattern: RegExp;
   /** What an OAuth app asks GitHub for. A GitHub App has its own permissions instead. */
   scope: string | null;
   credentials: (env: GithubAppEnv) => { clientId?: string; clientSecret?: string };
@@ -85,6 +88,7 @@ export const DAEX_GITHUB_APP: GithubSignInApp = {
   signIns: "github_app_sign_ins",
   callbackPath: GITHUB_APP_PATHS.callback,
   idPrefix: "gs_",
+  idPattern: GITHUB_APP_SIGN_IN_ID_PATTERN,
   scope: null,
   credentials: (env) => ({ clientId: env.GITHUB_APP_CLIENT_ID, clientSecret: env.GITHUB_APP_CLIENT_SECRET }),
 };
@@ -101,6 +105,7 @@ export const UPSTREAM_GITHUB_APP: GithubSignInApp = {
   signIns: "upstream_github_sign_ins",
   callbackPath: UPSTREAM_GITHUB_CALLBACK_PATH,
   idPrefix: "gu_",
+  idPattern: UPSTREAM_GITHUB_SIGN_IN_ID_PATTERN,
   scope: "public_repo",
   credentials: (env) => ({ clientId: env.UPSTREAM_GITHUB_CLIENT_ID, clientSecret: env.UPSTREAM_GITHUB_CLIENT_SECRET }),
 };
@@ -125,6 +130,9 @@ export async function githubAppRuntime(env: GithubAppEnv, app: GithubSignInApp =
   if (!key) return null;
   return { app, db: env.DB, key, config: { clientId, clientSecret, ...bases } };
 }
+
+/** A log line of this sign-in. Both apps share the events, so each line names its app. */
+export const logSignInApp = (rt: Pick<GithubAppRuntime, "app">, line: Parameters<typeof logGithubApp>[0]): void => logGithubApp({ app: rt.app.name, ...line });
 
 export type GrantRow = {
   user_id: string;
@@ -238,7 +246,7 @@ export async function serveToken(
     if ((claim.meta?.changes ?? 0) === 1) {
       const accessToken = await unseal(rt.key, row.access_token_sealed, grantAad(userId, "access"));
       const check = await checkToken(rt.config, accessToken);
-      logGithubApp({ event: "github_app.rejected_checked", app: rt.app.name, userId, outcome: check.kind });
+      logSignInApp(rt, { event: "github_app.rejected_checked", userId, outcome: check.kind });
       if (check.kind === "valid") {
         return { kind: "token", token: await serveRow(rt, row, now, { verified: true }), reason: "verified" };
       }
@@ -283,7 +291,7 @@ async function markNeedsReauth(rt: GithubAppRuntime, row: GrantRow, reason: Gith
     update ${rt.app.grants} set state = 'needs_reauth', state_reason = ?, lease_id = null, lease_until = null, updated_at = ?
     where user_id = ? and generation = ? and (? is null or lease_id = ?)
   `).bind(reason, now, row.user_id, row.generation, leaseId, leaseId).run();
-  logGithubApp({ event: "github_app.needs_reauth", app: rt.app.name, userId: row.user_id, reason, generation: row.generation });
+  logSignInApp(rt, { event: "github_app.needs_reauth", userId: row.user_id, reason, generation: row.generation });
 }
 
 /**
@@ -338,7 +346,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     const persisted = await persistRefresh(rt, row, leaseId, result.tokens, after);
     if (persisted.kind === "saved") {
       const saved = persisted.row;
-      logGithubApp({ event: "github_app.refreshed", app: rt.app.name, userId: row.user_id, generation: saved.generation, forced: options.force });
+      logSignInApp(rt, { event: "github_app.refreshed", userId: row.user_id, generation: saved.generation, forced: options.force });
       return { kind: "token", token: await serveRow(rt, saved, after), reason: "refreshed" };
     }
     if (persisted.kind === "replaced") {
@@ -346,7 +354,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
       // this chain is no longer the account's. Its new token is deleted at
       // GitHub and never served; the caller gets what the account has now.
       await deleteToken(rt.config, result.tokens.accessToken);
-      logGithubApp({ event: "github_app.refresh_replaced", app: rt.app.name, userId: row.user_id, generation: row.generation });
+      logSignInApp(rt, { event: "github_app.refresh_replaced", userId: row.user_id, generation: row.generation });
       const current = await loadGrant(rt, row.user_id);
       if (!current) return { kind: "not_connected" };
       if (current.state === "needs_reauth") return { kind: "needs_reauth", reason: current.state_reason ?? "bad_refresh_token" };
@@ -362,16 +370,16 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     // The update can commit while every read after it fails: then the row
     // already holds this token, and it is served, never deleted.
     if (owner && owner.access_token_sha256 === await sha256Hex(result.tokens.accessToken)) {
-      logGithubApp({ event: "github_app.refreshed", app: rt.app.name, userId: row.user_id, generation: owner.generation, forced: options.force });
+      logSignInApp(rt, { event: "github_app.refreshed", userId: row.user_id, generation: owner.generation, forced: options.force });
       return { kind: "token", token: await serveRow(rt, owner, after), reason: "refreshed" };
     }
     if (!owner || owner.access_token_sha256 !== row.access_token_sha256) {
       await deleteToken(rt.config, result.tokens.accessToken);
-      logGithubApp({ event: "github_app.refresh_unpersisted_dropped", app: rt.app.name, userId: row.user_id, generation: row.generation + 1, ownerKnown: owner !== undefined });
+      logSignInApp(rt, { event: "github_app.refresh_unpersisted_dropped", userId: row.user_id, generation: row.generation + 1, ownerKnown: owner !== undefined });
       if (owner === null) return { kind: "not_connected" };
       return { kind: "unavailable", retryAfterSec: Math.ceil(BACKOFF_MIN_MS / 1000) };
     }
-    logGithubApp({ event: "github_app.refresh_unpersisted", app: rt.app.name, userId: row.user_id, generation: row.generation + 1 });
+    logSignInApp(rt, { event: "github_app.refresh_unpersisted", userId: row.user_id, generation: row.generation + 1 });
     return {
       kind: "token",
       reason: "unpersisted",
@@ -405,8 +413,8 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     update ${rt.app.grants} set lease_id = null, lease_until = null, refresh_not_before = ?, refresh_failures = ?, updated_at = ?
     where user_id = ? and lease_id = ?
   `).bind(notBefore, failures, after, row.user_id, leaseId).run();
-  logGithubApp({
-    event: "github_app.refresh_failed", app: rt.app.name,
+  logSignInApp(rt, {
+    event: "github_app.refresh_failed",
     userId: row.user_id,
     kind: result.kind,
     status: result.kind === "transient" ? result.status : undefined,
@@ -659,7 +667,7 @@ async function dropAbandonedConfirms(env: GithubAppEnv, app: GithubSignInApp, no
       counts.retryLater += 1;
     }
   }
-  if (rows.length) logGithubApp({ event: "github_app.abandoned_confirms_dropped", app: rt.app.name, userId: "cron", due: rows.length, ...counts });
+  if (rows.length) logSignInApp(rt, { event: "github_app.abandoned_confirms_dropped", userId: "cron", due: rows.length, ...counts });
 }
 
 /** Ends one abandoned confirm. Throws (tokens kept for the next sweep) when a read fails. */
@@ -716,6 +724,6 @@ async function runGithubAppKeepalive(env: GithubAppEnv, app: GithubSignInApp, no
     const outcome = await renew(rt, row, now, { force: false });
     if (outcome.kind === "token" && outcome.reason === "refreshed") refreshed += 1;
   }
-  if ((due.results ?? []).length) logGithubApp({ event: "github_app.keepalive", app: rt.app.name, userId: "cron", due: (due.results ?? []).length, refreshed });
+  if ((due.results ?? []).length) logSignInApp(rt, { event: "github_app.keepalive", userId: "cron", due: (due.results ?? []).length, refreshed });
   return { due: (due.results ?? []).length, refreshed };
 }

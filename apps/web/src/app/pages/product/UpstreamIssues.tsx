@@ -2,13 +2,12 @@ import { useMemo, useState, type CSSProperties } from "react";
 import { Github, Search, Shuffle } from "lucide-react";
 import { MARKETING_CTA_LABELS } from "../../../lib/marketingAnalytics";
 import { upstreamTaskHref, type UpstreamList, type UpstreamTask } from "../../../lib/upstream";
+import { TitleWithCode } from "../../../../../desktop/src/shared/TitleWithCode";
+import { githubAvatarAt } from "../../../../../desktop/src/shared/githubAvatar";
 import { POS } from "./common";
 
 const FIRST = 7;
 const LABELS = 3;
-
-/** An issue's title: GitHub draws the words between backticks as code. */
-const titleOf = (title: string) => title.split(/`([^`]+)`/).map((part, i) => (i % 2 ? <code key={i} className="ups-word">{part}</code> : part));
 
 /** One open issue. The whole row opens it in DAEX; the mark opens it on GitHub. */
 function IssueRow({ task, avatar }: { task: UpstreamTask; avatar?: string }) {
@@ -17,7 +16,7 @@ function IssueRow({ task, avatar }: { task: UpstreamTask; avatar?: string }) {
       <img className="ups-face" src={avatar} alt="" width={40} height={40} loading="lazy" decoding="async" />
       <div className="min-w-0">
         {task.taken ? (
-          <p className="text-[17px] font-semibold leading-snug tracking-[-0.015em]">{titleOf(task.title)}</p>
+          <p className="text-[17px] font-semibold leading-snug tracking-[-0.015em]"><TitleWithCode codeClassName="ups-word">{task.title}</TitleWithCode></p>
         ) : (
           <a
             className="ups-link text-[17px] font-semibold leading-snug tracking-[-0.015em]"
@@ -27,7 +26,7 @@ function IssueRow({ task, avatar }: { task: UpstreamTask; avatar?: string }) {
             data-ade-analytics-cta={MARKETING_CTA_LABELS.UPSTREAM_START_ISSUE}
             data-ade-analytics-position={POS}
           >
-            {titleOf(task.title)}
+            <TitleWithCode codeClassName="ups-word">{task.title}</TitleWithCode>
           </a>
         )}
         <p className="ups-excerpt">
@@ -82,7 +81,7 @@ export function UpstreamIssues({ list }: { list: UpstreamList }) {
   const [query, setQuery] = useState("");
   const [project, setProject] = useState<string | null>(null);
   const [all, setAll] = useState(false);
-  const avatars = useMemo(() => new Map(data?.projects.map((p) => [p.repo, `${p.owner.avatarUrl}${p.owner.avatarUrl?.includes("?") ? "&" : "?"}s=80`])), [data]);
+  const avatars = useMemo(() => new Map(data?.projects.map((p) => [p.repo, githubAvatarAt(p.owner.avatarUrl, 80)])), [data]);
   const tasks = data?.tasks ?? [];
   const words = query.trim().toLowerCase();
   const found = tasks.filter((task) => (!project || task.repo === project) && (!words || `${task.title} ${task.repo} #${task.number} ${task.labels.map((l) => l.name).join(" ")}`.toLowerCase().includes(words)));

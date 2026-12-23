@@ -40,7 +40,7 @@ import {
   type UpstreamAnswer, type UpstreamIssueFacts, type UpstreamPage, type UpstreamPullFacts, type UpstreamRepoFacts,
 } from "./upstreamGithub";
 import { routeUpstreamGithub } from "./upstreamGithubAccount";
-import { isUpstreamRepo, upstreamRepoOf, type UpstreamRules } from "./upstreamRules";
+import { UPSTREAM_STRANGERS, isUpstreamRepo, upstreamRepoOf, type UpstreamRules, type UpstreamRulesAnswer } from "./upstreamRules";
 
 export const OWNER_UPSTREAM_PATH = "/cloud/owner/upstream";
 
@@ -55,7 +55,8 @@ const CLOSED_WATCH_MS = 7 * DAY;
 /** A launch that ran is work until its computer has published the lane, which takes less than this. */
 const LANE_GRACE_MS = HOUR;
 const MAX_TASKS = 1_000;
-const JOINS_PER_MINUTE = 10;
+/** From one address. An hour of them stays well below what all callers share (`upstream_joins`). */
+const JOINS_PER_MINUTE = 6;
 /** A start of this moment, whose launch is on its way to the server: another start of the same person does not take its issue away. */
 const STARTING_MS = 10_000;
 /** The tasks the account's state names, those whose lane exists first: their lanes stay out of every other list. */
@@ -64,9 +65,6 @@ const MAX_ACCOUNT_CHATS = 500;
 const MAX_SINGLE_PULLS = 5;
 /** How long the page waits for GitHub's word about them. A slower one is there at the next read. */
 const SINGLE_PULLS_WAIT_MS = 2_500;
-
-/** GitHub's `author_association` for a person with no work in the project. A private team member reads as `CONTRIBUTOR`. */
-const STRANGERS = new Set(["NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", ""]);
 
 export async function upstreamReaches(env: Pick<CloudEnv, "DB">, userId: string, settings?: CloudSettings): Promise<boolean> {
   const mode = (settings ?? await readCloudSettings(env)).upstream;
@@ -200,7 +198,7 @@ export async function routeUpstream(request: Request, url: URL, path: string, en
     if (!await takeRequest(env, userId, "upstream_starts", now)) return tooManyRequests();
     return startTask(env, userId, await readJson(request), now, waitUntil);
   }
-  if (request.method === "POST" && path === CLOUD_PATHS.upstreamProjects) return joinProject(request, env, now);
+  if (request.method === "POST" && path === CLOUD_PATHS.upstreamProjects) return joinProject(request, env, now, userId);
   if (path === CLOUD_PATHS.upstreamGithub || path.startsWith(`${CLOUD_PATHS.upstreamGithub}/`)) {
     return await routeUpstreamGithub(request, url, path, env, userId, now, (repo) => worksOn(env, userId, repo, now)) ?? missing;
   }
@@ -281,11 +279,11 @@ type ProjectRow = { repo: string; github_id: number; with_rules: number };
 const NO_RULES: UpstreamRules = { labels: [], openPulls: null };
 
 /** The rules in force, or null for a project that takes no part now: its file is gone, or DAEX can't read it. */
-const rulesOf = (answer: Exclude<UpstreamAnswer<{ rules: UpstreamRules } | { problem: string }>, { state: "waiting" }>, withRules: boolean): UpstreamRules | null =>
-  answer.state === "gone" ? (withRules ? null : NO_RULES) : "rules" in answer.value ? answer.value.rules : null;
+const rulesOf = (answer: UpstreamAnswer<UpstreamRulesAnswer>, withRules: boolean): UpstreamRules | null =>
+  answer.state === "waiting" ? null : answer.state === "gone" ? (withRules ? null : NO_RULES) : "rules" in answer.value ? answer.value.rules : null;
 
 function offered(issue: UpstreamIssueFacts, { labels }: UpstreamRules): boolean {
-  if (STRANGERS.has(issue.association)) return false;
+  if (UPSTREAM_STRANGERS.has(issue.association)) return false;
   const asked = new Set(labels.map((label) => label.toLowerCase()));
   return !asked.size || issue.labels.some((label) => asked.has(label.name.toLowerCase()));
 }
@@ -313,14 +311,14 @@ export async function offeredIssues(env: CloudEnv, userId: string, now: number, 
   const answers = await readGithub(env, joined.flatMap(({ repo }) => [repoRead(repo), rulesRead(repo), issuesRead(repo), openPullsRead(repo), latestPullsRead(repo)]), now, waitUntil);
   const read = joined.map((project, index) => {
     const [facts, rules, issues, open, latest] = answers.slice(index * 5, index * 5 + 5) as [
-      UpstreamAnswer<UpstreamRepoFacts>, UpstreamAnswer<{ rules: UpstreamRules } | { problem: string }>, UpstreamAnswer<UpstreamPage<UpstreamIssueFacts>>, UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>, UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>,
+      UpstreamAnswer<UpstreamRepoFacts>, UpstreamAnswer<UpstreamRulesAnswer>, UpstreamAnswer<UpstreamPage<UpstreamIssueFacts>>, UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>, UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>,
     ];
-    return { ...project, facts, rules, issues, open, latest };
+    return { ...project, facts, rules, inForce: rulesOf(rules, Boolean(project.with_rules)), issues, open, latest };
   });
   const [issueLists, openLists, full] = await Promise.all([
     readAllPages(env, read.map(({ repo, issues }) => ({ first: issues, read: (at) => issuesRead(repo, at) })), now, waitUntil),
     readAllPages(env, read.map(({ repo, open }) => ({ first: open, read: (at) => openPullsRead(repo, at) })), now, waitUntil),
-    fullProjects(env, userId, read.flatMap(({ repo, rules }) => (rules.state === "ok" && "rules" in rules.value ? [{ repo, openPulls: rules.value.rules.openPulls }] : [])), now),
+    fullProjects(env, userId, read.flatMap(({ repo, inForce }) => (inForce ? [{ repo, openPulls: inForce.openPulls }] : [])), now),
   ]);
   const pullsByRepo = new Map(read.flatMap(({ repo, latest }, index) => {
     const lists = [latest, openLists[index]!];
@@ -330,7 +328,7 @@ export async function offeredIssues(env: CloudEnv, userId: string, now: number, 
   const projects: CloudUpstreamProject[] = [];
   const issues: CloudUpstreamIssue[] = [];
   const waiting: string[] = [];
-  read.forEach(({ repo, github_id, with_rules, facts, rules, latest }, index) => {
+  read.forEach(({ repo, github_id, with_rules, facts, rules, inForce, latest }, index) => {
     const open = issueLists[index]!;
     const openPulls = openLists[index]!;
     // Without its pull requests an issue somebody already solved would be offered again: the project waits for all of them.
@@ -340,7 +338,6 @@ export async function offeredIssues(env: CloudEnv, userId: string, now: number, 
     }
     if (facts.state !== "ok" || open.state !== "ok" || openPulls.state !== "ok" || facts.value.id !== github_id || refusalOf(facts.value)) return;
     if (rules.state === "ok" && !with_rules) writes.push(env.DB.prepare("update cloud_upstream_projects set with_rules = 1 where repo = ?").bind(repo));
-    const inForce = rulesOf(rules, Boolean(with_rules));
     if (!inForce) return;
     const pulls = pullsByRepo.get(repo.toLowerCase())!;
     const limit: CloudUpstreamTaken | null = full.has(repo) ? { by: "limit" } : null;
@@ -497,6 +494,10 @@ const takenMessage = (taken: CloudUpstreamTaken): string =>
       : taken.by === "limit" ? "This project has as many people at work as it can review. Try again later, or pick another project."
       : "Somebody else has this issue now. Pick another one.";
 
+/** Why a write found no room: the project is full, or somebody else has the issue. */
+const limitOrPerson = async (env: Pick<CloudEnv, "DB">, userId: string, repo: string, openPulls: number | null, now: number): Promise<CloudUpstreamTaken> =>
+  ({ by: (await fullProjects(env, userId, [{ repo, openPulls }], now)).size ? "limit" : "upstream" });
+
 async function startTask(env: CloudEnv, userId: string, body: Record<string, unknown> | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const start = (body ?? {}) as Partial<CloudUpstreamStart>;
   const named = await namedIssue(env, start.repo, start.number);
@@ -507,7 +508,6 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
   if (known) return issueKey(known.repo, known.issue_number) === issueKey(named.repo, named.number) ? json(taskOf(known)) : badRequest("That launch works on another issue.");
   const found = await readIssue(env, userId, named, now, waitUntil, Infinity);
   if (found instanceof Response) return found;
-  if (found.taken) return fail("issue_taken", takenMessage(found.taken), 409);
   const going = goingSql(now);
   const others = heldSql(userId, now, named);
   const work = atWorkSql(named.repo, userId, now);
@@ -517,6 +517,14 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
       and ((t.pr_number is not null and coalesce(t.pr_state, 'open') != 'closed') or (t.pr_number is null and (t.created_at > ? or ${going.sql})))`,
     binds: [...going.binds, userId, named.repo, named.number, now - STARTING_MS, ...going.binds],
   };
+  const refused = async (taken: () => Promise<CloudUpstreamTaken>): Promise<Response> => {
+    const own = await env.DB.prepare(`${mine.sql} order by 1 desc limit 1`).bind(...mine.binds).first<{ going: number }>();
+    if (!own) return fail("issue_taken", takenMessage(await taken()), 409);
+    return fail("already_started", own.going ? "You already work on this issue." : "You started this issue a moment ago. Try again in a few seconds.", 409);
+  };
+  // Their own work can be what fills the project: then that is what the answer says.
+  const { taken } = found;
+  if (taken) return taken.by === "limit" ? refused(async () => taken) : fail("issue_taken", takenMessage(taken), 409);
   const row: TaskRow = { user_id: userId, launch_id: launchId, repo: named.repo, issue_number: named.number, issue_title: found.issue.title, created_at: now, branch: null, pr_number: null, pr_state: null, pr_closed_at: null };
   const results = await env.DB.batch([
     ...found.writes,
@@ -532,30 +540,34 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
       on conflict (user_id, launch_id) do nothing
     `).bind(row.user_id, row.launch_id, row.repo, row.issue_number, row.issue_title, row.created_at, ...others.binds, ...mine.binds, ...(openPulls == null ? [] : [...work.binds, openPulls])),
   ]);
-  if (!results.at(-1)?.meta?.changes) {
-    const own = await env.DB.prepare(`${mine.sql} order by 1 desc limit 1`).bind(...mine.binds).first<{ going: number }>();
-    if (!own) return fail("issue_taken", takenMessage({ by: (await fullProjects(env, userId, [{ repo: named.repo, openPulls }], now)).size ? "limit" : "upstream" }), 409);
-    return fail("already_started", own.going ? "You already work on this issue." : "You started this issue a moment ago. Try again in a few seconds.", 409);
-  }
+  if (!results.at(-1)?.meta?.changes) return refused(() => limitOrPerson(env, userId, named.repo, openPulls, now));
   logCloud("cloud.upstream.started", { userId, repo: named.repo, issue: named.number });
   captureUpstreamTask(env, waitUntil, userId, "started", launchId, now);
   return json(taskOf(row));
 }
 
 /**
- * A Retry of a launch that failed: its issue can be somebody else's by now.
- * If it is not, it is this person's again from now on. Null for a launch that
- * may go on, and for one of no task.
+ * A Retry of a launch that failed: its issue can be somebody else's by now,
+ * its project can be full, or take no part any more. If not, the issue is this
+ * person's again from now on. Null for a launch that may go on, and for one of
+ * no task.
  */
-export async function refuseUpstreamRetry(env: Pick<CloudEnv, "DB">, userId: string, launchId: string, now: number): Promise<Response | null> {
+export async function refuseUpstreamRetry(env: CloudEnv, userId: string, launchId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
   const going = goingSql(now);
   const task = await env.DB.prepare(`select * from cloud_upstream_tasks t where t.user_id = ? and t.launch_id = ? and t.pr_number is null and not ${going.sql}`)
     .bind(userId, launchId, ...going.binds).first<TaskRow>();
   if (!task) return null;
+  const project = await env.DB.prepare("select repo, github_id, with_rules from cloud_upstream_projects where repo = ?").bind(task.repo).first<ProjectRow>();
+  const [rules] = await readGithub(env, [rulesRead(task.repo)], now, waitUntil);
+  if (project && rules.state === "waiting") return fail("github_unavailable", "GitHub did not answer. Try again in a minute.", 503);
+  const inForce = project && rulesOf(rules, Boolean(project.with_rules));
+  if (!inForce) return fail("issue_taken", "That project takes no part in Upstream now.", 409);
+  const { openPulls } = inForce;
   const others = heldSql(userId, now, { repo: task.repo, number: task.issue_number });
-  const held = await env.DB.prepare(`update cloud_upstream_tasks set created_at = ? where user_id = ? and launch_id = ? and not exists (${others.sql})`)
-    .bind(now, userId, launchId, ...others.binds).run();
-  return held.meta?.changes ? null : fail("issue_taken", takenMessage({ by: "upstream" }), 409);
+  const work = atWorkSql(task.repo, userId, now);
+  const held = await env.DB.prepare(`update cloud_upstream_tasks set created_at = ? where user_id = ? and launch_id = ? and not exists (${others.sql})${openPulls == null ? "" : ` and (${work.sql}) < ?`}`)
+    .bind(now, userId, launchId, ...others.binds, ...(openPulls == null ? [] : [...work.binds, openPulls])).run();
+  return held.meta?.changes ? null : fail("issue_taken", takenMessage(await limitOrPerson(env, userId, task.repo, openPulls, now)), 409);
 }
 
 /**
@@ -617,19 +629,22 @@ export async function readJoining(env: CloudEnv, repo: string, now: number): Pro
 /**
  * A project asks to join, on the website or in the app. It needs its rules file
  * on its default branch first: only its maintainers can put it there, so the
- * file is their yes. The owner of DAEX then approves it by hand.
+ * file is their yes. The owner of DAEX then approves it by hand. `userId`: null on
+ * the website.
  */
-export async function joinProject(request: Request, env: CloudEnv, now: number): Promise<Response> {
-  if (!await checkDeviceRateLimit(request, env, now, "upstream_join", JOINS_PER_MINUTE)) return tooManyRequests();
+export async function joinProject(request: Request, env: CloudEnv, now: number, userId: string | null): Promise<Response> {
+  if (!userId && !await checkDeviceRateLimit(request, env, now, "upstream_join", JOINS_PER_MINUTE)) return tooManyRequests();
   const typed = (await readJson(request))?.repo;
   const repo = typeof typed === "string" ? upstreamRepoOf(typed.slice(0, 300)) : null;
   if (!repo) return badRequest("Name the project as owner/name, or paste its GitHub link.");
   const joined = await env.DB.prepare("select repo from cloud_upstream_projects where repo = ?").bind(repo).first<{ repo: string }>();
   if (joined) return json({ state: "joined", repo: joined.repo } satisfies CloudUpstreamJoinAnswer);
-  if (!await takeRequest(env, "*", "upstream_joins", now)) return tooManyRequests();
+  if (!await (userId ? takeRequest(env, userId, "upstream_joins_own", now) : takeRequest(env, "*", "upstream_joins", now))) return tooManyRequests();
   const found = await readJoining(env, repo, now);
   if (found instanceof Response) return found;
   const { facts, rules } = found;
+  // It joined under another name.
+  if (await env.DB.prepare("select 1 as found from cloud_upstream_projects where github_id = ?").bind(facts.id).first()) return json({ state: "joined", repo: facts.repo } satisfies CloudUpstreamJoinAnswer);
   if (!rules) return json({ state: "no_rules", repo: facts.repo, branch: facts.branch ?? "main" } satisfies CloudUpstreamJoinAnswer);
   const added = await env.DB.prepare("insert into cloud_upstream_joins (repo, github_id, asked_at) values (?, ?, ?) on conflict (repo) do nothing").bind(facts.repo, facts.id, now).run();
   if (added.meta?.changes) logCloud("cloud.upstream.project_asked", { repo: facts.repo });

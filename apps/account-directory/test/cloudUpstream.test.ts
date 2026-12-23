@@ -243,13 +243,26 @@ it("keeps to the project's own rules: its labels, how many may work at once, and
   expect(await seen(NOW)).toEqual([[1, null], [5, null]]);
   expect((await take("user_b", 1, 6)).status).toBe(404);
   // Two people at once: the second one is over the limit, on another issue too.
-  expect((await Promise.all([take("user_a", 2, 1), take("user_b", 3, 5)])).map((response) => response.status).sort()).toEqual([200, 409]);
+  const both = await Promise.all([take("user_a", 2, 1), take("user_b", 3, 5)]);
+  expect(both.map((response) => response.status).sort()).toEqual([200, 409]);
   expect((await seen(NOW)).map(([, by]) => by)).toContain("limit");
 
+  // Their own work fills the project: they hear that it is theirs.
+  const [first, second] = both[0]!.status === 200 ? [["user_a", 2, 1], ["user_b", 3, 5]] as const : [["user_b", 3, 5], ["user_a", 2, 1]] as const;
+  launched(first[0], first[1], "running");
+  expect(await (await take(first[0], 7, first[2])).json()).toMatchObject({ error: { code: "already_started" } });
+  // Their launch fails and another person takes the one place: a Retry waits until that place is free.
+  launched(first[0], first[1], "failed");
+  expect((await take(second[0], 8, second[2], NOW + 35 * 60_000)).status).toBe(200);
+  const retry = async (at: number) => (await refuseUpstreamRetry(env, first[0], `${LAUNCH}${first[1]}`, at))?.status ?? null;
+  expect(await retry(NOW + 36 * 60_000)).toBe(409);
+  launched(second[0], 8, "failed");
+  expect(await retry(NOW + 70 * 60_000)).toBeNull();
+
   delete github["/repos/kite-ui/kite/contents/.github/upstream.yml"];
-  await home("user_b", NOW + HOUR); // This visit renews the kept file.
-  expect(await home("user_b", NOW + HOUR + 1)).toMatchObject({ projects: [], issues: [] });
-  expect((await take("user_b", 4, 5, NOW + HOUR + 1)).status).toBe(404);
+  await home("user_b", NOW + 2 * HOUR); // This visit renews the kept file.
+  expect(await home("user_b", NOW + 2 * HOUR + 1)).toMatchObject({ projects: [], issues: [] });
+  expect((await take("user_b", 4, 5, NOW + 2 * HOUR + 1)).status).toBe(404);
 });
 
 it("shows everyone the open tasks without a word about who works, and takes a project only with its maintainers' file", async () => {
@@ -257,6 +270,9 @@ it("shows everyone the open tasks without a word about who works, and takes a pr
   const call = (path: string, body?: object) => handlePublicUpstream(new Request(`https://account.test/public/upstream${path}`, body && { method: "POST", body: JSON.stringify(body) }), env);
   expect(await (await call("/projects", { repo: "https://github.com/kite-ui/kite/issues" })).json()).toEqual({ state: "no_rules", repo: "kite-ui/kite", branch: "main" });
   expect((await call("/projects", { repo: "kite-ui/closed" })).status).toBe(409);
+  // Labels that DAEX can't read never mean "every issue".
+  rulesFile("labels:\n  bug\n");
+  expect((await call("/projects", { repo: "kite-ui/kite" })).status).toBe(409);
   rulesFile("labels: [bug]");
   expect(await (await call("/projects", { repo: "kite-ui/kite" })).json()).toEqual({ state: "sent", repo: "kite-ui/kite" });
   // Asked, not joined: nothing shows before the owner says yes.

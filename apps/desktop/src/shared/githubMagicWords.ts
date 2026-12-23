@@ -1,5 +1,4 @@
 import type { LaneGitHubIssue } from "./types";
-import { UPSTREAM_PR_LINE } from "./adeDeeplinkFooter";
 import { githubIssueIdentifier } from "./laneGitHubIssue";
 
 function escapeRegExp(value: string): string {
@@ -123,7 +122,6 @@ export function ensureGitHubPrIssueLinkSection(
 ): string {
   const block = renderGitHubPrIssueLinkSection(references);
   const safeBody = typeof body === "string" ? body : "";
-  if (safeBody.includes(UPSTREAM_PR_LINE)) return safeBody;
   if (!block) {
     const bounds = findGitHubLinkSectionBounds(safeBody);
     if (!bounds) return safeBody;

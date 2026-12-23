@@ -36336,8 +36336,7 @@ async function runServe(
     const identityTimer = setTimeout(ensureIdentity, 20_000);
     identityTimer.unref?.();
     brainAccountAuthService.onSignedIn(ensureIdentity);
-    // The GitHub they connect for DAEX Upstream names them too.
-    onUpstreamGithubConnected(ensureIdentity);
+    onUpstreamGithubConnected(cloudGitIdentity.noteUpstreamConnected);
     // Global git credential helper + stale local helper repair (covers scouts,
     // manual clones, moved computers, and pre-update clones). Never overwrites
     // a helper a person configured.

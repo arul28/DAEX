@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { CaretLeft, Plus } from "@phosphor-icons/react";
 import type { CloudUpstreamProject, CloudUpstreamTaken } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
+import { githubAvatarAt } from "../../../shared/githubAvatar";
 import { UPSTREAM_ADD_ROUTE } from "../../../shared/upstreamRoutes";
 import { SceneFrost } from "../../scene/SceneFrost";
 import type { BotAvatarLook } from "../bots/avatar/BotAvatar";
@@ -27,7 +28,7 @@ export function UpstreamCard({ className, label, children }: { className?: strin
 export function UpstreamProjectAvatar({ project, size }: { project: CloudUpstreamProject; size: number }) {
   const [failed, setFailed] = useState<string | null>(null);
   const url = project.owner.avatarUrl;
-  const src = url && failed !== url ? `${url}${url.includes("?") ? "&" : "?"}s=${size * 2}` : null;
+  const src = failed === url ? undefined : githubAvatarAt(url, size * 2);
   return (
     <span className="up-avatar" style={{ width: size, height: size }} aria-hidden>
       {src

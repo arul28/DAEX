@@ -14,7 +14,7 @@ together with the first release of that page.
 
 | Part | Path |
 |---|---|
-| Server | `apps/account-directory/src/cloud/upstream.ts` (routes, tasks, owner route), `upstreamGithub.ts` (GitHub's public API, kept in D1), `upstreamPublic.ts` (the website's two routes and the rules for a new project), `upstreamGithubAccount.ts` (Connect GitHub), `upstreamRules.ts` (the rules file, also read by the form), migrations `0145_cloud_upstream.sql`, `0147_cloud_upstream_public.sql`, `0148_upstream_github_sign_in.sql` |
+| Server | `apps/account-directory/src/cloud/upstream.ts` (routes, tasks, the join of a project, owner route), `upstreamGithub.ts` (GitHub's public API, kept in D1), `upstreamPublic.ts` (the website's two routes and the owner's email), `upstreamGithubAccount.ts` (Connect GitHub), `upstreamRules.ts` (the rules file, also read by the form), migrations `0145_cloud_upstream.sql`, `0147_cloud_upstream_public.sql`, `0148_upstream_github_sign_in.sql` |
 | Contract | `CloudUpstream*` in `apps/account-directory/src/cloud/contract.ts` |
 | Page | `apps/desktop/src/renderer/components/upstream/`, shared by the desktop and the web app (`/upstream`, `/upstream/tasks`, `/upstream/add`, `/upstream/:owner/:name/:number`, and the chat of a task) |
 | Form for a project | `apps/desktop/src/shared/upstreamJoin/`, one form for the app (`UpstreamAdd.tsx`) and the website (`UpstreamPage.tsx`) |
@@ -134,8 +134,9 @@ it: the iPhone app does not have it.
    after the lane is deleted.
 
 The pull request ends with `Fixes #N` and `Made using DAEX Upstream`
-(`UPSTREAM_PR_LINE`). With that line in the text, DAEX adds no "Open in" footer
-and no list of linked issues: the project is somebody else's.
+(`UPSTREAM_PR_LINE`). With that line in the text, DAEX adds no "Open in" footer,
+no list of linked issues and no word about a Linear or Jira issue: the project is
+somebody else's.
 
 ## Who has an issue
 
@@ -151,7 +152,8 @@ An assignee on GitHub, or any open pull request that closes the issue, takes it
 too.
 
 A Retry of a failed launch takes the issue again (`refuseUpstreamRetry`), and is
-refused when somebody else has it by then. Two starts of one person at the same
+refused when somebody else has it by then, when the project is at its limit, or
+when it takes no part any more. Two starts of one person at the same
 moment give one task.
 
 ## The rules file
@@ -167,10 +169,11 @@ open-pull-requests: 3
 ```
 
 - `labels`: an issue needs one of them. No list means every open issue.
-- `open-pull-requests`: how many pull requests from Upstream the project has open
-  at one time (1 to 50). At the limit its other issues are taken, by `limit`.
-- A key that the parser does not know is left alone. A file with an error in it
-  offers nothing until it is right.
+- `open-pull-requests`: how many people may work at one time (1 to 50). Started
+  tasks and open pull requests from Upstream count together. At the limit the
+  project's other issues are taken, by `limit`.
+- A key that the parser does not know is left alone. A file with an error in it,
+  or with labels that the parser can't read, offers nothing until it is right.
 - When a project had the file once and it is gone, the project takes no part.
   A project that never had one (`yoink-labs/split`) offers all of its issues.
 
@@ -195,7 +198,8 @@ only (`UPSTREAM_GITHUB_APP`).
 - **The server keeps the sign-in.** A computer asks for the token by project
   (`POST /cloud/upstream/github/token`), and gets it only for a project the
   account has a task in that is not over. A browser never gets it. The computer
-  keeps it in memory only.
+  keeps it in memory only, and its commits name that GitHub account from then on
+  (`cloudGitIdentity.ts`, source `upstream`).
 - **It is the last login a computer tries.** A login the person brought always
   wins, for `git`, `gh` and the pull request alike.
 - **GitHub knows one callback address** (`UPSTREAM_GITHUB_CALLBACK_ORIGIN`), so
@@ -207,10 +211,11 @@ only (`UPSTREAM_GITHUB_APP`).
 | Route | Answer |
 |---|---|
 | `GET /public/upstream` | The approved projects and their open issues, no person in it. Kept for 30 seconds, 30 reads a minute for one address |
-| `POST /public/upstream/projects` `{repo}` | `joined`, `no_rules` (with the branch it looked at), `refused` (with the sentence to show) or `sent`. 10 a minute for one address |
+| `POST /public/upstream/projects` `{repo}` | `joined`, `no_rules` (with the branch it looked at), `refused` (with the sentence to show) or `sent`. 6 a minute for one address, 1,000 an hour for all together |
 
 The app sends the same form to `POST /cloud/upstream/projects`, with the same
-answers, for a signed-in person.
+answers, for a signed-in person: 30 an hour for one account, apart from the
+website's count.
 
 A project that asks is only written down. The owner of DAEX sees it in
 `cloud-owner.mjs upstream` ("asks to join") and in at most one email a day, and
