@@ -67,9 +67,13 @@ struct WorkToolsBrowserLiveCard: View {
   let agentBrowsing: Bool
   /// Why the agent waits for the person (a sign-in), if it does.
   let handoffReason: String?
-  /// Routes Take over / Stop control through the sheet, so an agent's handoff
-  /// is verified first. The second value reloads the page once in control.
-  let setControl: (Bool, Bool) -> Void
+  /// Take over, through the sheet, so an agent's handoff is verified first.
+  /// The value reloads the page once in control.
+  let takeOver: (Bool) -> Void
+  /// The person is done: the page goes back to an agent that waits for it.
+  let stopControl: () -> Void
+  /// Control ends with nobody's press.
+  let dropControl: () -> Void
   let send: (WorkToolsBrowserTabInputEvent) -> Void
   /// Phone layout on (`true`) or Desktop (`false`). Nil: the host has one layout.
   let phoneSize: Bool?
@@ -134,8 +138,8 @@ struct WorkToolsBrowserLiveCard: View {
       keyboardOn: $keyboardOn,
       keys: LiveSurfaceKeys(text: type, key: press),
       act: perform,
-      onTakeOver: takeOver,
-      onStopControl: stopControl,
+      onTakeOver: startControl,
+      onStopControl: endControl,
       onStageSize: { size in
         stageSize = size
         onPageSize(size)
@@ -167,7 +171,7 @@ struct WorkToolsBrowserLiveCard: View {
       }
     }
     .onChange(of: canControl) { _, allowed in
-      if !allowed { setControl(false, false) }
+      if !allowed { dropControl() }
     }
     .onChange(of: notice) { _, notice in
       if let notice, !notice.isEmpty { hint.flash(notice, seconds: 4) }
@@ -279,22 +283,22 @@ struct WorkToolsBrowserLiveCard: View {
     "up": "Up", "down": "Down", "left": "Left", "right": "Right",
   ]
 
-  private func takeOver() {
+  private func startControl() {
     guard canControl else {
       ADEHaptics.warning()
       hint.flash("This phone can only watch \(machineName).")
       return
     }
-    setControl(true, false)
+    takeOver(false)
   }
 
-  private func stopControl() {
+  private func endControl() {
     keyboardOn = false
-    setControl(false, false)
+    stopControl()
   }
 
   private func reload() {
-    if inControl { send(.history(.reload)) } else { setControl(true, true) }
+    if inControl { send(.history(.reload)) } else { takeOver(true) }
   }
 
   private func paste() {
@@ -358,7 +362,7 @@ struct WorkToolsBrowserLiveCard: View {
         symbol: pausedAgent ? "arrow.uturn.backward" : "hand.raised.slash",
         identifier: "WorkToolsBrowser.ControlToggle",
         hint: "Your touches stop going to the page.",
-        action: stopControl
+        action: endControl
       )
     }
     guard url != nil || pictureAspect != nil else { return .none }
@@ -369,7 +373,7 @@ struct WorkToolsBrowserLiveCard: View {
       tint: agentWaits ? ADEColor.warning : ADEColor.accentBright,
       identifier: "WorkToolsBrowser.ControlToggle",
       hint: agentBrowsing ? "Pauses the agent. Your touches go to the page." : "Your touches go to the page.",
-      action: takeOver
+      action: startControl
     )
   }
 

@@ -6,7 +6,7 @@ import UIKit
 //   Identity     Look (name, animal, colour, personality), Instructions (+ full prompt)
 //   Intelligence Brain (model, refresh context), Memory (rules, skills, notes,
 //                about you, open work, archive), Routines (upcoming, run now, cancel, recently ran)
-//   Workspace    Computer (move), Project (+ main scout), Notifications (mute)
+//   Workspace    Computer (move), Project (+ main scout), Texting (while offered), Notifications (mute)
 //   Danger zone  Delete
 //
 // - Name, look, personality, brain, project, mute and delete live in account registry rows:
@@ -15,7 +15,7 @@ import UIKit
 //   machine and go through `bots.call`.
 //
 // Each page lives in its own file: BotLookPage, BotBrainPage, BotMemoryPage,
-// BotRoutinesPage, BotInstructionsPage, BotWorkspacePages.
+// BotRoutinesPage, BotInstructionsPage, BotWorkspacePages, BotTextingPage.
 
 /// The settings sections a scout and the project CTO share, with one title,
 /// symbol and tint each.
@@ -119,7 +119,7 @@ extension ScoutIdentityCard where Badge == EmptyView {
 }
 
 enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
-  case look, instructions, brain, memory, routines, home, project, notifications
+  case look, instructions, brain, memory, routines, home, project, texting, notifications
 
   var id: String { rawValue }
 
@@ -131,6 +131,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .look, .instructions, .brain, .memory, .routines: return section?.title ?? ""
     case .home: return "Computer"
     case .project: return "Project"
+    case .texting: return "Texting"
     case .notifications: return "Notifications"
     }
   }
@@ -144,6 +145,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .routines: return "Scheduled check-ins and recurring work."
     case .home: return "Where this \(Brand.botNoun) runs its chat, tools and routines."
     case .project: return "Default repository and main \(Brand.botNoun) placement."
+    case .texting: return "Text this \(Brand.botNoun) from Messages."
     case .notifications: return "Sound, push alerts and unread badges."
     }
   }
@@ -153,6 +155,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .look, .instructions, .brain, .memory, .routines: return section?.symbol ?? ""
     case .home: return "desktopcomputer"
     case .project: return "folder"
+    case .texting: return "message"
     case .notifications: return "bell"
     }
   }
@@ -162,6 +165,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .look, .instructions, .brain, .memory, .routines: return section?.tint ?? .slate
     case .home: return .teal
     case .project: return .blue
+    case .texting: return .green
     case .notifications: return .red
     }
   }
@@ -237,6 +241,7 @@ struct BotSettingsScreen: View {
     }
     .task {
       guard let bot, fixture == nil else { return }
+      await model.texting.read()
       if model.identity == nil { await model.loadIdentity(bot, sync: syncService) }
       if model.memory == nil { await model.loadMemory(bot, sync: syncService) }
       if model.routines.isEmpty { await model.loadRoutines(bot, sync: syncService) }
@@ -247,7 +252,7 @@ struct BotSettingsScreen: View {
     let view = fixture?.home ?? syncService.botHomeView(bot)
     let tint = bot.look.tintColor
     let statusLabel = view.offline
-      ? "\(view.label) · Offline"
+      ? "\(view.label) · \(view.awake ? "Not connected" : "Offline")"
       : view.kind == .cloud
         ? (view.resting ? "\(Brand.cloudName) · Resting" : Brand.cloudName)
         : view.kind == .none
@@ -297,6 +302,10 @@ struct BotSettingsScreen: View {
         ADESettingsRows {
           navRow(.home, symbolOverride: view.kind == .cloud ? "cloud" : "desktopcomputer", value: view.kind == .cloud ? Brand.cloudName : view.label)
           navRow(.project, value: bot.project?.name ?? "None")
+          // Absent, not "Off", when this account isn't offered texting.
+          if let texts = model.texting.texts, texts != .hidden {
+            navRow(.texting, value: texts.rowValue(botId: bot.id))
+          }
           navRow(.notifications, value: bot.muted ? "Muted" : "On")
         }
       }
@@ -417,6 +426,7 @@ struct BotSettingsPage: View {
           BotMovePage(bot: bot, model: model)
           #endif
         case .project: BotProjectPage(bot: bot, model: model)
+        case .texting: BotTextingPage(bot: bot, model: model.texting)
         case .notifications: BotNotificationsPage(bot: bot, model: model)
         }
       } else {

@@ -12,6 +12,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { sessionStatusBucket } from "../../../shared/sessionCanonicalState";
+import { filedInCloudLane, type CloudComputerLaneReader } from "../adeCloud/cloudComputerRules";
 import type { Logger } from "../logging/logger";
 import {
   fallbackUnprojectedChatSession,
@@ -30,7 +31,7 @@ type LanePresenceSyncService = {
 };
 
 type LaneListSnapshotServices = {
-  laneService: {
+  laneService: CloudComputerLaneReader & {
     listStateSnapshots: () => Promise<LaneStateSnapshotSummary[]> | LaneStateSnapshotSummary[];
   };
   sessionService: Parameters<typeof withoutHiddenChats>[0]["sessionService"] & {
@@ -163,9 +164,9 @@ export function decorateLaneSummariesWithPresence(
 }
 
 async function enrichSessionsForLaneList(
-  args: Pick<LaneListSnapshotServices, "sessionService" | "ptyService" | "agentChatService" | "logger">,
+  args: Pick<LaneListSnapshotServices, "laneService" | "sessionService" | "ptyService" | "agentChatService" | "logger">,
 ): Promise<TerminalSessionSummary[]> {
-  const sessions = args.ptyService.enrichSessions(withoutHiddenChats(args, args.sessionService.list({})));
+  const sessions = args.ptyService.enrichSessions(filedInCloudLane(args.laneService, withoutHiddenChats(args, args.sessionService.list({}))));
   let chats: AgentChatSessionSummary[] = [];
   try {
     chats = await (args.agentChatService?.listSessions(undefined, { includeAutomation: true }) ?? []);

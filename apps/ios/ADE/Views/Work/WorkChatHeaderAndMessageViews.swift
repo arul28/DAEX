@@ -3354,6 +3354,7 @@ func workAdeMessageReasonLabel(_ reason: String) -> String {
   case "cto_child_report": return "A chat it started reported back"
   case "cto_review": return "Reviewed a correction"
   case "cto_reaction_wake": return "Noted your reaction"
+  case "tool_hold": return "Told the agent who has the tool"
   default: return "Sent a message for you"
   }
 }

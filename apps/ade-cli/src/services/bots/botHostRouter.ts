@@ -92,7 +92,7 @@ import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachm
 import { declaresImage, saveFileTempAttachment } from "../personalChats/personalChatScope";
 import { CLOUD_BOT_COMPUTER_GONE_CODE } from "../../../../account-directory/src/cloud/contract";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
-import { botComputerScreenOf, type BotComputerScreen } from "../../../../desktop/src/shared/botScreen";
+import { botComputerScreenOf, type BotComputerScreen, type BotComputerSeat } from "../../../../desktop/src/shared/botScreen";
 import { BOTS_SCOPE_PROJECT_ID } from "./botsScopeRouting";
 import type { BotRegistryStore } from "./botRegistryStore";
 import { projectCtoBotId } from "./botMigration";
@@ -101,8 +101,11 @@ import { createBotDeferredQueue, type DeferredAsk, type DeferredAttempt } from "
 import { createBotStatusThrottle } from "./botStatusThrottle";
 import { adoptChatAsBot, BotAdoptError } from "./botAdoptChat";
 import { createBotPushes, type BotNotifyResult, type BotPushNotice } from "./botPush";
+import { createBotTexting, type BotTextingDeps, type ScoutTextingSetupResult } from "./botTexting";
+import type { ScoutTextingReport } from "../../../../desktop/src/shared/scoutTexting";
 import { proveCloudBotConversationSafe, transferMovedBotTranscript, type BotTranscriptImportSink } from "./botTranscriptTransfer";
 import { resolveBotsStateRoot, resolveMachineAdeLayout } from "../projects/machineLayout";
+import type { BotsSyncHost } from "../sync/botRemoteCommands";
 import { botMemoryRoot } from "../../../../desktop/src/main/services/cto/botServices";
 import type { CtoAccountCopy, CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
 import type { CtoConversationImportResult } from "../../../../desktop/src/main/services/cto/ctoAccountCopyService";
@@ -210,6 +213,8 @@ export type BotHostRouterDeps = {
    * (`botPush.ts`). Absent or null: no push.
    */
   sendPush?: ((notice: BotPushNotice) => Promise<unknown>) | null;
+  /** What texting a scout from Messages needs (`botTexting.ts`). Absent: no scout here takes texts. */
+  texts?: Pick<BotTextingDeps, "readAccountToken" | "relayBaseUrl" | "fetchImpl" | "logger">;
   /** `<ADE home>/bots`: the asks waiting for a new DAEX Cloud computer are kept here. */
   stateDir: string;
   logger: Logger;
@@ -500,15 +505,19 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * from what the seat service already holds: with no display it touches
    * nothing (no helper is started, no screen made).
    */
-  const scoutScreen = async (botId: BotId, host: LocalHost, chatLaneId: string | null): Promise<BotComputerScreen | null> => {
+  const scoutSeat = (botId: BotId, host: LocalHost, chatLaneId: string | null): BotComputerSeat | null => {
+    if (host.host === "bots") return { ownerId: botId, ownerKind: "bot", projectId: host.projectId };
+    return chatLaneId ? { ownerId: chatLaneId, ownerKind: "lane", projectId: host.projectId } : null;
+  };
+
+  const scoutScreen = async (botId: BotId, host: LocalHost, owner: BotComputerSeat | null): Promise<BotComputerScreen | null> => {
     const seat = host.runtime.macDesktopService ?? null;
-    const ownerId = host.host === "bots" ? botId : chatLaneId;
-    if (!seat || !ownerId || !seat.hasDisplaySync(ownerId)) return null;
-    const status = await seat.getStatus({ laneId: ownerId }).catch((error) => {
+    if (!seat || !owner || !seat.hasDisplaySync(owner.ownerId)) return null;
+    const status = await seat.getStatus({ laneId: owner.ownerId }).catch((error) => {
       deps.logger.warn("bots.screen_status_failed", { botId, error: errorText(error) });
       return null;
     });
-    return botComputerScreenOf(status, { ownerId, ownerKind: host.host === "bots" ? "bot" : "lane", projectId: host.projectId });
+    return botComputerScreenOf(status, owner);
   };
 
   /** The scout's chat id, made when it has none (`ensureIdentitySession` is serialized per scout). */
@@ -713,7 +722,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
               currentTurnStartedAt: summary.currentTurnStartedAt ?? null,
             }) ?? []
           : [];
-        return { botId, sessionId, laneId: summary?.laneId ?? null, toolUse, screen: await scoutScreen(botId, host, summary?.laneId ?? null) };
+        const owner = scoutSeat(botId, host, summary?.laneId ?? null);
+        return {
+          botId,
+          sessionId,
+          laneId: summary?.laneId ?? null,
+          toolUse,
+          owner,
+          platform: process.platform,
+          screen: await scoutScreen(botId, host, owner),
+          // Only the app on this same computer shows its browser's own tabs, by this folder.
+          ...(caller.thisDesktop ? { browserRoot: host.runtime.projectRoot } : {}),
+        };
       }
       case "getScreenControl": {
         const control = host.runtime.screenControl;
@@ -912,6 +932,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         refuseUserOnlyConsentCard(chat, sessionId, args, caller);
         await chat.dismissPendingInput({ sessionId, itemId: requiredArg(args, "itemId", name) });
         return { ok: true };
+      case "listEventWaits":
+        return chat.listEventWaits({ sessionId });
+      case "cancelEventWait":
+        return chat.cancelEventWait({ sessionId, id: requiredArg(args, "id", name) });
       case "listScheduledWork":
         return await chat.listScheduledWork({ sessionId, includeTerminal: args.includeTerminal === true });
       case "setScheduledWorkItemPaused":
@@ -1808,7 +1832,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     if (resolution.kind !== "local") return;
     // Only the scout's home writes its row. A project CTO with no home row yet
     // is hosted wherever its checkout is (as before scouts): it writes too.
-    const status: BotStatus = { v: 1, homeDeviceId: deviceId ?? "", ...change, activity: change.activity ?? null, notice: statuses.noticeOf(botId) };
+    const status: BotStatus = { v: 1, homeDeviceId: deviceId ?? "", ...change, activity: change.activity ?? null, notice: statuses.noticeOf(botId), ...(texting ? { texts: true as const } : {}) };
     if (!status.working && brainMovesPending.has(botId)) {
       void moveScoutModel(botId).catch((error: unknown) => logger.warn("bots.brain_move_failed", { botId, error: errorText(error) }));
     }
@@ -1817,10 +1841,38 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     statuses.note(botId, status);
   };
 
-  /** Hear one chat service's scouts: their status goes to the account and to subscribers. */
-  const attachChatService = (chat: Pick<AgentChatService, "onBotStatusChange">): (() => void) => {
+  const texting = deps.texts
+    ? createBotTexting({
+      ...deps.texts,
+      texting: () => registry.read().texting ?? null,
+      pull: () => registry.synced(),
+      isHere: (botId) => resolve(botId).kind === "local",
+      isDeleted: (botId) => registry.isDeleted(botId),
+      host: async (botId) => {
+        const resolution = resolve(botId);
+        if (resolution.kind !== "local") throw new BotCallError(`This ${BRAND.BOT_NOUN} doesn't live here.`, "unavailable");
+        const host = await localHost(botId, resolution);
+        return {
+          chat: host.chat,
+          sessionId: await scoutSessionId(botId, host, { create: true }) as string,
+          attachmentsDir: projectAttachmentsDir(host.runtime.projectRoot),
+        };
+      },
+      api: deps.cloudApi,
+      stateDir: deps.stateDir,
+      now,
+    })
+    : null;
+
+  /** Hear one chat service's scouts: their status goes to the account and to subscribers, and the texted one's answers to the person's phone. */
+  const attachChatService = (chat: ScoutChatEvents): (() => void) => {
     try {
-      return chat.onBotStatusChange((botId, change) => noteStatus(botId, change));
+      const stopStatus = chat.onBotStatusChange((botId, change) => noteStatus(botId, change));
+      const stopTexts = texting && chat.subscribeToEvents ? chat.subscribeToEvents(texting.noteEvent) : null;
+      return () => {
+        stopStatus();
+        stopTexts?.();
+      };
     } catch (error) {
       logger.warn("bots.status_attach_failed", { error: errorText(error) });
       return () => {};
@@ -1851,6 +1903,31 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const line = result.muted ? null : botNoticeLine(title, body);
     if (line) statuses.setNotice(botId, line, new Date(now()).toISOString());
     return { ...result, scout: name };
+  };
+
+  /**
+   * `daex scouts text` from a scout's own chat (hosted here): a text to the
+   * person's phone. Null when the chat isn't the scout the person texts.
+   */
+  const textFromChat = async (sessionId: string, args: { text?: unknown; filePath?: unknown }): Promise<{ sent: true } | null> => {
+    if (!texting || disposed || !sessionId.trim()) return null;
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    const filePath = typeof args.filePath === "string" && args.filePath.trim() ? args.filePath.trim() : null;
+    if (!text && !filePath) throw new Error("There's nothing to text.");
+    return await texting.sendFromScout(sessionId.trim(), { text, filePath });
+  };
+
+  /**
+   * `daex scouts texting [setup]` from a scout's own chat (hosted here): how
+   * texting stands, or the setup card. Null when the chat isn't a scout's.
+   */
+  const textingFromChat = async (sessionId: string, args: { setup?: unknown; timeoutMs?: unknown }): Promise<ScoutTextingReport | ScoutTextingSetupResult | null> => {
+    const id = sessionId.trim();
+    if (!texting || disposed || !id) return null;
+    const botId = statuses.botOfSession(id);
+    if (!botId || resolve(botId).kind !== "local") return null;
+    if (args.setup !== true) return await texting.report(botId);
+    return await texting.setUp(botId, registry.get(botId)?.name ?? BRAND.BOT_NOUN, typeof args.timeoutMs === "number" ? args.timeoutMs : undefined);
   };
 
   /* ── A scout's model: its `bots.brain.<id>` row and its identity, kept the same on its home ── */
@@ -2082,8 +2159,25 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     logger,
   });
 
+  /** After an update, the rows an older build wrote for this computer's scouts say they can text now, without waiting for a reply. */
+  const markedTexting = new Set<BotId>();
+  const markTexting = (): void => {
+    if (!texting || disposed || !registry.available()) return;
+    for (const bot of registry.read().bots) {
+      // One told since this start says so itself, and the row here may be older than it.
+      if (!bot.status || bot.status.texts || markedTexting.has(bot.id) || statuses.hasTold(bot.id) || !homeIsHere(bot.home)) continue;
+      markedTexting.add(bot.id);
+      void registry.write([{ part: "status", botId: bot.id, value: { ...bot.status, texts: true } }]).catch((error: unknown) => {
+        markedTexting.delete(bot.id);
+        logger.warn("bots.texting_mark_failed", { botId: bot.id, error: errorText(error) });
+      });
+    }
+  };
+
   const stopRegistry = registry.onChange(() => {
     leftComputers.noteRegistry();
+    texting?.refresh();
+    markTexting();
     // Only a scout whose brain row moved (or not yet seen): status rows change every few seconds.
     for (const botId of brainHosts.keys()) {
       const memo = readBrainMemos().get(botId);
@@ -2094,6 +2188,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   });
   // A move made while this brain was off: checked once at boot as well.
   leftComputers.noteRegistry();
+  // After this start has set the project list it resolves scouts with.
+  if (texting) setTimeout(() => {
+    texting.refresh();
+    markTexting();
+  }, 0).unref?.();
   // Pre-existing deferred cloud asks on disk also get bounded fast-sync on boot.
   if (deferred.read().length > 0) ensureDeferredFastSync();
 
@@ -2269,6 +2368,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     callInProject,
     attachChatService,
     notifyFromChat,
+    textFromChat,
+    textingFromChat,
+    /** The relay hook this computer's texts wait on, or null. */
+    textsHookId: (): string | null => texting?.hookId() ?? null,
     mirrorLegacyAvatar,
     attachBrain,
     ctoInOtherFolder,
@@ -2292,6 +2395,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       brainHosts.clear();
       brainMovesPending.clear();
       stopRegistry();
+      texting?.dispose();
       stopScreenControl();
       leftComputers.dispose();
       listeners.clear();
@@ -2299,6 +2403,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     },
   };
 }
+
+/** What a chat service lets the router hear: its scouts' statuses, and its events for texting. */
+type ScoutChatEvents = Pick<AgentChatService, "onBotStatusChange"> & Partial<Pick<AgentChatService, "subscribeToEvents">>;
 
 /** What the brain hands every runtime it makes: the scouts' shared pieces (`createAdeRuntime({ scouts })`). */
 export type ScoutsLink = {
@@ -2311,7 +2418,7 @@ export type ScoutsLink = {
   call: (raw: unknown, caller: BotsCallCaller) => Promise<unknown>;
   callInProject: (project: CtoProjectTarget, call: CtoRemoteActionCall) => Promise<unknown>;
   /** Hear a runtime's scouts (status rows and events); returns the stop. */
-  attachChatService: (chat: Pick<AgentChatService, "onBotStatusChange">) => () => void;
+  attachChatService: (chat: ScoutChatEvents) => () => void;
   mirrorLegacyAvatar: (botId: BotId, state: Pick<AdeRuntime["ctoStateService"], "getIdentity" | "updateIdentity">) => void;
   /** Keeps a scout's model and its `bots.brain.<id>` row the same on its home (`attachBrain`). */
   attachBrain: (botId: BotId, state: Pick<AdeRuntime["ctoStateService"], "getIdentity" | "updateIdentity">) => { noteIdentityChanged: () => void; stop: () => void };
@@ -2321,6 +2428,12 @@ export type ScoutsLink = {
   chatTarget: (botId: BotId) => { projectId: string } | null;
   ctoInOtherFolder: (botId: BotId, projectId: string) => { rootPath: string } | null;
   claimCtoFolder: (botId: BotId, projectId: string) => Promise<void>;
+  /**
+   * The brain's one scouts host for sync. A project that serves the phone and
+   * the web hands on this same object, so a scout's screen and tools answer
+   * there too.
+   */
+  syncHost: () => BotsSyncHost | null;
   /** Pulls and imports a moved scout's (or project CTO's) conversation onto this home. */
   importConversation?: (args: {
     botId: BotId;

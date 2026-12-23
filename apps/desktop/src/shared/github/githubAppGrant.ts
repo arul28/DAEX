@@ -1,4 +1,5 @@
 import type { AccountAppState } from "./accountAppTokenClient";
+import { GITHUB_APP_INSTALL_URL } from "./githubAppIdentity";
 import type {
   GitHubAppIssuePermission,
   GitHubCredentialSource,
@@ -178,7 +179,7 @@ export function diagnoseRepoCreateAccess(args: {
   if (!grant.installed) {
     return {
       status: "not_installed",
-      installUrl: "https://github.com/apps/daex-dev/installations/new",
+      installUrl: GITHUB_APP_INSTALL_URL,
     };
   }
   if (grant.suspended) return { status: "unknown" };

@@ -24,20 +24,22 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/desktop/src/shared/botRegistry.ts` | Row keys (`bots.<part>.<id>`), `parseBotRows`, `parseBotPins`, `parseBotGroups`, a project CTO's id (`ctoBotIdFor`), a new id (`newBotId`), the default look. Pure; runs everywhere. |
 | `apps/desktop/src/shared/botGroups.ts` | Pure edits to the account's groups (`bots.groups`): add, rename, reorder, collapse, delete, assign and remove members. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | `botsCallRefusal`, `BOTS_CALL_READ_METHODS`, `BOTS_CALL_PERSON_ONLY_METHODS`: who may call what on a scout's home. |
-| `apps/desktop/src/main/services/bots/` | Desktop side: `botCallRouter.ts` (a call goes only to the scout's home), `botRegistryWrites.ts` (tombstone first, 50 cap), `botEventStream.ts`. |
+| `apps/desktop/src/main/services/bots/` | Desktop side: `botCallRouter.ts` (a call goes only to the scout's home, with bounded per-method RPC timeouts), `botRegistryWrites.ts` (tombstone first, 50 cap), `botEventStream.ts`. |
 | `apps/desktop/src/main/services/cto/botServices.ts`, `skillShelf.ts`, `aboutYouStore.ts` | One service set per scout (memory, learning, routines, the account copy); the shared skill shelf; "about you" notes shared by every scout. |
 | `apps/desktop/src/main/services/chat/agentChatService.ts`, `scoutMirroredChildCards.ts`, `botHostPort.ts`, `botAskRelay.ts` | A session carries `botId`; `ensureIdentitySession({ botId })`; `acceptBotAsk` (holds replies until spawned child subagents / onward asks settle); mirrors blocking child subagent cards into the parent scout's composer queue; the seam to the brain; an ask's answer through the cross-scope outbox. |
 | `apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts` | A scout's own tools: `listBots`, `askBot`, `createBot`, `updateBot` (core pack). |
 | `apps/ade-cli/src/services/bots/` | The brain: `botRegistryStore.ts`, `botHostRouter.ts` (resolve, call, route by home, `chat.cancelStart`), `botScope.ts` (the bots scope runtime), `botMigration.ts` (each project's CTO becomes a scout; the computer whose open makes it is its home, unless the repository already named one in `cto.homeMachine`), `cloudBootBot.ts`, `botDeferredQueue.ts` (asks kept on disk for a resting cloud home until its queue takes them), `botStatusThrottle.ts` (status rows and notices, paced), `botAdoptChat.ts` ("Make this a scout"), `botTranscriptTransfer.ts` (full conversation transfer on moves and pre-release safety proof), `botComputerRelease.ts`, `botPush.ts`. |
 | `apps/push-relay/src/accountSettings.ts` | The account settings rows the registry lives in; the 50-scout cap held in each write's own statement (`LIVE_SCOUT_GUARD_SQL`), and tombstones no client may remove. |
-| `apps/desktop/src/main/services/analytics/ctoHomeProductAnalytics.ts` | Content-free product facts `scout_hosted` and `scout_ask` ([logging](../../logging.md)). |
-| `apps/ade-cli/src/services/bots/botsScopeRouting.ts` | A scout's own `daex` commands reach the bots scope (`isBotsScopeRoot`); lane, Git, PR and test commands refused there; what the person's client may do there (`botsScopePersonScreenRefusal`); `BotSeatOwners` (a scout as the owner of its screen). |
+| `apps/desktop/src/main/services/analytics/ctoHomeProductAnalytics.ts` | Content-free product facts `scout_hosted`, `scout_ask` and `scout_purchase` ([logging](../../logging.md)). |
+| `apps/ade-cli/src/services/bots/botsScopeRouting.ts` | A scout's own `daex` commands reach the bots scope (`isBotsScopeRoot`); lane, Git, PR and test commands refused there; what the person's client may do there (`botsScopePersonToolRefusal`); `BotSeatOwners` (a scout as the owner of its screen). |
 | `apps/desktop/src/shared/botScreen.ts` | `BotComputerScreen`, the screen `computerView` names; `BOTS_SCOPE_PROJECT_ID`; `botScreenPin(home)`, the pin a client watches a scout's screen through. |
 | `apps/desktop/src/shared/botBrain.ts` | Which models a scout runs on (`botMayRunOnProvider`), and the sentence when it can't: `botBrainRefusal`. |
-| `apps/ade-cli/src/services/sync/botRemoteCommands.ts` | Sync commands `bots.list`, `bots.call`, `bots.registryWrite` and `bots.screenSubscribe` / `screenUnsubscribe` / `screenStop` for the web client, the iPhone and other machines. |
+| `apps/ade-cli/src/services/sync/botRemoteCommands.ts` | Sync commands `bots.list`, `bots.call`, `bots.registryWrite`, `bots.toolCall` (take over, hand back, input to its browser and screen) and `bots.screenSubscribe` / `screenUnsubscribe` / `screenStop` for the web client, the iPhone and other machines. |
 | `apps/ade-cli/src/cliBots.ts` | `daex scouts` (alias `daex bots`). |
 | `apps/ade-cli/src/services/remoteMcp/remoteMcpTools.ts` | DAEX MCP tools `bots_list` and `bots_ask`. |
 | `apps/account-directory/src/cloud/botComputers.ts`, `botComputerRelease.ts`, `ctoCopy.ts` | A scout's DAEX Cloud computer (`kind: "bot"` launches; only that launch names a computer's scout, a client's `ade_bot_id` metadata is dropped); freeing a deleted scout's computer; the account copy and shelf reads that wake nothing. |
+| `apps/account-directory/src/cloud/scoutTexts.ts`, `photon.ts` | Texting a scout: the number, the setup code, Photon's signed events, the daily limits, quiet numbers. |
+| `apps/ade-cli/src/services/bots/botTexting.ts`, `botTextFormat.ts` | The texted scout's home: texts in, answers and questions out ([Texting a scout](#texting-a-scout)). |
 | `apps/desktop/src/shared/ctoTailParser.ts` | Shared `User:` / `Assistant:` parser for `CtoAccountCopy.tail` (used for resting cloud previews and offline-home fallback). |
 | `apps/desktop/src/renderer/components/bots/` | The Scouts tab, the scout page, `ProjectScoutSetup.tsx` (lazy per-project scout setup on `/cto`), `scoutSetupFields.tsx` (shared look/home/brain setup controls), `BotCloudLaunchStrip.tsx` (cloud startup progress strip), `BotLookPicker.tsx` / `botTheme.ts` (inline animal & colour pickers and per-animal tinting), side panel and settings, the new-scout sheet, the avatar (`avatar/`). |
 | `apps/desktop/src/renderer/components/bots/BotChildChatPage.tsx`, `botChildChats.ts`, `botsTabMemory.ts` | A chat a CTO scout started, read in the Scouts tab through the CTO's project copy, with its header; the Activity list's summaries it draws from; where the tab was, for a return. |
@@ -107,7 +109,9 @@ and, only for a scout with a `bots.deleted.<id>` tombstone, deletes its chat
 and local child chats through the chat service's own delete (row, transcript,
 cache, bound event triggers, pending asks; not kept in Recently deleted),
 removes its synced `cto_copy` and archive chunks from the account vault
-(`purgeBotVaultCopy`), and removes its memory folder and its working folder. A
+(`purgeBotVaultCopy`), and removes its memory folder, its working folder and
+its own browser's folder with the sign-ins (`laneScreenData.ts`; a deleted lane
+loses its own the same way). A
 scout that moved away has no tombstone and keeps its old chat readable there; a
 registry that could not be read names no tombstone. The chats need that
 computer's bots scope up: a scout deleted while that brain was off still has
@@ -141,8 +145,8 @@ clearing its `@` menus, and purges kept data from earlier deleted launched
 computers of the scout once the scout is deleted (either via `bot_deleted` or on
 the minute cron).
 
-Moving a scout (Move in Settings › Computer or the Computer tab on desktop and
-the web client; Settings › Computer on the iPhone) best-effort flushes the old
+Moving a scout (Move in Settings › Computer or beside the scout's computer in
+its side panel on desktop and the web client; Settings › Computer on the iPhone) best-effort flushes the old
 live home's latest account copy, writes its `home` row, then asks the new home
 to take notes, routines, and the full verbatim conversation (`adoptAccountCopy`
 with `fromHome` hint, importing saved cloud chats or the carried tail into the
@@ -372,8 +376,9 @@ scope's runtime only while it is up: a computer that hosts no scout answers
 "No scout lives on this computer", never boots it. Only a chat that lives in
 that runtime (a scout's chat, its child chats, the shells they start) reaches
 it; the person's own client (trusted role, no chat: this computer's DAEX or
-another of their computers over its paired link) may watch and stop the screen
-of a scout that lives there and nothing else; another machine's agents and
+another of their computers over its paired link) may watch, take over, hand
+back and stop the browser and the screen of a scout that lives there and
+nothing else; another machine's agents and
 brains and every other caller are refused. Inside, the ordinary request handler and action policy
 decide. Lane, Git, PR and test commands are refused with the scout's way (start
 a lane in the project with `createLane`).
@@ -406,38 +411,117 @@ stops it), so the next turn skips a cold start; a window left open keeps it unti
 watching (as for another machine's work copy); a deleted or moved scout and a
 stopping brain take it with them (no hand-off across a restart).
 
-`bots.call` `computerView` answers `{ botId, sessionId, laneId, toolUse,
-screen }`; `screen` is a `BotComputerScreen` or null and is read from what the
-seat service already holds (no helper started, no screen made). A project's
-CTO reports its lane's screen there (`ownerKind: "lane"`). A resting DAEX
+`bots.call` `computerView` answers `{ botId, sessionId, laneId, toolUse, owner,
+platform, screen, browserRoot? }`. `owner` (`BotComputerSeat`) says whose tools
+they are and which runtime serves them: a scout's own (`ownerKind: "bot"`) or,
+for a project's CTO, its lane's (`ownerKind: "lane"`). Route by `owner`, never by
+the scout's kind. `screen` is a `BotComputerScreen` or null and is read from what
+the seat service already holds (no helper started, no screen made). A resting DAEX
 Cloud home (or one this client has no connection to) answers `{ resting: true,
 screen: null }` from `botCallRouter` without waking it.
 
 Watching it takes one route for every home. A desktop addresses the screen
 with `botScreenPin(home)`: on this computer a local pin whose root is the
 `daex:bots-scope` sentinel (main maps it to `BOTS_SCOPE_PROJECT_ID`, nothing
-registered), on another machine a remote pin with that project id. Its
-`mac_desktop` stream, reads and stop and its `runtimeEvents.subscribe` (only
-`mac_desktop_event`s) go there like any project's. The web client and the
+registered), on another machine a remote pin with that project id. Its tools
+go there like any project's, and only its tools: `botsScopePersonToolRefusal`
+lets the person's DAEX app (by its client name, no chat) run `mac_desktop.*` for
+a scout that lives there and the tab, live video (of a tab, never a lane's app)
+and take-over actions of `work_tools`, and
+`runtimeEvents.subscribe` carries `PERSON_TOOL_EVENT_TYPES`. The web client and the
 iPhone use the home's sync connection: `bots.screenSubscribe { botId,
 subscriptionId, viewerLabel? }` streams to the socket that asked (the frames
 are the same `macDesktop.streamRecord` / `streamEnded` pushes), and
 `bots.screenUnsubscribe { subscriptionId }` and `bots.screenStop { botId }`
 end it. A screen nobody opened answers a sentence; watching never starts one.
+Everything else a lane's tools take over sync (start, take over, input, browser
+tabs with their live video and control grants) is `bots.toolCall { botId, action, args }` with an action of
+`BOT_TOOL_ACTIONS` (`shared/botScreen.ts`): the person's own devices only, the
+same handlers, and the screen and chat always come from `botId`, the device from
+the socket's pairing. The web client
+(`scoutToolCommands.ts`) and the iPhone (`SyncService+Bots.swift`) rewrite the
+lane command into it, so the panes are a chat's own.
 
-On a home with no desktop app attached, `daex browser open` answers a `next:`
-line: open the page on the scout's (or lane's) own screen with `daex screen
-start`, then `daex screen open <url>` (open needs a running screen). With the
-desktop app attached, a scout browses in DAEX's browser. The doctrine
+**A scout's id is its tools' owner.** Every scout without a project shares the
+bots scope's one lane, so holds, screens and the lane state go by the scout's id
+(`runtime.seatOwnerOfChat`). By the shared lane, taking over one scout's screen
+would stop every scout on the computer.
+
+On a home with no desktop app attached, `daex browser open` puts the page on the
+scout's own screen (it starts the screen), and `daex browser status` and the
+page commands say so instead of only "unavailable": an agent that read just that
+word stopped the task. On a Mac that browser is a new copy of the person's
+default one, so a Safari copy has their Safari sign-ins. With the desktop app
+attached, a scout browses in DAEX's browser. The doctrine
 (`IMMUTABLE_CTO_DOCTRINE_LINES`, "Your browser") tells every scout it has
 `daex browser`, to read the daex-browser skill first, that it shares the
 person's one signed-in profile (no profile per scout), and never to post, buy,
 send, sign up, accept or change settings for the person unless asked. No scope
 gate blocks it: `browser` is not in `PROJECT_ONLY_DOMAINS`.
 
-In the Computer tab, a stopped scout screen reads as stopped: a Stop in the
-live pane reads the screen again (the window list goes), and the pane offers
-no Start, since only the scout starts its screen, from its chat.
+The scout's side panel (`BotSidePanel.tsx`) has a Browser tab and a Screen tab
+beside Activity, Apps and Memory (`BotComputerTools.tsx`): the chat's own panes,
+so start, watch, take over and stop work there as in a chat. An open tool fills
+the panel: one row of tabs with Take over at its end, then the page. Any other
+tool the scout has open (iPhone, Android, an app) gets its own icon tab. A home
+too old for `owner` keeps the watch-only view (`BotScreenWebView.tsx` on the
+web). `/bots/<id>?tool=browser` opens a tool.
+
+One press takes a tool over. The hold on the brain stops the agent, and the
+window that took it (`useToolHoldTakenHere`) also gets the pointer: the lease of
+a private screen, or the live picture of a browser page. Its hand back ends both,
+and so does Esc or the picture's own button. On the phone, iOS closes the link in
+the background, so the viewer asks for the pointer again after the link is back
+(`startGivenControl` in `WorkToolsSheet.swift`).
+Another window or phone that shows the same tool only watches. A page the scout
+handed over for a sign-in opens at once, in control. An idle scout goes on at
+once when the person hands a tool back: DAEX starts its turn with the note
+(`noteHandBack`), and the scout ends it quietly when no work waited.
+
+The web client gets a scout's chat as pushes too (`webclient/adapter/bots.ts`,
+`onChatEvent`). Its adapter answers a no-op for a method it does not have, so
+"does this method exist" is always yes there: ask for an answer instead.
+
+A home of the person's own that this window is not connected to says "Not
+connected" with Connect when the account list has it online
+(`awakeHomeMachine`), and "Machine offline" only when it is off.
+
+A message to a resting DAEX Cloud scout wakes its computer. The page then joins
+that computer while the scout works (`useJoinBusyCloudHome`), so its cards and
+its live screen work. The join never wakes a computer. The iPhone does the same
+from one read of the account list (`pairRestingCloudMachine`).
+
+The iPhone keeps a scout chat's live stream in `BotChatStreams` only
+(`chatScope: "bot"`). The general code that subscribes every open remote chat
+again after a wake must skip it (`botChatId(for:)`): it asks as a `personal`
+chat, the host refuses that, and the refusal removes the good subscription, so
+the chat stays on "Thinking".
+
+### A scout asks before it buys
+
+A scout's `built_in_browser` clicks and keys, and its `mac_desktop` clicks, keys
+and typing, run through `purchaseQuestions.run` (`adeRpcServer.ts`). It stamps
+`purchaseGuard` (a caller's own is dropped). The browser or screen then reads
+what the press would hit (`shared/purchaseGuard.ts`): a control whose name
+commits money, or a vaguer one ("Confirm") on a page that takes a payment. It
+presses nothing and answers `purchase`, and the person gets a card in the
+scout's chat with the button, the site and the total.
+
+- Only the person can answer the card, and only in the DAEX app
+  (`isUserOnlyConsentCard`, `byPerson`). One yes is one
+  press of that button at that total; a changed total asks again.
+- The command waits 100 s. After that it ends with "run it again", the card
+  stays open 12 hours (also after the turn ends: `cardOutlivesTurn`), and the
+  answer wakes the scout. A late yes is good for 15 minutes.
+- A card that DAEX closes is no "no": after a Stop, a hand back or a closed
+  runtime, the scout looks at the page and asks again if it still has to buy.
+- Local pages (`localhost`) never ask in a browser.
+- It reads buy words in English and the usual buttons in German, French,
+  Spanish, Portuguese, Italian, Dutch and Japanese. In the person's own attached
+  browser, a click by coordinates into a payment frame from another site is not
+  checked; a click on a named element is.
+- It stops a scout's mistake. It is no wall: a page can name its button "Next",
+  and a script the scout writes itself does not pass here.
 
 From the person's terminal on the scout's home, `daex scouts screen stop
 <scout>` stops it: the brain's `bots.screenStop { botId }` runs the same
@@ -515,6 +599,69 @@ the tool, never the model): on "peer" the chat records a release, not the
 person's takeover, and on "subagent" the chat refuses if the person took it
 over after the check. The CTO's own shell may likewise run `daex chat demote <child>` on
 its direct children; the runtime stamps the same marker.
+
+### Texting a scout
+
+Anyone signed in can text one scout of their choosing from the iPhone's
+Messages app. The numbers are Photon's shared iMessage lines: 25 people on
+Photon's free plan (`SCOUT_TEXTS_SEATS`), and nothing is offered to anyone else
+once those are taken.
+
+- **What an account sees** is the server's answer, `GET /cloud/scout-texts`:
+  `hidden` (switched off, or no spot left: every client draws nothing), `off`,
+  `pending`, `on`. A `problem` (a green text, no code, another sender, ran out
+  of time, the day's limit) says why the last text didn't count.
+- **Setup is in the chat.** A one-time note at the top of the scout's profile, drawn
+  as a lock screen with the scout's first text on it, and Settings › Texting both
+  send the scout a message as the person (`scoutTexts.ts`, `BotTexting.tsx`,
+  `BotTextingPage.swift`); asking the scout in words does the same. They are offered
+  only where the scout's home says it can text (`BotStatus.texts`, which an updated
+  home adds to its scouts' rows by itself); Settings says why when it can't. The scout runs
+  `daex scouts texting setup`, which raises a card (`shared/scoutTexting.ts`,
+  `ScoutTextingCard.tsx`, `WorkScoutTextingCard.swift`), drawn as the text
+  thread it turns into (`textingScene.tsx`, `TextingScene.swift`). The person types their
+  number into it, and that goes from their app to the account server, never
+  through the scout: a scout can't pick which phone may text it, and only the
+  person can answer the card (`isUserOnlyConsentCard`). Their first text carries
+  a 6-digit code (20 minutes), so nobody can hook up someone else's phone, and
+  only a phone that sent one is held: until then the newest setup has it. The
+  scout answers with its contact card, and its computer closes the card. Another
+  scout can take over at any time: the line stays the same, and it sends its own
+  card.
+- **The scout can check it.** `daex scouts texting`, from a scout's own chat, says
+  whether it is on, what went wrong and what to do next (`scoutTextingReport`).
+- **A text in** reaches the server as a signed Photon event. It is matched by a
+  keyed hash of the phone, only from iMessage, then put on a webhook relay hook
+  that the scout's home drains (`bots.texting`, the account settings row, names
+  the scout). A DAEX Cloud home at rest wakes for it. A home that doesn't pick
+  it up in 3 minutes gets the person one "My computer looks off right now".
+- **When a text can't be handed on.** Photon delivers in order and turns a
+  destination off after 20 failures, so a 503 (send it again) is only for a
+  failure that passes, for 5 minutes at most. Otherwise the text is dropped and
+  the person is told "I missed your last text. Can you send it again?".
+- **An answer out** is the last message of the turn that read the text, as
+  plain text in at most 5 bubbles (`botTextFormat.ts`). A `replyNow` goes at
+  once; a child or another scout reporting back within a day of the last text
+  goes too. `daex scouts text "…" [--file <path>]`, from the scout's own chat,
+  sends a picture or something sooner. An answer that couldn't go out is kept on
+  the home (`texting.json`) and tried every 5 minutes for 6 hours.
+- **Questions** go out one at a time with choices to tap. A card only the person
+  may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
+  asked or answered by text: the text links to the scout in DAEX.
+- **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
+  with no text a warning email goes out, and on day 15 the number is given back.
+  Deleting the texted scout gives it back too, from any of the person's computers.
+- **Switch.** `SCOUT_TEXTS` on the account Worker: unset is off for everyone, a
+  comma-separated list of user ids is only them, `all` is everyone. It also
+  needs `PHOTON_API_KEY`, `PHOTON_PROJECT_ID` and `PHOTON_WEBHOOK_SECRET`, and a
+  Photon webhook destination for `/cloud/scout-texts/webhook`.
+- **When spots run out.** At 80% and 100% of the seats the owner gets a Sentry
+  issue (`scout_texts.seats_low`, `scout_texts.seats_full`) and `ade_scout_texts`
+  carries `seats` and `missed` (a day someone was not offered it) to PostHog.
+- **Kept.** The phone number and the person's name for the scout are sealed; no
+  word of a text is stored on the account server or logged, and the relay holds
+  one only until the scout's home takes it. Texts pass through
+  Photon and Apple, which the privacy policy says.
 
 ### Asking a scout
 

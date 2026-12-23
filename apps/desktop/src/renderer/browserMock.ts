@@ -226,6 +226,7 @@ import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
+import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
@@ -1758,7 +1759,7 @@ function browserMockBotRows(): BotRegistryRowInput[] {
     add("bot", id, { v: 1, id, kind, name, look, createdAt: at(createdMinutesAgo), createdBy: { kind: "person" } });
   const status = (id: string, homeDeviceId: string, patch: Partial<BotStatus>) =>
     add("status", id, {
-      v: 1, homeDeviceId, sessionId: browserMockScoutSessionId(id), lastReplySeq: 4, lastReplyAt: at(12), needsYou: false,
+      v: 1, homeDeviceId, sessionId: browserMockScoutSessionId(id), texts: true, lastReplySeq: 4, lastReplyAt: at(12), needsYou: false,
       needsYouSince: null, working: false, activity: null, updatedAt: at(1), ...patch,
     });
   const { cto, release, inbox, research } = BROWSER_MOCK_BOT_IDS;
@@ -1876,6 +1877,12 @@ function applyBrowserMockRestingScoutChat(ade: any): void {
       },
     };
   }
+  installBrowserMockScoutTexts(ade, {
+    scoutId: BROWSER_MOCK_BOT_IDS.release,
+    otherScoutId: BROWSER_MOCK_BOT_IDS.research,
+    sessionIdOf: browserMockScoutSessionId,
+    emit: (sessionId, event) => emitBrowserMockChatEvent(sessionId, event, true),
+  });
   // Only where the preview has a cloud bridge (`?mockCloud=`): a bare one stalls the app's start.
   const cloud = ade?.cloud;
   if (!cloud) return;
@@ -11923,6 +11930,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 : botId === BROWSER_MOCK_BOT_IDS.cto
                   ? [{ tool: "browser", since: minutesAgo(25), lastUsedAt: minutesAgo(3), held: false }]
                   : [],
+              owner: botId === BROWSER_MOCK_BOT_IDS.cto
+                ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project" }
+                : { ownerId: botId, ownerKind: "bot", projectId: "daex-bots-scope" },
+              platform: botId === BROWSER_MOCK_BOT_IDS.release ? "linux" : "darwin",
+              browserRoot: "/mock/bots/state",
               // A CTO's lane screen; Release Scout's own screen on its home (Studio Mac).
               screen: botId === BROWSER_MOCK_BOT_IDS.cto
                 ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project", product: "Mac Desktop", seat: "mac", width: 1440, height: 900, windows: [{ id: 1, title: "Login test - Safari", appName: "Safari", minimized: false }], streaming: false, recording: false }
@@ -11979,6 +11991,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               return typeof fn === "function" ? await fn(args ?? {}) : null;
             }
           }
+        },
+        // The page reads the chat's buffer, as with a home that cannot push.
+        onChatEvent: (_botId: BotId, _target: BotMachineTarget, _cb: unknown, onState?: (state: "unsupported", reason: "older_home") => void) => {
+          onState?.("unsupported", "older_home");
+          return () => {};
         },
         onEvent: (cb: (event: BotEvent) => void) => {
           listeners.add(cb);
@@ -12779,6 +12796,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         skipped: ["title", "laneName", "statusLine"],
         modelId: null,
       }),
+      listEventWaits: resolved([]),
+      createEventWait: async () => { throw new Error("Connect a runtime to wait for events."); },
+      cancelEventWait: async () => { throw new Error("Connect a runtime to manage waits."); },
       createScheduledWork: async () => {
         throw new Error("Scheduled work is unavailable in the browser preview.");
       },

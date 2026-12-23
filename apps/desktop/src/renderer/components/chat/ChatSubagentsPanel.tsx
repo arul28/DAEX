@@ -64,6 +64,7 @@ import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
 import { selfHealBackgroundSnapshots, paneRowChildSessionId } from "./chatPaneSelfHeal";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
+import { useChatEventWaitRows } from "./useChatEventWaitRows";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatSubagentRows } from "./chatSubagentRoster";
 import { ChatShellsSection, ChatTerminalsReadNotice } from "./ChatShellsSection";
@@ -1756,6 +1757,7 @@ export function ChatSubagentsPanel({
   // The chat's filed subagents (the Work list leaves them out) and the child
   // chats its rows name, from the sessions of the machine it runs on.
   const scope = useChatRuntimeScope();
+  const waitRows = useChatEventWaitRows(scope.machineRests ? null : sessionId, scope.pin);
   // Self-healed first, so every count, cap, grouping and label below reads the
   // truthful status rather than a "running" the event stream never closed.
   const { rows: healedSnapshots, childById, managedChildIds } = useChatSubagentRows(
@@ -2125,7 +2127,7 @@ export function ChatSubagentsPanel({
   const hasScheduled = scheduleItems.length > 0;
   const hasWatches = terminalWatches.length > 0;
   const hasTerminalsReadFailure = Boolean(shellsLoadFailure || terminalWatchesLoadFailure);
-  const hasAnything = Boolean(teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
+  const hasAnything = Boolean(waitRows || teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
     || hasTerminalsReadFailure || hasWatches || hasBackground || hasScheduled;
   const retryTerminalsRead = () => {
     if (shellsLoadFailure) onRetryShells?.();
@@ -2319,6 +2321,7 @@ export function ChatSubagentsPanel({
         />
       ) : null}
 
+      {waitRows}
       {/* ── Schedule (schedule kinds only) ───────────────────────── */}
       {hasScheduled ? (
         <PaneScalableSection

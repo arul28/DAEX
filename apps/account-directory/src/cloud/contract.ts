@@ -2134,6 +2134,10 @@ export type CloudChatRowInput = {
    * Omitted by older computers; null when unsettled.
    */
   settledAt?: string | null;
+  /** Pinned in Work. Older computers leave it out. */
+  pinned?: boolean;
+  /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
+  snoozedUntil?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2297,6 +2301,60 @@ export type CloudChatSettleResponse = {
   settledAt: string | null;
 };
 
+/**
+ * What a client does to a chat, CLI or shell whose computer is not awake. The
+ * saved lists show it at once, and the computer does the same to its own
+ * session at its next wake. A key left out is no change.
+ */
+export type CloudSessionEdit = {
+  title?: string;
+  pinned?: boolean;
+  /** ISO timestamp the snooze ends; null wakes it. */
+  snoozedUntil?: string | null;
+  /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
+  settled?: boolean;
+  /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
+  deleted?: boolean;
+  /**
+   * With `deleted`: the person was told it can't be undone. A delete whose
+   * computer is gone needs it (else 409 `computer_gone`): only the saved copy
+   * is left. With a computer it changes nothing.
+   */
+  permanent?: boolean;
+};
+
+/** `POST /cloud/chats/:machine/edits` request: one edit for up to `CLOUD_SESSION_EDIT_MAX_IDS` sessions. */
+export type CloudSessionEditRequest = { sessionIds: string[]; edit: CloudSessionEdit };
+
+export const CLOUD_SESSION_EDIT_MAX_IDS = 200;
+
+/**
+ * Its answer: the sessions that changed. An undo (`deleted: false`) names only
+ * the deletes it took back; one left out was read by the computer already, so
+ * it comes back from that computer's Recently deleted.
+ */
+export type CloudSessionEditResponse = { ok: true; sessionIds: string[] };
+
+/** One change the computer has yet to make (`GET /cloud/chats/:machine/edits`). */
+export type CloudPendingSessionEdit = {
+  sessionId: string;
+  title?: string;
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  /** A CLI's settle; a chat's travels on its saved row. */
+  settledAt?: string | null;
+  deleted?: true;
+  /** Names this version of the edit in the computer's answer. */
+  updatedAt: number;
+};
+
+/** `GET /cloud/chats/:machine/edits?after=`: at most `CLOUD_PENDING_EDITS_MAX`; `nextCursor` is the next page's `after`, null on the last. */
+export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
+export const CLOUD_PENDING_EDITS_MAX = 500;
+
+/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
+
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
   /** Newest part first. Each `text` is JSON lines of chat events. */
@@ -2313,6 +2371,9 @@ export type CloudChatTranscriptPage = {
  * session and name itself with `instanceId` in the body or `x-ade-instance`):
  *
  *   GET    /cloud/projects/overview?origin=          CloudProjectOverview   (never wakes)
+ *   POST   /cloud/chats/:m/edits                     CloudSessionEditResponse   (never wakes: CloudSessionEditRequest)
+ *   GET    /cloud/chats/:m/edits                     CloudPendingSessionEdits   (from the computer)
+ *   POST   /cloud/chats/:m/edits/applied             { ok: true }   (from the computer: CloudSessionEditsAppliedRequest)
  *   POST   /cloud/chats/:m/:c/messages               CloudChatMessageAddResult   (201 new, 200 the same id again)
  *   GET    /cloud/chats/:m/:c/messages               { messages: CloudChatQueuedMessage[] }
  *   DELETE /cloud/chats/:m/:c/messages/:msg          CloudChatQueuedMessage   (cancel while queued; 409 `message_taken`)
@@ -2791,11 +2852,12 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * (`POST /cloud/instances/:id/booted` `features`). `chat_queue`: it drains
  * the chat message queue. `chat_controls`: it applies a queued message's
  * `settings.controls` before sending it, and never sends one whose required
- * controls it could not apply. A computer that reported no list is an older
+ * controls it could not apply. `session_edits`: it does what a client did to
+ * its chats while it rested. A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -3019,6 +3081,10 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
+  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  settledAt?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -4649,7 +4715,123 @@ export const CLOUD_EDGE_PATHS = {
   internalEventWake: "/cloud/internal/event-wake",
   /** The webhook relay's read of the accounts deleted in the last day (`accountErasure.ts`). */
   internalDeletedAccounts: "/cloud/internal/deleted-accounts",
+  /** `GET` / `POST` / `DELETE`: texting a scout from the phone's Messages app (`CloudScoutTexts`). */
+  scoutTexts: "/cloud/scout-texts",
+  /** `POST`: the scout's home computer picks up the line its texts arrive on (`CloudScoutTextsConnected`). */
+  scoutTextsConnect: "/cloud/scout-texts/connect",
+  /** `POST`: the scout's home computer texts the person (`CloudScoutTextSend`). */
+  scoutTextsSend: "/cloud/scout-texts/send",
+  /** `POST`: Photon's signed events (`photon.ts`). */
+  scoutTextsWebhook: "/cloud/scout-texts/webhook",
 } as const;
+/** `/cloud/scout-texts/files/:id`: a picture or file the person texted. */
+export const cloudScoutTextFilePath = (fileId: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}/files/${encodeURIComponent(fileId)}`;
+
+/* ---- Texting a scout from Messages (`scoutTexts.ts`) ---- */
+
+/** Days with no text before the number is taken back, and the two days a warning email goes out. */
+export const CLOUD_SCOUT_TEXTS_QUIET_DAYS = { firstWarning: 10, lastWarning: 14, release: 15 } as const;
+/** Texts one account may send its scout in a UTC day, and texts its scout may send back. Photon allows 5,000 a day for everyone together. */
+export const CLOUD_SCOUT_TEXTS_PER_DAY = 200;
+/** The longest single text; the scout's home splits a longer answer. */
+export const CLOUD_SCOUT_TEXT_MAX_CHARS = 4_000;
+/** The largest contact photo a client may send (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES = 96 * 1024;
+/** The largest file a scout may text (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** A question's choices to tap: how many, and the longest one. */
+export const CLOUD_SCOUT_TEXT_CHOICES = { min: 2, max: 12, labelChars: 100 } as const;
+
+/**
+ * `GET /cloud/scout-texts`: what this account sees.
+ * - `hidden`: texting isn't offered (switched off, or every spot is taken). Show nothing.
+ * - `off`: not set up.
+ * - `pending`: set up, waiting for the person's first text (`link` opens it).
+ * - `on`: texting `botId` at `number`.
+ */
+export type CloudScoutTexts =
+  | { state: "hidden" }
+  | { state: "off"; problem?: CloudScoutTextsProblem }
+  | {
+    state: "pending";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens Messages with the first text typed (`sms:`): it carries the code that proves the phone is theirs. */
+    link: string;
+    problem?: CloudScoutTextsProblem;
+  }
+  | {
+    state: "on";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens the chat in Messages. */
+    link: string;
+    lastTextAt: number | null;
+    problem?: CloudScoutTextsProblem;
+  };
+
+/**
+ * What last kept texting from working, for the setup screens and the scout's
+ * own check (`daex scouts texting`). Gone once a text gets through.
+ * - `not_imessage`: it came as a green text, whose sender can be faked.
+ * - `wrong_code`: the first text didn't carry the code.
+ * - `wrong_sender`: the first text came from an email address or another number.
+ * - `expired`: nobody sent the first text in time.
+ * - `limit`: the day's texts are used up.
+ */
+export type CloudScoutTextsProblem = { kind: "not_imessage" | "wrong_code" | "wrong_sender" | "expired" | "limit"; at: number };
+
+/** `DELETE /cloud/scout-texts`. `bot`: only while that scout is still the one texted. */
+export const cloudScoutTextsOffPath = (bot?: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}${bot ? `?bot=${encodeURIComponent(bot)}` : ""}`;
+
+/** `POST /cloud/scout-texts`: set up texting, or move it to another scout. */
+export type CloudScoutTextsSetup = {
+  botId: string;
+  /** The scout's name, for its contact. */
+  name: string;
+  /** The person's own mobile number. May be left out when only the scout changes. */
+  phone?: string | null;
+  /** The scout's face, base64 JPEG, for its contact. */
+  photo?: string | null;
+};
+
+/** `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted. */
+export type CloudScoutTextsConnected = { hookId: string | null };
+
+/** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
+export type CloudScoutTextSend =
+  | { botId: string; kind: "typing" }
+  | { botId: string; kind: "text"; text: string; key: string }
+  /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
+  | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
+  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string };
+
+/** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
+export type CloudScoutTextSent = { ok: true; messageId: string | null };
+
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. */
+export type CloudScoutTextEvent =
+  | {
+    v: 1;
+    type: "text";
+    id: string;
+    botId: string;
+    text: string;
+    files: Array<{ id: string }>;
+  }
+  | {
+    v: 1;
+    type: "choice";
+    id: string;
+    botId: string;
+    /** The `choices` message that was answered. */
+    messageId: string;
+    choice: string;
+  };
+
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */
 export const cloudBotCopyPath = (botId: string): string => `/cloud/bots/${encodeURIComponent(botId)}/copy`;
 /** `/cloud/instances/:id/event-wakes`: the topics that wake this computer at rest. */
@@ -4855,9 +5037,9 @@ export const CLOUD_EVENT_WAKE_TOPIC_KINDS = ["linear-org", "linear-account", "ho
 export type CloudEventWakeTopicKind = (typeof CLOUD_EVENT_WAKE_TOPIC_KINDS)[number];
 /**
  * Event filter checks the server runs for one account in a day
- * (`routineEventFiltersMatch` per listening computer per delivery). Past it,
- * that account's listeners wake on every event of their topics, as with no
- * filter: the bound caps the server's work, never a routine.
+ * (`routineEventFiltersMatch` per listening computer per delivery of an event
+ * type one of its filters names). Past it, that account's listeners with
+ * filters stay asleep until the next UTC day.
  */
 export const CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY = 20_000;
 /** One event wake per computer in this long, however many deliveries arrive. */
@@ -4876,8 +5058,14 @@ export const CLOUD_EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
  * its facts. A topic with no entry (or a server that predates filters) wakes
  * on every event, as before; an entry the server cannot read counts as none.
  */
-export type CloudEventWakesRequest = { topics: string[]; filters?: Record<string, RoutineEventFilter[]> };
-export type CloudEventWakesResult = { topics: string[] };
+export type CloudEventWakesRequest = {
+  topics: string[];
+  filters?: Record<string, RoutineEventFilter[]>;
+  /** Separate, independently bounded filters. Older servers see only the saved rules, never a broadened wait. */
+  waitFilters?: Record<string, RoutineEventFilter[]>;
+};
+/** Topics actually installed, with explicit support for wait restrictions and expiry. */
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is

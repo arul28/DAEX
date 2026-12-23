@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
 import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
@@ -30,7 +31,7 @@ import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
 import type { CloudLaneLaunchAttachmentSource } from "../shared/cloudLaneLaunch";
-import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
+import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
   LaneShareGuestBridge,
@@ -2072,9 +2073,9 @@ declare global {
          * One scout's chat events pushed from its home (`target`), each a
          * `BotChatPushPayload`. `onState` is `live`, `ended` (the connection
          * dropped), or `unsupported` with why (`older_home`: keep the buffer
-         * read). Absent on the hosted web client.
+         * read).
          */
-        onChatEvent?: (
+        onChatEvent: (
           botId: BotId,
           target: BotMachineTarget,
           cb: (payload: BotChatPushPayload) => void,
@@ -3450,6 +3451,9 @@ declare global {
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatRegenerateSessionMetadataResult>;
+        createEventWait: (args: CreateEventWaitArgs, pin: OpenProjectBinding) => Promise<CreatedEventWait>;
+        listEventWaits: (args: ListEventWaitsArgs | undefined, pin: OpenProjectBinding) => Promise<ChatEventWait[]>;
+        cancelEventWait: (args: CancelEventWaitArgs, pin: OpenProjectBinding) => Promise<ChatEventWait>;
         createScheduledWork: (
           args: AgentChatCreateScheduledWorkArgs,
           pin: OpenProjectBinding,
@@ -5805,6 +5809,8 @@ declare global {
           delete: (args: CloudSavedChatDeleteArgs) => Promise<void>;
           deleteLane: (args: CloudSavedLaneDeleteArgs) => Promise<void>;
           settle?: (args: CloudSavedChatsSettleArgs) => Promise<CloudSavedChatsSettleResult>;
+          /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake. */
+          edit?: (args: CloudSavedSessionsEditArgs) => Promise<CloudSessionEditResponse>;
           /**
            * One proof picture a saved chat cited (a still for a video), from
            * the account with no wake. By the chat's own saved copy, never the
@@ -6423,11 +6429,13 @@ declare global {
         /**
          * A browser tab's newest frame on the pinned machine; renews a short
          * watch there. `viewport`: lay the page out at the viewer's size while
-         * it watches (an older machine ignores it).
+         * it watches (an older machine ignores it). `laneId`: whose tab it is
+         * (a scout's id for a scout's), which a scout's home needs over sync.
          */
         readBrowserTabFrame: (
           args: {
             tabId: string;
+            laneId?: string | null;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
@@ -6451,7 +6459,7 @@ declare global {
         ) => Promise<SurfaceControlGrant>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
-          args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+          args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
           pin?: OpenProjectBinding | null,
         ) => Promise<{ ok: boolean }>;
         /** Dev servers on the lane's machine, for the Browser on any machine. */

@@ -103,6 +103,7 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createConflictService } from "../conflicts/conflictService";
 import { watchTree, type TreeWatcher } from "../shared/treeWatcher";
 import type { createTestService } from "../tests/testService";
+import { createChatEventWaitRegistry } from "../chat/chatEventWaitRegistry";
 import type { createAgentChatService } from "../chat/agentChatService";
 import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
@@ -126,6 +127,7 @@ import { PENDING_INPUT_SEND_BLOCKED_MESSAGE } from "../../../shared/pendingInput
 import { isChatMoveInFlightError, isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
+import { cloudLaneOfMainCheckout } from "../adeCloud/cloudComputerRules";
 import { BRAND } from "../../../shared/brand";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
@@ -2493,6 +2495,31 @@ export function createAutomationService({
     };
   };
 
+  // A relay delivery or a registration change can affect many waits at once.
+  const changedWaitChats = new Set<string>();
+  const eventWaits = createChatEventWaitRegistry({
+    db, projectId, logger,
+    changed: (sessionId) => {
+      const queue = changedWaitChats.size === 0;
+      changedWaitChats.add(sessionId);
+      if (!queue) return;
+      queueMicrotask(() => {
+        const sessions = [...changedWaitChats];
+        changedWaitChats.clear();
+        emit({ type: "event-waits-updated" });
+        for (const id of sessions) agentChatServiceRef?.notifyEventWaitChange?.(id);
+      });
+    },
+    recoverPr: (repo, number) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.readEventWaitPr(repo, number);
+    },
+    deliver: (wait, recovering) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.deliverEventWait(wait, recovering);
+    },
+  });
+
   const getIngressSetupError = (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">): string | null => {
     const delivery = computeDeliveryStatuses();
     for (const trigger of ruleTriggers(rule)) {
@@ -2524,7 +2551,7 @@ export function createAutomationService({
       const hookId = trigger.webhook?.hookId?.trim();
       if (hookId) {
         const known = db.get<{ hook_id: string }>(
-          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? limit 1",
+          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? and token <> '' limit 1",
           [projectId, hookId],
         );
         if (!known) gaps.push("Its webhook URL was made on another computer. Make a new URL here and give it to the service that calls it.");
@@ -4395,7 +4422,7 @@ export function createAutomationService({
       if (!agentChatServiceRef) {
         return { status: "failed", output: "Agent chat service is unavailable." };
       }
-      const laneId = await resolveExecutionLaneId(rule, trigger, action, runId);
+      const laneId = laneForAutomationChat(await resolveExecutionLaneId(rule, trigger, action, runId));
       if (!laneId) {
         return { status: "failed", output: "No lane is available for this automation run." };
       }
@@ -4853,6 +4880,14 @@ export function createAutomationService({
   };
 
   /**
+   * The lane an automation's chat runs in. A DAEX Cloud computer's chats go in
+   * the lane it holds, also when the rule or its trigger names the main
+   * checkout: nobody is there to read the refusal a person or an agent gets.
+   */
+  const laneForAutomationChat = (laneId: string | null): string | null =>
+    cloudLaneOfMainCheckout(laneService, laneId)?.id ?? laneId;
+
+  /**
    * Resolve which lane an automation should run in. When the rule opts into
    * `execution.laneMode === "create"`, allocate a fresh lane via
    * {@link createLaneForRun} and (if a runId is provided) record a synthetic
@@ -5116,8 +5151,8 @@ export function createAutomationService({
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
       laneId = boundChatId || cloudTarget
         ? null
-        : (await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
-          ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id);
+        : laneForAutomationChat((await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
+          ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: message });
@@ -6573,6 +6608,7 @@ export function createAutomationService({
   let laneCreatedPausedUntil = 0;
 
   return {
+    eventWaits,
     syncFromConfig,
 
     bindRuntime(args: {
@@ -6672,7 +6708,7 @@ export function createAutomationService({
     },
 
     hasEnabledLinearRules(): boolean {
-      return enabledTriggerFamilies().linear;
+      return enabledTriggerFamilies().linear || eventWaits.has("linear");
     },
 
     hasEnabledCursorCloudRules(): boolean {
@@ -7477,6 +7513,11 @@ export function createAutomationService({
      */
     rearmSchedulesAfterFreeze(): void {
       try {
+        eventWaits.rearmAfterFreeze();
+      } catch (error) {
+        logger.warn("automations.event_wait.rearm_failed", { error: String(error) });
+      }
+      try {
         // Read first: a config that can't be read now leaves the running tasks armed.
         const rules = listRunnableRules();
         stopScheduleTasks();
@@ -7490,6 +7531,7 @@ export function createAutomationService({
 
     dispose() {
       disposed = true;
+      eventWaits.dispose();
       if (startupRetentionPruneTimer) {
         clearTimeout(startupRetentionPruneTimer);
         startupRetentionPruneTimer = null;

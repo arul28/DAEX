@@ -94,12 +94,6 @@ export type CloudUpdateTargets = {
   macStableVersion?: string | null;
   /** Optional DB_COMPAT_LEVEL supported by Stable Cloud Macs (`mac_db_compat_stable`, separate from Linux templates). */
   macStableDbCompat?: number | null;
-  /**
-   * Oldest Linux `ade@N` a warm repo snapshot may be built on (`snapshot_min_template_build`).
-   * Raise it on a breaking VM/entrypoint change to retire older snapshots without a deploy;
-   * never weakens `LAUNCH_BOOT_MIN_BUILD` (`isSnapshotBaseCompatible`).
-   */
-  snapshotMinBuild?: number | null;
 };
 
 const TARGET_KEYS = [
@@ -114,7 +108,6 @@ const TARGET_KEYS = [
   "template_db_compat_beta",
   "mac_min_version_stable",
   "mac_db_compat_stable",
-  "snapshot_min_template_build",
 ];
 
 function parsePositiveIntSetting(raw: string | null | undefined): number | null {
@@ -141,7 +134,6 @@ export async function readUpdateTargets(env: Pick<CloudEnv, "DB">): Promise<Clou
     betaDbCompat: parsePositiveIntSetting(value.get("template_db_compat_beta")),
     macStableVersion: value.get("mac_min_version_stable") ?? null,
     macStableDbCompat: parsePositiveIntSetting(value.get("mac_db_compat_stable")),
-    snapshotMinBuild: parsePositiveIntSetting(value.get("snapshot_min_template_build")),
   };
 }
 
@@ -372,15 +364,14 @@ export function parseAdeTemplateBuild(template: string | null | undefined): numb
   return match ? Number(match[1]) : null;
 }
 
-/** Oldest `ade@N` a warm repo snapshot may be built on: `snapshot_min_template_build`, never below `LAUNCH_BOOT_MIN_BUILD`. */
-export function snapshotBaseFloor(minBuild: number | null): number {
-  return Math.max(LAUNCH_BOOT_MIN_BUILD, minBuild ?? LAUNCH_BOOT_MIN_BUILD);
-}
-
-/** Whether an `ade@N` base is under the snapshot floor (a snapshot on it would never be used). */
-export function snapshotBaseBelowFloor(base: string, minBuild: number | null): boolean {
+/**
+ * Whether a warm repo snapshot made on `base` holds the DAEX a new computer of the channel gets now
+ * (`channelTemplate`). A snapshot carries the DAEX of the image it was made on, so only the channel's
+ * current image counts: not an older one, and not a newer one the channel was moved back from.
+ */
+export function isSnapshotBaseCurrent(base: string | null | undefined, channelImage: string | null | undefined): boolean {
   const build = parseAdeTemplateBuild(base);
-  return build != null && build < snapshotBaseFloor(minBuild);
+  return build != null && build === parseAdeTemplateBuild(channelImage);
 }
 
 function templateBuild(template: string | null): number | null {

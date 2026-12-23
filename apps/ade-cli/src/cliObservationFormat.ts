@@ -463,7 +463,9 @@ export function formatBrowserAction(value: unknown): string {
     : signin.created === true
       ? `signed up: a new password for ${signinSite}${asString(signin.username) ? ` (${asString(signin.username)})` : ""} is saved in Passwords and typed into the form (filled: ${signinFilled.join(", ") || "nothing"}). Submit the form; \`daex browser signin\` uses it from now on.`
       : signin.signInYourself === true
-        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`daex browser handoff --tab <id> --reason "sign in to ${signinSite}"\` to wait for them.`
+        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`${asString(result.userBrowserTarget)
+          ? "daex screen handoff"
+          : "daex browser handoff --tab <id>"} --reason "sign in to ${signinSite}"\` to wait for them.`
         : `signed in: ${signinSite} as ${asString(signin.username) ?? "(saved login)"} (filled: ${signinFilled.join(", ") || "nothing"})`;
   return [
     ...(signinLine ? [signinLine] : []),

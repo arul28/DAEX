@@ -369,7 +369,9 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
         // instance instead of a tab in the first one.
         let dir = profiles.join(program.file_name().unwrap().to_string_lossy().to_string());
         create_private_dir(&dir);
-        clear_stale_chromium_lock(&dir);
+        if clear_stale_chromium_lock(&dir) {
+            stop_chromium_password_prompts(&dir);
+        }
         prefix.extend([
             format!("--user-data-dir={}", dir.display()),
             "--no-first-run".into(),
@@ -411,9 +413,10 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
 /// killed, the machine rebooted, or a VM came back under a new hostname, as
 /// cloud boxes do on resume) makes the next launch exit 21 with "profile in
 /// use" and no window. Remove it when no live process on this host holds it.
-fn clear_stale_chromium_lock(profile: &Path) {
+/// True when no Chrome uses the profile now.
+fn clear_stale_chromium_lock(profile: &Path) -> bool {
     let lock = profile.join("SingletonLock");
-    let Ok(target) = std::fs::read_link(&lock) else { return };
+    let Ok(target) = std::fs::read_link(&lock) else { return true };
     let target = target.to_string_lossy().to_string();
     let (host, pid) = match target.rsplit_once('-') {
         Some((host, pid)) => (host.to_string(), pid.parse::<i32>().ok()),
@@ -423,9 +426,44 @@ fn clear_stale_chromium_lock(profile: &Path) {
     let alive = host == this_host
         && pid.map(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0).unwrap_or(false);
     if alive {
-        return;
+        return false;
     }
     for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
         let _ = std::fs::remove_file(profile.join(name));
+    }
+    true
+}
+
+/// DAEX keeps the saved logins and fills them. Chromium's own "Save password?"
+/// and "Change your password" bubbles would cover the page the agent works on,
+/// and would keep a second copy of the password in this profile. No switch
+/// turns them off without marking the browser as automated, so its settings do.
+/// Call it only while no Chromium uses the profile: a running one writes over it.
+fn stop_chromium_password_prompts(profile: &Path) {
+    use serde_json::{Map, Value};
+    let dir = profile.join("Default");
+    let file = dir.join("Preferences");
+    let mut prefs: Map<String, Value> = match std::fs::read(&file) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(prefs) => prefs,
+            Err(_) => return,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(_) => return,
+    };
+    let before = prefs.clone();
+    prefs.insert("credentials_enable_service".into(), false.into());
+    if let Some(section) = prefs.entry("profile").or_insert_with(|| Map::new().into()).as_object_mut() {
+        section.insert("password_manager_enabled".into(), false.into());
+        section.insert("password_manager_leak_detection".into(), false.into());
+    }
+    if prefs == before {
+        return;
+    }
+    create_private_dir(&dir);
+    let next = dir.join("Preferences.daex");
+    let written = serde_json::to_vec(&prefs).map_err(std::io::Error::from).and_then(|bytes| std::fs::write(&next, bytes));
+    if written.and_then(|_| std::fs::rename(&next, &file)).is_err() {
+        let _ = std::fs::remove_file(&next);
     }
 }

@@ -44,6 +44,7 @@ import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
 import { routeCloudLimits } from "./limits";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
+import { routeSessionEdits } from "./sessionEdits";
 import { routeSessionCopies } from "./sessionCopies";
 import { routeGitSummaries } from "./gitSummaries";
 import { routeMentionSnapshots } from "./mentionSnapshots";
@@ -66,6 +67,7 @@ import {
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
+import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
@@ -3239,6 +3241,8 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isPhoneViewerRequest(path, request.method)) return handlePhoneViewer();
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
+  // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
+  if (isScoutTextsWebhookRequest(path, request.method)) return handleScoutTextsWebhook(request, env, Date.now(), waitUntil);
   // The new computer's join has no account token yet: its one-time code is the proof.
   if (isLaunchJoinRequest(path, request.method)) {
     return providerCall(() => handleLaunchJoin(request, env, path, { provider: providerFor(env), now: Date.now() }));
@@ -3257,7 +3261,10 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isDeletedAccountsListRequest(path)) return handleDeletedAccountsList(request, env);
   // The webhook relay's event wake: its shared secret is the proof, no account token.
   if (isInternalEventWakeRequest(path)) {
-    return providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now()));
+    const answered = providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now(), waitUntil));
+    // The relay hangs up after 10 s and a computer can take longer to start: held, so a wake it began still finishes.
+    waitUntil?.(answered.catch(() => undefined));
+    return answered;
   }
   const caller = await authenticate(request, env);
   if (!caller.ok) {
@@ -3522,6 +3529,14 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Saved chats need no provider: they stay readable when the computer can't be.
   if (path === CLOUD_PATHS.chats || path.startsWith(`${CLOUD_PATHS.chats}/`)) {
+    const edited = await routeSessionEdits(request, path, env, caller.userId, now, waitUntil, async (computer) => {
+      // Only a computer that is on: an edit never wakes one.
+      if (!provider || computer.status !== "running" || computer.idle_claimed_at != null) return;
+      // The provider's word: a command wakes a computer that fell asleep since the row was written.
+      if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
+      await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+    });
+    if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil);
   }
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
@@ -3554,6 +3569,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     }
     return routeBotShelf(request, url, env, userId);
   }
+  // Texting a scout from Messages: rows, Photon and the two relays, no computer.
+  if (isScoutTextsRequest(path)) return routeScoutTexts(request, path, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.linearQuery) return routeLinearQuery(request, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.jiraSearch) return routeJiraSearch(request, env, caller.userId, now);
   if (path === CLOUD_EDGE_PATHS.jiraIssue) return routeJiraIssue(request, env, caller.userId, now);

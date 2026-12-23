@@ -48,6 +48,8 @@ import { Z_LAYERS } from "../ui/zLayers";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useTicker } from "../../lib/ticker";
+import { handBackChatTool, takeOverChatTool } from "../../lib/toolHoldActions";
+import { useToolHoldTakenHere, useToolHoldWaiting } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
 import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { useChatRuntimeScopeForPin } from "./ChatRuntimeScope";
@@ -140,10 +142,8 @@ export type ChatMacDesktopPanelProps = {
    */
   hostPlatform?: NodeJS.Platform | null;
   /**
-   * Who owns the screen, for the pane's words and its Start. Default `lane`:
-   * the person's Start makes the lane's screen. `bot` is a scout's own screen
-   * (`laneId` is its id): only the scout starts it, from its chat, so the off
-   * screen offers no Start and the words say scout.
+   * Who owns the screen, for the pane's words. Default `lane`. `bot` is a
+   * scout's own screen (`laneId` is its id), and the words say scout.
    */
   owner?: "lane" | "bot";
   /**
@@ -683,6 +683,52 @@ export function useMacDesktopPanelController({
   }, [acquireLease, setStatusError]);
 
   /**
+   * One press is enough: a take-over of the chat's screen from this window
+   * (the row above the pane, or the chat's card) drives the picture too, once,
+   * and its hand back ends that.
+   */
+  const heldFromHere = useToolHoldTakenHere(sessionId, laneId, "screen");
+  const heldId = heldFromHere?.hold.holdId ?? null;
+  const drivenHoldRef = useRef<string | null>(null);
+  const canDrive = Boolean(display) && live.status === "playing" && !takeoverBlocked && !cloudMacScreen.active;
+  useEffect(() => {
+    if (!heldId) {
+      if (drivenHoldRef.current && iHaveControl) void returnControl();
+      drivenHoldRef.current = null;
+      return;
+    }
+    if (drivenHoldRef.current === heldId || !canDrive) return;
+    drivenHoldRef.current = heldId;
+    if (!iHaveControl) void takeControl();
+  }, [canDrive, heldId, iHaveControl, returnControl, takeControl]);
+  /** The other half of "Return to agent": the screen, when this window took it. */
+  const handBackScreen = useCallback(() => {
+    if (!heldFromHere) return;
+    const { hold, pin } = heldFromHere;
+    void handBackChatTool({ chatSessionId: hold.chatSessionId, kind: "screen", pin, holdId: hold.holdId });
+  }, [heldFromHere]);
+  const returnToAgent = useCallback(() => {
+    void returnControl();
+    handBackScreen();
+  }, [handBackScreen, returnControl]);
+  /**
+   * The picture's own Take over. When the agent waits for a person on this
+   * screen, it answers that too: driving without it left the agent waiting
+   * after "Return to agent". False when the brain refused (a toast says why).
+   */
+  const waitingHere = useToolHoldWaiting(sessionId, laneId, "screen");
+  const takeWaitingScreen = useCallback(async (): Promise<boolean> => {
+    if (!waitingHere) return true;
+    const { hold, pin } = waitingHere;
+    return await takeOverChatTool({ chatSessionId: hold.chatSessionId, kind: "screen", laneId, pin }) != null;
+  }, [laneId, waitingHere]);
+  const takeOverPicture = useCallback(() => {
+    // The hold drives the picture as soon as it is this window's.
+    if (waitingHere) void takeWaitingScreen();
+    else void takeControl();
+  }, [takeControl, takeWaitingScreen, waitingHere]);
+
+  /**
    * NoMac's viewer: Take over holds the lane's lease first, so the agent waits
    * while the person drives, and only then asks for a controlling link. A
    * lease that is refused leaves the view watch only, with the reason; a
@@ -738,8 +784,11 @@ export function useMacDesktopPanelController({
   const cloudMacEmbed: CloudMacEmbed = {
     ...cloudMacScreen,
     switching: cloudMacScreen.switching || (embedLeasePending && cloudMacScreen.phase === "ready"),
-    takeOver: embedTakeOver,
-    watchOnly: embedWatchOnly,
+    takeOver: () => { void takeWaitingScreen().then((taken) => { if (taken) embedTakeOver(); }); },
+    watchOnly: () => {
+      embedWatchOnly();
+      handBackScreen();
+    },
   };
   // Control the viewer ended on its own (a controlling link that couldn't be
   // had, a link gone) gives the lease back too.
@@ -1086,6 +1135,7 @@ export function useMacDesktopPanelController({
       endEmbedControl({ returnLease: !iHaveControl });
       cloudMacScreen.watchOnly();
     }
+    if (iHaveControl || embedControl) handBackScreen();
     if (expanded) setExpanded(false);
     return true;
   };
@@ -1259,7 +1309,7 @@ export function useMacDesktopPanelController({
     restartingCapture, restartCapture, canRecheckPermissions, hostScreenIsLocal, webClient,
     connectSlow, setConnectSlow, videoDetailsOpen, setVideoDetailsOpen, laneHostIsLocal, laneNames, live, connecting,
     cloudMacEmbed,
-    cursorPoint, contentBox, lastFrame, handoverFrame, returnControl, takeControl, realInput, recording,
+    cursorPoint, contentBox, lastFrame, handoverFrame, returnToAgent, takeOverPicture, realInput, recording,
     toggleRecording, saveScreenshot, openReceipt, nowTick, recordingRunning, present, refreshClaimable, claimWindow,
     releaseWindow, releaseWindowById, openApp, closeWindowById, selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, SETTINGS_PANE,
   };

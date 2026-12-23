@@ -97,6 +97,16 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatStopModes.ts`, `shared/steerOrder.ts` | Stop modes; queue reordering. |
 | `shared/chatErrorPresentation.ts`, `shared/providerAccountRefusal.ts` | Failed-turn copy; provider account refusal verdict. |
 
+## Wait for an event
+
+A one-time GitHub, Linear or private callback wait resumes its own chat or
+tracked CLI through normal turn delivery. It appears under Active waits in
+[Automations](../automations/README.md#chat-event-waits). Use scheduled work
+for time, continuous PR Watch for ongoing changes, and `waitForEvent` for
+a single condition. Scout groups outcomes by turn. An intervening message
+stays in place, cancelled job names expand together, and a recovered tool
+failure remains inspectable in the work log.
+
 ## Gotchas / fragile areas
 
 **Scope and machines**

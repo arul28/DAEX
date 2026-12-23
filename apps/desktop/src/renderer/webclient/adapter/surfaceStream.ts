@@ -5,22 +5,26 @@ import type {
   SurfaceStreamTicket,
 } from "../../../shared/types/surfaceStream";
 import { resolveAppleStreamUrl, withStreamTicketToken } from "./streamTicket";
-import type { AdapterInfra, AdeNamespace } from "./types";
+import type { CommandCaller } from "./infra/commandCaller";
+import type { AdeNamespace } from "./types";
 
 /**
  * Live video of the lane's app and of browser tabs for the hosted web client:
  * the same viewers as the desktop, over the sync commands the phone uses. The
- * ticket's path becomes a `ws(s)://` address on this tab's own connection.
+ * ticket's path becomes a `ws(s)://` address on this tab's own connection. A
+ * scout's tab goes through its home (`scoutAwareToolCommands`), by the `laneId`.
  *
  * A host without the commands rejects, and the viewer shows the
  * picture-by-picture view it always had.
  */
 export function createSurfaceStreamMembers(
-  commands: AdapterInfra["commands"],
+  commands: Pick<CommandCaller, "call">,
   getEndpoint: () => string | null,
 ): Required<Pick<AdeNamespace<"workTools">, "surfaceStreamTicket" | "surfaceControlGrant">> {
-  const target = (args: SurfaceStreamTarget): Record<string, string> =>
-    args.surface === "browser" ? { tabId: args.tabId } : { laneId: args.laneId };
+  const target = (args: SurfaceStreamTarget): Record<string, string> => ({
+    ...(args.surface === "browser" ? { tabId: args.tabId } : {}),
+    ...(args.laneId ? { laneId: args.laneId } : {}),
+  });
   return {
     surfaceStreamTicket: async (args: SurfaceStreamTarget) => {
       const ticket = await commands.call<SurfaceStreamTicket>(

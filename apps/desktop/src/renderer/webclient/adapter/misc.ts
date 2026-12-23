@@ -74,6 +74,7 @@ import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
 import { createGithubNamespace, githubDisconnectedStatus } from "./githubStub";
 import { createProviderAccountsNamespace } from "./providerAccounts";
+import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
 import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
@@ -1122,7 +1123,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     zoom: zoom as AdeNamespace<"zoom">,
     layout: localNamespaces.layout as AdeNamespace<"layout">,
     tilingTree: localNamespaces.tilingTree as AdeNamespace<"tilingTree">,
-    workTools: createWorkToolsNamespace(call, infra),
+    workTools: createWorkToolsNamespace(infra),
     rebase: rebase as AdeNamespace<"rebase">,
     history: history as AdeNamespace<"history">,
     cto: createCtoNamespace(call, infra, commands),
@@ -1193,8 +1194,11 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
  * privilege of the surface that actually has one open, and a web tab echoing
  * its own picker would overwrite the desktop's truth on every phone.
  */
-function createWorkToolsNamespace(call: MiscCall, infra: AdapterInfra): AdeNamespace<"workTools"> {
+function createWorkToolsNamespace(infra: AdapterInfra): AdeNamespace<"workTools"> {
   const { client, commands, state } = infra;
+  // The same calls for a lane's tools and, through its home's bots scope, a scout's.
+  const tools = scoutAwareToolCommands(infra);
+  const call = <T>(action: string, args: unknown, fallback: T): Promise<T> => tools.call<T>(action, asRecord(args), { fallback });
   const listeners = new Map<(request: WorkToolShowRequest) => void, string>();
   let live: { projectId: string; subscriptionId: string; off: () => void } | null = null;
 
@@ -1258,7 +1262,7 @@ function createWorkToolsNamespace(call: MiscCall, infra: AdapterInfra): AdeNames
     // still reads frames; its input and layout size are refused there.
     readBrowserTabFrame: (args: unknown) => call("workTools.readBrowserTabFrame", args, null),
     sendBrowserTabInput: (args: unknown) => call("workTools.sendBrowserTabInput", args, { ok: false }),
-    ...createSurfaceStreamMembers(commands, appleEndpointReader(client)),
+    ...createSurfaceStreamMembers(tools, appleEndpointReader(client)),
     noteWatching: async (_pin: unknown, tool?: string) => { await call("workTools.noteWatching", { tool }, null); },
     // Take over and hand back, through the same commands the phone uses. The
     // web client hears a hold change through the chat's hand-off card, so it

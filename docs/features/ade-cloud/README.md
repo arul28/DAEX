@@ -62,8 +62,8 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   use, agent limits.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
-  `cloudLaunchFileCopies.ts`, `registerCloudLaneLaunchIpc.ts` - a new lane on its
-  own computer.
+  `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
+  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
@@ -95,7 +95,7 @@ Brain (`apps/ade-cli/src/services/`):
 - `cloudChats/` - `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
   (details in [remote runtime > On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
-- `account/cloudBootLaunch.ts`, `cloudLaunchSignInWait.ts`,
+- `account/cloudBootLaunch.ts`, `cloudBootJoin.ts`, `cloudLaunchSignInWait.ts`,
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`.
 - `github/cloudGitIdentity.ts`, `github/cliGitTokenClient.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
@@ -210,8 +210,13 @@ swap (zram) stay there: `/proc/self/pagemap` is read first (`swappedMb`,
 `pagemap`, `pagemapMisses` in the log). With it
 the stand-in was fast from 70 s on and half its clicks waited under 24 s
 (53 s without); three readers finished no sooner than one. Code is left out
-(it grew the RSS by 64 MB), and a page never written reads as the shared zero
-page, so the brain's memory does not grow.
+(it grew the RSS by 64 MB). On Linux a page never written reads as the shared
+zero page, so the brain's memory does not grow. gVisor (a Small computer) has no
+such page and no pagemap: a read gives the page real memory, and V8's reserved
+code space alone is 512 MB for each isolate. There only a mapping at least half
+in memory is read (`Rss` in `/proc/self/smaps`, `skippedMb` in the log). Reading
+all of it took 1.6 GB of a 4 GB computer after each wake, and the memory guard
+then killed the agents.
 
 ### The DAEX Cloud Mac (behind a switch)
 
@@ -495,6 +500,25 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   settle with its next saved row, so the choice is not lost or overwritten. A
   saved copy older than the settle column is treated as untouched on that first
   boot, so a local choice made before the update is never cleared.
+- **Delete, rename, pin and snooze with no computer** (`sessionEdits.ts`,
+  `POST /cloud/chats/:machine/edits`; CLI and shell copies settle here too).
+  The account keeps what was asked (`cloud_session_edits`, migration `0142`)
+  and shows it in every list at once, with no wake. The brain reads its waiting
+  edits at boot and at wake, before queued messages and timers, does each to its
+  own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
+  `/edits/applied`; an edit made meanwhile stays for the next read. A delete
+  there is a normal delete: the chat and its subagents go to that computer's
+  Recently deleted for 30 days. An undo works until the computer has read the
+  delete (`taken_at`). Until the computer answers, the edit has the last word over the
+  rows that computer saves. A computer on a DAEX without `session_edits`
+  (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
+  once the chat is used there again. With the computer deleted, the saved copy itself
+  is changed, or deleted for good: the client asks first and sends `permanent`,
+  and a delete without it gets `409 computer_gone`. `cron.ts` finishes edits
+  whose computer is gone for a day. A chat that moves to a new computer takes
+  its waiting edits along (`movePendingEditsStatement`). Fix this server forward
+  rather than rolling it back past `0142`: an older one lists the chats that are
+  waiting to be deleted again.
 
 ### Send to an asleep or deleted computer (the message queue)
 
@@ -2231,15 +2255,18 @@ started). A brain that started before the computer woke kept its memory
 (**resumed**); one that started after booted **cold** (5 s clock slack). It
 exits 0 and is allowed on read-only DAEX MCP connections. `daex doctor
 --machine <name>` is the same read for any machine, cloud or paired (no
-provider part for a paired one), and exits 1 when the brain doesn't answer.
+provider part for a paired one), and exits 1 when the computer is not ready for work.
 `machine.bootIdentity` carries no path or project, so the agent allowlists
 (`agentRemoteRpc.ts`, `agentMachineBridge.ts`) pass it.
 
 `daex cloud wake <machine> --wait [--timeout 5m]` asks for the wake (which may
-wait for the person's card), then reads every 3 s until the brain answers;
-the timeout (default 5 min, at most 30) starts after the wake. It prints short
+wait for the person's card), then checks every 3 s until the computer is running and the
+brain accepts work. The identity read includes the same sleep or deletion
+refusal that protects new work. It cannot lift that freeze. Older brains
+without this field can only report that they answer. The
+timeout (default 5 min, at most 30) starts after the wake. It prints short
 phase lines on stderr, reports the brain before and after, maps a refused wake
-into the report, and exits 1 when the brain doesn't answer in time. Without
+into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
 
 ### A new lane
@@ -2356,9 +2383,18 @@ and cloud automations send it with no computer. Routes:
   access (`git_credential_missing`, `github_app_not_installed`).
 - **Join**: the computer's env carries `ADE_LAUNCH_ID` and a one-time
   `ADE_LAUNCH_JOIN` code (HMAC under `CLOUD_LAUNCH_JOIN_KEY`, valid 30 minutes);
-  `cloudBootLaunch.ts` calls `POST /cloud/launches/:id/join` and completes the
-  returned Clerk ticket with no browser (`approveSignInLinkDirectly`), headless
-  Chromium as fallback, else `needs_approval` with one Approve tap. The join
+  `cloudBootLaunch.ts` / `cloudBootJoin.ts` call `POST /cloud/launches/:id/join`
+  and complete the returned Clerk ticket with no browser
+  (`approveSignInLinkDirectly`, retrying transient 5xx/429/408/network errors on
+  each step), headless Chromium as fallback, and automatic rejoin retries on
+  transient failure (collecting a late-approved session on `409 join_used`)
+  before ever reporting `needs_approval`. When `needs_approval` does occur on a
+  desktop launch, `cloudLaneComputerStages.ts` / `cloudLaunchDesktopApproval.ts`
+  approve the code silently through `/device/approve` and the hidden ticket
+  window (`openCloudApprovalWindow`), bound to the launch's owning account and
+  probing `GET /device/approve` before retrying ambiguous transport failures,
+  falling back to an inline confirmation banner only when the ticket path is
+  unavailable. The join
   first notes the address it came from, so Clerk's new-device email is not sent
   for the computer's own sign-in (`apps/account-directory/src/newDeviceEmail.ts`:
   the account server sends that email itself).
@@ -2792,6 +2828,14 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
+- **The right-click menu at rest** (desktop, web and the phone's long-press)
+  is the full menu, headed by what the computer is doing. Settle, Delete lane,
+  Copy and Open in web happen at once; Delete, Rename, Pin and Snooze go through
+  the account's session edits; Restart and Hand off wake the computer first.
+  Desktop: `useCloudLaneMenu.ts`, `sessionLifecycleActions.ts`,
+  `state/cloudSavedSessionEdits.ts`. Phone: `editSavedCloudSession` and
+  `cloudSessionRest` in `SyncService+Cloud.swift`. A chat deleted at rest stays
+  hidden for the first minute its computer is back, while it does the delete.
 - **Deleting a resting cloud lane** checks the account's resting backups first
   without waking. If a resting Linux computer has no saved backup record,
   `cloudLaneLife.workState` returns `canWakeToCheck: true` instead of
@@ -3082,18 +3126,17 @@ migration `0106_cloud_repo_snapshots.sql`):
   (Agent 37 "busy changing state", unreachable, timeout, 5xx) keeps the scrubbed
   fork and retries on the next job tick (about once a minute) for up to 3 minutes;
   each retry first reads the template and adopts a revision newer than the one there
-  before this build's first call, so a build never publishes twice. A build whose base
-  is under the compatibility floor (next bullet) is not queued, and a queued one
-  stops before publishing if the floor rises.
+  before this build's first call, so a build never publishes twice. A build is
+  queued only from a computer on its channel's current image, and one that a release
+  overtakes stops before publishing (`base_outdated`); the older ready revision stays.
 - **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
-  compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
-  `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
-  `max(requestedDiskGb, snapshot.disk_gb)`). A snapshot's base `ade@N` must be at
-  least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` - operators raise
-  the `cloud_settings` key `snapshot_min_template_build` on a breaking VM/entrypoint
-  change to retire older snapshots without a Worker deploy - and within the
-  channel's freshness ceiling of the active template (30 builds on Stable, 50 on
-  Beta, which ships many builds a day). Snapshot-born computers store
+  `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`, and
+  `disk_gb <= maxDiskGb` (bumping disk transparently to
+  `max(requestedDiskGb, snapshot.disk_gb)`). One rule decides if it is used: its base
+  `ade@N` is the image the channel is on now (`isSnapshotBaseCurrent`). So a Beta
+  computer always starts on the newest Beta and a Stable one on the newest Stable.
+  After a release the first lane starts cold on the new image, and the snapshot is
+  made again from that computer once the lane is up. Snapshot-born computers store
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.

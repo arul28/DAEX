@@ -10660,6 +10660,9 @@ export function registerIpc({
     },
   );
 
+  handle(IPC.agentChatCreateEventWait, (_event, arg) => ensureAgentChatContext().agentChatService.createEventWait(arg));
+  handle(IPC.agentChatListEventWaits, (_event, arg) => ensureAgentChatContext().agentChatService.listEventWaits(arg));
+  handle(IPC.agentChatCancelEventWait, (_event, arg) => ensureAgentChatContext().agentChatService.cancelEventWait(arg));
   handle(
     IPC.agentChatCreateScheduledWork,
     async (_event, arg: AgentChatCreateScheduledWorkArgs): Promise<AgentChatCreateScheduledWorkResult> => {

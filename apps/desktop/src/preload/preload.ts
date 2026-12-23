@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import { copyOperations, hostedCreateInput, projectSyncOptions } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
@@ -246,7 +247,7 @@ import type {
 } from "../shared/ctoCloudHome";
 import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
-import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
+import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaneBackup, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
@@ -4312,6 +4313,7 @@ const remoteAutomationsEventFanout = createRemoteRuntimeFanout<AutomationsEventP
     "runs-updated",
     "webhook-status-updated",
     "ingress-updated",
+    "event-waits-updated",
     "webhook-deliveries-updated",
   ],
   extract: (payload) => toAutomationsRuntimeEvent(payload),
@@ -6117,6 +6119,7 @@ function toAutomationsRuntimeEvent(
     payload.type !== "runs-updated" &&
     payload.type !== "webhook-status-updated" &&
     payload.type !== "ingress-updated" &&
+    payload.type !== "event-waits-updated" &&
     payload.type !== "webhook-deliveries-updated"
   ) {
     return null;
@@ -10850,6 +10853,12 @@ const adeBridge = {
           ),
       );
     },
+    createEventWait: async (args: CreateEventWaitArgs, pin?: OpenProjectBinding | null): Promise<CreatedEventWait> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "createEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCreateEventWait, args)),
+    listEventWaits: async (args: ListEventWaitsArgs | undefined, pin?: OpenProjectBinding | null): Promise<ChatEventWait[]> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "listEventWaits", { args }, () => ipcRenderer.invoke(IPC.agentChatListEventWaits, args)),
+    cancelEventWait: async (args: CancelEventWaitArgs, pin?: OpenProjectBinding | null): Promise<ChatEventWait> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "cancelEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCancelEventWait, args)),
     createScheduledWork: async (
       args: AgentChatCreateScheduledWorkArgs,
       pin?: OpenProjectBinding | null,
@@ -15495,6 +15504,7 @@ const adeBridge = {
       delete: (args: CloudSavedChatDeleteArgs): Promise<void> => ipcRenderer.invoke(IPC.cloudSavedChatsDelete, args),
       deleteLane: (args: CloudSavedLaneDeleteArgs): Promise<void> => ipcRenderer.invoke(IPC.cloudSavedChatsDeleteLane, args),
       settle: (args: CloudSavedChatsSettleArgs): Promise<CloudSavedChatsSettleResult> => ipcRenderer.invoke(IPC.cloudSavedChatsSettle, args),
+      edit: (args: CloudSavedSessionsEditArgs): Promise<CloudSessionEditResponse> => ipcRenderer.invoke(IPC.cloudSavedChatsEdit, args),
       /** One proof picture a saved chat cited: account-level, by the chat's own saved copy, so no pin. */
       readProof: (args: CloudSavedChatProofArgs): Promise<CloudSavedChatProofResult | null> => ipcRenderer.invoke(IPC.cloudSavedChatsReadProof, args),
     },
@@ -16292,6 +16302,7 @@ const adeBridge = {
     readBrowserTabFrame: async (
       args: {
         tabId: string;
+        laneId?: string | null;
         maxWidth?: number | null;
         viewport?: BuiltInBrowserRemoteViewport | null;
         ifNoneMatchCapturedAt?: string | null;
@@ -16308,7 +16319,7 @@ const adeBridge = {
     },
     /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
     sendBrowserTabInput: async (
-      args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+      args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: boolean }> => callPinnedOrBoundRuntimeActionOr<{ ok: boolean }>(
       pin,

@@ -19,9 +19,11 @@ import type {
   CloudSavedLaneDeleteArgs,
   CloudSavedChatsSettleArgs,
   CloudSavedChatsSettleResult,
+  CloudSavedSessionsEditArgs,
+  CloudSessionEditResponse,
 } from "../../../shared/cloudSavedChats";
 import { savedChatProofResultOf } from "../../../shared/cloudSavedChats";
-import { createCloudApiClient } from "../../../shared/cloudApiClient";
+import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "../adeCloud/cloudAccess";
 import { CloudProviderError } from "../adeCloud/cloudProvider";
@@ -149,6 +151,18 @@ export function registerCloudSavedChatsIpc(args: { logger: Logger }): CloudSaved
     } catch (error) {
       logger.warn("cloud.saved_chats_settle_failed", { error: error instanceof Error ? error.name : "unknown" });
       throw new Error(error instanceof CloudProviderError && error.message ? error.message : "These saved chats can't be updated right now.");
+    }
+  });
+
+  ipcMain.handle(IPC.cloudSavedChatsEdit, async (event, arg: CloudSavedSessionsEditArgs): Promise<CloudSessionEditResponse> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSavedChatsEdit)) throw new Error("Untrusted renderer.");
+    const baseUrl = credentials.signedIn() ? credentials.directoryBaseUrl() : null;
+    if (!baseUrl || !arg?.machineKey || !Array.isArray(arg.sessionIds) || !arg.edit) throw new Error("This can't be changed right now.");
+    try {
+      return await createCloudApiClient({ baseUrl, accessToken: credentials.accessToken }).editSavedSessions(arg.machineKey, arg.sessionIds, arg.edit);
+    } catch (error) {
+      logger.warn("cloud.saved_sessions_edit_failed", { error: error instanceof Error ? error.name : "unknown" });
+      throw new Error(error instanceof CloudApiError && error.message ? error.message : "This can't be changed right now.");
     }
   });
 

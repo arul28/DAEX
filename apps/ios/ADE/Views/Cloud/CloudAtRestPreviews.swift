@@ -352,7 +352,7 @@ private struct CloudWorkFixture: View {
             .listRowBackground(Color.clear)
         }
         Section("Fix flaky upload test") {
-          row(symbol: "bubble.left.and.text.bubble.right", title: "Fix the flaky upload test", detail: "Claude, 40 min ago")
+          chatRow("chat-asleep", title: "Fix the flaky upload test", rest: .asleep)
           row(symbol: "arrow.turn.down.right", title: "Find every fixed sleep in the tests", detail: "Subagent, 52 min ago")
             .padding(.leading, 22)
           Button { opened = CloudAtRestPreviews.Data.cliCopy } label: {
@@ -363,6 +363,9 @@ private struct CloudWorkFixture: View {
             row(symbol: "chevron.left.forwardslash.chevron.right", title: "Shell", detail: "Saved copy, 55 min ago")
           }
           .buttonStyle(.plain)
+        }
+        Section("Computer deleted") {
+          chatRow("chat-deleted", title: "Tidy the pricing page", rest: .deleted)
         }
       }
       .navigationTitle("Work")
@@ -377,6 +380,55 @@ private struct CloudWorkFixture: View {
           : CloudAtRestPreviews.Data.cliCopyText
       )
     }
+  }
+
+  /// The real Work row, so a long press shows the menu a chat has while its computer rests.
+  private func chatRow(_ id: String, title: String, rest: CloudSessionRest) -> some View {
+    var session = WorkPreviewData.terminalSession
+    session.id = id
+    session.title = title
+    session.status = "completed"
+    session.runtimeState = "idle"
+    var summary = WorkPreviewData.chatSummary
+    summary.sessionId = id
+    summary.title = title
+    summary.status = "idle"
+    let asleep = rest == .asleep
+    var lane = WorkPreviewData.lane
+    lane.name = asleep ? "fix-flaky-upload" : "pricing-page"
+    lane.laneType = "worktree"
+    return WorkSessionListRow(
+      session: session,
+      lane: lane,
+      chatSummary: summary,
+      isArchived: false,
+      transitionNamespace: nil,
+      selectedSessionId: .constant(nil),
+      isSelecting: false,
+      isChecked: false,
+      onLongPressSelect: { _ in },
+      onToggleSelect: { _ in },
+      onOpen: { _ in },
+      onPin: { _ in },
+      onRename: { _ in },
+      onStopRuntime: { _ in },
+      onDelete: { _ in },
+      onCopyId: { _ in },
+      onCopyDeepLink: { _ in },
+      onGoToLane: { _ in },
+      cloudRest: rest,
+      lifecycleAvailable: true,
+      snoozeAvailable: true,
+      deleteSessionAvailable: true,
+      laneMenu: WorkSessionLaneMenuActions(
+        restsOnCloud: { _ in true },
+        hasCloudComputer: { _ in asleep },
+        canDelete: { _ in asleep }
+      ),
+      restartAvailable: asleep,
+      localHandoffAvailable: asleep,
+      crossMachineHandoffAvailable: true
+    )
   }
 
   private func row(symbol: String, title: String, detail: String) -> some View {

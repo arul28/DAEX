@@ -15,7 +15,6 @@ import {
   type IntegrationConnectRequestCard,
 } from "../../../shared/integrationConnect";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
@@ -27,7 +26,7 @@ import { SolidLogo } from "../settings/providers/ProviderHero";
 import { useSignInPoll } from "../settings/providers/signInTransport";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 
@@ -506,9 +505,9 @@ export function IntegrationConnectComposer({
   }, [localAscBusy, responding, runsHere, signedInWith]);
 
   const shownError = localAscError ?? files.fileError ?? oauth.error ?? device.error ?? error;
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
+  const { family: askerFamily, scoutName } = useCardAsker(request.source, chatProvider);
   // The person reads "Your agent", never which model provider runs it.
-  const asker = "Your agent";
+  const asker = scoutName ?? "Your agent";
   const savedTitle = `${card.savedNote ?? spec.savedWhere} Never shown to the agent.`;
   const waitingCode = device.state.phase === "waiting" ? device.state : null;
   const hasLocalAscOption = card.provider === "appstore" && methods.some((candidate) => candidate.id === "local_asc");

@@ -26,9 +26,9 @@ afterEach(() => {
 type ChatFake = Record<string, (...args: never[]) => unknown>;
 
 function setup(
-  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string } }[],
+  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; texts?: true } }[],
   chat: ChatFake | null = null,
-  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"] } = {},
+  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"] } = {},
 ) {
   const bots = new Map(rows.filter((row) => !row.deleted).map((row) => [row.id, {
     id: row.id,
@@ -48,7 +48,8 @@ function setup(
     isDeleted: (id: BotId) => deleted.has(id),
     canonicalId: (id: BotId) => id,
     read: () => ({ bots: [...bots.values()], deleted: [], skipped: [] }),
-    onChange: () => () => {},
+    onChange: vi.fn((_listener: () => void) => () => {}),
+    write: vi.fn(async (_writes: unknown[]) => {}),
   };
   const bridgeCall = vi.fn(async (input: { machine: string; params?: Record<string, unknown> }) => ({ result: { from: input.machine } }));
   const scopesGet = vi.fn(async () => { throw new Error("no project runtime in this test"); });
@@ -77,6 +78,7 @@ function setup(
     }),
     cloudApi: async () => (options.cloudApi ?? null) as never,
     serverVersion: "test",
+    ...(options.texts ? { texts: options.texts } : {}),
     stateDir,
     logger: { info: () => {}, warn: () => {} } as never,
   });
@@ -317,6 +319,18 @@ describe("a scout's identity: the person's fields", () => {
     await router.call({ botId: SCOUT, method: "updateIdentity", args: { patch: { persona: "Calm" } } }, person);
     expect(updateIdentity.mock.calls.map(([patch]) => patch)).toEqual([{ modelPreferences: { modelId: "m" } }, { persona: "Calm" }]);
   });
+});
+
+// Every client reads this flag to offer texting; a computer on an older build never writes it.
+it("marks rows an older build wrote, once, and only for this computer's scouts", () => {
+  const { registry } = setup([
+    { id: SCOUT, home: machineHome(HERE), status: { sessionId: "s-here" } },
+    { id: CTO, home: machineHome(THERE), status: { sessionId: "s-there" } },
+  ], null, { texts: { readAccountToken: async () => null, relayBaseUrl: () => "", fetchImpl: vi.fn() as never, logger: { info: () => {}, warn: () => {} } as never } });
+  const changed = registry.onChange.mock.calls[0]![0];
+  changed();
+  changed();
+  expect(registry.write.mock.calls).toEqual([[[{ part: "status", botId: SCOUT, value: { sessionId: "s-here", texts: true } }]]]);
 });
 
 describe("asks kept for a resting cloud home", () => {

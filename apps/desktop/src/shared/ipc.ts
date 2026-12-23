@@ -634,6 +634,9 @@ export const IPC = {
   chatEventSubscriptions: "ade.agentChat.eventSubscriptions",
   agentChatUpdateSession: "ade.agentChat.updateSession",
   agentChatRegenerateSessionMetadata: "ade.agentChat.regenerateSessionMetadata",
+  agentChatCreateEventWait: "ade.agentChat.eventWait.create",
+  agentChatListEventWaits: "ade.agentChat.eventWait.list",
+  agentChatCancelEventWait: "ade.agentChat.eventWait.cancel",
   agentChatCreateScheduledWork: "ade.agentChat.scheduledWork.create",
   agentChatListScheduledWork: "ade.agentChat.scheduledWork.list",
   agentChatCancelScheduledWork: "ade.agentChat.scheduledWork.cancel",
@@ -1421,6 +1424,7 @@ export const IPC = {
   cloudSavedChatsDelete: "ade.cloud.savedChats.delete",
   cloudSavedChatsDeleteLane: "ade.cloud.savedChats.deleteLane",
   cloudSavedChatsSettle: "ade.cloud.savedChats.settle",
+  cloudSavedChatsEdit: "ade.cloud.savedChats.edit",
   cloudSavedChatsReadProof: "ade.cloud.savedChats.readProof",
   /**
    * ADE with no computer (`main/services/adeCloud/adeCloudReadIpc.ts`): a

@@ -226,6 +226,7 @@ import {
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
 import { sanitizeAgentFailureText } from "../../desktop/src/shared/chatErrorPresentation";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { browserSignInAsk } from "../../desktop/src/shared/types/builtInBrowser";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
 import { blockingSetupDone } from "../../desktop/src/shared/laneSetupBackground";
 export { readInstalledDesktopVersion };
@@ -341,6 +342,7 @@ import type {
   ProofUploadPlan,
 } from "./proofPublish";
 import { prBriefHints } from "../../desktop/src/shared/prBrief";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
 import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
 import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
@@ -3329,6 +3331,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs stacks unstack --stack 8             Remove eligible pull requests from a GitHub stack
     $ daex prs link-chat --pr <ade-pr-id> --session <id>   Link a pull request to a chat
     $ daex prs unlink-chat --pr <ade-pr-id> --session <id>  Unlink a pull request from a chat (does not revive as fallback)
+    $ daex prs watch 12,13 --on merge [--base main] [--any] [--prompt "..."]
+                                             Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
     $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL
@@ -3746,6 +3750,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+                                   [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
+                                                    Wake once via relay. webhook returns a private, single-use URL.
+    $ daex chat events-list                         Supported one-time events
+    $ daex chat event-waits [--history | --cancel <id>]   Inspect or cancel this chat's waits
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
                                                     Wake a chat later; also list, cancel, status, pause, resume
                                                     (daex chat scheduled-work --help)
@@ -6046,7 +6055,7 @@ ${ASC_HELP}`,
                                                     A new computer for a lane whose computer was deleted, on its branch
     $ daex cloud lanes keep <lane>                Stop the idle cleanup's delete (no wake, no credits)
     $ daex cloud lanes git <lane> --text          Its Git summary as the computer saved it
-    $ daex cloud chats [read|delete <chat id>]    The account's saved chats (readable with the computer asleep or deleted)
+    $ daex cloud chats [read|delete <chat id>]    The account's saved chats: read or delete one with its computer asleep or deleted
     $ daex cloud sessions [read|delete <id>]      Saved CLI and shell copies
     $ daex cloud backups [forget <lane id>]       Unpushed work that ${BRAND.NAME} saved for each lane
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
@@ -6072,7 +6081,7 @@ ${ASC_HELP}`,
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
     $ daex cloud wake <machine> --wait [--timeout 5m]
-                                                    Wake, then wait until its brain answers over sync; says
+                                                    Wake and wait until the computer accepts work. Shows
                                                     resumed memory or cold boot. Exit 1 if it doesn't in time
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
@@ -6847,10 +6856,10 @@ function readIgnoreOwnershipArg(args: string[]): { ignoreOwnership: true } | Rec
   return readFlag(args, ["--ignore-ownership", "--ignore-owner"]) ? { ignoreOwnership: true } : {};
 }
 
-function parseScheduledWorkDelaySeconds(value: string): number {
+function parseScheduledWorkDelaySeconds(value: string, flag = "--in"): number {
   const match = /^(\d+)(s|m|h|d|w)$/i.exec(value.trim());
   if (!match) {
-    throw new CliUsageError("--in must be a positive duration such as 30s, 12m, 2h, 3d, or 1w.");
+    throw new CliUsageError(flag + " must be a positive duration such as 30s, 12m, 2h, 3d, or 1w.");
   }
   const amount = Number(match[1]);
   const unitSeconds: Record<string, number> = {
@@ -6862,7 +6871,7 @@ function parseScheduledWorkDelaySeconds(value: string): number {
   };
   const seconds = amount * unitSeconds[match[2]!.toLowerCase()]!;
   if (!Number.isSafeInteger(seconds) || seconds < 1) {
-    throw new CliUsageError("--in must resolve to a positive, safely representable number of seconds.");
+    throw new CliUsageError(flag + " must resolve to a positive, safely representable number of seconds.");
   }
   return seconds;
 }
@@ -12376,6 +12385,37 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
   return trimmed;
 }
 
+const WAIT_VALUE_FLAGS = new Set(["--base", "--issue", "--state", "--prompt", "--title", "--timeout", "--numbers"]);
+
+// Bind values before any readValue search. In particular a prompt equal to
+// "--base" or "--session" is data even when that flag is read first.
+function bindWaitOperands(args: string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--") break;
+    if (!WAIT_VALUE_FLAGS.has(token) && !["--session", "--session-id", "--chat", "--pr", "--pr-id", "--on"].includes(token)) continue;
+    if (i + 1 === args.length) throw new CliUsageError(`${token} requires a value.`);
+    args.splice(i, 2, `${token}=${args[i + 1]}`);
+  }
+}
+
+function eventWaitStep(args: string[], sessionId: string, event: string, targets?: string): CliPlan {
+  const input: JsonObject = { sessionId, event };
+  const numbers = targets ?? readValue(args, ["--numbers"]);
+  if (numbers != null) {
+    if (!/^#?[1-9]\d*(,#?[1-9]\d*)*$/.test(numbers)) throw new CliUsageError("Use PR or issue numbers, e.g. 12,13.");
+    input.numbers = numbers.split(",").map(n => Number(n.replace("#", "")));
+  }
+  for (const [flag, key] of [["--base", "targetBranch"], ["--issue", "issue"], ["--state", "state"], ["--prompt", "prompt"], ["--title", "title"]] as const) {
+    const value = readValue(args, [flag]);
+    if (value != null) input[key] = value;
+  }
+  const timeout = readValue(args, ["--timeout"]);
+  if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout, "--timeout");
+  input.match = readFlag(args, ["--any"]) ? "any" : "all";
+  return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
+}
+
 function buildPrPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions")
@@ -12391,6 +12431,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       steps: [buildActionRunStep(["pr", ...args])],
     };
 
+  if (sub === "watch") bindWaitOperands(args);
   const prId = readPrId(args);
   const withPr = (base: JsonObject = {}) =>
     collectGenericObjectArgs(args, { ...base, ...(prId ? { prId } : {}) });
@@ -12685,6 +12726,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     // A tracked agent shell watches for its own chat by default.
     const explicitSessionId = readValue(args, ["--session", "--session-id", "--chat"]);
     const sessionId = explicitSessionId ?? asString(process.env.ADE_CHAT_SESSION_ID);
+    const on = readValue(args, ["--on"]);
+    if (on != null) {
+      if (sub !== "watch" || !["merge", "close"].includes(on)) throw new CliUsageError("Use prs watch --on merge or --on close.");
+      return eventWaitStep(args, requireValue(sessionId, "chat"), on === "merge" ? "github.pr_merged" : "github.pr_closed",
+        requireValue(prId ?? firstStandalonePositional(args, WAIT_VALUE_FLAGS), "PR numbers"));
+    }
     if (sub === "watch-status") {
       const input: JsonObject = {};
       maybePut(input, "sessionId", sessionId ?? undefined);
@@ -13380,7 +13427,7 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
           method: "ade/actions/call",
           params: (values) => ({
             name: "run_ade_action",
-            arguments: { domain: "pty", action: "create", args: { ...input, laneId: primaryLaneId(values.lanes) } },
+            arguments: { domain: "pty", action: "create", args: { ...input, laneId: defaultShellLaneId(values.lanes) } },
           }),
           unwrapToolResult: true,
         },
@@ -13452,8 +13499,10 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
   };
 }
 
-/** The primary lane (the project's main checkout) in a `list_lanes` answer. */
-function primaryLaneId(value: unknown): string {
+/** The lane a shell starts in when none is named: a cloud computer's own lane, else the project's main checkout. */
+function defaultShellLaneId(value: unknown): string {
+  const named = isRecord(value) ? asString(value.defaultLaneId) : null;
+  if (named) return named;
   const unwrapped = isRecord(value) && Array.isArray(value.lanes) ? value.lanes : value;
   const lanes = Array.isArray(unwrapped) ? unwrapped.filter(isRecord) : [];
   const primary = lanes.find((lane) => lane.laneType === "primary");
@@ -14804,6 +14853,17 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (readFlag(args, ["--personal"])) {
     return buildPersonalChatPlan(sub, args);
+  }
+  if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
+  if (sub === "wait-event" || sub === "event-waits") {
+    if (sub === "wait-event") bindWaitOperands(args);
+    const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
+    if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstStandalonePositional(args, WAIT_VALUE_FLAGS), "event"));
+    const cancel = readValue(args, ["--cancel"]);
+    const id = cancel === null ? null : requireValue(cancel, "event wait ID");
+    return { kind: "execute", label: "Event waits", steps: [id
+      ? actionStep("result", "chat", "cancelEventWait", { sessionId, id })
+      : actionStep("result", "chat", "listEventWaits", { sessionId, includeHistory: readFlag(args, ["--history"]) })] };
   }
   // ADE sets ADE_CHAT_SCOPE=personal in a personal chat's agent environment.
   // Its own `ade chat note|ask|activity` then reaches its row through the
@@ -23124,7 +23184,7 @@ function buildBrowserHandoffPlan(args: string[], literalTail: string[] = []): Cl
   const steps = [
     actionStep("handoff", "built_in_browser", "startHandoff", startArgs),
     actionStep("attention", "session", "requestSessionAttention", {
-      message: `Sign in for me: ${reason}`,
+      message: browserSignInAsk(reason),
       // The phone alert's subject is the ask, not the session, so it reads
       // "Sign in for me" / "<reason>" instead of "<chat> needs you".
       alertTitle: "Sign in for me",
@@ -25939,7 +25999,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
     case "start": {
-      // `--wait`: wake, then read until its brain answers over sync (`cliCloudHealth.ts`).
+      // `--wait`: wake, then read until the computer accepts work (`cliCloudHealth.ts`).
       const waitRaw = readValue(args, ["--timeout"]);
       const wait = readFlag(args, ["--wait"]);
       if (waitRaw != null && !wait) throw new CliUsageError("daex cloud wake <machine> --wait --timeout 5m (--timeout goes with --wait).");
@@ -36847,13 +36907,14 @@ async function runServe(
           // Flush any cross-scope / cross-machine child or scout completions
           // queued before sleep without waiting for the 30 s pump tick.
           void crossScopeChatsForPower?.pump();
+          // A chat deleted while it slept goes first, so its timers never fire.
           // Ready projects only: one still opening arms its timers from the wall clock when it starts.
-          void rearmMachineTimersAfterWake({
+          void (cloudRest?.applySavedChanges() ?? Promise.resolve()).then(() => rearmMachineTimersAfterWake({
             projectRegistry,
             scopeRegistry: readyProjectScopes,
             personalChatScope,
             botsScope: botsScopeForTimers,
-          });
+          }));
         },
         // Idle and behind its channel's checked image: update now (it restarts), not sleep.
         updateIfBehind: async (stillIdle) => await cloudComputerReports?.updateIfBehind(stillIdle) ?? false,
@@ -37827,7 +37888,7 @@ async function runServe(
     bridge: (() => Promise<import("./services/account/agentMachineBridge").AgentMachineBridge>) | null;
   } = { crossScopeChats: null, bridge: null };
   const scouts = embedded ? null : await (async () => {
-    const [{ createBotRegistryStore }, { BotsScope, BOTS_SCOPE_PROJECT_ID }, { createBotHostRouter }, { createAboutYouStore }, { createSkillShelf }, { readMachineIdFile }, { resolveBotsStateRoot }] = await Promise.all([
+    const [{ createBotRegistryStore }, { BotsScope, BOTS_SCOPE_PROJECT_ID }, { createBotHostRouter }, { createAboutYouStore }, { createSkillShelf }, { readMachineIdFile }, { resolveBotsStateRoot }, { resolveWebhookRelayBaseUrl }] = await Promise.all([
       import("./services/bots/botRegistryStore"),
       import("./services/bots/botScope"),
       import("./services/bots/botHostRouter"),
@@ -37835,6 +37896,7 @@ async function runServe(
       import("../../desktop/src/main/services/cto/skillShelf"),
       import("./services/sync/machineIdFile"),
       import("./services/projects/machineLayout"),
+      import("../../desktop/src/main/services/automations/customWebhookService"),
     ]);
     let devAccountStores: ReturnType<typeof getMachineAccountStores> | null = null;
     const accountStores = () => (syncEnabled
@@ -37887,6 +37949,7 @@ async function runServe(
       return await scoutRelay.send(notice);
     };
     let router: ReturnType<typeof createBotHostRouter> | null = null;
+    let syncHost: import("./services/sync/botRemoteCommands").BotsSyncHost | null = null;
     const link = (): import("./services/bots/botHostRouter").ScoutsLink | null => router
       ? {
           registry,
@@ -37907,6 +37970,7 @@ async function runServe(
             const scope = router!.chatScope(botId);
             return scope ? { projectId: scope.kind === "project" ? scope.projectId : BOTS_SCOPE_PROJECT_ID } : null;
           },
+          syncHost: () => syncHost,
         }
       : null;
     const botsScope = new BotsScope({
@@ -37950,10 +38014,31 @@ async function runServe(
       // A dev brain's own account stores (sync off) stand in for the account.
       signedIn: () => (syncEnabled ? machineAccountStoresForRecords().accountUserId() !== null : Boolean(devAccountStoresDir)),
       sendPush: sendScoutPush,
+      texts: {
+        readAccountToken: async () => (brainAccountAuthService.getStatus().signedIn
+          ? await brainAccountAuthService.getAccessToken().catch(() => null)
+          : null),
+        relayBaseUrl: () => resolveWebhookRelayBaseUrl({ getJson: () => null }),
+        fetchImpl: (input, init) => fetch(input, init),
+        logger: headlessProjectLogger,
+      },
       stateDir,
       logger: headlessProjectLogger,
     });
     const linked = link()!;
+    syncHost = {
+      list: () => registry.read(),
+      available: () => registry.available(),
+      call: router.call,
+      adoptChat: router.adoptChat,
+      writeRegistry: (writes) => registry.write(writes),
+      subscribe: linked.subscribe,
+      chatTarget: linked.chatTarget,
+      screen: (botId) => botsScope.screenHost(botId),
+      tools: (botId) => botsScope.toolsHost(botId),
+      unsubscribeScreen: (subscriptionId, connectionId) => botsScope.unsubscribeScreen(subscriptionId, connectionId),
+      releaseScreenConnection: (connectionId) => botsScope.releaseScreenConnection(connectionId),
+    };
     return {
       registry,
       router,
@@ -37964,18 +38049,7 @@ async function runServe(
       botsStateRoot: resolveBotsStateRoot(layout),
       projectId: BOTS_SCOPE_PROJECT_ID,
       localDeviceId,
-      syncHost: {
-        list: () => registry.read(),
-        available: () => registry.available(),
-        call: router.call,
-        adoptChat: router.adoptChat,
-        writeRegistry: (writes: import("../../desktop/src/shared/types/bots").BotRegistryChange[]) => registry.write(writes),
-        subscribe: linked.subscribe,
-        chatTarget: linked.chatTarget,
-        screen: (botId: import("../../desktop/src/shared/types/bots").BotId) => botsScope.screenHost(botId),
-        unsubscribeScreen: (subscriptionId: string, connectionId: string | null) => botsScope.unsubscribeScreen(subscriptionId, connectionId),
-        releaseScreenConnection: (connectionId: string) => botsScope.releaseScreenConnection(connectionId),
-      },
+      syncHost,
     };
   })().catch((error: unknown) => {
     // Scouts are optional: every chat, lane and terminal on this machine needs
@@ -37988,6 +38062,10 @@ async function runServe(
   botsSyncHost = scouts?.syncHost ?? null;
   botsChatRoot = scouts ? { projectId: scouts.projectId, rootPath: scouts.botsStateRoot } : null;
   let cloudBootLaunchId: string | null = null;
+  const sweepGithubHeader = createSavedGithubHeaderSweep({ logger: headlessProjectLogger });
+  const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
+    ? await import("./services/cloudChats/cloudRestSave")
+    : null;
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -38000,7 +38078,22 @@ async function runServe(
     cloudBootLaunchId: () => cloudBootLaunchId,
     // Older clones saved the GitHub sign-in header in .git/config: take it out
     // once per project, off the open path (one file read when there is none).
-    onProjectOpened: createSavedGithubHeaderSweep({ logger: headlessProjectLogger }),
+    onProjectOpened: (root, runtime) => {
+      if (cloudWaits) {
+        runtime.automationService?.eventWaits.setAdmissionCheck(() => {
+          // The rest save registers no wakes at all while a project's rules and waits can't be read.
+          if (projectRegistry.list().some((record) => !scopeRegistry.getIfReady(record.projectId))) {
+            throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
+          }
+          const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
+          const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null, undefined, scouts?.router.textsHookId());
+          if (registration.rulesReadFailed || registration.waitsUncovered) {
+            throw new Error("This Cloud computer cannot register another event wake. Check integrations or cancel unused waits first.");
+          }
+        });
+      }
+      sweepGithubHeader(root);
+    },
     // A project removed during a repair's teardown: that teardown already
     // handed its emulators off, and nothing will re-adopt them.
     onUnregisterAfterHandOff: async (projectRoot) => {
@@ -39312,7 +39405,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -39367,7 +39460,7 @@ async function runServe(
       logger: headlessProjectLogger,
       api: accountCloudApi,
       machineKey: thisMachineKey,
-      // Only open projects: one nobody opened since boot has nothing new to save.
+      // A missing registered project makes subscription snapshots incomplete.
       openRuntimes: async () => {
         const booted = await Promise.all(projectRegistry.list().map(async (record) => {
           const runtime = await bootedProjectRuntime(record.projectId);
@@ -39376,12 +39469,13 @@ async function runServe(
         // The DAEX Scouts scope's chats too, when it is up.
         const botsRuntime = scouts ? await scouts.botsScope.bootedRuntime() : null;
         return [
-          ...booted.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry)),
+          ...booted,
           ...(scouts && botsRuntime ? [{ projectId: scouts.projectId, runtime: botsRuntime }] : []),
         ];
       },
       flushChats: (timeoutMs) => uploadPendingCloudChats(timeoutMs),
       accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
+      textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
       savedChats: savedCloudChats,
       onPrWakesSynced: (serverWatched) => {
@@ -39479,7 +39573,7 @@ async function runServe(
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
-    cloudRest.attach({ save: restSave, queue: chatQueue });
+    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: applySavedCloudChanges });
     // Wakes an earlier rest handed to the account's queue: asked about at start
     // and hourly while awake, as each rest asks, so a computer that woke and
     // stays up past the ask window still learns of a report that never arrived.
@@ -51908,7 +52002,7 @@ async function runParsedCli(
         });
         return {
           output: parsed.options.text ? `${formatMachineHealth(report)}\n` : formatOutput(report, parsed.options, undefined),
-          // A read answers 0 whatever it found; a wait or a doctor check fails when the brain doesn't answer.
+          // A read answers 0 whatever it found; a wait or doctor check requires readiness.
           exitCode: plan.source === "cloud-health" || report.ready ? 0 : 1,
         };
       } finally {

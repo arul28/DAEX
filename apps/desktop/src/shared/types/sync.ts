@@ -3634,6 +3634,9 @@ export type SyncRemoteCommandAction =
   | "chat.getImageDataUrl"
   | "chat.listSessions"
   | "chat.getSummary"
+  | "chat.createEventWait"
+  | "chat.listEventWaits"
+  | "chat.cancelEventWait"
   | "chat.createScheduledWork"
   | "chat.listScheduledWork"
   | "chat.cancelScheduledWork"
@@ -3710,6 +3713,8 @@ export type SyncRemoteCommandAction =
   | "bots.screenSubscribe"
   | "bots.screenUnsubscribe"
   | "bots.screenStop"
+  /** One of a scout's tools (`BOT_TOOL_ACTIONS`): the lane command, on the scout's own screen or browser. */
+  | "bots.toolCall"
   // A private desktop on this machine, no project (`shared/types/machineDesktop.ts`).
   | MachineDesktopSyncAction
   | "cto.ensureSession"

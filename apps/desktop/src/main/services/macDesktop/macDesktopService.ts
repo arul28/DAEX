@@ -119,7 +119,7 @@ import {
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
 } from "./macDesktopDriverClient";
-import { createMacDesktopLeaseRegistry } from "./macDesktopLease";
+import { createMacDesktopLeaseRegistry, leaseHolderName } from "./macDesktopLease";
 import {
   WINDOWS_DESKTOP_PRIVATE_ALREADY_RUNNING_MESSAGE,
   createMacDesktopLeaseFlow,
@@ -172,6 +172,7 @@ import {
 } from "../linuxDesktop/linuxScreenTelemetry";
 import { readLinuxLaneLaunchEnv, type LinuxLaneLaunchEnv } from "../linuxDesktop/linuxDesktopSeatProvider";
 import { BRAND } from "../../../shared/brand";
+import { withPurchaseGuard } from "../../../shared/purchaseGuard";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { installedDesktopAppDisplayName } from "../../../shared/packageChannel";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
@@ -2045,19 +2046,19 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     async click(args: MacDesktopClickArgs): Promise<MacDesktopInputResult> {
       assertSupported();
       markAction(args, "click");
-      return await input.click(args);
+      return await withPurchaseGuard(args, (checkPurchase) => input.click(args, checkPurchase));
     },
 
     async type(args: MacDesktopTypeArgs): Promise<MacDesktopInputResult> {
       assertSupported();
       markAction(args, "type");
-      return await input.type(args);
+      return await withPurchaseGuard(args, (checkPurchase) => input.type(args, checkPurchase));
     },
 
     async press(args: MacDesktopPressArgs): Promise<MacDesktopInputResult> {
       assertSupported();
       markAction(args, "press");
-      return await input.press(args);
+      return await withPurchaseGuard(args, (checkPurchase) => input.press(args, checkPurchase));
     },
 
     async scroll(args: MacDesktopScrollArgs): Promise<MacDesktopInputResult> {
@@ -2496,7 +2497,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     personControlling(laneId: string): string | null {
       const lease = leases.get(laneId.trim());
       if (lease?.holder !== "user") return null;
-      return `${lease.holderLabel ?? "Someone"} is driving this lane's screen right now. Try again once they hand control back; observe works meanwhile.`;
+      return `${leaseHolderName(lease)} is driving this lane's screen right now. Try again once they hand control back; observe works meanwhile.`;
     },
     /** The sync half of `getDisplay`, for the prompt gate and the lane marker. */
     hasDisplaySync(laneId: string | null | undefined): boolean {

@@ -9,6 +9,7 @@ import { forgetAccountMacs } from "./macProvider";
 import { deleteAccountRepoSnapshots } from "./repoSnapshots";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
 import { sha256Hex } from "../sinkUtils";
+import { deleteScoutTexts } from "./scoutTexts";
 import {
   deleteComputer,
   isPendingId,
@@ -66,6 +67,13 @@ export async function deleteCloudAccount(
     await deleteAccountPhone(env, userId);
   } catch (error) {
     phoneFailure = error;
+  }
+  // Texting a scout: the phone's seat at Photon, then its rows. Photon being down is thrown at the end, for Clerk's retry.
+  let textsFailure: unknown = null;
+  try {
+    await deleteScoutTexts(env as CloudEnv, userId);
+  } catch (error) {
+    textsFailure = error;
   }
   await env.DB.prepare("delete from cloud_wakes where user_id = ?").bind(userId).run();
   // The topics that wake a computer at rest, the Linear workspaces checked for them, their state, and the request counts of the Linear and Jira reads.
@@ -192,6 +200,7 @@ export async function deleteCloudAccount(
   if (!relay.ok) throw new Error(`relay_purge_failed: ${relay.reason}`);
   if (snapshotFailure) throw snapshotFailure;
   if (phoneFailure) throw phoneFailure;
+  if (textsFailure) throw textsFailure;
 }
 
 /** The one-way key that a deleted account's kept rows carry in place of its ID. */

@@ -54,9 +54,12 @@ export type SurfaceStreamTicket = {
   sessionId?: string | null;
 };
 
-/** What a desktop or web viewer watches (`work_tools.surfaceStreamTicket`). */
+/**
+ * What a desktop or web viewer watches (`work_tools.surfaceStreamTicket`). The
+ * tab says it all; `laneId` only names the scout whose tab it is on the web.
+ */
 export type SurfaceStreamTarget =
-  | { surface: "browser"; tabId: string }
+  | { surface: "browser"; tabId: string; laneId?: string | null }
   | { surface: "app-control"; laneId: string };
 /** `sessionId`: App Control's, from the ticket. A grant is for one app session. */
 export type SurfaceControlGrantArgs = SurfaceStreamTarget & {

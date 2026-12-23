@@ -7,7 +7,9 @@
  *   (`ade cloud save-for-rest`);
  * - the queue of messages sent to its chats while it slept
  *   (`cloudChatMessageQueue.ts`), drained at start, at a wake and on the
- *   server's `ade cloud messages drain`;
+ *   server's `ade cloud messages drain`, right after what people did to its
+ *   chats while it slept (`applySavedCloudChanges`: a chat deleted then gets
+ *   no message and no timer);
  * - the person's use during the server's idle cleanup (`/use`): once the
  *   server has started the delete, remote work is refused, so nothing new
  *   is lost with the computer.
@@ -66,7 +68,9 @@ export type CloudComputerRestDeps = {
 };
 
 export type CloudComputerRest = {
-  attach: (parts: { save: CloudRestSave | null; queue: CloudChatMessageQueue | null }) => void;
+  attach: (parts: { save: CloudRestSave | null; queue: CloudChatMessageQueue | null; applySavedChanges: () => Promise<number> }) => void;
+  /** Does what people did to its chats while it slept. Bounded, and never throws. */
+  applySavedChanges: () => Promise<void>;
   /**
    * The idle step's save, capsules too; stops early once someone uses the
    * computer. Answers the backup report id when every lane is saved: the
@@ -106,6 +110,7 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
   const now = deps.now ?? Date.now;
   let save: CloudRestSave | null = null;
   let queue: CloudChatMessageQueue | null = null;
+  let applyChanges: (() => Promise<number>) | null = null;
   let cleanupUntil = 0;
   let lastUseReportAt = 0;
   /** The server answered `/use` with `computer_deleting`. */
@@ -113,6 +118,15 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
   /** A launch's sign-in wait runs (`noteSignInWait`), and whether its first work went to the server. */
   let signInWaiting = false;
   let signInUseReported = false;
+
+  const applySavedChanges = async (): Promise<void> => {
+    try {
+      const applied = await applyChanges?.() ?? 0;
+      if (applied > 0) logger.info("cloud.saved_changes_applied", { applied });
+    } catch (error) {
+      logger.warn("cloud.saved_changes_apply_failed", { error: errorText(error) });
+    }
+  };
 
   const startDrain = (reason: string): Promise<CloudChatQueueDrainResult> | null => {
     // Going to sleep (`cloudDeleteFreeze.ts`): a message sent now would be
@@ -123,7 +137,8 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
       logger.info("cloud.chat_queue_drain_held_for_sleep", { reason });
       return null;
     }
-    const round = queue?.drain(reason) ?? null;
+    const messages = queue;
+    const round = messages ? applySavedChanges().then(() => messages.drain(reason)) : null;
     // A round that throws (a journal write, the hold) is logged here, never left unhandled.
     void round?.catch((error: unknown) => logger.warn("cloud.chat_queue_drain_failed", { reason, error: errorText(error) }));
     return round;
@@ -153,7 +168,9 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     attach(parts) {
       save = parts.save;
       queue = parts.queue;
+      applyChanges = parts.applySavedChanges;
     },
+    applySavedChanges,
     async saveAtIdle(stillIdle) {
       const saved = await save?.save({ budgetMs: IDLE_SAVE_BUDGET_MS, reason: "idle", stillIdle });
       return saved?.backups?.state === "current" ? saved.backups.reportId : null;

@@ -17,6 +17,7 @@ import { laneFactsStatement } from "./lanesWithoutComputer";
 import { botFactsStatement } from "./botComputers";
 import { markRestedWithBackups } from "./laneBackups";
 import { sweepLeftovers } from "./storageSweeps";
+import { finishOrphanedSessionEdits } from "./sessionEdits";
 import type { CloudInstance } from "./contract";
 import { refreshCostEstimate, runDailyCostReport } from "./costReport";
 import { REVYL_COST_DAYS_BACK, recordRevylDayCosts } from "./phoneRevyl";
@@ -110,6 +111,9 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     }),
     sweepLeftovers(env, now).catch((error: unknown) => {
       reportCloudFailure("cloud.storage_sweeps_failed", { message: error instanceof Error ? error.message : "unknown" });
+    }),
+    finishOrphanedSessionEdits(env, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.session_edits_sweep_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
     runLinearRenewalCron(env, now).catch((error: unknown) => {
       reportCloudFailure("cloud.linear_renewal_cron_failed", { message: error instanceof Error ? error.message : "unknown" });

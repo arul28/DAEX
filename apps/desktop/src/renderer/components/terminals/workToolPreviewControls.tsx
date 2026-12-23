@@ -7,7 +7,7 @@ import {
   useChatCompanionUiState,
 } from "../chat/chatCompanionUiState";
 import { WorkToolChromeButton } from "./workToolChrome";
-import { useWorkToolsMaximize } from "./workToolsMaximize";
+import { useToolRowsAbove, useWorkToolsMaximize } from "./workToolsMaximize";
 
 /**
  * The two controls every screen tool's own chrome row carries.
@@ -47,19 +47,22 @@ export function WorkToolPreviewControls({
   const companionUi = useChatCompanionUiState(chatSessionId);
   const previewEnabled = isWorkLivePreviewEnabled(companionUi, tool);
   const maximize = useWorkToolsMaximize();
+  const rowsAbove = useToolRowsAbove();
   return (
     <>
-      <WorkToolChromeButton
-        label={WORK_TOOL_PREVIEW_TOGGLE_LABEL}
-        onClick={() => setWorkLivePreviewEnabledForChat(chatSessionId, tool, !previewEnabled)}
-        // Without a chat there is nowhere to remember the choice, so the
-        // control states the default and does nothing.
-        disabled={!chatSessionId}
-        active={previewEnabled}
-        testId={`work-tool-preview-toggle${testIdSuffix}`}
-      >
-        <PictureInPicture size={16} weight={previewEnabled ? "fill" : "regular"} />
-      </WorkToolChromeButton>
+      {!rowsAbove ? (
+        <WorkToolChromeButton
+          label={WORK_TOOL_PREVIEW_TOGGLE_LABEL}
+          onClick={() => setWorkLivePreviewEnabledForChat(chatSessionId, tool, !previewEnabled)}
+          // Without a chat there is nowhere to remember the choice, so the
+          // control states the default and does nothing.
+          disabled={!chatSessionId}
+          active={previewEnabled}
+          testId={`work-tool-preview-toggle${testIdSuffix}`}
+        >
+          <PictureInPicture size={16} weight={previewEnabled ? "fill" : "regular"} />
+        </WorkToolChromeButton>
+      ) : null}
       {showMaximize && maximize ? (
         <WorkToolChromeButton
           label={maximize.maximized ? WORK_TOOL_RESTORE_PANE_LABEL : WORK_TOOL_MAXIMIZE_PANE_LABEL}

@@ -10,8 +10,8 @@ import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNe
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
-  compareSettledRecencyDesc,
   normalizeSettledCursor,
+  pageOfMergedSessions,
   resolveSessionPageLimits,
   settledRoomFor,
 } from "./sessionPagination";
@@ -1580,29 +1580,6 @@ export function createSessionService({
       });
     };
 
-    // The tool-type reads merge several pages, so the page rule applies again
-    // to the merged, newest-first rows.
-    const limitMergedRows = (rows: SessionRow[]): SessionRow[] => {
-      if (settledOnly) {
-        const sorted = [...rows].sort(compareSettledRecencyDesc);
-        return settledOnlyLimit === null ? sorted : sorted.slice(0, settledOnlyLimit);
-      }
-      if (effectiveSettledLimit === null) {
-        return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
-      }
-      const unsettled = rows.filter((row) => !row.settledAt);
-      // With settledAt null on both sides, this matches ACTIVITY_ORDER_BY_SQL.
-      const keptUnsettled = effectiveLimit !== null && unsettled.length > effectiveLimit
-        ? unsettled.sort(compareSettledRecencyDesc).slice(0, effectiveLimit)
-        : unsettled;
-      const settled = rows
-        .filter((row) => row.settledAt)
-        .sort(compareSettledRecencyDesc)
-        .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
-      const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
-      return rows.filter((row) => keptIds.has(row.id));
-    };
-
     if (workPage !== undefined) {
       // The head can contain a mixture of active, settled and rescued parent
       // rows in display order. It is not a contiguous prefix of history.
@@ -1710,7 +1687,7 @@ export function createSessionService({
       }
       const rows = Array.from(rowsById.values())
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
-      return attachSettledSubagentCounts(limitMergedRows(rows).map(mapRow) as TerminalSessionSummary[]);
+      return attachSettledSubagentCounts(pageOfMergedSessions(rows, { limit, settledLimit, settledOnly }).map(mapRow) as TerminalSessionSummary[]);
     }
 
     const rows = fetchRows();

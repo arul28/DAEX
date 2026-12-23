@@ -1,4 +1,5 @@
 import { appGrantAllowsCapability, appInstallationGrantForOwner } from "../../../desktop/src/shared/github/githubAppGrant";
+import { GITHUB_APP_INSTALL_URL } from "../../../desktop/src/shared/github/githubAppIdentity";
 import type { AccountProjectMetadataResponse } from "../accountProjects/contract";
 import type { CloudWaitUntil } from "../cloud/analytics";
 import { fail, json } from "../cloud/http";
@@ -94,7 +95,7 @@ async function prepareTarget(github: Github, { owner, name, description, isPriva
   const approval = () => fail("github_app_repo_create_needs_approval",
     "Approve repository creation on GitHub or create an empty repository and retry.", 403, {
       manageUrl: grant?.manageUrl ?? (grant?.installed === false
-        ? "https://github.com/apps/daex-dev/installations/new" : "https://github.com/settings/installations"),
+        ? GITHUB_APP_INSTALL_URL : "https://github.com/settings/installations"),
       githubNewUrl: "https://github.com/new?name=" + encodeURIComponent(name),
     });
   const fullName = owner + "/" + name;

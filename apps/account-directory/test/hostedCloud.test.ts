@@ -184,6 +184,7 @@ it.each(["wait_fork", "scrub", "snapshot"])("removes temporary resources when de
   const { DB, exec, rows } = sqliteD1();
   const env = { DB } as CloudEnv;
   const now = Date.now();
+  exec("insert into cloud_settings values ('template_version_stable', 'ade@170', ?)", now);
   const { jobId } = await enqueueRepoSnapshotBuild(env, {
     userId: "owner", sourceInstanceId: "source", repoOrigin: "github.com/acme/app",
     instanceType: "default", channel: "stable", baseTemplateVersion: "ade@170", diskGb: 8, now,

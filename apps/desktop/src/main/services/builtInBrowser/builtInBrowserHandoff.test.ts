@@ -456,7 +456,7 @@ function handoffSessionHarness() {
     getLogger: () => null,
     resolveServices: () => ({
       sessionService: { requestAttention, clearAttentionRequest },
-      agentChatService: { emitAdeCard },
+      agentChatService: { emitAdeCard, noteHandBack: vi.fn() },
     }),
   });
   return { listener, requestAttention, clearAttentionRequest, emitAdeCard };

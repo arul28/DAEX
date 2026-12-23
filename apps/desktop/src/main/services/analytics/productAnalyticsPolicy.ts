@@ -581,10 +581,14 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Scouts (the CTO's kind, many per account): a brain hosts one on this
   // computer (`scout_hosted`, `started`, automatic, once a day) and a scout's
   // home accepts an ask (`scout_ask`, `completed`; `mode` automatic from an
-  // agent, manual from a terminal; once an hour per mode). Never the scout,
-  // its name, project or model, the question, the asker, or the machine.
+  // agent, manual from a terminal; once an hour per mode), and a scout's
+  // "Buy this?" card ends (`scout_purchase`: `approved`, `declined`, or
+  // `timeout` with no answer; once per outcome every four hours). Never the
+  // scout, its name, project or model, the question, the asker, the site, the
+  // total, or the machine.
   "scout_hosted",
   "scout_ask",
+  "scout_purchase",
   // Take over and hand back of a chat's browser, screen or device: an agent
   // asked (`started`, automatic), a person took one on their own (`opened`) or
   // took the agent's ask (`approved`), and the end: handed back (`completed`),

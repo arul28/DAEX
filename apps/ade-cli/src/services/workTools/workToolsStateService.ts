@@ -223,6 +223,8 @@ export type WorkToolsStateServiceArgs = {
   toolHolds: ToolHolds;
   /** Whether the chat has the tool it hands over open; see {@link ToolOpenForHandoff}. */
   toolOpenForHandoff?: ToolOpenForHandoff | null;
+  /** The bots scope: the scout whose tools a chat acts on. A `laneId` here is then that scout's id. */
+  seatOwnerOfChat?: ((chatSessionId: string) => string | null) | null;
   /**
    * Dev servers this runtime's lanes are running. Read by every desktop on the
    * project, including one on another machine, which has no other way to know.
@@ -498,9 +500,21 @@ async function findLatestObservation(
   };
 }
 
+/**
+ * Whether a tab or a browsing chat is `owner`'s. A lane's go by the lane. In
+ * the bots scope every scout's chat has one lane, so theirs go by the scout
+ * (`seatOwnerOfChat`) and `owner` is its id. No owner at all is shared browsing.
+ */
+type BrowserOwnerCheck = (entry: { laneId: string | null; chatSessionId: string | null }) => boolean;
+
+function browserOwnerCheck(owner: string, seatOwnerOfChat: ((chatSessionId: string) => string | null) | null | undefined): BrowserOwnerCheck {
+  if (seatOwnerOfChat) return ({ chatSessionId }) => !chatSessionId || seatOwnerOfChat(chatSessionId) === owner;
+  return ({ laneId }) => !laneId || laneId === owner;
+}
+
 function summarizeBrowser(
   status: BuiltInBrowserRuntimeStatus,
-  laneId: string,
+  isOwn: BrowserOwnerCheck,
 ): WorkToolsBrowserState {
   // A tab claimed by ANOTHER lane belongs to that lane's pane, not this one.
   // Unclaimed tabs are shared browsing and stay visible everywhere.
@@ -508,17 +522,23 @@ function summarizeBrowser(
   // so fall back to the lane whose lease is waiting to be restored. Otherwise
   // the tab the lane is actually blocked on would leak into every other pane.
   const tabs = status.tabs
-    .map((tab) => ({ tab, laneOwner: tab.ownerLaneId ?? tab.handoff?.previousOwner.laneId ?? null }))
-    .filter(({ laneOwner }) => !laneOwner || laneOwner === laneId)
-    .map(({ tab }) => ({
+    .map((tab) => ({
+      tab,
+      laneId: tab.ownerLaneId ?? tab.handoff?.previousOwner.laneId ?? null,
+      chatSessionId: trimmedOrNull(tab.ownerChatSessionId) ?? trimmedOrNull(tab.handoff?.previousOwner.chatSessionId),
+    }))
+    .filter(isOwn)
+    .map(({ tab, chatSessionId }) => ({
       id: tab.id,
       title: trimmedOrNull(tab.title),
       url: trimmedOrNull(tab.url),
-      ownerChatSessionId: trimmedOrNull(tab.ownerChatSessionId)
-        ?? trimmedOrNull(tab.handoff?.previousOwner.chatSessionId),
+      ownerChatSessionId: chatSessionId,
       recording: tab.recording,
       active: tab.id === status.activeTabId,
       handoffReason: trimmedOrNull(tab.handoff?.reason),
+      ...(tab.handoff?.requestedByChatSessionId && tab.handoff.startedAt
+        ? { handoff: { chatSessionId: tab.handoff.requestedByChatSessionId, startedAt: tab.handoff.startedAt } }
+        : {}),
       pendingHttpAuth: tab.pendingHttpAuth ?? null,
     }));
   return {
@@ -542,13 +562,10 @@ function summarizeBrowser(
  */
 function summarizeAgentPresence(
   status: BuiltInBrowserRuntimeStatus,
-  laneId: string,
+  isOwn: BrowserOwnerCheck,
 ): WorkToolsAgentBrowserPresence[] {
   return (status.presence ?? [])
-    .filter((entry) => {
-      const entryLane = trimmedOrNull(entry?.laneId);
-      return !entryLane || entryLane === laneId;
-    })
+    .filter((entry) => isOwn({ laneId: trimmedOrNull(entry?.laneId), chatSessionId: trimmedOrNull(entry?.chatSessionId) }))
     .flatMap((entry) => {
       const chatSessionId = trimmedOrNull(entry?.chatSessionId);
       const since = trimmedOrNull(entry?.since);
@@ -797,9 +814,11 @@ export function createWorkToolsStateService(
     if (status.unavailable) {
       return { browser: null, unavailable: status.unavailable, presence: [] };
     }
-    const browser = summarizeBrowser(status, laneId);
-    browser.latestObservation = await findLatestObservation(browserObservationRoot, laneId);
-    return { browser, unavailable: null, presence: summarizeAgentPresence(status, laneId) };
+    const isOwn = browserOwnerCheck(laneId, args.seatOwnerOfChat);
+    const browser = summarizeBrowser(status, isOwn);
+    // An observation's file names a lane, which every scout shares: none is shown rather than another scout's.
+    browser.latestObservation = args.seatOwnerOfChat ? null : await findLatestObservation(browserObservationRoot, laneId);
+    return { browser, unavailable: null, presence: summarizeAgentPresence(status, isOwn) };
   };
 
   const readAppControl = async (laneId: string): Promise<WorkToolsAppControlState | null> => {
@@ -1194,7 +1213,7 @@ export function createWorkToolsStateService(
       return args.showRequests?.noteAgentAndroidActivity(input) ?? false;
     },
 
-    ...createToolHoldActions(args.toolHolds, args.toolOpenForHandoff ?? null, args.logger),
+    ...createToolHoldActions(args.toolHolds, args.toolOpenForHandoff ?? null, args.logger, args.seatOwnerOfChat),
 
     flushPendingEvents() {
       for (const [laneId, timer] of [...pendingEventTimers]) {

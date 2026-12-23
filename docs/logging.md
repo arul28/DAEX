@@ -407,14 +407,17 @@ installation, under the existing `ade_feature_used` budget. The screen control
 mode is in `copilot_session`, which also counts a Scout's window that opens by
 itself.
 
-**Scouts.** The brain records two content-free facts as `ade_feature_used`
+**Scouts.** The brain records three content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready
-on this computer, deduped to one a day, and `scout_ask` (`completed`) when a
+on this computer, deduped to one a day; `scout_ask` (`completed`) when a
 scout's home accepts an ask (`acceptBotAsk`), `mode` `automatic` from an agent
-and `manual` from a terminal, one an hour per mode. Never the scout, its name,
-project or model, the question, the asker or the machine. At most 49 a day per
-installation, under the existing `ade_feature_used` budget.
+and `manual` from a terminal, one an hour per mode; and `scout_purchase` when a
+scout's "Buy this?" card ends (`purchaseQuestions.ts`): the person said yes
+(`approved`) or no (`declined`), or it closed with no answer (`timeout`,
+automatic), one per outcome every four hours. Never the scout, its name,
+project or model, the question, the asker, the button, the site, the total or
+the machine. At most 67 a day per installation, under the existing `ade_feature_used` budget.
 
 **Take over and hand back.** The brain records one content-free fact per
 change to its machine-wide hold table as `ade_feature_used` with `feature:
@@ -533,6 +536,12 @@ revoking, expiring, or replacing a gifted plan via Stripe emits
 with person property `$set: { cloud_comp: true | false }`; owner bonus credit
 grants emit `ade_cloud_action` (`action: "owner_bonus"`, `origin: "owner"`).
 No notes, emails, or free-form strings are ever sent.
+
+**Texting a scout.** The account server sends `ade_scout_texts` with a closed
+`step`: `set_up`, `on`, `active_day` (a day with at least one text, so weekly
+use and spots in use can be read), `offline`, `warned`, `off` (with a closed
+`reason`), `seats` (spots ran low or out) or `missed` (a day someone was not offered
+it because every spot was taken). Never a phone number, a name or a word of a text.
 
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`

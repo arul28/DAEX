@@ -540,6 +540,8 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
           handoff: tab.handoff
             ? {
               reason: tab.handoff.reason,
+              requestedByChatSessionId: tab.handoff.requestedByChatSessionId,
+              startedAt: tab.handoff.startedAt,
               previousOwner: {
                 laneId: tab.handoff.previousOwner.laneId,
                 chatSessionId: tab.handoff.previousOwner.chatSessionId,

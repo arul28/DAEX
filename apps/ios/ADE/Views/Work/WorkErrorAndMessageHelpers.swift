@@ -548,7 +548,7 @@ struct WorkChatMessageFold {
       // its sender's note in the text (desktop `hasMessageSource`).
       let fromSender = envelope.userMessageProvenance != nil
         || envelope.userMessageBotAuthor != nil
-        || envelope.userMessageSentThroughMcp
+        || envelope.userMessageCarriesSenderNote
         || envelope.userMessageAdeReason == "chat_wait"
         || envelope.userMessageAdeReason == "automation_message"
       let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
@@ -574,7 +574,9 @@ struct WorkChatMessageFold {
       if envelope.userMessageAdeReason == "cto_child_report"
           || envelope.userMessageAdeReason == "cto_review"
           || envelope.userMessageAdeReason == "cto_reaction_action"
-          || envelope.userMessageAdeReason == "cto_reaction_wake" { return }
+          || envelope.userMessageAdeReason == "cto_reaction_wake"
+          // A take over or hand back told to the running turn: the hold's card shows it.
+          || envelope.userMessageAdeReason == "tool_hold" { return }
       if let steerId {
         consumedSettledSteerIds.insert(steerId)
         if hiddenSteerIds.contains(steerId) { return }
@@ -1733,7 +1735,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
-  envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
+  envelope.userMessageCarriesSenderNote = entry.userMessageCarriesSenderNote
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
   envelope.userMessageIsCardAnswer = entry.userMessageIsCardAnswer
@@ -2558,7 +2560,8 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
-      applePlanCard: workReadApplePlanCard(request)
+      applePlanCard: workReadApplePlanCard(request),
+      scoutTextingCard: workReadScoutTextingCard(request)
     )
   }
 

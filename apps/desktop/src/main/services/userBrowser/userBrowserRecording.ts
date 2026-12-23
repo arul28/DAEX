@@ -555,6 +555,8 @@ export function createUserBrowserRecordingController(deps: UserBrowserRecordingD
       typeText: "type",
       fill: "type",
       clear: "type",
+      signin: "type",
+      signup: "type",
       dispatchKey: "key",
       scroll: "scroll",
       navigate: "navigate",

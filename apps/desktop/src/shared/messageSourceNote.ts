@@ -10,6 +10,7 @@ export const MESSAGE_SOURCE_NOTE = {
   mcp: "DAEX note: sent through DAEX MCP by",
   cto: "DAEX note: the CTO chat sent this message",
   ask: "DAEX note: a question from",
+  phoneText: "DAEX note: the person sent this by text from their phone.",
 } as const;
 
 /** What older builds wrote; stored texts keep it. */
@@ -22,12 +23,13 @@ const NOTE_PREFIXES: readonly string[] = [...Object.values(MESSAGE_SOURCE_NOTE),
 
 /**
  * The host marked the message as another sender's (`messageSourceNote` reads
- * the same fields), so it may carry a note. A person's own text never does.
+ * the same fields), or as sent by text, so it may carry a note. What the
+ * person typed in the chat never does.
  */
 export function hasMessageSource(metadata: unknown): boolean {
   if (!metadata || typeof metadata !== "object") return false;
   const fields = metadata as Record<string, unknown>;
-  if (fields.agentRelay || fields.remoteMcp || fields.sentBy || fields.botReply) return true;
+  if (fields.agentRelay || fields.remoteMcp || fields.sentBy || fields.botReply || fields.phoneText) return true;
   // A message DAEX passed on to a chat that moved to another machine carries
   // its sender's note in the text, since the metadata naming them stayed on
   // the copy it left.

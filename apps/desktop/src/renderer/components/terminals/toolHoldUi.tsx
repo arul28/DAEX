@@ -50,7 +50,8 @@ export type HandBackHandler = (note: string | null) => void | Promise<boolean>;
 /**
  * The optional one-line note and Done — hand back. Enter in the note hands
  * back too. `withNote` false (a browser sign-in, which carries no note) shows
- * the button alone.
+ * the button alone. A card keeps the note behind "Add a note", so its buttons
+ * stay on one row in a narrow chat; the field then takes a row of its own.
  */
 export function HandBackNote({
   onHandBack,
@@ -72,6 +73,7 @@ export function HandBackNote({
   testIdPrefix: string;
 }) {
   const [note, setNote] = useState("");
+  const [noteOpen, setNoteOpen] = useState(size === "bar");
   const handBack = () => {
     if (disabled) return;
     const text = note.trim();
@@ -85,9 +87,20 @@ export function HandBackNote({
   const height = size === "bar" ? "h-7 rounded-[7px]" : "h-8 rounded-[8px]";
   return (
     <>
-      {withNote ? (
+      {withNote && !noteOpen ? (
+        <button
+          type="button"
+          onClick={() => setNoteOpen(true)}
+          className={cn("inline-flex shrink-0 items-center px-2 font-sans text-[12px] font-medium text-fg/60 transition-colors hover:text-fg", height)}
+          data-testid={`${testIdPrefix}-add-note`}
+        >
+          Add a note
+        </button>
+      ) : null}
+      {withNote && noteOpen ? (
         <input
           value={note}
+          autoFocus={size === "card"}
           onChange={(event) => setNote(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
@@ -96,12 +109,12 @@ export function HandBackNote({
             }
           }}
           maxLength={TOOL_HOLD_NOTE_MAX_CHARS}
-          placeholder="Note for the agent (optional)"
+          placeholder={size === "bar" ? "Note (optional)" : "What should the agent know?"}
           aria-label="Note for the agent"
           className={cn(
             "min-w-0 flex-1 border border-fg/[0.10] font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--hand-back-accent)] focus:outline-none",
             height,
-            size === "bar" ? "bg-bg/60 px-2" : "min-w-[10rem] bg-bg/50 px-2.5",
+            size === "bar" ? "bg-bg/60 px-2" : "order-first basis-full bg-bg/50 px-2.5",
           )}
           style={{ ["--hand-back-accent" as string]: accent }}
           data-testid={`${testIdPrefix}-note`}
@@ -114,7 +127,7 @@ export function HandBackNote({
         className={cn(
           "inline-flex shrink-0 items-center gap-1.5 font-sans font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60",
           height,
-          size === "bar" ? "px-2.5 text-[12px]" : "px-3 text-[12.5px]",
+          size === "bar" ? "px-2.5 text-[12px]" : "ml-auto px-3 text-[12.5px]",
         )}
         style={{ background: accent }}
         title={title}

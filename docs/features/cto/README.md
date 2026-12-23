@@ -439,7 +439,10 @@ A written reply, a reaction, or nothing:
 Both reach Claude in-process and other providers through the internal `daex-cto`
 MCP server, landing in `endCtoTurnQuietly()` / `reactToCtoMessage()`. After either,
 the turn's later text is dropped (👀 excepted: it promises an answer). Quiet ends at
-`done`, the next turn, or when the turn reads a new message. When a mid-task person
+`done`, the next turn, or when the turn reads a new message. It also ends when a
+command or helper that still ran at `noReply()` finishes in the same turn: an ACP
+agent keeps one turn open until its background work ends, so the text after that is
+the answer (`noteCtoRunningWork()`; the tool result tells the scout so). When a mid-task person
 message landed right as the previous turn ended and is handled in the immediately
 following turn, `noteCtoSteerStarted()` / `ctoPendingMidTaskReactTarget()` lets
 `react` target it; any other turn that read no person message may only swap a

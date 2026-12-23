@@ -33,6 +33,7 @@ export type ChatNotice = {
     texts: string[];
     submittedAt: string;
     alreadyThere: number;
+    threadReviewSignature?: string | null;
     putBack?: {
       text: string;
       attachments: readonly unknown[];

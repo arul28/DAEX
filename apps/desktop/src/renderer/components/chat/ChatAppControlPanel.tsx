@@ -62,7 +62,7 @@ import {
 } from "../terminals/workToolChrome";
 import { WorkToolPreviewControls } from "../terminals/workToolPreviewControls";
 import { appControlAppName } from "../terminals/useWorkToolStatuses";
-import { useWorkToolsMaximize } from "../terminals/workToolsMaximize";
+import { useToolRowsAbove, useWorkToolsMaximize } from "../terminals/workToolsMaximize";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
 import { floatWorkLiveCardForChat } from "./chatCompanionUiState";
@@ -1453,7 +1453,8 @@ export function ChatAppControlPanel({
    * which is where the floating player lives; a chat drawer has no pane to
    * minimize into.
    */
-  const canFloat = Boolean(maximize && sessionId && projectStateKey);
+  const rowsAbove = useToolRowsAbove();
+  const canFloat = Boolean(maximize && !rowsAbove && sessionId && projectStateKey);
   const showFloating = useCallback(() => {
     if (!sessionId || !projectStateKey) return;
     floatWorkLiveCardForChat(sessionId, "app-control");

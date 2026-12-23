@@ -16,6 +16,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../shared/types";
 import { machineBlockedReason, type LaneMachine } from "./laneMachineRouting";
+import { useAccountOwnedDropEpoch } from "./accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 import { withMachineTimeout } from "./projectMachines";
 
 /** Why one machine's part of a merged list is missing or stale. */
@@ -76,8 +78,18 @@ export function useForeignMachineReads<T>(
   const dataRef = useRef(dataByMachine);
   dataRef.current = dataByMachine;
   const seqRef = useRef(new Map<string, number>());
+  const accountEpoch = useAccountOwnedDropEpoch();
   /** The pin each machine's data was read through; data from an older pin is dropped. */
   const dataPinKeyRef = useRef(new Map<string, string>());
+
+  const previousEpoch = useRef(accountEpoch);
+  useEffect(() => {
+    if (previousEpoch.current === accountEpoch) return;
+    previousEpoch.current = accountEpoch;
+    dataPinKeyRef.current.clear();
+    setDataByMachine({});
+    setLoadByMachine({});
+  }, [accountEpoch]);
 
   const foreign = useMemo(() => machines.filter((machine) => !machine.isActiveBinding), [machines]);
   const foreignRef = useRef(foreign);
@@ -98,6 +110,8 @@ export function useForeignMachineReads<T>(
   }, []);
 
   const readMachine = useCallback((machine: LaneMachine) => {
+    const seq = (seqRef.current.get(machine.machineId) ?? 0) + 1;
+    seqRef.current.set(machine.machineId, seq);
     const offline = !machine.online ? machineBlockedReason(machine) : null;
     if (offline) {
       setLoad(machine.machineId, { machineName: machine.machineName, status: "offline", message: offline });
@@ -108,8 +122,9 @@ export function useForeignMachineReads<T>(
       setLoad(machine.machineId, null);
       return;
     }
-    const seq = (seqRef.current.get(machine.machineId) ?? 0) + 1;
-    seqRef.current.set(machine.machineId, seq);
+    const stamp = accountReadStamp();
+    const isCurrent = () => seqRef.current.get(machine.machineId) === seq && isAccountReadCurrent(stamp)
+      && foreignRef.current.some(candidate => candidate.machineId === machine.machineId && candidate.pin?.key === pin.key);
     const previous = dataPinKeyRef.current.get(machine.machineId) === pin.key
       ? dataRef.current[machine.machineId]
       : undefined;
@@ -118,14 +133,13 @@ export function useForeignMachineReads<T>(
     }
     void withMachineTimeout(readRef.current({ ...machine, pin }, previous), machine.machineName)
       .then((next) => {
-        if (seqRef.current.get(machine.machineId) !== seq) return;
-        if (!foreignRef.current.some((candidate) => candidate.machineId === machine.machineId)) return;
+        if (!isCurrent()) return;
         dataPinKeyRef.current.set(machine.machineId, pin.key);
         setDataByMachine((current) => ({ ...current, [machine.machineId]: next }));
         setLoad(machine.machineId, null);
       })
       .catch((err: unknown) => {
-        if (seqRef.current.get(machine.machineId) !== seq) return;
+        if (!isCurrent()) return;
         setLoad(machine.machineId, {
           machineName: machine.machineName,
           status: "error",
@@ -176,7 +190,7 @@ export function useForeignMachineReads<T>(
     setDataByMachine((current) => keep(current, true));
     setLoadByMachine((current) => keep(current, false));
     refresh();
-  }, [active, refresh, signature]);
+  }, [accountEpoch, active, refresh, signature]);
 
   return { dataByMachine, loadByMachine, refresh, refreshMachine, setMachineData };
 }

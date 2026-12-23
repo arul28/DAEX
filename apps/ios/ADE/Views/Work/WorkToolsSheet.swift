@@ -47,6 +47,8 @@ struct WorkToolsSheet: View {
   var initialState: WorkToolsLaneState?
   /// The tab the opener watched, until the person picks another.
   var initialTabId: String?
+  @ObservedObject private var chatHolds = WorkChatToolHoldsStore.shared
+  @ObservedObject private var holdRuns = WorkToolHoldRuns.shared
 
   /// Poll cadence while the sheet is visible. Slow enough to be free on a
   /// cellular link, fast enough that switching tools on the Mac reads as live.
@@ -122,11 +124,15 @@ struct WorkToolsSheet: View {
   @State private var browserInput = LiveInputQueue<WorkToolsBrowserTabInputEvent>()
   @State private var browserNotice: String?
   @State private var browserViewportState: WorkToolsBrowserViewportState = .idle
+  /// The computer's layout note the person closed.
+  @State private var dismissedViewportNote: String?
   @State private var browserViewportChangeId = 0
   @State private var browserViewportRequestedAt: Date?
   /// Recorded before sending, so a lost reply can be reconciled even after dismissal.
   @State private var browserHold: BrowserToolHold?
   @State private var browserHoldNeedsRelease = false
+  /// The `givenControlKey` whose control another device took.
+  @State private var lostGivenControl: String?
   /// The HTTP sign-in this phone answered or cancelled: its sheet stays closed
   /// until the next frame says the page moved on (or asks again, with a new id).
   @State private var answeredHttpAuthId: String?
@@ -204,6 +210,12 @@ struct WorkToolsSheet: View {
   @State private var previewPhoneSizeOverride: Bool? = nil
   @State private var lastPreviewRenderedViewport: WorkToolsBrowserViewport? = nil
   #endif
+
+  /// A scout's own browser, not a lane's (`SyncService.botToolLaneId`).
+  private var isScout: Bool { botToolTarget(laneId: laneId) != nil }
+
+  /// The chat the browser is shown for, so a take-over made in it is this view's too.
+  private var chatSessionId: String? { stage?.chatSessionId }
 
   /// The host serves live frames of a browser tab.
   private var supportsLiveBrowser: Bool {
@@ -291,6 +303,13 @@ struct WorkToolsSheet: View {
     // Live frames only while the browser sheet is on screen and the app is in
     // front: leaving either changes the key, which cancels the poll.
     .task(id: livePollKey) { await pollLiveFrames() }
+    // After the key's own change dropped control: a person who comes back from
+    // a password app is in the page again, with no second Take over.
+    .task(id: givenControlKey) { await startGivenControl() }
+    .task(id: chatSessionId) {
+      guard tool == .browser, let chatSessionId else { return }
+      await chatHolds.refresh(sessionId: chatSessionId, laneId: laneId, using: syncService)
+    }
     .onChange(of: livePollKey) { _, _ in stopBrowserInput() }
     .onChange(of: scenePhase) { _, phase in
       if phase == .inactive { browserInput.cancelAll() }
@@ -302,6 +321,8 @@ struct WorkToolsSheet: View {
       inControl: browserInControl,
       update: updateSurface,
       onControlLost: { loss in
+        // Never taken back from the other device without a press.
+        if loss == .taken { lostGivenControl = givenControlKey }
         requestBrowserControl(false)
         browserNotice = loss.message
       }
@@ -508,15 +529,15 @@ struct WorkToolsSheet: View {
         canControl: canControlBrowser,
         inControl: browserInControl,
         controlBusy: browserControlBusy,
-        pausedAgent: browserHold != nil,
+        pausedAgent: returnsToAgent,
         agentBrowsing: isAgentUsingWatchedTab || isAgentUsingBrowser,
         handoffReason: handoffReason,
-        setControl: { active, reload in
-          if !active, browserInControl, currentBrowserControlRequestId != nil {
-            browserHold?.explicitHandBack = true
-          }
-          requestBrowserControl(active, reloadOnAcquire: reload)
+        takeOver: { reload in
+          lostGivenControl = nil
+          requestBrowserControl(true, reloadOnAcquire: reload)
         },
+        stopControl: handBackBrowser,
+        dropControl: { requestBrowserControl(false) },
         send: { event in
           // Back, Reload and an address count as use of the page, as a touch does.
           surface.noteControlActivity()
@@ -534,6 +555,7 @@ struct WorkToolsSheet: View {
           if case .blocked = browserViewportState {
             browserViewportState = .idle
             pendingBlockedViewportIsPhone = nil
+            dismissedViewportNote = viewportNote(in: liveFrameInfo)
           }
         },
         navigation: info?.navigation,
@@ -570,7 +592,9 @@ struct WorkToolsSheet: View {
       }
       return WorkToolsBrowserStandIn(
         title: "No page open",
-        detail: "Open a dev server, or start browsing on your computer.",
+        detail: isScout
+          ? "Ask for a website in the chat. It opens here, and you can take over to sign in."
+          : "Open a dev server, or start browsing on your computer.",
         action: supportsDevServers ? (.tabs, "Dev servers", "server.rack") : nil
       )
     }
@@ -609,7 +633,9 @@ struct WorkToolsSheet: View {
           Text("No page open")
             .font(.headline)
             .foregroundStyle(ADEColor.textPrimary)
-          Text(state?.browser == nil ? browserUnavailableMessage : "Open a dev server below or start browsing on your computer.")
+          Text(state?.browser == nil ? browserUnavailableMessage : isScout
+            ? "Ask for a website in the chat. It opens here, and you can take over to sign in."
+            : "Open a dev server below or start browsing on your computer.")
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .multilineTextAlignment(.center)
@@ -732,7 +758,7 @@ struct WorkToolsSheet: View {
           }
         }
       } else {
-        Text(state?.browser == nil ? browserUnavailableMessage : "No tabs are open in this lane.")
+        Text(state?.browser == nil ? browserUnavailableMessage : isScout ? "No tabs are open." : "No tabs are open in this lane.")
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -923,6 +949,7 @@ struct WorkToolsSheet: View {
     }
     #endif
     browserPhoneSize = isPhone
+    dismissedViewportNote = nil
     browserViewportChangeId += 1
     browserViewportRequestedAt = Date()
     browserViewportState = .applying(isPhone: isPhone)
@@ -953,9 +980,73 @@ struct WorkToolsSheet: View {
     return id
   }
 
+  /// Set while the person already has the page on screen: the agent handed it
+  /// over, or they pressed Take over in the chat on this phone. Control then
+  /// starts with the picture.
+  private var givenControlKey: String? {
+    #if DEBUG
+    if previewLiveBrowser { return nil }
+    #endif
+    // Back in the app, the link takes a moment longer than the last picture.
+    guard let pollKey = livePollKey, canControlBrowser, syncService.isLaneMachineConnected(laneId: laneId),
+      surface.showsLive || liveFrame != nil, liveFrameTabId == liveTabId else { return nil }
+    if let handoff = visibleTabs.first(where: { $0.id == liveTabId })?.handoff { return "\(pollKey)|\(handoff.startedAt)" }
+    guard let chatSessionId, let hold = chatHolds.hold(sessionId: chatSessionId, kind: "browser"),
+      hold.isHeld, holdRuns.tookOver(hold.holdId) else { return nil }
+    return "\(pollKey)|\(hold.holdId)"
+  }
+
+  /// Starts control for `givenControlKey`; a try the computer didn't take is made again.
+  private func startGivenControl() async {
+    guard let given = givenControlKey else { return }
+    for wait in [0, 2, 4, 8] {
+      try? await Task.sleep(for: .seconds(wait))
+      if Task.isCancelled || browserInControl || lostGivenControl == given { return }
+      requestBrowserControl(true)
+      await browserControlLoopTask?.value
+    }
+  }
+
+  /// Stop control gives the page back to an agent that waits for it.
+  private var returnsToAgent: Bool {
+    browserHold != nil || visibleTabs.first { $0.id == liveTabId }?.handoff != nil
+      || chatSessionId.flatMap { chatHolds.hold(sessionId: $0, kind: "browser") }?.isHeld == true
+  }
+
+  /// The person is done with the page: their control ends, and so does what the
+  /// agent waits on.
+  private func handBackBrowser() {
+    guard browserInControl else { return requestBrowserControl(false) }
+    if currentBrowserControlRequestId != nil { browserHold?.explicitHandBack = true }
+    // This view's own hold goes back with its control. One taken in the chat does not.
+    let chatHeld = browserHold == nil
+    requestBrowserControl(false)
+    if let liveTabId { handBackSignIn(tabId: liveTabId) }
+    if chatHeld {
+      releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "browser", laneId: laneId, using: syncService) { message in
+        browserNotice = message
+      }
+    }
+  }
+
+  /// Hand back on a page the agent handed over for a sign-in: the agent goes on with it.
+  private func handBackSignIn(tabId: String) {
+    guard let handoff = visibleTabs.first(where: { $0.id == tabId })?.handoff else { return }
+    let lane = laneId
+    Task {
+      let ended = (try? await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: lane, event: .handBack(handoff))) ?? false
+      guard lane == laneId else { return }
+      if !ended {
+        browserNotice = "Couldn't hand the page back. Try again."
+        ADEHaptics.error()
+      }
+      await refresh()
+    }
+  }
+
   // A refresh can switch the watched tab before SwiftUI delivers onChange.
   private var currentBrowserControlRequestId: UUID? {
-    guard let request = browserControlRequest, request.pollKey == livePollKey else { return nil }
+    guard let request = browserControlRequest, request.pollKey == watchedPageKey else { return nil }
     return request.id
   }
 
@@ -1200,8 +1291,9 @@ struct WorkToolsSheet: View {
 
   // MARK: - Live tab
 
-  /// The tab the live picture shows: the one the person tapped, else the tab
-  /// an agent is driving right now, else the active tab, else the first.
+  /// The tab the live picture shows: the one the person tapped, else the one
+  /// an agent waits on them for, else the tab an agent is driving right now,
+  /// else the active tab, else the first.
   private var liveTabId: String? {
     let tabs = visibleTabs
     guard !tabs.isEmpty else { return nil }
@@ -1209,6 +1301,7 @@ struct WorkToolsSheet: View {
     #if DEBUG
     if previewLiveBrowser { return tabs.first(where: \.active)?.id ?? tabs.first?.id }
     #endif
+    if let handed = tabs.first(where: { $0.handoffReason != nil }) { return handed.id }
     if let agentTab = (state?.agentBrowserPresence ?? []).compactMap(\.tabId)
       .first(where: { id in tabs.contains { $0.id == id } }) {
       return agentTab
@@ -1221,7 +1314,14 @@ struct WorkToolsSheet: View {
   private var livePollKey: String? {
     // A brief inactive interval while folding shouldn't hand an agent's
     // tab back. Backgrounding still ends the watch and releases control.
-    guard tool == .browser, stage != nil, scenePhase != .background, supportsLiveBrowser, let liveTabId else { return nil }
+    guard scenePhase != .background else { return nil }
+    return watchedPageKey
+  }
+
+  /// The watched page, whatever the app's own state. A task that started as the
+  /// app left the front keeps that old state, and can still run on return.
+  private var watchedPageKey: String? {
+    guard tool == .browser, stage != nil, supportsLiveBrowser, let liveTabId else { return nil }
     return "\(laneId)|\(liveTabId)"
   }
 
@@ -1382,6 +1482,12 @@ struct WorkToolsSheet: View {
     }
   }
 
+  /// Why the computer keeps its own layout for this page, in its words.
+  private func viewportNote(in answer: WorkToolsBrowserTabFrame?) -> String? {
+    guard let note = answer?.viewportNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else { return nil }
+    return note
+  }
+
   /// Updates `browserViewportState` from the host's response so layout changes
   /// are verified and blocked states always surface an actionable reason.
   private func reconcileViewportState(
@@ -1395,10 +1501,12 @@ struct WorkToolsSheet: View {
     guard requestChangeId == browserViewportChangeId, targetPhone == activeBrowserPhoneSize else {
       return
     }
-    if let note = answer.viewportNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-      browserViewportState = .blocked(note)
+    if let note = viewportNote(in: answer) {
+      // Each read repeats the note, so one the person closed stays closed.
+      browserViewportState = note == dismissedViewportNote ? .idle : .blocked(note)
       return
     }
+    dismissedViewportNote = nil
     if askedViewport != nil {
       if answer.viewportApplied == true {
         // A host acknowledgement alone cannot prove the displayed image reflowed.

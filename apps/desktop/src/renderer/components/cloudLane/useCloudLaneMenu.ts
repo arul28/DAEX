@@ -1,0 +1,147 @@
+import { Package, SunHorizon, Trash } from "@phosphor-icons/react";
+import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
+import { machineIdForBinding } from "../../../shared/machineIdentity";
+import type { OpenProjectBinding } from "../../../shared/types";
+import { useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
+import { adeCloudLaneMachineKey, wakeAdeCloudLane } from "../../state/adeCloudLaneWake";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { useRootAppStore } from "../../state/appStore";
+import { noteCloudPersonStart } from "../../state/cloudAdsSent";
+import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import type { LaneMenuAction } from "../lanes/laneContextMenuItems";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
+import { cloudLaneComputerOfLane, cloudLaneLifeAvailable } from "./cloudLaneActions";
+import { useCloudLanePendingPower } from "./cloudLanePendingPower";
+import { cloudLanePower, type CloudLanePower } from "./cloudLaneStatus";
+import { useCloudLanesWithoutComputer } from "./cloudLaneStores";
+import {
+  CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,
+  canDeleteCloudLaneWithoutComputer,
+  cloudLaneWithoutComputerRowNow,
+  deleteCloudLaneWithoutComputer,
+} from "./cloudLanesWithoutComputer";
+import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
+
+/** What a menu offers for the DAEX Cloud computer of a lane. */
+export type CloudLaneMenu = {
+  /** Its computer is not connected here ("asleep") or was deleted ("gone"); null while it is awake. */
+  rest: "asleep" | "gone" | null;
+  /** The computer's state in a menu's heading: "Computer is asleep". */
+  label: string;
+  /** Whether Manage lane works now: an asleep lane's size, free and delete are the account's. */
+  canManage: boolean;
+  /** Wakes (or starts) the computer; null when it is not resting, or already on its way. */
+  wake: LaneMenuAction | null;
+  /** Free computer and Delete lane, as the account lets this window do them. */
+  life: LaneMenuAction[];
+};
+
+function restLabel(power: CloudLanePower, mac: boolean): string {
+  const noun = mac ? "Mac" : "Computer";
+  switch (power) {
+    case "asleep":
+      return mac ? "Mac is stopped" : "Computer is asleep";
+    case "waking":
+      return mac ? "Mac is starting" : "Computer is waking";
+    case "stopping":
+      return mac ? "Mac is stopping" : "Computer is going to sleep";
+    default:
+      return `${noun} isn't connected`;
+  }
+}
+
+/**
+ * The DAEX Cloud part of every lane and chat menu, one rule for all of them
+ * (Work's lane headers and rows, the Lanes list). Everything here is account
+ * level, by the computer's id, so it works the same asleep and awake. Null
+ * for a lane that is not on DAEX Cloud.
+ */
+export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
+  laneId: string | null;
+  laneName: string | null;
+  pin: OpenProjectBinding | null | undefined;
+  onClose: () => void;
+}): CloudLaneMenu | null {
+  const { computers } = useAdeCloudLaneComputers();
+  const atRest = useRootAppStore(() => cloudMachineKeyAtRest(pin) != null);
+  const gone = useRootAppStore(() => cloudComputerGone(pin));
+  const { lanes: keptLanes, known: keptKnown } = useCloudLanesWithoutComputer(gone);
+  const found = laneId && !gone ? cloudLaneComputerOfLane(pin, laneId, computers) : null;
+  const computer = found ? computers.find((entry) => entry.instanceId === found.instanceId) ?? null : null;
+  const pendingPower = useCloudLanePendingPower(computer?.instanceId);
+  const waking = useCloudMachineWakeInFlight(atRest ? adeCloudLaneMachineKey(pin) : null);
+  const name = laneName?.trim() || computer?.laneName || "this lane";
+  const action = (key: string, label: string, icon: LaneMenuAction["icon"], run: () => void, danger = false): LaneMenuAction => ({
+    kind: "action",
+    key,
+    label,
+    icon,
+    ...(danger ? { danger: true } : {}),
+    onSelect: () => { onClose(); run(); },
+  });
+
+  if (gone) {
+    const kept = keptLanes.find((entry) => entry.laneId === laneId) ?? null;
+    const ready = !cloudLaneLifeAvailable() || keptKnown;
+    return {
+      rest: "gone",
+      label: "Computer deleted",
+      canManage: false,
+      wake: null,
+      life: laneId && ready && canDeleteCloudLaneWithoutComputer({ kept })
+        ? [action("cloud-delete", CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL, Trash, () => {
+          void deleteCloudLaneWithoutComputer(cloudLaneWithoutComputerRowNow(laneId, kept, name));
+        }, true)]
+        : [],
+    };
+  }
+  if (!computer && !atRest) return null;
+
+  const mac = computer?.os === "mac";
+  const macPhase = computer?.macPhase ?? null;
+  const power = pendingPower ?? cloudLanePower({
+    state: computer?.state ?? "asleep",
+    waking,
+    resting: atRest,
+    online: !atRest,
+    macPhase,
+    unavailable: computer?.unavailable === true,
+  });
+  const startable = power === "asleep" || (mac && macPhase === "start_failed" && power === "trouble" && computer?.unavailable !== true);
+  const life: LaneMenuAction[] = [];
+  if (computer && cloudLaneLifeAvailable()) {
+    const { instanceId } = computer;
+    // A Mac whose drive is lost has nothing to push from: the server refuses to free it.
+    if (macPhase !== "drive_lost") {
+      life.push(action("cloud-free", mac ? "Delete the Mac, keep lane" : "Free computer", Package, () => {
+        void freeCloudLaneWithConfirm({
+          instanceId,
+          laneName: name,
+          onDone: refreshCloudMachines,
+          mac: mac ? { stopped: macPhase === "stopped" || macPhase === "start_failed" } : null,
+        });
+      }));
+    }
+    life.push(action("cloud-delete", "Delete lane", Trash, () => {
+      void deleteCloudLaneWithCheck({
+        instanceId,
+        laneName: name,
+        askFirst: true,
+        onDeleted: () => { if (pin) requestCrossMachineLanesForMachine(machineIdForBinding(pin)); },
+      });
+    }, true));
+  }
+  return {
+    rest: atRest ? "asleep" : null,
+    label: restLabel(power, mac),
+    canManage: computer != null,
+    wake: atRest && startable
+      ? action("cloud-wake", mac ? `Start ${CLOUD_MAC_NAME}` : "Wake computer", SunHorizon, () => {
+        // The person's own Wake: Pricing v3 counts it as use. A failed wake says why in its own toast.
+        void noteCloudPersonStart(computer?.instanceId).then(() => { wakeAdeCloudLane(pin); });
+      })
+      : null,
+    life,
+  };
+}

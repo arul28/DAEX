@@ -48,6 +48,7 @@ export function useLiveSurface(args: {
 
   const surface = target?.surface ?? null;
   const targetId = target ? (target.surface === "browser" ? target.tabId : target.laneId) : null;
+  const laneId = target?.laneId ?? null;
   const pinKey = pin?.key ?? null;
   const supported = typeof window.ade?.workTools?.surfaceStreamTicket === "function";
 
@@ -57,7 +58,7 @@ export function useLiveSurface(args: {
     const requestGrant = api?.surfaceControlGrant;
     if (!surface || !targetId || !requestTicket || !requestGrant) return undefined;
     const session = createLiveSurfaceSession({
-      target: surface === "browser" ? { surface, tabId: targetId } : { surface, laneId: targetId },
+      target: surface === "browser" ? { surface, tabId: targetId, laneId } : { surface, laneId: targetId },
       canvas: latest.current.canvas?.() ?? ownCanvasRef.current!,
       requestTicket: (request) => requestTicket(request, latest.current.pin),
       requestGrant: (request) => requestGrant(request, latest.current.pin),
@@ -73,7 +74,7 @@ export function useLiveSurface(args: {
       // The picture on the canvas is this target's last one; the next target starts without it.
       setState(INITIAL_LIVE_SURFACE_STATE);
     };
-  }, [control, pinKey, supported, surface, targetId]);
+  }, [control, laneId, pinKey, supported, surface, targetId]);
 
   useEffect(() => {
     sessionRef.current?.setPaused(paused);

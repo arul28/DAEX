@@ -40,14 +40,13 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import { BRAND } from "../../../shared/brand";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { isImeComposing } from "../../lib/imeComposition";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { useChatPaneScope } from "./agentChatApi";
-import { CardError, CardReceipt } from "./composerCardParts";
+import { CardError, CardReceipt, useCardAsker } from "./composerCardParts";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
 import "./cloudLaneApprovalCard.css";
@@ -104,9 +103,8 @@ export function CloudLaneApprovalComposer({
   chatProvider?: string | null;
 }) {
   const scoutLook = useCtoLook();
+  const { family: askerFamily, name: asker } = useCardAsker(request.source, chatProvider);
   const scoutName = useChatPaneScope()?.scoutName;
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = scoutName || providerDisplayName(askerFamily);
   const [menuOpen, setMenuOpen] = useState(false);
   const splitRef = useRef<HTMLDivElement | null>(null);
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);

@@ -2,7 +2,7 @@
 import SwiftUI
 
 @MainActor
-private enum WorkPreviewData {
+enum WorkPreviewData {
   // The lane mirrors the local .ade database in this worktree. This checkout
   // does not currently have saved chat sessions, so the chat transcript below
   // is representative data attached to that real lane.
@@ -2285,6 +2285,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botSettingsMemory = "bot-settings-memory"
   case botSettingsComputer = "bot-settings-computer"
   case botSettingsOffline = "bot-settings-offline"
+  case botSettingsTexting = "bot-settings-texting"
   /// The launch update gate: the phone's cover (App Store, TestFlight) and a
   /// machine's card (from the phone, too old, ADE Cloud). See `UpdateGateViews.swift`.
   case updateGatePhone = "update-gate-phone"
@@ -2315,6 +2316,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleNoMac = "cloud-iphone-idle-nomac"
   case cloudIphoneIdleRevyl = "cloud-iphone-idle-revyl"
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
+  /// A scout's texting setup card; `-scoutTexts` picks the step (`BotsPreviews`).
+  case scoutTextingCard = "scout-texting-card"
   /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
   /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   case applePlanPreview = "apple-plan-preview"
@@ -2885,6 +2888,8 @@ struct ADEPreviewScreenHost: View {
       BotSettingsPreviewScreen(route: .home)
     case .botSettingsOffline:
       BotSettingsPreviewScreen(route: .memory, offline: true)
+    case .botSettingsTexting:
+      BotSettingsPreviewScreen(route: ProcessInfo.processInfo.arguments.contains("-scoutTextsHome") ? nil : .texting, texts: BotsPreviewData.texts)
     case .updateGatePhone:
       PhoneUpdateGatePreviewHost()
     case .updateGatePhoneTestFlight:
@@ -2978,6 +2983,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanNamed: WorkApplePlanCardPreview(variant: "named")
     case .applePlanNamedLong: WorkApplePlanCardPreview(variant: "named-long")
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
+    case .scoutTextingCard: ScoutTextingCardPreview()
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
     case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")
@@ -5863,6 +5869,18 @@ private struct WorkToolHandoffCardsPreviewHost: View {
       "reason": "Sign in to the App Store Connect account, then hand it back.",
       "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 1), "expiresAt": Self.iso(minutesAgo: -14),
     ]),
+    // A long address must wrap at its "/", and never push the button aside.
+    Self.card("waiting-url", state: "live", title: "The agent handed you the browser", hold: [
+      "holdId": "hold-waiting-url", "kind": "browser", "origin": "agent", "phase": "waiting",
+      "reason": "Sign in at https://the-internet.herokuapp.com/login so I can continue",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 0.2), "expiresAt": Self.iso(minutesAgo: -14),
+    ]),
+    Self.card("held-reason", state: "live", title: "You have the browser", hold: [
+      "holdId": "hold-held-reason", "kind": "browser", "origin": "agent", "phase": "held",
+      "reason": "Sign in at https://the-internet.herokuapp.com/login so I can continue",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 2), "takenAt": Self.iso(minutesAgo: 1),
+      "expiresAt": Self.iso(minutesAgo: -27),
+    ]),
     Self.card("held", state: "live", title: "You have the iOS Simulator", hold: [
       "holdId": "hold-held", "kind": "ios", "origin": "person", "phase": "held",
       "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 3), "takenAt": Self.iso(minutesAgo: 3),
@@ -5893,6 +5911,8 @@ private struct WorkToolHandoffCardsPreviewHost: View {
       .padding(16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+    // The phone can open these tools, so the held cards show both buttons.
+    .environment(\.workHeldTools, WorkHeldTools(kinds: ["browser", "screen", "ios", "android"]))
   }
 }
 #endif

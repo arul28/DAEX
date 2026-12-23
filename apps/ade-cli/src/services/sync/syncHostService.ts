@@ -391,7 +391,7 @@ import {
 } from "./syncRemoteCommandService";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
-import { isBotScreenStreamAction } from "./botRemoteCommands";
+import { botActionNeedsConnection, isBotScreenStreamAction } from "./botRemoteCommands";
 import { MACHINE_DESKTOP_PROTOCOL_VERSION, isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import { isMachineDesktopStreamAction, machineDesktopCallerRefusal } from "../machineDesktop/machineDesktopRemoteCommands";
 import { getProcessMachineDesktopHost } from "../machineDesktop/machineDesktopProcessHost";
@@ -8232,7 +8232,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         const machineDesktopAction = isMachineDesktopSyncAction(payload.action);
         const machineDesktopStream = isMachineDesktopStreamAction(payload.action);
         const macDesktopConnectionId =
-          peer.authenticated && (payload.action.startsWith("macDesktop.") || botScreenStream || machineDesktopAction)
+          peer.authenticated && (payload.action.startsWith("macDesktop.") || botActionNeedsConnection(payload.action) || machineDesktopAction)
             ? peer.macDesktopConnectionId
             : undefined;
         const macDesktopStreamSink: MacDesktopSyncStreamSink | undefined =

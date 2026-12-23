@@ -162,6 +162,29 @@ describe("silent reaction wakes", () => {
       .toEqual({ kind: "reaction", targetKey: "message:u-1", emoji: "👀" });
   });
 
+  it("shows the answer a scout writes when its background command ends after noReply", () => {
+    const text = (value: string) => ({ type: "text" as const, text: value, turnId: "t-1" });
+    const command = (status: "running" | "completed") => ({
+      type: "command" as const, command: "check", cwd: "", output: "", itemId: "c-1", turnId: "t-1", status,
+    });
+    const quietTurn = (quiet: ReturnType<typeof newCtoQuietTurnState>["quiet"]) => {
+      const turn = newCtoQuietTurnState();
+      stepCtoQuietTurn(turn, { type: "user_message", messageId: "u-1", text: "What does it say?" }, "antigravity");
+      stepCtoQuietTurn(turn, command("running"), "antigravity");
+      turn.quiet = quiet;
+      expect(stepCtoQuietTurn(turn, text("Ok."), "antigravity")).toBe(true);
+      stepCtoQuietTurn(turn, command("completed"), "antigravity");
+      return turn;
+    };
+
+    const answered = quietTurn({ turnId: "t-1" });
+    expect(stepCtoQuietTurn(answered, text("."), "antigravity")).toBe(true);
+    expect(stepCtoQuietTurn(answered, text("It says 7."), "antigravity")).toBe(false);
+
+    // A reaction is the whole answer: the same result reopens nothing.
+    expect(stepCtoQuietTurn(quietTurn({ turnId: "t-1", reaction: true }), text("Done."), "antigravity")).toBe(true);
+  });
+
   it("never matches unrelated or third-party tools as noReply or delegation", () => {
     expect(isNoReplyToolName("other_noReply")).toBe(false);
     expect(isNoReplyToolName("mcp_other_noReply")).toBe(false);

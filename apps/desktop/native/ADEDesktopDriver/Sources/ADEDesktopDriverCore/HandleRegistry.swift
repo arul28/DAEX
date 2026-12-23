@@ -49,9 +49,11 @@ public enum HandleError: Error, Equatable {
     }
 }
 
-/// Live observations, newest last.
+/// Live observations, newest last. Each lane has its own: one driver serves every
+/// lane, and an agent that reads its screen must not move what another agent's
+/// "the button called Save" means, or use up the readings it still holds.
 public final class HandleRegistry: @unchecked Sendable {
-    /// How many observations stay resolvable.
+    /// How many of a lane's observations stay resolvable.
     ///
     /// Small on purpose: an agent acts on the screen it just looked at. Keeping
     /// a deep history would make a genuinely stale handle resolve, which is
@@ -59,6 +61,7 @@ public final class HandleRegistry: @unchecked Sendable {
     public static let defaultRetention = 8
 
     private struct Entry {
+        let laneId: String
         let observationId: String
         let elementCount: Int
     }
@@ -79,18 +82,26 @@ public final class HandleRegistry: @unchecked Sendable {
         Self.handle(observationId: observationId, index: index)
     }
 
-    /// Registers an observation and returns the ids retention dropped.
+    /// Registers a lane's observation and returns the ids retention dropped.
     @discardableResult
-    public func record(observationId: String, elementCount: Int) -> [String] {
+    public func record(laneId: String, observationId: String, elementCount: Int) -> [String] {
         lock.lock()
         defer { lock.unlock() }
         entries.removeAll { $0.observationId == observationId }
-        entries.append(Entry(observationId: observationId, elementCount: max(0, elementCount)))
-        var dropped: [String] = []
-        while entries.count > retention {
-            dropped.append(entries.removeFirst().observationId)
-        }
+        entries.append(Entry(laneId: laneId, observationId: observationId, elementCount: max(0, elementCount)))
+        let own = entries.filter { $0.laneId == laneId }.map(\.observationId)
+        let dropped = Array(own.dropLast(retention))
+        entries.removeAll { dropped.contains($0.observationId) }
         return dropped
+    }
+
+    /// Drops everything a lane that ended had observed, and returns the ids.
+    public func forget(laneId: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let own = entries.filter { $0.laneId == laneId }.map(\.observationId)
+        entries.removeAll { $0.laneId == laneId }
+        return own
     }
 
     public var activeObservationIds: [String] {
@@ -99,10 +110,17 @@ public final class HandleRegistry: @unchecked Sendable {
         return entries.map(\.observationId)
     }
 
-    public var newestObservationId: String? {
+    /// Each lane's newest observation.
+    public var newestObservationIds: [String] {
         lock.lock()
         defer { lock.unlock() }
-        return entries.last?.observationId
+        return Dictionary(entries.map { ($0.laneId, $0.observationId) }, uniquingKeysWith: { $1 }).values.sorted()
+    }
+
+    public func newestObservationId(laneId: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.last { $0.laneId == laneId }?.observationId
     }
 
     public func forget(observationId: String) {
@@ -133,13 +151,14 @@ public final class HandleRegistry: @unchecked Sendable {
         return ResolvedHandle(observationId: observationId, index: index)
     }
 
-    public func resolve(_ handle: String) throws -> ResolvedHandle {
+    /// Another lane's handle is refused as an old one is: its element is not on this lane's screen.
+    public func resolve(_ handle: String, laneId: String) throws -> ResolvedHandle {
         guard let parsed = Self.parse(handle) else {
             throw HandleError.malformed(handle)
         }
         lock.lock()
         defer { lock.unlock() }
-        guard let entry = entries.first(where: { $0.observationId == parsed.observationId }) else {
+        guard let entry = entries.first(where: { $0.observationId == parsed.observationId && $0.laneId == laneId }) else {
             throw HandleError.expired(handle)
         }
         guard parsed.index >= 0, parsed.index < entry.elementCount else {

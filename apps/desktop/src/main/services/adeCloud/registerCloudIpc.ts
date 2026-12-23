@@ -576,6 +576,7 @@ export function registerCloudIpc(args: {
   const machineCreatorDeps: CloudMachineCreatorDeps = {
     client: () => requireCloudProvider(credentials),
     getAccountToken,
+    getAccountUserId: () => account().getStatus().userId ?? null,
     directoryBaseUrl,
     listAccountMachines: args.listAccountMachines,
     renameMachine: args.renameMachine,

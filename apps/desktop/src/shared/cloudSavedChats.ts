@@ -14,6 +14,8 @@ import {
   type CloudChatRowSettings,
   type CloudChatTranscriptPage,
   type CloudComputerDeleteReason,
+  type CloudSessionEdit,
+  type CloudSessionEditResponse,
 } from "../../../account-directory/src/cloud/contract";
 import { bytesToBase64 } from "./base64";
 import type { CloudSavedChatProof } from "./cloudApiClient";
@@ -93,6 +95,9 @@ export type CloudSavedChatReadArgs = { machineKey: string; chatId: string; befor
 export type CloudSavedChatDeleteArgs = { machineKey: string; chatId: string };
 export type CloudSavedLaneDeleteArgs = { machineKey: string; laneId: string };
 export type CloudSavedChatsSettleArgs = { machineKey: string; chatIds: string[]; settled: boolean };
+/** A change to chats, CLIs or shells of a computer that is not awake; it does the same to its own at its next wake. */
+export type CloudSavedSessionsEditArgs = { machineKey: string; sessionIds: string[]; edit: CloudSessionEdit };
+export type { CloudSessionEdit, CloudSessionEditResponse };
 export type CloudSavedChatsSettleResult = { ok: true; chatIds: string[]; settledAt: string | null };
 /** One proof picture a saved chat cited, by the chat's own saved copy (`machineKey`, `chatId`). */
 export type CloudSavedChatProofArgs = { machineKey: string; chatId: string; artifactId: string };
@@ -122,6 +127,11 @@ export function cloudSavedChatPartUrl(base: string, machineKey: string, chatId: 
 
 export function cloudSavedChatLaneUrl(base: string, machineKey: string, laneId: string): string {
   return `${cloudSavedChatsUrl(base)}/${encodeURIComponent(machineKey)}/lanes/${encodeURIComponent(laneId)}`;
+}
+
+/** `/edits`, and `/edits/applied` where a computer answers for the ones it has done. */
+export function cloudSavedSessionEditsUrl(base: string, machineKey: string, step?: "applied"): string {
+  return `${cloudSavedChatsUrl(base)}/${encodeURIComponent(machineKey)}/edits${step ? `/${step}` : ""}`;
 }
 
 export function cloudSavedChatsSettleUrl(base: string, machineKey: string): string {

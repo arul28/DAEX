@@ -163,11 +163,11 @@ final class MacDesktopLiveSession: ObservableObject {
         let status = try await service.macDesktopGetStatus(laneId: laneId)
         guard token == generation else { return }
         guard status.supported else {
-          phase = .failed("This machine can't host a lane screen.")
+          phase = .failed("This computer can't give it a private screen.")
           return
         }
         guard let display = status.display else {
-          phase = .failed("The lane's screen is off.")
+          phase = .failed("The screen is off.")
           return
         }
         pictureWidth = display.width
@@ -742,6 +742,9 @@ final class MacDesktopControlHolder: ObservableObject {
   @Published private(set) var busy = false
   @Published var errorText: String?
   @Published var notice: String?
+  /// The person gave control back with Esc, unlike a lease that only ended:
+  /// the viewer hands the chat's hold back too.
+  var onReturn: (() -> Void)?
   /// When this phone last took the lease, so a poll that began before the
   /// take cannot read as someone else holding it.
   private(set) var takenAt: Date?

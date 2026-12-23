@@ -1,3 +1,4 @@
+import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
 import type { AgentChatGeminiVoiceTranscriptLine, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
 import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
@@ -10,10 +11,10 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
-import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
 import {
@@ -531,6 +532,7 @@ import {
   runMachineUpdateRemoteCommand,
   type MachineUpdatePairing,
 } from "./machineUpdateRemoteCommands";
+import type { BotToolAction } from "../../../../desktop/src/shared/botScreen";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /** Loaded on use: an ask for one provider's models starts its missing agent (`askForModels`). */
@@ -2362,7 +2364,8 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
   const musePermissionMode = asTrimmedString(value.musePermissionMode);
   const devinPermissionMode = asTrimmedString(value.devinPermissionMode);
   return {
-    laneId: requireString(value.laneId, "chat.launchCli requires laneId."),
+    // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
+    laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
     kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
     ...(model ? { model } : {}),
@@ -4432,7 +4435,7 @@ async function buildLaneListSnapshots(
   options: ListLanesArgs = {},
 ): Promise<LaneListSnapshot[]> {
   const [rawSessions, chatSessions, stateSnapshots, batchAssessment] = await Promise.all([
-    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ limit: 500 }))),
+    Promise.resolve(filedInCloudLane(args.laneService, withoutHiddenChats(args, args.sessionService.list({ limit: 500 })))),
     args.agentChatService?.listSessions(undefined, { includeAutomation: true }).catch(() => [])
       ?? Promise.resolve([]),
     Promise.resolve(args.laneService.listStateSnapshots()),
@@ -4558,8 +4561,9 @@ type RemoteCommandRegistrar = (
   scope?: SyncRemoteCommandDescriptor["scope"],
 ) => void;
 
-type RemoteCommandRegistrationDeps = {
-  args: SyncRemoteCommandServiceArgs;
+/** What a group of commands registers with: the services it names (`K`), or all of them. */
+type RemoteCommandRegistrationDeps<K extends keyof SyncRemoteCommandServiceArgs = keyof SyncRemoteCommandServiceArgs> = {
+  args: Pick<SyncRemoteCommandServiceArgs, K>;
   register: RemoteCommandRegistrar;
 };
 
@@ -4989,10 +4993,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     agentChatService: args.agentChatService,
     logger: args.logger,
   });
-  register("work.getSession", { viewerAllowed: true }, async (payload, context) =>
-    getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
+  register("work.getSession", { viewerAllowed: true }, async (payload, context) => {
+    const session = await getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
       hydrateResumeTargets: context.readOnly !== true,
-    }));
+    });
+    // A guest's rights are checked against the lane a session is stored in: it gets that one.
+    return session && context.readOnly !== true ? filedInCloudLane(args.laneService, [session])[0] : session;
+  });
   register("work.deleteSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "Session id is required.");
     await deleteSessionRowWithRuntimeCleanup({
@@ -5004,11 +5011,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.getSessionDelta", { viewerAllowed: true }, async (payload) =>
     args.sessionDeltaService?.getSessionDelta(parseSessionIdArgs(payload, "work.getSessionDelta").sessionId) ?? null);
-  register("work.listSessions", { viewerAllowed: true }, async (payload) => {
+  register("work.listSessions", { viewerAllowed: true }, async (payload, context) => {
     const filters = parseListSessionsArgs(payload);
-    const sessions = filters.openOnly
+    // A guest of the cloud lane gets no session of the main checkout: its rows keep their own lane.
+    const sessions = context.readOnly === true
+      ? await listRemoteWorkSessions(args, filters)
+      : filters.openOnly
       ? await listSessionsWithChatProjection(args, filters)
-      : await listRemoteWorkSessions(args, filters);
+      : await listInCloudLane(args.laneService, filters, (own) => listRemoteWorkSessions(args, own));
     // `conditional: true` (newer phones) asks for `{ sessions, signature,
     // notModified }`, so a reconnect whose list did not change downloads a
     // signature instead of up to 200 rows. Without it the reply stays the bare
@@ -5296,11 +5306,12 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // the same chat's, or a run lands in one lane under another chat.
     const chat = await requireService(args.agentChatService, "Agent chat service not available.")
       .getSessionSummary(parsed.chatSessionId);
-    if (!chat || chat.laneId !== parsed.laneId) {
+    // A client names the lane it lists the chat in (`filedInCloudLane`); the block runs in the chat's own folder.
+    if (!chat || (chat.laneId !== parsed.laneId && cloudLaneOfMainCheckout(args.laneService, chat.laneId)?.id !== parsed.laneId)) {
       throw new Error("work.runShellBlock: the chat is not in that lane.");
     }
     return await args.ptyService.create({
-      laneId: parsed.laneId,
+      laneId: chat.laneId,
       chatSessionId: parsed.chatSessionId,
       title: parsed.title,
       command: parsed.command,
@@ -6090,6 +6101,18 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.createEventWait(createEventWaitSchema.parse(payload));
+  });
+  register("chat.listEventWaits", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.listEventWaits(listEventWaitsSchema.parse(payload));
+  });
+  register("chat.cancelEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.cancelEventWait(cancelEventWaitSchema.parse(payload));
+  });
   register("chat.createScheduledWork", { viewerAllowed: false, queueable: false }, async (payload) => {
     const recurring = asOptionalBoolean(payload.recurring);
     const reason = asTrimmedString(payload.reason);
@@ -6975,7 +6998,7 @@ function registerSyncRemoteCommands({ args, register }: RemoteCommandRegistratio
  * cannot close another lane's tab by guessing its id; the page to open must be
  * one of the lane's own dev servers on this machine's loopback.
  */
-function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"workToolsStateService" | "builtInBrowserService">): void {
   const workToolsStateService = args.workToolsStateService;
   if (!workToolsStateService) return;
   const subscribe = workToolsStateService.subscribeShowRequests;
@@ -7121,6 +7144,38 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
   );
 }
 
+/** The lane's screen and browser commands over one runtime's services, for `bots.toolCall`. */
+export type ChatToolCommands = {
+  run(action: BotToolAction, payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext): Promise<unknown>;
+  /** A sync socket closed: the screens it was driving go back to the agent. */
+  releaseConnection(connectionId: string): void;
+};
+
+/**
+ * The same handlers a project host registers for a lane's screen, browser tabs
+ * and take-overs, over the services given: a scout's tools are a chat's tools.
+ * The caller says whose they are; policy (`own devices`) is `bots.toolCall`'s.
+ */
+export function createChatToolCommands(
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "workToolsStateService" | "builtInBrowserService" | "surfaceStreams" | "logger">,
+): ChatToolCommands {
+  const handlers = new Map<string, Parameters<RemoteCommandRegistrar>[2]>();
+  const register: RemoteCommandRegistrar = (action, _policy, handler) => { handlers.set(action, handler); };
+  const connectionLeases: MacDesktopConnectionLeases = new Map();
+  registerWorkToolsRemoteCommands({ args, register });
+  registerSurfaceStreamRemoteCommands({ args, register });
+  // The screen's live picture has its own command here (`bots.screenSubscribe`).
+  registerMacDesktopRemoteCommands({ args: { macDesktopService: args.macDesktopService, logger: args.logger }, register, connectionLeases });
+  return {
+    async run(action, payload, context) {
+      const handler = handlers.get(action);
+      if (!handler) throw new Error(`${action} isn't available on this computer.`);
+      return await handler(payload, context);
+    },
+    releaseConnection: (connectionId) => returnMacDesktopConnectionLeases(connectionLeases, connectionId, args),
+  };
+}
+
 /**
  * Proof records for the hosted web client's citations and scene stills. Read-only
  * and project-scoped, because proof lives on the machine that owns the lane or
@@ -7237,6 +7292,25 @@ function forgetMacDesktopConnectionLease(
   if (!held) return;
   held.delete(laneId);
   if (held.size === 0) leases.delete(connectionId);
+}
+
+/** Gives back every lease a closed connection held. */
+function returnMacDesktopConnectionLeases(
+  leases: MacDesktopConnectionLeases,
+  connectionId: string,
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "logger">,
+): void {
+  const held = leases.get(connectionId);
+  if (!held) return;
+  leases.delete(connectionId);
+  for (const [laneId, holderId] of held) {
+    void args.macDesktopService?.returnControl({ laneId, controllerId: holderId }).catch((error: unknown) => {
+      args.logger.warn("sync.mac_desktop_connection_release_failed", {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
 }
 
 function parseMacDesktopSyncInputCall(value: unknown): MacDesktopSyncInput {
@@ -7423,7 +7497,7 @@ function registerMacDesktopRemoteCommands({
   args,
   register,
   connectionLeases,
-}: RemoteCommandRegistrationDeps & { connectionLeases: MacDesktopConnectionLeases }): void {
+}: RemoteCommandRegistrationDeps<"macDesktopService" | "macDesktopSyncStream" | "logger"> & { connectionLeases: MacDesktopConnectionLeases }): void {
   const macDesktopService = args.macDesktopService;
   const macDesktopSyncStream = args.macDesktopSyncStream;
   if (macDesktopService) {
@@ -8185,7 +8259,7 @@ function registerAndroidRemoteCommands({ args, register }: RemoteCommandRegistra
 }
 
 /** App Control apps and browser tabs as live video (`surfaceStreamRemoteCommands.ts`). */
-function registerSurfaceStreamRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+function registerSurfaceStreamRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"surfaceStreams">): void {
   if (!args.surfaceStreams) return;
   for (const entry of createSurfaceStreamRemoteCommandHandlers(args.surfaceStreams)) {
     // The peer from the connection, never from the payload: it ties a ticket
@@ -10567,19 +10641,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      const held = macDesktopConnectionLeases.get(connectionId);
-      if (!held) return;
-      macDesktopConnectionLeases.delete(connectionId);
-      const service = args.macDesktopService;
-      if (!service) return;
-      for (const [laneId, holderId] of held) {
-        void service.returnControl({ laneId, controllerId: holderId }).catch((error: unknown) => {
-          args.logger.warn("sync.mac_desktop_connection_release_failed", {
-            laneId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-      }
+      returnMacDesktopConnectionLeases(macDesktopConnectionLeases, connectionId, args);
     },
 
     async execute(

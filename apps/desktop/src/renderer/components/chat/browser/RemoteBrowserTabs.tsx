@@ -43,6 +43,8 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SEPARATOR_C
 import { captureBrowserFact } from "./browserAnalytics";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { isInParkedSurface, observeSurfaceUnparked, usePaneOffScreen } from "../../../lib/parkedSurface";
+import { isTypingTarget } from "../../../lib/typingTarget";
+import { useToolHoldTakenHere } from "../../../state/toolHoldStore";
 import { attachLiveSurfaceInput } from "../../device/liveSurfaceInput";
 import { LiveSurfaceCanvas } from "../../device/LiveSurfaceCanvas";
 import { useLiveSurface } from "../../device/useLiveSurface";
@@ -76,15 +78,25 @@ type RemoteTabsList = {
    * Before it, an empty list means "not read yet", so a watched tab is kept.
    */
   settled: boolean;
+  /** Why a settled list is empty when that machine did not list its tabs; null when it did. */
+  silence: RemoteBrowserSilence | null;
 };
 
-const UNSETTLED_REMOTE_TABS: RemoteTabsList = { tabs: [], presence: [], settled: false };
+/** `desktop`: it answers, but its app (which holds the browser) is not open. `machine`: it does not answer. */
+type RemoteBrowserSilence = "desktop" | "machine";
+
+const UNSETTLED_REMOTE_TABS: RemoteTabsList = { tabs: [], presence: [], settled: false, silence: null };
 
 export type RemoteBrowserTabsState = {
   tabs: WorkToolsBrowserTab[];
   presence: WorkToolsAgentBrowserPresence[];
+  /** The list is that machine's answer; before it, an empty list means "not read yet". */
+  settled: boolean;
+  silence: RemoteBrowserSilence | null;
   /** The tab being watched live, or null. Its viewer covers the local page. */
   watchedTabId: string | null;
+  /** The watched tab is the person's now: this window took the chat's browser over, or the agent gave them the tab for a sign-in. */
+  watchedIsYours: boolean;
   /** Watch a tab, or stop watching (null). Stable. */
   watch: (tabId: string | null) => void;
 };
@@ -98,7 +110,8 @@ export type RemoteBrowserTabsState = {
  * there, when that machine stops answering, or when the pane loses its pin:
  * the viewer covers the local page, so a watch whose viewer has nothing to
  * show would leave the pane blank. An agent of `chatSessionId` starting work
- * in a tab over there is watched once per tab, so you see what it does.
+ * in a tab over there is watched once per tab, so you see what it does; a tab
+ * it gives to you for a sign-in is watched at once.
  */
 export function useRemoteBrowserTabs(
   pin: RemotePin | null,
@@ -125,13 +138,17 @@ export function useRemoteBrowserTabs(
       timer = null;
       const readPin = pinRef.current;
       if (readPin && document.visibilityState === "visible") {
+        let silence: RemoteBrowserSilence = "machine";
         try {
           const lane = await getLaneState(laneId, readPin);
+          if (lane?.browserUnavailable === "desktop_not_attached") silence = "desktop";
           // No lane state, or no browser in it, is that machine not answering
           // for its browser right now (its desktop is busy or away), not a
           // browser with no tabs: it counts as a failed read, so a blip does
           // not end a watch.
-          const browser = lane?.browser;
+          // An open app with no pages for this owner yet is an answer: no tabs.
+          const noPagesYet = lane?.browserUnavailable === "browser_pane_not_opened" || lane?.browserUnavailable === "desktop_not_attached_for_project";
+          const browser = lane?.browser ?? (noPagesYet ? { tabs: [] } : null);
           if (!lane || !browser) throw new Error("that machine did not report its browser");
           failedReads = 0;
           if (!cancelled) {
@@ -139,11 +156,12 @@ export function useRemoteBrowserTabs(
               const tabs = browser.tabs ?? [];
               const presence = lane.agentBrowserPresence ?? [];
               const same = current.settled
+                && current.silence === null
                 && current.tabs.length === tabs.length
                 && current.tabs.every((tab, index) => tab.id === tabs[index]?.id && tab.title === tabs[index]?.title && tab.url === tabs[index]?.url)
                 && current.presence.length === presence.length
                 && current.presence.every((entry, index) => entry.chatSessionId === presence[index]?.chatSessionId && entry.tabId === presence[index]?.tabId);
-              return same ? current : { tabs, presence, settled: true };
+              return same ? current : { tabs, presence, settled: true, silence: null };
             });
           }
         } catch (error) {
@@ -154,9 +172,11 @@ export function useRemoteBrowserTabs(
             logRendererDebugEvent("built_in_browser.remote_tabs_unreachable", {
               err: error instanceof Error ? error.message : String(error),
             });
-            setList((current) => (current.settled && current.tabs.length === 0 && current.presence.length === 0
+          }
+          if (!cancelled && failedReads >= REMOTE_TABS_MAX_FAILED_READS) {
+            setList((current) => (current.settled && current.silence === silence
               ? current
-              : { tabs: [], presence: [], settled: true }));
+              : { tabs: [], presence: [], settled: true, silence }));
           }
         }
       }
@@ -185,7 +205,26 @@ export function useRemoteBrowserTabs(
     setWatchedTabId(tabId);
   }, [chatSessionId, list.presence, list.tabs]);
 
-  return { tabs: list.tabs, presence: list.presence, watchedTabId, watch };
+  const handedTabId = chatSessionId
+    ? list.tabs.find((tab) => tab.handoffReason != null && tab.ownerChatSessionId === chatSessionId)?.id ?? null
+    : null;
+  useEffect(() => {
+    if (handedTabId) setWatchedTabId(handedTabId);
+  }, [handedTabId]);
+
+  const browserHeld = useToolHoldTakenHere(chatSessionId, null, "browser") != null;
+  const watchedTab = watchedTabId == null ? null : list.tabs.find((tab) => tab.id === watchedTabId) ?? null;
+
+  return {
+    tabs: list.tabs,
+    presence: list.presence,
+    settled: list.settled,
+    silence: list.silence,
+    watchedTabId,
+    watchedIsYours: watchedTab != null
+      && (watchedTab.id === handedTabId || (browserHeld && watchedTab.ownerChatSessionId === chatSessionId)),
+    watch,
+  };
 }
 
 function hostLabel(url: string | null): string {
@@ -337,8 +376,9 @@ function sameRemoteTabFrameMeta(
  *
  * Live video where that machine has it. Otherwise it polls one frame at a time
  * (never two in flight), so a slow link lowers the frame rate instead of
- * queueing. Watching is passive; Take over turns the
- * picture into an input surface until Esc or the button again. Input goes only
+ * queueing. Watching is passive; Take over turns the picture into an input
+ * surface until Esc or the button again. A tab that is the person's already
+ * starts in control, and control ends with the hand back. Input goes only
  * to a picture that is fresh: with no frame for a few seconds the viewer says
  * the link is lost and stops control until frames come back. The caller keys
  * this by machine and tab, so a different tab starts from a blank picture.
@@ -347,12 +387,21 @@ export function RemoteBrowserTabViewer({
   pin,
   machineName,
   tabId,
+  laneId,
+  yours = false,
+  takeOverAbove = false,
   onClose,
   onOpenHere,
 }: {
   pin: RemotePin;
   machineName: string;
   tabId: string;
+  /** Whose tab it is: the lane, or the scout. */
+  laneId: string | null;
+  /** The tab is the person's (`watchedIsYours`): it starts in control, until the hand back. */
+  yours?: boolean;
+  /** The row above has a Take over for this tab now, so the picture needs none of its own. */
+  takeOverAbove?: boolean;
   onClose: () => void;
   onOpenHere: (url: string) => void;
 }) {
@@ -367,7 +416,7 @@ export function RemoteBrowserTabViewer({
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const video = useLiveSurface({
-    target: gone ? null : { surface: "browser", tabId },
+    target: gone ? null : { surface: "browser", tabId, laneId },
     pin,
     paused: usePaneOffScreen(surfaceRef, { parked: true }),
     control: "held",
@@ -463,6 +512,7 @@ export function RemoteBrowserTabViewer({
           const next = await read(
             {
               tabId,
+              laneId,
               maxWidth: 1_440,
               ...(viewport ? { viewport } : {}),
               ...(videoShownRef.current
@@ -557,10 +607,11 @@ export function RemoteBrowserTabViewer({
       stopUnpark();
       clearTimer();
     };
-  }, [pin.key, tabId]);
+  }, [laneId, pin.key, tabId]);
 
   useEffect(() => {
-    if (controlling) surfaceRef.current?.focus();
+    // Control that starts with a hand-off never takes the caret from a message being typed.
+    if (controlling && !isTypingTarget(document.activeElement)) surfaceRef.current?.focus();
   }, [controlling]);
 
   // A closed tab or a lost link ends control; it comes back only by choice.
@@ -569,6 +620,13 @@ export function RemoteBrowserTabViewer({
   useEffect(() => {
     if (!canControl) setControlling(false);
   }, [canControl]);
+  // Once per take-over: Esc or a lost link ends control, and it comes back only by choice.
+  const startedYoursRef = useRef(false);
+  useEffect(() => {
+    if (yours ? !canControl || startedYoursRef.current : !startedYoursRef.current) return;
+    startedYoursRef.current = yours;
+    setControlling(yours);
+  }, [canControl, yours]);
 
   const { canvas: videoCanvas, needsFallback: videoUnavailable, setControl: setVideoControl, send: sendVideoInput } = video;
   useEffect(() => {
@@ -624,20 +682,20 @@ export function RemoteBrowserTabViewer({
       ? { type: "httpAuth", challengeId: challenge.id, username: credentials.username, password: credentials.password }
       : { type: "httpAuth", challengeId: challenge.id, cancel: true };
     try {
-      const result = await sendInput({ tabId, event }, pinRef.current);
+      const result = await sendInput({ tabId, laneId, event }, pinRef.current);
       if (!result?.ok) return false;
       setAnsweredAuthId(challenge.id);
       return true;
     } catch {
       return false;
     }
-  }, [tabId]);
+  }, [laneId, tabId]);
 
   const send = useCallback((event: BuiltInBrowserRemoteInputEvent) => {
-    void window.ade?.workTools?.sendBrowserTabInput?.({ tabId, event }, pinRef.current).catch(() => {
+    void window.ade?.workTools?.sendBrowserTabInput?.({ tabId, laneId, event }, pinRef.current).catch(() => {
       // The next frame read decides whether the link is lost.
     });
-  }, [tabId]);
+  }, [laneId, tabId]);
 
   /** Where in the picture (0–1 each way) the pointer is; null outside it. */
   const fractionAt = (event: { clientX: number; clientY: number }): { x: number; y: number } | null => {
@@ -697,25 +755,27 @@ export function RemoteBrowserTabViewer({
           <span className="min-w-0 truncate">{linkLost ? `Lost the link to ${machineName} · reconnecting…` : `Watching a tab on ${machineName}`}</span>
           {snapshot?.title ? <span className="min-w-0 truncate text-fg/80">· {snapshot.title}</span> : null}
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            if (!controlling) captureBrowserFact("remote_tab_controlled");
-            setControlling((value) => !value);
-          }}
-          disabled={!canControl}
-          aria-pressed={controlling}
-          className={cn(
-            "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2",
-            controlling ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]" : "text-fg/75 hover:bg-fg/[0.06]",
-            "disabled:opacity-40",
-            TOOLBAR_FOCUS,
-          )}
-          title={controlling ? "Stop controlling (Esc)" : `Click and type in this tab on ${machineName} from here. The tab becomes yours, so agents stop closing it.`}
-        >
-          {controlling ? <HandPointing size={12} weight="fill" /> : <CursorClick size={12} />}
-          {controlling ? "In control" : "Take over"}
-        </button>
+        {takeOverAbove && !controlling ? null : (
+          <button
+            type="button"
+            onClick={() => {
+              if (!controlling) captureBrowserFact("remote_tab_controlled");
+              setControlling((value) => !value);
+            }}
+            disabled={!canControl}
+            aria-pressed={controlling}
+            className={cn(
+              "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2",
+              controlling ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]" : "text-fg/75 hover:bg-fg/[0.06]",
+              "disabled:opacity-40",
+              TOOLBAR_FOCUS,
+            )}
+            title={controlling ? "Stop controlling (Esc)" : `Click and type in this tab on ${machineName} from here. The tab becomes yours, so agents stop closing it.`}
+          >
+            {controlling ? <HandPointing size={12} weight="fill" /> : <CursorClick size={12} />}
+            {controlling ? "In control" : "Take over"}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => url && onOpenHere(url)}

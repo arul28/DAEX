@@ -118,6 +118,7 @@ import { measureTree } from "../storage/diskUsage";
 import {
   assertCloudComputerHasRoomForLane as assertCloudComputerRoom,
   claimCloudComputerLane,
+  cloudComputerIsForMainCheckout,
   cloudComputerLaneRuleApplies,
   releaseCloudComputerLaneClaim,
   type CloudComputerLaneRow,
@@ -1729,6 +1730,8 @@ export type LaneDeleteTeardownDeps = {
    */
   macDesktopService?: {
     destroyForLane: (laneId: string) => Promise<{ destroyed: boolean }>;
+    /** Deletes what the lane's screen kept on disk, its browser's sign-ins included. */
+    removeLaneData?: (laneId: string) => Promise<void>;
   };
   /**
    * The lane's App Control session: quits the app ADE launched for the lane and
@@ -7135,6 +7138,12 @@ export function createLaneService({
         // simulator it did not create.
         releaseAppleSideOfLane(laneId, { worktreePath: row.worktree_path || null, removeRecordings: true });
         releaseAndroidSideOfLane(laneId);
+        void teardownDeps?.macDesktopService?.removeLaneData?.(laneId).catch((error: unknown) => {
+          logger.warn("lane.delete.screen_data_failed", {
+            laneId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
         if (!laneArtifactFiles.length || removedProofFiles === 0) return undefined;
         return removedProofFiles === laneArtifactFiles.length
           ? { detail: `${removedProofFiles} proof file(s) removed` }
@@ -7234,6 +7243,19 @@ export function createLaneService({
         worktreePath: row.worktree_path,
         branchRef: row.branch_ref || primary.branch_ref,
       };
+    },
+
+    /**
+     * The lane new work goes in on a DAEX Cloud computer: the one it holds.
+     * Null on a normal computer, on one that holds no lane (a scout's), on one
+     * started in the main checkout (a new project's first message), and on one
+     * from the older flow that holds several, where none is the answer.
+     */
+    getCloudComputerLane(): { id: string; name: string; color: string | null } | null {
+      if (!cloudComputerLaneRuleApplies() || cloudComputerIsForMainCheckout()) return null;
+      const lanes = cloudComputerOwnLanes().filter((lane) => lane.status !== "archived");
+      const row = lanes.length === 1 ? getLaneRow(lanes[0]!.id) : null;
+      return row ? { id: row.id, name: row.name, color: row.color ?? null } : null;
     },
 
     async list(args: ListLanesArgs = {}): Promise<LaneSummary[]> {

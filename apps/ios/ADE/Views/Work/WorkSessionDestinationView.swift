@@ -849,6 +849,9 @@ struct WorkSessionDestinationContent: View {
   @Environment(\.duoWorkFamily) private var duoWorkFamily
   /// Set on the CTO thread only: its calm rendering and its live state.
   @Environment(\.ctoLiveModel) private var ctoLiveModel
+  /// A scout's page opens its tools itself; every other chat uses `heldTools`.
+  @Environment(\.workHeldTools) private var pageHeldTools
+  @State private var heldTools = WorkHeldTools(kinds: ["browser", "screen", "ios", "android"])
   /// This chat's child chats as the Work list holds them. Chat Info lists a
   /// nested subagent only from here, and opens a child through its lane id.
   @Environment(\.workChatChildRoster) var chatChildRoster
@@ -1230,6 +1233,7 @@ struct WorkSessionDestinationContent: View {
   @State var prChatWatchUnknown = false
   /// "Restart agent session" was refused mid-turn; asks before stopping it.
   @State var restartStopTurnConfirmPresented = false
+  @State var savedCopyDeleteConfirmPresented = false
   @State var sessionActionRenamePresented = false
   @State var sessionActionRenameText = ""
   @State var sessionIdCopied = false
@@ -2123,6 +2127,21 @@ struct WorkSessionDestinationContent: View {
     } else {
       unifiedToolsDrawerRequest = WorkUnifiedToolsDrawerRequest(initialTab: tab)
     }
+  }
+
+  /// Points the hand-off cards at this chat's tools: its lane now, and how a tool opens here.
+  private func setHeldTools() -> WorkHeldTools {
+    heldTools.laneId = { duoToolLaneId }
+    heldTools.open = { facts in
+      switch facts.kind {
+      case "browser": openUnifiedToolsDrawer(initial: .browser)
+      case "ios": openUnifiedToolsDrawer(initial: .ios)
+      case "android": openUnifiedToolsDrawer(initial: .android)
+      default: openUnifiedToolsDrawer(initial: .desktop)
+      }
+      return true
+    }
+    return heldTools
   }
 
   /// A "Watch on this iPhone" card: the simulator of the lane the card names,
@@ -3286,6 +3305,14 @@ struct WorkSessionDestinationContent: View {
       } message: {
         Text("The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.")
       }
+      .alert("Delete this session?", isPresented: $savedCopyDeleteConfirmPresented) {
+        Button("Cancel", role: .cancel) {}
+        Button("Delete", role: .destructive) {
+          Task { await deleteCurrentChatSession(confirmed: true) }
+        }
+      } message: {
+        Text("Its computer was deleted, so this can't be undone.")
+      }
       .alert("Rename session", isPresented: $sessionActionRenamePresented) {
         TextField("Title", text: $sessionActionRenameText)
         Button("Cancel", role: .cancel) {
@@ -3874,6 +3901,10 @@ struct WorkSessionDestinationContent: View {
         .environment(\.workChatComposerLaneMove, composerLaneMoveAction(for: session))
         // A "Watch on this iPhone" card opens its lane's live simulator.
         .environment(\.workWatchSimulator, canUseWorkTools ? { openWatchedSimulator(laneId: $0) } : nil)
+        // A hand-off card opens the tool it is about.
+        .environment(\.workHeldTools, pageHeldTools ?? (canUseWorkTools ? setHeldTools() : nil))
+        .onAppear { _ = setHeldTools() }
+        .onDisappear { heldTools.clear() }
         .id("main-\(session.id)-\(threadModel.key.description)")
     } else {
       connectingFrame

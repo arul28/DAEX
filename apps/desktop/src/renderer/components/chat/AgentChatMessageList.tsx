@@ -263,7 +263,7 @@ import { PrWatchWakeLine } from "./PrWatchWakeLine";
 import { AdeCard } from "./AdeCard";
 import { ToolHandoffCard } from "./ToolHandoffCard";
 import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
-import { LaneSetupTranscriptCard } from "./launch/LaneSetupCard";
+import { LaneSetupTranscriptCard } from "./launch/LaneSetupTranscriptCard";
 import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
 import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
 import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
@@ -312,6 +312,7 @@ import { ApplePlanReceipt } from "./ApplePlanCard";
 import { ComposioConnectReceipt, ConnectionApprovalReceipt } from "./ConnectionApprovalCard";
 import { McpServerRequestReceipt } from "./LazyMcpServerCard";
 import { MachineRemovalReceipt } from "./MachineRemovalCard";
+import { ScoutTextingReceipt } from "./ScoutTextingCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestReceipt } from "./PasswordLoginCard";
 import { isQuestionKind } from "../../../shared/pendingInputAnswers";
@@ -420,10 +421,10 @@ import { ctoTranscriptRows } from "./cto/ctoSpawnRules";
 import {
   deriveCtoStallNudgeOutcomes,
   deriveCtoTurnTrackedSpawns,
-  drawsCtoChips,
-  keepCtoChipRowsVisible,
+  type CtoToolChip,
   type CtoTrackedChatInfo,
 } from "./cto/ctoToolWords";
+import { ctoChipsForDrawnRow, deriveCtoTurnChips, onlyProseGrew, type CtoTurnChips } from "./cto/ctoTurnChips";
 import { SponsoredInlineOutlet } from "./sponsored/sponsoredOutlets";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -3564,7 +3565,9 @@ function renderEvent(
       ? event.metadata.remoteMcp.label.trim()
       : event.metadata?.sideChat
         ? "your side chat"
-        : "";
+        : event.metadata?.phoneText
+          ? "Messages"
+          : "";
     // Lane sharing: a guest's message names its author (set by the host).
     // The owner's own messages stay unlabelled, as before.
     const guestAuthor = parseMessageAuthor(event.metadata?.author);
@@ -4971,6 +4974,10 @@ function renderEvent(
       );
     }
 
+    if (nativeCard?.kind === "scout-texting") {
+      return <ScoutTextingReceipt card={nativeCard.card} resolution={isResolved ? (resolvedState ?? "cancelled") : null} />;
+    }
+
     if (nativeCard?.kind === "connection-approval") {
       return (
         <ConnectionApprovalReceipt
@@ -6061,7 +6068,8 @@ type EventRowProps = SpawnedChatProviderProps & {
   onJumpToReplyTarget?: (targetKey: string, sourceRowKey: string) => void;
   replyToLoading?: boolean;
   replyToUnavailable?: boolean;
-  suppressedTrackedSessionIds?: ReadonlySet<string>;
+  /** CTO chats only: the chips this tool row draws (`deriveCtoTurnChips`). */
+  ctoChips?: readonly CtoToolChip[];
   trackedSpawnsBySessionId?: ReadonlyMap<string, CtoTrackedChatInfo>;
   foldedMessageOutcome?: string | null;
   surfaceMode?: ChatSurfaceMode;
@@ -6159,7 +6167,7 @@ function EventRowContent({
   onJumpToReplyTarget,
   replyToLoading,
   replyToUnavailable,
-  suppressedTrackedSessionIds,
+  ctoChips,
   trackedSpawnsBySessionId,
   foldedMessageOutcome,
   surfaceMode = "standard",
@@ -6288,13 +6296,7 @@ function EventRowContent({
         // state changes, drawn as quiet chips.
         // An ask of a scout draws its live handoff card on every surface.
         <>
-          {surfaceProfile === "persistent_identity" && drawsCtoChips(envelope.event.entries, suppressedTrackedSessionIds) ? (
-            <CtoToolChips
-              entries={envelope.event.entries}
-              suppressedTrackedSessionIds={suppressedTrackedSessionIds}
-              trackedBySessionId={trackedSpawnsBySessionId}
-            />
-          ) : null}
+          {ctoChips ? <CtoToolChips chips={ctoChips} trackedBySessionId={trackedSpawnsBySessionId} /> : null}
           {hasComputerUseEntries(envelope.event.entries)
             ? <ChatComputerUseActionRun entries={envelope.event.entries} compactAll={envelope.event.computerUseCompact === true} />
             : null}
@@ -7256,8 +7258,16 @@ function AgentChatMessageListMain({
    * `whenScrollQuiet` is null while the reader is not scrolling, else a promise
    * that settles once the scrolling goes quiet. The owner awaits it before it
    * prepends a page that arrived mid-scroll.
+   *
+   * `roomFrom` answers which newest rows the owner may drop to make room for
+   * the page: those from this time (ms) on, or none (null). Rows on screen or close
+   * below it never go. Left out for a jump, which may leave them.
    */
-  onLoadOlderHistory?: (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null }) => void;
+  onLoadOlderHistory?: (options?: {
+    backfill?: boolean;
+    whenScrollQuiet?: () => Promise<void> | null;
+    roomFrom?: () => number | null;
+  }) => void;
   /**
    * Page the rest of the transcript in during idle time. Only for owners whose
    * loader refuses a backfill page that would hit the resident cap (the cap
@@ -7272,7 +7282,7 @@ function AgentChatMessageListMain({
    */
   autoFillOlderHistory?: boolean;
   /** Called when the user explicitly retries a failed older-history page. */
-  onRetryOlderHistory?: () => void;
+  onRetryOlderHistory?: (options?: { roomFrom?: () => number | null }) => void;
   /** Called when a detached historical window returns to the live transcript tail. */
   onReturnToLatest?: () => void;
   /**
@@ -7700,6 +7710,25 @@ function AgentChatMessageListMain({
       check();
     });
   }, []);
+  /**
+   * `roomFrom` of `onLoadOlderHistory`: the time of the first row past the
+   * runway below the view. A card or a group can sit below newer rows, so
+   * never earlier than the rows above it.
+   */
+  const olderHistoryRoomFrom = useCallback((): number | null => {
+    const el = scrollRef.current;
+    // A hidden list has no height: nothing says what its reader looks at.
+    if (!el || stickToBottomRef.current || el.clientHeight === 0) return null;
+    const keep = el.scrollTop + el.clientHeight + resolveOlderHistoryPrefetchTriggerPx(el.clientHeight);
+    let top = 0;
+    let latest = 0;
+    for (const row of groupedRowsRef.current) {
+      latest = Math.max(latest, Date.parse(row.timestamp) || 0);
+      if (top >= keep) return latest;
+      top += heightForKey(row.key) + timelineRowGapPxRef.current;
+    }
+    return null;
+  }, [heightForKey]);
   const armOlderHistoryBackfill = useCallback(() => {
     const { armed, key } = backfillArmStateRef.current;
     if (armed) return;
@@ -7714,7 +7743,7 @@ function AgentChatMessageListMain({
 
   const maybeRequestOlderHistory = useCallback((
     scrollTopNow: number,
-    source: "reader" | "auto" | "walk" | "underfill" | "backfill",
+    source: "reader" | "jump" | "auto" | "walk" | "underfill" | "backfill",
   ) => {
     // Two viewport-heights of runway, falling back to the near-top threshold
     // before the pane has been measured. See PREFETCH_OLDER_VIEWPORT_HEIGHTS.
@@ -7737,8 +7766,12 @@ function AgentChatMessageListMain({
       if (walkOlderLoadsSinceUserScrollRef.current >= MAX_CHAINED_OLDER_WALK_LOADS) return;
       walkOlderLoadsSinceUserScrollRef.current += 1;
     }
-    onLoadOlderHistoryRef.current?.({ backfill: source === "backfill", whenScrollQuiet });
-  }, [whenScrollQuiet]);
+    onLoadOlderHistoryRef.current?.({
+      backfill: source === "backfill",
+      whenScrollQuiet,
+      roomFrom: source === "jump" ? undefined : olderHistoryRoomFrom,
+    });
+  }, [olderHistoryRoomFrom, whenScrollQuiet]);
 
   // Re-arm after a batch that changed nothing visible.
   //
@@ -7956,7 +7989,7 @@ function AgentChatMessageListMain({
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
         previousAllGroupedRowsRef.current = cached.grouped;
         previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
-        return { rows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+        return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
         tailGrowthInfo.isTailOnly
@@ -7974,7 +8007,7 @@ function AgentChatMessageListMain({
           previousAllGroupedRowsRef.current = patchedRaw;
           const { structureRows } = prevOut;
           previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
-          return { rows: patchedOut, structureRows, prevRows: prevOut.rows, isTailPatched: true };
+          return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -7984,7 +8017,7 @@ function AgentChatMessageListMain({
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
       previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
-      return { rows: output, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+      return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
     [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
   );
@@ -8136,10 +8169,10 @@ function AgentChatMessageListMain({
   const ctoTurnTrackedSpawns = useMemo(() => {
     const prev = ctoTurnTrackedSpawnsCacheRef.current;
     if (
-      allGroupedStage.isTailPatched
-      && prev
-      && prev.inputRows === allGroupedStage.prevRows
+      prev
       && prev.ctoSurface === ctoSurface
+      && ((allGroupedStage.isTailPatched && prev.inputRows === allGroupedStage.prevRows)
+        || (ctoSurface && onlyProseGrew(prev.inputRows, allGroupedRows)))
     ) {
       ctoTurnTrackedSpawnsCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value: prev.value };
       return prev.value;
@@ -8148,6 +8181,33 @@ function AgentChatMessageListMain({
     ctoTurnTrackedSpawnsCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value };
     return value;
   }, [allGroupedRows, allGroupedStage, ctoSurface]);
+  // Each turn's state changes share one row of chips; null off the CTO thread.
+  const ctoTurnChipsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    visibleRows: readonly TranscriptGroupedEnvelope[];
+    trackedSpawns: typeof ctoTurnTrackedSpawns;
+    value: CtoTurnChips | null;
+  } | null>(null);
+  const ctoTurnChips = useMemo(() => {
+    const prev = ctoTurnChipsCacheRef.current;
+    const { chipRows } = allGroupedStage;
+    if (
+      prev
+      && prev.trackedSpawns === ctoTurnTrackedSpawns
+      && ((allGroupedStage.isTailPatched && prev.visibleRows === allGroupedStage.prevRows)
+        || (ctoTurnTrackedSpawns != null && onlyProseGrew(prev.inputRows, chipRows)))
+    ) {
+      ctoTurnChipsCacheRef.current = { inputRows: chipRows, visibleRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value: prev.value };
+      return prev.value;
+    }
+    const value = ctoTurnTrackedSpawns
+      // Successful local launches leave the visible log, but their original
+      // arguments are still needed to identify a recovered failure.
+      ? deriveCtoTurnChips(chipRows, ctoTurnTrackedSpawns.suppressedSessionIdsByRowKey, prev?.value ?? null)
+      : null;
+    ctoTurnChipsCacheRef.current = { inputRows: chipRows, visibleRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value };
+    return value;
+  }, [allGroupedRows, allGroupedStage, ctoTurnTrackedSpawns]);
   const ctoStallNudgeOutcomesCacheRef = useRef<{
     inputRows: readonly TranscriptGroupedEnvelope[];
     ctoSurface: boolean;
@@ -8175,7 +8235,7 @@ function AgentChatMessageListMain({
   const scheduledWorkCacheRef = useRef<{
     inputRows: readonly TranscriptGroupedEnvelope[];
     ctoSurface: boolean;
-    ctoTurnTrackedSpawns: typeof ctoTurnTrackedSpawns;
+    ctoTurnChips: typeof ctoTurnChips;
     doneTurnIds: Set<string>;
     value: ReturnType<typeof moveScheduledWorkToTurnEnds>;
   } | null>(null);
@@ -8187,22 +8247,21 @@ function AgentChatMessageListMain({
       && prev
       && prev.inputRows === allGroupedStage.prevRows
       && prev.ctoSurface === ctoSurface
-      && prev.ctoTurnTrackedSpawns === ctoTurnTrackedSpawns
+      && prev.ctoTurnChips === ctoTurnChips
       && prev.doneTurnIds === doneTurnIds
     ) {
       const patchedRows = patchTailRow(prev.value.rows, tailGrowthInfo.nextTail);
       if (patchedRows) {
         const nextValue = { rows: patchedRows, byTurnEndKey: prev.value.byTurnEndKey };
-        scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, value: nextValue };
+        scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnChips, doneTurnIds, value: nextValue };
         return { ...nextValue, prevRows: prev.value.rows, isTailPatched: true };
       }
     }
     const value = moveScheduledWorkToTurnEnds(foldScheduledWorkRows(allGroupedRows.filter((row) => {
       if (row.event.type === "work_log_group") {
-        const suppressed = ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey.get(row.key);
         return hasComputerUseEntries(row.event.entries)
           || hasScoutAskEntries(row.event.entries)
-          || (ctoSurface && drawsCtoChips(row.event.entries, suppressed));
+          || Boolean(ctoTurnChips?.byRowKey.has(row.key));
       }
       // The CTO re-sends the person's message after a fresh context or a model
       // switch, or runs an internal reaction action (e.g. 👍 approval / 👎 stop);
@@ -8215,9 +8274,9 @@ function AgentChatMessageListMain({
       ) return false;
       return true;
     })));
-    scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, value };
+    scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnChips, doneTurnIds, value };
     return { ...value, prevRows: prev?.value.rows ?? null, isTailPatched: false };
-  }, [allGroupedRows, allGroupedStage, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds, tailGrowthInfo]);
+  }, [allGroupedRows, allGroupedStage, ctoSurface, ctoTurnChips, doneTurnIds, tailGrowthInfo]);
   const scheduledWorkByTurnEndKey = scheduledWorkAtTurnEnd.byTurnEndKey;
   const previousPresentedStageRef = useRef<{
     inputRows: readonly TranscriptGroupedEnvelope[];
@@ -8329,8 +8388,7 @@ function AgentChatMessageListMain({
   const turnFoldsCacheRef = useRef<{
     inputRows: readonly TranscriptGroupedEnvelope[];
     collapseCacheState: typeof collapseCacheState;
-    ctoSurface: boolean;
-    ctoTurnTrackedSpawns: typeof ctoTurnTrackedSpawns;
+    ctoTurnChips: typeof ctoTurnChips;
     value: ReturnType<typeof deriveChatTranscriptTurnFolds>;
   } | null>(null);
   const turnFolds = useStableIdentity(
@@ -8341,10 +8399,9 @@ function AgentChatMessageListMain({
         && prev
         && prev.inputRows === presentedStage.prevRows
         && prev.collapseCacheState === collapseCacheState
-        && prev.ctoSurface === ctoSurface
-        && prev.ctoTurnTrackedSpawns === ctoTurnTrackedSpawns
+        && prev.ctoTurnChips === ctoTurnChips
       ) {
-        turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, value: prev.value };
+        turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value: prev.value };
         return prev.value;
       }
       const value = deriveChatTranscriptTurnFolds(
@@ -8354,11 +8411,11 @@ function AgentChatMessageListMain({
         // the turn changed, not how it got there.
         // An ask's handoff card stays too: it is where its answer lands.
         (row) => (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
-          || (ctoSurface && keepCtoChipRowsVisible(row, ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey)),
+          || Boolean(ctoTurnChips?.byRowKey.has(row.key)),
       );
-      turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, value };
+      turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value };
       return value;
-    }, [collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, presentedRows, presentedStage]),
+    }, [collapseCacheState, ctoTurnChips, presentedRows, presentedStage]),
     sameTurnFolds,
   );
   // Copy turn follows the readable transcript: prose hidden inside a closed
@@ -9103,6 +9160,8 @@ function AgentChatMessageListMain({
   // Mirrored for the render-free paths (scroll handler, unmount snapshot) that
   // must not re-subscribe every time the transcript grows.
   const groupedRowKeysRef = useRef<readonly string[]>(groupedRowKeys);
+  /** The rows of those keys. */
+  const groupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>(groupedRows);
   // The approval rows ahead of every other row: the unanswered cards a trim
   // keeps ahead of the window (`retainUnresolvedApprovalRequests`). Read for
   // the rows on screen before this render's change, like the keys above.
@@ -9297,6 +9356,7 @@ function AgentChatMessageListMain({
     }
   }
   groupedRowKeysRef.current = groupedRowKeys;
+  groupedRowsRef.current = groupedRows;
   leadingApprovalRowKeysRef.current = leadingApprovalRowKeys;
   // The fork divider belongs between two LOGICAL rows. When its row is hidden in
   // a closed fold it draws on that fold's row instead: the fold row takes the
@@ -10059,7 +10119,7 @@ function AgentChatMessageListMain({
       setReplyToUnavailableRowKey(null);
       setReplyToJumpPending({ targetKey, sourceRowKey });
       armOlderHistoryBackfill();
-      maybeRequestOlderHistory(0, "reader");
+      maybeRequestOlderHistory(0, "jump");
       return;
     }
     flashReplyToUnavailable(sourceRowKey);
@@ -10091,7 +10151,7 @@ function AgentChatMessageListMain({
     if (!loadingOlderHistory) {
       replyToLoadPagesRef.current += 1;
       armOlderHistoryBackfill();
-      maybeRequestOlderHistory(0, "reader");
+      maybeRequestOlderHistory(0, "jump");
     }
   }, [
     armOlderHistoryBackfill,
@@ -11345,7 +11405,7 @@ function AgentChatMessageListMain({
     const showReplyTo = replyToShownRowKeys.has(envelope.key);
     const replyToLoading = Boolean(showReplyTo && replyToJumpPending?.sourceRowKey === envelope.key);
     const replyToUnavailable = Boolean(showReplyTo && replyToUnavailableRowKey === envelope.key);
-    const suppressedTrackedSessionIds = ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey.get(envelope.key);
+    const ctoChips = ctoTurnChips ? ctoChipsForDrawnRow(ctoTurnChips, envelope) : undefined;
     const trackedSpawnsBySessionId = ctoTurnTrackedSpawns?.trackedByRowKey.get(envelope.key);
     const foldedMessageOutcome = ctoStallNudgeOutcomes?.get(envelope.key) ?? null;
 
@@ -11390,7 +11450,7 @@ function AgentChatMessageListMain({
           onJumpToReplyTarget={showReplyTo ? handleJumpToReplyTarget : undefined}
           replyToLoading={replyToLoading}
           replyToUnavailable={replyToUnavailable}
-          suppressedTrackedSessionIds={suppressedTrackedSessionIds}
+          ctoChips={ctoChips}
           trackedSpawnsBySessionId={trackedSpawnsBySessionId}
           foldedMessageOutcome={foldedMessageOutcome}
           surfaceMode={surfaceMode}
@@ -11481,7 +11541,7 @@ function AgentChatMessageListMain({
         onJumpToReplyTarget={showReplyTo ? handleJumpToReplyTarget : undefined}
         replyToLoading={replyToLoading}
         replyToUnavailable={replyToUnavailable}
-        suppressedTrackedSessionIds={suppressedTrackedSessionIds}
+        ctoChips={ctoChips}
         trackedSpawnsBySessionId={trackedSpawnsBySessionId}
         foldedMessageOutcome={foldedMessageOutcome}
         surfaceMode={surfaceMode}
@@ -11533,7 +11593,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {
@@ -11685,7 +11745,7 @@ function AgentChatMessageListMain({
               label="earlier"
               loading={loadingOlderHistory}
               error={olderHistoryError}
-              onRetry={onRetryOlderHistory}
+              onRetry={() => onRetryOlderHistory?.({ roomFrom: olderHistoryRoomFrom })}
               sentinelRef={olderHistorySentinelRef}
             />
           ) : null}
