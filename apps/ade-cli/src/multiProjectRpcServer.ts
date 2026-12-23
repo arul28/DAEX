@@ -11,6 +11,7 @@ import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/
 import { recordMachinesForgotten } from "../../desktop/src/main/services/remoteRuntime/machinesForgottenMarker";
 import { readGitOriginUrl as readCheckoutOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
+import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import type { BrainKeepAwakeService } from "./services/power/brainKeepAwakeService";
 import { brainPingReply } from "./services/runtime/brainLoopWatchdog";
 import { CHAT_LAUNCH_KINDS } from "../../desktop/src/shared/types/chatLaunch";
@@ -4075,7 +4076,10 @@ export function createMultiProjectRpcRequestHandler(
     // agents may ask: a brain that started before the computer woke kept its
     // memory; one that started after booted cold.
     if (method === "machine.bootIdentity") {
+      // A resumed brain can answer reads before it accepts the first write.
+      // Observe the same guard as remote work, without lifting it on a probe.
       return {
+        workRefusal: cloudDeleteFreezeRefusal(),
         version: options.serverVersion,
         buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
         pid: process.pid,

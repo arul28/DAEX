@@ -1,6 +1,7 @@
 import type { RelayEnv } from "./shared";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { clipRoutineEventFacts, type RoutineEventFacts } from "../../desktop/src/shared/routineEventFilter";
-import { buildLinearAutomationDispatches } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
+import { buildLinearAutomationDispatches, linearWaitFacts } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 
 /**
  * Wakes resting ADE Cloud computers for a delivery this relay just stored.
@@ -26,17 +27,23 @@ import { buildLinearAutomationDispatches } from "../../desktop/src/main/services
  * in far more often than the others, so the quiet-topic memory below is what
  * keeps a repository nobody listens to from costing a call per delivery.
  *
- * Runs after the response (`runAfterResponse`); a failure only logs.
+ * Runs after the response (`runAfterResponse`). A failed call only logs,
+ * except for an event a chat can wait for: that delivery may be the only one,
+ * so a directory that failed to answer is asked twice more within seconds.
  */
 
 /** The account directory's header and route (`CLOUD_EVENT_WAKE_HEADER`, `CLOUD_EDGE_PATHS.internalEventWake`). */
 const EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
 const EVENT_WAKE_URL = "https://account-directory.internal/cloud/internal/event-wake";
 const EVENT_WAKE_TIMEOUT_MS = 10_000;
+/** Pauses before each new try of a failed call. */
+const EVENT_WAKE_RETRY_DELAYS_MS = [2_000, 6_000] as const;
+/** The longest one call and its retries run: `waitUntil` keeps this Worker about 30 s past its response. */
+const EVENT_WAKE_WINDOW_MS = 25_000;
 /**
- * A topic no computer listens to is not asked about again for this long in
- * this isolate. A computer subscribes as it goes to rest, so a minute of
- * delay costs at most one missed wake right after it fell asleep.
+ * Coalesce lookups for busy raw topics (push, checks, workflows). A typed
+ * event could be the only delivery for a wait registered since the last
+ * negative lookup. No later poll will wake a sleeping computer for it.
  */
 const QUIET_TOPIC_MS = 60_000;
 const QUIET_TOPIC_MAX = 5_000;
@@ -79,36 +86,55 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
   const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
   if (!secret || entries.length === 0) return;
   const calls: Promise<void>[] = [];
-  for (const name of DIRECTORIES) {
-    const binding = env[name];
-    if (!binding) continue;
-    for (const entry of entries) {
-      const topic = typeof entry === "string" ? entry : entry.topic;
-      const facts = typeof entry === "string" ? undefined : factsBody(entry.facts);
+  for (const entry of entries) {
+    const topic = typeof entry === "string" ? entry : entry.topic;
+    const facts = typeof entry === "string" ? undefined : factsBody(entry.facts);
+    const canMatchWait = facts && (Array.isArray(facts) ? facts : [facts]).some(fact =>
+      fact.linearAudience !== "rule" && CHAT_WAIT_EVENTS.some(type => type === fact.type));
+    for (const name of DIRECTORIES) {
+      const binding = env[name];
+      if (!binding) continue;
       const key = `${name}\n${topic}`;
-      if (isQuiet(key, now)) continue;
-      calls.push((async () => {
+      if (isQuiet(`unavailable:${key}`, now) || (!canMatchWait && isQuiet(key, now))) continue;
+      /** Asks once. True when it failed in a way a later try can pass. */
+      const ask = async (timeoutMs: number): Promise<boolean> => {
+        const signal = AbortSignal.timeout(timeoutMs);
         try {
           const response = await binding.fetch(EVENT_WAKE_URL, {
             method: "POST",
             headers: { "content-type": "application/json", [EVENT_WAKE_HEADER]: secret },
             body: JSON.stringify(facts ? { topic, facts } : { topic }),
-            signal: AbortSignal.timeout(EVENT_WAKE_TIMEOUT_MS),
+            signal,
           });
           if (!response.ok) {
             await response.body?.cancel().catch(() => {});
+            // A 503 with `retry-after` is the directory's database failing for a moment (`transientUnavailableResponse`).
+            const passing = response.status === 503 ? response.headers.has("retry-after") : response.status >= 500;
             // A directory without the route or the secret: quiet too, so it is not asked every delivery.
-            if (response.status === 404 || response.status === 503) markQuiet(key, now);
+            // One that fails for a moment is quiet only for events no chat waits for.
+            if (response.status === 404 || response.status === 503) markQuiet(passing ? key : `unavailable:${key}`, now);
             console.warn(JSON.stringify({ kind: "cloud_event_wake_refused", directory: name, status: response.status }));
-            return;
+            return passing;
           }
           const body = await response.json().catch(() => null) as { subscribed?: unknown; woken?: unknown } | null;
-          if (body?.subscribed !== true) markQuiet(key, now);
-          else if (typeof body.woken === "number" && body.woken > 0) {
+          if (body?.subscribed === true) quietTopics.delete(key);
+          else markQuiet(key, now);
+          if (body?.subscribed === true && typeof body.woken === "number" && body.woken > 0) {
             console.log(JSON.stringify({ kind: "cloud_event_wake_sent", directory: name, topicKind: topic.slice(0, topic.indexOf(":")), woken: body.woken }));
           }
+          return false;
         } catch (error) {
           console.warn(JSON.stringify({ kind: "cloud_event_wake_failed", directory: name, error: error instanceof Error ? error.name : "unknown" }));
+          // Past the timeout the directory has the call and finishes it on its own.
+          return !signal.aborted;
+        }
+      };
+      calls.push((async () => {
+        const deadline = Date.now() + EVENT_WAKE_WINDOW_MS;
+        for (const delay of [...(canMatchWait ? EVENT_WAKE_RETRY_DELAYS_MS : []), null]) {
+          const failed = await ask(Math.max(1, Math.min(EVENT_WAKE_TIMEOUT_MS, deadline - Date.now())));
+          if (!failed || delay === null || Date.now() + delay >= deadline) return;
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
       })());
     }
@@ -127,6 +153,10 @@ const readNested = (source: Record<string, unknown> | null | undefined, key: str
 const readText = (source: Record<string, unknown> | null | undefined, key: string): string | undefined => {
   const value = source?.[key];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+};
+const readPositiveInt = (source: Record<string, unknown> | null | undefined, key: string): number | undefined => {
+  const value = source?.[key];
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 };
 const readUserLogin = (source: Record<string, unknown> | null): string | undefined => readText(readNested(source, "user"), "login");
 const readLogin = (source: Record<string, unknown> | null): string | undefined => readText(source, "login") ?? readUserLogin(source);
@@ -151,9 +181,30 @@ export function githubRepoTopic(fullName: string | null | undefined): string | n
  * the branch is left out where the computer reads another (a comment's
  * tracked PR, an issue's lane).
  */
+function rawGithubNumber(githubEvent: string, payload: Record<string, unknown>): number | null | undefined {
+  const prNumber = readPositiveInt(readNested(payload, "pull_request"), "number");
+  if (prNumber !== undefined) return prNumber;
+  const issueNumber = readPositiveInt(readNested(payload, "issue"), "number");
+  if (issueNumber !== undefined) return issueNumber;
+  // Check/workflow payloads can carry zero (e.g. forked PRs) or several PRs; leave number unset so matching is never stricter than the computer.
+  if (githubEvent === "check_run" || githubEvent === "check_suite" || githubEvent === "workflow_run") {
+    const container = readNested(payload, githubEvent);
+    const prs = Array.isArray(container?.pull_requests) ? container.pull_requests : [];
+    if (prs.length === 1 && isRecordValue(prs[0])) return readPositiveInt(prs[0], "number");
+    return undefined;
+  }
+  return null;
+}
+
 export function githubEventFacts(githubEvent: string, payload: Record<string, unknown>): RoutineEventFacts[] {
   const repo = readText(readNested(payload, "repository"), "full_name");
-  const raw: RoutineEventFacts = { type: "github-webhook", eventName: githubEvent, ...(repo ? { repo } : {}) };
+  const rawNumber = rawGithubNumber(githubEvent, payload);
+  const raw: RoutineEventFacts = {
+    type: "github-webhook",
+    eventName: githubEvent,
+    ...(repo ? { repo } : {}),
+    ...(rawNumber !== undefined ? { number: rawNumber } : {}),
+  };
   const typed = typedGithubFacts(githubEvent, payload, repo);
   return typed ? [raw, typed] : [raw];
 }
@@ -161,16 +212,20 @@ export function githubEventFacts(githubEvent: string, payload: Record<string, un
 function typedGithubFacts(githubEvent: string, payload: Record<string, unknown>, repo: string | undefined): RoutineEventFacts | null {
   const action = readText(payload, "action") ?? "";
   const sender = readLogin(readNested(payload, "sender"));
-  const base = (type: string, item: Record<string, unknown> | null, body: string | undefined, labels: string[], author: string | undefined): RoutineEventFacts => ({
-    type,
-    eventName: githubEvent,
-    ...(repo ? { repo } : {}),
-    ...(author ? { author } : {}),
-    labels,
-    ...(readText(item, "title") ? { title: readText(item, "title")! } : {}),
-    body: body ?? "",
-  });
-  const numbered = (item: Record<string, unknown> | null) => typeof item?.number === "number" && Boolean(readText(item, "title"));
+  const base = (type: string, item: Record<string, unknown> | null, body: string | undefined, labels: string[], author: string | undefined): RoutineEventFacts => {
+    const number = readPositiveInt(item, "number");
+    return {
+      type,
+      eventName: githubEvent,
+      ...(repo ? { repo } : {}),
+      ...(number !== undefined ? { number } : {}),
+      ...(author ? { author } : {}),
+      labels,
+      ...(readText(item, "title") ? { title: readText(item, "title")! } : {}),
+      body: body ?? "",
+    };
+  };
+  const numbered = (item: Record<string, unknown> | null) => readPositiveInt(item, "number") !== undefined && Boolean(readText(item, "title"));
   if (githubEvent === "issues") {
     const issue = readNested(payload, "issue");
     if (!numbered(issue)) return null;
@@ -244,8 +299,13 @@ export function linearEventFacts(eventType: string, action: string, payload: Rec
     createdAt: new Date().toISOString(),
   });
   if (!dispatches.length) return [{ type: "linear.unmatched", eventName: recordAction }];
-  return dispatches.map((dispatch) => ({
+  const waitFacts = linearWaitFacts(dispatches);
+  const facts: RoutineEventFacts[] = dispatches.map((dispatch) => ({
     type: dispatch.triggerType,
+    linearAudience: waitFacts.some(fact => fact.event === dispatch.triggerType) ? undefined : "rule",
+    linearIssueId: dispatch.linear?.issue.id,
+    linearIdentifier: waitFacts[0]?.identifier,
+    linearState: waitFacts[0]?.state,
     ...(dispatch.eventName ? { eventName: dispatch.eventName } : {}),
     ...(dispatch.author ? { author: dispatch.author } : {}),
     ...(dispatch.labels ? { labels: dispatch.labels } : {}),
@@ -255,6 +315,14 @@ export function linearEventFacts(eventType: string, action: string, payload: Rec
     ...(dispatch.stateTransition !== undefined ? { stateTransition: dispatch.stateTransition ?? null } : {}),
     ...(dispatch.changedFields ? { changedFields: dispatch.changedFields } : {}),
   }));
+  for (const fact of waitFacts) {
+    if (!facts.some(entry => entry.type === fact.event)) {
+      // Preserve the issue context without making a synthetic wait event
+      // eligible for a saved rule the desktop would never dispatch.
+      facts.push({ ...facts[0], type: fact.event, linearAudience: "wait" });
+    }
+  }
+  return facts;
 }
 
 /** The desktop's `queryRecord`: the last value of a repeated key wins. */

@@ -224,7 +224,6 @@ import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
-import { buildLinearAutomationDispatches } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 import { createCursorCloudIngressService } from "../../desktop/src/main/services/automations/cursorCloudIngressService";
 import { createCursorCloudFleetService } from "../../desktop/src/main/services/chat/cursorCloudFleetService";
 import { createCloudAgentsServiceFromHost, type CloudAgentsService } from "../../desktop/src/main/services/chat/cloudAgentsService";
@@ -3770,6 +3769,7 @@ export async function createAdeRuntime(args: {
       void linearOAuthService.dispose().catch(() => {});
     });
 
+    let automationPlannerRef: ReturnType<typeof createAutomationPlannerService> | null = null;
     let automationServiceRef: ReturnType<typeof createAutomationService> | null = null;
     // Built after the chat service; smart balance and the usage-limit account
     // switch read it through this late binding.
@@ -4140,6 +4140,7 @@ export async function createAdeRuntime(args: {
           }
         },
         ptyService,
+        getAutomationPlannerService: () => automationPlannerRef,
         getAutomationService: () => automationServiceRef,
         getGitService: () => gitService,
         getAccountUsage: () => usageTrackingServiceRef,
@@ -5310,6 +5311,7 @@ export async function createAdeRuntime(args: {
         getAccountAccessToken,
         cursorStore: createKvIngressCursorStore(db),
         hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+        eventWaits: automationService.eventWaits,
         getAgentSubscribeTarget: () => linearAgentRuntime?.relay.subscribeTarget() ?? Promise.resolve(null),
         // Linear-linked lanes stay in step with Linear even with no rules.
         wantsLinearEvents: () => {
@@ -5324,7 +5326,7 @@ export async function createAdeRuntime(args: {
           return credentials.getStatus().authMode === "oauth"
             && credentials.getOAuthClientSource() === "ade-app";
         },
-        dispatch: async (record) => {
+        dispatch: async (record, dispatches) => {
           const issuePatch = linearIssuePatchFromEvent(record);
           if (issuePatch) {
             try {
@@ -5338,7 +5340,7 @@ export async function createAdeRuntime(args: {
           // Rule dispatch is awaited so the relay cursor only advances once
           // every trigger for the delivery has been handed to the engine; a
           // failing rule logs and never wedges polling.
-          await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+          await Promise.all(dispatches.map((dispatch) =>
             automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
               logger.warn("automations.linear_relay_dispatch_failed", {
                 eventId: record.eventId,
@@ -5473,7 +5475,7 @@ export async function createAdeRuntime(args: {
         error: error instanceof Error ? error.message : String(error),
       });
     });
-    const automationPlannerService = automationFeatureEnabled && automationService
+    const automationPlannerService = automationPlannerRef = automationFeatureEnabled && automationService
       ? createAutomationPlannerService({
         logger,
         projectRoot,

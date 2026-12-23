@@ -103,6 +103,7 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createConflictService } from "../conflicts/conflictService";
 import { watchTree, type TreeWatcher } from "../shared/treeWatcher";
 import type { createTestService } from "../tests/testService";
+import { createChatEventWaitRegistry } from "../chat/chatEventWaitRegistry";
 import type { createAgentChatService } from "../chat/agentChatService";
 import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
@@ -2494,6 +2495,31 @@ export function createAutomationService({
     };
   };
 
+  // A relay delivery or a registration change can affect many waits at once.
+  const changedWaitChats = new Set<string>();
+  const eventWaits = createChatEventWaitRegistry({
+    db, projectId, logger,
+    changed: (sessionId) => {
+      const queue = changedWaitChats.size === 0;
+      changedWaitChats.add(sessionId);
+      if (!queue) return;
+      queueMicrotask(() => {
+        const sessions = [...changedWaitChats];
+        changedWaitChats.clear();
+        emit({ type: "event-waits-updated" });
+        for (const id of sessions) agentChatServiceRef?.notifyEventWaitChange?.(id);
+      });
+    },
+    recoverPr: (repo, number) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.readEventWaitPr(repo, number);
+    },
+    deliver: (wait, recovering) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.deliverEventWait(wait, recovering);
+    },
+  });
+
   const getIngressSetupError = (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">): string | null => {
     const delivery = computeDeliveryStatuses();
     for (const trigger of ruleTriggers(rule)) {
@@ -2525,7 +2551,7 @@ export function createAutomationService({
       const hookId = trigger.webhook?.hookId?.trim();
       if (hookId) {
         const known = db.get<{ hook_id: string }>(
-          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? limit 1",
+          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? and token <> '' limit 1",
           [projectId, hookId],
         );
         if (!known) gaps.push("Its webhook URL was made on another computer. Make a new URL here and give it to the service that calls it.");
@@ -6582,6 +6608,7 @@ export function createAutomationService({
   let laneCreatedPausedUntil = 0;
 
   return {
+    eventWaits,
     syncFromConfig,
 
     bindRuntime(args: {
@@ -6681,7 +6708,7 @@ export function createAutomationService({
     },
 
     hasEnabledLinearRules(): boolean {
-      return enabledTriggerFamilies().linear;
+      return enabledTriggerFamilies().linear || eventWaits.has("linear");
     },
 
     hasEnabledCursorCloudRules(): boolean {
@@ -7486,6 +7513,11 @@ export function createAutomationService({
      */
     rearmSchedulesAfterFreeze(): void {
       try {
+        eventWaits.rearmAfterFreeze();
+      } catch (error) {
+        logger.warn("automations.event_wait.rearm_failed", { error: String(error) });
+      }
+      try {
         // Read first: a config that can't be read now leaves the running tasks armed.
         const rules = listRunnableRules();
         stopScheduleTasks();
@@ -7499,6 +7531,7 @@ export function createAutomationService({
 
     dispose() {
       disposed = true;
+      eventWaits.dispose();
       if (startupRetentionPruneTimer) {
         clearTimeout(startupRetentionPruneTimer);
         startupRetentionPruneTimer = null;

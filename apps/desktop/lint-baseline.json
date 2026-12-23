@@ -698,17 +698,11 @@
     "apps/desktop/src/renderer/components/apple/AppleToolCardMenu.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/automations/AutomationsWorkspace.tsx": {
-      "ade-ui/no-raw-lane-name": 1
-    },
     "apps/desktop/src/renderer/components/automations/builder/NotifyStepEditor.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/automations/builder/TestRunControls.tsx": {
       "ade-ui/no-raw-lane-name": 1
-    },
-    "apps/desktop/src/renderer/components/automations/history/RuleHistory.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
     },
     "apps/desktop/src/renderer/components/bots/BotChildChatPage.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1

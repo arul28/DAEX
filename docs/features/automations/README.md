@@ -49,6 +49,40 @@ Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.t
 - `apps/ade-cli/src/services/credentials/credentialChangeRelayRepair.ts`: ends the relay's auth-pending cooldown when the App credential changes on disk.
 - `renderer/components/github/GitHubAppInstallPanel.tsx`: install, authorize, disconnect per repo.
 
+## Chat event waits
+
+A saved rule belongs to the project or account. A one-shot wait belongs to a
+chat on its host. The old workaround of creating a rule with a chat action
+still creates a saved rule. Firing it, disabling it, or using a test name does
+not prove it can be deleted. Saved shows existing rules unchanged. Active
+waits shows pending conditions and Activity shows recent outcomes.
+
+Use `daex prs watch 3608,3610 --on merge --base main` for both merges or
+`daex chat wait-event linear.issue_status_changed --issue ENG-8 --state Done`.
+For comment waits, DAEX resolves an issue key like ENG-8 once at setup
+because some Linear comments include only the issue ID.
+The CLI uses the bound session or `--session`. MCP exposes `waitForEvent`,
+`listEventWaits` and `cancelEventWait`. For a single private callback use
+`daex chat wait-event webhook`. Treat the URL as a secret. The callback
+signals arrival only. Use a signed saved webhook when the payload matters.
+
+`chatEventWaitRegistry.ts` consumes typed deliveries from existing ingress.
+The host keeps partial matches and delivery claims in machine-local
+`chat_event_waits` outside CRR. It checks numbered merge and close states on
+setup and repairs them after relay cursor loss. The wait adds no network
+timer. Existing relay catch-up, normal PR Watch, native schedules and provider
+cron jobs retain their own cadence. Waiting ends at cancellation, archive,
+deletion or expiry (seven days maximum). A match can wait another day for a
+busy chat. History is pruned when arming new waits. A moved chat must re-arm
+on its new owner. A project needs its own connected event source.
+
+Cloud includes only pending numbers in rest subscriptions. Deploy the webhook
+relay first, then account-directory, before rolling out clients.
+Older relays can miss matching Linear waits or wake computers for unrelated
+PRs. A typed delivery eligible for a wait always checks the directory, even
+if a preceding event found no listeners. Raw events such as check runs still
+share the one-minute cache for topics without subscribers.
+
 ## Gotchas
 
 - **Read `rule.triggers`.** Legacy `trigger` is normalized (`normalizedRuleTriggers`); `commit` aliases `git.commit`; legacy `git.pr_*` alias `github.pr_*`.

@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import { copyOperations, hostedCreateInput, projectSyncOptions } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
@@ -4305,6 +4306,7 @@ const remoteAutomationsEventFanout = createRemoteRuntimeFanout<AutomationsEventP
     "runs-updated",
     "webhook-status-updated",
     "ingress-updated",
+    "event-waits-updated",
     "webhook-deliveries-updated",
   ],
   extract: (payload) => toAutomationsRuntimeEvent(payload),
@@ -6107,6 +6109,7 @@ function toAutomationsRuntimeEvent(
     payload.type !== "runs-updated" &&
     payload.type !== "webhook-status-updated" &&
     payload.type !== "ingress-updated" &&
+    payload.type !== "event-waits-updated" &&
     payload.type !== "webhook-deliveries-updated"
   ) {
     return null;
@@ -10840,6 +10843,12 @@ const adeBridge = {
           ),
       );
     },
+    createEventWait: async (args: CreateEventWaitArgs, pin?: OpenProjectBinding | null): Promise<CreatedEventWait> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "createEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCreateEventWait, args)),
+    listEventWaits: async (args: ListEventWaitsArgs | undefined, pin?: OpenProjectBinding | null): Promise<ChatEventWait[]> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "listEventWaits", { args }, () => ipcRenderer.invoke(IPC.agentChatListEventWaits, args)),
+    cancelEventWait: async (args: CancelEventWaitArgs, pin?: OpenProjectBinding | null): Promise<ChatEventWait> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "cancelEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCancelEventWait, args)),
     createScheduledWork: async (
       args: AgentChatCreateScheduledWorkArgs,
       pin?: OpenProjectBinding | null,

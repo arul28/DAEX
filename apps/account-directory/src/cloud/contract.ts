@@ -5037,9 +5037,9 @@ export const CLOUD_EVENT_WAKE_TOPIC_KINDS = ["linear-org", "linear-account", "ho
 export type CloudEventWakeTopicKind = (typeof CLOUD_EVENT_WAKE_TOPIC_KINDS)[number];
 /**
  * Event filter checks the server runs for one account in a day
- * (`routineEventFiltersMatch` per listening computer per delivery). Past it,
- * that account's listeners wake on every event of their topics, as with no
- * filter: the bound caps the server's work, never a routine.
+ * (`routineEventFiltersMatch` per listening computer per delivery of an event
+ * type one of its filters names). Past it, that account's listeners with
+ * filters stay asleep until the next UTC day.
  */
 export const CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY = 20_000;
 /** One event wake per computer in this long, however many deliveries arrive. */
@@ -5058,8 +5058,14 @@ export const CLOUD_EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
  * its facts. A topic with no entry (or a server that predates filters) wakes
  * on every event, as before; an entry the server cannot read counts as none.
  */
-export type CloudEventWakesRequest = { topics: string[]; filters?: Record<string, RoutineEventFilter[]> };
-export type CloudEventWakesResult = { topics: string[] };
+export type CloudEventWakesRequest = {
+  topics: string[];
+  filters?: Record<string, RoutineEventFilter[]>;
+  /** Separate, independently bounded filters. Older servers see only the saved rules, never a broadened wait. */
+  waitFilters?: Record<string, RoutineEventFilter[]>;
+};
+/** Topics actually installed, with explicit support for wait restrictions and expiry. */
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is

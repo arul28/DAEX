@@ -248,8 +248,8 @@ Is a computer usable? `daex cloud health <machine> --text` (read-only, wakes
 nothing, no card): state, awake since, restarts, memory and disk, whether its
 brain answers over sync, its build, and whether it resumed its memory or booted
 cold. `daex doctor --machine <name>` is the same read for any machine (exit 1
-when its brain doesn't answer). To use it now: `daex cloud wake <machine> --wait
-[--timeout 5m]` wakes it, then waits until its brain answers (exit 1 if not in
+when it isn't ready for work). To use it now: `daex cloud wake <machine> --wait
+[--timeout 5m]` wakes it, then waits until it accepts work (exit 1 if not in
 time); don't loop on `status` yourself.
 `daex cloud work-state` lists the lanes with work not pushed yet. Freeing a computer (keeping its lane) is refused while the agent works: stop it or wait.
 With nobody there you cannot change a size: ask with `daex cloud resize --request`, as in Never.

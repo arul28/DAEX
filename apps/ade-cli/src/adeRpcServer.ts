@@ -107,6 +107,7 @@ import {
   type SessionHomeLane,
 } from "../../desktop/src/main/services/externalSessions/sessionHome";
 import { REMOTE_RUNTIME_EVENT_CATEGORIES } from "../../desktop/src/shared/types/remoteRuntime";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import type { CtoScoutToolDeps } from "../../desktop/src/main/services/ai/tools/ctoOperatorTools";
 import { createCtoExecutionLaneResolver } from "../../desktop/src/main/services/ai/tools/ctoExecutionLane";
 import { resolveClaudeCodeExecutable } from "../../desktop/src/main/services/ai/claudeCodeExecutable";
@@ -561,7 +562,36 @@ const NEW_LANE_SETUP_TOOL_PROPERTIES = {
   skipSetup: { type: "boolean", description: "Leave the lane a plain git worktree: no template, no environment setup." },
 } as const;
 
+const EVENT_WAIT_ACTIONS = new Map([
+  ["waitForEvent", "createEventWait"], ["listEventWaits", "listEventWaits"], ["cancelEventWait", "cancelEventWait"],
+]);
+
 const TOOL_SPECS: ToolSpec[] = [
+  {
+    name: "waitForEvent",
+    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
+    inputSchema: {
+      type: "object", required: ["event"], additionalProperties: false,
+      properties: {
+        event: { type: "string", enum: CHAT_WAIT_EVENTS },
+        numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
+        match: { type: "string", enum: ["all", "any"], default: "all" },
+        targetBranch: { type: "string" }, issue: { type: "string" }, state: { type: "string" },
+        title: { type: "string" }, prompt: { type: "string" },
+        timeoutSeconds: { type: "integer", minimum: 1, maximum: 604800 },
+      },
+    },
+  },
+  {
+    name: "listEventWaits",
+    description: "Inspect pending one-shot event waits for this chat.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "cancelEventWait",
+    description: "Cancel a pending one-shot event wait in this chat.",
+    inputSchema: { type: "object", required: ["id"], additionalProperties: false, properties: { id: { type: "string" } } },
+  },
   {
     name: "spawn_agent",
     description: "Old: starts a Codex or Claude CLI session in a lane. start_cli_session starts any provider; use it instead.",
@@ -5034,6 +5064,9 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["holdBackgroundWork", "mesh"],
   ["restoreCancelledQueue", "mesh"],
   ["sendMessage", "self"],
+  ["createEventWait", "self"],
+  ["cancelEventWait", "self"],
+  ["listEventWaits", "self"],
   ["createScheduledWork", "self"],
   // Cancelling or pausing another chat's schedule could dismiss its
   // usage-limit auto-resume (parking it until a person acts), and the target's
@@ -6817,6 +6850,8 @@ async function runCtoOperatorBridgeTool(
   const { createCtoOperatorTools } = await import("../../desktop/src/main/services/ai/tools/ctoOperatorTools");
   const tools = createCtoOperatorTools({
     ...(scoutDeps ?? {}),
+    automationPlannerService: runtime.automationPlannerService,
+    eventWaitService: agentChatService,
     currentSessionId: ctoChatSessionId || "ade-cli-cto",
     logger: runtime.logger,
     defaultLaneId,
@@ -7787,6 +7822,16 @@ async function runTool(args: {
     }
     await sleep(250);
   };
+
+  const waitAction = EVENT_WAIT_ACTIONS.get(name);
+  if (waitAction) {
+    const sessionId = stampedChatSessionIdOf(session, callerCtx);
+    if (!sessionId) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Event waits need a bound chat.");
+    return runTool({
+      runtime, session, name: "run_ade_action", trustedChatSessionId,
+      toolArgs: { domain: "chat", action: waitAction, args: { ...toolArgs, sessionId } },
+    });
+  }
 
   if (CTO_OPERATOR_TOOL_NAMES.has(name)) {
     if (callerCtx.role !== "cto") {

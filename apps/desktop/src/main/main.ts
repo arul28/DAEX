@@ -6083,7 +6083,6 @@ app.whenReady().then(async () => {
         createKvIngressCursorStore,
         createLinearAccessTokenGetter,
         createLinearIngressService,
-        buildLinearAutomationDispatches,
         createCursorCloudIngressService,
         createCursorCloudFleetService,
         createCloudAgentsServiceFromHost,
@@ -7627,15 +7626,16 @@ app.whenReady().then(async () => {
           getAccountAccessToken,
           cursorStore: createKvIngressCursorStore(db),
           hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+          eventWaits: automationService.eventWaits,
           isAdeAppConnection: () =>
             linearCredentialService.getStatus().authMode === "oauth"
             && linearCredentialService.getOAuthClientSource() === "ade-app",
-          dispatch: async (record) => {
+          dispatch: async (record, dispatches) => {
             if (!automationService) return;
             // Rule dispatch is awaited so the relay cursor only advances once
             // every trigger for the delivery has been handed to the engine; a
             // failing rule logs and never wedges polling.
-            await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+            await Promise.all(dispatches.map((dispatch) =>
               automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
                 logger.warn("automations.linear_relay_dispatch_failed", {
                   eventId: record.eventId,

@@ -90,6 +90,8 @@ describe("checkRemoteAdeCommand", () => {
     ["read", "a read verb as an unknown flag's value, before a write", ["cloud", "lanes", "--size", "list", "keep", "l1"]],
     ["read", "an unknown flag after a read verb", ["cloud", "lanes", "show", "l1", "--keep-chats"]],
     ["read", "arming a chat wait", ["chat", "wait", "x", "--async"]],
+    ["read", "cancelling an event wait", ["chat", "event-waits", "--cancel", "w1"]],
+    ["read", "cancelling an event wait inline", ["chat", "event-waits", "--cancel=w1"]],
     ["read", "cancelling a chat wait", ["chat", "wait", "--cancel", "w1"]],
     ["read", "reading an env file", ["files", "read", "--workspace", "l", "app/.env.local"]],
     ["read", "reading an env file named in --path=", ["files", "read", "--workspace", "l", "--path=.env"]],

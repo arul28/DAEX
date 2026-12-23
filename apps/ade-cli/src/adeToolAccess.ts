@@ -7,6 +7,7 @@ import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyD
  * reads it without loading the server.
  */
 export const READ_ONLY_ADE_TOOLS: ReadonlySet<string> = new Set([
+  "listEventWaits",
   "check_conflicts",
   "preview_scene",
   "read_remote_caller_capture",
@@ -50,6 +51,8 @@ export const READ_ONLY_ADE_TOOLS: ReadonlySet<string> = new Set([
 
 /** The ADE tools that change something (`adeRpcServer.ts` runs these, the reads above, `spawn_agent` and `ask_user`; it refuses any other name). */
 export const MUTATION_ADE_TOOLS: ReadonlySet<string> = new Set([
+  "waitForEvent",
+  "cancelEventWait",
   "remember",
   "forget",
   "replyNow",
