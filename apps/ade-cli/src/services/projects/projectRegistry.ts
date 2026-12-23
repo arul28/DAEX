@@ -1485,11 +1485,12 @@ export async function openProjectHomesInBackground(
   registry: ProjectRegistry,
   options: { refused: (record: ProjectRecord) => boolean; logger: NonNullable<OpenProjectHomeOptions["logger"]> },
 ): Promise<void> {
-  for (const record of registry.list()) {
+  // Without the Git addresses: they are in the project folders, and one of those may not answer.
+  for (const record of registry.list({ skipOrigins: true })) {
     try {
-      if (options.refused(record) || findProjectHome(record.rootPath)) continue;
+      if (options.refused(record)) continue;
       const [state] = await readProjectFolderStates([record]);
-      if (state !== "present") continue;
+      if (state !== "present" || findProjectHome(record.rootPath)) continue;
       await assertProjectRootReadable(record.rootPath);
       openLocalProjectHome(record.rootPath, options.logger);
     } catch (error) {
