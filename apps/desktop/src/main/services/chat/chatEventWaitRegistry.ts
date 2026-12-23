@@ -121,6 +121,9 @@ export function createChatEventWaitRegistry(deps: {
 
   // Give a restarted or resumed computer a bounded chance to drain events
   // that arrived before expiry. Never extend the matching or Cloud wake window.
+  // Ingress can still be processing a second page after a short freeze.
+  // An active read defers expiry only. Event timestamps keep the original cutoff.
+  let githubDrains = 0;
   let catchUpSince = 0;
   let catchUpUntil = 0;
   const beginCatchUp = () => {
@@ -132,7 +135,19 @@ export function createChatEventWaitRegistry(deps: {
   let nextDrainAt = Infinity;
   const checkForResume = () => {
     if (Date.now() > nextDrainAt + 5_000) beginCatchUp();
-    nextDrainAt = Infinity;
+  };
+  let readFailures = 0;
+  type Wake = { expiry: string | null; ready: number; recovery: number | null };
+  const armDrain = (timeout: number) => {
+    nextDrainAt = Date.now() + timeout;
+    timer = setTimeout(() => {
+      checkForResume();
+      nextDrainAt = Infinity;
+      void drain().catch((error) => {
+        deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) });
+      });
+    }, timeout);
+    timer.unref?.();
   };
   let urgent = false;
   const schedule = (immediate = false) => {
@@ -142,14 +157,29 @@ export function createChatEventWaitRegistry(deps: {
     urgent = false;
     checkForResume();
     // A new short wait can expire before the catch-up window ends.
-    const wake = db.get<{ expiry: string | null; ready: number; recovery: number | null }>(
-      `select min(case when status='waiting' and expires_at<=? then ? else expires_at end) expiry,
-        max(status='ready') ready,
-        min(case when status='delivering' then updated_at end) recovery
-        from chat_event_waits where project_id=? and status in ${active}`,
-      [new Date(catchUpSince).toISOString(), new Date(catchUpUntil).toISOString(), projectId],
-    );
-    // Keep the previous retry armed if the read above fails.
+    let wake: Wake | undefined | null;
+    try {
+      wake = db.get<Wake>(
+        `select min(case when status='waiting' and expires_at<=? then ? else expires_at end) expiry,
+          max(status='ready') ready,
+          min(case when status='delivering' then updated_at end) recovery
+          from chat_event_waits where project_id=? and status in ${active}`,
+        [new Date(catchUpSince).toISOString(), new Date(catchUpUntil).toISOString(), projectId],
+      );
+    } catch (error) {
+      // A match may already be committed. Replay then finds no waiting row.
+      // Retry the drain locally, preserving a sooner timer and backing off.
+      if (readFailures < 6) {
+        const delay = 5000 * 2 ** readFailures++;
+        if (nextDrainAt > Date.now() + delay) {
+          clearTimeout(timer);
+          armDrain(delay);
+        }
+      }
+      throw error;
+    }
+    readFailures = 0;
+    nextDrainAt = Infinity;
     clearTimeout(timer);
     if (!wake?.expiry) return;
     const expiry = Date.parse(wake.expiry);
@@ -158,14 +188,7 @@ export function createChatEventWaitRegistry(deps: {
       wake.recovery == null ? Infinity : wake.recovery + 120_000 - Date.now());
     const backoff = failures ? Math.min(300_000, 5000 * 2 ** failures) : 0;
     const timeout = Math.max(backoff, Number.isFinite(delay) ? delay : 300_000);
-    nextDrainAt = Date.now() + timeout;
-    timer = setTimeout(() => {
-      checkForResume();
-      void drain().catch((error) => {
-        deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) });
-      });
-    }, timeout);
-    timer.unref?.();
+    armDrain(timeout);
   };
 
   const drain = async () => {
@@ -181,7 +204,14 @@ export function createChatEventWaitRegistry(deps: {
       let retry = false;
       for (const wait of batch) {
         if (stopped) return;
-        if (wait.status === "waiting" && now < catchUpUntil && Date.parse(wait.expiresAt) <= catchUpSince) continue;
+        if (wait.status === "waiting") {
+          const expiry = Date.parse(wait.expiresAt);
+          if (now < catchUpUntil && expiry <= catchUpSince) continue;
+          if (githubDrains && wait.event.startsWith("github.") && expiry <= now) {
+            beginCatchUp();
+            continue;
+          }
+        }
         if (Date.parse(deadline(wait)) <= Date.now()) {
           change(wait, { ...wait, status: "expired" });
           continue;
@@ -253,6 +283,9 @@ export function createChatEventWaitRegistry(deps: {
       matched.push(signal.number);
     }
     const ready = !wait.numbers || wait.match === "any" || matched.length === wait.numbers.length;
+    // A partial match may be the first sign of a short freeze. The next
+    // page can still hold another on-time event even if the timer is barely late.
+    if (!ready && Date.parse(wait.expiresAt) <= Date.now()) beginCatchUp();
     if (change(wait, { ...wait, matched, status: ready ? "ready" : "waiting", error: ready ? undefined : wait.error })) return true;
     const current = read(wait.id);
     if (!current) return false;
@@ -273,10 +306,13 @@ export function createChatEventWaitRegistry(deps: {
     // Ingress commits its cursor only after the whole page succeeds.
     // Let storage errors propagate so a replay can finish partial matches.
     let changed = false;
-    for (const wait of rows("status='waiting' and event=?", [event.event])) {
-      if (apply(wait, event)) changed = true;
+    try {
+      for (const wait of rows("status='waiting' and event=?", [event.event])) {
+        if (apply(wait, event)) changed = true;
+      }
+    } finally {
+      if (changed) schedule(true);
     }
-    if (changed) schedule(true);
     return changed;
   };
 
@@ -426,6 +462,10 @@ export function createChatEventWaitRegistry(deps: {
     arm, cancel, signal, list, filters,
     has: (family: "github" | "linear") => (family === "linear" && armingLinear.size > 0) || has(family),
     waitingHookIds: () => rows("status='waiting' and event='webhook'").flatMap(wait => wait.hookId ? [wait.hookId] : []),
+    beginGithubDrain() {
+      githubDrains++;
+      return () => { githubDrains--; };
+    },
     rearmAfterFreeze() {
       beginCatchUp();
       schedule(true);

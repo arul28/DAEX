@@ -14,6 +14,9 @@ const SECRET = "test-event-wake-secret";
 afterEach(() => { vi.useRealTimers(); });
 
 function setupGithubRepoWake(filters: unknown, waits?: unknown) {
+  // The shared filter matcher uses the wall clock. Keep it on the same
+  // timeline as the directory's injected clock and the subscription lifetime.
+  if (!vi.isFakeTimers()) vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
   const db = sqliteD1();
   db.exec(`
     insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
@@ -53,7 +56,7 @@ function setupGithubRepoWake(filters: unknown, waits?: unknown) {
 }
 
 describe("a wake that fails", () => {
-  const WAIT = [{ type: "github.pr_merged", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" }];
+  const WAIT = [{ type: "github.pr_merged", numbers: [42], waitUntil: new Date(NOW + 86_400_000).toISOString() }];
   const MERGED = { type: "github.pr_merged", number: 42, targetBranch: "main" };
 
   it("is tried again for a chat's wait, one start at a time and a fixed number of times", async () => {
@@ -102,7 +105,7 @@ describe("a wake that fails", () => {
 
   it("keeps a saved rule's five minute cooldown and is never tried again for one, even one that names a wait's expiry", async () => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
-    const { put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake([{ type: "github.pr_merged", targetBranch: "main", waitUntil: "2099-01-01T00:00:00Z" }]);
+    const { put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake([{ type: "github.pr_merged", targetBranch: "main", waitUntil: new Date(NOW + 86_400_000).toISOString() }]);
     await put();
     outcomes.push("failed");
     await deliver(MERGED);
@@ -115,7 +118,7 @@ describe("a wake that fails", () => {
 });
 
 it("events of a type no filter names leave the account's daily checks to the one a chat waits for", async () => {
-  const { db, put, deliver } = setupGithubRepoWake(undefined, [{ type: "github.pr_merged", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" }]);
+  const { db, put, deliver } = setupGithubRepoWake(undefined, [{ type: "github.pr_merged", numbers: [42], waitUntil: new Date(NOW + 86_400_000).toISOString() }]);
   await put();
   db.exec("insert into cloud_request_windows (user_id, bucket, window_start, count) values (?, 'event_filter_checks', ?, ?)",
     OWNER, Math.floor(NOW / 86_400_000) * 86_400_000, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY - 1);
@@ -125,9 +128,16 @@ it("events of a type no filter names leave the account's daily checks to the one
 });
 
 describe("account-directory event wakes number/targetBranch filtering", () => {
+  it("refuses a wait subscription beyond the maximum chat wait", async () => {
+    const { put } = setupGithubRepoWake(undefined, [
+      { type: "github.pr_merged", numbers: [42], waitUntil: new Date(NOW + 8 * 86_400_000).toISOString() },
+    ]);
+    expect((await put()).status).toBe(400);
+  });
+
   it.each(["sleeping", "stopped"])("respects cooldown within one rest, then wakes for a second PR after a new one (%s)", async (status) => {
     const { db, put, deliver, wokenIds } = setupGithubRepoWake(undefined, [
-      { type: "github.pr_merged", numbers: [42, 43], waitUntil: "2099-01-01T00:00:00Z" },
+      { type: "github.pr_merged", numbers: [42, 43], waitUntil: new Date(NOW + 86_400_000).toISOString() },
     ]);
     expect(await (await put()).json()).toEqual({ topics: ["github-repo:acme/widgets"], waitFilterVersion: 1 });
     // A rolled-back directory rejects this row instead of stripping wait conditions.
@@ -148,7 +158,7 @@ describe("account-directory event wakes number/targetBranch filtering", () => {
       type: "github.pr_merged", targetBranch: `release-${i}`,
     }));
     const { db, put, deliver } = setupGithubRepoWake(rules, [
-      { type: "github.pr_merged", numbers: [42], targetBranch: "main", waitUntil: "2099-01-01T00:00:00Z" },
+      { type: "github.pr_merged", numbers: [42], targetBranch: "main", waitUntil: new Date(NOW + 86_400_000).toISOString() },
       { type: "github.pr_merged", numbers: [41], waitUntil: "2000-01-01T00:00:00Z" },
     ]);
     expect((await put()).status).toBe(200);

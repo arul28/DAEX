@@ -140,7 +140,9 @@ export function useEventWaits({
   ): Promise<ChatEventWait> => {
     const blocked = machineBlockedReason(machine);
     if (blocked || !machine.pin) throw new Error(`${blocked ?? `${machine.machineName} is unavailable`}.`);
+    const stamp = accountReadStamp();
     const wait = await onMachine(call(machine.pin), machine, "heavy");
+    if (!isReadStillOwned(machine.pin.key, stamp)) throw new Error("The account changed. Refresh to see its waits.");
     commitRef.current(machine, machine.pin, wait);
     return wait;
   }, []);

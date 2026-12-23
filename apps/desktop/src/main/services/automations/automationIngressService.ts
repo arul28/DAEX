@@ -1904,10 +1904,13 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
     pollInFlight = (async () => {
       do {
         pollRerunRequested = false;
+        const finishDrain = args.automationService?.eventWaits?.beginGithubDrain?.();
         try {
           await pollGithubRelay(relayPollGeneration);
         } catch (error) {
           if (!(error instanceof GithubRelayPollSupersededError)) throw error;
+        } finally {
+          finishDrain?.();
         }
         if (repairedDuringPoll) {
           repairedDuringPoll = false;

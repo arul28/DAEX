@@ -92408,8 +92408,9 @@ export function createAgentChatService(args: {
       // local login. The normal send path still enforces sign-in and limits.
       await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null)
         .catch((error: unknown) => logger.warn("agent_chat.wait_sign_in_check_failed", { sessionId, error: getErrorMessage(error) }));
+      const current = sessionService.get(sessionId);
+      if (!current || current.archivedAt) return "cancelled";
       if (deferEventWait(sessionId)) return "deferred";
-      if (sessionService.get(sessionId)?.archivedAt) return "cancelled";
     }
     const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
     const text = `Event wait satisfied: ${facts}. ${wait.prompt ?? wait.title}`;

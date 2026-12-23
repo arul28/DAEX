@@ -12386,6 +12386,18 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
 
 const WAIT_VALUE_FLAGS = new Set(["--base", "--issue", "--state", "--prompt", "--title", "--timeout", "--numbers"]);
 
+// Bind values before any readValue search. In particular a prompt equal to
+// "--base" or "--session" is data even when that flag is read first.
+function bindWaitOperands(args: string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--") break;
+    if (!WAIT_VALUE_FLAGS.has(token) && !["--session", "--session-id", "--chat", "--pr", "--pr-id", "--on"].includes(token)) continue;
+    if (i + 1 === args.length) throw new CliUsageError(`${token} requires a value.`);
+    args.splice(i, 2, `${token}=${args[i + 1]}`);
+  }
+}
+
 function eventWaitStep(args: string[], sessionId: string, event: string, targets?: string): CliPlan {
   const input: JsonObject = { sessionId, event };
   const numbers = targets ?? readValue(args, ["--numbers"]);
@@ -12399,7 +12411,6 @@ function eventWaitStep(args: string[], sessionId: string, event: string, targets
   }
   const timeout = readValue(args, ["--timeout"]);
   if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout, "--timeout");
-  // A prompt or title can itself be the literal "--any".
   input.match = readFlag(args, ["--any"]) ? "any" : "all";
   return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
 }
@@ -12419,6 +12430,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       steps: [buildActionRunStep(["pr", ...args])],
     };
 
+  if (sub === "watch") bindWaitOperands(args);
   const prId = readPrId(args);
   const withPr = (base: JsonObject = {}) =>
     collectGenericObjectArgs(args, { ...base, ...(prId ? { prId } : {}) });
@@ -14841,6 +14853,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   }
   if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
   if (sub === "wait-event" || sub === "event-waits") {
+    if (sub === "wait-event") bindWaitOperands(args);
     const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
     if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstStandalonePositional(args, WAIT_VALUE_FLAGS), "event"));
     const cancel = readValue(args, ["--cancel"]);

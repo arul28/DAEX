@@ -257,7 +257,10 @@ export async function routeEventWakeSubscription(request: Request, env: RelayEnv
     if (typeof waitTopics === "string") return fail("bad_request", waitTopics, 400);
     for (const [topic, raw] of Object.entries(body.waitFilters)) {
       const filters = waitFiltersOf(raw);
-      if (!filters || !waitTopics.includes(topic)) {
+      // Wait records live on the computer. Even an authorized writer cannot
+      // grant a topic the quicker retry policy past the maximum chat wait.
+      if (!filters || !waitTopics.includes(topic) || filters.some(filter =>
+        Date.parse(filter.waitUntil!) > now + 7 * 86_400_000 + 60_000)) {
         return fail("bad_request", "Invalid event wait filters.", 400);
       }
       waits.set(topic, filters);
