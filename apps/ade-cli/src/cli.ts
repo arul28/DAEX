@@ -12281,7 +12281,7 @@ function assertPrReviewThreadId(raw: string | null | undefined): string | null |
 const WAIT_VALUE_FLAGS = new Set(["--base", "--issue", "--state", "--prompt", "--title", "--timeout", "--numbers"]);
 
 function eventWaitStep(args: string[], sessionId: string, event: string, targets?: string): CliPlan {
-  const input: JsonObject = { sessionId, event, match: readFlag(args, ["--any"]) ? "any" : "all" };
+  const input: JsonObject = { sessionId, event };
   const numbers = targets ?? readValue(args, ["--numbers"]);
   if (numbers != null) {
     if (!/^#?[1-9]\d*(,#?[1-9]\d*)*$/.test(numbers)) throw new CliUsageError("Use PR or issue numbers, e.g. 12,13.");
@@ -12293,6 +12293,8 @@ function eventWaitStep(args: string[], sessionId: string, event: string, targets
   }
   const timeout = readValue(args, ["--timeout"]);
   if (timeout != null) input.timeoutSeconds = parseScheduledWorkDelaySeconds(timeout, "--timeout");
+  // A prompt or title can itself be the literal "--any".
+  input.match = readFlag(args, ["--any"]) ? "any" : "all";
   return { kind: "execute", label: "Wait for event", steps: [actionStep("result", "chat", "createEventWait", input)] };
 }
 
@@ -14735,7 +14737,8 @@ function buildChatPlan(args: string[]): CliPlan {
   if (sub === "wait-event" || sub === "event-waits") {
     const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
     if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstStandalonePositional(args, WAIT_VALUE_FLAGS), "event"));
-    const id = readValue(args, ["--cancel"]);
+    const cancel = readValue(args, ["--cancel"]);
+    const id = cancel === null ? null : requireValue(cancel, "event wait ID");
     return { kind: "execute", label: "Event waits", steps: [id
       ? actionStep("result", "chat", "cancelEventWait", { sessionId, id })
       : actionStep("result", "chat", "listEventWaits", { sessionId, includeHistory: readFlag(args, ["--history"]) })] };
@@ -37857,6 +37860,10 @@ async function runServe(
     onProjectOpened: (root, runtime) => {
       if (cloudWaits) {
         runtime.automationService?.eventWaits.setAdmissionCheck(() => {
+          // The rest save registers no wakes at all while a project's rules and waits can't be read.
+          if (projectRegistry.list().some((record) => !scopeRegistry.getIfReady(record.projectId))) {
+            throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
+          }
           const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
           const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null);
           if (registration.rulesReadFailed || registration.waitsUncovered) {

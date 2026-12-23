@@ -7,12 +7,14 @@ import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { inputCls } from "./designTokens";
 import { EventWaitRow } from "./EventWaitRows";
-import { eventWaitOwner, eventWaitSentence, isActiveEventWait } from "./eventWaitPresentation";
+import { eventWaitOwner, eventWaitSentence } from "./eventWaitPresentation";
 import { TOOLBAR_ICON_BUTTON_CLASS } from "./list/RuleList";
 import type { EventWaitEntry } from "./useEventWaits";
 
 function matchesSearch(entry: EventWaitEntry, query: string): boolean {
-  return [entry.wait.title, eventWaitSentence(entry.wait), eventWaitOwner(entry.wait)]
+  // The sentence only counts a long list of numbers, and never names the PR that ended a wait for any.
+  const numbers = [...(entry.wait.numbers ?? []), ...entry.wait.matched].map((number) => `#${number}`);
+  return [entry.wait.title, eventWaitSentence(entry.wait), eventWaitOwner(entry.wait), ...numbers]
     .some((text) => text.toLowerCase().includes(query));
 }
 
@@ -50,7 +52,7 @@ export function EventWaitList({
   const [search, setSearch] = useState("");
   const query = search.trim().toLowerCase();
   const visible = query ? entries.filter((entry) => matchesSearch(entry, query)) : entries;
-  const nowMs = useMinuteClock(active && entries.some((entry) => isActiveEventWait(entry.wait)));
+  const nowMs = useMinuteClock(active && visible.length > 0);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1 border-b border-fg/[0.06] px-2.5 py-2">

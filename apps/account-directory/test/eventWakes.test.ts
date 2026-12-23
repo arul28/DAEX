@@ -100,9 +100,9 @@ describe("a wake that fails", () => {
     expect(wokenIds).toHaveLength(triesInAll);
   });
 
-  it("keeps a saved rule's five minute cooldown and is never tried again for one", async () => {
+  it("keeps a saved rule's five minute cooldown and is never tried again for one, even one that names a wait's expiry", async () => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
-    const { put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake([{ type: "github.pr_merged", targetBranch: "main" }]);
+    const { put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake([{ type: "github.pr_merged", targetBranch: "main", waitUntil: "2099-01-01T00:00:00Z" }]);
     await put();
     outcomes.push("failed");
     await deliver(MERGED);
@@ -125,7 +125,7 @@ it("events of a type no filter names leave the account's daily checks to the one
 });
 
 describe("account-directory event wakes number/targetBranch filtering", () => {
-  it("respects cooldown within one sleep, then wakes for a second PR after a new sleep", async () => {
+  it.each(["sleeping", "stopped"])("respects cooldown within one rest, then wakes for a second PR after a new one (%s)", async (status) => {
     const { db, put, deliver, wokenIds } = setupGithubRepoWake(undefined, [
       { type: "github.pr_merged", numbers: [42, 43], waitUntil: "2099-01-01T00:00:00Z" },
     ]);
@@ -138,7 +138,7 @@ describe("account-directory event wakes number/targetBranch filtering", () => {
     await deliver([event], NOW - 1000);
     await deliver([event], NOW + 1000);
     expect(wokenIds).toEqual([INSTANCE]);
-    db.exec("update cloud_computers set status_changed_at = ? where instance_id = ?", NOW + 5000, INSTANCE);
+    db.exec("update cloud_computers set status = ?, status_changed_at = ? where instance_id = ?", status, NOW + 5000, INSTANCE);
     await deliver([{ ...event, number: 43 }], NOW + 7000);
     expect(wokenIds).toEqual([INSTANCE, INSTANCE]);
   });

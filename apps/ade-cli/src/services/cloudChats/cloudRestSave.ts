@@ -572,6 +572,24 @@ function parseWaitFilter(raw: unknown): ParsedWaitFilter | null {
   return { base, numbers };
 }
 
+type RuleTrigger = Parameters<typeof routineEventFilterFromTrigger>[0];
+
+/**
+ * Rules the server can't check in full, as their event types (and webhooks)
+ * alone: every event they could act on still wakes, and the topic has a filter
+ * list, which a chat wait beside them needs to keep its own. Null when even
+ * that can't be said within `ROUTINE_EVENT_FILTERS_PER_TOPIC`.
+ */
+function typeOnlyFilters(triggers: readonly RuleTrigger[]): RoutineEventFilter[] | null {
+  const filters = new Map<string, RoutineEventFilter>();
+  for (const { type, webhook } of triggers) {
+    const filter = normalizeRoutineEventFilter({ type, ...(webhook ? { webhook: { hookId: webhook.hookId } } : {}) });
+    if (!filter) return null;
+    filters.set(JSON.stringify(filter), filter);
+  }
+  return filters.size > 0 && filters.size <= ROUTINE_EVENT_FILTERS_PER_TOPIC ? [...filters.values()] : null;
+}
+
 /**
  * The event topics and per-topic filters this computer acts on while resting
  * (CONTRACTS 3.3; topic names in `CloudEventWakesRequest`):
@@ -597,12 +615,14 @@ export function eventWakeSubscriptions(
 ): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean; waitsUncovered?: boolean } {
   const topics = new Set<string>();
   const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
+  const topicTriggers = new Map<string, RuleTrigger[]>();
   const waitFiltersByTopic = new Map<string, ParsedWaitFilter[]>();
   const ownUser = userId && TOPIC_ID.test(userId) ? userId : null;
   let rulesReadFailed = false;
   let waitsUncovered = false;
 
-  const recordFilters = (topic: string, triggers: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]>) => {
+  const recordFilters = (topic: string, triggers: readonly RuleTrigger[]) => {
+    topicTriggers.set(topic, [...(topicTriggers.get(topic) ?? []), ...triggers]);
     const existing = topicFilters.get(topic);
     if (existing === "unfiltered") return;
     const list: RoutineEventFilter[] = existing ?? [];
@@ -627,7 +647,7 @@ export function eventWakeSubscriptions(
   };
 
   for (const runtime of runtimes) {
-    let enabledLocalRules: Array<{ enabled?: boolean; runsHere?: boolean; triggers?: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]> }> = [];
+    let enabledLocalRules: Array<{ enabled?: boolean; runsHere?: boolean; triggers?: readonly RuleTrigger[] }> = [];
     try {
       const rawRules = runtime.automationService?.listRules?.() ?? runtime.automationService?.list?.() ?? [];
       enabledLocalRules = rawRules.filter((rule) => rule.enabled !== false && rule.runsHere !== false);
@@ -771,8 +791,12 @@ export function eventWakeSubscriptions(
   // the wire, so adding a saved rule never evicts an admitted wait.
   for (const [topic, entries] of waitFiltersByTopic) {
     const existing = topicFilters.get(topic);
-    if (existing === "unfiltered") continue;
-    const list: RoutineEventFilter[] = existing ? [...existing] : [];
+    const list = existing === "unfiltered" ? typeOnlyFilters(topicTriggers.get(topic) ?? []) : [...(existing ?? [])];
+    if (!list) {
+      // The topic still wakes for every event, but without a wait's retries or its exception to the cooldown.
+      waitsUncovered = true;
+      continue;
+    }
 
     const byBase = new Map<string, { base: RoutineEventFilter; anyNumber: boolean; numbers: Set<number> }>();
     for (const entry of entries) {
@@ -896,14 +920,17 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     }
     return emptyState(machineKey);
   };
-  const writeState = (state: RestSaveState): void => {
+  /** False when it could not be written: the disk still holds the last state. */
+  const writeState = (state: RestSaveState): boolean => {
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       const temp = `${statePath}.${process.pid}.tmp`;
       fs.writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
       fs.renameSync(temp, statePath);
+      return true;
     } catch (error) {
       logger.warn("cloud.rest_save_state_write_failed", { error: error instanceof Error ? error.name : "unknown" });
+      return false;
     }
   };
 
@@ -1345,14 +1372,18 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       // it: a move or a copy forks the disk with its machine key, and the new computer has no list yet.
       const digest = JSON.stringify({ version: 2, instanceId, topics, filters });
       let confirmed = state.eventWakesDigest === digest;
-      // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
-      if (!confirmed && !partial && !rulesReadFailed) {
-        // One attempt per natural rest save. Failure never starts a timer,
-        // keeps the computer awake, or falls back to an unfiltered topic.
+      // On disk before the server changes: a brain stopped before this save ends must not trust the old list.
+      // When that can't be written, the server keeps the list the disk names.
+      const forgetInstalled = (): boolean => {
+        if (state.eventWakes == null && state.eventWakesDigest == null) return true;
         state.eventWakes = null;
         state.eventWakesDigest = null;
-        // On disk before the server changes: a brain stopped before this save ends must not trust the old list.
-        writeState(state);
+        return writeState(state);
+      };
+      // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
+      if (!confirmed && !partial && !rulesReadFailed && forgetInstalled()) {
+        // One attempt per natural rest save. Failure never starts a timer,
+        // keeps the computer awake, or falls back to an unfiltered topic.
         try {
           const response = await api.putEventWakes(instanceId, topics, filters);
           const installed = Array.isArray(response?.topics) ? response.topics : null;

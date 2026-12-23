@@ -116,19 +116,17 @@ export function useEventWaits({
   );
 
   /**
-   * Shows what a call that ran on `machine` returned at once. The tab machine is
-   * read again too: a read sent before the call may still be on its way.
+   * Shows what a call that ran on `machine` returned at once, then reads that
+   * machine again: a read sent before the call may still be on its way.
    */
   const commitRef = useRef<(machine: LaneMachine, pin: OpenProjectBinding, wait: ChatEventWait) => void>(() => undefined);
   commitRef.current = (machine, pin, wait) => {
     if (!machine.isActiveBinding) {
       const current = machines.find(candidate => candidate.machineId === machine.machineId);
-      if (current?.pin?.key !== pin.key || current.isActiveBinding) {
-        // The old result must not invalidate a read on the replacement checkout.
-        if (shown && current && !current.isActiveBinding) foreign.refreshMachine(machine.machineId);
-        return;
-      }
-      setMachineData(machine.machineId, withWait(waitsOf(machine), wait));
+      if (!current || current.isActiveBinding) return;
+      // A result from a replaced checkout is not one of the new checkout's waits.
+      if (current.pin?.key === pin.key) setMachineData(machine.machineId, withWait(waitsOf(machine), wait));
+      if (shown) foreign.refreshMachine(machine.machineId);
       return;
     }
     if (tabPinRef.current?.key !== pin.key) return;

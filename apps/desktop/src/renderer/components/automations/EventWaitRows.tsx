@@ -14,7 +14,6 @@ import {
   eventWaitSentence,
   eventWaitStatus,
   eventWaitTime,
-  isActiveEventWait,
 } from "./eventWaitPresentation";
 import { panelCls, toneTextCls } from "./webhookSurface";
 
@@ -213,7 +212,7 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
         {wait.state ? <Fact label="New status">{wait.state}</Fact> : null}
         <Fact label="Set up">{formatDate(wait.createdAt)}</Fact>
         {wait.status === "waiting" || wait.status === "expired" ? (
-          <Fact label={wait.status === "expired" ? "Expired" : "Expires"}>{formatDate(wait.expiresAt)}</Fact>
+          <Fact label={wait.status === "expired" ? "Deadline" : "Expires"}>{formatDate(wait.expiresAt)}</Fact>
         ) : null}
       </dl>
     </div>
@@ -234,7 +233,7 @@ export function EventWaitRows({
   onCancel: (wait: ChatEventWait) => void;
   onRetry?: () => void;
 }) {
-  const nowMs = useMinuteClock(waits.some(isActiveEventWait));
+  const nowMs = useMinuteClock(waits.length > 0);
   const [openId, setOpenId] = useState<string | null>(null);
   const warning = onRetry ? (
     <Banner layout="inline" model={{

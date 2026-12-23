@@ -117,7 +117,7 @@ export type LinearIngressServiceDeps = {
   cursorStore: LinearIngressCursorStore;
   eventWaits?: Pick<ChatEventWaitRegistry, "has" | "signalLinear" | "bindLinear">;
   /** Awaited before the cursor advances past the delivery. */
-  dispatch: (record: LinearIngressEventRecord) => void | Promise<void>;
+  dispatch: (record: LinearIngressEventRecord, dispatches: ReturnType<typeof buildLinearAutomationDispatches>) => void | Promise<void>;
   logger: Logger;
   hasEnabledLinearRules: () => boolean;
   /**
@@ -431,15 +431,17 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
     }
   };
 
-  /** Returns false when the delivery was already persisted (replay). */
-  const persistRecord = (record: LinearIngressEventRecord): boolean => {
-    const existing = deps.db.get<{ id: string }>(
-      `select id from linear_ingress_events
+  // Preserve the original event time on a replay. A redelivery with an
+  // updated timestamp must not satisfy a newly armed wait.
+  const priorDelivery = (record: LinearIngressEventRecord) =>
+    deps.db.get<{ created_at: string }>(
+      `select created_at from linear_ingress_events
         where project_id = ? and delivery_id = ?
         limit 1`,
       [deps.projectId, record.deliveryId],
     );
-    if (existing) return false;
+
+  const persistRecord = (record: LinearIngressEventRecord): void => {
     deps.db.run(
       `insert into linear_ingress_events(
         id, project_id, source, delivery_id, event_id, entity_type, action,
@@ -460,11 +462,14 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
         record.createdAt,
       ],
     );
-    return true;
   };
 
   const wantsEvents = (): boolean => deps.hasEnabledLinearRules() || deps.wantsLinearEvents?.() === true;
 
+  // An expired legacy cursor returns only the newest page. Recover older
+  // retained events for waits using bounded ascending pages. Keep the durable
+  // cursor unchanged until the whole reset succeeds, including across restarts.
+  let reset: { org: string; cursor: string | null; after: string; head: number } | undefined;
   const poll = async (): Promise<void> => {
     if (!wantsEvents()) return;
     let status = getStatus();
@@ -502,7 +507,9 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       const cursor = deps.cursorStore.get("linear-relay");
       const url = new URL(`${status.relayBaseUrl}/linear/orgs/${encodeURIComponent(status.organizationId)}/events`);
       url.searchParams.set("limit", String(LINEAR_RELAY_PAGE_LIMIT));
-      if (cursor) url.searchParams.set("after", cursor);
+      if (reset && (reset.org !== status.organizationId || reset.cursor !== cursor)) reset = undefined;
+      const after = reset?.after ?? cursor;
+      if (after) url.searchParams.set("after", after);
       const response = await fetchImpl(url, {
         headers: {
           ...(authorization ? { authorization } : {}),
@@ -519,18 +526,32 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       }
       if (stopped) return;
       const payload = parseRelayEventsResponse(rawPayload);
-      if (payload.cursorExpired) {
-        // A reset page may include a new comment. Replay only into the
-        // time-checked one-shot inbox, never into persistent rules.
+      if (payload.cursorExpired || reset) {
+        const head = reset?.head ?? parseRelaySequence(payload.nextCursor ?? "");
         if (deps.eventWaits?.has("linear")) {
+          if (!reset && head != null && payload.events.length >= LINEAR_RELAY_PAGE_LIMIT) {
+            reset = { org: status.organizationId, cursor, after: "seq:0", head };
+            continue;
+          }
           for (const event of payload.events) {
+            if (reset && (parseRelaySequence(event.cursor) ?? Infinity) > reset.head) break;
             const record = mapRelayEventToRecord(event);
-            deps.eventWaits.signalLinear(buildLinearAutomationDispatches(record), record.createdAt);
+            deps.eventWaits.signalLinear(buildLinearAutomationDispatches(record), priorDelivery(record)?.created_at ?? record.createdAt);
+          }
+          if (reset && payload.events.length >= LINEAR_RELAY_PAGE_LIMIT) {
+            const last = parseRelaySequence(payload.nextCursor ?? "");
+            if (last == null || last <= (parseRelaySequence(reset.after) ?? 0)) throw new Error("Linear recovery cursor did not advance.");
+            if (last < reset.head) {
+              reset.after = `seq:${last}`;
+              continue;
+            }
           }
         }
-        deps.cursorStore.set({ source: "linear-relay", cursor: payload.nextCursor });
+        const next = reset ? `seq:${reset.head}` : payload.nextCursor;
+        deps.cursorStore.set({ source: "linear-relay", cursor: next });
+        reset = undefined;
         setLastError(null);
-        deps.logger.info("automations.linear_relay_cursor_reset", { cursor: payload.nextCursor });
+        deps.logger.info("automations.linear_relay_cursor_reset", { cursor: next });
         return;
       }
 
@@ -540,18 +561,30 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
         (a, b) => (parseRelaySequence(a.cursor) ?? 0) - (parseRelaySequence(b.cursor) ?? 0),
       );
       let newestEventAt: string | null = null;
+      let waitFailure: Error | undefined;
       for (const event of ordered) {
         if (stopped) return;
         const record = mapRelayEventToRecord(event);
+        const prior = priorDelivery(record);
+        const dispatches = buildLinearAutomationDispatches(record);
+        try {
+          // Replay even a previously persisted delivery into the idempotent
+          // inbox. A failed match must not block independent saved rules.
+          deps.eventWaits?.signalLinear(dispatches, prior?.created_at ?? record.createdAt);
+        } catch (error) {
+          waitFailure ??= error instanceof Error ? error : new Error(String(error));
+        }
         // A replay (at-least-once relay, cursor reset) must not re-trigger
         // automations: dispatch only deliveries persisted for the first time.
-        if (!persistRecord(record)) continue;
-        await deps.dispatch(record);
+        if (prior) continue;
+        persistRecord(record);
+        await deps.dispatch(record, dispatches);
         if (!newestEventAt || Date.parse(record.createdAt) > Date.parse(newestEventAt)) {
           newestEventAt = record.createdAt;
         }
       }
       if (stopped) return;
+      if (waitFailure) throw waitFailure;
       if (payload.nextCursor) {
         deps.cursorStore.set({ source: "linear-relay", cursor: payload.nextCursor });
       }

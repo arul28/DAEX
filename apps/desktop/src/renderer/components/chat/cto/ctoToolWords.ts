@@ -452,10 +452,14 @@ export function ctoSpawnObjective(title: string | null | undefined): string | nu
 /** An error about when a schedule runs. Its retry must name another time. */
 const SCHEDULE_TIME_ERROR_RE = /cron|runAt|delaySeconds|recur/i;
 
+/** The host refused a schedule's check command, by its words or the field's name. Its retry changes or drops it. */
+const SCHEDULE_CHECK_ERROR_RE = /\bcheck (?:gates|must)\b|"check"/;
+
 /**
- * The keys of a `scheduleWork` call: its chat, reason and prompt. The
- * same words at another time are another job (a morning and an evening check),
- * so the time must match too, unless the time is what the failure was about.
+ * The keys of a `scheduleWork` call: its chat, reason, prompt and check command.
+ * The same words at another time are another job (a morning and an evening check),
+ * and so are the same words on another check (two PRs), so both must match too,
+ * unless that is what the failure was about.
  */
 function scheduleObjectives(args: Record<string, unknown>, error: string | null): string[] {
   const chat = str(args.sessionId) ?? "";
@@ -463,9 +467,11 @@ function scheduleObjectives(args: Record<string, unknown>, error: string | null)
   const reason = objectiveText(args.reason);
   const prompt = objectiveText(args.prompt);
   if (!reason && !prompt) return [];
-  const job = `scheduleWork:${JSON.stringify([chat, reason, prompt])}`;
+  const words = `scheduleWork:${JSON.stringify([chat, reason, prompt])}`;
+  const job = `${words}?${str(args.check) ?? ""}`;
   const timed = `${job}@${time}`;
-  if (error == null) return [job, timed];
+  if (error == null) return [words, job, timed];
+  if (SCHEDULE_CHECK_ERROR_RE.test(error)) return [words];
   return [SCHEDULE_TIME_ERROR_RE.test(error) ? job : timed];
 }
 
@@ -483,14 +489,14 @@ function waitWords(args: Record<string, unknown>): string | null {
   return [words, waitNumbers(args).map((number) => `#${number}`).join(", ")].filter(Boolean).join(" ");
 }
 
-/** Accept a retry that corrected a missing provider prefix, never a different event. */
+/** Accept a retry that corrected a missing provider prefix, never a different event or another thing to do on it. */
 function waitObjectives(args: Record<string, unknown>): string[] {
   const event = objectiveText(args.event);
   if (!event) return [];
   const canonical = event.startsWith("pr_") ? `github.${event}` : event;
   const subject = [
     canonical, waitNumbers(args), str(args.issue), str(args.targetBranch), str(args.state), str(args.match) ?? "all",
-    canonical === "webhook" ? objectiveText(args.title) ?? objectiveText(args.prompt) : null,
+    objectiveText(args.title), objectiveText(args.prompt),
   ];
   return [`waitForEvent:${JSON.stringify(subject)}`];
 }

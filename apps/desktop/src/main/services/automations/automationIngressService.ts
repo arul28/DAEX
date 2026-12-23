@@ -598,6 +598,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         db: args.webhooks.db,
         projectId: args.webhooks.projectId,
         logger: args.logger,
+        waitingHookIds: () => automationServiceForWebhooks.eventWaits?.waitingHookIds() ?? [],
         receiveWait: (hookId, at) => automationServiceForWebhooks.eventWaits?.signal({ event: "webhook", hookId, at }) ?? false,
         listRules: args.listRules,
         readSecret: args.webhooks.readSecret,
@@ -1636,6 +1637,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           }
         }
         let pageLastCursor = pageCursor;
+        let waitFailure: Error | undefined;
         for (const event of events) {
           const eventId = typeof event.eventId === "string" ? event.eventId : "";
           const eventCursor = typeof event.cursor === "string" && event.cursor ? event.cursor : null;
@@ -1667,7 +1669,13 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           const mapped = (args.relayDispatchesTypedGithubEvents || waits?.has("github")) && isRecord(rawPayload)
             ? mapRelayEvent(githubEvent, rawPayload)
             : null;
-          signalWaits(mapped, rawPayload, lastDeliveryAt);
+          try {
+            signalWaits(mapped, rawPayload, lastDeliveryAt);
+          } catch (error) {
+            // Let saved rules see the page. Their event keys deduplicate
+            // retries. Keep the cursor until the wait inbox accepts it too.
+            waitFailure ??= error instanceof Error ? error : new Error(String(error));
+          }
           // DAEX already knows newer state than this event. A rule must not start
           // on it (a review of a PR that has merged since), and one refresh of
           // the PR in this drain is enough.
@@ -1748,6 +1756,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           pageLastCursor = eventCursor ?? eventId;
           await run.wait(yieldToEventLoop());
         }
+        if (waitFailure) throw waitFailure;
         const responseCursor = typeof payload.nextCursor === "string" && payload.nextCursor
           ? payload.nextCursor
           : null;

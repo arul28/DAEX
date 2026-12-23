@@ -81,7 +81,7 @@ export function EventWaitDetail({
 }) {
   const navigate = useNavigate();
   const { wait, machine } = entry;
-  const nowMs = useMinuteClock(active && isActiveEventWait(wait));
+  const nowMs = useMinuteClock(active);
   const status = eventWaitStatus(wait.status);
   const time = eventWaitTime(wait, nowMs);
   const blocked = machineBlockedReason(machine);

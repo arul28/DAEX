@@ -127,6 +127,7 @@ export type CustomWebhookServiceDeps = {
   logger: Logger;
   /** Private one-use callback. Never consume, replay or bypass a saved rule. */
   receiveWait?: (hookId: string, receivedAt: string) => boolean;
+  waitingHookIds?: () => string[];
   listRules: () => AutomationRule[];
   /** Reads a project secret by name; null when it does not exist. */
   readSecret: (name: string) => string | null;
@@ -433,6 +434,8 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
   const ORPHAN_GRACE_MS = 7 * 24 * 60 * 60_000;
   const retireOrphans = async (): Promise<void> => {
     const stillUsed = referencedHookIds();
+    // Even an overdue wait can be draining a pre-deadline callback.
+    for (const hookId of deps.waitingHookIds?.() ?? []) stillUsed.add(hookId);
     const cutoff = new Date(Date.now() - ORPHAN_GRACE_MS).toISOString();
     const candidates = deps.db.all<{ hook_id: string; created_at: string; rotated_at: string | null }>(
       "select hook_id, created_at, rotated_at from automation_webhook_hooks where project_id = ? and token <> ''",

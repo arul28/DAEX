@@ -103,7 +103,7 @@ const STATUS: Record<WaitStatus, { label: string; tone: SurfaceTone; note: strin
   ready: { label: "Happened", tone: "info", note: "It happened. The chat wakes as soon as it is free." },
   delivering: { label: "Waking the chat", tone: "info", note: null },
   delivered: { label: "Chat woken", tone: "ok", note: null },
-  expired: { label: "Expired", tone: "neutral", note: "It didn't happen in time, so the chat wasn't woken." },
+  expired: { label: "Expired", tone: "neutral", note: "Time ran out before the chat was woken." },
   cancelled: { label: "Cancelled", tone: "neutral", note: "The chat wasn't woken." },
   failed: { label: "Failed", tone: "crit", note: null },
 };
@@ -130,12 +130,16 @@ export function eventWaitProgress(wait: Pick<ChatEventWait, "numbers" | "matched
   return { done: numbers.filter((number) => wait.matched.includes(number)).length, total: numbers.length };
 }
 
-/** "Expires in 3d" while it waits, "2h ago" for when it expired, else when it was set up. */
+/** "Expires in 3d" while it waits, "Deadline 2h ago" once expired, else when it was set up. */
 export function eventWaitTime(
   wait: Pick<ChatEventWait, "status" | "createdAt" | "expiresAt">,
   nowMs: number,
 ): string | null {
-  if (wait.status === "expired") return compactRelativeTime(wait.expiresAt, nowMs);
+  if (wait.status === "expired") {
+    // A wait whose event came but whose chat stayed busy expires a day after this.
+    const deadline = compactRelativeTime(wait.expiresAt, nowMs);
+    return deadline ? `Deadline ${deadline}` : null;
+  }
   // After a match the chat can still accept delivery beyond the event deadline.
   if (wait.status === "ready") return "Delivery pending";
   if (wait.status === "delivering") return null;

@@ -4490,9 +4490,11 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
 
   // A wait has one delivering machine, like PR Watch. Never replicate
   // delivery claims, private prompts or webhook bindings through CRR.
+  // A unique ID without a primary key also keeps older brains (whose
+  // exclusion list predates this table) from enrolling it on rollback.
   db.run(`
     create table if not exists chat_event_waits (
-      id text primary key, project_id text not null, session_id text not null,
+      id text not null unique, project_id text not null, session_id text not null,
       event text not null, status text not null, expires_at text not null,
       updated_at integer not null, payload text not null
     )

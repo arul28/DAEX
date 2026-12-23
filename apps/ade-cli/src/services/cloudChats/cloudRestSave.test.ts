@@ -778,6 +778,35 @@ describe("createCloudRestSave PR wakes", () => {
         expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.any(String));
       }
     }
+
+    // The disk can't forget the installed list: the server keeps it, or that list wanted again would read as installed.
+    failing = null;
+    const unwritable = `${stateFile}.${process.pid}.tmp`;
+    fs.mkdirSync(unwritable);
+    waits = [merged];
+    await rest("instance-2");
+    expect(server.get("instance-2")).toEqual(both);
+    expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.any(String));
+    fs.rmdirSync(unwritable);
+    await rest("instance-2");
+    expect(server.get("instance-2")).toEqual([repo]);
+    expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(null);
+  });
+
+  it("keeps a chat wait beside a saved rule the server can't check in full, and every event of that rule", () => {
+    const activeHours = { start: "09:00", end: "17:00", timezone: "UTC" };
+    const wait: RoutineEventFilter = { type: "linear.issue_status_changed", linearIssue: "DAEX-42", waitUntil: "2099-01-01T00:00:00Z" };
+    const subscriptions = (waits: RoutineEventFilter[]) => eventWakeSubscriptions([{
+      projectId: "project-1",
+      linearIngressService: { getStatus: () => ({ organizationId: "org-1" }) },
+      automationService: { listRules: () => [{ triggers: [{ type: "linear.issue_created", team: "Core", activeHours }] }] },
+      agentChatService: { eventWaitFilters: () => waits },
+    } as unknown as AdeRuntime], "user-1");
+    expect(subscriptions([])).toEqual({ topics: ["linear-org:org-1"], filters: {} });
+    expect(subscriptions([wait])).toEqual({
+      topics: ["linear-org:org-1"],
+      filters: { "linear-org:org-1": [{ type: "linear.issue_created" }, wait] },
+    });
   });
 
   it("caps overflowing wait filters and chunks large number lists without degrading to unfiltered", () => {

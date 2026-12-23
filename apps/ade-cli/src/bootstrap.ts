@@ -224,7 +224,6 @@ import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
-import { buildLinearAutomationDispatches } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 import { createCursorCloudIngressService } from "../../desktop/src/main/services/automations/cursorCloudIngressService";
 import { createCursorCloudFleetService } from "../../desktop/src/main/services/chat/cursorCloudFleetService";
 import { createCloudAgentsServiceFromHost, type CloudAgentsService } from "../../desktop/src/main/services/chat/cloudAgentsService";
@@ -5283,7 +5282,7 @@ export async function createAdeRuntime(args: {
           return credentials.getStatus().authMode === "oauth"
             && credentials.getOAuthClientSource() === "ade-app";
         },
-        dispatch: async (record) => {
+        dispatch: async (record, dispatches) => {
           const issuePatch = linearIssuePatchFromEvent(record);
           if (issuePatch) {
             try {
@@ -5297,8 +5296,6 @@ export async function createAdeRuntime(args: {
           // Rule dispatch is awaited so the relay cursor only advances once
           // every trigger for the delivery has been handed to the engine; a
           // failing rule logs and never wedges polling.
-          const dispatches = buildLinearAutomationDispatches(record);
-          automationService.eventWaits.signalLinear(dispatches, record.createdAt);
           await Promise.all(dispatches.map((dispatch) =>
             automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
               logger.warn("automations.linear_relay_dispatch_failed", {

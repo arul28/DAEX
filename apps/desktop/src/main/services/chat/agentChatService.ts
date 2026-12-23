@@ -83746,6 +83746,8 @@ export function createAgentChatService(args: {
     releasingHeldSteer?: boolean;
     rerunToken?: symbol;
     pendingTurnStart?: PendingTurnStartHandle;
+    /** The send was accepted, then its provider refused the turn. Does not delay or change acceptance. */
+    onDispatchFailed?: () => void;
     /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
     scoutWakeGated?: boolean;
     /** Internal override used by brief handoffs so auto-titling reads the brief/note instead of boilerplate display text. */
@@ -83872,6 +83874,7 @@ export function createAgentChatService(args: {
       /** `rerunLastTurn`'s token: lets its own resend past its lock. */
       rerunToken?: symbol;
       pendingTurnStart?: PendingTurnStartHandle;
+      onDispatchFailed?: () => void;
       scoutWakeGated?: boolean;
       autoTitleSeedOverride?: string | null;
     },
@@ -84632,6 +84635,7 @@ export function createAgentChatService(args: {
       });
       rejectDispatch?.(error instanceof Error ? error : new Error(String(error)));
       emitDispatchedSendFailure(prepared, error);
+      options?.onDispatchFailed?.();
     }).finally(() => {
       activeTurnStart?.release();
       if (prepared.managed.turnAcceptedAt === turnAcceptedAt) clearTurnAccepted(prepared.managed);
@@ -87225,6 +87229,9 @@ export function createAgentChatService(args: {
     }
 
     const pendingTurnStart = claimPendingTurnStartHandle(sessionId);
+    // Bound to this send, not read from the metadata: a later Retry re-sends
+    // the same metadata and must not change how the wake itself ended.
+    const eventWaitId = metadata?.hostContinuation?.reason === "event_wait" ? metadata.hostContinuation.eventWaitId : undefined;
     try {
       await sendMessage(
         {
@@ -87235,7 +87242,10 @@ export function createAgentChatService(args: {
           metadata,
           ...sentByUserField,
         },
-        { awaitDispatch: false, pendingTurnStart, scoutWakeGated: true },
+        {
+          awaitDispatch: false, pendingTurnStart, scoutWakeGated: true,
+          ...(eventWaitId ? { onDispatchFailed: () => failDispatchedEventWait(sessionId, eventWaitId) } : {}),
+        },
       );
     } finally {
       if (!pendingTurnStart.handedOff) pendingTurnStart.release();
@@ -92265,6 +92275,21 @@ export function createAgentChatService(args: {
       || (managed && (managed.session.status === "active" || managed.turnAcceptedAt || childNoteBlocked(managed)))
       || hasTurnStartInFlight(sessionId) || scoutWakeChain.paused(sessionId);
   };
+
+  /**
+   * An accepted wake whose provider then refused the turn. The wait ends as
+   * failed. It is never sent again: the message may already be in the chat,
+   * and the send ledger would answer a repeat as delivered.
+   */
+  function failDispatchedEventWait(sessionId: string, waitId: string): void {
+    // A closing service stops its own starts, which is not a refused turn.
+    if (serviceDisposed) return;
+    try {
+      getAutomationService?.()?.eventWaits?.dispatchFailed(waitId);
+    } catch (error) {
+      logger.warn("agent_chat.event_wait_dispatch_failure_not_recorded", { sessionId, waitId, error: getErrorMessage(error) });
+    }
+  }
 
   const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled"> => {
     const { sessionId } = wait;

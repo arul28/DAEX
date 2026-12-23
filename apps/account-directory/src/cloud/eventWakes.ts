@@ -215,7 +215,8 @@ function filtersOfTopic(filters: unknown, topic: string): RoutineEventFilter[] |
     ? topic
     : topic.startsWith(GITHUB_REPO_PREFIX) ? Object.keys(byTopic).find((candidate) => candidate.toLowerCase() === topic) : undefined;
   if (key === undefined) return null;
-  return normalizeRoutineEventFilters(byTopic[key]);
+  // Only `waitFilters` makes a chat wait: a rule that names an expiry gets no wait's shorter cooldown or retries.
+  return normalizeRoutineEventFilters(byTopic[key])?.map(({ waitUntil: _waitUntil, ...rule }) => rule) ?? null;
 }
 
 function waitFiltersOf(raw: unknown): RoutineEventFilter[] | null {
@@ -421,6 +422,9 @@ const waitWantsDelivery = (filters: RoutineEventFilter[] | null | undefined, fac
 
 type ListenerRow = ComputerRow & { wake_filter_json: string | null };
 
+/** At rest: `sleeping`, or `stopped` (a Cloud Mac, or a computer stopped by hand). */
+const isAsleep = (computer: ComputerRow): boolean => computer.status === "sleeping" || computer.status === "stopped";
+
 /** An idle cleanup is saving this computer to delete it. */
 const isIdleClaimed = (computer: ComputerRow, now: number): boolean =>
   computer.idle_claimed_at != null && computer.idle_claimed_at >= now - IDLE_CLAIM_HOLD_MS;
@@ -477,7 +481,7 @@ async function retryFailedWakes(
       const { user_id: userId, instance_id: instanceId, status_changed_at: sleptAt } = claimed.computer;
       try {
         const computer = await ownedComputer(env, userId, instanceId);
-        const sameRest = computer && (computer.status === "sleeping" || computer.status === "stopped") && computer.status_changed_at === sleptAt;
+        const sameRest = computer && isAsleep(computer) && computer.status_changed_at === sleptAt;
         const outcome = !sameRest || !await stillWaits(computer) ? "awake"
           : isIdleClaimed(computer, clock()) ? "refused:computer_deleting"
             : await tryWake(wake, computer, clock());
@@ -571,7 +575,7 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     // off. Keep the cooldown for replays during the same sleep, including
     // concurrent delivery claims, and for every saved rule (bound 0: never).
     const waitMatched = waitWantsDelivery(filters, facts);
-    const newSleep = waitMatched && computer.status === "sleeping" ? computer.status_changed_at : 0;
+    const newSleep = waitMatched && isAsleep(computer) ? computer.status_changed_at : 0;
     // The listener may have entered this sleep during our asynchronous reads.
     // Never record a successful claim earlier than the sleep it consumed.
     const claimAt = Math.max(clock(), computer.status_changed_at);

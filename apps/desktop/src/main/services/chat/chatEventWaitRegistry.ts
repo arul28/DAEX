@@ -263,24 +263,20 @@ export function createChatEventWaitRegistry(deps: {
   const signal = (event: WaitSignal) => {
     // A false callback result permits logging the body and acknowledging the
     // request. Throw instead on shutdown so the relay holds it for a retry.
-    if (stopped && event.event === "webhook") throw new Error("This project is closing.");
-    if (stopped || !Number.isFinite(Date.parse(event.at))) return false;
+    if (stopped) throw new Error("This project is closing.");
+    if (!Number.isFinite(Date.parse(event.at))) return false;
     if (event.event.startsWith("linear.")) {
       for (const setup of armingLinear.values()) {
         if (setup.event === event.event && setup.facts.length <= 256) setup.facts.push(event);
       }
     }
+    // Ingress commits its cursor only after the whole page succeeds.
+    // Let storage errors propagate so a replay can finish partial matches.
     let changed = false;
-    try {
-      for (const wait of rows("status='waiting' and event=?", [event.event])) {
-        if (apply(wait, event)) changed = true;
-      }
-      if (changed) schedule(true);
-    } catch (error) {
-      if (event.event === "webhook") throw error;
-      // An inbox fault must not suppress existing saved rules on this relay.
-      deps.logger.warn("chat.event_wait_signal_failed", { event: event.event, error: String(error) });
+    for (const wait of rows("status='waiting' and event=?", [event.event])) {
+      if (apply(wait, event)) changed = true;
     }
+    if (changed) schedule(true);
     return changed;
   };
 
@@ -427,7 +423,9 @@ export function createChatEventWaitRegistry(deps: {
   };
 
   return {
-    arm, cancel, signal, list, filters, has,
+    arm, cancel, signal, list, filters,
+    has: (family: "github" | "linear") => (family === "linear" && armingLinear.size > 0) || has(family),
+    waitingHookIds: () => rows("status='waiting' and event='webhook'").flatMap(wait => wait.hookId ? [wait.hookId] : []),
     rearmAfterFreeze() {
       beginCatchUp();
       schedule(true);
@@ -510,6 +508,17 @@ export function createChatEventWaitRegistry(deps: {
       endpoints = service;
       beginCatchUp();
       schedule();
+    },
+    /**
+     * The chat took the wake, but its provider then refused the turn. Final:
+     * the message may already be in the chat, so it is never sent again. The
+     * chat shows the provider's own error, which can hold private details.
+     */
+    dispatchFailed(id: string) {
+      if (stopped) return;
+      const wait = read(id);
+      if (wait?.status !== "delivering" && wait?.status !== "delivered") return;
+      change(wait, { ...wait, status: "failed", error: "The agent could not start this turn. Open the chat for details." });
     },
     cancelSession(sessionId: string) {
       for (const wait of list({ sessionId })) {
