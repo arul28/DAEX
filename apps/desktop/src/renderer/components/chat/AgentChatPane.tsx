@@ -13575,8 +13575,10 @@ function AgentChatPaneContent({
   const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
   const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
   const chatCloudComputerUpdateFailed = chatCloudComputer?.updateFailed ?? null;
+  // Nothing wakes or connects it before it signs in again: its banner and the bubble's note say so.
+  const chatCloudComputerSignedOut = chatCloudComputer?.signedOut === true && !chatConnectionMark;
   const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
-  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitExpiresAtMs(cloudQueuedBubbles.open, {
+  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitExpiresAtMs(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     computerAwake: chatCloudComputerAwake,
@@ -13585,7 +13587,7 @@ function AgentChatPaneContent({
     computerUpdateFailed: chatCloudComputerUpdateFailed,
     wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     connected: Boolean(chatConnectionMark),
-  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueuedBubbles.open, scopeComputerResting]);
+  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueuedBubbles.open, scopeComputerResting]);
   useEffect(() => {
     if (cloudQueueWaitExpiresAt == null) return;
     const remainingMs = cloudQueueWaitExpiresAt - Date.now();
@@ -13596,7 +13598,7 @@ function AgentChatPaneContent({
     return () => window.clearTimeout(timer);
   }, [cloudQueueWaitExpiresAt]);
   // While queued messages wait, the working line under the chat says for what.
-  const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
+  const cloudQueueWait = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
@@ -13608,16 +13610,18 @@ function AgentChatPaneContent({
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
   const cloudQueuedBubbleNote = subagentView
     ? null
-    : scopeComputerResting
-      ? "On its way"
-      : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
-        ? (chatCloudComputerUpdateFailed
-            ? "Last update failed — wake to recover"
-            : "Computer is asleep — wake to send")
-        : null;
+    : chatCloudComputerSignedOut
+      ? (cloudQueuedBubbles.open.length > 0 ? "Computer is signed out — sign in again to send" : null)
+      : scopeComputerResting
+        ? "On its way"
+        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+          ? (chatCloudComputerUpdateFailed
+              ? "Last update failed — wake to recover"
+              : "Computer is asleep — wake to send")
+          : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
   // sends a chat's events to a client that has read that chat. One forced

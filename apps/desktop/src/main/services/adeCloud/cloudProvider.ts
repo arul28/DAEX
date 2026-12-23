@@ -50,7 +50,10 @@ import type {
   CloudSurveyRewardResult,
   CloudUpdateChannel,
   CloudUpdateCheck,
+  CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+
+import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
 export type { CloudExecResult, CloudInstance, CloudLaneWithoutComputer, CloudUpdateChannel, CloudUpdateCheck };
 
@@ -150,6 +153,8 @@ export type CloudProvider = {
    * server logs that start as the call's, not as the person's own Start.
    */
   startInstance(id: string, options?: CloudStartOptions): Promise<string>;
+  /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done`. The first ask wakes a resting one. */
+  signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer>;
   /** Stops the machine (no memory kept). Only an explicit start brings it back. */
   stopInstance(id: string): Promise<string>;
   /**

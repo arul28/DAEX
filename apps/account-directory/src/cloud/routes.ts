@@ -31,6 +31,8 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
+import { computersInJobs } from "./jobs";
+import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
@@ -85,11 +87,13 @@ import {
   CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
+  CLOUD_COMPUTER_SIGNED_OUT_REFUSAL,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
   CLOUD_COMPUTER_UNAVAILABLE_SENTENCE,
   CLOUD_MAC_START_FAILED_SENTENCES,
   CLOUD_MAC_UNSUPPORTED_SENTENCES,
   type CloudComputerAction,
+  type CloudComputerSignInAnswer,
   cloudAutoSizeRefusalSentence,
   computerLimitSentence,
   overPlanLimitsMoveSentence,
@@ -132,6 +136,7 @@ import {
   cloudSizeFor,
   isMeteredStatus,
   isPaidPlanId,
+  isRestingStatus,
   nextPlanOffer,
   setupStartDiskGb,
   snapshotStartDiskGb,
@@ -188,6 +193,7 @@ import {
   SAVED_DELETE_CLAIM_STALE_MS,
   takeFromDeletes,
   takeRequest,
+  isSignedOut,
   withBotLinks,
   type AccountRow,
   type CloudEnv,
@@ -737,7 +743,7 @@ const MAC_REFUSED_ROUTES: Readonly<Record<string, CloudComputerAction>> = {
 };
 
 /** The instance actions that start, restart or wake the computer. */
-const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST update", "POST resize", "POST move", "POST free"]);
+const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST sign-in", "POST update", "POST resize", "POST move", "POST free"]);
 
 /**
  * Writes the status from a provider answer, on change only. A wake (a person's
@@ -764,6 +770,7 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
 async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
   if (!provider) return "failed";
+  if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
   if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return `refused:${blocked.refusal}`;
@@ -851,6 +858,7 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
     }
+    if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
     if (blocked) return `refused:${blocked.refusal}`;
@@ -2078,6 +2086,46 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   return json({ status });
 }
 
+/**
+ * A wake never brings a lost sign-in back, so it would only use credits:
+ * refused for a resting computer that lost it (`computerSignIn.ts`). "Sign in
+ * again" is what wakes one.
+ */
+async function wakesForNothing(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
+  return isRestingStatus(computer.status) && await isSignedOut(env, computer.instance_id);
+}
+
+/**
+ * "Sign in again" on a computer that lost its DAEX sign-in (`computerSignIn.ts`),
+ * one step for each request: the client asks again until `done`. A resting
+ * computer wakes first, by the rules of a person's start. Only the first
+ * request wakes it: `started` marks the ones after it, so a computer that
+ * went back to rest meanwhile (the person's own Sleep) stays there.
+ */
+async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  // Its launch, move or copy signs it in: a second code would end the first. Before a wake, which uses credits.
+  const settingUp = await env.DB.prepare("select 1 as busy from cloud_launches where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'retrying') limit 1")
+    .bind(computer.instance_id).first();
+  if (settingUp || (await computersInJobs(env)).has(computer.instance_id)) {
+    return fail("computer_busy", "This computer is still being set up, moved or copied. Try again when that is done.", 409);
+  }
+  if (computer.status === "running") {
+    // The row can still say `running` after the provider put it to sleep, and a command would wake it past the checks of a start.
+    const live = await provider.getInstance(computer.instance_id).catch(() => null);
+    if (live && isRestingStatus(live.status)) await recordStatus(env, computer, live.status, ctx.now, "seen_by_tick");
+  }
+  if (isRestingStatus(computer.status)) {
+    if ((await readJson(request.clone() as Request))?.started === true) return fail("computer_asleep", "It stopped before it signed in. Try again.", 409);
+    const started = await handleStart(request, env, computer, provider, ctx);
+    return started.ok ? json({ state: "waking" } satisfies CloudComputerSignInAnswer) : started;
+  }
+  const refused = await idleUseRefusal(env, computer, ctx.now);
+  if (refused) return refused;
+  if (computer.status !== "running") return json({ state: "waking" } satisfies CloudComputerSignInAnswer);
+  const answer = await signInComputer(env, provider, computer, ctx.now);
+  return answer ? json(answer) : fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503);
+}
+
 async function handleStop(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<Response> {
   const status = await provider.stopInstance(computer.instance_id, "user");
   await recordStatus(env, computer, status, now, "user");
@@ -2652,7 +2700,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     else await rewake;
     return slept;
   },
-  "POST start": handleStart,
+  "POST start": async (request, env, computer, provider, ctx) =>
+    await wakesForNothing(env, computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),
+  "POST sign-in": handleSignIn,
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
   // The computer asks whether it should update itself (its idle step), and reports in after each brain start.
@@ -3235,6 +3285,15 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     wakeAndDrain: async (computer) => {
       if (!provider) {
         reportCloudFailure("cloud.no_provider_key");
+        return;
+      }
+      // Signed out, it is never woken or updated: the message is kept, and read when its brain starts after "Sign in
+      // again". One that runs is still told: it can have signed in just now, and it reads its messages at its start
+      // only. A failed read stops no message: nothing asks for this wake again.
+      if (await isSignedOut(env, computer.instance_id).catch(() => false)) {
+        if (!isRestingStatus(computer.status) && (await provider.getInstance(computer.instance_id).catch(() => null))?.status === "running") {
+          await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+        }
         return;
       }
       if (isWakeBootUpdateInFlight(computer)) {

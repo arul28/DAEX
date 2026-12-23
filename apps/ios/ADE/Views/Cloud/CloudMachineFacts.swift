@@ -146,6 +146,8 @@ struct CloudMachineFacts: View {
     if machine.isMac, let hint = CloudMacWords.driveSlowWakeHint(machine.mac) { note(hint) }
     if let unavailable = machine.unavailable, !machine.isAwake {
       ADESettingsNotice(message: unavailable, tone: .warn)
+    } else if machine.signedOut {
+      ADESettingsNotice(message: CloudMacWords.signedOutSentence, tone: .warn)
     } else if let phase = machine.macPhase, let sentence = CloudMacWords.sentence(machine.mac, stoppedByYou: store.stoppedByYou.contains(machine.instanceId)) {
       // The server's sentence for where the Mac is, or why its start failed.
       ADESettingsNotice(message: sentence, tone: phase == .startFailed || phase == .driveLost ? .crit : .neutral)

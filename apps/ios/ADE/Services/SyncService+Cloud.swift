@@ -150,6 +150,8 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   let unsupported: [String]
   /// The server can't wake or send to it now (`statusReason` `computer_unavailable`): its sentence.
   let unavailable: String?
+  /// It lost its DAEX sign-in, so nothing reaches it until it signs in again (`CloudMachine.signedOut`).
+  let signedOut: Bool
   /// What it used this billing period (`usedMilli`), in thousandths of a credit. Nil from an older server.
   let usedMilli: Int?
   /// True while the computer is updating its image (including on wake).
@@ -158,7 +160,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   private enum CodingKeys: String, CodingKey {
     case instanceId, name, machineKey, state, type, size, shape, shapeId, hoursRate, sleep, pastDue
     case resources, lane, lastActiveAtMs, createdAtMs, diskUsage, laneWork, diskFull
-    case os, mac, unsupported, unavailable, usedMilli, updating
+    case os, mac, unsupported, unavailable, signedOut, usedMilli, updating
   }
 
   init(from decoder: Decoder) throws {
@@ -186,6 +188,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     unsupported = c.lenient([String].self, forKey: .unsupported) ?? []
     unavailable = c.lenient(String.self, forKey: .unavailable).flatMap { nonEmptyTrimmed($0) }
+    signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     updating = c.lenient(Bool.self, forKey: .updating) ?? false
   }
@@ -213,6 +216,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
 
   var stateLabel: String {
     if unavailable != nil, !isAwake { return CloudMacWords.unavailableLabel }
+    if signedOut { return CloudMacWords.signedOutLabel }
     if let macPhase { return macPhase.label }
     if updating && !isAwake { return "Updating" }
     switch state {
@@ -229,6 +233,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
       && lhs.resources == rhs.resources && lhs.lane == rhs.lane && lhs.lastActiveAtMs == rhs.lastActiveAtMs
       && lhs.diskUsage == rhs.diskUsage && lhs.laneWork == rhs.laneWork
       && lhs.os == rhs.os && lhs.mac == rhs.mac && lhs.unsupported == rhs.unsupported && lhs.unavailable == rhs.unavailable
+      && lhs.signedOut == rhs.signedOut
       && lhs.usedMilli == rhs.usedMilli && lhs.updating == rhs.updating
   }
 
@@ -946,7 +951,8 @@ extension SyncService {
   /// it, through the machine the phone is on now, else through another
   /// connected machine that can send cloud commands, else through the
   /// account server itself. `name` is the computer's name for the failure
-  /// message.
+  /// message. A computer that lost its DAEX sign-in is refused, awake or not:
+  /// nothing reaches it before "Sign in again".
   func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
@@ -955,6 +961,7 @@ extension SyncService {
     if cloudSupported, connectionState == .connected,
        let list = try? await cloudRead("list", as: CloudPhoneList.self),
        let box = list.machines.first(where: { $0.machineKey == machineKey }) {
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake { return .started }
       if (try? await cloudWrite("wake", args: ["machine": box.instanceId], as: CloudPhoneAck.self)) != nil {
         noteCloudWakeRequested(accountMachineKey: machineKey)
@@ -973,6 +980,7 @@ extension SyncService {
        ),
        let list = machineConnectionDecode(raw, as: CloudPhoneList.self),
        let box = list.machines.first(where: { $0.machineKey == machineKey }) {
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake { return .started }
       if (try? await connection.sendCommand(
         action: "cloud.write",
@@ -1666,6 +1674,8 @@ extension SyncService {
       guard let box = kept.first(where: { $0.machineKey == machineKey }) else {
         return .failed("\(name) is no longer on this account's \(Brand.cloudName).")
       }
+      // A wake never brings back a lost DAEX sign-in: the person signs it in again.
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake || box.isComingUp { return .started }
       // The server refuses a suspended computer itself.
       if box.pastDue { return .failed("\(name) can't wake: the \(Brand.cloudName) bill is past due.") }
@@ -1864,6 +1874,10 @@ extension SyncService {
     let name = machineFleet?.machine(for: fleetKey)?.name ?? "The cloud computer"
     let waking = wake && !shares ? await beginCloudWakeIfAsleep(fleetKey: fleetKey, reason: wakeReason) : false
     defer { if waking { endCloudWake(fleetKey: fleetKey) } }
+    // Signed out of DAEX: no dial can reach it.
+    if wake, !waking, cloudServerInstance(fleetKey: fleetKey)?.signedOut == true, let refusal = cloudWakeFailure(fleetKey: fleetKey) {
+      return finishLaunchGate(.pairingFailed(refusal), fleetKey: fleetKey, chatId: chatId)
+    }
     if focused, !shares {
       await dialFocusedLinkForPerson()
     } else if !shares, let machine = machineFleet?.machine(for: fleetKey) {

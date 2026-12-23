@@ -14157,9 +14157,9 @@ export function registerIpc({
       });
     },
     // Which box actions people take from ADE. One prefixed outcome per action
-    // and a six-hour dedupe each: at most 32 accepted events a day.
+    // and a six-hour dedupe each: at most 44 accepted events a day.
     recordMachineAction: (action) => {
-      const outcome = `box_${action}`;
+      const outcome = `box_${action.replace("-", "_")}`;
       productAnalyticsService?.capture({
         event: "ade_feature_used",
         surface: "desktop",

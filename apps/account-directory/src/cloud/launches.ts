@@ -121,6 +121,7 @@ import { markKeepLaneStatement, unmarkKeepLaneStatement } from "./lanesWithoutCo
 import type { ServerGitCheck } from "./accountVault";
 // A cycle (chatMessages imports this file); only called at request time.
 import { carryLaunchMessagesToChat } from "./chatMessages";
+import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
 import { liveRunnerComputerForChat, runnerRowTier, runnerTierRank } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
@@ -3100,7 +3101,11 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   }
   if (rest.length) return notFound();
   const row = await ownLaunch(env, userId, launchId);
-  if (!row) return notFound();
+  if (!row) {
+    // A computer that signed in again reads its sign-in here, as a new one reads its launch.
+    const signedIn = action === undefined && request.method === "GET" ? await finishComputerSignIn(env, userId, launchId, deps.now) : null;
+    return signedIn ? json(signedIn) : notFound();
+  }
   if (action === undefined) {
     if (request.method === "GET") {
       let current = row;
@@ -3235,6 +3240,24 @@ async function signInApproved(env: CloudEnv, userCode: string | null): Promise<b
 }
 
 /**
+ * The row a join's code is kept on: a launch's, or an existing computer's
+ * that signs in again (`computerSignIn.ts`). Both tables have the same names
+ * for the join's columns (migration 0146), so one join serves both.
+ */
+type JoinHome = {
+  table: "cloud_launches" | "cloud_computer_sign_ins";
+  idColumn: "launch_id" | "sign_in_id";
+  row: Pick<LaunchRow, "user_id" | "state" | "instance_id" | "join_hash" | "join_expires_at" | "join_used_at" | "join_rejoins" | "join_user_code" | "created_at">;
+};
+
+async function readJoinHome(env: CloudEnv, id: string): Promise<JoinHome | null> {
+  const launch = await readLaunch(env, id);
+  if (launch) return { table: "cloud_launches", idColumn: "launch_id", row: launch };
+  const signIn = await readComputerSignIn(env, id);
+  return signIn && { table: "cloud_computer_sign_ins", idColumn: "sign_in_id", row: signIn };
+}
+
+/**
  * `POST /cloud/launches/:launch/join`. The code is checked before anything
  * else is read for the caller: its hash, then its time. The code is the only
  * proof; the header and the provider's metadata only name the computer, and
@@ -3247,7 +3270,9 @@ async function signInApproved(env: CloudEnv, userCode: string | null): Promise<b
  * `joining` or `needs_approval` and the sign-in it named was not approved (a
  * brain that restarted mid-sign-in, a lost answer), at most `MAX_REJOINS`
  * times: that join names a fresh device sign-in, and an approval page shown
- * for the old one is withdrawn.
+ * for the old one is withdrawn. A computer that signs in again joins here too
+ * (`JoinHome`); no launch made it, so its own live row names it and not the
+ * provider's metadata.
  */
 export async function handleLaunchJoin(request: Request, env: CloudEnv, path: string, deps: { provider: CloudProvider | null; now: number }): Promise<Response> {
   const route = launchRouteOf(path);
@@ -3257,8 +3282,9 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const nonce = typeof body.nonce === "string" && body.nonce.length >= 20 && body.nonce.length <= 200 ? body.nonce : null;
   if (!nonce) return fail("join_refused", JOIN_REFUSED, 403);
-  const row = await readLaunch(env, launchId);
-  if (!row?.join_hash || !sameDigest(await sha256Hex(nonce), row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  const home = await readJoinHome(env, launchId);
+  if (!home?.row.join_hash || !sameDigest(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  const { table, idColumn, row } = home;
   const { now } = deps;
   // The create's answer was lost and no adoption (the minute tick, or a retried start) linked the computer yet: its code is right, its window not open.
   if (row.state === "making" && !row.instance_id) return joinNotReady();
@@ -3284,7 +3310,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
     }
     const userCode = freshCode ?? row.join_user_code;
     await env.DB.prepare(`
-      update cloud_launches set state = 'needs_approval', join_user_code = ?, approval_url = ?, updated_at = ? where launch_id = ? and state in ('joining', 'needs_approval')
+      update ${table} set state = 'needs_approval', join_user_code = ?, approval_url = ?, updated_at = ? where ${idColumn} = ? and state in ('joining', 'needs_approval')
     `).bind(userCode, approvalPageOf(env, request, userCode), now, launchId).run();
     logCloud("cloud.launch_needs_approval", { launchId });
     return json({ ok: true, state: "needs_approval", joinExpiresAt });
@@ -3300,7 +3326,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   const userCode = typeof body.userCode === "string" ? normalizeUserCode(body.userCode) : null;
   if (!userCode) return badRequest("The join needs the computer's sign-in code.");
   if (!deps.provider) return fail("unavailable", "DAEX Cloud can't check this computer right now. Try again soon.", 503);
-  const isLaunchs = await instanceIsLaunchs(deps.provider, instanceId, launchId);
+  const isLaunchs = table === "cloud_launches" ? await instanceIsLaunchs(deps.provider, instanceId, launchId) : true;
   if (isLaunchs === "unreadable") return fail("unavailable", "DAEX Cloud can't check this computer right now. Try again soon.", 503);
   if (!isLaunchs) {
     reportCloudFailure("cloud.launch_join_metadata_mismatch", { launchId });
@@ -3312,13 +3338,13 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   // above wins). A rejoin counts against `MAX_REJOINS`.
   const rejoinCount = rejoin ? 1 : 0;
   const claimed = await env.DB.prepare(`
-    update cloud_launches set join_used_at = ?, join_user_code = ?, approval_url = null, join_rejoins = join_rejoins + ?,
+    update ${table} set join_used_at = ?, join_user_code = ?, approval_url = null, join_rejoins = join_rejoins + ?,
       state = case when state = 'needs_approval' then 'joining' else state end, updated_at = ?
-    where launch_id = ? and coalesce(join_used_at, 0) = ? and join_rejoins = ? and join_hash = ? and join_expires_at > ? and instance_id = ?
+    where ${idColumn} = ? and coalesce(join_used_at, 0) = ? and join_rejoins = ? and join_hash = ? and join_expires_at > ? and instance_id = ?
       and state in ('joining', 'needs_approval')
   `).bind(now, userCode, rejoinCount, now, launchId, row.join_used_at ?? 0, row.join_rejoins, row.join_hash, now, instanceId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) {
-    const latest = await readLaunch(env, launchId);
+    const latest = (await readJoinHome(env, launchId))?.row;
     return latest && latest.state !== "joining" && latest.state !== "needs_approval"
       ? fail("launch_closed", "This launch isn't running.", 409)
       : joinUsed();
@@ -3327,7 +3353,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   if (!link.ok) {
     // Back to what the claim found: an unspent code stays unspent, and a rejoin that minted nothing isn't counted.
     logCloud("cloud.launch_join_mint_failed", { launchId, error: link.error, rejoin });
-    await env.DB.prepare("update cloud_launches set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where launch_id = ? and join_used_at = ?")
+    await env.DB.prepare(`update ${table} set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where ${idColumn} = ? and join_used_at = ?`)
       .bind(row.join_used_at, row.join_user_code, rejoinCount, launchId, now).run();
     return fail(link.error, MINT_FAILED[link.error] ?? MINT_UNAVAILABLE, link.status);
   }
@@ -3354,7 +3380,7 @@ const JUST_JOINED_MS = 5 * 60_000;
 
 /**
  * The computers the no-check-in sleep leaves awake: a launch still joining inside its window, or one that joined
- * and moved on in the last `JUST_JOINED_MS` (not failed or cancelled).
+ * and moved on in the last `JUST_JOINED_MS` (not failed or cancelled). A computer that signs in again likewise.
  */
 export async function computersJoiningLaunches(env: CloudEnv, now: number): Promise<Set<string>> {
   const rows = (await env.DB.prepare(`
@@ -3363,7 +3389,7 @@ export async function computersJoiningLaunches(env: CloudEnv, now: number): Prom
       or (join_used_at is not null and state not in ('joining', 'needs_approval', 'failed', 'cancelled') and updated_at > ?)
     )
   `).bind(now, now - JUST_JOINED_MS).all<{ instance_id: string }>()).results ?? [];
-  return new Set(rows.map((row) => row.instance_id));
+  return new Set([...rows.map((row) => row.instance_id), ...await computersSigningIn(env, now)]);
 }
 
 
