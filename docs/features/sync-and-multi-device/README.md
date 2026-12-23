@@ -87,8 +87,9 @@ the change.
   each project's `.ade/ade.db` read-only so no project boots.
 - `attachmentUploadService.ts` — HTTP attachment upload tickets.
 - `deviceRegistryService.ts` — the `devices` table and `sync_cluster_state`.
-- `syncHostSingleton.ts`, `syncHostStartupLoop.ts`, `syncHostRecovery.ts` — the
-  machine-wide host lease, startup retries, and `sync.diagnoseHost` /
+- `syncHostSingleton.ts`, `syncHostProcess.ts`, `syncHostStartupLoop.ts`,
+  `syncHostRecovery.ts` — the machine-wide host lease, telling a brain from any
+  other process on a sync port, startup retries, and `sync.diagnoseHost` /
   `sync.recoverHost`.
 - `hostInstanceGuard.ts` — keeps a copied DAEX home (a forked cloud box) from
   coming up as the machine it was copied from.
@@ -307,6 +308,22 @@ The relay tunnel and the directory publisher gate on the lease.
 `holdsSyncHostSingleton()` reports it; a loss is debounced by
 `SYNC_HOST_AUTHORITY_RELEASE_GRACE_MS` (5 s) because a project switch stops the
 old host before starting the new one.
+
+#### Taking over from a stale brain
+
+A brain can hold a sync port with no lock file, so acquiring the lease also
+scans the listeners on 8787–8999 (macOS and Windows). `syncHostProcess.ts`
+decides which are brains from the **launched program**: the app or CLI
+executable, or Node running the CLI's script, with `serve` as its command. A
+path or an argument never counts: every lane lives under `/.ade/worktrees/`, so
+a dev server there (`workerd serve`, `vite serve`) names `.ade` too.
+
+The installed service brain stops a same-channel stale owner and starts sync at
+once. It does so at most three times (`MAX_STALE_OWNER_TAKEOVERS`) before sync
+starts. After that something is restarting the owner: the brain logs
+`sync.host_takeover_suspended` with the owner's pid, port and command line,
+leaves it running, and retries every 30 seconds until it exits. Takeovers are
+allowed again 30 minutes after the last one.
 
 #### Two DAEX apps on one computer
 

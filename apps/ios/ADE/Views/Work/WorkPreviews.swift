@@ -5911,6 +5911,7 @@ private struct WorkToolHandoffCardsPreviewHost: View {
     .background(ADEColor.pageBackground.ignoresSafeArea())
     // The phone can open these tools, so the held cards show both buttons.
     .environment(\.workHeldTools, WorkHeldTools(kinds: ["browser", "screen", "ios", "android"]))
+    .environment(\.ctoBotAvatar, CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
   }
 }
 #endif

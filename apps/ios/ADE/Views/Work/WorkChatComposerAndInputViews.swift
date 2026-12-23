@@ -1376,10 +1376,6 @@ struct WorkStructuredQuestionCard: View {
   }
 
   private var providerAccent: Color { ADEColor.providerChatAccent(for: resolvedProvider) }
-  @Environment(\.colorScheme) private var colorScheme
-  private var submitInk: (fill: Color, label: Color) {
-    ADEColor.readableAccentFill(providerAccent, dark: colorScheme == .dark)
-  }
 
   @State private var currentPage: Int = 0
   @State private var singleQuestionFreeformText: String = ""
@@ -1395,6 +1391,7 @@ struct WorkStructuredQuestionCard: View {
   /// can't overwrite a stored draft with nothing.
   @State private var didRestoreDrafts = false
   @FocusState private var freeformFocused: Bool
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private var isPaged: Bool { question.questions.count > 1 }
   private var activeQuestion: WorkPendingQuestion {
@@ -1405,10 +1402,10 @@ struct WorkStructuredQuestionCard: View {
 
   /// Layout constants the height budget depends on. They are named rather than
   /// literal because the budget arithmetic below has to agree with the actual
-  /// `adeGlassCard` padding and `VStack` spacing used in `body` — a silent
+  /// `workPromptCard` padding and `VStack` spacing used in `body` — a silent
   /// disagreement re-opens the exact overflow this card exists to prevent, with
   /// no compile error and no symptom until a long option list appears.
-  private static let cardPadding: CGFloat = 14
+  private static let cardPadding = WorkPromptCard.padding
   private static let cardStackSpacing: CGFloat = 12
 
   /// Vertical space the card spends outside the scroll region: the glass card's
@@ -1440,6 +1437,17 @@ struct WorkStructuredQuestionCard: View {
     return max(1, min(measured, cap))
   }
 
+  /// The picture never costs an answer its place: it shows only when the whole
+  /// card fits with it. Everything measured here stays the same with or without
+  /// the picture, so the two cannot chase each other.
+  private var showsScene: Bool {
+    guard !freeformFocused, !dynamicTypeSize.isAccessibilitySize else { return false }
+    let budget = maxCardHeight > 0 ? maxCardHeight : 320
+    let tabs: CGFloat = isPaged ? 64 : 0
+    let words = (measuredBodyHeight ?? 160) + (answersByTap ? 0 : bottomChromeHeight)
+    return words + tabs + Self.cardFixedInsets + WorkPromptCard.sceneHeight <= budget
+  }
+
   private func openCloudLimits() {
     if let onOpenCloudLimits {
       onOpenCloudLimits()
@@ -1455,7 +1463,6 @@ struct WorkStructuredQuestionCard: View {
           card: cloudCard,
           askerLine: askerLine,
           resolvedProvider: resolvedProvider,
-          providerAccent: providerAccent,
           busy: busy,
           onPick: { value in
             let option = activeQuestion.options.first { $0.value == value }
@@ -1465,7 +1472,8 @@ struct WorkStructuredQuestionCard: View {
           onDecline: {
             _ = await onDecline()
           },
-          onOpenLimits: openCloudLimits
+          onOpenLimits: openCloudLimits,
+          maxCardHeight: maxCardHeight
         )
       } else if let planCard = question.applePlanCard {
         WorkApplePlanCard(
@@ -1542,11 +1550,7 @@ struct WorkStructuredQuestionCard: View {
         .buttonStyle(.plain)
       }
     }
-    .adeGlassCard(cornerRadius: 18, padding: Self.cardPadding)
-    .overlay(
-      RoundedRectangle(cornerRadius: 18, style: .continuous)
-        .stroke(providerAccent.opacity(0.30), lineWidth: 1)
-    )
+    .workPromptCard(padding: Self.cardPadding)
     .onPreferenceChange(WorkQuestionTopChromeHeightKey.self) { height in
       guard height > 0, abs(topChromeHeight - height) > 0.5 else { return }
       topChromeHeight = height
@@ -1651,11 +1655,23 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private var topChrome: some View {
     VStack(alignment: .leading, spacing: 10) {
-      providerRow
+      if showsScene {
+        WorkPromptScene(asker: sceneAsker, provider: resolvedProvider, showsMark: false) {
+          WorkAskerArt(provider: resolvedProvider)
+        }
+      } else {
+        providerRow
+      }
       if isPaged {
         questionTabStrip
       }
     }
+  }
+
+  /// Who asks, on the sky: with the MCP server when that is who wants to know.
+  private var sceneAsker: String {
+    guard scoutAvatar == nil, let server = question.serverName, !server.isEmpty else { return askerLine }
+    return "\(workChatSurfaceProviderName(resolvedProvider)) · \(server)"
   }
 
   /// Everything that can be arbitrarily long lives here and scrolls: the
@@ -1741,10 +1757,10 @@ struct WorkStructuredQuestionCard: View {
   private var headerRow: some View {
     VStack(alignment: .leading, spacing: 8) {
       // Optional kicker: the question's short `header` shown above the prompt.
-      if let header = activeQuestion.header, !header.isEmpty, !(answersByTap && scoutAvatar != nil) {
-        Text(header.uppercased())
-          .font(.caption2.weight(.bold))
-          .tracking(0.6)
+      // On a paged card the picked tab already says it.
+      if let header = activeQuestion.header, !header.isEmpty, !isPaged, !(answersByTap && scoutAvatar != nil) {
+        Text(header)
+          .font(.caption.weight(.medium))
           .foregroundStyle(ADEColor.textMuted)
       }
 
@@ -1752,7 +1768,7 @@ struct WorkStructuredQuestionCard: View {
       // echoed the question is gone; only a request-level description that
       // differs from the question text is shown (below).
       Text(activeQuestion.question)
-        .font(.subheadline.weight(.semibold))
+        .font(.headline)
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1776,12 +1792,13 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func questionPage(_ q: WorkPendingQuestion) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if let impact = q.impact, !impact.isEmpty, scoutAvatar != nil {
+      if let impact = q.impact, !impact.isEmpty, scoutAvatar != nil || answersByTap {
         // Where it runs, quiet, as on the desktop.
         Text(impact)
-          .font(.caption)
+          .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
       } else if let impact = q.impact, !impact.isEmpty {
         WorkStructuredQuestionMetaRow(
           icon: "exclamationmark.triangle",
@@ -1800,7 +1817,9 @@ struct WorkStructuredQuestionCard: View {
         )
       }
 
-      if !q.options.isEmpty {
+      if answersByTap, q.options.count <= 3, q.options.allSatisfy({ ($0.description ?? "").isEmpty && ($0.preview ?? "").isEmpty }) {
+        decisionButtons(q)
+      } else if !q.options.isEmpty {
         VStack(alignment: .leading, spacing: 8) {
           ForEach(Array(q.options.enumerated()), id: \.offset) { _, option in
             optionRow(for: option, in: q)
@@ -1809,6 +1828,30 @@ struct WorkStructuredQuestionCard: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  /// A plain yes or no: buttons, side by side where they fit.
+  private func decisionButtons(_ q: WorkPendingQuestion) -> some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) { decisionButtonList(q) }
+      VStack(spacing: 8) { decisionButtonList(q) }
+    }
+    .disabled(busy)
+    .padding(.top, 2)
+  }
+
+  /// The filled button is the answer the host recommends, else the first one.
+  /// Where it recommends Deny (the action deletes), the ways to allow it are red.
+  @ViewBuilder
+  private func decisionButtonList(_ q: WorkPendingQuestion) -> some View {
+    let advised = q.options.firstIndex { $0.recommended }
+    let warns = advised.map { q.options[$0].value == "deny" } ?? false
+    ForEach(Array(q.options.enumerated()), id: \.offset) { index, option in
+      let isMain = advised.map { $0 == index } ?? (index == 0 && option.value != "deny")
+      Button(option.label) { tapOption(option, in: q) }
+        .buttonStyle(WorkPromptButtonStyle(kind: isMain ? .primary : warns ? .danger : .secondary, wide: true))
+        .accessibilityLabel(option.recommended ? "\(option.label), recommended" : option.label)
+    }
   }
 
   // Horizontal tab strip replacing the old nested page-view pager: one chip per
@@ -1834,12 +1877,7 @@ struct WorkStructuredQuestionCard: View {
   private func questionTabChip(index: Int, question q: WorkPendingQuestion) -> some View {
     let isSelected = index == currentPage
     let answered = isQuestionAnswered(q)
-    let chipLabel: String = {
-      if let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
-        return header
-      }
-      return "Q\(index + 1)"
-    }()
+    let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     Button {
       withAnimation(.easeInOut(duration: 0.18)) { currentPage = index }
     } label: {
@@ -1849,7 +1887,7 @@ struct WorkStructuredQuestionCard: View {
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.success)
         }
-        Text(chipLabel)
+        Text(header.isEmpty ? "Q\(index + 1)" : header)
           .font(.caption.weight(isSelected ? .semibold : .regular))
           .lineLimit(1)
       }
@@ -1857,17 +1895,17 @@ struct WorkStructuredQuestionCard: View {
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
       .background(
-        isSelected ? providerAccent.opacity(0.16) : ADEColor.surfaceBackground.opacity(0.6),
+        isSelected ? ADEColor.accent.opacity(0.16) : WorkPromptCard.field,
         in: Capsule(style: .continuous)
       )
       .overlay(
         Capsule(style: .continuous)
-          .stroke(isSelected ? providerAccent.opacity(0.5) : ADEColor.border.opacity(0.25), lineWidth: 0.8)
+          .stroke(isSelected ? ADEColor.accent.opacity(0.5) : ADEColor.glassBorder, lineWidth: 1)
       )
     }
     .buttonStyle(.plain)
     .disabled(busy)
-    .accessibilityLabel("Question \(index + 1) of \(question.questions.count)\(answered ? ", answered" : "")")
+    .accessibilityLabel("\(header.isEmpty ? "" : "\(header), ")Question \(index + 1) of \(question.questions.count)\(answered ? ", answered" : "")")
   }
 
   private func isQuestionAnswered(_ q: WorkPendingQuestion) -> Bool {
@@ -1887,14 +1925,14 @@ struct WorkStructuredQuestionCard: View {
       if q.isSecret {
         SecureField(q.options.isEmpty ? "Response" : "Optional response", text: binding)
           .focused($freeformFocused)
-          .adeInsetField(cornerRadius: 14, padding: 12)
+          .workPromptField()
           .disabled(busy)
       } else {
         TextField(q.options.isEmpty ? "Response" : "Optional response", text: binding, axis: .vertical)
           .focused($freeformFocused)
           .lineLimit(1...4)
           .adePromptInputTraits()
-          .adeInsetField(cornerRadius: 14, padding: 12)
+          .workPromptField()
           .disabled(busy)
       }
     }
@@ -1918,56 +1956,66 @@ struct WorkStructuredQuestionCard: View {
     }
   }
 
-  @ViewBuilder
+  /// One row, or the main button on a row of its own where the words are too long.
   private var footerRow: some View {
-    HStack(spacing: 10) {
-      // Second, always-visible way down from the keyboard — the footer is now
-      // pinned, so this stays reachable even with a long answer typed.
-      if freeformFocused {
-        Button {
-          freeformFocused = false
-        } label: {
-          Image(systemName: "keyboard.chevron.compact.down")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 32, height: 32)
-            .background(ADEColor.surfaceBackground.opacity(0.6), in: Circle())
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 10) {
+        footerSideButtons
+        Spacer(minLength: 0)
+        submitButton(wide: false)
+      }
+      VStack(spacing: 8) {
+        submitButton(wide: true)
+        HStack(spacing: 10) {
+          footerSideButtons
+          Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Dismiss keyboard")
-        .transition(.opacity)
       }
-
-      Button(WorkAgentCardLabels.notNow) {
-        Task { await declineQuestion() }
-      }
-      .buttonStyle(.glass)
-      .tint(ADEColor.danger)
-      .disabled(busy)
-
-      if onDismiss != nil {
-        Button("Dismiss") {
-          Task { await dismissQuestion() }
-        }
-        .buttonStyle(.glass)
-        .tint(ADEColor.textSecondary)
-        .disabled(busy)
-        .accessibilityHint("Closes the question without answering it.")
-      }
-
-      Spacer(minLength: 8)
-
-      Button(submitLabel) {
-        Task { await submitAll() }
-      }
-      .buttonStyle(.glassProminent)
-      // A pale accent (Codex) on a light card, or a near-black one on a dark
-      // card, gets a fill and label that read (`readableAccentFill`).
-      .tint(submitInk.fill)
-      .foregroundStyle(submitInk.label)
-      .disabled(busy || !canSubmit)
     }
     .animation(.smooth(duration: 0.18), value: freeformFocused)
+  }
+
+  private func submitButton(wide: Bool) -> some View {
+    Button(submitLabel) {
+      Task { await submitAll() }
+    }
+    .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
+    .disabled(busy || !canSubmit)
+  }
+
+  @ViewBuilder
+  private var footerSideButtons: some View {
+    // Second, always-visible way down from the keyboard — the footer is now
+    // pinned, so this stays reachable even with a long answer typed.
+    if freeformFocused {
+      Button {
+        freeformFocused = false
+      } label: {
+        Image(systemName: "keyboard.chevron.compact.down")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 32, height: 32)
+          .background(ADEColor.surfaceBackground.opacity(0.6), in: Circle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Dismiss keyboard")
+      .transition(.opacity)
+    }
+
+    Button(WorkAgentCardLabels.notNow) {
+      Task { await declineQuestion() }
+    }
+    .buttonStyle(WorkPromptButtonStyle())
+    .disabled(busy)
+
+    if onDismiss != nil {
+      Button("Dismiss") {
+        Task { await dismissQuestion() }
+      }
+      .buttonStyle(WorkPromptButtonStyle())
+      .disabled(busy)
+      .accessibilityHint("Closes the question without answering it.")
+    }
   }
 
   private var submitLabel: String {
@@ -2075,7 +2123,7 @@ struct WorkStructuredQuestionCard: View {
     let selected = selectedSet.contains(option.value)
     let expanded = expandedPreviews.contains(previewKey(for: q, option: option))
     let showsCheckbox = q.multiSelect
-    let accent = providerAccent
+    let accent = ADEColor.accent
     VStack(alignment: .leading, spacing: 6) {
       HStack(alignment: .top, spacing: 10) {
         Button {
@@ -2114,11 +2162,11 @@ struct WorkStructuredQuestionCard: View {
           .padding(10)
           .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .fill(selected ? accent.opacity(0.18) : ADEColor.surfaceBackground.opacity(0.6))
+              .fill(selected ? accent.opacity(0.18) : WorkPromptCard.field)
           )
           .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .stroke(selected ? accent.opacity(0.6) : ADEColor.border.opacity(0.25), lineWidth: 0.8)
+              .stroke(selected ? accent.opacity(0.6) : ADEColor.glassBorder, lineWidth: 1)
           )
         }
         .buttonStyle(.plain)
@@ -2307,7 +2355,7 @@ struct WorkModelSelectionPendingCard: View {
       selectedModelSummary
       footer
     }
-    .adeGlassCard(cornerRadius: 18, padding: 14)
+    .workPromptCard()
     .sheet(isPresented: $pickerPresented) {
       if let syncService = syncReference.service {
         WorkModelPickerSheet(
@@ -2442,8 +2490,7 @@ struct WorkModelSelectionPendingCard: View {
       Button("Cancel") {
         Task { await onCancel() }
       }
-      .buttonStyle(.glass)
-      .tint(ADEColor.danger)
+      .buttonStyle(WorkPromptButtonStyle())
       .disabled(busy)
 
       Spacer(minLength: 8)
@@ -2455,8 +2502,7 @@ struct WorkModelSelectionPendingCard: View {
           Task { await confirmSelection() }
         }
       }
-      .buttonStyle(.glassProminent)
-      .tint(ADEColor.accent)
+      .buttonStyle(WorkPromptButtonStyle(kind: .primary))
       .disabled(busy)
     }
   }
@@ -2535,65 +2581,81 @@ struct WorkPermissionCard: View {
         WorkStructuredOutputBlock(title: "Details", text: detail)
       }
 
-      HStack(spacing: 10) {
-        Button("Allow") {
-          Task { await onDecision(.accept) }
-        }
-        .buttonStyle(.glassProminent)
-        .tint(ADEColor.success)
-        .disabled(busy)
-
-        Button("Allow for this chat") {
-          Task { await onDecision(.acceptForSession) }
-        }
-        .buttonStyle(.glass)
-        .tint(ADEColor.accent)
-        .disabled(busy)
-
-        Button("Decline") {
-          Task { await onDecision(.decline) }
-        }
-        .buttonStyle(.glass)
-        .tint(ADEColor.danger)
-        .disabled(busy)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { decisions }
+        VStack(alignment: .leading, spacing: 8) { decisions }
       }
+      .disabled(busy)
     }
-    .adeGlassCard(cornerRadius: 18, padding: 14)
+    .workPromptCard()
+  }
+
+  @ViewBuilder
+  private var decisions: some View {
+    Button("Allow") { Task { await onDecision(.accept) } }
+      .buttonStyle(WorkPromptButtonStyle(kind: .primary))
+    Button("Allow for this chat") { Task { await onDecision(.acceptForSession) } }
+      .buttonStyle(WorkPromptButtonStyle())
+    Button("Decline") { Task { await onDecision(.decline) } }
+      .buttonStyle(WorkPromptButtonStyle(kind: .danger))
   }
 }
 
-/// Calm two-tier approval card for starting a DAEX Cloud lane computer (Linux or Mac).
-/// One-time start is primary; always-allow options sit quietly beneath a divider,
-/// with a plain note explaining what is covered and pointing to Settings › DAEX Cloud.
-/// Compact, iPhone Duo–adaptive approval card for starting a DAEX Cloud lane
-/// computer (Linux or Mac) or the DAEX Cloud iPhone.
+/// Asks to start a DAEX Cloud lane computer (Linux or Mac) or the DAEX Cloud
+/// iPhone: the computer on its cloud with its price, then "Start it" and "Not
+/// now".
 ///
-/// Primary one-time start + "Not now" stay front and center. The three
-/// always-allow choices sit inside a native SwiftUI `Menu` (which automatically
-/// repositions around iPhone Duo's fold and reserved regions), beside a direct
-/// link that opens `CloudLimitsScreen` ("What agents may do").
+/// The three always-allow choices sit inside a native SwiftUI `Menu` (which
+/// repositions around iPhone Duo's fold and reserved regions), beside a link
+/// that opens `CloudLimitsScreen` ("What agents may do").
 struct WorkCloudLaneApprovalCard: View {
   let card: WorkCloudLaneApprovalCardModel
   let askerLine: String
   let resolvedProvider: String?
-  let providerAccent: Color
   let busy: Bool
   let onPick: @MainActor (String) async -> Void
   let onDecline: @MainActor () async -> Void
   let onOpenLimits: () -> Void
+  /// The room the card has, as on `WorkStructuredQuestionCard`. 0 until measured.
+  var maxCardHeight: CGFloat = 0
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  // Measured, and the same with or without the picture.
+  @State private var askerHeight: CGFloat = 20
+  @State private var wordsHeight: CGFloat = 100
+  @State private var controlsHeight: CGFloat = 90
 
-  private var cardTint: Color {
-    if card.isMac { return ADEColor.warning }
-    if card.isIphone { return Color.indigo }
-    return ADEColor.accent
+  private static let gap: CGFloat = 12
+
+  /// What the picture (or the asker's line) and the words may share.
+  private var room: CGFloat {
+    (maxCardHeight > 0 ? maxCardHeight : 320) - controlsHeight - Self.gap * 2 - WorkPromptCard.padding * 2
   }
 
-  private var osSymbol: String {
-    if card.isMac { return "desktopcomputer" }
-    if card.isIphone { return "iphone" }
-    return "cloud.fill"
+  /// The picture shows only when the words and the buttons fit with it: a
+  /// short screen or an open keyboard drops it.
+  private var showsScene: Bool {
+    !dynamicTypeSize.isAccessibilitySize && WorkPromptCard.sceneHeight + wordsHeight <= room
+  }
+
+  /// With still less room the words scroll, down to about two lines. The
+  /// buttons always stay in place.
+  private var shownWordsHeight: CGFloat {
+    showsScene ? wordsHeight : min(wordsHeight, max(64, room - askerHeight))
+  }
+
+  private func decline() {
+    ADEHaptics.light()
+    Task { await onDecline() }
+  }
+
+  private var confirmButton: some View {
+    Button(card.confirmLabel) {
+      ADEHaptics.light()
+      Task { await onPick("yes") }
+    }
+    .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: true))
   }
 
   private var alwaysMenuHeading: String {
@@ -2611,65 +2673,50 @@ struct WorkCloudLaneApprovalCard: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 7) {
-        if let scoutAvatar {
-          BotAvatarView(look: scoutAvatar.look, size: 20, state: .still)
-        } else {
-          WorkProviderBareLogo(
-            provider: resolvedProvider,
-            fallbackSymbol: providerIcon(resolvedProvider ?? ""),
-            tint: providerAccent,
-            size: 15
-          )
+    VStack(alignment: .leading, spacing: Self.gap) {
+      if showsScene {
+        WorkPromptScene(asker: askerLine, provider: resolvedProvider, busy: busy, onClose: decline) {
+          WorkCloudComputerArt(os: card.os, price: .read(card.specsLine))
         }
-        Text(askerLine)
-          .font(.caption.weight(.medium))
-          .foregroundStyle(ADEColor.textSecondary)
-        Spacer(minLength: 0)
-        Button {
-          ADEHaptics.light()
-          onOpenLimits()
-        } label: {
-          Image(systemName: "gearshape")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 28, height: 28)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Open What agents may do in Settings")
+      } else {
+        WorkPromptAsker(line: askerLine, provider: resolvedProvider)
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { askerHeight = $0 }
       }
 
-      HStack(alignment: .top, spacing: 10) {
-        Image(systemName: osSymbol)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(cardTint)
-          .frame(width: 28, height: 28)
-          .background(cardTint.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      ScrollView {
+        words
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { wordsHeight = $0 }
+      }
+      .frame(height: shownWordsHeight)
+      .scrollBounceBehavior(.basedOnSize)
 
-        VStack(alignment: .leading, spacing: 3) {
-          Text(card.question)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
+      controls
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
+    }
+    .workPromptCard()
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("\(askerLine). \(card.question)")
+  }
+
+  private var words: some View {
+    VStack(alignment: .leading, spacing: Self.gap) {
+      VStack(alignment: .leading, spacing: 4) {
+        Text(card.question)
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+
+        if !card.specsLine.isEmpty {
+          WorkCloudSpecsLine(words: card.specsLine)
+        }
+
+        if let detailLine = card.detailLine, !detailLine.isEmpty {
+          Text(detailLine)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-
-          if !card.specsLine.isEmpty {
-            Text(card.specsLine)
-              .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-
-          if let detailLine = card.detailLine, !detailLine.isEmpty {
-            Text(detailLine)
-              .font(.caption2)
-              .foregroundStyle(ADEColor.textMuted)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .fixedSize(horizontal: false, vertical: true)
-          }
         }
       }
 
@@ -2688,28 +2735,24 @@ struct WorkCloudLaneApprovalCard: View {
         .padding(8)
         .background(ADEColor.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
       }
+    }
+  }
 
-      HStack(spacing: 8) {
-        Button {
-          ADEHaptics.light()
-          Task { await onPick("yes") }
-        } label: {
-          Text(card.confirmLabel)
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity)
+  private var controls: some View {
+    VStack(alignment: .leading, spacing: Self.gap) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          Button("Not now", action: decline)
+            .buttonStyle(WorkPromptButtonStyle())
+          confirmButton
         }
-        .buttonStyle(.glassProminent)
-        .tint(cardTint)
-        .disabled(busy)
-
-        Button("Not now") {
-          ADEHaptics.light()
-          Task { await onDecline() }
+        VStack(spacing: 8) {
+          confirmButton
+          Button("Not now", action: decline)
+            .buttonStyle(WorkPromptButtonStyle(wide: true))
         }
-        .buttonStyle(.glass)
-        .tint(ADEColor.textSecondary)
-        .disabled(busy)
       }
+      .disabled(busy)
 
       HStack(spacing: 10) {
         if !card.alwaysAllowOptions.isEmpty {
@@ -2744,7 +2787,7 @@ struct WorkCloudLaneApprovalCard: View {
               Image(systemName: "chevron.down")
                 .font(.caption2.weight(.semibold))
             }
-            .foregroundStyle(cardTint)
+            .foregroundStyle(ADEColor.accentText)
             .padding(.vertical, 4)
             .contentShape(Rectangle())
           }
@@ -2771,12 +2814,5 @@ struct WorkCloudLaneApprovalCard: View {
         .buttonStyle(.plain)
       }
     }
-    .adeGlassCard(cornerRadius: 16, padding: 13)
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .stroke(cardTint.opacity(0.30), lineWidth: 1)
-    )
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(askerLine). \(card.question)")
   }
 }

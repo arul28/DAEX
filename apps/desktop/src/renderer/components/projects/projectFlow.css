@@ -814,18 +814,6 @@ html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project
   padding: 14px;
   border-top: 1px solid var(--project-edge);
 }
-/* The same box as a card in a chat. */
-.ade-project-publish-card { text-align: left; }
-.ade-project-publish-card .ade-project-publish-head { align-items: flex-start; padding-right: 10px; }
-.ade-project-publish-card .ade-project-publish-title { align-items: flex-start; }
-.ade-project-publish-card .ade-project-publish-details {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.ade-project-publish-card .ade-project-footer { padding-top: 2px; }
-.ade-project-publish-card .ade-project-footer .kit-btn { height: 32px; }
-.ade-project-publish-card .ade-project-footer > [data-tone="warn"] { color: color-mix(in oklab, var(--kit-warn) 72%, var(--color-fg)); }
 .ade-project-repo-form {
   display: flex;
   flex-direction: column;

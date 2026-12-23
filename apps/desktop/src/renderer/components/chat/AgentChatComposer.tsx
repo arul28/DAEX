@@ -11519,11 +11519,9 @@ function AgentChatComposerImpl({
           return (
             <IntegrationConnectComposer
               key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
-              request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
-              chatProvider={sessionProvider}
               onConnect={(answers) => { void onApproval("accept", null, answers); }}
               onDecline={() => { void onApproval("decline"); }}
             />

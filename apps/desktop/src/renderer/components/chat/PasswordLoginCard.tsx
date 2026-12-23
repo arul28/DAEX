@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { Browser, Key, LockKey, SpinnerGap } from "@phosphor-icons/react";
+import { Key, SpinnerGap } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
 import {
   PASSWORD_LOGIN_CHOICE_QUESTION_ID,
@@ -10,12 +10,14 @@ import {
 } from "../../../shared/passwordLoginRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { navigateToAppTarget } from "../../lib/openExternal";
-import { integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { requireChatPin } from "./chatMachinePin";
 import { SavedValueKeyButton, type SavedValuePick } from "./SavedValuePicker";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
+import { CardError, CardFieldInput, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
+import { PromptCard, PromptCardChip, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
+import { BadgeArt } from "./promptCardArt";
+import { useSourceFavicon } from "./useSourceFavicon";
 
 /**
  * The secure sign-in card.
@@ -28,8 +30,6 @@ import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt,
  * what they type. The values go back only as answers to `isSecret` questions,
  * so they never reach the transcript or the agent.
  */
-
-const PASSWORDS_ACCENT = "#5b6cff";
 
 export function passwordLoginSaveAnswers(username: string, password: string): Record<string, string> {
   return {
@@ -98,102 +98,97 @@ export function PasswordLoginRequestComposer({
   }, [scope]);
 
   const onKeyDown = cardEscapeHandler({ responding, onDecline });
-  const { family: askerFamily, name: asker } = useCardAsker(request.source, chatProvider);
+  const { family } = useCardAsker(request.source, chatProvider);
+  const asker = usePromptCardAsker(family);
+  const icon = useSourceFavicon(card.site, true);
   const whereItGoes = PASSWORD_LOGIN_WHERE_IT_GOES(card.site);
   const shownError = missing && !password ? "Enter the password, or enter it yourself in the browser." : error;
+  // The question names the site; the address is worth a chip only when it says more (a port, http).
+  const address = card.origin.replace(/^https:\/\//, "");
 
   return (
-    <div
-      role="group"
-      aria-label={`${asker} asks to sign in to ${card.site}`}
-      data-testid="password-login-composer"
-      data-site={card.site}
-      className="ade-icc"
-      style={integrationThemeVars(PASSWORDS_ACCENT)}
+    <PromptCard
+      testId="password-login-composer"
+      label={`${asker.name} asks to sign in to ${card.site}`}
+      asker={asker}
+      question={`Let me sign in to ${card.site}?`}
+      art={<BadgeArt site={card.site} photo={icon ? <img src={icon} alt="" width={32} height={32} draggable={false} /> : asker.face} />}
+      sky="28% 45%"
+      chips={address !== card.site ? <PromptCardChip title={card.origin} testId="password-login-origin">{address}</PromptCardChip> : null}
+      onOpenSettings={openSettings}
+      settingsTestId="password-login-settings"
+      onClose={onDecline}
+      closeTestId="password-login-decline"
+      closeDisabled={responding}
+      rootProps={{ "data-site": card.site }}
       onKeyDown={onKeyDown}
-      tabIndex={-1}
     >
-      <div className="ade-icc-banner">
-        <span className="ade-icc-logo" aria-hidden><Key size={20} weight="duotone" /></span>
-        <CardHeading askerFamily={askerFamily} asker={asker} verb="asks to sign in to" title={card.site} />
-        <span className="ade-icc-banner-tools">
-          <span className="ade-icc-chip" title={card.origin} data-testid="password-login-origin">{card.origin.replace(/^https:\/\//, "")}</span>
-          <CardBannerButtons onOpenSettings={openSettings} onDecline={onDecline} responding={responding} testIdPrefix="password-login" />
+      {card.reason ? <PromptCardFact>{card.reason}</PromptCardFact> : null}
+      <PromptCardFact testId="password-login-where">{whereItGoes}</PromptCardFact>
+      <div className="ade-pc-row" data-fields={2}>
+        <span className="ade-icc-fields">
+          <CardFieldInput
+            kind="email"
+            label="Username or email"
+            placeholder="Username or email"
+            value={username}
+            onChange={setUsername}
+            onSubmit={save}
+            disabled={responding}
+            autoFocus
+            testId="password-login-username"
+            autoComplete="username"
+          />
+          <CardFieldInput
+            kind="secret"
+            label="Password"
+            placeholder="Password"
+            value={password}
+            onChange={(next) => {
+              setPassword(next);
+              setMissing(false);
+            }}
+            onSubmit={save}
+            disabled={responding}
+            autoFocus={false}
+            testId="password-login-password"
+            inputRef={passwordRef}
+            autoComplete="current-password"
+            tools={(mask) => (
+              <SavedValueKeyButton
+                pin={scope.pin}
+                mode="login"
+                site={card.site}
+                disabled={responding}
+                fieldRef={passwordRef}
+                ensureMasked={mask}
+                onPick={answerWithSaved}
+                className="ade-icc-icon-button"
+                testIdPrefix="password-login"
+              />
+            )}
+          />
         </span>
       </div>
-
-      <div className="ade-icc-body">
-        {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
-        <p className="ade-icc-reason" data-testid="password-login-where">{whereItGoes}</p>
-        <div className="ade-icc-row" data-fields={2}>
-          <span className="ade-icc-fields" title={whereItGoes}>
-            <CardFieldInput
-              kind="email"
-              label="Username or email"
-              placeholder="Username or email"
-              value={username}
-              onChange={setUsername}
-              onSubmit={save}
-              disabled={responding}
-              autoFocus
-              testId="password-login-username"
-              autoComplete="username"
-            />
-            <CardFieldInput
-              kind="secret"
-              label="Password"
-              placeholder="Password"
-              value={password}
-              onChange={(next) => {
-                setPassword(next);
-                setMissing(false);
-              }}
-              onSubmit={save}
-              disabled={responding}
-              autoFocus={false}
-              testId="password-login-password"
-              inputRef={passwordRef}
-              autoComplete="current-password"
-              tools={(mask) => (
-                <SavedValueKeyButton
-                  pin={scope.pin}
-                  mode="login"
-                  site={card.site}
-                  disabled={responding}
-                  fieldRef={passwordRef}
-                  ensureMasked={mask}
-                  onPick={answerWithSaved}
-                  className="ade-icc-icon-button"
-                  testIdPrefix="password-login"
-                />
-              )}
-            />
-          </span>
-          <button
-            type="button"
-            className="ade-icc-link"
-            disabled={responding}
-            data-testid="password-login-self"
-            onClick={onSelf}
-          >
-            <Browser size={11} weight="bold" />
-            Enter it myself in the browser
-          </button>
-          <button
-            type="button"
-            className="ade-icc-primary"
-            disabled={responding}
-            title={whereItGoes}
-            data-testid="password-login-save"
-            onClick={save}
-          >
-            {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
-            {responding ? "Saving…" : "Save & sign in"}
-          </button>
-        </div>
-        {shownError ? <CardError id="password-login-error" message={shownError} /> : null}
+      <div className="ade-pc-actions">
+        <button
+          type="button"
+          className="ade-pc-btn"
+          data-kind="primary"
+          disabled={responding}
+          title={whereItGoes}
+          data-testid="password-login-save"
+          onClick={save}
+        >
+          {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+          {responding ? "Saving…" : "Save & sign in"}
+        </button>
+        <button type="button" className="ade-pc-btn" disabled={responding} data-testid="password-login-self" onClick={onSelf}>
+          Enter it myself in the browser
+        </button>
       </div>
-    </div>
+      {shownError ? <CardError id="password-login-error" message={shownError} /> : null}
+    </PromptCard>
   );
 }
 
@@ -208,9 +203,7 @@ export function PasswordLoginRequestReceipt({
   answers?: Record<string, string | string[]> | undefined;
 }) {
   const logo = (
-    <span className="ade-icc-receipt-logo" aria-hidden>
-      <Key size={11} weight="bold" />
-    </span>
+    <PromptCardReceiptMark><Key size={11} weight="fill" /></PromptCardReceiptMark>
   );
   if (resolution === null) {
     return <CardReceipt testId="password-login-receipt-open" logo={logo} state="open" before="Sign in to " name={card.site} />;

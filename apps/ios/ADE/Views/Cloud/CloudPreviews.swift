@@ -19,6 +19,8 @@ import SwiftUI
 /// - `duo-cloud-mac`: the page with the DAEX Cloud Mac offered and a Mac lane in
 ///   each state (on, waiting for a Mac, stopped, couldn't start, drive lost);
 /// - `duo-cloud-mac-machine`: a stopped Mac's own page.
+/// - `duo-cloud-cards-<cloud|ask|multi|apple>`: the cards that ask for something
+///   above the prompt box, several on one page (`WorkPromptCard.swift`).
 /// - `duo-cloud-no-github`: the page for a Free account whose free credits
 ///   wait on GitHub (the server sends 0 of them): the connect card.
 enum CloudPreviews {
@@ -48,6 +50,7 @@ enum CloudPreviews {
   ]
 
   @MainActor static func view(_ name: String) -> AnyView? {
+    if name.hasPrefix("duo-cloud-cards-") { return AnyView(WorkPromptCardsFixture(set: String(name.dropFirst("duo-cloud-cards-".count)))) }
     if name.hasPrefix("duo-cloud-v3-") { return pricingV3View(name) }
     if name.hasPrefix("duo-cloud-held-") { return idleHeldView(name) }
     if name.hasPrefix("duo-cloud-promo-") { return promoView(name) }

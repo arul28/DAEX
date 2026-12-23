@@ -541,11 +541,9 @@ function CliCard({
   if (nativeCard?.kind === "connect") {
     return (
       <IntegrationConnectComposer
-        request={request}
         card={nativeCard.card}
         responding={responding}
         error={null}
-        chatProvider={provider}
         onConnect={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
       />
