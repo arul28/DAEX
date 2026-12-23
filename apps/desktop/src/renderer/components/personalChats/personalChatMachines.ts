@@ -20,6 +20,8 @@ import type {
   PersonalChatCallArgs,
 } from "../../../shared/types";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { HEAVY_REMOTE_READ_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
+import { isWindowsPlatform } from "../../lib/platform";
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { useAppStore } from "../../state/appStore";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -236,7 +238,9 @@ export function usePersonalChatsAcrossMachines(
       && machinesRef.current.some((entry) => entry.id === machineId);
     try {
       const read = callPersonalOn<AgentChatSessionSummary[]>(machineId, "list", { includeArchived: archived });
-      const rows = await withMachineTimeout(read, machine.name, machine.isThisMachine ? "heavy" : "light");
+      // Windows local brain cold start budgets up to 30 s (overall 45 s); keep local reads above it.
+      const localTimeoutMs = isWindowsPlatform() ? 45_000 : HEAVY_REMOTE_READ_TIMEOUT_MS;
+      const rows = await withMachineTimeout(read, machine.name, machine.isThisMachine ? localTimeoutMs : "light");
       if (!current()) return;
       // Not a list (a peer on another version, a malformed reply) is not "no
       // chats": keep what is shown.

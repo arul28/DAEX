@@ -1,5 +1,6 @@
 import { ArrowUpRight, ChatTeardropText, Copy, Desktop } from "@phosphor-icons/react";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import {
   isRelayHostOfflineError,
@@ -9,11 +10,12 @@ import {
   isRuntimeTransportTimeoutError,
 } from "../../../shared/runtimeErrors";
 import { threadReviewCountLabel } from "../../../shared/threadComments";
-import type { AppNavigationTarget } from "../../../shared/types/core";
-import { navigateToAppTarget } from "../../lib/openExternal";
+import type { AgentChatSessionSummary, AppNavigationTarget, OpenProjectBinding } from "../../../shared/types";
+import { openTargetInProject } from "../../lib/workSessionRequests";
 import type { ToastCardAction, ToastChip, ToastInput } from "../app/toast/toastStore";
 import { LaneAccentDot } from "../lanes/LaneAccentDot";
 import { LaneIcon } from "../ui/vcsIcons";
+import type { ChatPaneScope } from "./agentChatApi";
 
 /** Where an unsent or failed chat message belongs, captured when the send starts. */
 export type UnsentChatContext = {
@@ -23,7 +25,86 @@ export type UnsentChatContext = {
   laneColor?: string | null;
   machineName?: string | null;
   openTarget?: AppNavigationTarget | null;
+  /** Project tab owning this chat (null for projectless Scout/Personal chats). */
+  projectBinding?: OpenProjectBinding | null;
 };
+
+type LaneChipSource = {
+  id: string;
+  name: string;
+  color?: string | null;
+  laneType?: string | null;
+};
+
+export type ResolveUnsentChatContextInput = {
+  chatId: string | null;
+  /** True when `chatId` is still the chat currently displayed in the pane. */
+  isSelectedChat: boolean;
+  scope?: ChatPaneScope | null;
+  isBoundScopePane: boolean;
+  isPersistentIdentitySurface: boolean;
+  presentationTitle?: string | null;
+  session?: AgentChatSessionSummary | null;
+  laneIdOverride?: string | null;
+  activeLaneId?: string | null;
+  activeLaneLabel?: string | null;
+  lanes: readonly LaneChipSource[];
+  machineNameOverride?: string | null;
+  activeMachineName?: string | null;
+  projectBinding?: OpenProjectBinding | null;
+};
+
+/**
+ * Resolves display chips and click navigation target for a chat toast without
+ * leaking the newly-selected chat's lane or machine when the user switched away.
+ */
+export function resolveUnsentChatContext(input: ResolveUnsentChatContextInput): UnsentChatContext {
+  const { chatId, isSelectedChat, scope, isBoundScopePane, session } = input;
+  const isProjectScout = !scope && !isBoundScopePane && input.isPersistentIdentitySurface;
+  const includeLane = !isBoundScopePane && !isProjectScout;
+
+  const presentationTitle = isSelectedChat || isProjectScout || scope?.kind === "bot"
+    ? (input.presentationTitle?.trim() || null)
+    : null;
+  const chatTitle = scope?.kind === "bot" || isProjectScout
+    ? (scope?.scoutName?.trim() || presentationTitle || session?.title?.trim() || null)
+    : (session?.title?.trim() || presentationTitle || null);
+
+  let targetLaneId: string | null = null;
+  if (includeLane) {
+    targetLaneId = input.laneIdOverride ?? session?.laneId ?? (isSelectedChat ? (input.activeLaneId ?? null) : null);
+  }
+  const lane = targetLaneId ? (input.lanes.find((entry) => entry.id === targetLaneId) ?? null) : null;
+  let laneName: string | null = null;
+  if (includeLane) {
+    laneName = lane ? laneDisplayName(lane) : (isSelectedChat ? (input.activeLaneLabel?.trim() || null) : null);
+  }
+  const laneColor = lane?.color ?? null;
+
+  const machineName = input.machineNameOverride
+    ?? (isSelectedChat ? (input.activeMachineName ?? null) : null)
+    ?? scope?.machineName
+    ?? null;
+
+  let openTarget: AppNavigationTarget | null = null;
+  if (scope?.openChatTarget) {
+    openTarget = chatId ? scope.openChatTarget(chatId) : null;
+  } else if (isProjectScout) {
+    openTarget = { kind: "route", route: "/cto" };
+  } else if (!isBoundScopePane && chatId) {
+    openTarget = { kind: "work", sessionId: chatId, ...(targetLaneId ? { laneId: targetLaneId } : {}) };
+  }
+
+  return {
+    sessionId: chatId,
+    chatTitle,
+    laneName,
+    laneColor,
+    machineName,
+    openTarget,
+    projectBinding: isBoundScopePane ? null : (input.projectBinding ?? null),
+  };
+}
 
 function inlinePreview(value: string, maxChars: number): string {
   const collapsed = value.replace(/\s+/g, " ").trim();
@@ -104,10 +185,66 @@ export function buildUnsentChatChips(context: UnsentChatContext): ToastChip[] {
   return chips;
 }
 
+function withReason(lead: string, reason: string | null | undefined, tail?: string): string {
+  const cleanReason = reason?.trim().replace(/[.]+$/, "");
+  if (cleanReason) {
+    return tail ? `${lead} — ${cleanReason}. ${tail}` : `${lead} — ${cleanReason}.`;
+  }
+  return tail ? `${lead}. ${tail}` : `${lead}.`;
+}
+
+function openChatAction(context: UnsentChatContext): ToastCardAction | null {
+  if (!context.openTarget) return null;
+  const target = context.openTarget;
+  const binding = context.projectBinding;
+  return {
+    label: "Open chat",
+    variant: "solid",
+    icon: <ArrowUpRight size={12} />,
+    onClick: () => {
+      void openTargetInProject(target, binding);
+    },
+  };
+}
+
+/** Formats the inline composer failure line for an unconfirmed send when its chat stays open. */
+export function formatInlineUnsentNotice(input: {
+  commentOnly: boolean;
+  commentCount: number;
+  reason?: string | null;
+}): string {
+  if (input.commentOnly) {
+    return withReason(
+      `${threadReviewCountLabel(input.commentCount)} could not be confirmed`,
+      input.reason,
+      "Check the chat and resend if needed.",
+    );
+  }
+  return withReason("Message not sent", input.reason, "It is back in the composer.");
+}
+
+/** Builds a sticky off-chat warning toast for non-send failures (compact, retry, subagent notices). */
+export function buildOffChatNoticeToast(input: {
+  context: UnsentChatContext;
+  title: string;
+  message: string;
+}): ToastInput {
+  const chips = buildUnsentChatChips(input.context);
+  const openAction = openChatAction(input.context);
+  return {
+    tone: "warning",
+    title: input.title,
+    message: input.message,
+    ...(chips.length > 0 ? { chips } : {}),
+    // Off-chat notice text may carry raw backend errors or custom names; always mask in replay.
+    replayMask: { message: true },
+    durationMs: 0,
+    ...(openAction ? { actions: [openAction] } : {}),
+  };
+}
+
 export type BuildUnsentMessageToastInput = {
   context: UnsentChatContext;
-  /** Override headline (e.g. "A message did not send again", "A chat did not compact"). */
-  title?: string;
   /** Words the user actually typed in the composer (never a synthetic label like "1 comment"). */
   typedText?: string | null;
   /** Pending thread comments included in the send. */
@@ -118,24 +255,14 @@ export type BuildUnsentMessageToastInput = {
   unconfirmed?: boolean;
   /** Plain-English failure reason (e.g. from `describeUnsentSendReason`). */
   reason?: string | null;
-  /** Pre-formatted message for non-send notices (e.g. compact/subagent/retry notices). */
-  noticeMessage?: string | null;
   /** Raw scrubbed transport/service error for the Report dialog (never user words). */
   technicalDetail?: string | null;
   /** Report metadata, or false to suppress Report…. */
   report?: ToastInput["report"];
 };
 
-function withReason(lead: string, reason: string | null | undefined, tail?: string): string {
-  const cleanReason = reason?.trim().replace(/[.]+$/, "");
-  if (cleanReason) {
-    return tail ? `${lead} — ${cleanReason}. ${tail}` : `${lead} — ${cleanReason}.`;
-  }
-  return tail ? `${lead}. ${tail}` : `${lead}.`;
-}
-
 /**
- * Builds an actionable bottom-right toast for an unsent or off-chat failure:
+ * Builds an actionable bottom-right toast for an unsent chat message or comment:
  * names the chat/lane/machine in chips, explains why it failed, offers a
  * clickable Open chat button, and only offers Copy message for actual typed words.
  */
@@ -143,63 +270,60 @@ export function buildUnsentMessageToast(input: BuildUnsentMessageToastInput): To
   const typedText = input.typedText?.trim() ?? "";
   const commentCount = input.commentCount ?? 0;
   const commentOnly = !typedText && commentCount > 0;
+  const cleanReason = input.reason?.trim() || null;
+  const hasOpenTarget = Boolean(input.context.openTarget);
   const chips = buildUnsentChatChips(input.context);
 
-  const title = input.title
-    ?? (commentOnly
-      ? (commentCount === 1 ? "A comment did not send" : "Comments did not send")
-      : "A message did not send");
+  const title = commentOnly
+    ? (commentCount === 1 ? "A comment did not send" : "Comments did not send")
+    : "A message did not send";
 
   let message: string;
-  let masksMessage = false;
-  if (input.noticeMessage) {
-    message = input.noticeMessage;
-  } else if (commentOnly) {
+  if (commentOnly) {
     const label = threadReviewCountLabel(commentCount);
     const pronoun = commentCount === 1 ? "it" : "them";
     const lead = input.unconfirmed
       ? `${label} could not be confirmed in this chat`
       : `${label} did not reach this chat`;
-    const tail = input.context.openTarget
+    const tail = hasOpenTarget
       ? `Open the chat to check or resend ${pronoun}.`
       : `Check the chat to see if ${pronoun} landed or resend ${pronoun}.`;
-    message = withReason(lead, input.reason, tail);
+    message = withReason(lead, cleanReason, tail);
   } else if (typedText) {
-    masksMessage = true;
     const quoted = `“${inlinePreview(typedText, 80)}”`;
     if (input.savedInDraft) {
       const where = input.context.sessionId
         ? "is saved in this chat's composer"
         : "is saved in the new chat box";
-      message = withReason(`${quoted} ${where}`, input.reason);
+      message = withReason(`${quoted} ${where}`, cleanReason);
     } else if (input.unconfirmed) {
-      message = withReason(`${quoted} could not be confirmed in this chat`, input.reason);
+      message = withReason(`${quoted} could not be confirmed in this chat`, cleanReason);
     } else {
-      message = withReason(`${quoted} never reached this chat`, input.reason);
+      message = withReason(`${quoted} never reached this chat`, cleanReason);
     }
   } else if (input.savedInDraft) {
     const where = input.context.sessionId
       ? "Saved in this chat's composer"
       : "Saved in the new chat box";
-    message = withReason(where, input.reason, input.reason ? undefined : "Open the chat to send it again.");
+    const tail = !cleanReason && hasOpenTarget ? "Open the chat to send it again." : undefined;
+    message = withReason(where, cleanReason, tail);
   } else {
     const lead = input.unconfirmed
       ? "Your message could not be confirmed in this chat"
       : "Your message never reached this chat";
-    message = withReason(lead, input.reason, "Open the chat to check or send it again.");
+    const tail = hasOpenTarget
+      ? "Open the chat to check or send it again."
+      : "Check the chat to see if it landed or send it again.";
+    message = withReason(lead, cleanReason, tail);
   }
 
+  // Mask whenever the body interpolates user text, a custom machine name, or a raw error string.
+  const masksMessage = Boolean(typedText || cleanReason);
+
   const actions: ToastCardAction[] = [];
-  if (input.context.openTarget) {
-    const target = input.context.openTarget;
-    actions.push({
-      label: "Open chat",
-      variant: "solid",
-      icon: <ArrowUpRight size={12} />,
-      onClick: () => navigateToAppTarget(target),
-    });
-  }
-  if (typedText && !input.noticeMessage) {
+  const openAction = openChatAction(input.context);
+  if (openAction) actions.push(openAction);
+  if (typedText) {
     actions.push({
       label: "Copy message",
       variant: actions.length > 0 ? "secondary" : "solid",
@@ -211,15 +335,13 @@ export function buildUnsentMessageToast(input: BuildUnsentMessageToastInput): To
     });
   }
 
-  const report = input.report !== undefined
-    ? input.report
-    : !input.savedInDraft && !input.noticeMessage
-      ? {
-          surface: "chat_send_lost",
-          code: "message_not_delivered",
-          ...(input.technicalDetail ? { technicalDetail: input.technicalDetail } : {}),
-        }
-      : undefined;
+  const report = input.report ?? (!input.savedInDraft
+    ? {
+        surface: "chat_send_lost",
+        code: "message_not_delivered",
+        ...(input.technicalDetail ? { technicalDetail: input.technicalDetail } : {}),
+      }
+    : undefined);
 
   return {
     tone: "warning",

@@ -292,16 +292,19 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     const isCloudHome = isRecord(target)
       && typeof target.cloudInstanceId === "string"
       && target.cloudInstanceId.trim().length > 0;
-    const rpcTimeoutMs = botsCallRpcTimeoutMs(method);
-    if (method === "chat.startScout") return REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS;
+    const rpcTimeoutMs = botsCallRpcTimeoutMs(method, isRecord(request) ? request.args : undefined);
+    if (rpcTimeoutMs >= REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS) {
+      return rpcTimeoutMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS;
+    }
+    const retryHeadroomMs = Math.min(rpcTimeoutMs, 60_000);
     if (isCloudHome) {
       return BOTS_CALL_NON_WAKING_METHODS.has(method)
-        ? Math.max(REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS, rpcTimeoutMs * 2 + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS)
+        ? Math.max(REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS, rpcTimeoutMs + retryHeadroomMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS)
         : REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS;
     }
     return Math.max(
       LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS + rpcTimeoutMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
-      rpcTimeoutMs * 2 + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+      rpcTimeoutMs + retryHeadroomMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
     );
   }
   if (channel === IPC.botsAdoptChat) {

@@ -3,7 +3,8 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
-import { isRemoteMachineAwayError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
 import type { AgentChatSessionSummary, ChatSurfacePresentation } from "../../../shared/types";
 import { botActivityLine, markBotRead, refreshBots, useBot, useBotSendQueued, useBotsLoad } from "../../state/botsStore";
@@ -21,7 +22,7 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin } from "./useBotHomeProjectPin";
-import { useBotHome, type BotHomeView } from "./botHome";
+import { useBotHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
@@ -59,10 +60,8 @@ const BOT_SHOW_SURFACES: readonly WorkToolShowSurface[] = ["browser", "apple", "
  */
 
 const PANEL_OPEN_KEY = "ade.bots.panelOpen.v1";
-/** At most one quick retry for fast transient startup races; timeouts surface immediately with Try again. */
+/** At most one quick retry for fast transient startup races; timeouts and expected refusals surface immediately. */
 const MAX_WAKE_RETRIES = 1;
-/** After this long on the Opening… card, tell the person which computer is slow and offer Try again. */
-const SLOW_OPEN_HINT_MS = 6_000;
 
 function readPanelOpen(): boolean {
   try {
@@ -287,7 +286,6 @@ function BotPageBody({
   const [liveSummary, setLiveSummary] = useState<AgentChatSessionSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [slowOpen, setSlowOpen] = useState(false);
   const brainModelId = bot.brain?.modelId ?? null;
   const brainEffort = bot.brain?.reasoningEffort ?? null;
   // A page opened straight into Settings opens no chat (a project CTO's first
@@ -300,15 +298,11 @@ function BotPageBody({
   useEffect(() => {
     setLiveSummary(null);
     setError(null);
-    setSlowOpen(false);
     if (!home.live || !home.target || !chatWanted) return undefined;
     const target = home.target;
     let cancelled = false;
     let retries = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const slowTimer = setTimeout(() => {
-      if (!cancelled) setSlowOpen(true);
-    }, SLOW_OPEN_HINT_MS);
     let settle = () => {};
     const opening = new Promise<void>((resolve) => { settle = resolve; });
     openingRef.current = opening;
@@ -322,22 +316,18 @@ function BotPageBody({
           if (cancelled) return;
           const summary = summaryOf(result, bot);
           if (!summary) throw new Error(`The ${BRAND.BOT_NOUN}'s chat didn't open.`);
-          clearTimeout(slowTimer);
-          setSlowOpen(false);
           setLiveSummary(summary);
           settle();
         })
         .catch((err) => {
           if (cancelled) return;
-          // Don't multiply a timeout or unreachable-machine wait across silent retries.
-          const timedOutOrAway = isRuntimeTransportTimeoutError(err) || isRemoteMachineAwayError(err);
-          if (!timedOutOrAway && retries < MAX_WAKE_RETRIES) {
+          // Don't multiply a timeout, unreachable host, or deterministic refusal across silent retries.
+          const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+          if (!failFast && retries < MAX_WAKE_RETRIES) {
             retries += 1;
             timer = setTimeout(run, 800);
             return;
           }
-          clearTimeout(slowTimer);
-          setSlowOpen(false);
           setError(err instanceof Error ? err.message : String(err));
           settle();
         });
@@ -345,7 +335,6 @@ function BotPageBody({
     run();
     return () => {
       cancelled = true;
-      clearTimeout(slowTimer);
       settle();
       if (openingRef.current === opening) openingRef.current = null;
       if (timer) clearTimeout(timer);
@@ -359,6 +348,10 @@ function BotPageBody({
   const lockedSummary = home.resting
     ? registrySummary(bot)
     : liveSummary ?? (home.live && chatWanted && statusSessionId ? registrySummary(bot) : null);
+  const slowOpen = useSlowWaitHint(
+    !lockedSummary && !home.offline && home.kind !== "none" && chatWanted && !error,
+    `${botId}:${home.key}:${attempt}`,
+  );
   // Settings opened straight away makes no chat, but an existing one is still
   // the scout's: its routines and context read it by the id its status names.
   const sessionId = lockedSummary?.sessionId ?? (chatWanted ? null : statusSessionId);
@@ -502,7 +495,7 @@ function BotPageBody({
           name={bot.name}
           avatar="error"
           status="Couldn't open the chat"
-          statusHint={`${BRAND.NAME} tried a few times. Nothing was lost.`}
+          statusHint="Nothing was lost."
           tone="crit"
           detail={error}
           action={{ label: "Try again", onClick: () => setAttempt((n) => n + 1) }}

@@ -233,6 +233,7 @@ import {
   setThreadComments,
   threadCommentClientIdsToExclude,
   threadCommentSavesInFlight,
+  threadCommentsReadyToSend,
   useThreadComments,
   waitForThreadCommentSaves,
 } from "./threadCommentsStore";
@@ -244,10 +245,13 @@ import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
-import { hasSentThreadReview, threadReviewCountLabel } from "../../../shared/threadComments";
+import { threadReviewBatchSignature, threadReviewCountLabel } from "../../../shared/threadComments";
 import {
+  buildOffChatNoticeToast,
   buildUnsentMessageToast,
   describeUnsentSendReason,
+  formatInlineUnsentNotice,
+  resolveUnsentChatContext,
   unsentSendTechnicalDetail,
   type UnsentChatContext,
 } from "./unsentMessageToast";
@@ -320,8 +324,10 @@ import {
   deliveredSendsFor,
   forgetUnconfirmedSend,
   isSendDelivered,
+  countSentMessagesInEnvelopes,
   markSendDelivered,
   rememberUnconfirmedSend,
+  sendArrivedInEnvelopes,
   unconfirmedSend,
   unconfirmedSendsFor,
   type UnconfirmedSend,
@@ -723,7 +729,6 @@ import {
   pickNewerCrossMachineHandoffRecord,
 } from "../../../shared/crossMachineHandoff";
 import { showToast } from "../app/toast/toastStore";
-import { summarizeInlineText } from "./chatTranscriptRows";
 import { navigateToAppTarget, navigateUrlInAdeBrowser, openExternalUrl } from "../../lib/openExternal";
 import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { openCloudAgentsPanel } from "../../lib/cloudAgentsEvents";
@@ -7079,86 +7084,42 @@ function AgentChatPaneContent({
    * `withoutClientSendId`, only rows that carry no client send id count: those
    * are the only copies that can be a send of unknown id (an older brain).
    */
-  const countSentMessagesInEnvelopes = useCallback((
-    envelopes: readonly AgentChatEventEnvelope[],
-    texts: string[],
-    sentAt: string,
-    options?: { withoutClientSendId?: boolean; includesThreadComments?: boolean },
-  ): number => {
-    const since = Date.parse(sentAt) - 5 * 60_000;
-    const withoutClientSendId = options?.withoutClientSendId === true;
-    const matchCommentOnly = texts.length === 0 && options?.includesThreadComments === true;
-    if (texts.length === 0 && !matchCommentOnly) return 0;
-    return envelopes.filter(({ event, timestamp }) =>
-      event.type === "user_message"
-      && !(withoutClientSendId && event.clientSendId)
-      && Date.parse(timestamp) >= since
-      && (matchCommentOnly
-        ? hasSentThreadReview(event.text)
-        : texts.some((text) => text === event.text.trim() || text === event.displayText?.trim()))).length;
-  }, []);
   const countSentMessages = useCallback((
     sessionId: string,
     texts: string[],
     sentAt: string,
-    options?: { withoutClientSendId?: boolean; includesThreadComments?: boolean },
+    options?: { withoutClientSendId?: boolean; threadReviewSignature?: string | null },
   ): number => countSentMessagesInEnvelopes(
     [
-      ...(eventsBySessionRef.current[sessionId] ?? []),
-      ...(detachedLiveEventsBySessionRef.current[sessionId] ?? []),
+      eventsBySessionRef.current[sessionId] ?? [],
+      detachedLiveEventsBySessionRef.current[sessionId] ?? [],
     ],
     texts,
     sentAt,
     options,
-  ), [countSentMessagesInEnvelopes]);
+  ), []);
   /**
    * The send shows in its chat. A brain that records client send ids writes
    * the send's id on its message, so a message with that id is this send,
    * whatever else the chat holds; another pane may also have seen it already.
    * For a brain that records no id (or a steer without one), more copies of
-   * its words — or leading thread review block for comment-only sends — than
+   * its words — or the exact thread review batch for comment-only sends — than
    * were there when it went out.
    */
-  const sendArrivedInEnvelopes = useCallback((
-    envelopes: readonly AgentChatEventEnvelope[],
-    send: {
-      clientSendId?: string | null;
-      texts: string[];
-      submittedAt: string;
-      alreadyThere: number;
-      includesThreadComments?: boolean;
-    },
-  ): boolean => {
-    if (isSendDelivered(send.clientSendId)) return true;
-    if (send.clientSendId) {
-      const id = send.clientSendId;
-      if (envelopes.some(({ event }) => event.type === "user_message" && event.clientSendId === id)) return true;
-    }
-    return countSentMessagesInEnvelopes(envelopes, send.texts, send.submittedAt, {
-      withoutClientSendId: Boolean(send.clientSendId),
-      includesThreadComments: send.includesThreadComments,
-    }) > send.alreadyThere;
-  }, [countSentMessagesInEnvelopes]);
   const sendArrived = useCallback((send: {
     sessionId: string;
     clientSendId?: string | null;
     texts: string[];
     submittedAt: string;
     alreadyThere: number;
-    includesThreadComments?: boolean;
-  }): boolean => {
-    if (isSendDelivered(send.clientSendId)) return true;
-    if (send.clientSendId) {
-      const id = send.clientSendId;
-      const withId = ({ event }: AgentChatEventEnvelope) => event.type === "user_message" && event.clientSendId === id;
-      if ((eventsBySessionRef.current[send.sessionId] ?? []).some(withId)) return true;
-      if ((detachedLiveEventsBySessionRef.current[send.sessionId] ?? []).some(withId)) return true;
-    }
-    return countSentMessages(send.sessionId, send.texts, send.submittedAt, {
-      withoutClientSendId: Boolean(send.clientSendId),
-      includesThreadComments: send.includesThreadComments,
-    }) > send.alreadyThere;
-  }, [countSentMessages]);
+    threadReviewSignature?: string | null;
+  }): boolean => sendArrivedInEnvelopes(
+    [
+      eventsBySessionRef.current[send.sessionId] ?? [],
+      detachedLiveEventsBySessionRef.current[send.sessionId] ?? [],
+    ],
+    send,
+  ), []);
   // `selectedSessionId` trails a prop-driven chat switch by one render. Resolve
   // the visible session before deriving either its events or its runtime pin so
   // Retry can never send the incoming session id to the outgoing machine.
@@ -15343,41 +15304,25 @@ function AgentChatPaneContent({
       machineName?: string | null;
     },
   ): UnsentChatContext => {
-    const scope = chatScopeRef.current;
     const summary = overrides?.session
       ?? (chatId ? sessionsRef.current.find((entry) => entry.sessionId === chatId) ?? null : null);
-    const isProjectScout = !scope && !isBoundScopePaneRef.current && isPersistentIdentitySurfaceRef.current;
-    const chatTitle = scope?.kind === "bot" || isProjectScout
-      ? (scope?.scoutName?.trim() || presentationTitleRef.current?.trim() || summary?.title?.trim() || null)
-      : (summary?.title?.trim() || presentationTitleRef.current?.trim() || null);
-    const targetLaneId = !isBoundScopePaneRef.current && !isProjectScout
-      ? (overrides?.laneId ?? summary?.laneId ?? laneIdRef.current ?? null)
-      : null;
-    const lane = targetLaneId
-      ? (handoffLaneSourceLanesRef.current.find((entry) => entry.id === targetLaneId)
-        ?? lanesRef.current.find((entry) => entry.id === targetLaneId)
-        ?? null)
-      : null;
-    const laneName = !isBoundScopePaneRef.current && !isProjectScout
-      ? (lane ? laneDisplayName(lane) : (laneLabelRef.current?.trim() || null))
-      : null;
-    const laneColor = lane?.color ?? null;
-    const machineName = overrides?.machineName ?? chatMachineNameRef.current ?? scope?.machineName ?? null;
-    const openTarget = scope?.openChatTarget
-      ? (chatId ? scope.openChatTarget(chatId) : null)
-      : isProjectScout
-        ? { kind: "route" as const, route: "/cto" }
-        : (!isBoundScopePaneRef.current && chatId
-            ? { kind: "work" as const, sessionId: chatId, ...(targetLaneId ? { laneId: targetLaneId } : {}) }
-            : null);
-    return {
-      sessionId: chatId,
-      chatTitle,
-      laneName,
-      laneColor,
-      machineName,
-      openTarget,
-    };
+    const isSelectedChat = chatId == null || chatId === renderSelectedSessionIdRef.current;
+    return resolveUnsentChatContext({
+      chatId,
+      isSelectedChat,
+      scope: chatScopeRef.current,
+      isBoundScopePane: isBoundScopePaneRef.current,
+      isPersistentIdentitySurface: isPersistentIdentitySurfaceRef.current,
+      presentationTitle: presentationTitleRef.current,
+      session: summary,
+      laneIdOverride: overrides?.laneId ?? null,
+      activeLaneId: laneIdRef.current,
+      activeLaneLabel: laneLabelRef.current,
+      lanes: [...handoffLaneSourceLanesRef.current, ...lanesRef.current],
+      machineNameOverride: overrides?.machineName ?? null,
+      activeMachineName: chatMachineNameRef.current,
+      projectBinding: activeProjectBindingRef.current,
+    });
   }, []);
 
   /** A toast about a chat this pane no longer shows, naming the chat with the way back to it. */
@@ -15385,12 +15330,11 @@ function AgentChatPaneContent({
     chatId: string | null,
     title: string,
     message: string,
-    contextOverride?: UnsentChatContext,
   ) => {
-    showToast(buildUnsentMessageToast({
-      context: contextOverride ?? resolveChatToastContext(chatId),
+    showToast(buildOffChatNoticeToast({
+      context: resolveChatToastContext(chatId),
       title,
-      noticeMessage: message,
+      message,
     }));
   }, [resolveChatToastContext]);
   /**
@@ -20624,17 +20568,14 @@ function AgentChatPaneContent({
     // A send that stopped after the person opened another chat. The note can't
     // go above that chat's composer: it is not about that chat.
     const noteUnsentElsewhere = (options?: {
-      reason?: string | null;
-      typedText?: string | null;
+      reason?: string;
       commentCount?: number;
-      error?: unknown;
     }) => showToast(buildUnsentMessageToast({
       context: chatContextAtSend,
       savedInDraft: true,
-      typedText: options?.typedText !== undefined ? options.typedText : draft.trim(),
+      typedText: draft.trim(),
       commentCount: options?.commentCount ?? 0,
-      reason: options?.reason ?? (options?.error !== undefined ? describeUnsentSendReason(options.error, chatContextAtSend.machineName) : null),
-      technicalDetail: options?.error !== undefined ? unsentSendTechnicalDetail(options.error) : null,
+      reason: options?.reason ?? null,
     }));
     const readAmbientPrefix = () => {
       const context = ambientTurnContext?.()?.trim();
@@ -21318,11 +21259,15 @@ function AgentChatPaneContent({
     }
     // Read from the store, not the last render: a save that settled during the
     // wait above counts now, one that failed or is still saving does not.
-    const threadCommentCountForSend = threadCommentsSessionAtSend
-      ? countThreadCommentsReadyToSend(threadCommentsSessionAtSend)
-      : 0;
+    const threadCommentsForSend = threadCommentsSessionAtSend
+      ? threadCommentsReadyToSend(threadCommentsSessionAtSend)
+      : [];
+    const threadCommentCountForSend = threadCommentsForSend.length;
     // A slash command must reach the provider as typed, so comments wait.
     const includeThreadComments = threadCommentCountForSend > 0 && !isWorkCliLaunchDraft && !isProviderSlashCommandInput(text);
+    const threadReviewSignatureForSend = includeThreadComments
+      ? threadReviewBatchSignature(threadCommentsForSend)
+      : null;
     const hasSendablePayload = Boolean(
       text.length
       || includeThreadComments
@@ -21607,20 +21552,11 @@ function AgentChatPaneContent({
       unconfirmed?: boolean;
       error?: unknown;
       reason?: string | null;
-      chatId?: string | null;
       report?: Parameters<typeof buildUnsentMessageToast>[0]["report"];
     }) => {
-      const resolvedChatId = options.chatId ?? chatContextAtSend.sessionId;
-      const context = resolvedChatId && resolvedChatId !== chatContextAtSend.sessionId
-        ? {
-            ...chatContextAtSend,
-            sessionId: resolvedChatId,
-            openTarget: resolveChatToastContext(resolvedChatId, { machineName: chatContextAtSend.machineName }).openTarget,
-          }
-        : chatContextAtSend;
-      const reason = options.reason ?? describeUnsentSendReason(options.error, context.machineName);
+      const reason = options.reason ?? describeUnsentSendReason(options.error, chatContextAtSend.machineName);
       showToast(buildUnsentMessageToast({
-        context,
+        context: chatContextAtSend,
         typedText: draftSnapshot.trim(),
         commentCount: includeThreadComments ? threadCommentCountForSend : 0,
         savedInDraft: options.savedInDraft,
@@ -21638,14 +21574,13 @@ function AgentChatPaneContent({
     const keepFailedSendElsewhere = (
       clientSendId: string | null | undefined,
       neverLeft: boolean,
-      failure?: { error?: unknown; reason?: string | null; chatId?: string | null; report?: Parameters<typeof buildUnsentMessageToast>[0]["report"] },
+      failure?: { error?: unknown; reason?: string | null; report?: Parameters<typeof buildUnsentMessageToast>[0]["report"] },
     ) => {
       const kept = putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, clientSendId, composerReleased && neverLeft);
       toastUnsentSend({
         savedInDraft: kept || !composerReleased,
         error: failure?.error,
         reason: failure?.reason,
-        chatId: failure?.chatId,
         report: failure?.report,
       });
     };
@@ -21711,7 +21646,7 @@ function AgentChatPaneContent({
       submittedAt: string;
       texts: string[];
       alreadyThere: number;
-      includesThreadComments?: boolean;
+      threadReviewSignature?: string | null;
       identityKey: string;
       clientSendId: string;
     } | null = null;
@@ -21839,7 +21774,10 @@ function AgentChatPaneContent({
         chatContextAtSend = {
           ...chatContextAtSend,
           sessionId,
-          openTarget: resolveChatToastContext(sessionId, { machineName: chatContextAtSend.machineName }).openTarget,
+          openTarget: resolveChatToastContext(sessionId, {
+            laneId: selectedSession?.laneId ?? laneId ?? null,
+            machineName: chatContextAtSend.machineName,
+          }).openTarget,
         };
         if (isBoundScopePane) {
           // The new chat now owns this text under its own key; the "new chat"
@@ -21888,7 +21826,7 @@ function AgentChatPaneContent({
       // names another send is a different message.
       const alreadyThere = countSentMessages(sessionId, sentTexts, submittedAt, {
         withoutClientSendId: true,
-        includesThreadComments: includeThreadComments,
+        threadReviewSignature: threadReviewSignatureForSend,
       });
       // A retry reuses the id only while the earlier send is still in doubt.
       // It may have arrived while this pane was closed, and a message that is
@@ -21910,7 +21848,7 @@ function AgentChatPaneContent({
           texts: sentTexts,
           submittedAt,
           alreadyThere,
-          ...(includeThreadComments ? { includesThreadComments: true } : {}),
+          ...(threadReviewSignatureForSend ? { threadReviewSignature: threadReviewSignatureForSend } : {}),
         },
       };
       handedOff = {
@@ -21918,7 +21856,7 @@ function AgentChatPaneContent({
         submittedAt,
         texts: sentTexts,
         alreadyThere,
-        ...(includeThreadComments ? { includesThreadComments: true } : {}),
+        ...(threadReviewSignatureForSend ? { threadReviewSignature: threadReviewSignatureForSend } : {}),
         identityKey: sendIdentity.identityKey,
         clientSendId: sendIdentity.record.clientSendId,
       };
@@ -22116,7 +22054,6 @@ function AgentChatPaneContent({
         if (draftStorageKeyAtSend !== composerDraftStorageKeyRef.current) {
           keepFailedSendElsewhere(null, true, {
             reason: "the chat's message queue was full",
-            chatId: sessionId,
             report: false,
           });
           return null;
@@ -22176,7 +22113,7 @@ function AgentChatPaneContent({
       if (!paneMountedRef.current) {
         if (!arrivedAnyway) {
           if (mayStillArrive) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
-          else keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, { error: submitError, chatId: handedOff?.sessionId ?? selectedSessionId });
+          else keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, { error: submitError });
         }
         return null;
       }
@@ -22203,11 +22140,19 @@ function AgentChatPaneContent({
           try {
             const snapshot = await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.getEventHistory({
               sessionId: pending.sessionId,
-              maxEvents: 25,
+              maxEvents: 200,
             }, chatPin));
             if (!snapshot?.events?.length) return false;
-            return sendArrivedInEnvelopes(snapshot.events, pending);
-          } catch {
+            return sendArrivedInEnvelopes(
+              [
+                eventsBySessionRef.current[pending.sessionId] ?? [],
+                detachedLiveEventsBySessionRef.current[pending.sessionId] ?? [],
+                snapshot.events,
+              ],
+              pending,
+            );
+          } catch (historyErr) {
+            console.warn("[chat] send arrival history check failed", { sessionId: pending.sessionId, error: historyErr });
             return false;
           }
         };
@@ -22281,7 +22226,6 @@ function AgentChatPaneContent({
                   savedInDraft: kept,
                   unconfirmed: true,
                   error: submitError,
-                  chatId: pending.sessionId,
                 });
                 return;
               }
@@ -22289,13 +22233,11 @@ function AgentChatPaneContent({
               const failReason = describeUnsentSendReason(submitError, chatContextAtSend.machineName);
               const commentOnlyFail = !draftSnapshot.trim() && includeThreadComments && threadCommentCountForSend > 0;
               setError({
-                message: commentOnlyFail
-                  ? (failReason
-                      ? `${threadReviewCountLabel(threadCommentCountForSend)} could not be confirmed — ${failReason}. Check the chat and resend if needed.`
-                      : `${threadReviewCountLabel(threadCommentCountForSend)} could not be confirmed. Check the chat and resend if needed.`)
-                  : (failReason
-                      ? `Message not sent — ${failReason}. It is back in the composer.`
-                      : "Message not sent. It is back in the composer."),
+                message: formatInlineUnsentNotice({
+                  commentOnly: commentOnlyFail,
+                  commentCount: threadCommentCountForSend,
+                  reason: failReason,
+                }),
                 kind: "failure",
                 sessionId: pending.sessionId,
                 unsent: {
@@ -22303,7 +22245,7 @@ function AgentChatPaneContent({
                   texts: pending.texts,
                   submittedAt: pending.submittedAt,
                   alreadyThere: pending.alreadyThere,
-                  ...(pending.includesThreadComments ? { includesThreadComments: true } : {}),
+                  ...(pending.threadReviewSignature ? { threadReviewSignature: pending.threadReviewSignature } : {}),
                   putBack,
                 },
               });
@@ -22326,7 +22268,6 @@ function AgentChatPaneContent({
       if (!submittingChatOpen && !arrivedAnyway) {
         keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
           error: submitError,
-          chatId: handedOff?.sessionId ?? selectedSessionId,
         });
       }
       const putBack = submittingChatOpen && !arrivedAnyway ? putSendBackInComposer() : undefined;
@@ -22355,7 +22296,7 @@ function AgentChatPaneContent({
               texts: unsentRecord.texts,
               submittedAt: unsentRecord.submittedAt,
               alreadyThere: unsentRecord.alreadyThere,
-              ...(unsentRecord.includesThreadComments ? { includesThreadComments: true } : {}),
+              ...(unsentRecord.threadReviewSignature ? { threadReviewSignature: unsentRecord.threadReviewSignature } : {}),
               putBack,
             }
             // Refused before the send was put together: nothing to find in the chat, but a reconnect still clears it.
@@ -22385,7 +22326,6 @@ function AgentChatPaneContent({
     setChatSending,
     buildDeferredSessionUpdate,
     countSentMessages,
-    sendArrivedInEnvelopes,
     resolveChatToastContext,
     onParallelLaunched,
     initialNativeControls,

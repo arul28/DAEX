@@ -11,7 +11,8 @@ import type {
   CtoSnapshot,
 } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
-import { isRemoteMachineAwayError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { AgentChatPane, type AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 import { openWorkDraftFromScout, StartModeSwitch } from "../work/StartModeSwitch";
@@ -61,7 +62,7 @@ import { showToast } from "../app/toast/toastStore";
 import type { CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { CtoGreeting } from "./CtoGreeting";
 import { CtoAccountCopyView } from "./CtoAccountCopyView";
-import { useBotHome } from "../bots/botHome";
+import { useBotHome, useSlowWaitHint } from "../bots/botHome";
 import { ChatHostContext } from "../popout/popoutChats";
 import { ScoutHeaderControls, useScoutWindow } from "../popout/ScoutWindowControls";
 import "./ctoPage.css";
@@ -70,9 +71,8 @@ import type { PopoutTarget } from "../../../shared/popout";
 import { useMachineLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { useGatedReadEffect } from "../app/pageReadGate";
 
-/** At most one short retry for non-timeout startup races; timeouts surface immediately with Try again. */
+/** At most one short retry for non-timeout startup races; timeouts and expected refusals surface immediately. */
 const MAX_WAKING_RETRIES = 1;
-const SLOW_WAKE_HINT_MS = 6_000;
 
 /** Says what came along when the CTO moved and its new home restored it from the account copy. */
 function announceCtoMove(adopted: CtoAdoptAccountCopyResult | null): void {
@@ -243,8 +243,9 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   // Bumped by "Try again" on the failure pane; re-runs both state and session
   // wakes from a clean retry budget instead of leaving the user stranded.
   const [wakeAttempt, setWakeAttempt] = useState(0);
-  const [slowWaking, setSlowWaking] = useState(false);
   const [ctoIdentity, setCtoIdentity] = useState<CtoIdentity | null>(null);
+  const ctoIdentityRef = useRef(ctoIdentity);
+  ctoIdentityRef.current = ctoIdentity;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string>("look");
   const [switchingModel, setSwitchingModel] = useState(false);
@@ -327,20 +328,18 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         if (signal?.cancelled || !isCurrentCto(key)) return;
         setCtoIdentity((prev) => reuseStructurallyEqualValue(snapshot.identity, prev));
         setHomeCrossMachine(readCrossMachineCapability(snapshot));
+        setError(null);
       } catch (err) {
         if (signal?.cancelled || !isCurrentCto(key)) return;
-        const timedOutOrAway = isRuntimeTransportTimeoutError(err) || isRemoteMachineAwayError(err);
-        if (!timedOutOrAway && attemptIndex < MAX_WAKING_RETRIES) {
+        const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+        if (!failFast && attemptIndex < MAX_WAKING_RETRIES) {
           await new Promise((resolve) => setTimeout(resolve, 800));
           if (signal?.cancelled || !isCurrentCto(key)) return;
           return run(attemptIndex + 1);
         }
         // Without an identity the session effect never runs (`!identityLoaded`),
         // so swallowing this error would strand the page on "Waking up…" forever.
-        setCtoIdentity((current) => {
-          if (!current) setError(err instanceof Error ? err.message : String(err));
-          return current;
-        });
+        if (!ctoIdentityRef.current) setError(err instanceof Error ? err.message : String(err));
       }
     };
     await run(0);
@@ -460,8 +459,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         })
         .catch((err) => {
           if (cancelled || !read.stillShown()) return;
-          const timedOutOrAway = isRuntimeTransportTimeoutError(err) || isRemoteMachineAwayError(err);
-          if (!timedOutOrAway && wakingRetriesRef.current < MAX_WAKING_RETRIES) {
+          const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+          if (!failFast && wakingRetriesRef.current < MAX_WAKING_RETRIES) {
             wakingRetriesRef.current += 1;
             retryTimer = setTimeout(() => {
               retryTimer = null;
@@ -1029,20 +1028,11 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     : null;
 
   const isWaitingStage = stage === "loading" || stage === "waking";
-  useEffect(() => {
-    if (!isWaitingStage || !active) {
-      setSlowWaking(false);
-      return undefined;
-    }
-    setSlowWaking(false);
-    const timer = setTimeout(() => setSlowWaking(true), SLOW_WAKE_HINT_MS);
-    return () => clearTimeout(timer);
-  }, [active, isWaitingStage, sessionCacheKey, wakeAttempt]);
+  const slowWaking = useSlowWaitHint(isWaitingStage && active, `${sessionCacheKey}:${wakeAttempt}`);
 
   const retryWake = () => {
     wakingRetriesRef.current = 0;
     setError(null);
-    setSlowWaking(false);
     setWakeAttempt((n) => n + 1);
   };
 
@@ -1068,6 +1058,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           />
         );
       case "loading":
+      case "waking":
         return (
           <CtoStateCard
             look={drawnLook}
@@ -1075,6 +1066,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             avatar="thinking"
             status={slowWaking && ctoHome.homeName ? `Waiting for ${ctoHome.homeName}…` : "Waking up…"}
             statusHint={slowWaking ? `${ctoHome.homeName ?? "Its computer"} is taking longer than usual to respond.` : undefined}
+            action={stage === "waking" && slowWaking ? { label: "Try again", onClick: retryWake } : undefined}
           />
         );
       case "cloudGone":
@@ -1176,24 +1168,13 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             name={ctoDisplayName}
             avatar="error"
             status="Couldn't wake up"
-            statusHint={`${BRAND.NAME} tried a few times. Nothing was lost.`}
+            statusHint="Nothing was lost."
             tone="crit"
             detail={error}
             action={{
               label: "Try again",
               onClick: retryWake,
             }}
-          />
-        );
-      case "waking":
-        return (
-          <CtoStateCard
-            look={drawnLook}
-            name={ctoDisplayName}
-            avatar="thinking"
-            status={slowWaking && ctoHome.homeName ? `Waiting for ${ctoHome.homeName}…` : "Waking up…"}
-            statusHint={slowWaking ? `${ctoHome.homeName ?? "Its computer"} is taking longer than usual to respond.` : undefined}
-            action={slowWaking ? { label: "Try again", onClick: retryWake } : undefined}
           />
         );
     }

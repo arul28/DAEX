@@ -10,7 +10,9 @@
  * when its send is confirmed — by the answer or by the transcript — never on a
  * guess, so a link that drops twice still repeats one id.
  */
-import type { AgentChatContextAttachment, AgentChatFileRef } from "../../../shared/types";
+import type { AgentChatContextAttachment, AgentChatEventEnvelope, AgentChatFileRef } from "../../../shared/types";
+import { agentChatEventIdentityKey } from "../../../shared/chatHistoryMerge";
+import { sentThreadReviewSignature } from "../../../shared/threadComments";
 
 const MAX_UNCONFIRMED_SENDS = 8;
 
@@ -33,8 +35,8 @@ export type UnconfirmedSend = {
   submittedAt: string;
   /** Copies of those words already in the chat when it went out. */
   alreadyThere: number;
-  /** True when the send carried pending thread comments (needed to match comment-only sends with empty text). */
-  includesThreadComments?: boolean;
+  /** Exact review-batch signature when sending pending thread comments with empty text. */
+  threadReviewSignature?: string | null;
   /**
    * The composer text the send took, exactly as typed: what a put-back writes
    * into the composer or the saved draft. Once the send shows in its chat,
@@ -128,4 +130,68 @@ export function isSendDelivered(clientSendId: string | null | undefined, now = D
 export function deliveredSendsFor(sessionId: string, now = Date.now()): DeliveredSend[] {
   pruneDelivered(now);
   return [...delivered.values()].filter((send) => send.sessionId === sessionId);
+}
+
+/**
+ * Counts matching user messages across one or more envelope lists, deduped by
+ * canonical event identity so overlapping local caches and fetched host tails
+ * never double-count or lose an earlier baseline copy.
+ */
+export function countSentMessagesInEnvelopes(
+  envelopeLists: readonly (readonly AgentChatEventEnvelope[])[],
+  texts: string[],
+  sentAt: string,
+  options?: { withoutClientSendId?: boolean; threadReviewSignature?: string | null },
+): number {
+  const reviewSignature = texts.length === 0 ? (options?.threadReviewSignature ?? null) : null;
+  if (texts.length === 0 && !reviewSignature) return 0;
+  const since = Date.parse(sentAt) - 5 * 60_000;
+  const withoutClientSendId = options?.withoutClientSendId === true;
+  const seen = new Set<string>();
+  let count = 0;
+  for (const list of envelopeLists) {
+    for (const entry of list) {
+      const { event, timestamp } = entry;
+      if (event.type !== "user_message") continue;
+      if (withoutClientSendId && event.clientSendId) continue;
+      if (Date.parse(timestamp) < since) continue;
+      const matches = reviewSignature
+        ? sentThreadReviewSignature(event.text) === reviewSignature
+        : texts.some((text) => text === event.text.trim() || text === event.displayText?.trim());
+      if (!matches) continue;
+      const key = agentChatEventIdentityKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Whether an unconfirmed send already shows in the given transcript envelopes
+ * (either by `clientSendId`, by prior delivery confirmation, or by an increase
+ * in matching id-less user messages / exact comment-only review batches).
+ */
+export function sendArrivedInEnvelopes(
+  envelopeLists: readonly (readonly AgentChatEventEnvelope[])[],
+  send: {
+    clientSendId?: string | null;
+    texts: string[];
+    submittedAt: string;
+    alreadyThere: number;
+    threadReviewSignature?: string | null;
+  },
+): boolean {
+  if (isSendDelivered(send.clientSendId)) return true;
+  if (send.clientSendId) {
+    const id = send.clientSendId;
+    for (const list of envelopeLists) {
+      if (list.some(({ event }) => event.type === "user_message" && event.clientSendId === id)) return true;
+    }
+  }
+  return countSentMessagesInEnvelopes(envelopeLists, send.texts, send.submittedAt, {
+    withoutClientSendId: Boolean(send.clientSendId),
+    threadReviewSignature: send.threadReviewSignature,
+  }) > send.alreadyThere;
 }

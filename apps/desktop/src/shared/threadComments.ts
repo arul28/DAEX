@@ -370,9 +370,25 @@ function sentReviewBlock(text: string): string | null {
   return block && parseThreadReviewBlock(block) ? block : null;
 }
 
-/** True when a sent user message carries a leading thread-review block (even under host wrappers). */
-export function hasSentThreadReview(text: string): boolean {
-  return sentReviewBlock(text) !== null;
+/**
+ * Canonical signature of a sent user message's leading thread-review batch
+ * (ignoring host wrappers), or null when the message carries no review block.
+ * Matches only the exact batch of comment quotes/notes, never an unrelated
+ * comment batch from another window.
+ */
+export function sentThreadReviewSignature(text: string): string | null {
+  const block = sentReviewBlock(text);
+  const parsed = block ? parseThreadReviewBlock(block) : null;
+  if (!parsed?.comments.length) return null;
+  return JSON.stringify(parsed.comments.map((comment) => [comment.quote.trim(), comment.note.trim()]));
+}
+
+/** Canonical signature of a pending comment batch as it will appear once formatted by the host. */
+export function threadReviewBatchSignature(
+  comments: readonly (Pick<ChatThreadComment, "messageExcerpt" | "anchor" | "body"> & { author?: AdeMessageAuthor | null })[],
+): string | null {
+  const block = formatThreadReviewBlock(comments);
+  return block ? sentThreadReviewSignature(block) : null;
 }
 
 /**

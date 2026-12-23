@@ -30,35 +30,16 @@ import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isBotId, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
-import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
+import { BOTS_CALL_NON_WAKING_METHODS, BOTS_CALL_READ_METHODS } from "../adeActions/actionPolicy";
 
 /** Read-only and non-waking `bots.call` methods: never wake a resting DAEX Cloud scout. */
 const BOT_NON_WAKING_METHODS = BOTS_CALL_NON_WAKING_METHODS;
+const BOTS_CALL_READ_METHOD_SET: ReadonlySet<string> = new Set<string>(BOTS_CALL_READ_METHODS);
 
 /** The brain's machine method (W2, `multiProjectRpcServer.ts`). */
 export const BOTS_CALL_METHOD = "bots.call";
 /** A plain chat made a scout, on the chat's machine (`botAdoptChat.ts`); the sync action has the same name. */
 export const BOTS_ADOPT_CHAT_METHOD = "bots.adoptChat";
-
-/** Light metadata/status reads on a scout's home (15 s): fail fast when a home machine is wedged. */
-const BOTS_CALL_LIGHT_READ_METHODS: ReadonlySet<string> = new Set([
-  "getState",
-  "getNeeds",
-  "getAttention",
-  "computerView",
-  "getScreenControl",
-  "listEventTriggers",
-  "chat.list",
-  "chat.getSummary",
-  "chat.pendingInputs",
-  "chat.listChildren",
-  "chat.listScheduledWork",
-  "chat.getFallbackChain",
-  "chat.models",
-  "chat.slashCommands",
-  "chat.heldStart",
-  "chat.streamEvents",
-]);
 
 /** Heavier reads and session bootstrap on a scout's home (25 s). */
 const BOTS_CALL_HEAVY_READ_METHODS: ReadonlySet<string> = new Set([
@@ -66,24 +47,28 @@ const BOTS_CALL_HEAVY_READ_METHODS: ReadonlySet<string> = new Set([
   "getMemory",
   "searchMemoryArchive",
   "previewSystemPrompt",
+  "chat.getTranscript",
   "chat.getEventHistory",
   "chat.getEventHistoryPage",
   "chat.listOutputs",
   "chat.modelCatalog",
   "chat.getImageDataUrl",
+  "chat.readProof",
 ]);
 
-/** Writes/maintenance that may compress memory, transfer files, or flush account copies. */
+/** Writes/maintenance that may transfer files or flush account copies (60 s). */
 const BOTS_CALL_HEAVY_WRITE_METHODS: ReadonlySet<string> = new Set([
-  "tidyMemory",
   "refreshContext",
   "adoptAccountCopy",
   "flushAccountCopy",
-  "chat.saveTempAttachment",
 ]);
 
 export const BOTS_CALL_WRITE_TIMEOUT_MS = 45_000;
 export const BOTS_CALL_HEAVY_WRITE_TIMEOUT_MS = 60_000;
+/** Large base64 attachment saves scale by encoded size (16 KB/s slow uplink), matching `REMOTE_ATTACHMENT_MAX_TIMEOUT_MS`. */
+export const BOTS_CALL_ATTACHMENT_MAX_TIMEOUT_MS = 10 * 60_000;
+/** `tidyMemory` runs a 90 s consolidation helper prompt on the brain; sit above it monotonically. */
+export const BOTS_CALL_TIDY_MEMORY_TIMEOUT_MS = 120_000;
 /** Starting a new DAEX Cloud scout provisions and boots a cloud VM. */
 export const BOTS_CALL_START_SCOUT_TIMEOUT_MS = 12 * 60_000;
 
@@ -93,10 +78,17 @@ export const BOTS_CALL_START_SCOUT_TIMEOUT_MS = 12 * 60_000;
  * default — leaving a scout stuck on "Opening…" for 5–21 minutes when its
  * home Mac is under heavy CPU/memory load.
  */
-export function botsCallRpcTimeoutMs(method: string): number {
+export function botsCallRpcTimeoutMs(method: string, args?: unknown): number {
   if (method === "chat.startScout") return BOTS_CALL_START_SCOUT_TIMEOUT_MS;
-  if (BOTS_CALL_LIGHT_READ_METHODS.has(method)) return SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS;
+  if (method === "tidyMemory") return BOTS_CALL_TIDY_MEMORY_TIMEOUT_MS;
+  if (method === "chat.saveTempAttachment") {
+    const encoded = args && typeof args === "object" && !Array.isArray(args) && typeof (args as { data?: unknown }).data === "string"
+      ? (args as { data: string }).data.length
+      : 0;
+    return Math.min(BOTS_CALL_ATTACHMENT_MAX_TIMEOUT_MS, BOTS_CALL_HEAVY_WRITE_TIMEOUT_MS + Math.ceil(encoded / 16));
+  }
   if (BOTS_CALL_HEAVY_READ_METHODS.has(method)) return HEAVY_REMOTE_READ_TIMEOUT_MS;
+  if (BOTS_CALL_READ_METHOD_SET.has(method) || method === "chat.heldStart") return SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS;
   if (BOTS_CALL_HEAVY_WRITE_METHODS.has(method)) return BOTS_CALL_HEAVY_WRITE_TIMEOUT_MS;
   return BOTS_CALL_WRITE_TIMEOUT_MS;
 }
@@ -343,7 +335,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
       const here = machineId === THIS_MACHINE_ID || sameMachineKey(deps.localMachineKey(), machineId);
       const req = withOrigin(asked, here);
       const params = req as unknown as Record<string, unknown>;
-      const rpcOptions: BotCallRpcOptions = { timeoutMs: botsCallRpcTimeoutMs(req.method) };
+      const rpcOptions: BotCallRpcOptions = { timeoutMs: botsCallRpcTimeoutMs(req.method, req.args) };
 
       if (here) {
         const callLocal = deps.callLocal;
