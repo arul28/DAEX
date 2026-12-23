@@ -816,8 +816,10 @@ export async function syncSnapshotCheckout(
   const [head, first] = await Promise.all([ask(["ls-remote", "--symref", "origin", "HEAD"]), fetchBranch(savedDefault)]);
   const defaultBranch = /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(head.stdout)?.[1] ?? savedDefault;
   const fetched = defaultBranch === savedDefault ? first : await fetchBranch(defaultBranch);
-  if (fetched.exitCode !== 0) {
-    return fail(`fetch failed: ${redactGitOutput(String(fetched.stderr ?? "")).slice(-240) || `exit ${fetched.exitCode}`}`);
+  // No word on the default branch: the saved one can be an old one by now, so its newest code isn't enough.
+  const failed = [fetched, head].find((res) => res.exitCode !== 0);
+  if (failed) {
+    return fail(`${failed === head ? "ls-remote" : "fetch"} failed: ${redactGitOutput(String(failed.stderr ?? "")).slice(-240) || `exit ${failed.exitCode}`}`);
   }
   const targetRef = await git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${defaultBranch}^{commit}`], { timeoutMs: 10_000 });
   if (targetRef.exitCode !== 0) return fail(`origin/${defaultBranch} missing after fetch`);
