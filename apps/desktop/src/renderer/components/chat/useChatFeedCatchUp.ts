@@ -96,6 +96,8 @@ export function useChatFeedCatchUp(args: {
   onNoRow: (sessionId: string, sentIds: ReadonlySet<string>) => void;
 }): {
   onFeedResync: () => void;
+  /** The queued messages without the ones whose reads ran out. */
+  open: readonly CloudChatQueuedMessage[];
   /** The queued messages the agent still has to start on: none once it worked, or once the reads for them ran out. */
   waiting: readonly CloudChatQueuedMessage[];
 } {
@@ -148,13 +150,13 @@ export function useChatFeedCatchUp(args: {
     };
   }, [arrivedIds, connectionMark, reachable, sessionId, visible]);
 
+  const open = useMemo(() => queued.filter((message) => !gaveUpOn.has(message.messageId)), [gaveUpOn, queued]);
   const waiting = useMemo(() => {
-    const open = queued.filter((message) => !gaveUpOn.has(message.messageId));
     if (open.length === 0) return NOTHING_WAITS;
     const worked = connectionMark !== ""
       && agentWorkedSince(events, Math.min(...open.map((message) => message.createdAt)));
     return worked ? NOTHING_WAITS : open;
-  }, [connectionMark, events, gaveUpOn, queued]);
+  }, [connectionMark, events, open]);
 
-  return { onFeedResync, waiting };
+  return { onFeedResync, open, waiting };
 }

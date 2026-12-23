@@ -85264,6 +85264,7 @@ export function createAgentChatService(args: {
 
   const queueClearsOf = (sessionId: string): number => managedSessions.get(sessionId)?.queueClears ?? 0;
   const STOPPED_BEFORE_MESSAGE = "The chat was stopped before it got this message.";
+  const stoppedBeforeMessage = (error: unknown): boolean => error instanceof AdeExpectedError && error.message === STOPPED_BEFORE_MESSAGE;
   /** A shared lane's guest, as the host verified them; null for the owner's own devices. */
   const guestIdOf = (metadata: AgentChatSendArgs["metadata"]): string | null => {
     const author = parseMessageAuthor(metadata?.author);
@@ -87453,7 +87454,9 @@ export function createAgentChatService(args: {
         },
       });
     } catch (error) {
-      requeueChildResults();
+      // As any queued message after a Stop: cancelled.
+      if (stoppedBeforeMessage(error)) settleCancelledQueuedSteers(managed, childResults, "interrupted", null);
+      else requeueChildResults();
       throw error;
     }
     if (!accepted) {
@@ -89058,8 +89061,9 @@ export function createAgentChatService(args: {
           pastedPromptAlreadyMaterialized: true,
         });
       } catch (error) {
-        // Put the row back so the user's message is never silently lost.
-        if (!cursorQueue.some((entry) => entry.steerId === steerId)) {
+        // Put the row back so the user's message is never silently lost. After a Stop nothing may run it later.
+        if (stoppedBeforeMessage(error)) failAcceptedSteerRow(managed, promoted, undefined);
+        else if (!cursorQueue.some((entry) => entry.steerId === steerId)) {
           cursorQueue.splice(Math.min(cursorIdx, cursorQueue.length), 0, promoted);
           reopenSteerSettlement(managed, steerId);
           restoreAcceptedSteerRow(managed, steerId, acceptedRow);
@@ -89324,8 +89328,9 @@ export function createAgentChatService(args: {
           pastedPromptAlreadyMaterialized: true,
         });
       } catch (error) {
-        // Put the row back so the user's message is never silently lost.
-        if (!acpQueue.some((entry) => entry.steerId === steerId)) {
+        // Put the row back so the user's message is never silently lost. After a Stop nothing may run it later.
+        if (stoppedBeforeMessage(error)) failAcceptedSteerRow(managed, promoted, undefined);
+        else if (!acpQueue.some((entry) => entry.steerId === steerId)) {
           acpQueue.splice(Math.min(acpIdx, acpQueue.length), 0, promoted);
           reopenSteerSettlement(managed, steerId);
           restoreAcceptedSteerRow(managed, steerId, acceptedRow);

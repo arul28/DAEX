@@ -13651,7 +13651,7 @@ function AgentChatPaneContent({
   const answeredSend = answeredSendId && optimisticOutgoingMessage
     ? [{ id: answeredSendId, sentAtMs: Date.parse(optimisticOutgoingMessage.envelope.timestamp) }]
     : [];
-  const { onFeedResync: onChatFeedResync, waiting: cloudQueueWaiting } = useChatFeedCatchUp({
+  const { onFeedResync: onChatFeedResync, open: cloudQueueOpen, waiting: cloudQueueWaiting } = useChatFeedCatchUp({
     sessionId: readableSessionId,
     visible: isTileVisible,
     connectionMark: chatConnectionMark,
@@ -13712,9 +13712,9 @@ function AgentChatPaneContent({
     computerGone: chatComputerGone,
     machineEntry: chatMachineEntry,
     cloudLaneComputers: chatCloudLaneComputers,
-    // Only while the working line says what they wait for. Else nothing is starting (a resting scope, a
-    // computer that signed out or did not wake, a message whose row never came), and the composer stays free.
-    queuedOpen: cloudQueueWait ? cloudQueueWaiting : NO_QUEUED_OPEN,
+    // Messages that wait with no line to say for what start nothing (a resting scope, a computer that
+    // signed out or did not wake), and the composer stays free.
+    queuedOpen: cloudQueueWait || cloudQueueWaiting.length === 0 ? cloudQueueOpen : NO_QUEUED_OPEN,
   });
   const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
   composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
@@ -22156,9 +22156,12 @@ function AgentChatPaneContent({
     // Then what Stop took back returns to the box.
     const takeOffQueue = async (sessionId: string, steerId: string, by: "cancel" | "stop"): Promise<boolean> => {
       if (!await cancelQueuedSteer(sessionId, steerId, sendPin())) return false;
-      // The cancel does not say whether the agent took it first, and the row that does can still be on its way here.
-      if (!steerReachedAgent(residentRows(sessionId), steerId)) await rereadChatTail(sessionId);
-      if (steerReachedAgent(residentRows(sessionId), steerId)) {
+      // The cancel does not say whether the agent took it first, and the row that does can still be on its way
+      // here: its computer's own history says.
+      const agentHasIt = steerReachedAgent(residentRows(sessionId), steerId)
+        || await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.getEventHistory({ sessionId, maxEvents: 200 }, chatPin))
+          .then((snapshot) => steerReachedAgent(snapshot?.events ?? [], steerId), () => false);
+      if (agentHasIt) {
         if (by === "cancel") sayAgentHasIt(sessionId);
         return false;
       }
@@ -23174,7 +23177,6 @@ function AgentChatPaneContent({
     flushPendingComposerDraftWrite,
     cameOffQueue,
     cancelQueuedSteer,
-    rereadChatTail,
     takeSentTextFromDraft,
     noteForChat,
     startFreedLaneChat,
