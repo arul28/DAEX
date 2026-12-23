@@ -303,7 +303,13 @@ extension SyncService {
        laneMoveActionAvailable("chat.getCrossMachineBatchMove", route: route) {
       return nil
     }
-    let raw = try await sendLaneMoveCommand(action, args: ["batchId": batchId], route: route)
+    // It fetches, then reads every lane of every project on that computer.
+    let raw = try await sendLaneMoveCommand(
+      action,
+      args: ["batchId": batchId],
+      route: route,
+      timeoutNanoseconds: 180_000_000_000
+    )
     return try decode(raw, as: LaneMoveSourceChange.self)
   }
 

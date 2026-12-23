@@ -131,7 +131,7 @@ import type { AndroidEmulatorEvent } from "../../desktop/src/shared/types/androi
 import type { AndroidMachineSettingsService } from "../../desktop/src/main/services/android/androidMachineSettingsService";
 import { PersonalChatScope } from "./services/personalChats/personalChatScope";
 import { readRuntimeBusyFacts, readRuntimePrWatchSnapshots, summarizeRuntimeActivity, summarizeRuntimeUpdateImpact } from "./services/runtime/runtimeWorkSummary";
-import type { CloudBusyFacts } from "./services/power/cloudKeepAwake";
+import type { CloudBusyFacts, HoldCloudWork } from "./services/power/cloudKeepAwake";
 import { readSessionToolTypeFromDisk } from "./services/sync/rosterBuilder";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { mapWithLimit } from "./services/remoteMcp/remoteMcpRunSlots";
@@ -547,7 +547,7 @@ export type MultiProjectRpcHandlerOptions = {
     updatedAt: number;
   }>) | null;
   /** On a cloud computer: keeps it awake while `run` works (a first clone), and counts the end as use. */
-  holdCloudWork?: (<T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>) | null;
+  holdCloudWork?: HoldCloudWork | null;
   /** `ade providers sign-in --remote` and its code and status companions (remoteProviderSignIn.ts). */
   remoteProviderSignIn?: import("./services/account/remoteProviderSignIn").RemoteProviderSignIn | null;
   keepAwakeService?: Pick<
@@ -2236,8 +2236,6 @@ async function cloneRepositoryForRemoteAgent(
   const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
 }
-
-type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
 
 /**
  * A clone into this machine's projects folder with no project open. A second

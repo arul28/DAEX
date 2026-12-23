@@ -60,11 +60,11 @@ function base64Of(text: string): string {
 /* ---- Sleep holds ---- */
 
 /** Shell: keeps the computer awake for `reason` (`holdCloudBusy` in cloudKeepAwake.ts); expires by itself. */
-export function cloudHoldCommand(reason: string, ttlMs: number): string {
+export function cloudHoldCommand(reason: "move" | "copy", ttlMs: number): string {
   return `d="$ADE_HOME/cloud/holds"; mkdir -p "$d"; printf '{"reason":"${reason}","until":%s}' "$(( $(date +%s%3N) + ${Math.round(ttlMs)} ))" > "$d/${reason}.json"`;
 }
 
-export function cloudReleaseHoldCommand(reason: string): string {
+export function cloudReleaseHoldCommand(reason: "move" | "copy"): string {
   return `rm -f "$ADE_HOME/cloud/holds/${reason}.json"`;
 }
 

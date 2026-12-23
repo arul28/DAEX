@@ -12,6 +12,8 @@ import {
 } from "../../../../../ade-cli/src/services/projects/projectRoots";
 import { pathsEqual } from "../shared/pathCompare";
 
+export { gitCommonDirOf };
+
 export async function resolveGitMetadataDirectoryAsync(projectRoot: string): Promise<string | null> {
   try {
     const gitPath = path.join(projectRoot, ".git");

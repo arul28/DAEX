@@ -32,8 +32,60 @@ import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActi
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
 import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
 
+/**
+ * Every busy reason, and whether a move waits for it before it deletes this
+ * computer (`readComputerWorkForDelete`). True: it writes files or a chat, or
+ * carries something for one, so the delete would lose it. A new reason, a new
+ * hold's name too, picks its side here. One that is not here counts as work.
+ */
+export const MOVE_DELETE_WAITS_FOR = {
+  // Agents, and what sets a lane up for them.
+  chat: true,
+  agent_cli: true,
+  shell_agent_cli: true,
+  setup: true,
+  lane_setup: true,
+  lane_launch: true,
+  first_clone: true,
+  provider_sign_in: true,
+  // Something on its way to a chat, or from one.
+  chat_messages: true,
+  chat_message_sign_in: true,
+  outbox_delivery: true,
+  // This computer is being copied or moved, or its work is on its way to GitHub.
+  move: true,
+  copy: true,
+  push_work: true,
+  // A write another machine asked for that still runs.
+  remote_action: true,
+  // A read that failed, or a project still opening.
+  unknown: true,
+  // A command in a terminal: a dev server left running must not keep a computer whose work moved.
+  terminal: false,
+  terminal_watch: false,
+  // It makes room on a disk that goes away.
+  disk_grow_command: false,
+  // Copies for reading while the computer rests; the check reads the work itself.
+  save_for_rest: false,
+  // A person looking, or a timer: no work of its own. The check itself is use.
+  in_use: false,
+  cloud_phone: false,
+  waiting_on_person: false,
+  schedule: false,
+} as const satisfies Record<string, boolean>;
+
+export type CloudBusyReason = keyof typeof MOVE_DELETE_WAITS_FOR;
+
+/** Keeps the computer awake for one named step while `run` runs, up to `ttlMs`. */
+export type HoldCloudWork = <T>(
+  reason: CloudBusyReason,
+  ttlMs: number,
+  run: () => Promise<T>,
+  options?: { noteUse?: boolean | ((result: T) => boolean) },
+) => Promise<T>;
+
 /** Busy reason while the cross-scope outbox is actively delivering a child or scout completion. */
-export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
+export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery" satisfies CloudBusyReason;
 
 /**
  * Reasons that cleanly resume across a `disk_grow` restart (`chatAutoResume.ts`),
@@ -42,7 +94,7 @@ export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
  * lane setups, moves/copies, or chats waiting on a person's approval card) still
  * blocks an automatic restart.
  */
-const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set([
+const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set<CloudBusyReason>([
   "chat",
   "agent_cli",
   "in_use",
@@ -50,7 +102,7 @@ const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set([
   "disk_grow_command",
 ]);
 
-const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set([
+const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set<CloudBusyReason>([
   "terminal",
   "shell_agent_cli",
   "setup",
@@ -97,7 +149,7 @@ const PING_TIMEOUT_MS = 10_000;
  * person's taps go to the phone, so the brain sees no use of its own. The
  * account server counts it as a person's use, not the agent's work.
  */
-export const CLOUD_PHONE_BUSY_REASON = "cloud_phone";
+export const CLOUD_PHONE_BUSY_REASON = "cloud_phone" satisfies CloudBusyReason;
 
 /** Idle this long and the brain asks the server to sleep it; matches the chat process timer `SESSION_INACTIVITY_TIMEOUT_MS`. */
 export const CLOUD_IDLE_SLEEP_AFTER_MS = 3 * 60_000;
@@ -1616,7 +1668,7 @@ function holdFile(adeHome: string, reason: string): string {
  * (a first clone; the desktop writes the same file over exec for a move or copy).
  * Expires on its own so a crashed caller never keeps a machine awake.
  */
-export function holdCloudBusy(adeHome: string, reason: string, ttlMs: number): () => void {
+export function holdCloudBusy(adeHome: string, reason: CloudBusyReason, ttlMs: number): () => void {
   const file = holdFile(adeHome, reason);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });

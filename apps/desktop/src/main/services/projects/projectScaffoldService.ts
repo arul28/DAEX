@@ -42,6 +42,7 @@ import { pathKey } from "../shared/pathCompare";
 import { readGitConfigOriginUrl } from "./recentProjectSummary";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
 import { initializeOrRepairAdeProject } from "./adeProjectService";
+import { primeTrackedDataFiles } from "./trackedDataFiles";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
@@ -498,7 +499,8 @@ export function createProjectScaffoldService({
                 logger,
               });
               if (delta.ok) {
-                initializeOrRepairAdeProject(target.rootPath, { logger, mode: "shared" });
+                await primeTrackedDataFiles(target.rootPath);
+                initializeOrRepairAdeProject(target.rootPath, { logger, mode: "auto" });
                 await warmLocalDatabase(target.rootPath, "project_scaffold.snapshot_local_db_warm_failed");
                 options.onSnapshotSync?.(delta);
                 return { rootPath: target.rootPath };
@@ -770,6 +772,7 @@ export function createProjectScaffoldService({
         }
       }
 
+      await primeTrackedDataFiles(rootPath);
       initializeOrRepairAdeProject(rootPath, { logger, mode: "auto" });
       await warmLocalDatabase(rootPath, "project_scaffold.clone_local_db_warm_failed");
 

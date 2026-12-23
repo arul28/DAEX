@@ -209,6 +209,7 @@ import {
 } from "./windowAppearance";
 import type { openKvDb } from "./services/state/kvDb";
 import { ensureAdeDirs } from "./services/state/projectState";
+import { primeTrackedDataFiles } from "./services/projects/trackedDataFiles";
 import {
   persistableRemoteProjectIconDataUrl,
   persistableRemoteProjectBinding,
@@ -6149,6 +6150,7 @@ app.whenReady().then(async () => {
     assertLocalProjectDataAvailable(projectRoot);
     const hadAdeDir = fs.existsSync(path.join(resolveProjectAdeDir(projectRoot), "ade.db"));
     const scaffoldedFirstOpen = consumeFirstOpenStabilityMarker(projectRoot);
+    await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
     registerAccountConfigProjectRoot(projectRoot);
@@ -9264,6 +9266,7 @@ app.whenReady().then(async () => {
     // freezes on the same drive.
     if (!refusalChecked) await localRuntimePool.assertProjectOpenable(projectRoot);
     assertLocalProjectDataAvailable(projectRoot);
+    await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
     const project = toProjectInfo(projectRoot, baseRef);

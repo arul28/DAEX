@@ -641,7 +641,7 @@ function WorkIosDevice({
     const api = window.ade?.iosSimulator;
     const read = () => {
       if (!api?.deviceList) return;
-      void api.deviceList({ laneId, installed: true }, pinRef.current)
+      void api.deviceList({ laneId, installed: false }, pinRef.current)
         .then((listed) => {
           if (cancelled) return;
           const lane = listed?.lane ?? null;
