@@ -3590,8 +3590,12 @@ export function createProjectConfigService({
     [localPath, sharedPath, path.join(adeDir, SETTINGS_COPY)].map(fileIdentity).join("|")
     + (isRepositorysFile(adeDir, LOCAL_SETTINGS_FILE) ? "|repository" : "");
 
-  /** One value of the repository's that is not valid must not make the person's settings invalid with it. */
-  const withValidRepositoryParts = (read: LocalSettings): LocalSettings => {
+  /**
+   * One value of the repository's that is not valid must not make the person's
+   * settings invalid with it. Not cached with the file: a pull can take away
+   * the picture the file names.
+   */
+  const withValidRepositoryParts = <T extends LocalSettings>(read: T): T => {
     if (!read.repository) return read;
     const repository = { ...read.repository };
     const invalid: string[] = [];
@@ -3619,7 +3623,7 @@ export function createProjectConfigService({
     // changes the files again, so the next call misses and reads afresh.
     const key = localFileKey();
     carryOverLegacySharedConfig();
-    const read = withValidRepositoryParts(readLocalSettings(adeDir, coerceConfigFile));
+    const read = readLocalSettings(adeDir, coerceConfigFile);
     if (read.ignored.length > 0 && cachedLocalFile?.ignored.join() !== read.ignored.join()) {
       logger.warn("projectConfig.repository_settings_ignored", { localPath, keys: read.ignored });
     }
@@ -3635,7 +3639,7 @@ export function createProjectConfigService({
   };
 
   const readSnapshotFromDisk = (): ProjectConfigSnapshot => {
-    const file = readLocalFile();
+    const file = withValidRepositoryParts(readLocalFile());
     const { key } = file;
     const parts = readAccountParts(key, file);
     const snapshot = buildSnapshotFromFiles(

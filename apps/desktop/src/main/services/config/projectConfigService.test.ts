@@ -5,7 +5,7 @@ import YAML from "yaml";
 import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { accountDeviceSettingKey } from "../../../shared/accountSettingsScope";
-import { ADE_DIR_NAME } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME } from "../../../shared/adeDirNames";
 import { PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { PROJECT_CONFIG_CHANGED_ON_DISK } from "../../../shared/types/config";
 import { createTestDirectoryLink } from "../../../test/symlinks";
@@ -340,7 +340,7 @@ describe("projectConfigService - what a repository can bring into the data folde
     laneEnvInit: { setupScript: { commands: ["from-the-file"] } },
     automations: [{ id: "rule", trigger: { type: "manual" }, execution: { kind: "agent-session" }, prompt: "Go" }],
     testSuites: [{ id: "suite", name: "Suite", command: ["true"], cwd: "." }],
-    ai: { permissions: { providers: { codex: "full-auto", claude: "plan" } } },
+    ai: { permissions: { providers: { codex: "full-auto", claude: "plan" }, cli: { toString: "x" } } },
     ui: { linearBatchLaunchDefaultPrompt: "Go", webhookGatewayPublicUrl: "https://hooks.example.com" },
   });
   const usedHere = () => true;
@@ -388,6 +388,12 @@ describe("projectConfigService - what a repository can bring into the data folde
         fs.mkdirSync(path.dirname(path.join(theirs, name)), { recursive: true });
         createTestDirectoryLink(target, path.join(theirs, name));
         commit(theirs, name);
+      },
+      /** The link DAEX leaves at the folder's old name. Straight into git: not every disk lets a test make a relative link. */
+      pushOldNameLink: () => {
+        put(theirs, { target: ADE_DIR_NAME });
+        git(theirs, "update-index", "--add", "--cacheinfo", `120000,${git(theirs, "hash-object", "-w", "target").trim()},${LEGACY_ADE_DIR_NAME}`);
+        git(theirs, "commit", "-q", "-m", "link");
       },
       pull: () => git(root, "pull", "-q", "--ff-only"),
       open: (known: () => boolean = fresh) => assertDataFolderIsOwn(root, known).then(() => {
@@ -454,6 +460,22 @@ describe("projectConfigService - what a repository can bring into the data folde
       push({ "automation-rules.state.json": "{}" });
       pull();
     } },
+    { name: "a private file that came with a later pull, where the repository has the link between the two folder names", opens: false, known: usedHere, arrange: async ({ pushOldNameLink, clone, mine, open, push, pull }) => {
+      pushOldNameLink();
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "automation-rules.state.json": "{}" });
+      pull();
+    } },
+    // Two files on most Linux disks, one on others.
+    ...(process.platform === "linux" ? [{ name: "a private file that came with a second database by almost the same name", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, pull }: Clone) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "ADE.db": "theirs", "automation-rules.state.json": "{}" });
+      pull();
+    } }] : []),
     { name: "a pull that replaced the person's own file", opens: false, known: usedHere, arrange: async ({ root, git, clone, mine, open, push, pull }) => {
       clone();
       fs.appendFileSync(path.join(root, ".git", "info", "exclude"), `${ADE_DIR_NAME}/\n`);
@@ -503,6 +525,14 @@ describe("projectConfigService - what a repository can bring into the data folde
       commitMine("local.yaml");
       expect(await open()).toBe(true);
     } },
+    ...(process.platform === "linux" ? [{ name: "the person's own local.yaml beside a Local.yaml from the repository", persons: true, arrange: async ({ clone, mine, open, push, pull }: Clone) => {
+      clone();
+      mine({ "ade.db": "mine", "local.yaml": SETTINGS });
+      expect(await open()).toBe(true);
+      push({ "Local.yaml": "version: 1\n" });
+      pull();
+      expect(await open()).toBe(true);
+    } }] : []),
     { name: "a local.yaml from the repository", persons: false, arrange: async ({ push, clone, open }) => {
       push({ "local.yaml": SETTINGS });
       clone();

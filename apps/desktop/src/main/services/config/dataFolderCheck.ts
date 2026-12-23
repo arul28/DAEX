@@ -400,18 +400,20 @@ function* check(projectRoot: string, usedHere: UsedHere, thorough = false): Aski
 
   const accepted = new Set(known.accepted);
   const repository = new Set(known.repository);
-  const isDatabase = ({ name }: Named): boolean => name === "" || fold(name) === DATABASE;
-  /**
-   * All that is here is the person's: this computer opened the project before
-   * there was a check, or the database it has open is new to git, so somebody
-   * added the whole data folder to the repository from this disk.
-   */
-  const allIsHere = database !== null && (before
-    ? before.database === known.database && named.some((entry) => isDatabase(entry) && !accepted.has(entry.name))
-    : usedHere() || ![...named, ...pulled].some(isDatabase));
-  const wasHere = (at: string): boolean => {
+  /** The file DAEX reads by this name. On a disk that keeps them apart, `Local.yaml` is another file, and no one's to act on. */
+  const isTheOne = ({ name, at }: Named): boolean => {
     const stat = lstatOrNull(path.join(root, at));
-    return stat !== null && (allIsHere || (before !== null && changedAt(stat) <= before.checkedAt));
+    return stat !== null && identityOf(stat) === identityOf(lstatOrNull(path.join(folder, fold(name))));
+  };
+  const isDatabase = (entry: Named): boolean =>
+    entry.name === "" ? isPrivate(entry, shapeOf(path.join(root, entry.at)), root) : fold(entry.name) === DATABASE && isTheOne(entry);
+  /** There was no check yet, and the database is this computer's own: all that is here is the person's. */
+  const allIsHere = !before && database !== null && (usedHere() || ![...named, ...pulled].some(isDatabase));
+  const wasHere = (entry: Named): boolean => {
+    const stat = lstatOrNull(path.join(root, entry.at));
+    if (!stat || !before) return stat !== null && allIsHere;
+    // DAEX writes to an open database all the time.
+    return changedAt(stat) <= before.checkedAt || (before.database === known.database && isDatabase(entry));
   };
 
   let keepSettings = false;
@@ -421,19 +423,19 @@ function* check(projectRoot: string, usedHere: UsedHere, thorough = false): Aski
     const shape = shapeOf(path.join(root, at));
     if (!isPrivate(entry, shape, root)) continue;
     if (RESPECTED.has(fold(name)) && shape !== "link") {
-      if (!shape || repository.has(fold(name)) || accepted.has(name)) continue;
+      if (!isTheOne(entry) || repository.has(fold(name)) || accepted.has(name)) continue;
       const isSettings = fold(name) === LOCAL_SETTINGS_FILE;
-      if (!isSettings && wasHere(at)) {
+      if (!isSettings && wasHere(entry)) {
         accepted.add(name);
         continue;
       }
-      keepSettings ||= isSettings && wasHere(at);
+      keepSettings ||= isSettings && wasHere(entry);
       repository.add(fold(name));
       continue;
     }
     // Refused without its file on disk too: git can put that back at any time.
     const key = shape === "link" ? `${name}@` : name;
-    if (!holdsMemory(name) && (accepted.has(key) || (shape ? wasHere(at) : allIsHere))) accepted.add(key);
+    if (!holdsMemory(name) && (accepted.has(key) || (shape ? wasHere(entry) : allIsHere))) accepted.add(key);
     else refused.push(at);
   }
   if (refused.length > 0) {
@@ -445,7 +447,7 @@ function* check(projectRoot: string, usedHere: UsedHere, thorough = false): Aski
 
   const arrived = pulled.filter((entry) => {
     const shape = shapeOf(path.join(root, entry.at));
-    return shape !== null && isPrivate(entry, shape, root) && (holdsMemory(entry.name) || !wasHere(entry.at));
+    return shape !== null && isPrivate(entry, shape, root) && (holdsMemory(entry.name) || !wasHere(entry));
   });
   // A file with another text than the pull's is the person's own.
   const files = arrived.filter(({ at }) => shapeOf(path.join(root, at)) === "file" && !/[\r\n]/.test(at));
@@ -455,7 +457,7 @@ function* check(projectRoot: string, usedHere: UsedHere, thorough = false): Aski
     if (nth < 0) return true;
     if (ids[nth] !== entry.id) return false;
     if (!RESPECTED.has(fold(entry.name))) return true;
-    repository.add(fold(entry.name));
+    if (isTheOne(entry)) repository.add(fold(entry.name));
     return false;
   });
   if (left.length > 0) return { kind: "refused", error: stoppedPullRefused(left.map(({ at }) => at)) };

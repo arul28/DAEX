@@ -347,7 +347,6 @@ function repairLegacyPaths(paths: AdeLayoutPaths, actions: AdeSyncAction[]): voi
     }
   }
 
-  deleteIfExists(path.join(paths.adeDir, "README.txt"), "README.txt", actions);
   deleteIfExists(path.join(paths.adeDir, ".DS_Store"), ".DS_Store", actions);
   deleteIfExists(path.join(paths.historyDir, ".DS_Store"), "history/.DS_Store", actions);
   deleteIfExists(path.join(paths.logsDir, ".DS_Store"), "transcripts/logs/.DS_Store", actions);

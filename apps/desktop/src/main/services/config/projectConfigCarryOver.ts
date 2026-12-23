@@ -104,13 +104,17 @@ const PERMISSIONS_THAT_RESTRAIN: Record<string, Record<string, readonly string[]
 const PROVIDER_MODES_THAT_RESTRAIN = ["plan", "edit", "default", "auto"];
 const PROVIDER_LISTS = ["writablePaths", "allowedTools"];
 
+/** The names come from the repository's file: `toString` must not find what every object has. */
+const ownValue = <T>(record: Record<string, T> | undefined, key: string): T | undefined =>
+  record && Object.hasOwn(record, key) ? record[key] : undefined;
+
 /** A repository may hold agents back here, never give them more. */
 function restrainingPermissions(value: unknown): { value: Record<string, unknown> | undefined; all: boolean } {
   const out: Record<string, Record<string, unknown>> = {};
   let all = isRecord(value);
   for (const [section, fields] of isRecord(value) ? Object.entries(value) : []) {
     for (const [field, child] of isRecord(fields) ? Object.entries(fields) : [["", fields] as const]) {
-      const modes = PERMISSIONS_THAT_RESTRAIN[section]?.[field]
+      const modes = ownValue(ownValue(PERMISSIONS_THAT_RESTRAIN, section), field)
         ?? (section === "providers" && !PROVIDER_LISTS.includes(field) ? PROVIDER_MODES_THAT_RESTRAIN : []);
       const restrains = (typeof child === "string" && modes.includes(child.trim()))
         || (section === "cli" && field === "maxBudgetUsd" && typeof child === "number" && child > 0);

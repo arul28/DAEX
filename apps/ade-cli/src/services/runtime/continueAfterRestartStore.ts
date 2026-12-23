@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { localSettingsPath } from "../../../../desktop/src/main/services/config/localSettingsFile";
 import { YAML } from "../../../../desktop/src/main/services/shared/lazyPackages";
 
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
@@ -61,10 +62,10 @@ export function writeSavedContinueAfterRestart(
   return record;
 }
 
-/** True when this project's `.ade/local.yaml` turned the old per-project setting off. */
+/** True when the person's own settings of this project turned the old per-project setting off. */
 function projectTurnedItOff(rootPath: string): boolean {
   try {
-    const parsed = YAML.parse(fs.readFileSync(resolveAdeLayout(rootPath).localConfigPath, "utf8")) as unknown;
+    const parsed = YAML.parse(fs.readFileSync(localSettingsPath(resolveAdeLayout(rootPath).adeDir), "utf8")) as unknown;
     const chat = (parsed as { ai?: { chat?: { continueAfterRestart?: unknown } } } | null)?.ai?.chat;
     return chat?.continueAfterRestart === false;
   } catch {
