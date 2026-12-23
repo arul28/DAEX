@@ -7,7 +7,7 @@ import {
 } from "./jobs";
 import { CloudProviderError, isTransientProviderError, type CloudProvider } from "./provider";
 import { buildSnapshotScrubScript, parseSnapshotScrubResult } from "./repoSnapshotScrub";
-import { readUpdateTargets, snapshotBaseBelowFloor } from "./updates";
+import { channelTemplate, isSnapshotBaseCurrent, readUpdateTargets } from "./updates";
 import {
   CLOUD_ENV_METADATA,
   cloudEnvironmentOf,
@@ -549,15 +549,15 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     });
     created = existing;
   } else {
-    // About to POST `/snapshot` (first call or a retry): only within the budget, and only for a base
-    // still at or above the floor, which may have been raised since this build was queued. Failing
-    // before anything is published keeps a refresh's prior ready revision (undo).
+    // About to POST `/snapshot` (first call or a retry): only within the budget, and only while
+    // its base is still the channel's image: a release since this build was queued makes it a snapshot
+    // no launch uses. Failing before anything is published keeps a refresh's prior ready revision (undo).
     if (!retryBudgetLeft) {
       return await failCreate("snapshot_create_retry_exhausted", "DAEX Cloud stayed busy and could not save the snapshot in time.");
     }
-    if (snapshotBaseBelowFloor(params.baseTemplateVersion, (await readUpdateTargets(env)).snapshotMinBuild ?? null)) {
-      await cleanupFork("base_below_floor");
-      return { kind: "fail", error: "This computer's image is too old for a warm snapshot.", code: "base_below_floor", refused: true };
+    if (!isSnapshotBaseCurrent(params.baseTemplateVersion, channelTemplate(await readUpdateTargets(env), params.channel))) {
+      await cleanupFork("base_outdated");
+      return { kind: "fail", error: "A newer DAEX came out while this snapshot was being made.", code: "base_outdated", refused: true };
     }
     if (!baseline) {
       // Saved before the first call (outside any try: a lost lease throws to the runner, never fails the build).

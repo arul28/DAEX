@@ -36,7 +36,7 @@ import {
   reportCloudFailure,
   type CloudEnv,
 } from "./store";
-import { channelTemplate, parseAdeTemplateBuild, readUpdateTargets, snapshotBaseBelowFloor, snapshotBaseFloor } from "./updates";
+import { channelTemplate, isSnapshotBaseCurrent, parseAdeTemplateBuild, readUpdateTargets } from "./updates";
 
 export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
 
@@ -48,7 +48,10 @@ export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
  *   supply a snapshot or template name on create/launch.
  * - `resolveLaunchSnapshot` ALWAYS scopes by authenticated `user_id` AND
  *   `(repo_key, setup_fingerprint, instance_type[, region])` and verifies
- *   `disk_gb <= maxDiskGb` and `base_template_version` compatibility.
+ *   `disk_gb <= maxDiskGb`.
+ * - A snapshot is used only while it holds the channel's current DAEX
+ *   (`isSnapshotBaseCurrent`). Otherwise the launch starts cold on the current
+ *   image, and the snapshot is remade from that computer once it is set up.
  * - Snapshot names (`ade-rs-<hex>`) are opaque server-generated IDs that are
  *   never returned to clients.
  * - Delete paths (`DELETE /cloud/snapshots/:id`, `deleteAccountRepoSnapshots`)
@@ -63,12 +66,6 @@ export const SNAPSHOT_MAX_CONCURRENT_BUILDS = 2;
 /** Unused snapshots older than this are deleted automatically by the cleanup sweep. */
 export const SNAPSHOT_STALE_DAYS = 14;
 export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
-/**
- * Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back,
- * per channel. This is a freshness ceiling, not the compatibility gate: Beta ships many builds
- * a day, so it gets more room. A breaking VM image change raises `snapshot_min_template_build`.
- */
-const SNAPSHOT_MAX_TEMPLATE_DRIFT: Readonly<Record<CloudUpdateChannel, number>> = { stable: 30, beta: 50 };
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 
@@ -114,26 +111,6 @@ export type ResolvedLaunchSnapshot = {
   region: string;
   revision: number;
 };
-
-/**
- * Whether a snapshot built from `snapshotBase` is still compatible with the
- * active channel's `activeTemplate`: never below the VM-compatibility floor
- * (`max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)`), and within the
- * channel's drift ceiling (`SNAPSHOT_MAX_TEMPLATE_DRIFT`).
- */
-export function isSnapshotBaseCompatible(
-  snapshotBase: string | null | undefined,
-  activeTemplate: string | null | undefined,
-  channel: CloudUpdateChannel,
-  minBuild: number | null,
-): boolean {
-  const snapBuild = parseAdeTemplateBuild(snapshotBase);
-  const activeBuild = parseAdeTemplateBuild(activeTemplate);
-  if (snapBuild == null || activeBuild == null) return false;
-  if (snapBuild < snapshotBaseFloor(minBuild)) return false;
-  if (snapBuild > activeBuild) return true;
-  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT[channel];
-}
 
 /**
  * Whether per-repo snapshots are enabled in this Worker's config/settings.
@@ -210,8 +187,6 @@ export async function resolveLaunchSnapshot(
     instanceType: "default" | "vm";
     channel: CloudUpdateChannel;
     activeTemplateVersion: string | null;
-    /** `snapshot_min_template_build` (`readUpdateTargets`); clamped to `LAUNCH_BOOT_MIN_BUILD`. */
-    minTemplateBuild: number | null;
     maxDiskGb: number;
     region?: string | null;
     enabled?: boolean;
@@ -237,7 +212,7 @@ export async function resolveLaunchSnapshot(
   for (const row of rows) {
     if (row.channel !== args.channel) continue;
     if (row.disk_gb > args.maxDiskGb) continue;
-    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion, args.channel, args.minTemplateBuild)) continue;
+    if (!isSnapshotBaseCurrent(row.base_template_version, args.activeTemplateVersion)) continue;
     return {
       id: row.id,
       snapshotName: row.snapshot_name,
@@ -362,7 +337,7 @@ export type EnqueueSnapshotDeps = {
  *
  * Idempotent: returns `{ queued: false }` if a build is already in flight, the
  * account hit its concurrent build cap, snapshots are disabled, or a recent ready
- * snapshot exists without `forceRefresh`.
+ * snapshot on the same image exists without `forceRefresh`.
  */
 export async function enqueueRepoSnapshotBuild(
   env: CloudEnv,
@@ -422,7 +397,12 @@ export async function enqueueRepoSnapshotBuild(
     if (existing.build_job_id || existing.status === "building" || existing.status === "saving") {
       return { queued: false, snapshotId: existing.id, reason: "already_in_flight" };
     }
-    if (existing.status === "ready" && !args.forceRefresh && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS) {
+    if (
+      existing.status === "ready"
+      && !args.forceRefresh
+      && existing.base_template_version === baseTemplateVersion
+      && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS
+    ) {
       return { queued: false, snapshotId: existing.id, reason: "recently_built" };
     }
   }
@@ -439,17 +419,18 @@ export async function enqueueRepoSnapshotBuild(
     if (hadPriorReady) {
       // Keep status='ready' and existing base_template_version/channel/disk_gb intact while refreshing
       // so concurrent launches stay warm and a failed refresh leaves rev N's metadata uncorrupted!
+      // The launch that remakes it is a use of the repo, also when it could not start from the old copy.
       await env.DB.prepare(`
         update cloud_repo_snapshots
-        set build_job_id = ?, error = null, updated_at = ?
+        set build_job_id = ?, error = null, last_used_at = ?, updated_at = ?
         where id = ? and user_id = ?
-      `).bind(jobId, now, snapshotId, userId).run();
+      `).bind(jobId, now, now, snapshotId, userId).run();
     } else {
       await env.DB.prepare(`
         update cloud_repo_snapshots
-        set status = 'building', build_job_id = ?, base_template_version = ?, channel = ?, disk_gb = ?, error = null, updated_at = ?
+        set status = 'building', build_job_id = ?, base_template_version = ?, channel = ?, disk_gb = ?, error = null, last_used_at = ?, updated_at = ?
         where id = ? and user_id = ?
-      `).bind(jobId, baseTemplateVersion, channel, diskGb, now, snapshotId, userId).run();
+      `).bind(jobId, baseTemplateVersion, channel, diskGb, now, now, snapshotId, userId).run();
     }
   } else {
     snapshotId = crypto.randomUUID();
@@ -562,9 +543,11 @@ export async function enqueueRepoSnapshotForComputer(
   const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
   const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
   if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
-  // A computer on a base below the floor would publish a snapshot no launch can use (and replace a good one).
-  if (snapshotBaseBelowFloor(baseTemplateVersion, targets.snapshotMinBuild ?? null)) {
-    return { queued: false, reason: "unsupported_base_template" };
+  // Its row already names the image it is moving to, so a copy taken now could hold the old DAEX under the new name.
+  if (computer.update_state === "updating") return { queued: false, reason: "computer_updating" };
+  // A computer behind its channel would publish a snapshot no launch uses (and replace a good one).
+  if (!isSnapshotBaseCurrent(baseTemplateVersion, channelTemplate(targets, channel))) {
+    return { queued: false, reason: "outdated_base_template" };
   }
   return await enqueueRepoSnapshotBuild(
     env,
