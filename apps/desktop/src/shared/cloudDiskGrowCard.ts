@@ -11,7 +11,7 @@ import type { AdeCardPayload, AdeCardRow } from "./adeCard";
 import type { CloudDiskRefusalReason } from "./adeCloud";
 import { BRAND } from "./brand";
 
-const CLOUD_DISK_GROW_CARD_VARIANT = "cloud_disk_grow";
+export const CLOUD_DISK_GROW_CARD_VARIANT = "cloud_disk_grow";
 const CLOUD_DISK_LIMIT_CARD_VARIANT = "cloud_disk_limit";
 
 /**
@@ -50,10 +50,10 @@ export function buildCloudDiskGrowCard(input: {
         : `${sizes} · your work and agents are safe`,
       rows: [
         ask,
-        { key: "restart", icon: "running", text: `Restarting for a few seconds — your files, chats, and agents are safe` },
+        { key: "restart", icon: "running", text: `Restarting, usually for a few minutes — your files, chats, and agents are safe` },
         { key: "continue", icon: "queued", text: "Continue this chat automatically" },
       ],
-      fallbackText: `${BRAND.NAME} is growing this computer's disk (${sizes}).${clampedNote ? ` ${clampedNote}` : ""} Your files, chats, and agents are safe — the computer restarts for a few seconds, then ${BRAND.NAME} continues this chat automatically.`,
+      fallbackText: `${BRAND.NAME} is growing this computer's disk (${sizes}).${clampedNote ? ` ${clampedNote}` : ""} Your files, chats, and agents are safe — the computer restarts, usually for a few minutes, then ${BRAND.NAME} continues this chat automatically.`,
     };
   }
   if (input.phase === "grew") {

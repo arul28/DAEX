@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowsOutLineVertical, Broom } from "@phosphor-icons/react";
 import { formatCloudGb, percentOf } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
+import { cloudComputerRestartOf } from "../../../../shared/cloudComputerChange";
 import { cloudMacPhaseOf } from "../../../../shared/cloudMac";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
@@ -83,7 +84,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
           box={lane.machine}
           inspector
           storage={false}
-          updating={lane.state === "updating"}
+          restart={lane.machine ? cloudComputerRestartOf(lane.machine) : null}
           unavailable={lane.unavailable != null}
           signedOut={lane.machine?.signedOut === true}
           deleting={lane.machine?.state === "deleting"}
@@ -107,7 +108,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
               <span>{formatCloudGb(total)} used of {formatCloudGb(lane.diskGb)}</span>
               <span />
               <span />
-              <span>{lane.state === "awake" ? "" : "Asleep: its last measure"}</span>
+              <span>{lane.state === "awake" ? "" : lane.state === "asleep" ? "Asleep: its last measure" : "Its last measure"}</span>
             </li>
           </ul>
         </div>

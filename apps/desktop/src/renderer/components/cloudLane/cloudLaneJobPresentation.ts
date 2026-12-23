@@ -53,7 +53,7 @@ export function cloudLaneJobPresentation(job: CloudLaneJobSnapshot, account: Clo
       case "waiting":
         return { title: `${disk} grows to ${job.diskGb} GB when the agent is idle`, stepLine: liveStepLine(job), tone: "accent", note: `${BRAND.NAME} waits for the agent to finish its turn. Your files and chats stay.`, row: { state: "starting", label: "Grows when idle" } };
       case "running":
-        return { title: `Growing ${disk} to ${job.diskGb} GB`, stepLine: liveStepLine(job), tone: "accent", note: "The computer restarts for a moment. Your files and chats stay. You can close this window.", row: { state: "starting", label: "Growing disk" } };
+        return { title: `Growing ${disk} to ${job.diskGb} GB`, stepLine: liveStepLine(job), tone: "accent", note: "The computer restarts, usually for a few minutes. Your files stay, and chats that were working continue by themselves. You can close this window.", row: { state: "starting", label: "Growing disk" } };
       case "online":
         return {
           title: `${disk} grew to ${job.diskGb} GB`,

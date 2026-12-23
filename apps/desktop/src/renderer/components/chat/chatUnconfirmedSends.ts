@@ -119,6 +119,11 @@ export function markSendDelivered(send: UnconfirmedSend, now = Date.now()): void
   pruneDelivered(now);
 }
 
+/** The chat gave the message back before the agent had it (Stop): its words belong in the composer again. */
+export function forgetDeliveredSend(clientSendId: string): void {
+  delivered.delete(clientSendId);
+}
+
 /** Whether a pane has seen this send in its chat (within the keep window). */
 export function isSendDelivered(clientSendId: string | null | undefined, now = Date.now()): boolean {
   if (!clientSendId) return false;
@@ -133,9 +138,28 @@ export function deliveredSendsFor(sessionId: string, now = Date.now()): Delivere
 }
 
 /**
+ * What a steer's rows say together. `failed`: it ended up going nowhere, so
+ * its rows stay in the chat and are not a message that arrived. `named`: its
+ * first row carries its send's id, so its later rows are that send too.
+ */
+function steersIn(envelopeLists: readonly (readonly AgentChatEventEnvelope[])[]): { failed: ReadonlySet<string>; named: ReadonlySet<string> } {
+  const failed = new Set<string>();
+  const named = new Set<string>();
+  for (const list of envelopeLists) {
+    for (const { event } of list) {
+      if (event.type !== "user_message" || !event.steerId) continue;
+      if (event.deliveryState === "failed") failed.add(event.steerId);
+      if (event.clientSendId) named.add(event.steerId);
+    }
+  }
+  return { failed, named };
+}
+
+/**
  * Counts matching user messages across one or more envelope lists, deduped by
  * canonical event identity so overlapping local caches and fetched host tails
- * never double-count or lose an earlier baseline copy.
+ * never double-count or lose an earlier baseline copy. A steer counts once,
+ * however many rows it wrote (queued, then delivered).
  */
 export function countSentMessagesInEnvelopes(
   envelopeLists: readonly (readonly AgentChatEventEnvelope[])[],
@@ -147,19 +171,21 @@ export function countSentMessagesInEnvelopes(
   if (texts.length === 0 && !reviewSignature) return 0;
   const since = Date.parse(sentAt) - 5 * 60_000;
   const withoutClientSendId = options?.withoutClientSendId === true;
+  const steers = steersIn(envelopeLists);
   const seen = new Set<string>();
   let count = 0;
   for (const list of envelopeLists) {
     for (const entry of list) {
       const { event, timestamp } = entry;
       if (event.type !== "user_message") continue;
-      if (withoutClientSendId && event.clientSendId) continue;
+      if (withoutClientSendId && (event.clientSendId || (event.steerId && steers.named.has(event.steerId)))) continue;
       if (Date.parse(timestamp) < since) continue;
+      if (event.steerId && steers.failed.has(event.steerId)) continue;
       const matches = reviewSignature
         ? sentThreadReviewSignature(event.text) === reviewSignature
         : texts.some((text) => text === event.text.trim() || text === event.displayText?.trim());
       if (!matches) continue;
-      const key = agentChatEventIdentityKey(entry);
+      const key = event.steerId ? `steer\0${event.steerId}` : agentChatEventIdentityKey(entry);
       if (seen.has(key)) continue;
       seen.add(key);
       count += 1;
@@ -186,8 +212,10 @@ export function sendArrivedInEnvelopes(
   if (isSendDelivered(send.clientSendId)) return true;
   if (send.clientSendId) {
     const id = send.clientSendId;
+    const { failed } = steersIn(envelopeLists);
     for (const list of envelopeLists) {
-      if (list.some(({ event }) => event.type === "user_message" && event.clientSendId === id)) return true;
+      if (list.some(({ event }) => event.type === "user_message" && event.clientSendId === id
+        && !(event.steerId && failed.has(event.steerId)))) return true;
     }
   }
   return countSentMessagesInEnvelopes(envelopeLists, send.texts, send.submittedAt, {

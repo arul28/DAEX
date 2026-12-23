@@ -459,7 +459,7 @@ import {
   shouldFlushBufferedAssistantTextForEvent,
   type BufferedAssistantText,
 } from "./chatTextBatching";
-import { createChatSendTiming, type ChatSendTimingQuery } from "./chatSendTiming";
+import { createChatSendTiming, steerTiming, type ChatSendTimingQuery, type SteerOutcome } from "./chatSendTiming";
 import {
   noteChatTextDelta,
   recordChatTextFlush,
@@ -7608,6 +7608,8 @@ type ManagedChatSession = {
    * as dropped rather than sent. Consumed by `dispatchSteer`.
    */
   cancelledInFlightSteerIds?: Set<string>;
+  /** How often a Stop someone asked for cleared this chat's queue. A message still on its way in then is on no queue: its steer reads this (`refuseAfterStop`). */
+  queueClears?: number;
   /**
    * Set while a Compact first turn runs (`holding`). The messages queued
    * behind it were sent by the user to go out after it, so a failure keeps
@@ -30706,7 +30708,8 @@ export function createAgentChatService(args: {
     persisted: PersistedChatState | null,
   ): void => {
     const provider = managed.session.provider;
-    if (provider !== "cursor" && provider !== "opencode" && provider !== "pi") return;
+    // Claude shows no `accepted` row: its long transcripts are not read for one.
+    if (provider === "codex" || provider === "claude") return;
     // A brain that owns the chat may be mid-steer on a live row: a live
     // sibling, or one under another ADE_HOME (whose pid we cannot probe, so
     // it may still be awaiting `Run.steer()`). Only this brain's own, a dead
@@ -33995,19 +33998,27 @@ export function createAgentChatService(args: {
     }
     // The send running for this chat (if it carries a client id) has now
     // written its message, so a retry of it must not write it again.
-    if (event.type === "user_message") clientSends.noteMessageWritten(managed.session.id);
+    // Muse gives every turn's message the turn's id as its steer id: that row is no steer.
+    const rowSteerId = event.type === "user_message" && event.steerId !== event.turnId ? event.steerId : undefined;
+    if (event.type === "user_message") clientSends.noteMessageWritten(managed.session.id, rowSteerId);
     // The person's message carries that send's id, so a client finds it by id
     // (a queued message from the web or phone, or a send whose answer was lost
-    // on a slow link). A message ADE wrote does not, and neither does a steer
-    // row: a send's own continuation can deliver another client's queued
-    // steer, and that row must not read as this send's message.
-    if (event.type === "user_message" && !event.clientSendId && !event.steerId && !event.metadata?.hostContinuation) {
-      const clientSendId = clientSends.claimSendId(managed.session.id);
-      if (clientSendId) {
+    // on a slow link). A message ADE wrote does not. A steer's row carries it
+    // only for the send that made that steer: a send's own continuation can
+    // deliver another client's queued steer, and that row must not read as
+    // this send's message.
+    if (event.type === "user_message" && !event.clientSendId && !event.metadata?.hostContinuation) {
+      const send = rowSteerId
+        ? clientSends.claimSteerSend(managed.session.id, rowSteerId)
+        : clientSends.claimSend(managed.session.id);
+      if (send) {
         // A send held on the way says when the person sent it; the same message only.
-        const sentAt = event.sentAt ?? clientSends.sentAtOf(managed.session.id);
-        event = { ...event, clientSendId, ...(sentAt ? { sentAt } : {}) };
+        const sentAt = event.sentAt ?? send.sentAt;
+        event = { ...event, clientSendId: send.clientSendId, ...(sentAt ? { sentAt } : {}) };
       }
+    }
+    if (event.type === "user_message" && event.steerId && steerReachedModel(event.deliveryState)) {
+      clientSends.noteSteerDelivered(managed.session.id, event.steerId);
     }
     // A reaction and a file rewind name the message by id; a Codex send writes
     // the person's message before its turn has one, and Droid, OpenCode and
@@ -78664,12 +78675,13 @@ export function createAgentChatService(args: {
    */
   const drainQueueHeadIfIdle = async (
     managed: ManagedChatSession,
-    runtime: CursorRuntime,
+    runtime: CursorRuntime | DroidRuntime,
     restoreRow: (row: QueuedSteer) => void,
     logKey: string,
   ): Promise<string | null> => {
     if (managed.closed || managed.runtime !== runtime) return null;
-    if (runtime.busy || runtime.activeTurnId || runtime.dispatchingSteerIds.size) return null;
+    if (runtime.busy || runtime.activeTurnId) return null;
+    if (runtime.kind === "cursor" && runtime.dispatchingSteerIds.size) return null;
     // `deliverNextQueuedSteer` shifts the head, so the row has to be read first.
     const head = runtime.pendingSteers[0];
     if (!head) return null;
@@ -84244,6 +84256,8 @@ export function createAgentChatService(args: {
     onDispatchFailed?: () => void;
     /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
     scoutWakeGated?: boolean;
+    /** `queueClearsOf` when the message came in: a Stop since then takes it back. A person's own send always has one. */
+    queueClearsAtStart?: number;
     /** Internal override used by brief handoffs so auto-titling reads the brief/note instead of boilerplate display text. */
     autoTitleSeedOverride?: string | null;
   };
@@ -84370,6 +84384,7 @@ export function createAgentChatService(args: {
       pendingTurnStart?: PendingTurnStartHandle;
       onDispatchFailed?: () => void;
       scoutWakeGated?: boolean;
+      queueClearsAtStart?: number;
       autoTitleSeedOverride?: string | null;
     },
   ): Promise<void>;
@@ -84388,6 +84403,8 @@ export function createAgentChatService(args: {
     // without it a release can tear down the runtime this send is about to use.
     const sending = managedSessions.get(args.sessionId);
     if (sending) sending.lastActivityTimestamp = Date.now();
+    const queueClearsAtStart = options?.queueClearsAtStart
+      ?? (args.sentByUser === true ? queueClearsOf(args.sessionId) : undefined);
     const { clientSubmittedAtMs, ...argsWithoutTiming } = args;
     args = argsWithoutTiming;
     const timedManaged = managedSessions.get(args.sessionId);
@@ -84404,9 +84421,9 @@ export function createAgentChatService(args: {
     return clientSends.run(
       args.sessionId,
       clientSendId,
-      () => sendMessageOnce(sendArgs, options),
+      () => sendMessageOnce(sendArgs, { ...options, queueClearsAtStart }),
       () => undefined,
-      { sentAt },
+      { sentAt, taken: (result) => !isDroppedSteer(result), namesSteer: true, guestId: guestIdOf(sendArgs.metadata) },
     );
   }
 
@@ -84887,6 +84904,12 @@ export function createAgentChatService(args: {
       }
     };
     assertExpectedTurn(managed, args.expectedTurnId);
+    // As a steer (`refuseAfterStop`): a Stop while this message was on its way in would else be followed by its turn.
+    const assertNotStopped = (): void => {
+      if (options?.queueClearsAtStart === undefined) return;
+      if (queueClearsOf(args.sessionId) !== options.queueClearsAtStart) throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
+    };
+    assertNotStopped();
     if (options?.routeActiveToSteer && routableText && canRouteActiveSendToSteer(managed)) {
       if (isManualCompactCommand(args.text)) {
         throw turnInFlightError("A turn is already active. Use steer or interrupt.");
@@ -84963,6 +84986,7 @@ export function createAgentChatService(args: {
     if (args.metadata?.hostContinuation?.reason === "cto_child_report") {
       assertCtoChildReportFreshTurnAllowed(managed.session.id);
     }
+    assertNotStopped();
     const prepared = options?.preparedMessage
       ?? prepareSendMessage({
         ...args,
@@ -85238,13 +85262,72 @@ export function createAgentChatService(args: {
     return Date.now();
   };
 
+  const queueClearsOf = (sessionId: string): number => managedSessions.get(sessionId)?.queueClears ?? 0;
+  const STOPPED_BEFORE_MESSAGE = "The chat was stopped before it got this message.";
+  const stoppedBeforeMessage = (error: unknown): boolean => error instanceof AdeExpectedError && error.message === STOPPED_BEFORE_MESSAGE;
+  /** A shared lane's guest, as the host verified them; null for the owner's own devices. */
+  const guestIdOf = (metadata: AgentChatSendArgs["metadata"]): string | null => {
+    const author = parseMessageAuthor(metadata?.author);
+    return author?.kind === "guest" ? author.userId : null;
+  };
+
+  type SteerCallOptions = {
+    allowPendingInput?: boolean;
+    releasingHeldSteer?: boolean;
+    onAcceptedDispatch?: () => void;
+    /** `queueClearsOf` when the message came in, for a caller that waited first. */
+    queueClearsAtStart?: number;
+  };
+
   const steerWithOptions = async (
     steerArgs: AgentChatSteerArgs,
-    options?: {
-      allowPendingInput?: boolean;
-      releasingHeldSteer?: boolean;
-      onAcceptedDispatch?: () => void;
-    },
+    options?: SteerCallOptions,
+  ): Promise<AgentChatSteerResult> => {
+    // As a send (`sendMessage`): a repeat of a steer the chat already took
+    // answers with the first one's result, and the steer's first row names it.
+    const { clientSendId, clientSubmittedAtMs, ...unstamped } = steerArgs;
+    const { sessionId } = steerArgs;
+    if (!normalizeClientSendId(clientSendId)) return await steerOnce(unstamped, options);
+    const receivedAt = Date.now();
+    const timing = (outcome: SteerOutcome, writtenAt: number | null): void => logger.info("agent_chat.steer_timing", steerTiming({
+      sessionId,
+      provider: managedSessions.get(sessionId)?.session.provider,
+      dispatchMode: steerArgs.dispatchMode,
+      outcome,
+      clientSubmittedAtMs,
+      receivedAt,
+      writtenAt,
+    }));
+    const taken = await clientSends.run<AgentChatSteerResult | undefined>(
+      sessionId,
+      clientSendId,
+      async () => {
+        try {
+          const result = await steerOnce(unstamped, options);
+          const writtenAt = clientSends.messageWrittenAt(sessionId);
+          timing(isDroppedSteer(result) ? "queue_full" : result.queued ? "queued" : "sent", writtenAt);
+          return writtenAt == null ? { ...result, recorded: false } : result;
+        } catch (error) {
+          timing("failed", clientSends.messageWrittenAt(sessionId));
+          throw error;
+        }
+      },
+      () => undefined,
+      {
+        sentAt: heldSendSentAt(clientSubmittedAtMs, receivedAt),
+        taken: (result) => !isDroppedSteer(result),
+        namesSteer: true,
+        guestId: guestIdOf(steerArgs.metadata),
+      },
+    );
+    // No result of its own: the message is in the chat from a call that threw
+    // after it wrote it, or from an ordinary send with the same id.
+    return taken ?? { steerId: randomUUID(), queued: false };
+  };
+
+  const steerOnce = async (
+    steerArgs: AgentChatSteerArgs,
+    options?: SteerCallOptions,
   ): Promise<AgentChatSteerResult> => {
     // A steer feeds a turn too: refused before the thread comments are taken.
     const refusedTurn = turnStartRefusal?.() ?? null;
@@ -85726,11 +85809,7 @@ export function createAgentChatService(args: {
 
   const steerWithOptionsWithoutReview = async (
     steerArgs: AgentChatSteerArgs,
-    options?: {
-      allowPendingInput?: boolean;
-      releasingHeldSteer?: boolean;
-      onAcceptedDispatch?: () => void;
-    },
+    options?: SteerCallOptions,
   ): Promise<AgentChatSteerResult> => {
     // Single owner of steer-side @-mention expansion: every steer entry point
     // (public steer(), steerUserMessage, messageSession, and the daemon action
@@ -85738,6 +85817,17 @@ export function createAgentChatService(args: {
     // of them shipping raw chips. Idempotent via the expansion marker.
     // A steer can be queued without starting a turn, so it is refused here as
     // well as in `prepareSendMessage`.
+    const queueClearsAtStart = options?.queueClearsAtStart ?? queueClearsOf(steerArgs.sessionId);
+    // A Stop cleared the queue since this message came in. It is on no queue to clear, and it would start the
+    // chat again, so it goes back to whoever sent it. `row`: the message the running turn refused meanwhile.
+    const stoppedSince = (): boolean => queueClearsOf(steerArgs.sessionId) !== queueClearsAtStart;
+    // `ended`: the agent's process went away under the message, so nothing is left to give it to.
+    const refuseAfterStop = (row?: SteerUserRowFields | null, ended = false): void => {
+      if (!ended && (!stoppedSince() || (!row && steerArgs.sentByUser !== true))) return;
+      const chat = managedSessions.get(steerArgs.sessionId);
+      if (row && chat) failAcceptedSteerRow(chat, row, undefined);
+      throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
+    };
     assertChatRuntimeOwnedHere(steerArgs.sessionId, "steer");
     assertChatNotMovedAway(steerArgs.sessionId, "steer");
     assertNoRerunInFlight(managedSessions.get(steerArgs.sessionId));
@@ -85766,6 +85856,7 @@ export function createAgentChatService(args: {
     }
     const trimmed = text.trim();
     const steerId = randomUUID();
+    clientSends.noteSteer(sessionId, steerId);
     // Allow attachment-only steers: prepareSendMessage substitutes the same
     // fallback prompt used by normal attachment-only sends.
     if (!trimmed.length && attachments.length === 0 && contextAttachments.length === 0) {
@@ -85779,6 +85870,7 @@ export function createAgentChatService(args: {
     assertContinuityDispatchAllowed(managed);
     // After the last await above: the turn the caller named is still the one.
     assertExpectedTurn(managed, expandedArgs.expectedTurnId);
+    refuseAfterStop();
     // A steer into an idle chat starts a turn.
     refreshIntegrationsBeforeTurn(managed);
     // The CTO thread has a steer queue cap of zero. Everything reaching it —
@@ -85927,6 +86019,8 @@ export function createAgentChatService(args: {
           delivery,
         };
         const turnId = runtime.activeTurnId ?? undefined;
+        const releaseCancel = holdSteerCancel(steerId);
+        let takenBack = false;
         emitSteerUserRow(managed, row, delivery === "steer" ? "accepted" : "queued", turnId);
         persistChatState(managed);
         try {
@@ -85961,9 +86055,19 @@ export function createAgentChatService(args: {
             ...(files.length ? { files } : {}),
           });
           row.inboxId = admitted.id;
+          // A Stop while OpenCode took it in found no row to cancel. One it can't cancel any more is delivered.
+          takenBack = stoppedSince() && await runtime.handle.client.session.inbox
+            .cancel({ sessionID: runtime.handle.sessionId, inboxID: admitted.id }).then(() => true, () => false);
         } catch (error) {
           failAcceptedSteerRow(managed, row, turnId);
           throw error;
+        } finally {
+          // The row is on `pendingSteers` below before a waiting cancel goes on.
+          releaseCancel();
+        }
+        if (takenBack) {
+          runtime.inboxOutcomes.delete(row.inboxId);
+          refuseAfterStop(row);
         }
         if (midTask.wrapped) grantCtoMidTaskReply(managed);
         preparedSteer.onDispatched?.();
@@ -86064,9 +86168,10 @@ export function createAgentChatService(args: {
         });
         if (!preparedSteer) return { steerId, queued: false };
         const { promptText, images } = await buildPiWorkerPrompt(
-          preparedSteer.submittedText,
+          [buildChatContextAttachmentPrompt(preparedSteer.contextAttachments), preparedSteer.submittedText].filter(Boolean).join("\n\n"),
           preparedSteer.resolvedAttachments,
         );
+        refuseAfterStop();
         // Pi's row carries the visible text in `text`, under any review comments.
         const piSteer = {
           steerId,
@@ -86213,10 +86318,7 @@ export function createAgentChatService(args: {
           // fresh pooled worker that nothing will ever release, because the
           // managed session is already out of the registry. On Windows that
           // leaked db handle also blocks the runtime directory cleanup.
-          if (managed.closed) {
-            if (refusedRow) failAcceptedSteerRow(managed, refusedRow, undefined);
-            return { steerId, queued: false };
-          }
+          refuseAfterStop(refusedRow, managed.closed);
           if (managed.runtime !== rt) {
             const current = managed.runtime;
             // A recycle re-sends carried steers on the rotated agent, so a BUSY
@@ -86478,6 +86580,7 @@ export function createAgentChatService(args: {
         ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
       };
       const deliveryMode = dispatchMode ?? "queue";
+      const releaseCancel = holdSteerCancel(steerId);
       if (deliveryMode === "inline") emitSteerUserRow(managed, row, "accepted", runtime.activeTurnId ?? undefined);
       else emitSteerUserRow(managed, row, "queued", runtime.activeTurnId ?? undefined);
       persistChatState(managed);
@@ -86486,6 +86589,7 @@ export function createAgentChatService(args: {
         const contextPrompt = buildChatContextAttachmentPrompt(preparedSteer.contextAttachments);
         const promptText = [contextPrompt, preparedSteer.submittedText, notes.join("\n")].filter(Boolean).join("\n\n");
         assertUsageLimitReleased(managed, options?.releasingHeldSteer);
+        refuseAfterStop();
         const sent = await runtime.sdk.send(sessionId, promptText, sdkAttachments, deliveryMode === "inline" ? "immediate" : "enqueue");
         // A queued message waits on Copilot's queue; its id finds it there.
         const sentMessageId = (sent as { result?: unknown } | null)?.result;
@@ -86499,8 +86603,11 @@ export function createAgentChatService(args: {
         persistChatState(managed);
         return { steerId, queued: deliveryMode === "queue" };
       } catch (error) {
-        if (deliveryMode === "inline") failAcceptedSteerRow(managed, row, runtime.activeTurnId ?? undefined);
+        // Also one that waits: Copilot never got it, so a row that says "Queued" would wait for good.
+        failAcceptedSteerRow(managed, row, runtime.activeTurnId ?? undefined);
         throw error;
+      } finally {
+        releaseCancel();
       }
     }
 
@@ -86530,7 +86637,7 @@ export function createAgentChatService(args: {
           sessionId,
           text: trimmed,
           displayText: displayText ?? trimmed,
-          attachments: [],
+          attachments,
           contextAttachments,
           metadata,
           allowPendingInput: options?.allowPendingInput,
@@ -86541,14 +86648,17 @@ export function createAgentChatService(args: {
         }
         // Send during turn: Droid's daemon folds a message added while it
         // streams into the running loop (`addUserMessage`, droid-sdk 0.11).
-        // Text only, like the queue below. A refusal or a turn that just ended
-        // stages the message for after the turn instead.
-        if (dispatchMode === "inline") {
+        // Text only: one with files or chips waits for the turn's end, as does
+        // one Droid refused or one whose turn just ended.
+        const inlineRefusal = cursorInlineSteerRefusalFor(preparedSteer);
+        const carriesFiles = inlineRefusal.kind === "attachments";
+        let refusedRow: SteerUserRowFields | null = null;
+        if (dispatchMode === "inline" && !carriesFiles) {
           const droidSteer = {
             steerId,
             ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
             attachments: [],
-            contextAttachments: preparedSteer.contextAttachments,
+            contextAttachments: [],
             ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
           };
           emitSteerUserRow(managed, droidSteer, "accepted", rt.activeTurnId ?? undefined);
@@ -86568,11 +86678,14 @@ export function createAgentChatService(args: {
             persistChatState(managed);
             return { steerId, queued: false };
           }
+          refuseAfterStop(droidSteer, managed.closed || managed.runtime !== rt);
           // The row moves on to "queued" below, under the same steer id.
           takeAcceptedSteerRow(managed, steerId);
+          refusedRow = droidSteer;
         }
         if (pendingSteerCount(managed, rt) >= MAX_PENDING_STEERS) {
           logger.warn("agent_chat.steer_queue_full", { sessionId, queueSize: rt.pendingSteers.length });
+          if (refusedRow) failAcceptedSteerRow(managed, refusedRow, rt.activeTurnId ?? undefined);
           emitChatEvent(managed, {
             type: "system_notice",
             noticeKind: "info",
@@ -86581,14 +86694,15 @@ export function createAgentChatService(args: {
           });
           return { steerId, queued: false, reason: "queue_full" };
         }
+        if (dispatchMode === "inline" && carriesFiles) emitInlineSteerFallbackNotice(managed, rt, inlineRefusal);
         rt.pendingSteers.push({
           steerId,
           uuid: randomUUID(),
           text: preparedSteer.submittedText,
           ...(preparedSteer.visibleText !== preparedSteer.submittedText ? { displayText: preparedSteer.visibleText } : {}),
-          attachments: [],
+          attachments: preparedSteer.attachments,
           contextAttachments: preparedSteer.contextAttachments,
-          resolvedAttachments: [],
+          resolvedAttachments: preparedSteer.resolvedAttachments,
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
           ...(reasoningEffort != null ? { reasoningEffort } : {}),
           ...(executionMode ? { executionMode } : {}),
@@ -86597,6 +86711,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "user_message",
           ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
+          ...(preparedSteer.attachments.length ? { attachments: preparedSteer.attachments } : {}),
           ...(preparedSteer.contextAttachments.length ? { contextAttachments: preparedSteer.contextAttachments } : {}),
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
           steerId,
@@ -86611,13 +86726,23 @@ export function createAgentChatService(args: {
           turnId: rt.activeTurnId ?? undefined,
         });
         persistChatState(managed);
+        // The turn that refused it may have ended, and drained the queue,
+        // before the refusal came: then nothing else starts this message.
+        if (refusedRow) {
+          void drainQueueHeadIfIdle(
+            managed,
+            rt,
+            (row) => emitSteerUserRow(managed, row, "queued", undefined),
+            "agent_chat.droid_idle_queue_drain_failed",
+          );
+        }
         return { steerId, queued: true };
       }
       const preparedSteer = prepareSendMessage({
         sessionId,
         text: trimmed,
         displayText: displayText ?? trimmed,
-        attachments: [],
+        attachments,
         contextAttachments,
         metadata,
         allowPendingInput: options?.allowPendingInput,
@@ -86657,6 +86782,7 @@ export function createAgentChatService(args: {
         runtime = await ensureCodexSessionRuntime(managed, { turnImminent: true });
         await runtime.collaborationModesReady?.catch(() => {});
         await runtime.acceptedSteersHydrationReady;
+        refuseAfterStop();
       } catch (error) {
         settleAfterDeadDrop();
         throw error;
@@ -86817,6 +86943,7 @@ export function createAgentChatService(args: {
         supportsAudioInput: codexServerSupportsLocalAudio(runtime.serverVersion)
           && codexModelSupportsAudioInput(managed.session),
       }));
+      refuseAfterStop();
 
       let deliveredTurnId = runtime.activeTurnId;
       // "Send after turn" (and a send with no mode, which stages) goes on
@@ -86826,15 +86953,10 @@ export function createAgentChatService(args: {
       const stagesForNextTurn = dispatchMode !== "inline" && codexServerSupportsThreadQueue(runtime.serverVersion);
       if (codexTurnRejectsSteer(runtime) || stagesForNextTurn) {
         if (!codexServerSupportsThreadQueue(runtime.serverVersion)) {
-          emitChatEvent(managed, {
-            type: "system_notice",
-            noticeKind: "info",
-            message: isCodexCompactionActive(runtime)
-              ? "Codex is compacting context. Wait until it finishes — this server cannot queue a follow-up."
-              : "Codex is in a review turn. Wait until it finishes — this server cannot queue a follow-up.",
-            turnId: deliveredTurnId,
-          });
-          return { steerId, queued: false };
+          // Refused, not answered: its sender keeps the words, and a staged row goes back on its queue.
+          throw new AdeExpectedError(isCodexCompactionActive(runtime)
+            ? "Codex is compacting this chat and can't take a message yet. Send it again when that is done."
+            : "Codex is in a review and can't take a message yet. Send it again when that is done.", "user");
         }
         const nowMs = Date.now();
         if (shouldCoalesceCodexCheckIn({
@@ -87019,7 +87141,6 @@ export function createAgentChatService(args: {
         emitInlineSteerFallbackNotice(managed, acpRuntime);
       }
       if (inline === "refused") {
-        emitInlineSteerFallbackNotice(managed, acpRuntime);
         acpRefusedSteerRow = {
           steerId,
           text: preparedSteer.submittedText,
@@ -87028,6 +87149,8 @@ export function createAgentChatService(args: {
           contextAttachments: preparedSteer.contextAttachments,
           ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
         };
+        refuseAfterStop(acpRefusedSteerRow);
+        emitInlineSteerFallbackNotice(managed, acpRuntime);
         if (!(managed.runtime?.kind === "acp" && managed.runtime.busy)) {
           await sendRefusedSteerAsOwnTurn(managed, preparedSteer, acpRefusedSteerRow, options?.onAcceptedDispatch);
           return { steerId, queued: false };
@@ -87144,6 +87267,7 @@ export function createAgentChatService(args: {
     // funnel), not here: this wrapper only owns the turn-marker bookkeeping.
     // Read once the shown turn's start settles (`steerWithOptions` waits for
     // it too), so `waitsForProviderDispatch` sees the turn that will take it.
+    const queueClearsAtStart = queueClearsOf(args.sessionId);
     if (hasTurnStartInFlight(args.sessionId)) await waitForTurnStartInFlight(args.sessionId);
     const managed = ensureManagedSession(args.sessionId);
     const routableMessage = args.text.trim().length > 0
@@ -87177,6 +87301,7 @@ export function createAgentChatService(args: {
     const result = await steerWithOptions(args, {
       onAcceptedDispatch: clearAcceptedUserMarkers,
       releasingHeldSteer,
+      queueClearsAtStart,
     });
     if (
       routableMessage
@@ -87238,6 +87363,8 @@ export function createAgentChatService(args: {
     // time out with the run still live) and the user's other queued messages
     // would then be wiped by exactly the stop this call issued.
     const armedHere = Boolean(queueOwner && !queueOwner.preserveQueuedSteersOnInterrupt);
+    // The stop below is DAEX's own and counts as none. One that someone asks for from here on ends the redirect too.
+    const queueClearsAtStart = queueClearsOf(args.sessionId);
     if (armedHere && queueOwner) queueOwner.preserveQueuedSteersOnInterrupt = true;
     try {
       await interrupt({ sessionId: args.sessionId, mode: preserveQueuedSteers ? "stop_only" : "stop_and_clear" });
@@ -87273,6 +87400,7 @@ export function createAgentChatService(args: {
       args.mentionsAlreadyExpanded ? markChatMentionsExpanded(sendArgs) : sendArgs,
         {
           awaitDispatch: Boolean(args.onRedirectAccepted),
+          queueClearsAtStart,
           ...(args.onRedirectAccepted ? { onBackendDispatched: args.onRedirectAccepted } : {}),
           ...(args.pastedPromptAlreadyMaterialized ? { pastedPromptAlreadyMaterialized: true } : {}),
         },
@@ -87326,7 +87454,9 @@ export function createAgentChatService(args: {
         },
       });
     } catch (error) {
-      requeueChildResults();
+      // As any queued message after a Stop: cancelled.
+      if (stoppedBeforeMessage(error)) settleCancelledQueuedSteers(managed, childResults, "interrupted", null);
+      else requeueChildResults();
       throw error;
     }
     if (!accepted) {
@@ -87860,9 +87990,27 @@ export function createAgentChatService(args: {
     if (removed) review?.restore();
   };
 
+  /**
+   * Queued messages whose row shows while the provider has not answered yet
+   * whether it holds them (OpenCode, Copilot), by steer id. A cancel waits for
+   * that answer: before it there is nothing to take back, and the message
+   * would run after a "cancelled".
+   */
+  const steersBeingQueued = new Map<string, Promise<void>>();
+  /** From here a cancel of this steer waits, until the returned function runs. */
+  const holdSteerCancel = (steerId: string): (() => void) => {
+    let settle = (): void => {};
+    steersBeingQueued.set(steerId, new Promise<void>((resolve) => { settle = resolve; }));
+    return () => {
+      steersBeingQueued.delete(steerId);
+      settle();
+    };
+  };
+
   /** Cancels a queued steer; resolves true when a queue really held it. */
   const cancelSteerWithoutReview = async ({ sessionId, steerId, requireQueued = false }: AgentChatCancelSteerArgs): Promise<boolean> => {
     const managed = ensureManagedSession(sessionId);
+    await steersBeingQueued.get(steerId);
     let removed = false;
     const runtime = managed.runtime;
     // The row taken off a local queue, so a carried steer whose old inline
@@ -87951,7 +88099,10 @@ export function createAgentChatService(args: {
             `OpenCode would not drop the queued message: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-        [removedSteer] = runtime.pendingSteers.splice(idx, 1);
+        // The inbox can take rows off this list while the cancel is out.
+        const rowIndex = runtime.pendingSteers.indexOf(row);
+        if (rowIndex !== -1) runtime.pendingSteers.splice(rowIndex, 1);
+        removedSteer = row;
         removed = true;
       }
     } else {
@@ -88777,6 +88928,10 @@ export function createAgentChatService(args: {
           ...(row.interactionMode ? { interactionMode: row.interactionMode } : {}),
           mentionsAlreadyExpanded: true,
           pastedPromptAlreadyMaterialized: true,
+        }).catch((error: unknown) => {
+          // On no queue any more: the chat keeps its words, marked as not sent.
+          failAcceptedSteerRow(managed, row, undefined);
+          throw error;
         });
         return { dispatchedAt: Date.now() };
       }
@@ -88906,8 +89061,9 @@ export function createAgentChatService(args: {
           pastedPromptAlreadyMaterialized: true,
         });
       } catch (error) {
-        // Put the row back so the user's message is never silently lost.
-        if (!cursorQueue.some((entry) => entry.steerId === steerId)) {
+        // Put the row back so the user's message is never silently lost. After a Stop nothing may run it later.
+        if (stoppedBeforeMessage(error)) failAcceptedSteerRow(managed, promoted, undefined);
+        else if (!cursorQueue.some((entry) => entry.steerId === steerId)) {
           cursorQueue.splice(Math.min(cursorIdx, cursorQueue.length), 0, promoted);
           reopenSteerSettlement(managed, steerId);
           restoreAcceptedSteerRow(managed, steerId, acceptedRow);
@@ -89172,8 +89328,9 @@ export function createAgentChatService(args: {
           pastedPromptAlreadyMaterialized: true,
         });
       } catch (error) {
-        // Put the row back so the user's message is never silently lost.
-        if (!acpQueue.some((entry) => entry.steerId === steerId)) {
+        // Put the row back so the user's message is never silently lost. After a Stop nothing may run it later.
+        if (stoppedBeforeMessage(error)) failAcceptedSteerRow(managed, promoted, undefined);
+        else if (!acpQueue.some((entry) => entry.steerId === steerId)) {
           acpQueue.splice(Math.min(acpIdx, acpQueue.length), 0, promoted);
           reopenSteerSettlement(managed, steerId);
           restoreAcceptedSteerRow(managed, steerId, acceptedRow);
@@ -89219,6 +89376,9 @@ export function createAgentChatService(args: {
         ...(queued.row.metadata ? { metadata: queued.row.metadata } : {}),
         mentionsAlreadyExpanded: true,
         pastedPromptAlreadyMaterialized: true,
+      }).catch((error: unknown) => {
+        failAcceptedSteerRow(managed, queued.row, undefined);
+        throw error;
       });
       return { dispatchedAt: Date.now() };
     }
@@ -89624,9 +89784,18 @@ export function createAgentChatService(args: {
     const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
     assertChatRuntimeOwnedHere(args.sessionId, "interrupt");
     visited.add(args.sessionId);
+    const stopped = managedSessions.get(args.sessionId);
+    // The messages on their way in now are the ones this Stop takes back. DAEX's own stops (turn recovery, a
+    // redirect) take none.
+    const takeBackIncoming = (): void => {
+      if (stopped && internalOptions.cancelAutoResume && !internalOptions.keepProviderQueue && stopModeClearsQueue(mode)) {
+        stopped.queueClears = (stopped.queueClears ?? 0) + 1;
+      }
+    };
+    // Before the first await, so a message sent after the Stop is not one of them.
+    if (args.expectedTurnId === undefined) takeBackIncoming();
     // Stop also cancels a keychain retry that is waiting to run.
-    const waitingOnKeychain = managedSessions.get(args.sessionId);
-    if (waitingOnKeychain) settlePendingClaudeKeychainRetry(waitingOnKeychain);
+    if (stopped) settlePendingClaudeKeychainRetry(stopped);
     // Never throws; the sweep is a local scheduler write.
     if (internalOptions.cancelAutoResume) {
       await autoResume.cancelForSession(args.sessionId, "stopped");
@@ -89637,6 +89806,7 @@ export function createAgentChatService(args: {
     if (args.expectedTurnId !== undefined) {
       const named = managedSessions.get(args.sessionId);
       if (named) assertExpectedTurn(named, args.expectedTurnId);
+      takeBackIncoming();
     }
     const result = await interruptProviderTurn(
       { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
@@ -98996,6 +99166,8 @@ export function createAgentChatService(args: {
   const MODEL_CATALOG_REFRESH_TTL_MS = 30 * 60_000;
   const MODEL_CATALOG_LOCAL_REFRESH_TTL_MS = 30_000;
   let modelCatalogCache: AgentChatModelCatalog | null = null;
+  /** A build since DAEX started here asked an agent for its models. Until then the list has only its saved and built-in ones. */
+  let modelCatalogAskedAgents = false;
   /**
    * The latest completed model read per provider, across catalog builds that
    * run side by side. A build that took long (a Refresh waiting on a
@@ -100194,6 +100366,7 @@ export function createAgentChatService(args: {
       ? (mode !== "cached" ? [refreshProvider] : [])
       : (activateAllDynamic ? MODEL_CATALOG_REFRESH_PROVIDERS.filter(shouldRefreshProvider) : []);
     if (providersToMark.length > 0) {
+      modelCatalogAskedAgents = true;
       const refreshedAt = Date.now();
       for (const provider of providersToMark) {
         if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, catalogArgs?.cursorSource)) {
@@ -109328,6 +109501,11 @@ ${schedule.prompt}`
   ): Promise<ChatMentionSuggestResult> => chatMentionService.listChatMentionSuggestions(args);
   /** The menu's rows an ADE Cloud computer saves before it rests (`cloudMentionSnapshot.ts`). */
   const listMentionSnapshotRows = (): Promise<{ rows: ChatMentionSuggestion[]; complete: boolean }> => chatMentionService.listMentionSnapshotRows();
+  /** The models that menu offers, from the list this computer last built: no agent is asked again just before it rests. */
+  const listMentionSnapshotModels = async (): Promise<{ groups: AgentChatModelCatalog["groups"]; mayLackSome: boolean }> => {
+    const { groups } = await getModelCatalog({ mode: "cached" });
+    return { groups, mayLackSome: !modelCatalogAskedAgents };
+  };
 
   /**
    * Expand `@chat:` / `@lane:` / `@term:` chips into `<ade-mention>` pointer
@@ -110155,6 +110333,7 @@ ${schedule.prompt}`
     deleteThreadComment,
     listMentionSuggestions,
     listMentionSnapshotRows,
+    listMentionSnapshotModels,
     messageSession: (messageArgs: AgentChatMessageSessionArgs, options?: Pick<MessageSessionHostOptions, "trustedSpawnCompletion" | "wakeChain">) => {
       noteCliChildSelfReport(messageArgs);
       // A tracked agent CLI takes the text in its terminal (`agentCliSessionActions.ts`).
