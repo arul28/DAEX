@@ -50,18 +50,19 @@ import {
   type CloudBusyFacts,
   type CloudBusyTerminal,
   type CloudTimedWake,
+  type HoldCloudWork,
 } from "./cloudKeepAwake";
-import { createCloudRemoteWorkHold, type CloudWorkHolder } from "./cloudRemoteWorkHold";
+import { createCloudRemoteWorkHold } from "./cloudRemoteWorkHold";
 import { createCloudDiskGrower } from "./cloudDiskGrow";
 import { createCloudSetupUpsizer } from "./cloudSetupUpsize";
 import { CloudProviderError } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
 import { prepareCloudComputerToStop } from "./cloudPrepareStop";
-import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
+import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
-import { pushCloudComputerWork } from "./cloudPushWork";
+import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
 import { checkPushForSecrets } from "./cloudPushSecretCheck";
 import { createCloudMacDriveCare } from "./cloudMacDriveCare";
 
@@ -1950,7 +1951,7 @@ describe("cloud remote work hold", () => {
 
   it("holds remote work awake only once it outlasts the wait, until it answers or fails", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-remote-hold-"));
-    const hold: CloudWorkHolder = async (reason, ttlMs, run) => {
+    const hold: HoldCloudWork = async (reason, ttlMs, run) => {
       const release = holdCloudBusy(home, reason, ttlMs);
       try {
         return await run();
@@ -2367,6 +2368,44 @@ describe("cloud prepare-stop before a delete", () => {
 
     expect(cloudDeleteFreezeRefusal()).toBeNull();
   });
+
+  // After a move the app deletes the computer on this answer, with no save in between.
+  it("a move's last read refuses new work from before it until the delete, and only while the computer goes", async () => {
+    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+    let refusedDuringRead: string | null = null;
+    const readWork = async () => {
+      refusedDuringRead = cloudDeleteFreezeRefusal();
+      return clean;
+    };
+    // A dev server left running writes no work; an agent does, so nothing is read past it.
+    const first = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["terminal", "in_use"] }), readWork });
+    expect(refusedDuringRead).not.toBeNull();
+    expect(first.working).toBeUndefined();
+    // So does a queued message on its way to a chat, and a hold no build of this one knows.
+    for (const reason of ["chat_messages", "a_hold_from_later"]) {
+      const busy = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["terminal", reason] }), readWork });
+      expect([reason, busy.working]).toEqual([reason, true]);
+      busy.keepComputer?.();
+    }
+    const second = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["chat"] }), readWork: async () => { throw new Error("read past an agent"); } });
+    expect(second.working).toBe(true);
+
+    // The second app's answer keeps the computer; the first app's delete is still under way.
+    second.keepComputer?.();
+    expect(cloudDeleteFreezeRefusal()).not.toBeNull();
+    // So does the server's word that its own delete is off.
+    liftCloudDeleteFreeze();
+    expect(cloudDeleteFreezeRefusal()).not.toBeNull();
+    first.keepComputer?.();
+    expect(cloudDeleteFreezeRefusal()).toBeNull();
+
+    await expect(readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork: async () => { throw new Error("no git"); } })).rejects.toThrow("no git");
+    expect(cloudDeleteFreezeRefusal()).toBeNull();
+    // A delete that never comes gives the computer back on its own.
+    const last = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork });
+    expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_MOVE_DELETE_FREEZE_MS)).toBeNull();
+    last.keepComputer?.();
+  });
 });
 
 describe("cloud push-work tally reasons", () => {
@@ -2407,7 +2446,7 @@ describe("cloud push-work tally reasons", () => {
       laneService: {
         invalidateListCache() {},
         list: async () => lanes(folder),
-        readUnsavedWork: async (id: string) => ({ dirty: id === "lane-1", unpushedCommits: 0 }),
+        readUnsavedWork: async (id: string) => ({ dirty: id === "lane-1", unpushedCommits: 0, setAside: false }),
       },
       gitService: {
         fetch: async () => { if (fail.fetch) throw fail.fetch; },

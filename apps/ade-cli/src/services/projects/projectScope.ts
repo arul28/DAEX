@@ -1,4 +1,5 @@
 import type { CrossMachineHandoffTransport } from "../../../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
+import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import type { ChatLaunchServiceDeps } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { AdeRuntime, AdeRuntimeSyncOptions } from "../../bootstrap";
 import type { SyncCommandPayload, SyncFileRequest } from "../../../../desktop/src/shared/types";
@@ -285,6 +286,8 @@ export class ProjectScopeRegistry {
        * the bridge is built after this registry.
        */
       crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+      /** Every project's lanes and whether GitHub has their work (the brain owns the list of projects). */
+      readComputerWork?: CrossMachineComputerWorkRead;
       /** Lets go of the devices a chat drove on other machines when its turn ends (the brain owns the bridge). */
       releaseRemoteWorkDevices?: (event: RemoteWorkTurnRelease) => void;
       /** Removes what an archived or deleted chat added on other machines (the brain owns the bridge). */
@@ -674,6 +677,9 @@ export class ProjectScopeRegistry {
         ...(syncRuntime ? { syncRuntime } : {}),
         ...(this.options.crossMachineHandoffTransport
           ? { crossMachineHandoffTransport: this.options.crossMachineHandoffTransport }
+          : {}),
+        ...(this.options.readComputerWork
+          ? { readComputerWork: this.options.readComputerWork }
           : {}),
         ...(this.options.releaseRemoteWorkDevices
           ? { releaseRemoteWorkDevices: this.options.releaseRemoteWorkDevices }

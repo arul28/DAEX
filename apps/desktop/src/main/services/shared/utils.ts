@@ -258,7 +258,8 @@ function splitPathSegments(filePath: string): { root: string; segments: string[]
   };
 }
 
-function pathEntryExists(filePath: string): boolean {
+/** False only when the entry is surely not there; throws when the disk can't say (no access, a read error). */
+export function pathEntryExists(filePath: string): boolean {
   try {
     nonAsarFs.lstatSync(filePath);
     return true;

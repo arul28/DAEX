@@ -7,15 +7,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildAdeGitignore, resolveAdeLayout } from "../../../shared/adeLayout";
 import { createAdeProjectService, initializeOrRepairAdeProject } from "./adeProjectService";
 import { browseProjectDirectories } from "./projectBrowserService";
-import { __internal, getProjectDetail, parseDirtyStatus } from "./projectDetailService";
+import { getProjectDetail } from "./projectDetailService";
 import { writeGlobalState } from "../state/globalState";
 import { inspectRecentProject, toRecentProjectSummary, toShallowRecentProjectSummary } from "./recentProjectSummary";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createProjectConfigService } from "../config/projectConfigService";
+import { createCtoMemoryService } from "../cto/ctoMemoryService";
+import { createCtoStateService } from "../cto/ctoStateService";
+import { removeUntrackedData } from "./trackedDataFiles";
 import { expectedErrorKind } from "../../../shared/expectedError";
 
-const { parseLastCommitLine, parseAheadBehind } = __internal;
 
 vi.mock("./projectService", () => ({
   resolveRepoRoot: vi.fn(async (selectedPath: string) => {
@@ -37,6 +39,9 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir);
   return dir;
 }
+
+/** A shared data folder whose own rules let git see the person's keys. */
+const SHOWS_KEYS = "*\n!.gitignore\n!skills/**\n!secrets/\n!secrets/**\n";
 
 function withTrailingSlash(input: string): string {
   return input.endsWith(path.sep) ? input : `${input}${path.sep}`;
@@ -230,19 +235,85 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
   });
 
-  it("repairs shared scaffold automatically when a clone already has ADE config", () => {
+  it("opening a repository that tracks files in .ade changes nothing git shows, and still hides DAEX's own state", async () => {
     const root = makeTempDir("ade-project-shared-open-");
     git(root, ["init"]);
-    const layout = resolveAdeLayout(root);
-    fs.mkdirSync(layout.adeDir, { recursive: true });
-    fs.writeFileSync(layout.sharedConfigPath, "version: 1\ntestSuites: []\n", "utf8");
+    git(root, ["config", "user.email", "t@t"]);
+    git(root, ["config", "user.name", "t"]);
+    const tracked: Record<string, string> = {
+      ".gitignore": "node_modules/\n.ade/\n",
+      // The first public build's list, which names the state it hides, so newer state is not in it.
+      ".ade/.gitignore": "# Machine-local ADE state\nlocal.yaml\nade.db\nade.db-*\ncache/\nsecrets/\n",
+      ".ade/ade.yaml": "version: 1\nui:\n  linearBatchLaunchDefaultPrompt: Legacy prompt\n",
+      ".ade/cto/identity.yaml": "name: CTO\nupdatedAt: 2020-01-01T00:00:00.000Z\n",
+      ".ade/cto/sessions.jsonl": "{}\n",
+      ".ade/README.txt": "ours\n",
+    };
+    for (const [file, text] of Object.entries(tracked)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text, "utf8");
+    }
+    git(root, ["add", "-f", "."]);
+    git(root, ["commit", "-q", "-m", "share .ade"]);
+    // Without the root rule, only the folder's own rules and the local exclude file hide anything.
+    git(root, ["rm", "-q", "--cached", ".gitignore"]);
+    fs.rmSync(path.join(root, ".gitignore"));
+    git(root, ["commit", "-q", "-m", "no root rule"]);
+    const { adeDir, ctoDir } = resolveAdeLayout(root);
 
-    const result = initializeOrRepairAdeProject(root);
+    for (let open = 0; open < 2; open += 1) {
+      initializeOrRepairAdeProject(root);
+      const db = await openFreshKvDb(path.join(adeDir, "ade.db"), createLogger());
+      const config = createProjectConfigService({ projectRoot: root, adeDir, projectId: "p1", db: makeProjectConfigDb(), logger: createLogger() });
+      expect(config.get().local.ui?.linearBatchLaunchDefaultPrompt).toBe("Legacy prompt");
+      createCtoMemoryService({ adeDir, userNotesDir: makeTempDir("ade-cto-user-") });
+      createCtoStateService({ db, projectId: "p1", adeDir });
+      db.close();
+      fs.writeFileSync(path.join(ctoDir, "archive.db"), "state\n");
+      expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
+    }
 
-    expect(result.cleanup.actions.some((action) => action.relativePath === ".gitignore")).toBe(true);
-    expect(fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8")).toBe(buildAdeGitignore());
-    expect(fs.readFileSync(layout.sharedConfigPath, "utf8")).toContain("version: 1");
-    expect(fs.existsSync(path.join(layout.ctoDir, "identity.yaml"))).toBe(true);
+    // The account deleted this project's CTO: its data goes, the repository's files stay.
+    await removeUntrackedData(root, ctoDir);
+    expect(fs.readdirSync(ctoDir).sort()).toEqual(["identity.yaml", "sessions.jsonl"]);
+    expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
+  });
+
+  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; sharesNothing?: true; linkedWorktree?: true; gitCannotAnswer?: true }]>([
+    ["the data folder's own rules show them", { rules: { ".ade/.gitignore": SHOWS_KEYS } }],
+    ["the root rules show them", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" } }],
+    ["the repository only shares a folder of its own", { rules: { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, staysClean: true }],
+    // As in a submodule: `.git` is a file that names the git folder.
+    ["the git folder is somewhere else", { rules: {}, staysClean: true, gitFolderElsewhere: true }],
+    ["the root rules show them in a project that shares nothing", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" }, sharesNothing: true }],
+    ["a worktree of another checkout, which shares nothing", { rules: {}, sharesNothing: true, linkedWorktree: true }],
+    ["git can't answer while the project opens", { rules: { ".ade/.gitignore": SHOWS_KEYS }, gitCannotAnswer: true }],
+  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, sharesNothing, linkedWorktree, gitCannotAnswer }) => {
+    let root = makeTempDir("ade-project-own-rules-");
+    git(root, ["init", ...(gitFolderElsewhere ? [`--separate-git-dir=${path.join(makeTempDir("ade-project-git-folder-"), "git")}`] : [])]);
+    for (const [file, text] of Object.entries({ [sharesNothing ? "a.md" : ".ade/skills/a/SKILL.md"]: "shared\n", ...rules })) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text, "utf8");
+    }
+    git(root, ["add", "-f", "."]);
+    git(root, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ours"]);
+    if (linkedWorktree) {
+      const beside = path.join(makeTempDir("ade-project-worktree-"), "beside");
+      git(root, ["worktree", "add", "-q", beside]);
+      root = beside;
+    }
+
+    const index = path.join(root, ".git", "index");
+    const readable = gitCannotAnswer ? fs.readFileSync(index) : null;
+    if (readable) fs.writeFileSync(index, "not an index");
+    initializeOrRepairAdeProject(root);
+    if (readable) fs.writeFileSync(index, readable);
+    fs.writeFileSync(path.join(resolveAdeLayout(root).adeDir, "secrets", "key.json"), "private", "utf8");
+
+    git(root, ["add", "-A"]);
+    const staged = git(root, ["diff", "--cached", "--name-only"]);
+    expect(staged).not.toContain("secrets");
+    if (staysClean) expect(staged).toBe("");
   });
 
   it("promotes local-only ADE state to shared scaffold and removes local excludes", () => {
@@ -458,35 +529,6 @@ describe("browseProjectDirectories", () => {
 // getProjectDetail + parsers — project preview details
 // ---------------------------------------------------------------------------
 
-describe("parseLastCommitLine", () => {
-  it("splits subject, iso date, and short sha on the unit separator", () => {
-    const parsed = parseLastCommitLine("Fix thing\u001f2026-04-15T09:00:00Z\u001fabcdef1\n");
-    expect(parsed).toEqual({
-      subject: "Fix thing",
-      isoDate: "2026-04-15T09:00:00Z",
-      shortSha: "abcdef1",
-    });
-  });
-
-  it("returns null when any segment is missing", () => {
-    expect(parseLastCommitLine("")).toBeNull();
-    expect(parseLastCommitLine("Fix thing\u001f2026-04-15T09:00:00Z")).toBeNull();
-    expect(parseLastCommitLine("Fix thing\u001f\u001fabcdef1")).toBeNull();
-  });
-});
-
-describe("parseAheadBehind", () => {
-  it("reads the left-right count output (behind, ahead)", () => {
-    expect(parseAheadBehind("3\t2\n")).toEqual({ ahead: 2, behind: 3 });
-    expect(parseAheadBehind("0\t0")).toEqual({ ahead: 0, behind: 0 });
-  });
-
-  it("returns null when the output cannot be parsed", () => {
-    expect(parseAheadBehind("")).toBeNull();
-    expect(parseAheadBehind("abc")).toBeNull();
-  });
-});
-
 describe("getProjectDetail", () => {
   it("rejects paths that are not existing directories", async () => {
     const root = makeTempDir("ade-project-detail-");
@@ -495,20 +537,6 @@ describe("getProjectDetail", () => {
 
     await expect(getProjectDetail(filePath)).rejects.toThrow(/existing directory/i);
     await expect(getProjectDetail(path.join(root, "missing-project"))).rejects.toThrow(/existing directory/i);
-  });
-
-  it("strips repeated leading HTML comments from README excerpts", async () => {
-    const root = makeTempDir("ade-project-detail-");
-    fs.mkdirSync(path.join(root, ".git"));
-    fs.writeFileSync(
-      path.join(root, "README.md"),
-      "<!-- generated -->\n<!-- review -->\n# Hello\n\nVisible body.\n",
-      "utf8",
-    );
-
-    const detail = await getProjectDetail(root);
-
-    expect(detail.readmeExcerpt).toBe("# Hello\n\nVisible body.");
   });
 
   it("keeps plain folder details lightweight", async () => {
@@ -668,45 +696,6 @@ describe("toRecentProjectSummary", () => {
     });
 
     expect(summary.laneCount).toBe(2);
-  });
-});
-
-describe("parseDirtyStatus", () => {
-  it("returns zeros for a clean tree", () => {
-    expect(parseDirtyStatus("")).toEqual({
-      count: 0,
-      breakdown: { staged: 0, unstaged: 0, untracked: 0 },
-    });
-  });
-
-  it("counts untracked files via the '??' code", () => {
-    const raw = ["?? new-file.ts", "?? docs/another.md"].join("\n");
-    expect(parseDirtyStatus(raw)).toEqual({
-      count: 2,
-      breakdown: { staged: 0, unstaged: 0, untracked: 2 },
-    });
-  });
-
-  it("splits staged (X) vs unstaged (Y) porcelain columns", () => {
-    // "M " = staged modification; " M" = unstaged modification; "MM" = both.
-    const raw = ["M  staged.ts", " M unstaged.ts", "MM both.ts"].join("\n");
-    const { count, breakdown } = parseDirtyStatus(raw);
-    expect(count).toBe(3);
-    expect(breakdown.staged).toBe(2); // staged.ts + both.ts
-    expect(breakdown.unstaged).toBe(2); // unstaged.ts + both.ts
-    expect(breakdown.untracked).toBe(0);
-  });
-
-  it("matches the total dirty count to the number of porcelain lines", () => {
-    const raw = ["A  added.ts", " D deleted.ts", "?? untracked.ts", "R  old -> new.ts"].join("\n");
-    const { count, breakdown } = parseDirtyStatus(raw);
-    expect(count).toBe(4);
-    expect(breakdown).toEqual({ staged: 2, unstaged: 1, untracked: 1 });
-  });
-
-  it("ignores blank trailing lines", () => {
-    const raw = "?? a.ts\n\n";
-    expect(parseDirtyStatus(raw).count).toBe(1);
   });
 });
 

@@ -25,6 +25,7 @@ import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/c
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
+import type { CrossMachineComputerWorkRead } from "../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -68,6 +69,7 @@ import {
   createAdeProjectService,
   initializeOrRepairAdeProject,
 } from "../../desktop/src/main/services/projects/adeProjectService";
+import { primeTrackedDataFiles, removeUntrackedData } from "../../desktop/src/main/services/projects/trackedDataFiles";
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
 import { createOperationService } from "../../desktop/src/main/services/history/operationService";
 import { createLaneService, type LaneDeleteTeardownDeps } from "../../desktop/src/main/services/lanes/laneService";
@@ -1189,6 +1191,8 @@ export async function createAdeRuntime(args: {
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
   crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+  /** The brain's read of every project's lanes, before a move deletes this computer. */
+  readComputerWork?: CrossMachineComputerWorkRead;
   /** The brain's way to let go of what a chat holds on other machines when its turn ends. */
   releaseRemoteWorkDevices?: (event: RemoteWorkTurnRelease) => void;
   /** The brain's way to remove what an archived or deleted chat added on other machines. */
@@ -1314,6 +1318,8 @@ export async function createAdeRuntime(args: {
     && !pathsEqual(machineRuntimeLayout.secretsDir, projectSecretsDir);
   const [baseRef] = await Promise.all([
     detectDefaultBaseRef(projectRoot),
+    // For the project repair below, which leaves alone what the repository tracks.
+    primeTrackedDataFiles(projectRoot),
     process.platform === "win32"
       ? readExistingOsBoundKeyMaterialAsync(projectSecretsDir).catch(() => null)
       : null,
@@ -3662,13 +3668,13 @@ export async function createAdeRuntime(args: {
         }
         if (kind === "android") {
           if (!androidEmulatorService || !laneId) return null;
-          const state = (await androidEmulatorService.getStatus({ laneId })).lane?.state ?? "none";
+          const state = (await androidEmulatorService.getStatus({ laneId, known: true })).lane?.state ?? "none";
           return state === "booted" || state === "starting"
             || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
         if (kind === "ios") {
           if (!iosSimulatorService) return null;
-          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
+          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId, known: true });
           return /booted/i.test(status.activeDevice?.state ?? "")
             || iosSimulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
@@ -4270,6 +4276,7 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.crossMachineHandoffTransport
           ? { crossMachineHandoffTransport: args.crossMachineHandoffTransport }
           : {}),
+        ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
         runCrossMachineLaneSetup: async (laneId) => {
@@ -4875,8 +4882,9 @@ export async function createAdeRuntime(args: {
             }
             // Close the SQLite archive handle before removing `.ade/cto/` (required on Windows).
             ctoMemoryService.close();
-            await fs.promises
-              .rm(path.join(paths.adeDir, "cto"), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+            // A file the repository tracks there stays: it is the team's, and
+            // its delete would be an unsaved change on every computer.
+            await removeUntrackedData(projectRoot, path.join(paths.adeDir, "cto"))
               .catch((error: unknown) => {
                 complete = false;
                 logger.warn("bots.project_cto_purge_dir_failed", { error: error instanceof Error ? error.message : String(error) });

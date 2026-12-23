@@ -42,6 +42,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/types/bots";
 import type { ExternalWakeDeliveryResult, ExternalWakeUndeliveredReason } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
 
 type Logger = {
@@ -99,12 +100,7 @@ export type CloudChatQueueDeps = {
    */
   acceptRemoteWake?: (payload: unknown) => Promise<ExternalWakeDeliveryResult>;
   /** Holds the computer awake for one named step, up to `ttlMs`. */
-  holdFor?: <T>(
-    reason: string,
-    ttlMs: number,
-    run: () => Promise<T>,
-    options?: { noteUse?: boolean | ((result: T) => boolean) },
-  ) => Promise<T>;
+  holdFor?: HoldCloudWork;
   sleep?: (ms: number) => Promise<void>;
   /** The clock a queued wake's give-up time is read against. */
   now?: () => number;
@@ -197,7 +193,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
   }));
   const journalFile = path.join(deps.adeHome, "cloud", "chat-messages.json");
   /** Holds the computer awake for one step; with no keep-awake, just runs it. */
-  const holdFor = deps.holdFor ?? (<T>(_reason: string, _ttlMs: number, run: () => Promise<T>) => run());
+  const holdFor: HoldCloudWork = deps.holdFor ?? ((_reason, _ttlMs, run) => run());
   let running: Promise<CloudChatQueueDrainResult> | null = null;
   let again = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
