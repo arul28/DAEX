@@ -24,7 +24,6 @@ import {
   SNAPSHOT_MAX_PER_ACCOUNT,
   SNAPSHOT_STALE_MS,
   enqueueRepoSnapshotBuild,
-  isSnapshotBaseCompatible,
   sweepRepoSnapshots,
 } from "../src/cloud/repoSnapshots";
 import {
@@ -505,20 +504,20 @@ describe("Agent37 per-repo cloud snapshots", () => {
     const snapAfter = h.rows("select status from cloud_repo_snapshots where id = ?", "snap_a_warm")[0];
     expect(snapAfter?.status).toBe("failed");
 
-    // VM-compat floor: raising `snapshot_min_template_build` past a ready snapshot's base sends launches cold.
+    // A snapshot carries the DAEX it was made on: one release later, or after the channel moved back to an
+    // earlier image, a launch starts cold on the channel's own image and is told a new snapshot is coming.
     h.exec("update cloud_repo_snapshots set status = 'ready' where id = ?", "snap_a_warm");
-    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "171", NOW);
-    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222233"))).status).toBe(201);
-    expect(h.state.creates.at(-1)!.template).toBe("ade@170");
-    // A lower D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates template drift Stable does not.
-    expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@200", "stable", null)).toBe(true);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@201", "stable", null)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@201", "beta", null)).toBe(true);
+    for (const [i, current] of ["ade@171", "ade@169"].entries()) {
+      h.exec("update cloud_settings set value = ? where key = 'template_version'", current);
+      const res = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody(`22222222-2222-4222-8222-22222222223${i}`));
+      expect((await res.json() as CloudLaunchRecord).snapshot).toEqual({ used: false, eligible: true, buildQueued: true });
+      expect(h.state.creates.at(-1)!.template).toBe(current);
+      expect((h.state.creates.at(-1)!.env as Record<string, string>)[CLOUD_SNAPSHOT_ENV.used]).toBeUndefined();
+    }
+    h.exec("update cloud_settings set value = 'ade@170' where key = 'template_version'");
 
     // Headroom bump: a 3.5 GB snapshot captured on a 4 GB disk boots onto an 8 GB disk directly
     // (Agent 37 extends the filesystem on create) instead of starting near-full with ~400 MB free.
-    h.exec("delete from cloud_settings where key = 'snapshot_min_template_build'");
     h.exec(
       "update cloud_repo_snapshots set status = 'ready', disk_gb = 4, size_bytes = ? where id = ?",
       Math.round(3.5 * 1024 ** 3),
@@ -572,8 +571,9 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
     // Negative gate test on refresh: failed clean-room gate MUST delete fork, NEVER call snapshot,
     // and preserve the prior ready snapshot's status, revision, base_template_version, and disk_gb!
+    // It is minutes after the first build: a new DAEX remakes the snapshot without the one-hour wait.
+    const goodExec = h.state.execResult;
     h.state.execResult = { exit_code: 1, stdout: "scrub: GATE FAILED: ~/.ade leaked machine-id", stderr: "" };
-    tick += 2 * 60 * 60_000;
     const refresh = await enqueueRepoSnapshotBuild(h.env, {
       userId: OWNER_A,
       sourceInstanceId: srcId,
@@ -601,6 +601,30 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(preserved?.revision).toBe(1);
     expect(preserved?.base_template_version).toBe("ade@170");
     expect(preserved?.disk_gb).toBe(8);
+
+    // A release while a snapshot is being made: it is never published, and its fork goes.
+    h.state.execResult = goodExec;
+    const outrun = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: tick,
+      forceRefresh: true,
+    });
+    expect(outrun.queued).toBe(true);
+    h.exec("update cloud_settings set value = 'ade@171' where key = 'template_version'");
+    for (let i = 0; i < 4; i += 1) {
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+    expect(h.state.snapshots).toHaveLength(1);
+    expect(h.state.deletedInstances).toContain(h.state.forks[2]!.id);
+    expect(h.rows("select status, revision from cloud_repo_snapshots where id = ?", queued.snapshotId)[0]).toEqual({ status: "ready", revision: 1 });
 
     // Account deletion cleans up all snapshots for OWNER_A.
     await deleteCloudAccount(h.env, OWNER_A);
@@ -1232,6 +1256,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
     const tick = NOW + 3 * 60 * 60_000;
     d.clock.now = tick;
     h.state.snapshotFailures = [{ status: 504, code: "timeout", publish: true }];
+    h.exec("update cloud_settings set value = 'ade@171' where key = 'template_version'");
     const refresh = await enqueue("ade@171");
     await runAt(tick);
     await runAt(tick + 1_000);

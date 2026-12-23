@@ -7263,8 +7263,16 @@ function AgentChatMessageListMain({
    * `whenScrollQuiet` is null while the reader is not scrolling, else a promise
    * that settles once the scrolling goes quiet. The owner awaits it before it
    * prepends a page that arrived mid-scroll.
+   *
+   * `roomFrom` answers which newest rows the owner may drop to make room for
+   * the page: those from this time (ms) on, or none (null). Rows on screen or close
+   * below it never go. Left out for a jump, which may leave them.
    */
-  onLoadOlderHistory?: (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null }) => void;
+  onLoadOlderHistory?: (options?: {
+    backfill?: boolean;
+    whenScrollQuiet?: () => Promise<void> | null;
+    roomFrom?: () => number | null;
+  }) => void;
   /**
    * Page the rest of the transcript in during idle time. Only for owners whose
    * loader refuses a backfill page that would hit the resident cap (the cap
@@ -7279,7 +7287,7 @@ function AgentChatMessageListMain({
    */
   autoFillOlderHistory?: boolean;
   /** Called when the user explicitly retries a failed older-history page. */
-  onRetryOlderHistory?: () => void;
+  onRetryOlderHistory?: (options?: { roomFrom?: () => number | null }) => void;
   /** Called when a detached historical window returns to the live transcript tail. */
   onReturnToLatest?: () => void;
   /**
@@ -7707,6 +7715,25 @@ function AgentChatMessageListMain({
       check();
     });
   }, []);
+  /**
+   * `roomFrom` of `onLoadOlderHistory`: the time of the first row past the
+   * runway below the view. A card or a group can sit below newer rows, so
+   * never earlier than the rows above it.
+   */
+  const olderHistoryRoomFrom = useCallback((): number | null => {
+    const el = scrollRef.current;
+    // A hidden list has no height: nothing says what its reader looks at.
+    if (!el || stickToBottomRef.current || el.clientHeight === 0) return null;
+    const keep = el.scrollTop + el.clientHeight + resolveOlderHistoryPrefetchTriggerPx(el.clientHeight);
+    let top = 0;
+    let latest = 0;
+    for (const row of groupedRowsRef.current) {
+      latest = Math.max(latest, Date.parse(row.timestamp) || 0);
+      if (top >= keep) return latest;
+      top += heightForKey(row.key) + timelineRowGapPxRef.current;
+    }
+    return null;
+  }, [heightForKey]);
   const armOlderHistoryBackfill = useCallback(() => {
     const { armed, key } = backfillArmStateRef.current;
     if (armed) return;
@@ -7721,7 +7748,7 @@ function AgentChatMessageListMain({
 
   const maybeRequestOlderHistory = useCallback((
     scrollTopNow: number,
-    source: "reader" | "auto" | "walk" | "underfill" | "backfill",
+    source: "reader" | "jump" | "auto" | "walk" | "underfill" | "backfill",
   ) => {
     // Two viewport-heights of runway, falling back to the near-top threshold
     // before the pane has been measured. See PREFETCH_OLDER_VIEWPORT_HEIGHTS.
@@ -7744,8 +7771,12 @@ function AgentChatMessageListMain({
       if (walkOlderLoadsSinceUserScrollRef.current >= MAX_CHAINED_OLDER_WALK_LOADS) return;
       walkOlderLoadsSinceUserScrollRef.current += 1;
     }
-    onLoadOlderHistoryRef.current?.({ backfill: source === "backfill", whenScrollQuiet });
-  }, [whenScrollQuiet]);
+    onLoadOlderHistoryRef.current?.({
+      backfill: source === "backfill",
+      whenScrollQuiet,
+      roomFrom: source === "jump" ? undefined : olderHistoryRoomFrom,
+    });
+  }, [olderHistoryRoomFrom, whenScrollQuiet]);
 
   // Re-arm after a batch that changed nothing visible.
   //
@@ -9110,6 +9141,8 @@ function AgentChatMessageListMain({
   // Mirrored for the render-free paths (scroll handler, unmount snapshot) that
   // must not re-subscribe every time the transcript grows.
   const groupedRowKeysRef = useRef<readonly string[]>(groupedRowKeys);
+  /** The rows of those keys. */
+  const groupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>(groupedRows);
   // The approval rows ahead of every other row: the unanswered cards a trim
   // keeps ahead of the window (`retainUnresolvedApprovalRequests`). Read for
   // the rows on screen before this render's change, like the keys above.
@@ -9304,6 +9337,7 @@ function AgentChatMessageListMain({
     }
   }
   groupedRowKeysRef.current = groupedRowKeys;
+  groupedRowsRef.current = groupedRows;
   leadingApprovalRowKeysRef.current = leadingApprovalRowKeys;
   // The fork divider belongs between two LOGICAL rows. When its row is hidden in
   // a closed fold it draws on that fold's row instead: the fold row takes the
@@ -10066,7 +10100,7 @@ function AgentChatMessageListMain({
       setReplyToUnavailableRowKey(null);
       setReplyToJumpPending({ targetKey, sourceRowKey });
       armOlderHistoryBackfill();
-      maybeRequestOlderHistory(0, "reader");
+      maybeRequestOlderHistory(0, "jump");
       return;
     }
     flashReplyToUnavailable(sourceRowKey);
@@ -10098,7 +10132,7 @@ function AgentChatMessageListMain({
     if (!loadingOlderHistory) {
       replyToLoadPagesRef.current += 1;
       armOlderHistoryBackfill();
-      maybeRequestOlderHistory(0, "reader");
+      maybeRequestOlderHistory(0, "jump");
     }
   }, [
     armOlderHistoryBackfill,
@@ -11692,7 +11726,7 @@ function AgentChatMessageListMain({
               label="earlier"
               loading={loadingOlderHistory}
               error={olderHistoryError}
-              onRetry={onRetryOlderHistory}
+              onRetry={() => onRetryOlderHistory?.({ roomFrom: olderHistoryRoomFrom })}
               sentinelRef={olderHistorySentinelRef}
             />
           ) : null}
