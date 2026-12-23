@@ -48,6 +48,30 @@ export async function ownedMachine(env: CloudEnv, userId: string, request: Reque
     .bind(userId, key).first() ? key : null;
 }
 
+/**
+ * How long a token request waits for its computer's own registration. A new
+ * computer asks for its first token at once, and it can come before the
+ * registration it sends after its sign-in; released versions of the app then
+ * give up. Well inside the 20 s those versions wait for an answer.
+ */
+const REGISTRATION_WAITS_MS = [500, 1_000, 1_500, 2_000, 2_000];
+
+/**
+ * Waits a moment for the computer a request names to be on the account. Only
+ * single reads: nothing is held between them. True when it waited, so what the
+ * caller checked before is old.
+ */
+export async function waitForRegistration(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
+  if (!parseMachineKey(request.headers.get("x-ade-machine-key"))) return false;
+  let waited = false;
+  for (const wait of REGISTRATION_WAITS_MS) {
+    if (await ownedMachine(env, userId, request, undefined)) break;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    waited = true;
+  }
+  return waited;
+}
+
 const digest = (env: CloudEnv, token: string) => workerKeyedHash(env, "daex-git-token-v1", token);
 
 export async function mintToken(env: CloudEnv, request: Request, row: HostedRow, body: Record<string, unknown>, now: number) {
