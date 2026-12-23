@@ -125,6 +125,16 @@ describe("the events of a running agent while its drive does not answer", () => 
     expect([ran, limits]).toEqual([["a"], []]);
   });
 
+  it("opens again when it fails itself", async () => {
+    const { gate, ran, event } = gateWith({ turnRunning: () => { throw new Error("gate"); } });
+    setUnansweringRoots([DRIVE]);
+    event("a");
+    event("b");
+    await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS);
+    expect(ran).toEqual(["error reported", "a", "b"]);
+    expect(gate.isHolding()).toBe(false);
+  });
+
   it("lets a reader go on, and runs nothing else, when its agent is gone", async () => {
     const { gate, ran, limits, event } = gateWith();
     setUnansweringRoots([DRIVE]);

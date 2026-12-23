@@ -145,10 +145,23 @@ export function createStorageEventGate(options: {
     }
   };
 
+  /** The pump itself failed: the line goes on as if there were no gate, and never stays closed. */
+  const passLine = (error: unknown): void => {
+    options.onStepError(error);
+    for (const step of takeLine()) {
+      try {
+        step.run();
+      } catch (failure) {
+        options.onStepError(failure);
+      }
+    }
+    announceEmpty();
+  };
+
   const hold = (step: HeldStep, size: number): void => {
     line.push(step);
     bytes += size;
-    if (!pump) void startPump();
+    if (!pump) void startPump().catch(passLine);
     if (line.length > maxSteps || bytes > maxBytes) giveUp("size");
   };
 
