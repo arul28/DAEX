@@ -4946,9 +4946,9 @@ describe("ptyService", () => {
     });
 
     it.each([
-      ["its own log", "/tmp/transcripts/session-existing.log", {}],
-      ["a log in another folder", "/tmp/elsewhere/session-existing.log", { transcriptPath: path.join("/tmp/transcripts", "session-existing.log") }],
-    ])("reattaches a resumed tracked session with %s instead of creating a duplicate terminal row", async (_name, storedPath, expectedPath) => {
+      ["its own log", "/tmp/transcripts/session-existing.log", false],
+      ["a log in another folder", "/tmp/elsewhere/session-existing.log", true],
+    ])("reattaches a resumed tracked session with %s instead of creating a duplicate terminal row", async (_name, storedPath, moves) => {
       const { service, sessionService } = createHarness();
       sessionService.create({
         sessionId: "session-existing",
@@ -4990,7 +4990,7 @@ describe("ptyService", () => {
         sessionId: "session-existing",
         ptyId: expect.any(String),
         startedAt: expect.any(String),
-        ...expectedPath,
+        ...(moves ? { transcriptPath: path.join("/tmp/transcripts", "session-existing.log") } : {}),
       });
       expect(vi.mocked(fs.createWriteStream).mock.calls.map(([file]) => file)).toEqual([path.join("/tmp/transcripts", "session-existing.log")]);
       expect(sessionService.create).toHaveBeenCalledTimes(createCallsBeforeResume);
