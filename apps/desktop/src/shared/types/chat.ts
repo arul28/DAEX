@@ -6240,6 +6240,8 @@ export type AgentChatCrossMachineBatchSourceChangedResult = {
   changed: boolean;
   /** What changed, for logs. */
   reason?: string | null;
+  /** The work is not on the moved lanes: another lane, or the computer's main folder, has work that isn't on GitHub. */
+  elsewhere?: boolean;
 };
 export type AgentChatResolveCrossMachineBatchMoveApprovalArgs = { batchId: string; approve: boolean };
 

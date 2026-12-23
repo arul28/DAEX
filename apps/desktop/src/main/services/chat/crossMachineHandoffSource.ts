@@ -34,6 +34,7 @@ import { writeFileAtomic } from "../state/durableFile";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
 import { packHandoffGitBundle, readHandoffWorkingTreeSha, validateHandoffGitBundle } from "./handoffGitBundle";
+import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import {
   crossMachineBatchMoveApproval,
   isCrossMachineBatchSettled,
@@ -582,6 +583,7 @@ export function createCrossMachineBatchSource(deps: {
   laneService: {
     getSummary(laneId: string, options: { includeStatus?: boolean }): Promise<LaneSummary | null>;
     list(options: { includeArchived?: boolean; includeStatus?: boolean }): Promise<LaneSummary[]>;
+    readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number }>;
   };
   listChatSessions: () => CrossMachineBatchChatState[];
   /** Where a lane that arrived here came from (the destination's lane origin record). */
@@ -710,7 +712,9 @@ export function createCrossMachineBatchSource(deps: {
    * Whether a batch's source lanes changed since the batch carried them: a
    * new commit, or a file edit (untracked files count, ignored files don't,
    * the same way the bundle reads them). Read just before the source's ADE
-   * Cloud computer is deleted. Throws when it can't tell.
+   * Cloud computer is deleted, and everything on it goes: so work off GitHub
+   * in its main folder or in a lane the batch left there counts too. Throws
+   * when it can't tell.
    */
   const batchSourceChanged = async (batchId: string): Promise<AgentChatCrossMachineBatchSourceChangedResult> => {
     const batch = store.readBatch(batchId);
@@ -735,6 +739,16 @@ export function createCrossMachineBatchSource(deps: {
       const tree = await readHandoffWorkingTreeSha({ worktreePath: summary.worktreePath });
       if (tree !== item.carriedTreeSha) {
         return { changed: true, reason: `${label} has file changes the move did not carry.` };
+      }
+    }
+    const moved = new Set(batch.items.flatMap((item) => (item.kind === "lane" ? [item.sourceLaneId] : [])));
+    for (const lane of await laneService.list({ includeArchived: true, includeStatus: false })) {
+      if (moved.has(lane.id)) continue;
+      // A lean main folder hides work put there from git until this.
+      if (lane.laneType === "primary" && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath);
+      const work = await laneService.readUnsavedWork(lane.id);
+      if (work.dirty || work.unpushedCommits > 0) {
+        return { changed: true, elsewhere: true, reason: `Lane '${laneDisplayName(lane)}' has work that isn't on GitHub.` };
       }
     }
     return { changed: false };

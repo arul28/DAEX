@@ -149,6 +149,8 @@ struct LaneMoveSourceChange: Decodable, Equatable {
   let changed: Bool
   /// What changed, for logs.
   let reason: String?
+  /// The work is outside the moved lane: another lane, or the computer's main folder.
+  let elsewhere: Bool?
 }
 
 /// One lane or chat of a batch move. `id`, `kind` and `state` are required:

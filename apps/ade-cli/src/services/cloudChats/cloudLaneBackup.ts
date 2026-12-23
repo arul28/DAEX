@@ -45,6 +45,7 @@ import path from "node:path";
 import {
   CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE,
   CLOUD_BACKUP_MAX_BYTES,
+  CLOUD_BACKUP_MAX_REPORT_LANES,
   CLOUD_BACKUP_MISSING_FOLDER_SENTENCE,
   CLOUD_BACKUP_NO_COMMIT_SENTENCE,
   CLOUD_BACKUP_SAVE_STOPPED_SENTENCE,
@@ -69,6 +70,7 @@ import {
   readHandoffWorkingTreeSha,
   refuseUnportablePaths,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
+import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -93,7 +95,10 @@ const READ_ENV: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROM
 export type BackupLane = {
   laneId: string;
   laneName: string | null;
+  /** The lane's folder; with `branchOnly`, the project's main folder. */
   worktreePath: string;
+  /** The lane's folder is gone (Archive & Reclaim keeps the branch): the commits on this branch are all that is left to save. */
+  branchOnly?: string;
   /** The repository (`github.com/acme/web`), for the person's download. */
   projectKey: string | null;
 };
@@ -218,6 +223,8 @@ async function precheckBackupUntrackedSize(cwd: string): Promise<void> {
  */
 export async function readLaneWork(worktreePath: string, base?: GithubBase): Promise<LaneWorkRead> {
   const cwd = await git(worktreePath, ["rev-parse", "--show-toplevel"]);
+  // A lean main folder hides most files from git; work put there would read as clean and go with the computer.
+  if ((await fs.promises.stat(path.join(cwd, ".git"))).isDirectory()) await revealLeanPrimaryWork(cwd);
   const githubBase = base ?? await readGithubBase(cwd);
   const tip = await resolveCommit(cwd, "HEAD");
   if (!tip) throw new LaneBackupRefused(CLOUD_BACKUP_NO_COMMIT_SENTENCE, "failed");
@@ -232,8 +239,31 @@ export async function readLaneWork(worktreePath: string, base?: GithubBase): Pro
   const ahead = Number.parseInt(aheadText, 10);
   if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
   await refuseWorkOutsideTheFiles(cwd, workingTree, tipTree);
-  const fingerprint = createHash("sha256").update(`ade.lane-backup.v2\0${tip}\0${workingTree}\0${branch ?? ""}\0${githubBase.key}`).digest("hex");
-  return { fingerprint, clean: ahead === 0 && workingTree === tipTree, cwd, tip, workingTree, tipTree, branch, ahead, base: githubBase };
+  return { fingerprint: fingerprintOf(tip, workingTree, branch, githubBase), clean: ahead === 0 && workingTree === tipTree, cwd, tip, workingTree, tipTree, branch, ahead, base: githubBase };
+}
+
+const fingerprintOf = (tip: string, workingTree: string, branch: string | null, base: GithubBase): string =>
+  createHash("sha256").update(`ade.lane-backup.v2\0${tip}\0${workingTree}\0${branch ?? ""}\0${base.key}`).digest("hex");
+
+/**
+ * The same for a lane whose folder is gone: its branch's commits, read from
+ * the project's main folder. Null when the branch is gone too: the computer
+ * holds nothing of the lane then (`readUnsavedWork` counts it the same way).
+ */
+async function readBranchWork(cwd: string, branch: string, base: GithubBase): Promise<LaneWorkRead | null> {
+  const tip = await resolveCommit(cwd, `refs/heads/${branch}`);
+  if (!tip) {
+    const known = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd, timeoutMs: 15_000, env: READ_ENV });
+    if (known.exitCode === 1) return null;
+    throw new Error(`${BRAND.NAME} couldn't read this lane's branch.`);
+  }
+  const [tipTree, aheadText] = await Promise.all([
+    git(cwd, ["rev-parse", `${tip}^{tree}`]),
+    git(cwd, ["rev-list", "--count", "--stdin"], undefined, undefined, revsNotOnGithub(tip, base)),
+  ]);
+  const ahead = Number.parseInt(aheadText, 10);
+  if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
+  return { fingerprint: fingerprintOf(tip, tipTree, branch, base), clean: ahead === 0, cwd, tip, workingTree: tipTree, tipTree, branch, ahead, base };
 }
 
 export type LaneBackupPack = { bundle: Buffer; patch: Buffer; facts: CloudLaneBackupFacts };
@@ -355,16 +385,27 @@ function capRefusal(error: unknown): CloudBackupLaneReport["state"] | null {
   return error instanceof CloudApiError && error.status === 413 ? "too_large" : null;
 }
 
+/** Between the two tries of a call that failed for the moment. */
+const RETRY_PAUSE_MS = 2_000;
+
+/** A refusal that a second try would only repeat. */
+const isFinal = (error: unknown): boolean =>
+  error instanceof LaneBackupRefused
+  || (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429);
+
 export type LaneBackupRunDeps = {
   api: CloudApiClient;
   instanceId: string;
   machineKey: string;
   logger: Logger;
-  /** Every lane on the computer; `complete` false when a project couldn't be read. */
-  /** `missing`: lanes ADE still has whose folder isn't on disk; their backups stay. */
+  /**
+   * Every lane on the computer; `complete` false when a project couldn't be read.
+   * `missing`: lanes with no folder on disk and no branch known; their backups stay.
+   */
   lanes: () => Promise<LaneList>;
   /** False once the time is up or someone used the computer: the rest waits for the next save. */
   mayGoOn: () => boolean;
+  retryPauseMs?: number;
 };
 
 /**
@@ -378,11 +419,22 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   const { api, instanceId, machineKey, logger } = deps;
   const reportId = randomUUID().replace(/-/g, "");
   const summary: CloudBackupSaveSummary = { reportId: null, state: "failed", saved: 0, unchanged: 0, clean: 0, failed: 0 };
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, deps.retryPauseMs ?? RETRY_PAUSE_MS));
+  // A computer that rests is not woken to save again: a network that drops for a moment must not leave its lanes unsaved for days.
+  const twice = async <T>(call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (error) {
+      if (isFinal(error) || !deps.mayGoOn()) throw error;
+      await pause();
+      return await call();
+    }
+  };
   let listed: LaneList;
   let held: CloudLaneBackup[];
   try {
     // This computer's backups and the ones it restored: the prune and the "unchanged" check need all of them.
-    [listed, held] = await Promise.all([deps.lanes(), api.laneBackups(null, machineKey)]);
+    [listed, held] = await Promise.all([deps.lanes(), twice(() => api.laneBackups(null, machineKey))]);
   } catch (error) {
     logger.warn("cloud.lane_backup_read_failed", { error: errorText(error) });
     return summary;
@@ -397,7 +449,11 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     const common = path.resolve(worktreePath, await git(worktreePath, ["rev-parse", "--git-common-dir"]));
     let base = bases.get(common);
     if (!base) {
-      base = readGithubBase(worktreePath);
+      base = readGithubBase(worktreePath).then(async (read) => {
+        if (read.verified || !deps.mayGoOn()) return read;
+        await pause();
+        return await readGithubBase(worktreePath);
+      });
       bases.set(common, base);
     }
     return await base;
@@ -411,24 +467,32 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       continue;
     }
     try {
-      const read = await readLaneWork(lane.worktreePath, await baseOf(lane.worktreePath));
+      const base = await baseOf(lane.worktreePath);
+      const read = lane.branchOnly ? await readBranchWork(lane.worktreePath, lane.branchOnly, base) : await readLaneWork(lane.worktreePath, base);
+      const backup = own.get(lane.laneId);
+      // The backup of a lane whose folder is gone may be the only copy of its files: it stays while the branch has no newer work.
+      const keepsBackup = backup != null && (read == null || (lane.branchOnly != null && (read.clean || read.tip === backup.headSha)));
+      if (backup && (keepsBackup || (base.verified && backup.fingerprint === read?.fingerprint))) {
+        report.state = "unchanged";
+        report.fingerprint = backup.fingerprint;
+        summary.unchanged += 1;
+        continue;
+      }
       // GitHub didn't answer: nothing here can say what it holds, so every backup stays and the lane is not saved.
-      if (!read.base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
-      if (read.clean) {
-        // All on GitHub: its backup, and any backup of the lane it restored, go.
-        if (own.has(lane.laneId) || restoredHere.has(lane.laneId)) await api.deleteLaneBackup(machineKey, lane.laneId, instanceId);
+      if (read && !base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
+      if (!read || read.clean) {
+        // All on GitHub: its backup, and any backup of the lane it restored, go. One that stays is only old: the next save tries again.
+        if (read && !lane.branchOnly && (backup || restoredHere.has(lane.laneId))) {
+          await api.deleteLaneBackup(machineKey, lane.laneId, instanceId).catch((error: unknown) => {
+            logger.warn("cloud.lane_backup_prune_failed", { laneId: lane.laneId, error: errorText(error) });
+          });
+        }
         report.state = "clean";
         summary.clean += 1;
         continue;
       }
-      if (own.get(lane.laneId)?.fingerprint === read.fingerprint) {
-        report.state = "unchanged";
-        report.fingerprint = read.fingerprint;
-        summary.unchanged += 1;
-        continue;
-      }
       const pack = await packLaneBackup(lane, read);
-      await uploadLaneBackup(api, { machineKey, instanceId, laneId: lane.laneId, fingerprint: read.fingerprint, pack });
+      await twice(() => uploadLaneBackup(api, { machineKey, instanceId, laneId: lane.laneId, fingerprint: read.fingerprint, pack }));
       report.state = "saved";
       report.fingerprint = read.fingerprint;
       summary.saved += 1;
@@ -445,7 +509,7 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       logger.warn("cloud.lane_backup_failed", { laneId: lane.laneId, state: report.state, error: errorText(error).slice(0, 200) });
     }
   }
-  // A lane whose folder is gone is saved only by the backup it has; without one, the report isn't current.
+  // A lane with neither a folder nor a known branch is saved only by the backup it has; without one, the report isn't current.
   for (const laneId of listed.missing ?? []) {
     const backup = own.get(laneId);
     reports.push(backup
@@ -465,8 +529,11 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       });
     }
   }
+  // The server refuses a longer list whole. A clean lane needs no line in it.
+  const named = reports.length > CLOUD_BACKUP_MAX_REPORT_LANES ? reports.filter((report) => report.state !== "clean") : reports;
+  const lanes = named.slice(0, CLOUD_BACKUP_MAX_REPORT_LANES);
   try {
-    const answer = await api.reportLaneBackups({ instanceId, reportId, complete, lanes: reports });
+    const answer = await twice(() => api.reportLaneBackups({ instanceId, reportId, complete: complete && lanes.length === named.length, lanes }));
     if (answer) {
       summary.reportId = reportId;
       summary.state = answer.state;
@@ -590,10 +657,11 @@ export async function restoreLaneBackupIfNeeded(args: {
 
 type LaneListRuntime = {
   projectRoot: string;
-  laneService: { list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<Array<{ id: string; name: string; worktreePath: string }>> };
+  laneService: { list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<Array<{ id: string; name: string; worktreePath: string; branchRef: string }>> };
 };
 
-type LaneCache = { v: 1; projects: Record<string, Array<{ laneId: string; laneName: string | null; worktreePath: string }>> };
+type CachedLane = { laneId: string; laneName: string | null; worktreePath: string; branch: string | null };
+type LaneCache = { v: 2; projects: Record<string, CachedLane[]> };
 
 /**
  * The lanes of every project on the computer, for the backup. A project
@@ -601,22 +669,22 @@ type LaneCache = { v: 1; projects: Record<string, Array<{ laneId: string; laneNa
  * project not open since the brain started is read from that file (nothing
  * in it changed through ADE), and one the file doesn't know is opened. A
  * project that can't be read makes the list incomplete, so the report is not
- * current. Only lanes whose folder is on disk count.
+ * current. A lane whose folder is gone is listed by its branch.
  */
 export function createBackupLaneLister(deps: {
   cachePath: string;
-  projects: () => Array<{ projectId: string; booted: () => Promise<LaneListRuntime | null>; open: () => Promise<LaneListRuntime> }>;
+  projects: () => Array<{ projectId: string; rootPath: string; booted: () => Promise<LaneListRuntime | null>; open: () => Promise<LaneListRuntime> }>;
   projectKey: (projectRoot: string) => string | null;
   logger: Logger;
 }): () => Promise<LaneList> {
   const readCache = (): LaneCache => {
     try {
       const parsed = JSON.parse(fs.readFileSync(deps.cachePath, "utf8")) as Partial<LaneCache>;
-      if (parsed?.v === 1 && parsed.projects && typeof parsed.projects === "object") return { v: 1, projects: parsed.projects };
+      if (parsed?.v === 2 && parsed.projects && typeof parsed.projects === "object") return { v: 2, projects: parsed.projects };
     } catch {
       // Missing or unreadable: every project is opened once.
     }
-    return { v: 1, projects: {} };
+    return { v: 2, projects: {} };
   };
   const writeCache = (cache: LaneCache): void => {
     try {
@@ -630,7 +698,7 @@ export function createBackupLaneLister(deps: {
   };
   return async () => {
     const cache = readCache();
-    const next: LaneCache = { v: 1, projects: {} };
+    const next: LaneCache = { v: 2, projects: {} };
     const lanes: BackupLane[] = [];
     const missing: string[] = [];
     let complete = true;
@@ -638,19 +706,23 @@ export function createBackupLaneLister(deps: {
       try {
         let runtime = await project.booted();
         const cached = cache.projects[project.projectId];
-        let rows: Array<{ laneId: string; laneName: string | null; worktreePath: string }>;
+        let rows: CachedLane[];
         if (!runtime && cached) {
           rows = cached;
         } else {
           runtime ??= await project.open();
           rows = (await runtime.laneService.list({ includeArchived: true, includeStatus: false }))
-            .map((lane) => ({ laneId: lane.id, laneName: lane.name ?? null, worktreePath: lane.worktreePath }));
+            .map((lane) => ({ laneId: lane.id, laneName: lane.name ?? null, worktreePath: lane.worktreePath, branch: lane.branchRef?.replace(/^refs\/heads\//, "").replace(/^(?:refs\/remotes\/)?origin\//, "") || null }));
         }
         next.projects[project.projectId] = rows;
         const key = runtime ? deps.projectKey(runtime.projectRoot) : null;
         for (const row of rows) {
           if (!row.worktreePath || !fs.existsSync(row.worktreePath)) {
-            missing.push(row.laneId);
+            if (row.branch && fs.existsSync(project.rootPath)) {
+              lanes.push({ laneId: row.laneId, laneName: row.laneName, worktreePath: project.rootPath, branchOnly: row.branch, projectKey: key ?? deps.projectKey(project.rootPath) });
+            } else {
+              missing.push(row.laneId);
+            }
             continue;
           }
           lanes.push({ laneId: row.laneId, laneName: row.laneName, worktreePath: row.worktreePath, projectKey: key ?? deps.projectKey(row.worktreePath) });

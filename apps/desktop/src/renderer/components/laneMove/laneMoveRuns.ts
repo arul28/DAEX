@@ -246,11 +246,12 @@ function isMissingSourceCheck(error: unknown): boolean {
 }
 
 /** What the lane's files on the source are since the batch carried them. */
-type SourceFiles = "same" | "changed" | "unknown";
+type SourceFiles = "same" | "changed" | "elsewhere" | "unknown";
 
 /**
  * Whether the lane's Git work on the source changed after the batch carried
- * it (a new commit or an edited file). `unknown`: the source's ADE is older
+ * it (a new commit or an edited file). `elsewhere`: another lane or the main
+ * folder on that computer has work that isn't on GitHub. `unknown`: the source's ADE is older
  * and has no such check, which keeps the computer too. Throws when the
  * source can't be read, which keeps the computer.
  */
@@ -258,7 +259,8 @@ async function filesOnSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promi
   try {
     const result = await window.ade.agentChat.crossMachineBatchSourceChanged({ batchId: run.id }, run.pin);
     if (result.changed) console.warn("[laneMove] the source lane changed after the move", { batchId: run.id, reason: result.reason ?? null });
-    return result.changed === true ? "changed" : "same";
+    if (result.changed !== true) return "same";
+    return result.elsewhere === true ? "elsewhere" : "changed";
   } catch (error) {
     if (isMissingSourceCheck(error)) {
       console.warn("[laneMove] the source ADE can't check its lane files; keeping the computer", { batchId: run.id, error: errorText(error) });
@@ -269,7 +271,10 @@ async function filesOnSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promi
   }
 }
 
-function filesLeftMessage(files: "changed" | "unknown", targetName: string): string {
+function filesLeftMessage(files: Exclude<SourceFiles, "same">, targetName: string): string {
+  if (files === "elsewhere") {
+    return `The ${ADE_CLOUD_NAME} computer also has work from outside this lane that isn't on GitHub, so ${BRAND.NAME} kept the computer. Push it to GitHub first.`;
+  }
   return files === "changed"
     ? `Files on the lane changed on ${ADE_CLOUD_NAME} after the move, so ${BRAND.NAME} kept the computer. Push them to GitHub, then pull the branch on ${targetName}.`
     : `The ${BRAND.NAME} on the lane's ${ADE_CLOUD_NAME} computer is too old to check for files that changed after the move, so ${BRAND.NAME} kept the computer. Push its work to GitHub, then pull the branch on ${targetName}.`;

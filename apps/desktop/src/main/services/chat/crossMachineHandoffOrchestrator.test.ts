@@ -1137,13 +1137,21 @@ describe("handoff git bundle", () => {
       },
       changed: true,
     },
-  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed }) => {
+    // The delete takes the whole computer, so work the move never carried keeps it too.
+    { label: "work off GitHub in the main folder", change: () => {}, mainFolderCommits: 1, changed: true },
+  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, mainFolderCommits = 0 }) => {
     const { source } = makeRepos();
     // The work the move carries: an edit and an untracked file.
     fs.writeFileSync(path.join(source, "edit.txt"), "carried\n");
     fs.writeFileSync(path.join(source, "new.txt"), "new\n");
     const summary = { id: "lane-1", name: "feature", laneType: "worktree", branchRef: "feature", worktreePath: source } as LaneSummary;
-    const laneService = { getSummary: async () => summary, list: async () => [summary] };
+    const main = { id: "lane-main", name: "main", laneType: "primary", branchRef: "main", worktreePath: source } as LaneSummary;
+    const laneService = {
+      getSummary: async () => summary,
+      list: async () => [summary, main],
+      // The moved lane's own work travels with it: only the other lanes are asked.
+      readUnsavedWork: async (laneId: string) => ({ dirty: false, unpushedCommits: laneId === main.id ? mainFolderCommits : 1 }),
+    };
     const kv = new Map<string, unknown>();
     const store = createCrossMachineHandoffSource({
       runGit,

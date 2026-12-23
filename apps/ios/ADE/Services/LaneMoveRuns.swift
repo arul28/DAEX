@@ -503,6 +503,9 @@ final class LaneMoveRuns: ObservableObject {
       }
       if change.changed {
         laneMoveLog.notice("lane_move source_files_check=changed")
+        if change.elsewhere == true {
+          return .pushFirst("The \(cloud) computer also has work from outside this lane that isn't on GitHub, so \(Brand.name) kept the computer. Push it to GitHub first.")
+        }
         return .pushFirst("Files on the lane changed on \(cloud) after the move, so \(Brand.name) kept the computer. Push them to GitHub, then pull the branch on \(run.targetName).")
       }
       return .clear

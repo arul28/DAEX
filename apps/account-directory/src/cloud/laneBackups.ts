@@ -3,9 +3,11 @@ import {
   CLOUD_BACKUP_MAX_ACCOUNT_BYTES,
   CLOUD_BACKUP_MAX_BYTES,
   CLOUD_BACKUP_MAX_PART_BYTES,
+  CLOUD_BACKUP_MAX_REPORT_LANES,
   CLOUD_BACKUP_NOT_SAVED_SENTENCE,
   CLOUD_BACKUP_TOO_LARGE_SENTENCE,
   CLOUD_PATHS,
+  idleHeldKindOf,
   type CloudBackupKind,
   type CloudBackupLaneReport,
   type CloudBackupLaneState,
@@ -58,8 +60,7 @@ const UPLOAD_ID = /^[0-9a-f]{32}$/;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
 const SHA = /^[0-9a-f]{40,64}$/;
 const KINDS: ReadonlySet<string> = new Set(["bundle", "patch"]);
-/** Most lanes one report names, and most problems kept on the row. */
-const MAX_REPORT_LANES = 200;
+/** Most problems kept on the row. */
 const MAX_PROBLEMS = 20;
 /** The account's backups in one list. */
 const LIST_LIMIT = 200;
@@ -503,7 +504,7 @@ const LANE_STATES: ReadonlySet<CloudBackupLaneState> = new Set(["clean", "saved"
 
 /** The report's lanes, checked; null when unreadable. */
 export function readBackupLanes(value: unknown): CloudBackupLaneReport[] | null {
-  if (!Array.isArray(value) || value.length > MAX_REPORT_LANES) return null;
+  if (!Array.isArray(value) || value.length > CLOUD_BACKUP_MAX_REPORT_LANES) return null;
   const lanes: CloudBackupLaneReport[] = [];
   for (const entry of value) {
     if (!entry || typeof entry !== "object") return null;
@@ -544,8 +545,9 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
   for (const lane of lanes) {
     if (lane.state === "clean") continue;
     if ((lane.state === "saved" || lane.state === "unchanged") && lane.fingerprint && saved.get(lane.laneId) === lane.fingerprint) continue;
+    // Both caps report `too_large`; the account's is told apart by its sentence.
     const reason = lane.state === "too_large"
-      ? CLOUD_BACKUP_TOO_LARGE_SENTENCE
+      ? lane.reason && idleHeldKindOf(lane.reason) === "account_full" ? CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE : CLOUD_BACKUP_TOO_LARGE_SENTENCE
       : lane.reason ?? CLOUD_BACKUP_NOT_SAVED_SENTENCE;
     problems.push({ laneId: lane.laneId, laneName: lane.laneName ?? null, reason });
   }

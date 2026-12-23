@@ -39563,6 +39563,7 @@ async function runServe(
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
         projects: () => projectRegistry.list().map((record) => ({
           projectId: record.projectId,
+          rootPath: record.rootPath,
           booted: () => bootedProjectRuntime(record.projectId),
           open: async () => (await scopeRegistry.get(record.projectId)).runtime,
         })),

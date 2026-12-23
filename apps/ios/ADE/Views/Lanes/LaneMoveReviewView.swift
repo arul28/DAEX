@@ -284,7 +284,7 @@ struct LaneMoveReviewView: View {
     case .done: return run.deletesComputer ? "Moved. The \(cloud) computer is deleted." : "Moved. Everything arrived."
     case .deleteFailed: return "Everything arrived, but the \(cloud) computer is still there."
     case .moveAgain: return "Everything the move carried arrived. The lane on \(cloud) has more since, so its computer is kept. Move the lane again to bring it."
-    case .pushFirst: return "Everything the move carried arrived, but the lane's files on \(cloud) may have changed since, so its computer is kept. Push to GitHub and delete commits the lane's files there, pushes them to its branch, checks nothing is left off GitHub, then deletes the computer. Then pull the branch on \(run.targetName)."
+    case .pushFirst: return "Everything the move carried arrived, but its \(cloud) computer may have files that aren't on GitHub, so it is kept. Push to GitHub and delete commits the files in its lanes, pushes them to their branches, checks nothing is left off GitHub, then deletes the computer. Then pull the branch on \(run.targetName)."
     case .failed:
       if run.computer != nil { return "Not all of it arrived. The \(cloud) computer is kept, so nothing is lost." }
       if run.kind == .restore, run.fromComputer != nil { return "Not all of it arrived. The lane stays in your account, so nothing is lost." }
