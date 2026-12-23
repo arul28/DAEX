@@ -4,7 +4,7 @@ import path from "node:path";
 
 /**
  * Low-level, Windows-lock-resilient synchronous file I/O primitives shared by
- * `layerStore`, `layerVerifier`, `zstdPatch`, and `layerApplier`.
+ * `layerStore`, `layerVerifier`, `zstdPatch`, `layerApplier`, and `lockFile`.
  *
  * Pure Node built-ins only (`node:crypto`, `node:fs`, `node:path`).
  */

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import { processWide } from "../shared/processWide";
 
 /**
  * How long to wait for another writer before giving up. `sleepSync` blocks
@@ -52,6 +53,9 @@ export class SyncFileLockError extends Error {
 /** What a lock file says about its holder. An older build wrote the bare nonce. */
 type LockOwner = { nonce: string; pid: number | null; host: string | null };
 
+/** The locks this process holds now. (Unlike `lockFile.ts`, this lock also names its host.) */
+const heldNonces = processWide("syncFileLock.held", () => new Set<string>());
+
 function readLockOwner(raw: string): LockOwner | null {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -93,7 +97,10 @@ function snapshotLock(lockPath: string): { raw: string; mtimeMs: number } | null
 function isStale(snapshot: { raw: string; mtimeMs: number }, host: string): boolean {
   if (Date.now() - snapshot.mtimeMs > LOCK_CEILING_MS) return true;
   const owner = readLockOwner(snapshot.raw);
-  return owner?.pid != null && owner.host === host && !processAlive(owner.pid);
+  if (owner?.pid == null || owner.host !== host) return false;
+  // This process knows its own locks. Any other under its id is from an
+  // earlier process that had the same id.
+  return owner.pid === process.pid ? !heldNonces.has(owner.nonce) : !processAlive(owner.pid);
 }
 
 function sleepSync(ms: number): void {
@@ -110,6 +117,7 @@ function acquire(lockPath: string, nonce: string, options: SyncFileLockOptions):
     try {
       fd = fs.openSync(lockPath, "wx");
       fs.writeFileSync(fd, JSON.stringify({ nonce, pid: process.pid, host }));
+      heldNonces.add(nonce);
       return fd;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -157,6 +165,7 @@ function acquire(lockPath: string, nonce: string, options: SyncFileLockOptions):
 }
 
 function release(fd: number, lockPath: string, nonce: string): void {
+  heldNonces.delete(nonce);
   try {
     fs.closeSync(fd);
   } catch {

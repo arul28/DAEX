@@ -519,6 +519,8 @@ export type AccountBridge = {
   /** What a promo code gives a new account: the account server's public lookup, with no token. */
   promoOffer(code: string): Promise<PromoOffer>;
   signOut(): AdeAccountStatus;
+  /** Waits, without stopping the app, for another process that is busy with the file a sign-out must write. */
+  waitUntilSignOutCanSave(): Promise<void>;
   /**
    * Deletes the signed-in account (`POST /account/delete`) with this
    * computer's account token, here in main, then signs out. Throws a plain
@@ -1003,6 +1005,10 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       return toAccountStatus(status, configured());
     },
 
+    waitUntilSignOutCanSave: async () => {
+      await service().waitUntilSessionWritable?.();
+    },
+
     deleteAccount: async () => {
       let answer: { status: number; body: unknown };
       try {
@@ -1028,6 +1034,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       options.logger?.info("account.deleted", {});
       // The account is gone; this computer's session goes with it.
       const accountService = service();
+      await accountService.waitUntilSessionWritable?.();
       const status = accountService.signOut();
       accountMachineNames.clear();
       reconcileLocalMachines(null, { signedOut: true });
@@ -1344,6 +1351,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       }
       // Unconditional: the brain may have signed out first on hearing the
       // removal, and this notice ("you did this here") is the right one.
+      await service().waitUntilSessionWritable?.();
       service().signOut({ reason: "removed_here", removedAt: new Date().toISOString() });
       accountMachineNames.clear();
       reconcileLocalMachines(null, { signedOut: true });

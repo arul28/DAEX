@@ -53,9 +53,11 @@ Renderer components are under `renderer/components/`.
   brain refresh broker.
 - `apps/ade-cli/src/services/account/accountAuthService.ts`,
   `sharedAccountAuthService.ts`, `cliRefreshBroker.ts`,
-  `brokeredAccountToken.ts`, `accountSessionRotationJournal.ts`: session
+  `brokeredAccountToken.ts`, `accountSessionRotationJournal.ts`,
+  `accountUnsavedSession.ts`: session
   state, the brain-owned refresh (and its compare-and-refresh answer to a
-  refused token), the rotation journal. See
+  refused token), the rotation journal, the spare file for a refreshed
+  sign-in. See
   [Account session state](#account-session-state-is-a-four-state-not-a-boolean).
 - `apps/ade-cli/src/services/account/accountMachineDirectoryService.ts`:
   machine directory ownership. Logout or an account switch removes only that
@@ -1336,7 +1338,11 @@ destroys good sessions.
 - **Rotation is crash-safe.** `accountSessionRotationJournal.ts` records an
   exchange start; a surviving entry means the token may be consumed, so the
   next `invalid_grant` is not definitive. `tryBegin` compare-and-swaps it, so a
-  live peer is waited out, never raced.
+  live peer is waited out, never raced. A refresh does not start while another
+  process holds the credential file, and the new sign-in goes to
+  `accountUnsavedSession.ts` until the credential file has it.
+- **A sign-in is done only when it is saved.** `persistSession` reads the
+  record back and throws otherwise; `daex login` then exits 1.
 - **Every mutation logs** one `account.session_mutation` line (action, reason,
   source, a truncated hash of the token).
 

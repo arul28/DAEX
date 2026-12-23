@@ -274,7 +274,7 @@ export class AndroidEmulatorOwnersStore {
           writeFileAtomic(this.filePath, `${JSON.stringify(data, null, 2)}\n`);
         }
         return result;
-      }, { waitMs: 2_000, label: "the Android emulator owner file", staleAfterMs: 30_000 });
+      }, { waitMs: 2_000, label: "the Android emulator owner file" });
     } catch (error) {
       this.onError?.(error instanceof ExclusiveFileLockTimeoutError ? "lock" : "write", error);
       return null;
