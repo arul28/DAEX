@@ -3521,6 +3521,8 @@ declare global {
             forcePinned?: boolean;
             mode?: "full" | "lifecycle";
             sessionIds?: readonly string[];
+            /** The feed may have missed events (a gap, a restarted brain, a new link): read the chat again. */
+            onResync?: () => void;
           },
         ) => () => void;
         slashCommands: (

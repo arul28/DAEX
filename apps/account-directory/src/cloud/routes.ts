@@ -4,7 +4,7 @@ import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
 import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
-import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
+import { handleCloudWakeRequest, isCloudWakeRequest, type LinuxTimedWakeCheck, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
 import { captureCloudAction, captureCloudSafety, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
@@ -220,6 +220,7 @@ import {
   recordBootReport,
   rollbackFailedRestingUpdate,
   startCloudUpdate,
+  triesNewerImage,
   updateCheckOf,
   withUpdateFacts,
 } from "./updates";
@@ -834,9 +835,11 @@ export function macTimedWake(env: CloudEnv): MacTimedWake {
 /**
  * Gate for a Linux computer's timed wake (`runCloudWakes`) before pinging its
  * wake URL: enforces the same block, credits, awake-cap, and delete-claim
- * checks as Mac/event wakes, and skips computers that are already awake.
+ * checks as Mac/event wakes, and skips computers that are already awake. One
+ * whose last update failed is woken here (`woken`), as every other wake does it:
+ * the ping would start the image that failed again.
  */
-export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; instance_id: string }, now: number) => Promise<"ok" | "awake" | "gone" | `refused:${string}`> {
+export function linuxTimedWakeCheck(env: CloudEnv): LinuxTimedWakeCheck {
   return async (row, now) => {
     const computer = await ownedComputer(env, row.user_id, row.instance_id);
     if (!computer) return "gone";
@@ -858,6 +861,7 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
     }
+    if (computer.update_state === "failed") return wakeRestingComputer(env, row.user_id, row.instance_id, now, "timed_wake");
     if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
@@ -1189,6 +1193,60 @@ async function finishRestingUpdateWake(
 }
 
 /**
+ * The answer of a wake whose computer another request changed first: its state
+ * when it is awake or that update still runs. Null when the other request
+ * ended and left it asleep, so this wake goes on, from the row as it is now.
+ */
+async function wokenByAnother(env: CloudEnv, provider: CloudProvider, computer: ComputerRow): Promise<{ status: string; updated: boolean } | null> {
+  const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+  if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) return { status: seen.status, updated: true };
+  const row = await ownedComputer(env, computer.user_id, computer.instance_id);
+  if (!row || isUpdateOrRollbackInFlight(row)) return { status: "updating", updated: true };
+  Object.assign(computer, row);
+  return null;
+}
+
+/**
+ * Puts a computer stranded on a failed update image back on the version before
+ * (`rollbackFailedRestingUpdate`), as its wake. Null when it could not: the
+ * wake goes on without it. A refusal that a later try can't change throws.
+ */
+async function goBackOnWake(
+  env: CloudEnv,
+  provider: CloudProvider,
+  computer: ComputerRow,
+  now: number,
+  wakeReason: string,
+  waitUntil?: CloudWaitUntil,
+): Promise<{ status: string; updated: boolean } | null> {
+  const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
+  if (rolled.outcome === "already_in_flight") return await wokenByAnother(env, provider, computer);
+  if (rolled.outcome === "rolled_back") {
+    let status = rolled.status;
+    if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+      status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+    }
+    return { status, updated: true };
+  }
+  if (rolled.outcome === "rollback_failed") {
+    const providerError = rolled.providerError;
+    if (
+      providerError
+      && (providerError.code === "instance_suspended"
+        || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
+    ) {
+      throw providerError;
+    }
+    logCloud("cloud.wake_rollback_fallback", {
+      instanceId: computer.instance_id,
+      wakeReason,
+      code: providerError?.code ?? "unknown",
+    });
+  }
+  return null;
+}
+
+/**
  * Wakes a computer, updating a resting Linux computer to its channel's checked
  * automatic image (`auto_update_<channel>`) first when behind. Updating on
  * wake keeps computers current even if an older brain's idle updater could not
@@ -1217,41 +1275,21 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
+    let targets = await readUpdateTargets(env);
+    await followAccountTrack(env, computer, now, { targets });
     // Stranded on a failed update image whose computer went to rest before rolling back:
     // roll it back to its compatible `previous_template` instead of booting the dead image again.
-    if (needsFailedUpdateRollbackOnWake(computer)) {
-      const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
-      if (rolled.outcome === "already_in_flight") {
-        const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-        return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
-      }
-      if (rolled.outcome === "rolled_back") {
-        let status = rolled.status;
-        if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
-          status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
-        }
-        return { status, updated: true };
-      }
-      if (rolled.outcome === "rollback_failed") {
-        const providerError = rolled.providerError;
-        if (
-          providerError
-          && (providerError.code === "instance_suspended"
-            || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
-        ) {
-          throw providerError;
-        }
-        logCloud("cloud.wake_rollback_fallback", {
-          instanceId: computer.instance_id,
-          wakeReason,
-          code: providerError?.code ?? "unknown",
-        });
-      }
-      // `blocked_db_compat`, `cooldown`, or transient `rollback_failed`: fall through to check
-      // whether a newer channel image can rescue it, or fall back to a normal wake.
+    // When that didn't work before, a newer channel image goes first, and going back is what a refusal of it leaves.
+    const stranded = needsFailedUpdateRollbackOnWake(computer);
+    const newerFirst = stranded && triesNewerImage(computer, targets, now);
+    if (stranded && !newerFirst) {
+      const back = await goBackOnWake(env, provider, computer, now, wakeReason, waitUntil);
+      if (back) return back;
+      // Not possible now (the disk, the cooldown, a passing refusal): a newer channel image can
+      // still rescue it, else it wakes as it is. The settings can have changed while the provider answered.
+      targets = await readUpdateTargets(env);
+      await followAccountTrack(env, computer, now, { targets });
     }
-    const targets = await readUpdateTargets(env);
-    await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) {
       let started: { status: string; templateVersion: string } | null = null;
@@ -1267,14 +1305,14 @@ async function wakeOrUpdateComputer(
       } catch (error) {
         if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
         if (error instanceof CloudUpdateInProgressError) {
-          // Another concurrent wake already claimed the update: never issue a competing start.
-          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-          return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+          // Another concurrent wake already claimed the update: never issue a competing start while it runs.
+          const other = await wokenByAnother(env, provider, computer);
+          if (other) return other;
         }
         logCloud("cloud.wake_update_fallback", {
           instanceId: computer.instance_id,
           wakeReason,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
+          code: error instanceof CloudProviderError ? error.code : error instanceof CloudUpdateInProgressError ? "claimed_by_another" : "unknown",
         });
       }
       if (started) {
@@ -1286,6 +1324,10 @@ async function wakeOrUpdateComputer(
           status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
         }
         return { status, updated: true };
+      }
+      if (newerFirst) {
+        const back = await goBackOnWake(env, provider, computer, now, wakeReason, waitUntil);
+        if (back) return back;
       }
     }
   }

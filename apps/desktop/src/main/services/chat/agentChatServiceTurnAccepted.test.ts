@@ -245,14 +245,16 @@ describe("a project drive that does not answer", () => {
     try {
       setDrive(false);
       const stopped = service.sendMessage({ sessionId, text: "stopped", clientSendId: "c" });
+      // Back to its client, which keeps the text.
+      const refused = expect(stopped).rejects.toThrow(/stopped before/);
       await service.interrupt({ sessionId });
-      await stopped;
+      await refused;
       const late = service.sendMessage({ sessionId, text: "late", clientSendId: "d" });
       await vi.advanceTimersByTimeAsync(HELD_SEND_LIMIT_MS);
       await late;
-      // Both stay in the chat, for the client that no longer listens and for Retry.
-      expect(texts()).toEqual(["stopped", "late"]);
-      expect(written("done").map((event) => event.status)).toEqual(["interrupted", "failed"]);
+      // It stays in the chat, for the client that no longer listens and for Retry.
+      expect(texts()).toEqual(["late"]);
+      expect(written("done").map((event) => event.status)).toEqual(["failed"]);
       expect(written("error")).toEqual([expect.objectContaining({
         errorInfo: expect.objectContaining({ category: "busy", code: "storage_read_failed" }),
       })]);
@@ -267,11 +269,11 @@ describe("a project drive that does not answer", () => {
       // A client that gave up on the answer asks again with the same id.
       const again = service.sendMessage({ sessionId, text: "first", clientSendId: "a" });
       await vi.advanceTimersByTimeAsync(40_000);
-      expect(texts()).toEqual(["stopped", "late"]);
+      expect(texts()).toEqual(["late"]);
       setDrive(true);
       await vi.advanceTimersByTimeAsync(1_000);
       await Promise.all([first, second, again]);
-      expect([...new Set(texts().slice(2))]).toEqual(["first", "second"]);
+      expect([...new Set(texts().slice(1))]).toEqual(["first", "second"]);
       expect(written("user_message").filter((event) => event.clientSendId === "a")).toHaveLength(1);
     } finally {
       vi.useRealTimers();

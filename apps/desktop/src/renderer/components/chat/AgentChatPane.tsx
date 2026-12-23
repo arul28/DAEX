@@ -45,7 +45,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, ArrowUpRight, CircleNotch, ClockCountdown, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
 import { proofDrawerFocus, type ProofDrawerFocus } from "../../../shared/proofDrawerModel";
-import { providerSupportsPerTaskStop } from "../../../shared/chatStopModes";
+import { providerSupportsPerTaskStop, stopModeClearsQueue } from "../../../shared/chatStopModes";
 import {
   inferAttachmentType,
   mergeAttachments,
@@ -321,6 +321,7 @@ import { chatApiPin, chatComputerAwayFailure, chatReadFailure, requireChatPin, w
 import { beginChatSendTiming, noteChatSendBubbleShown, noteChatSendTimingEvent, type ChatSendTimingHandle } from "./chatSendTiming";
 import {
   deliveredSendsFor,
+  forgetDeliveredSend,
   forgetUnconfirmedSend,
   isSendDelivered,
   countSentMessagesInEnvelopes,
@@ -390,6 +391,7 @@ import {
   detachedLiveBufferSeed,
   isChatHistoryWindowPage,
   type ChatHistoryWindowPage,
+  liveTranscriptTurnId,
   mergeChatHistoryRead,
   mergeOlderChatHistoryPageWithCap,
   olderHistoryCursorAfterTrim,
@@ -507,10 +509,11 @@ import {
   findUserMessageForTurn,
   parentUserMessageAt,
   resolveCloudTurnCutShort,
+  transcriptHasUnfinishedTurn,
   resolveTurnActive,
   rowSaysTurnEnded,
 } from "./chatTurnState";
-import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
+import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting, peekChatSendStart } from "./chatSendStarts";
 import {
   beginCardAnswer,
   clearRestoredPendingInputDraft,
@@ -647,6 +650,7 @@ import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
 import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
 import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
+import { CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
@@ -703,11 +707,33 @@ import { carriedMachineFiles, draftContentFor, isSameMachine, type ComposerDraft
 import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
-import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
+import { adeCloudQueueGaveUpOn, adeCloudQueueHoldsMessage, cancelAdeCloudQueuedMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, refreshAdeCloudChatQueue, takeBackAdeCloudQueuedMessage, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
 import { cloudQueueWaitExpiresAtMs, cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { CloudComputerChangeStrip, useCloudComputerChange } from "./CloudComputerChangeStrip";
+import { oneReadAtATime, useChatFeedCatchUp } from "./useChatFeedCatchUp";
+import {
+  addOutgoingMessage,
+  chatSendGoingOut,
+  dropOutgoingMessages,
+  keepWaitingSend,
+  noteRowsBeforeSend,
+  outgoingMessagesOf,
+  outgoingPlace,
+  patchOutgoingMessage,
+  renameOutgoingMessage,
+  rowsWithWords,
+  steerReachedAgent,
+  takeBackSendingMessages,
+  takeChatSendTurn,
+  waitingSteerOfSend,
+  wasThereBeforeSend,
+  type OutgoingMessage,
+} from "./outgoingMessages";
+import { useOutgoingMessages, useShownOutgoingMessages, useSlowSendNote } from "./useOutgoingMessages";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
+import { useRestingMentionModels } from "./useRestingMentionModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
 import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
@@ -3951,6 +3977,10 @@ export function isMatchingOptimisticUserMessage(
 ): boolean {
   if (committed.sessionId !== optimistic.sessionId) return false;
   if (committed.event.type !== "user_message" || optimistic.event.type !== "user_message") return false;
+  // The send's id settles it: the same words sent a minute ago are another message.
+  const sendId = optimistic.event.clientSendId;
+  if (sendId && committed.event.clientSendId) return committed.event.clientSendId === sendId;
+  if (sendId && wasThereBeforeSend(sendId, committed)) return false;
   if (isQueuedSteer(committed.event) || optimistic.event.steerId) return false;
   if (userMessageVisibleText(committed.event) !== userMessageVisibleText(optimistic.event)) return false;
 
@@ -6726,6 +6756,8 @@ function AgentChatPaneContent({
     sessionId: string;
     envelope: AgentChatEventEnvelope;
     preSend?: boolean;
+    /** The chat's computer took it: the bubble waits only for its row now. */
+    answered?: true;
   } | null>(() => {
     // A launch that opened this chat after creating it hands over its first
     // message, so the bubble is on the first frame (see `chatLaunchDock`).
@@ -6733,6 +6765,9 @@ function AgentChatPaneContent({
     return firstMessage && lockSessionId ? { sessionId: lockSessionId, envelope: firstMessage } : null;
   });
   const optimisticOutgoingMessageRef = useRef<typeof optimisticOutgoingMessage>(optimisticOutgoingMessage);
+  // The box was cleared by a send and has not been drawn empty yet: a second Enter now is the same one.
+  const composerJustClearedRef = useRef(false);
+  useLayoutEffect(() => { composerJustClearedRef.current = false; });
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [handoffModelId, setHandoffModelId] = useState("");
   const [handoffReasoningEffort, setHandoffReasoningEffort] = useState<string | null>(null);
@@ -7169,7 +7204,7 @@ function AgentChatPaneContent({
    * closes before the last check puts each one's text and attachments in its
    * chat's saved draft.
    */
-  const sendsInDoubtRef = useRef<Map<string, UnsentSendRestore & { storageKey: string; clientSendId: string; arrived: () => boolean }>>(new Map());
+  const sendsInDoubtRef = useRef<Map<string, UnsentSendRestore & { storageKey: string; clientSendId: string; arrived: () => boolean; takenBackBy: () => OutgoingMessage["takenBackBy"]; leavePane: () => void }>>(new Map());
   /**
    * A send's list update (the chat's recency and running state), held until
    * the frame with the bubble and the cleared composer is drawn. Anything that
@@ -8123,6 +8158,10 @@ function AgentChatPaneContent({
     renderedSessionId
     && (trimmedHeadSessionIds.has(renderedSessionId) || (olderHistoryCursorBySession[renderedSessionId] ?? 0) > 0),
   );
+  // Messages to a chat that is busy, from Enter until its computer has written them.
+  const outgoing = useOutgoingMessages(renderedSessionId === selectedSessionId ? renderedSessionId : null, selectedEvents);
+  const outgoingBubblesFor = outgoing.bubblesFor;
+  const optimisticBubble = useSlowSendNote(optimisticOutgoingMessage?.envelope ?? null, optimisticOutgoingMessage?.answered === true);
   // Shared with the live transcript list, which applies it to streamed text the
   // pane has not committed yet.
   const buildEventsForDisplay = useCallback((events: AgentChatEventEnvelope[]) => {
@@ -8133,13 +8172,19 @@ function AgentChatPaneContent({
     // (`noteSendBubble`), so a new message with the same words still shows.
     const shouldRenderOptimistic =
       optimisticOutgoingMessage
+      && optimisticBubble
       && optimisticOutgoingMessage.sessionId === renderedSessionId
       && (optimisticOutgoingMessage.preSend === true || !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope))
       && !queued.some((envelope) => envelope.timestamp === optimisticOutgoingMessage.envelope.timestamp);
     const baseEvents = shouldRenderOptimistic
-      ? [...withQueued, optimisticOutgoingMessage.envelope]
+      ? [...withQueued, optimisticBubble]
       : withQueued;
-    const displayEvents = chatDisplayEvents(baseEvents);
+    // The queue's own bubble takes the place of the one its send showed.
+    const outgoingBubbles = outgoingBubblesFor(events)
+      .filter(({ event }) => event.type !== "user_message" || !cloudQueuedBubbles.open.some((message) => message.messageId === event.clientSendId));
+    const displayEvents = outgoingBubbles.length
+      ? [...chatDisplayEvents(baseEvents), ...outgoingBubbles]
+      : chatDisplayEvents(baseEvents);
     // A launching chat shows its prompt, setup card and queued messages until
     // the real transcript carries them (each stand-in yields to its real row),
     // and stays visible if only non-visual control events landed while a
@@ -8154,7 +8199,7 @@ function AgentChatPaneContent({
       return buildChatLaunchThreadEvents(chatLaunch, displayEvents);
     }
     return displayEvents;
-  }, [chatLaunch, cloudQueuedBubbles.envelopes, launchQueuesComposer, optimisticOutgoingMessage, renderedHeadTrimmedOrPaged, renderedSessionId]);
+  }, [chatLaunch, cloudQueuedBubbles.envelopes, cloudQueuedBubbles.open, launchQueuesComposer, optimisticBubble, optimisticOutgoingMessage, outgoingBubblesFor, renderedHeadTrimmedOrPaged, renderedSessionId]);
   const selectedEventsForDisplay = useMemo(
     () => buildEventsForDisplay(selectedEvents),
     [buildEventsForDisplay, selectedEvents],
@@ -8949,21 +8994,6 @@ function AgentChatPaneContent({
       && selectedSession?.awaitingInput === true
       // The answer that clears it is on its way.
       && closingPendingInputsOf(closingInputs, composerSessionId).length === 0);
-  // A send this window made whose turn the transcript does not show yet shows
-  // the turn as starting (`useComposerSendStart`).
-  const { sendStarting, composerTurnActive } = useComposerSendStart({
-    composerSessionId,
-    renderedSessionId,
-    events: selectedEvents,
-    turnActive,
-    turnActiveHeld: composerSessionId ? turnActiveBySessionState[composerSessionId] === true : false,
-    computerResting: chatComputerResting,
-    computerGone: chatComputerGone,
-    machineEntry: chatMachineEntry,
-    cloudLaneComputers: chatCloudLaneComputers,
-    // A resting scope's queued messages wait calmly ("On its way"): the composer stays free.
-    queuedOpen: scopeComputerResting ? NO_QUEUED_OPEN : cloudQueuedBubbles.open,
-  });
   const launchStartingFirstTurn = useMemo(() => isChatLaunchStartingFirstTurn({
     chatLaunch,
     events: selectedEvents,
@@ -8978,8 +9008,6 @@ function AgentChatPaneContent({
     () => (launchStartingFirstTurn ? chatLaunchFirstTurnStartedAtMs(chatLaunch) : null),
     [chatLaunch, launchStartingFirstTurn],
   );
-  const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
-  composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
   const cloudQueueRef = useRef(cloudQueue);
   cloudQueueRef.current = cloudQueue;
   // A sponsored card under the last finished reply, only on a Free-plan chat on
@@ -10599,6 +10627,13 @@ function AgentChatPaneContent({
     });
     return [...ordered, ...extras];
   }, [availableModelIds, modelCatalogScopeKey, runtimeCatalogVersion, selectedSessionModelId]);
+  const mentionModels = useRestingMentionModels({
+    sessionId: selectedSessionId,
+    away: chatComputerAway != null,
+    scopeKey: modelCatalogScopeKey,
+    pin: chatRuntimePin,
+    knownIds: handoffAvailableModelIds,
+  });
   const canShowHandoff = Boolean(
     lockSessionId
       && selectedSessionId
@@ -10912,22 +10947,36 @@ function AgentChatPaneContent({
       // Fall back to direct model discovery probes below.
     }
 
+    // The computer did not answer (off, or no connection): what it said last
+    // stays. An empty list would read as a computer with no models.
+    const lastStatus = peekAiStatusCached(runtimeProjectRoot, scope.statusPin);
+    const lastModelIds = lastStatus ? orderAvailableModelIds(deriveConfiguredModelIds(lastStatus, { includeDroid: true })) : [];
+    let unanswered = 0;
+    const noAnswer = () => {
+      unanswered += 1;
+      return [];
+    };
     try {
       // No machine for the composer, or a sleeping cloud computer: nothing to ask.
       if (!catalogPin || isAccountAnsweredPin(catalogPin)) return [];
-      const [codexModels, claudeModels, cursorModels, droidModels, museModels, openCodeModels] = await Promise.all([
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "codex", pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "claude", pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "cursor", activateRuntime: true, pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "droid", pin: catalogPin }).catch(() => []),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "muse", pin: catalogPin }).catch(() => []),
+      const lists = await Promise.all([
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "codex", pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "claude", pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "cursor", activateRuntime: true, pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "droid", pin: catalogPin }).catch(noAnswer),
+        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "muse", pin: catalogPin }).catch(noAnswer),
         getAgentChatModelsCached({
           projectRoot: runtimeProjectRoot,
           provider: "opencode",
           activateRuntime: shouldRefreshOpenCodeInventory,
           pin: catalogPin,
-        }).catch(() => []),
+        }).catch(noAnswer),
       ]);
+      if (unanswered === lists.length && lastModelIds.length) {
+        if (!isStale()) setAvailableModelIds((prev) => reuseStructurallyEqualArray(lastModelIds, prev));
+        return lastModelIds;
+      }
+      const [codexModels, claudeModels, cursorModels, droidModels, museModels, openCodeModels] = lists;
       const available = new Set<string>();
 
       for (const model of codexModels) {
@@ -13572,13 +13621,53 @@ function AgentChatPaneContent({
     [chatCloudLaneComputers, chatCloudLaneId],
   );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
-  const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
+  const chatCloudComputerUpdating = chatCloudComputer?.restart != null;
   const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
   const chatCloudComputerUpdateFailed = chatCloudComputer?.updateFailed ?? null;
+  // A disk grow, a new size, a move or a new image: said as what it is, never as a computer that sleeps.
+  const { change: chatComputerChange, settling: chatComputerChangeSettling } = useCloudComputerChange({
+    sessionId: selectedSessionId,
+    events: selectedEvents,
+    job: chatLaneJob,
+    computer: chatCloudComputer,
+    readCard: !turnActive && (chatCloudComputer != null || chatComputerResting),
+    connected: Boolean(chatConnectionMark),
+  });
+  const shellsComputerAway = chatComputerAway !== "asleep" ? chatComputerAway
+    : chatComputerChange ? "restarting" : chatCloudComputerAwake ? "unreachable" : "asleep";
   // Nothing wakes or connects it before it signs in again: its banner and the bubble's note say so.
   const chatCloudComputerSignedOut = chatCloudComputer?.signedOut === true && !chatConnectionMark;
   const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
-  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitExpiresAtMs(cloudQueuedBubbles.open, {
+  // A view detached from the tail keeps the old rows it shows; Jump to latest reads the tail again.
+  // One that waited while another chat opened reads nothing: the pin is that chat's now.
+  const rereadChatTail = useMemo(() => oneReadAtATime(async (sessionId) => (
+    renderSelectedSessionIdRef.current === sessionId
+    && !detachedHistorySessionsRef.current.has(sessionId)
+    && await loadHistory(sessionId, { force: true })
+  )), [loadHistory]);
+  const answeredSendId = optimisticOutgoingMessage?.answered && optimisticOutgoingMessage.envelope.event.type === "user_message"
+    ? optimisticOutgoingMessage.envelope.event.clientSendId ?? null
+    : null;
+  const answeredSend = answeredSendId && optimisticOutgoingMessage
+    ? [{ id: answeredSendId, sentAtMs: Date.parse(optimisticOutgoingMessage.envelope.timestamp) }]
+    : [];
+  const { onFeedResync: onChatFeedResync, waiting: cloudQueueWaiting } = useChatFeedCatchUp({
+    sessionId: readableSessionId,
+    visible: isTileVisible,
+    connectionMark: chatConnectionMark,
+    onThisComputer: chatRuntimePin?.kind !== "remote",
+    queued: cloudQueuedBubbles.open,
+    sent: [...outgoing.sent, ...answeredSend],
+    turnActive,
+    events: selectedEvents,
+    readHistory: rereadChatTail,
+    // Taken by the chat's computer, and its history holds no such message: a command that writes none.
+    onNoRow: (sessionId, sendIds) => {
+      dropOutgoingMessages(sessionId, sendIds);
+      if (answeredSendId && sendIds.has(answeredSendId)) setOptimisticOutgoingMessageSynced(null);
+    },
+  });
+  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitExpiresAtMs(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     computerAwake: chatCloudComputerAwake,
@@ -13587,7 +13676,7 @@ function AgentChatPaneContent({
     computerUpdateFailed: chatCloudComputerUpdateFailed,
     wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     connected: Boolean(chatConnectionMark),
-  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueuedBubbles.open, scopeComputerResting]);
+  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueueWaiting, scopeComputerResting]);
   useEffect(() => {
     if (cloudQueueWaitExpiresAt == null) return;
     const remainingMs = cloudQueueWaitExpiresAt - Date.now();
@@ -13598,8 +13687,9 @@ function AgentChatPaneContent({
     return () => window.clearTimeout(timer);
   }, [cloudQueueWaitExpiresAt]);
   // While queued messages wait, the working line under the chat says for what.
-  const cloudQueueWait = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
+  const cloudQueueWait = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitLine(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
+    change: chatComputerChange?.kind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
@@ -13610,14 +13700,32 @@ function AgentChatPaneContent({
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
+  // A send this window made whose turn the transcript does not show yet shows
+  // the turn as starting (`useComposerSendStart`).
+  const { sendStarting, composerTurnActive } = useComposerSendStart({
+    composerSessionId,
+    renderedSessionId,
+    events: selectedEvents,
+    turnActive,
+    turnActiveHeld: composerSessionId ? turnActiveBySessionState[composerSessionId] === true : false,
+    computerResting: chatComputerResting,
+    computerGone: chatComputerGone,
+    machineEntry: chatMachineEntry,
+    cloudLaneComputers: chatCloudLaneComputers,
+    // Only while the working line says what they wait for. Else nothing is starting (a resting scope, a
+    // computer that signed out or did not wake), and the composer stays free.
+    queuedOpen: cloudQueueWait ? cloudQueueWaiting : NO_QUEUED_OPEN,
+  });
+  const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
+  composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
   const cloudQueuedBubbleNote = subagentView
     ? null
     : chatCloudComputerSignedOut
       ? (cloudQueuedBubbles.open.length > 0 ? "Computer is signed out — sign in again to send" : null)
       : scopeComputerResting
         ? "On its way"
-        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep && !chatConnectionMark
           ? (chatCloudComputerUpdateFailed
               ? "Last update failed — wake to recover"
               : "Computer is asleep — wake to send")
@@ -13731,7 +13839,12 @@ function AgentChatPaneContent({
                   invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
                 }
                 listener(envelope);
-              }, retainedBinding, { forcePinned: true, sessionIds: [selectedSessionId] }),
+              }, retainedBinding, {
+                forcePinned: true,
+                sessionIds: [selectedSessionId],
+                // The view kept meanwhile may miss rows: the return reads the chat, whatever its age.
+                onResync: () => invalidateRecentChatHistoryEvents(retainedBinding.key, selectedSessionId),
+              }),
             )
           : () => undefined),
       });
@@ -14434,7 +14547,7 @@ function AgentChatPaneContent({
     // its machine; none known means no feed.
     type ChatEventListener = Parameters<typeof agentChatApiRef.current.onEvent>[0];
     const subscribe: ((listener: ChatEventListener) => () => void) | null = chatScope
-      ? (listener) => chatScope.agentChat.onEvent(listener)
+      ? (listener) => chatScope.agentChat.onEvent(listener, null as never, { onResync: onChatFeedResync })
       // ADE Web can render the pane before its bridge has the chat API
       // (ADE-WEB-7): the feed attaches when the API appears, rather than a
       // TypeError that takes the pane down. The ref is read again on each
@@ -14443,7 +14556,7 @@ function AgentChatPaneContent({
       : chatRuntimePin
         ? (listener) => subscribeWhenChatApiReady(
             () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-            (api) => api.onEvent(listener, chatRuntimePin, { mode: "lifecycle" }),
+            (api) => api.onEvent(listener, chatRuntimePin, { mode: "lifecycle", onResync: onChatFeedResync }),
           )
         : null;
     if (!subscribe) return undefined;
@@ -14862,7 +14975,7 @@ function AgentChatPaneContent({
       }
     });
     return unsubscribe;
-  }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePin, clearPromptSuggestionForSession, isRemoteChat, isTileVisible, layoutVariant, loadHistory, lockSessionId, flushQueuedEvents, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
+  }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePin, clearPromptSuggestionForSession, isRemoteChat, isTileVisible, layoutVariant, loadHistory, lockSessionId, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
 
   useLayoutEffect(() => () => {
     syncScopedChatStreamLeaseRef.current = () => undefined;
@@ -15697,6 +15810,35 @@ function AgentChatPaneContent({
     else toastForOtherChat(sessionId, titleElsewhere, notice.message);
   }, [toastForOtherChat]);
 
+  /**
+   * Whether a queued message came off its queue. When that failed, it stays and the agent still gets it: that is
+   * said. One of the account's queue (`accountSendId`) counts as delivered while that queue shows it; off it, its
+   * words may go back in the box.
+   */
+  const cameOffQueue = useCallback((sessionId: string, removal: Promise<unknown>, accountSendId?: string): Promise<boolean> => (
+    removal.then((removed) => {
+      if (removed === false) return false;
+      if (accountSendId) forgetDeliveredSend(accountSendId);
+      return true;
+    }, (error: unknown) => {
+      noteForChat(sessionId, {
+        message: `Couldn't remove the queued message: ${plainErrorText(error, CHAT_NO_ANSWER)}`,
+        kind: "failure",
+      }, "A message is still in the queue");
+      return false;
+    })
+  ), [noteForChat]);
+
+  /** Takes a queued message back (`cameOffQueue`). */
+  const cancelQueuedSteer = useCallback((
+    sessionId: string,
+    steerId: string,
+    pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current),
+  ): Promise<boolean> => cameOffQueue(sessionId, withChatPin(pin, async (chatPin) => {
+    await agentChatApiRef.current.cancelSteer({ sessionId, steerId }, chatPin);
+  })), [cameOffQueue]);
+  useShownOutgoingMessages(renderedSessionId === selectedSessionId ? renderedSessionId : null, outgoing.shown, selectedEvents, cancelQueuedSteer);
+
   // Resend the most recent user message after a recoverable provider failure.
   // A forced provider refresh clears stale auth/capacity health before the new
   // turn starts in the same durable thread.
@@ -16297,7 +16439,8 @@ function AgentChatPaneContent({
     if (!sendsInDoubt.size) return;
     flushPendingComposerDraftWrite();
     for (const send of sendsInDoubt.values()) {
-      if (!send.arrived()) putUnsentSendInSavedDraft(send.storageKey, send, send.clientSendId);
+      if (!send.arrived() && send.takenBackBy() !== "cancel") putUnsentSendInSavedDraft(send.storageKey, send, send.clientSendId);
+      send.leavePane();
     }
     sendsInDoubt.clear();
   }, [flushPendingComposerDraftWrite, putUnsentSendInSavedDraft]);
@@ -16624,12 +16767,14 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (!composerSessionId) return;
     for (const [identityKey, send] of unconfirmedSendsFor(composerSessionId)) {
-      if (!sendArrived(send)) continue;
-      markSendDelivered(send);
+      // The account's queue knows too: it shows the message as its own row, waiting or failed.
+      if (sendArrived(send) || adeCloudQueueHoldsMessage(send.clientSendId)) markSendDelivered(send);
+      else if (!adeCloudQueueGaveUpOn(send.clientSendId)) continue;
+      setError({ clearIf: (notice) => notice.unsent?.clientSendId === send.clientSendId });
       forgetUnconfirmedSend(identityKey, send.clientSendId);
     }
     clearDeliveredSendContent(composerSessionId);
-  }, [clearDeliveredSendContent, composerDraftStorageKeyValue, composerSessionId, deliveredReconcileEvents, sendArrived]);
+  }, [clearDeliveredSendContent, cloudQueue.failed, cloudQueue.messages, composerDraftStorageKeyValue, composerSessionId, deliveredReconcileEvents, sendArrived]);
   // The same words written into an empty composer at once (a restore of the
   // saved draft for this same chat, a put-back event) after the send was seen.
   useEffect(() => {
@@ -20794,7 +20939,10 @@ function AgentChatPaneContent({
       setError({ message: "This chat is still loading. Send again in a moment.", kind: "hint" });
       return "refused";
     }
-    const messageId = newClientSendId();
+    // These words went out before and nobody knows yet if they arrived: they go again under the same id, which the
+    // account takes once. The same key as any other send, so a retry that goes to the computer itself is one too.
+    const identityKey = `${chat.chatId}\u0000${JSON.stringify([text, [], [], null])}`;
+    const messageId = unconfirmedSend(identityKey)?.clientSendId ?? newClientSendId();
     // The box's agent: a model picked on another agent moves the chat to it, so the message shows as that
     // agent's and a gone computer's launch starts on it.
     const provider = sessionProvider ?? selectedSession?.provider ?? null;
@@ -20813,31 +20961,71 @@ function AgentChatPaneContent({
       { ...picked, ...(modelId ? { modelId } : {}) },
     );
     setChatSending(chat.chatId, true);
+    // It shows at once, as any message; the queue's own bubble takes its place, or the words return to the box.
+    // The call is out from here on: a window that closes now leaves the message to it.
+    const sentAt = new Date().toISOString();
+    addOutgoingMessage({
+      clientSendId: messageId, sessionId: chat.chatId, timestamp: sentAt, place: "conversation", text, attachments: [],
+      contextAttachments: [], turnId: null, state: "sending", steerId: null, takenBackBy: null,
+    });
+    noteCloudQueuedSendBubble(messageId, sentAt);
+    const alreadyThere = countSentMessages(chat.chatId, [text], sentAt, { withoutClientSendId: true });
+    takeSentTextFromDraft(draftStorageKeyAtSend, chat.chatId, sentDraft);
+    lastUserDraftTextRef.current = "";
+    const takenBackBy = () => outgoingMessagesOf(chat.chatId).find((message) => message.clientSendId === messageId)?.takenBackBy ?? null;
+    // Taken back while the call was out, by its X or by Stop: it leaves the queue.
+    const staysInQueue = async () => !takenBackBy()
+      || !await cameOffQueue(chat.chatId, cancelAdeCloudQueuedMessage(chat.machineKey, chat.chatId, messageId), messageId);
+    let inQueue = false;
     try {
       const answer = await send({ ...chat, messageId, text, provider, modelId: modelId || null, ...(settings ? { settings } : {}), ...(sizeId ? { sizeId } : {}) });
+      forgetUnconfirmedSend(identityKey, messageId);
       if (answer.state === "unsupported") return "unsupported";
       if (answer.state === "refused") {
         noteForChat(chat.chatId, { message: answer.message, kind: "status" });
         return "refused";
       }
+      inQueue = await staysInQueue();
+      if (!inQueue) return "refused";
       // Queued: the chat shows it as its own queued row (`adeCloudChatQueue.ts`),
-      // the box clears, and the chat stays selected with the launch's card.
+      // and the chat stays selected with the launch's card.
       // The box's own picks too: the composer shows them until the computer saves them.
       noteQueuedChatPicksSent(chat.chatId, carried, pickedAtMs);
       noteAdeCloudQueuedSend(chat, answer, { text, provider, modelId: modelId || null });
       sentPromptHistory.record(text);
       // A size picked while the send was out stays for the next send.
       if (sizeId && peekNewComputerSize(chat.machineKey) === sizeId) pickNewComputerSize(chat.machineKey, null);
-      takeSentTextFromDraft(draftStorageKeyAtSend, chat.chatId, sentDraft);
       setCloudQueueSend({ chatId: chat.chatId, wake: answer.wake.state, launchId: answer.wake.launchId ?? null, text });
       return "sent";
     } catch (sendError) {
-      noteForChat(chat.chatId, { message: errorMessage(sendError), kind: "status" });
+      // The account may have it all the same. Then the chat shows it, and the words stay out of the box.
+      await refreshAdeCloudChatQueue(chat.machineKey, chat.chatId);
+      const inDoubt: UnconfirmedSend = {
+        clientSendId: messageId, sessionId: chat.chatId, texts: [text], submittedAt: sentAt, alreadyThere, draftText: sentDraft,
+      };
+      if (sendArrived(inDoubt) || adeCloudQueueHoldsMessage(messageId)) {
+        forgetUnconfirmedSend(identityKey, messageId);
+        inQueue = await staysInQueue();
+        return inQueue ? "sent" : "refused";
+      }
+      if (!adeCloudQueueGaveUpOn(messageId)) rememberUnconfirmedSend(identityKey, inDoubt);
+      noteForChat(chat.chatId, {
+        message: errorMessage(sendError), kind: "status", unsent: { clientSendId: messageId, texts: [text], submittedAt: sentAt, alreadyThere },
+      });
       return "refused";
     } finally {
+      const dropped = takenBackBy() === "cancel";
+      dropOutgoingMessages(chat.chatId, new Set([messageId]));
+      if (!inQueue && !dropped) {
+        flushPendingComposerDraftWrite();
+        putUnsentSendInSavedDraft(draftStorageKeyAtSend, {
+          text: sentDraft, attachments: [], attachmentDraftIds: [], contextAttachments: [],
+          iosContextItems: [], appControlContextItems: [], builtInBrowserContextItems: [],
+        }, messageId, true);
+      }
       setChatSending(chat.chatId, false);
     }
-  }, [attachments.length, buildDeferredSessionUpdate, chatForeignPin, contextAttachments.length, draftStore, modelId, noteForChat, selectedSession?.provider, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
+  }, [attachments.length, buildDeferredSessionUpdate, cameOffQueue, chatForeignPin, contextAttachments.length, countSentMessages, draftStore, flushPendingComposerDraftWrite, modelId, noteCloudQueuedSendBubble, noteForChat, putUnsentSendInSavedDraft, selectedSession?.provider, sendArrived, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
 
   // Apply the pick on a limited chat after its model and controls render.
   const latestComposerPick = useRef(0);
@@ -20895,6 +21083,28 @@ function AgentChatPaneContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usageLimitSwitch]);
 
+  // The X on a message that still goes out. One with no answer yet is taken
+  // back by its own send, once the chat's computer has said where it is.
+  const takeBackOutgoing = useCallback((clientSendId: string) => {
+    const sessionId = selectedSessionId;
+    const message = outgoingMessagesOf(sessionId).find((entry) => entry.clientSendId === clientSendId);
+    if (!sessionId || !message) return;
+    if (message.state === "sending") {
+      patchOutgoingMessage(sessionId, clientSendId, { takenBackBy: "cancel" });
+      return;
+    }
+    if (!message.steerId) {
+      dropOutgoingMessages(sessionId, new Set([clientSendId]));
+      return;
+    }
+    // Hidden at once. When its queue does not let it go, it shows again, with its X.
+    patchOutgoingMessage(sessionId, clientSendId, { takenBackBy: "cancel" });
+    void cancelQueuedSteer(sessionId, message.steerId).then((removed) => {
+      if (removed) dropOutgoingMessages(sessionId, new Set([clientSendId]));
+      else patchOutgoingMessage(sessionId, clientSendId, { takenBackBy: null });
+    });
+  }, [cancelQueuedSteer, selectedSessionId]);
+
   const homeHandoffSubmitSeqRef = useRef(0);
   const submit = useCallback(async (
     activeTurnDispatchMode?: AgentChatDispatchSteerMode,
@@ -20912,7 +21122,21 @@ function AgentChatPaneContent({
     // draft that will create its lane, or one aimed at another machine, has no
     // worktree here to warn about.
     armLaneBranchDriftWarning(composerDriftLaneIdRef.current);
-    const chatSending = selectedSessionId != null && sendingByChatRef.current.has(selectedSessionId);
+    const goingOut = chatSendGoingOut(selectedSessionId);
+    if (goingOut && composerJustClearedRef.current) return;
+    // A message behind one that is still going out shows at once and goes after
+    // it. One that has something of its own to wait for first (a comment or a
+    // setting still saving, an answer to a card, a command) stays in the box.
+    const waitsForMore = isProviderSlashCommandInput(draft.trim())
+      || (selectedSessionId != null && (
+        threadCommentSavesInFlight(selectedSessionId)
+        || pendingNativeControlUpdateRef.current?.sessionId === selectedSessionId
+        || pendingFastModeUpdateRef.current?.sessionId === selectedSessionId
+        || (resolvedPendingInputsBySession[selectedSessionId] ?? []).length > 0
+        || closingPendingInputsOf(peekClosingPendingInputs(), selectedSessionId).length > 0
+      ));
+    const chatSending = selectedSessionId != null && sendingByChatRef.current.has(selectedSessionId)
+      && (!goingOut || waitsForMore);
     if (
       submitInFlightRef.current
       || chatSending
@@ -21596,6 +21820,9 @@ function AgentChatPaneContent({
       if (!text.length && nextThreadCommentCount > 0) return threadReviewCountLabel(nextThreadCommentCount);
       return text;
     };
+    // This send's id, on its bubble and on the row its chat writes. A retry of
+    // a send still in doubt takes that send's id instead, below.
+    let sendId = newClientSendId();
     const buildOptimisticUserEnvelope = (
       targetSessionId: string,
       displayText: string,
@@ -21611,6 +21838,7 @@ function AgentChatPaneContent({
         ...(nextAttachments.length ? { attachments: nextAttachments } : {}),
         ...(nextContextAttachments.length ? { contextAttachments: nextContextAttachments } : {}),
         deliveryState: "queued",
+        clientSendId: sendId,
       },
     });
     let waitedForThreadCommentSaves = false;
@@ -21683,7 +21911,9 @@ function AgentChatPaneContent({
       : [];
     const threadCommentCountForSend = threadCommentsForSend.length;
     // A slash command must reach the provider as typed, so comments wait.
-    const includeThreadComments = threadCommentCountForSend > 0 && !isWorkCliLaunchDraft && !isProviderSlashCommandInput(text);
+    // An earlier message still going out carries them.
+    const includeThreadComments = threadCommentCountForSend > 0 && !isWorkCliLaunchDraft && !isProviderSlashCommandInput(text)
+      && !chatSendGoingOut(selectedSessionId);
     const threadReviewSignatureForSend = includeThreadComments
       ? threadReviewBatchSignature(threadCommentsForSend)
       : null;
@@ -21897,9 +22127,85 @@ function AgentChatPaneContent({
     // delivery is already atomic inside steer({ dispatchMode }); queued sends
     // return the id used by the staged-message controls.
     let steerResult: AgentChatSteerResult | null = null;
+    // Into a chat that is busy: the agent works, or an earlier message is still going out.
+    const goesToBusyChat = selectedSessionId != null && !isCodexGoalSlashCommand
+      && (turnActiveBySession[selectedSessionId] === true || chatSendGoingOut(selectedSessionId));
+    const sendTurn = selectedSessionId ? takeChatSendTurn(selectedSessionId) : null;
+    // Only a send that was in doubt at Enter can be repeated by this one. One that fails while this waits
+    // behind it is another message, also with the same words.
+    const inDoubtAtEnter = new Set(selectedSessionId ? unconfirmedSendsFor(selectedSessionId).map(([, send]) => send.clientSendId) : []);
+    // The box is empty from here on, and the message has not left this window
+    // yet. When it does not go after all, its words return to its chat's box,
+    // once, unless the person took them back with its X.
+    let backInDraft = false;
+    const putBackInDraft = () => {
+      if (backInDraft || takenBackBy() === "cancel") return;
+      backInDraft = true;
+      flushPendingComposerDraftWrite();
+      putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, null, true);
+    };
+    const endWaitInWindow = selectedSessionId ? keepWaitingSend(sendId, putBackInDraft) : null;
+    let bubbleStays = false;
+    // A first message has no chat until this send makes one.
+    let outgoingChatId = selectedSessionId;
+    const dropOutgoing = () => {
+      if (outgoingChatId) dropOutgoingMessages(outgoingChatId, new Set([sendId]));
+    };
+    const takenBackBy = () => outgoingMessagesOf(outgoingChatId).find((message) => message.clientSendId === sendId)?.takenBackBy ?? null;
+    const residentRows = (sessionId: string) => [
+      ...(eventsBySessionRef.current[sessionId] ?? []),
+      ...(detachedLiveEventsBySessionRef.current[sessionId] ?? []),
+    ];
+    const sayAgentHasIt = (sessionId: string) => noteForChat(
+      sessionId,
+      { message: "The agent already had this message, so it was not removed.", kind: "status" },
+      "A message was not removed",
+    );
+    // The cancel does not say whether the agent took the message first, and the row that does can still be on its
+    // way here: its computer's own history says. Null: that could not be read.
+    const agentTookSteer = async (sessionId: string, steerId: string): Promise<boolean | null> => {
+      for (const waitMs of [0, 2_000, 6_000]) {
+        if (waitMs) await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+        if (steerReachedAgent(residentRows(sessionId), steerId)) return true;
+        const snapshot = await withChatPin(sendPin(), (chatPin) => (
+          agentChatApiRef.current.getEventHistory({ sessionId, maxEvents: 200 }, chatPin)
+        )).catch(() => null);
+        if (snapshot && !snapshot.unavailable) return steerReachedAgent(snapshot.events, steerId);
+      }
+      return null;
+    };
+    // Taken back while the call was out, and the chat has it in its queue. True: it is off, and no agent had it.
+    // Then what Stop took back returns to the box.
+    const takeOffQueue = async (sessionId: string, steerId: string, by: "cancel" | "stop"): Promise<boolean> => {
+      if (!await cancelQueuedSteer(sessionId, steerId, sendPin())) return false;
+      const agentHasIt = await agentTookSteer(sessionId, steerId);
+      if (agentHasIt) {
+        if (by === "cancel") sayAgentHasIt(sessionId);
+        return false;
+      }
+      if (by === "stop") {
+        forgetDeliveredSend(sendId);
+        putBackInDraft();
+        // Never lost, and never called unsent when nobody knows.
+        if (agentHasIt === null) {
+          noteForChat(sessionId, {
+            message: `${BRAND.NAME} couldn't check if the agent got this message. Look in the chat before you send it again.`,
+            kind: "status",
+          }, "Check a message before you send it again");
+        }
+      }
+      return true;
+    };
+    // The mode a message to a running turn goes with. Only one the chat's own
+    // provider accepts (the table in shared/types/chat.ts), not the picked
+    // model's: the two differ while another model is selected mid-turn. With
+    // none, the message waits for the turn's end.
+    const dispatchMode = activeTurnDispatchMode && supportsActiveTurnDispatchMode(selectedSession?.provider, activeTurnDispatchMode)
+      ? activeTurnDispatchMode
+      : undefined;
 
     if (selectedSessionId) {
-      setChatSending(selectedSessionId, true);
+      if (!goesToBusyChat) setChatSending(selectedSessionId, true);
     } else {
       submitInFlightRef.current = true;
       setBusy(true);
@@ -21908,6 +22214,7 @@ function AgentChatPaneContent({
     if (stillViewingDraftAtSend) setError(null);
     // This send's bubble. The pane may show another chat by now, whose bubble is not this send's to change.
     const showOutgoing = (next: { sessionId: string; envelope: AgentChatEventEnvelope } | null) => {
+      if (goesToBusyChat) return;
       if (selectedSessionId) {
         if (sendingByChatRef.current.has(selectedSessionId)) sendingByChatRef.current.set(selectedSessionId, next);
         if (renderSelectedSessionIdRef.current !== selectedSessionId) return;
@@ -22008,6 +22315,7 @@ function AgentChatPaneContent({
     // settles (display only; `CloudWakeSendMark.settle`).
     const cloudWake = selectedSessionId ? markCloudWakeForSend(selectedSessionId, chatPinAtSend) : null;
     if (!deferComposerClear) {
+      composerJustClearedRef.current = stillViewingDraftAtSend;
       if (stillViewingDraftAtSend) {
         forgetSentDraft(draftsPerSessionRef.current, selectedSessionId);
         lastUserDraftTextRef.current = "";
@@ -22039,7 +22347,38 @@ function AgentChatPaneContent({
     );
     // Kept for the queued bubble that may take this bubble's place (`useCloudQueuedBubbles`).
     let optimisticTimestamp: string | null = null;
-    if (selectedSessionId && !turnActiveBySession[selectedSessionId] && !suppressOptimisticOutgoing) {
+    const rowsBefore = selectedSessionId
+      ? rowsWithWords([
+        ...(eventsBySessionRef.current[selectedSessionId] ?? []),
+        ...(detachedLiveEventsBySessionRef.current[selectedSessionId] ?? []),
+      ], optimisticDisplayText.trim())
+      : new Set<string>();
+    noteRowsBeforeSend(sendId, rowsBefore);
+    const outgoingMessage = (patch: Partial<OutgoingMessage> = {}): OutgoingMessage => ({
+      clientSendId: sendId,
+      sessionId: selectedSessionId ?? "",
+      timestamp: optimisticTimestamp ?? new Date().toISOString(),
+      place: outgoingPlace({
+        dispatchMode,
+        scout: selectedSession?.identityKey === "cto",
+        computerResting: chatComputerRestingAtSend,
+      }),
+      text: optimisticDisplayText.trim(),
+      attachments: selectedAttachmentsForOptimistic,
+      contextAttachments: selectedContextAttachmentsForOptimistic,
+      turnId: selectedSessionId && turnActiveBySession[selectedSessionId]
+        ? liveTranscriptTurnId(eventsBySessionRef.current[selectedSessionId] ?? [], selectedSession?.currentTurnId)
+        : null,
+      state: "sending",
+      steerId: null,
+      takenBackBy: null,
+      ...patch,
+    });
+    if (goesToBusyChat) {
+      optimisticTimestamp = new Date().toISOString();
+      addOutgoingMessage(outgoingMessage());
+      clearPreWaitOptimistic();
+    } else if (selectedSessionId && !suppressOptimisticOutgoing) {
       sendTiming.attach(selectedSessionId);
       sendTiming.markBubblePaintedAfterFrame();
       optimisticTimestamp = new Date().toISOString();
@@ -22080,6 +22419,17 @@ function AgentChatPaneContent({
       : routePickAtSendInitial;
     const deferredUpdate = selectedSessionId ? buildDeferredSessionUpdate(selectedSessionId, nativeControlsAtSend, false, routePickAtSend) : null;
     try {
+      // Behind the chat's earlier messages, before anything of this one
+      // changes the chat: its model pick is not theirs. They may have started a turn.
+      if (sendTurn) await sendTurn.turn;
+      if (backInDraft || takenBackBy()) return null;
+      // An earlier message the chat took a moment ago starts a turn, before its first event is here.
+      const turnRunsNow = (): boolean => {
+        const starting = peekChatSendStart(selectedSessionId);
+        return (selectedSessionId != null && turnActiveBySessionRef.current[selectedSessionId] === true)
+          || (starting != null && !starting.viaQueue);
+      };
+      const chatBusy = goesToBusyChat ? turnRunsNow() : turnActive;
       // Files and comments kept on this device while the chat's computer
       // rested go to it now, before the message and before the exclusion
       // list below (`prepareDeviceHeldForSend`). One that can't go sends
@@ -22103,6 +22453,7 @@ function AgentChatPaneContent({
         attachmentsSnapshot = deviceHeld.attachments;
         unsentRestoreAtSend.attachments = attachmentsSnapshot;
         selectedAttachmentsForOptimistic = attachmentsSnapshot;
+        if (goesToBusyChat && selectedSessionId) patchOutgoingMessage(selectedSessionId, sendId, { attachments: attachmentsSnapshot });
       }
       if (deviceHeld.stagedHeldPaths.length) {
         for (const path of deviceHeld.stagedHeldPaths) sentHeldAttachmentPathsRef.current.add(path);
@@ -22147,7 +22498,7 @@ function AgentChatPaneContent({
       const selectedAttachments = attachmentsSnapshot;
       const selectedContextAttachments = contextAttachmentsSnapshot;
       const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
-        buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments);
+        buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments, optimisticTimestamp ?? undefined);
       const setOptimisticIfAllowed = (nextSessionId: string) => {
         if (suppressOptimisticOutgoing) return;
         sendTiming.attach(nextSessionId);
@@ -22155,7 +22506,7 @@ function AgentChatPaneContent({
         showOutgoing({ sessionId: nextSessionId, envelope: optimisticEnvelope(nextSessionId) });
       };
 
-      if (sessionId && !turnActive && (
+      if (sessionId && !chatBusy && (
         selectedModelChanged
         || selectedFastModeChanged
         || selectedReasoningChanged
@@ -22250,7 +22601,8 @@ function AgentChatPaneContent({
       // A retry reuses the id only while the earlier send is still in doubt.
       // It may have arrived while this pane was closed, and a message that is
       // already in the chat must not swallow the new one as its repeat.
-      const known = unconfirmedSend(identityKey);
+      const earlier = unconfirmedSend(identityKey);
+      const known = earlier && inDoubtAtEnter.has(earlier.clientSendId) ? earlier : null;
       const knownArrived = known != null && sendArrived(known);
       if (knownArrived && known) {
         markSendDelivered(known);
@@ -22259,10 +22611,7 @@ function AgentChatPaneContent({
       sendIdentity = {
         identityKey,
         record: {
-          clientSendId: known && !knownArrived
-            ? known.clientSendId
-            : globalThis.crypto?.randomUUID?.()
-              ?? `send-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+          clientSendId: known && !knownArrived ? known.clientSendId : sendId,
           sessionId,
           texts: sentTexts,
           submittedAt,
@@ -22270,6 +22619,14 @@ function AgentChatPaneContent({
           ...(threadReviewSignatureForSend ? { threadReviewSignature: threadReviewSignatureForSend } : {}),
         },
       };
+      if (sendIdentity.record.clientSendId !== sendId) {
+        const earlierId = sendIdentity.record.clientSendId;
+        renameOutgoingMessage(sessionId, sendId, earlierId);
+        // This send answers for both now: the earlier one's own checks end.
+        sendsInDoubtRef.current.delete(earlierId);
+        sendId = earlierId;
+        noteRowsBeforeSend(sendId, rowsBefore);
+      }
       handedOff = {
         sessionId,
         submittedAt,
@@ -22284,11 +22641,11 @@ function AgentChatPaneContent({
       // and marking the chat as running re-render every surface that reads
       // the list, so that waits for the task after the frame: one frame later.
       const listPatchSessionId = sessionId;
-      const listPatchStartsNewTurn = !turnActive;
+      const listPatchStartsNewTurn = !chatBusy;
       // A message the chat's API holds for a resting computer (a scout's
       // DAEX Cloud home): no turn starts from here, so the chat never reads
       // as running for it ("Thinking", Stop), not even while the call is out.
-      const sendHeld = !turnActive && agentChatApiRef.current.holdsSend?.({
+      const sendHeld = !chatBusy && agentChatApiRef.current.holdsSend?.({
         attachments: selectedAttachments,
         contextAttachments: selectedContextAttachments,
       }) === true;
@@ -22320,9 +22677,10 @@ function AgentChatPaneContent({
       };
       pendingSendListPatchRef.current = listPatch;
 
-      const steerMessage = async (): Promise<AgentChatSteerResult> => {
+      const steerMessage = async (): Promise<AgentChatSteerResult | null> => {
         if (freeModelSendSeenRef.current && onFreeModelAtSend) {
           await noteFreeModelChatSend(sessionId);
+          if (takenBackBy()) return null;
         }
         return await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.steer({
           sessionId,
@@ -22331,21 +22689,21 @@ function AgentChatPaneContent({
           ...threadCommentSendFields,
           ...(selectedAttachments.length ? { attachments: selectedAttachments } : {}),
           ...(selectedContextAttachments.length ? { contextAttachments: selectedContextAttachments } : {}),
-          // Only send a dispatch mode the session's own backend accepts (see
-          // the canonical table in shared/types/chat.ts); otherwise this
-          // stages. The gate reads selectedSession.provider — the provider that
-          // actually receives the IPC call — not the picked model's provider,
-          // which diverges while a different model is selected mid-turn.
-          ...(activeTurnDispatchMode
-            && supportsActiveTurnDispatchMode(selectedSession?.provider, activeTurnDispatchMode)
-            ? { dispatchMode: activeTurnDispatchMode }
-            : {}),
+          ...(dispatchMode ? { dispatchMode } : {}),
           sentByUser: true,
+          clientSendId: sendId,
+          clientSubmittedAtMs: sendTiming.enterAtMs,
         }, chatPin));
       };
+      // The account's queue, or the owner of a shared lane, holds the message now and shows it.
+      let heldElsewhere = false;
+      // The message goes as a turn of its own.
+      let sentAsTurn = false;
 
       const sendMessageOrSteerIfBusy = async (retryOnStaleSteer = true) => {
+        if (takenBackBy()) return;
         const sendAttemptId = sendIdentity?.record.clientSendId ?? "";
+        patchOutgoingMessage(sessionId, sendId, { place: "conversation", turnId: null });
         try {
           // Compact first queues the message behind the compaction; the brain's
           // queued row shows it, not a bubble that reads as already sent.
@@ -22362,6 +22720,7 @@ function AgentChatPaneContent({
             && onFreeModelAtSend
           ) {
             await noteFreeModelChatSend(sessionId);
+            if (takenBackBy()) return;
           }
           sendTiming.attach(sessionId);
           sendTiming.mark("sendCalled");
@@ -22391,7 +22750,10 @@ function AgentChatPaneContent({
             executionMode: launchModeEditable ? executionMode : null,
             interactionMode: sendInteractionMode,
             ...(sessionProvider === "cursor" ? { runtime: cursorRuntime } : {}),
+            // A turn may start first: then it joins that turn, as the person's own message.
+            sentByUser: true,
           }, chatPin));
+          sentAsTurn = true;
           sendTiming.mark("sendResolved");
           // The account's queue took it (an asleep ADE Cloud computer): its
           // queued bubble takes this one's place, and goes with a Cancel. A
@@ -22400,7 +22762,14 @@ function AgentChatPaneContent({
           const queuedByAccount = adeCloudQueueHoldsMessage(sendAttemptId)
             || Boolean(agentChatApiRef.current.consumeQueuedByAccount?.(sessionId));
           const keptAsDraft = !queuedByAccount && Boolean(agentChatApiRef.current.consumeSavedAsDraft?.(sessionId));
-          if (queuedByAccount || keptAsDraft) showOutgoing(null);
+          if (queuedByAccount || keptAsDraft) {
+            heldElsewhere = true;
+            showOutgoing(null);
+          } else setOptimisticOutgoingMessage((bubble) => (
+            bubble?.envelope.event.type === "user_message" && bubble.envelope.event.clientSendId === sendAttemptId
+              ? { ...bubble, answered: true }
+              : bubble
+          ));
           // A resting scope's computer starts no turn here either: the queued
           // bubble says "On its way" and the composer is free for the next one.
           if (keptAsDraft || (queuedByAccount && scopeComputerRestingRef.current)) {
@@ -22416,6 +22785,7 @@ function AgentChatPaneContent({
           if (!isCodexGoalSlashCommand && isTurnAlreadyActiveError(sendError)) {
             // A turn already runs: the message joins it, and real state shows it.
             clearChatSendStart(sessionId, sendAttemptId);
+            if (takenBackBy()) return;
             try {
               // Capture the result so a stale-turn-active race still flows
               // through the queue_full restore path and the inline send-now
@@ -22432,7 +22802,10 @@ function AgentChatPaneContent({
         }
       };
 
-      if (turnActiveBySession[sessionId] && !isCodexGoalSlashCommand) {
+      endWaitInWindow?.();
+      if (backInDraft) return null;
+      const turnRuns = goesToBusyChat ? turnRunsNow() : turnActiveBySession[sessionId];
+      if (turnRuns && !isCodexGoalSlashCommand && !takenBackBy()) {
         showOutgoing(null);
         try {
           steerResult = await steerMessage();
@@ -22444,14 +22817,54 @@ function AgentChatPaneContent({
       } else {
         await sendMessageOrSteerIfBusy();
       }
+      if (!steerResult && !sentAsTurn) {
+        // Taken back before the chat had it.
+        showOutgoing(null);
+        putBackInDraft();
+        return null;
+      }
       // Consume any draft-saved mark left by a steer (direct or stale-turn
       // fallback) so an optimistic bubble is cleared and a later send never
       // sees a stale mark.
       if (agentChatApiRef.current.consumeSavedAsDraft?.(sessionId)) {
+        heldElsewhere = true;
         showOutgoing(null);
         undoListPatchForDraft();
       }
       listPatch.flush();
+      if (steerResult) forgetUnconfirmedSend(identityKey, sendId);
+      const takenBack = takenBackBy();
+      if (takenBack) {
+        // Taken back while the call was out: it leaves the queue. One the agent already has stays, as its own row.
+        const { steerId, queued } = steerResult ?? { steerId: null, queued: false };
+        if (heldElsewhere) {
+          // In the account's queue. A draft a shared lane keeps for its owner stays there.
+          if (await cameOffQueue(sessionId, takeBackAdeCloudQueuedMessage(sendId), sendId)) {
+            putBackInDraft();
+            return null;
+          }
+        } else if (steerId && queued) {
+          if (await takeOffQueue(sessionId, steerId, takenBack)) return null;
+        } else if (takenBack === "stop") {
+          // The Stop ended the turn it would have started before that turn had it.
+          if (steerResult?.recorded === false) putBackInDraft();
+        } else if (steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) sayAgentHasIt(sessionId);
+      } else if (!heldElsewhere && steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) {
+        const answered: Partial<OutgoingMessage> = {
+          state: "sent",
+          steerId: steerResult?.steerId ?? null,
+          place: steerResult?.queued ? "queue" : "conversation",
+        };
+        bubbleStays = true;
+        if (goesToBusyChat) patchOutgoingMessage(sessionId, sendId, answered);
+        else if (steerResult && selectedSessionId) {
+          // Its chat got busy on the way, and it joined that turn: the bubble moves to where the message went.
+          addOutgoingMessage(outgoingMessage(answered));
+          showOutgoing(null);
+        }
+      } else if (steerResult) showOutgoing(null);
+      if (!bubbleStays) dropOutgoing();
+      sendTurn?.done();
       // The person sent a message: Pricing v3's proof for this chat's computer or iPhone.
       // A new chat's first message counts too: the pane drew the draft (no chat yet), and this send made the chat.
       if (steerResult?.reason !== "queue_full") {
@@ -22459,6 +22872,7 @@ function AgentChatPaneContent({
         noteCloudAdsSent(proofTarget, sessionId, steerResult?.steerId ?? sendIdentity?.record.clientSendId ?? null);
       }
       if (steerResult?.reason === "queue_full") {
+        if (takenBack === "cancel" || backInDraft) return null;
         // The steer queue is full — the backend dropped the message (and emitted
         // its own notice). Restore the composer rather than clearing it as if the
         // send succeeded, and surface a brief inline notice. Returning null keeps
@@ -22478,7 +22892,7 @@ function AgentChatPaneContent({
           return null;
         }
         putSendBackInComposer();
-        setError({ message: "Message not sent — the queue is full. Wait for the current turn to finish, then resend.", kind: "status" });
+        setError({ message: CHAT_QUEUE_FULL_MESSAGE, kind: "status" });
         return null;
       }
       sentPromptHistory.record(text);
@@ -22500,7 +22914,9 @@ function AgentChatPaneContent({
       const message = stripElectronErrorWrapper(submitError instanceof Error ? submitError.message : String(submitError));
       // Not confirmed: the same payload sent again to this chat reuses the id,
       // and the arrival check above keeps this from swallowing a later message.
-      if (sendIdentity) {
+      const outcomeUnknown = isRuntimeTransportTimeoutError(submitError) || isRemoteOutcomeUnknownError(submitError);
+      // A message the running turn refused is over: sent again, it is a new one with its own row.
+      if (sendIdentity && (!goesToBusyChat || outcomeUnknown)) {
         rememberUnconfirmedSend(sendIdentity.identityKey, {
           ...sendIdentity.record,
           draftText: draftSnapshot,
@@ -22514,8 +22930,7 @@ function AgentChatPaneContent({
       // call said. Its words never go back: the ledger makes a repeat safe,
       // but the person would still see them queued up for a second Enter.
       const arrivedAnyway = handedOff != null && !notSent && sendArrived(handedOff);
-      const mayStillArrive = handedOff != null && !notSent
-        && (isRuntimeTransportTimeoutError(submitError) || isRemoteOutcomeUnknownError(submitError));
+      const mayStillArrive = handedOff != null && !notSent && outcomeUnknown;
       if (arrivedAnyway && handedOff) {
         markSendDelivered({
           ...handedOff,
@@ -22525,12 +22940,26 @@ function AgentChatPaneContent({
         forgetUnconfirmedSend(handedOff.identityKey, handedOff.clientSendId);
         clearSentAttachmentOriginals(attachmentDraftIdsAtSend, attachmentDraftIdsRef.current);
       }
+      const takenBack = takenBackBy();
+      if (takenBack && (arrivedAnyway || !mayStillArrive)) {
+        // Nothing to report. One that waits in the chat's queue leaves it.
+        const steerId = arrivedAnyway && handedOff ? waitingSteerOfSend(residentRows(handedOff.sessionId), handedOff.clientSendId) : null;
+        if (steerId && handedOff) await takeOffQueue(handedOff.sessionId, steerId, takenBack);
+        if (!arrivedAnyway) putBackInDraft();
+        return null;
+      }
       // The pane closed while the call was out (its Work list went away, say):
       // no pane is left to put the text back or to check for it later, so it
       // goes in its chat's saved draft now, unless it already shows in the
       // chat or a newer draft is there.
       if (!paneMountedRef.current) {
-        if (!arrivedAnyway) {
+        if (takenBack && handedOff) {
+          // Its words are in the draft below, or not wanted: it leaves the chat's queue once a pane shows its
+          // row (`useShownOutgoingMessages`).
+          patchOutgoingMessage(handedOff.sessionId, sendId, { state: "sent", takenBackBy: "cancel" });
+          bubbleStays = true;
+        }
+        if (!arrivedAnyway && takenBack !== "cancel") {
           if (mayStillArrive) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
           else keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, { error: submitError });
         }
@@ -22543,7 +22972,13 @@ function AgentChatPaneContent({
         // delivers it. Put the text back only if it never shows up.
         const pending = handedOff;
         const waitingMessage = "Sending is taking longer than expected. If the message does not appear, it goes back in the composer.";
+        // Its bubble stays and says "Sending…" until one of the checks below knows.
+        if (!goesToBusyChat) {
+          outgoingChatId = pending.sessionId;
+          addOutgoingMessage(outgoingMessage({ sessionId: pending.sessionId, place: "conversation" }));
+        }
         showOutgoing(null);
+        bubbleStays = true;
         // Not over the note of a chat opened meanwhile.
         if (selectedSessionIdRef.current === pending.sessionId) {
           setError({ message: waitingMessage, kind: "status", sessionId: pending.sessionId });
@@ -22553,34 +22988,40 @@ function AgentChatPaneContent({
         // reconnect or after switching to another chat (`refreshSessions` only
         // lists summaries). Read a small tail from the host before declaring
         // the send lost so loaded machines don't trigger false-lost banners.
-        const verifyArrivedFromHistory = async (): Promise<boolean> => {
-          if (arrived()) return true;
-          if (typeof agentChatApiRef.current.getEventHistory !== "function") return false;
+        // Answers with the chat's rows that show it, or null.
+        const arrivedInHistory = async (): Promise<AgentChatEventEnvelope[] | null> => {
+          if (typeof agentChatApiRef.current.getEventHistory !== "function") return null;
           try {
             const snapshot = await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.getEventHistory({
               sessionId: pending.sessionId,
               maxEvents: 200,
             }, chatPin));
-            if (!snapshot?.events?.length) return false;
-            return sendArrivedInEnvelopes(
-              [
-                eventsBySessionRef.current[pending.sessionId] ?? [],
-                detachedLiveEventsBySessionRef.current[pending.sessionId] ?? [],
-                snapshot.events,
-              ],
-              pending,
-            );
+            if (!snapshot?.events?.length) return null;
+            const resident = residentRows(pending.sessionId);
+            return sendArrivedInEnvelopes([resident, snapshot.events], pending) ? [...resident, ...snapshot.events] : null;
           } catch (historyErr) {
             console.warn("[chat] send arrival history check failed", { sessionId: pending.sessionId, error: historyErr });
-            return false;
+            return null;
           }
         };
-        sendsInDoubtRef.current.set(pending.clientSendId, {
+        const inDoubt = {
           storageKey: draftStorageKeyAtSend,
           ...unsentRestoreAtSend,
           clientSendId: pending.clientSendId,
           arrived,
-        });
+          takenBackBy,
+          // One whose words are in the draft again, or not wanted, leaves the chat's queue once a pane shows
+          // its row (`useShownOutgoingMessages`). One that Stop took back and the chat has stays there.
+          leavePane: () => {
+            const by = takenBackBy();
+            if (by === "cancel" || (by && !arrived())) {
+              patchOutgoingMessage(pending.sessionId, sendId, { state: "sent", takenBackBy: "cancel" });
+            } else dropOutgoing();
+          },
+        };
+        sendsInDoubtRef.current.set(pending.clientSendId, inDoubt);
+        // A retry of the same message has its own checks.
+        const checksEnded = () => !paneMountedRef.current || sendsInDoubtRef.current.get(pending.clientSendId) !== inDoubt;
         // One check pending at a time: 15s, 45s, then the last at 2 minutes.
         const checkDelays = [15_000, 30_000, 75_000];
         // The chat's machine, read when the send went out. While it cannot be
@@ -22595,7 +23036,7 @@ function AgentChatPaneContent({
           const timer = window.setTimeout(() => {
             sendRecoveryTimersRef.current.delete(timer);
             void (async () => {
-              if (!paneMountedRef.current) return;
+              if (checksEnded()) return;
               const final = index === checkDelays.length - 1;
               if (final && !arrived() && sendMachineTargetId && Date.now() < linkWaitUntil) {
                 const linkMark = remoteConnectionMarkNow(sendMachineTargetId);
@@ -22607,13 +23048,17 @@ function AgentChatPaneContent({
                   return;
                 }
               }
-              let confirmed = arrived();
-              if (!confirmed && (final || selectedSessionIdRef.current !== pending.sessionId)) {
-                confirmed = await verifyArrivedFromHistory();
-                if (!paneMountedRef.current) return;
+              let rows = arrived() ? residentRows(pending.sessionId) : null;
+              if (!rows && (final || selectedSessionIdRef.current !== pending.sessionId)) {
+                rows = await arrivedInHistory();
+                if (checksEnded()) return;
               }
-              if (final || confirmed) sendsInDoubtRef.current.delete(pending.clientSendId);
-              if (confirmed) {
+              const wasTakenBackBy = takenBackBy();
+              if (final || rows) sendsInDoubtRef.current.delete(pending.clientSendId);
+              // In the chat's history only: the bubble stays until the pane has read the row.
+              if (rows && !wasTakenBackBy && !arrived()) patchOutgoingMessage(pending.sessionId, sendId, { state: "sent" });
+              else if (final || rows) dropOutgoing();
+              if (rows) {
                 // It did arrive after all: an identical message later today is a
                 // message of its own, not a repeat of this one.
                 markSendDelivered({
@@ -22623,6 +23068,8 @@ function AgentChatPaneContent({
                 });
                 forgetUnconfirmedSend(pending.identityKey, pending.clientSendId);
                 setError((current) => (current === waitingMessage ? null : current));
+                const steerId = wasTakenBackBy ? waitingSteerOfSend(rows, pending.clientSendId) : null;
+                if (wasTakenBackBy && steerId) await takeOffQueue(pending.sessionId, steerId, wasTakenBackBy);
                 return;
               }
               if (index < checkDelays.length - 1) {
@@ -22631,6 +23078,7 @@ function AgentChatPaneContent({
                 return;
               }
               setError((current) => (current === waitingMessage ? null : current));
+              if (wasTakenBackBy === "cancel") return;
               if (includeThreadComments && threadCommentsSessionAtSend) {
                 void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
               }
@@ -22732,8 +23180,11 @@ function AgentChatPaneContent({
       }
     } finally {
       cloudWake?.settle();
+      sendTurn?.done();
+      endWaitInWindow?.();
+      if (!bubbleStays) dropOutgoing();
       if (selectedSessionId) {
-        setChatSending(selectedSessionId, false);
+        if (!goesToBusyChat) setChatSending(selectedSessionId, false);
       } else {
         submitInFlightRef.current = false;
         setBusy(false);
@@ -22750,6 +23201,9 @@ function AgentChatPaneContent({
     initialNativeControls,
     noteCloudQueuedSendBubble,
     putUnsentSendInSavedDraft,
+    flushPendingComposerDraftWrite,
+    cameOffQueue,
+    cancelQueuedSteer,
     takeSentTextFromDraft,
     noteForChat,
     startFreedLaneChat,
@@ -23170,6 +23624,7 @@ function AgentChatPaneContent({
 
   const interrupt = useCallback(async (mode: AgentChatStopMode = "stop_and_clear") => {
     if (!selectedSessionId) return;
+    if (stopModeClearsQueue(mode)) takeBackSendingMessages(selectedSessionId);
     const startingOnly = !composerTurnStateRef.current.real && composerTurnStateRef.current.starting;
     clearChatSendStart(selectedSessionId);
     // Let the stop button disappear immediately while the main-process interrupt finishes.
@@ -25191,21 +25646,28 @@ function AgentChatPaneContent({
     cloudQueueWait: Boolean(cloudQueueWait),
     awaitingInput: selectedSessionAwaitingInput,
     closingInput: closingInputStartedAtMs != null,
-    computerGone: chatComputerGone,
+    // Signed out, it takes no message either.
+    computerGone: chatComputerGone || chatCloudComputerSignedOut,
     chatCold: selectedChatCold,
     detachedFromTail: selectedDetachedFromTail,
     cloudConversationPending,
-    sending: Boolean(selectedSessionId && sendingChatIds.has(selectedSessionId)),
+    sending: Boolean(selectedSessionId && sendingChatIds.has(selectedSessionId)) || outgoing.goingOut || outgoing.sent.length > 0,
     optimisticOutgoing: optimisticOutgoingMessage?.sessionId === selectedSessionId,
     isCloudChat: Boolean(chatComputerResting || chatCloudComputer || chatCloudInstanceId || isCloudChatPin(chatRuntimePin)),
     computerResting: chatComputerResting,
+    computerOn: chatCloudComputerAwake,
+    changing: chatComputerChange != null || chatComputerChangeSettling,
     awaitingLiveHistory: awaitingLiveHistoryForCutShort,
     events: selectedEvents,
   }), [
     awaitingLiveHistoryForCutShort,
     chatScope?.busy,
     chatCloudComputer,
+    chatCloudComputerAwake,
+    chatCloudComputerSignedOut,
     chatCloudInstanceId,
+    chatComputerChange,
+    chatComputerChangeSettling,
     chatComputerGone,
     chatComputerResting,
     chatRuntimePin,
@@ -25216,6 +25678,8 @@ function AgentChatPaneContent({
     cloudWakingSince,
     launchStartingFirstTurn,
     optimisticOutgoingMessage?.sessionId,
+    outgoing.goingOut,
+    outgoing.sent.length,
     renderedSessionId,
     selectedChatCold,
     selectedDetachedFromTail,
@@ -25228,9 +25692,27 @@ function AgentChatPaneContent({
     turnActive,
     usageLimitLive,
   ]);
+  // The turn the change cut goes on by itself, unless it waited on the person.
+  const changeCutTurn = useMemo(
+    () => chatComputerChange != null && !selectedSessionAwaitingInput && transcriptHasUnfinishedTurn(selectedEvents),
+    [chatComputerChange, selectedEvents, selectedSessionAwaitingInput],
+  );
+  // The lane job's own bar says the same above the box, so the strip adds only what becomes of a cut turn, and that it takes too long.
+  // Signed out, nothing goes on by itself and a send is refused: its own banner says what to do.
+  const shownComputerChange = chatComputerChange != null
+    && !chatCloudComputerSignedOut
+    && !subagentView
+    && !turnActive
+    && !chatComputerGone
+    && renderedSessionId === selectedSessionId
+    && (changeCutTurn || chatComputerChange.late || (!chatConnectionMark && chatLaneJob?.phase !== "running"))
+    ? chatComputerChange
+    : null;
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {
-    const cutShortStrip = cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
+    const cutShortStrip = shownComputerChange
+      ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={Boolean(chatConnectionMark)} />
+      : cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
       return (
@@ -25313,6 +25795,7 @@ function AgentChatPaneContent({
   }, [
     accountSwitchShown,
     adeCloudSignInNeed,
+    changeCutTurn,
     changeSwitchBack,
     cloudTurnCutShort,
     composerCloudInstanceId,
@@ -25327,6 +25810,7 @@ function AgentChatPaneContent({
     providerSignInShown,
     returnFocusToComposer,
     selectedSession?.instanceId,
+    shownComputerChange,
     signInAccountEmail,
     signInCardKey,
     signInMachineName,
@@ -25669,8 +26153,8 @@ function AgentChatPaneContent({
     // An asleep (or deleted) ADE Cloud computer is not asked: the read would
     // only wait on the relay, and listing shells must never wake it. The pane
     // says it is asleep; the read runs once the computer is awake.
-    if (chatComputerAway) {
-      setShellsLoadFailure(chatComputerAwayFailure(chatComputerAway));
+    if (shellsComputerAway) {
+      setShellsLoadFailure(chatComputerAwayFailure(shellsComputerAway));
       return undefined;
     }
     let cancelled = false;
@@ -25829,7 +26313,7 @@ function AgentChatPaneContent({
     // `shellsReloadNonce` is the Retry action; `chatRuntimePinKey` re-reads and
     // re-subscribes when the chat's machine resolves or changes; `shellsRetryKey`
     // reads again once a lost link to it is back.
-  }, [selectedSessionId, chatRuntimePinKey, chatTerminalVisible, shellsReloadNonce, shellsRetryKey, beginShellsRead, isBoundScopePane, chatComputerAway]);
+  }, [selectedSessionId, chatRuntimePinKey, chatTerminalVisible, shellsReloadNonce, shellsRetryKey, beginShellsRead, isBoundScopePane, shellsComputerAway]);
 
   // The chat's terminal watches, read on (and stopped on) the chat's machine.
   // Gated on `chatActionsOpen` since terminal watches are only rendered inside
@@ -25839,7 +26323,7 @@ function AgentChatPaneContent({
     isBoundScopePane || !chatActionsOpen ? null : selectedSessionId,
     chatRuntimePin,
     chatRuntimePinKey,
-    chatComputerAway,
+    shellsComputerAway,
   );
 
   // Held while its five flags hold: an inline object here is a fresh prop on
@@ -27905,7 +28389,8 @@ function AgentChatPaneContent({
             // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
             // it (or picking a non-cursor model another way) restores the full list.
             {...(restingModelPicker ? {} : { availableModelIds: composerAvailableModelIds })}
-            mentionModelIds={handoffAvailableModelIds}
+            mentionModelIds={mentionModels.ids}
+            {...(mentionModels.readSaved ? { readSavedMentionModels: mentionModels.readSaved } : {})}
             catalogScopeKey={modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
             skipRuntimeCatalogFilter={cursorCloudSessionActive || adeCloudDraftAuthStatus != null}
@@ -27973,7 +28458,8 @@ function AgentChatPaneContent({
             sendOnEnter={sendOnEnter}
             busy={
               busy
-              || (selectedSessionId != null && sendingChatIds.has(selectedSessionId))
+              // A message going out leaves the box free for the next one, which waits behind it.
+              || (selectedSessionId != null && sendingChatIds.has(selectedSessionId) && !outgoing.goingOut)
               || projectTransitionBlocksChat
               || chatSelectionTransitioning
               || !draftMachineSelectionReconciled
@@ -28114,16 +28600,11 @@ function AgentChatPaneContent({
             onDismissPromptSuggestion={() => clearPromptSuggestionForSession(selectedSessionId)}
             chatHasMessages={chatHasMessages}
             pendingSteers={pendingSteers}
+            outgoingMessages={outgoing.queued}
+            onCancelOutgoingMessage={takeBackOutgoing}
             onCancelSteer={(steerId) => {
               if (selectedSessionId) {
-                // A cancel that fails leaves the message queued and the agent
-                // will still send it. Report it the way the edit and dispatch
-                // paths do rather than dropping the rejection on the floor.
-                void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current
-                  .cancelSteer({ sessionId: selectedSessionId, steerId }, chatPin))
-                  .catch((error: unknown) => {
-                    setError(`Couldn't remove the queued message: ${plainErrorText(error, CHAT_NO_ANSWER)}`);
-                  });
+                void cancelQueuedSteer(selectedSessionId, steerId);
               }
             }}
             onEditSteer={(steerId, text, queuedAttachments, queuedContextAttachments) => {
@@ -28188,6 +28669,8 @@ function AgentChatPaneContent({
                   attachments: queuedAttachments,
                   combine: (current, restored) => {
                     const next = current.trim().length ? `${current.trimEnd()}\n\n${restored}` : restored;
+                    // The person asked for these words: they are not a sent message that came back.
+                    lastUserDraftTextRef.current = next;
                     rememberDraftText(draftsPerSessionRef.current, draftKey, next);
                     return next;
                   },
@@ -28790,6 +29273,7 @@ function AgentChatPaneContent({
             failed={cloudQueue.failed.filter((message) => !message.launchId || message.launchId !== followedCloudLaunchId)}
             style={RUNTIME_BANNER_STYLE}
             onPutBack={(message) => {
+              forgetDeliveredSend(message.messageId);
               setDraft((current) => draftWithPutBack(current, message.text));
               cloudQueue.dismiss(message.messageId);
             }}
@@ -29020,6 +29504,7 @@ function AgentChatPaneContent({
                           ? cloudQueueWait.label
                           : cloudWakeWaitLabel({
                               connected: Boolean(chatConnectionMark),
+                              change: chatComputerChange?.kind,
                               computerUpdating: chatCloudComputerUpdating,
                               computerAwake: chatCloudComputerAwake,
                               isMac: chatCloudComputer?.os === "mac",

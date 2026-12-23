@@ -1,4 +1,5 @@
 import { Package, SignIn, SunHorizon, Trash } from "@phosphor-icons/react";
+import type { CloudComputerRestart } from "../../../shared/cloudComputerChange";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -38,12 +39,13 @@ export type CloudLaneMenu = {
   life: LaneMenuAction[];
 };
 
-function restLabel(power: CloudLanePower, mac: boolean): string {
+function restLabel(power: CloudLanePower, mac: boolean, restart: CloudComputerRestart | undefined): string {
   const noun = mac ? "Mac" : "Computer";
   switch (power) {
     case "asleep":
       return mac ? "Mac is stopped" : "Computer is asleep";
     case "waking":
+      if (restart) return `${noun} is ${restart === "size_change" ? "restarting" : "updating"}`;
       return mac ? "Mac is starting" : "Computer is waking";
     case "stopping":
       return mac ? "Mac is stopping" : "Computer is going to sleep";
@@ -136,7 +138,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
   }
   return {
     rest: atRest ? "asleep" : null,
-    label: signedOut && power === "asleep" ? `${mac ? "Mac" : "Computer"} is signed out` : restLabel(power, mac),
+    label: signedOut && power === "asleep" ? `${mac ? "Mac" : "Computer"} is signed out` : restLabel(power, mac, computer?.restart),
     canManage: computer != null,
     wake: atRest && startable && computer && signedOut
       ? action("cloud-sign-in", CLOUD_COMPUTER_SIGN_IN_LABEL, SignIn, () => {

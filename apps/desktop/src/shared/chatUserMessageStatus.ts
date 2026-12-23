@@ -2,10 +2,17 @@ import type { AgentChatEvent } from "./types/chat";
 
 export const LAUNCH_DELIVERY_ERROR_METADATA_KEY = "launchDeliveryError";
 
+/**
+ * The `user_message.metadata` key of a message that is still on its way to the
+ * chat's computer. Only the client that sent it sets it; no host writes it.
+ */
+export const OUTGOING_MESSAGE_METADATA_KEY = "outgoingMessage";
+
 export type UserMessageStatusTone = "muted" | "warning" | "error";
 
 export type UserMessageStatus = {
   kind:
+    | "sending"
     | "steering"
     | "steered"
     | "sent_after_turn"
@@ -35,6 +42,15 @@ export function isQueuedSteer(event: Pick<UserMessageEvent, "steerId" | "turnId"
 /** The one-line delivery state shown next to a user message on every client. */
 export function describeUserMessageStatus(event: UserMessageEvent): UserMessageStatus | null {
   const isSteer = isQueuedSteer(event);
+  if (event.metadata?.[OUTGOING_MESSAGE_METADATA_KEY] === true) {
+    return {
+      kind: "sending",
+      label: "Sending…",
+      tone: "muted",
+      icon: "clock",
+      title: "On its way to the chat's computer.",
+    };
+  }
   switch (event.deliveryState) {
     case "failed": {
       const launchDeliveryError = event.metadata?.[LAUNCH_DELIVERY_ERROR_METADATA_KEY];

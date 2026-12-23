@@ -100,7 +100,7 @@ export type OpenSyncEnvelopeConnectionOptions = {
   /**
    * Optional wait budget (ms) for a waking host on a Relay `/connect/` URL.
    * Appends `ready=2&waitMs=<ms>` and waits for the relay's `{t:"ready",v:2}`
-   * frame (falling back cleanly if the server does not negotiate ready-v2).
+   * frame (a relay that does not know ready-v2 gets a second, plain socket).
    */
   relayWaitForHostMs?: number;
   connectTimeoutMs?: number;
@@ -113,7 +113,12 @@ export type OpenSyncEnvelopeConnectionOptions = {
 const CORRELATION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const MAX_RELAY_WAIT_FOR_HOST_MS = 25_000;
-const RELAY_ACCEPTED_NEGOTIATION_MS = 350;
+/**
+ * How long a `ready=2` socket waits for the relay's first frame before a plain
+ * one is dialed. The relay answers in one round trip; this leaves room for a
+ * far relay and a lost packet. The same as the iPhone.
+ */
+const RELAY_ACCEPTED_NEGOTIATION_MS = 2_000;
 /**
  * When dialing an already-running host (`relayWaitMs === 0`) through the Relay,
  * a healthy brain opens its pipe and confirms `{t:"ready",v:2}` well within a
@@ -430,6 +435,9 @@ function createConnection(
   };
 }
 
+/** The relay never answered `ready=2`: it predates ready-v2. */
+class RelayReadyNegotiationTimeoutError extends Error {}
+
 /**
  * Opens `ws` and, when `relayReady` is true (Relay `/connect/` URLs),
  * completes the relay's ready-v2 handshake (`{t:"accepted",v:2}` →
@@ -481,9 +489,12 @@ async function openAndWaitRelay(
     const startAcceptedWindow = () => {
       if (accepted || acceptedTimer || settled) return;
       acceptedTimer = setTimeout(() => {
-        // Pre-ready-v2 Worker (or mock server): no accepted frame arrived within
-        // the negotiation window, so fall back to sending hello immediately.
-        finish(resolve);
+        // Never a hello on this socket: a relay that is only slow to answer
+        // closes a `ready=2` socket that speaks before "ready" (4510).
+        finish(() => {
+          closeQuietly("Relay ready negotiation timed out.");
+          reject(new RelayReadyNegotiationTimeoutError("The relay did not answer the ready handshake."));
+        });
       }, RELAY_ACCEPTED_NEGOTIATION_MS);
       acceptedTimer.unref?.();
     };
@@ -596,27 +607,30 @@ async function openInternalSyncEnvelopeConnection(
   options: OpenSyncEnvelopeConnectionOptions,
 ): Promise<InternalSyncEnvelopeConnection> {
   const endpoint = normalizeSyncEndpoint(options.endpoint);
-  const { endpoint: waitEndpoint, waitMs: relayWaitMs, relayReady } = withSyncRelayWaitForHost(
-    endpoint,
-    options.relayWaitForHostMs,
-  );
-  const socketEndpoint = withSyncRelayCorrelationId(waitEndpoint, options.correlationId);
   const timeoutMs = normalizeTimeout(options.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
-  if (options.signal?.aborted) throw abortError(options.signal);
-  const ws = options.createWebSocket?.(socketEndpoint) ?? new WebSocket(socketEndpoint);
-
-  if (options.signal?.aborted) {
-    try {
-      ws.on("error", () => {});
-      ws.close(1000, "Sync connection cancelled.");
-    } catch {
-      // already closing
+  const open = async (target: string, relayWaitMs: number, relayReady: boolean): Promise<WebSocket> => {
+    const socketEndpoint = withSyncRelayCorrelationId(target, options.correlationId);
+    if (options.signal?.aborted) throw abortError(options.signal);
+    const ws = options.createWebSocket?.(socketEndpoint) ?? new WebSocket(socketEndpoint);
+    if (options.signal?.aborted) {
+      try {
+        ws.on("error", () => {});
+        ws.close(1000, "Sync connection cancelled.");
+      } catch {
+        // already closing
+      }
+      throw abortError(options.signal);
     }
-    throw abortError(options.signal);
-  }
-  if (ws.readyState !== WebSocket.OPEN || relayReady) {
-    await openAndWaitRelay(ws, timeoutMs, relayWaitMs, relayReady, options.signal);
-  }
+    if (ws.readyState !== WebSocket.OPEN || relayReady) {
+      await openAndWaitRelay(ws, timeoutMs, relayWaitMs, relayReady, options.signal);
+    }
+    return ws;
+  };
+  const negotiated = withSyncRelayWaitForHost(endpoint, options.relayWaitForHostMs);
+  const ws = await open(negotiated.endpoint, negotiated.waitMs, negotiated.relayReady).catch((error: unknown) => {
+    if (error instanceof RelayReadyNegotiationTimeoutError) return open(endpoint, 0, false);
+    throw error;
+  });
   const connection = createConnection(endpoint, ws);
   options.onSocketOpen?.();
   return connection;

@@ -1,7 +1,10 @@
+import type { ChildProcess } from "node:child_process";
+import diagnosticsChannel from "node:diagnostics_channel";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary } from "../../../shared/types";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
 import { createLaneEnvironmentService, lowerSetupChildPriority } from "./laneEnvironmentService";
@@ -17,7 +20,7 @@ const services: Array<ReturnType<typeof createLaneEnvironmentService>> = [];
 
 afterEach(() => {
   for (const service of services.splice(0)) service.dispose();
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 function fixture() {
@@ -178,6 +181,123 @@ describePosix("laneEnvironmentService setup steps", () => {
       expect(Number.isFinite(nice)).toBe(true);
       expect(nice).toBeGreaterThanOrEqual(10);
     }
+  });
+});
+
+/**
+ * A process that outlives its setup command. It says "up"; for each `<name>.say`
+ * file it prints the file's word padded to 1 MB (more than a pipe holds) and
+ * writes `<name>.said` only once that print went through.
+ */
+const LEFT_JOB = `
+import fs from "node:fs";
+const name = process.argv[2];
+fs.writeFileSync(name + ".pid.part", String(process.pid));
+fs.renameSync(name + ".pid.part", name + ".pid");
+console.log("up " + name);
+setInterval(() => {
+  if (!fs.existsSync(name + ".say")) return;
+  const word = fs.readFileSync(name + ".say", "utf8");
+  fs.rmSync(name + ".say");
+  process.stdout.write(word + " ".repeat(1 << 20) + "\\n", (error) => { if (!error) fs.writeFileSync(name + ".said", word); });
+}, 10);
+setTimeout(() => process.exit(), 120_000);
+`;
+/** Starts the job detached with this script's own output, then exits with the code it is given. */
+const LEAVE_JOB = `
+import { spawn } from "node:child_process";
+spawn(process.execPath, ["job.mjs", process.argv[2]], { detached: true, stdio: "inherit", windowsHide: true }).unref();
+process.exitCode = Number(process.argv[3]);
+`;
+/** The platform shell's own way to leave a process running. */
+const shellLeavesJob = (name: string) => (process.platform === "win32" ? `start /b node job.mjs ${name}` : `node job.mjs ${name} &`);
+
+/** The real one: the suite below fakes the service's timers. */
+const realSetTimeout = setTimeout;
+
+describe("a setup command that leaves a process running", () => {
+  let f: ReturnType<typeof fixture>;
+  let service: ReturnType<ReturnType<typeof fixture>["make"]>;
+  const spawned: ChildProcess[] = [];
+  const onSpawn = (message: unknown) => { spawned.push((message as { process: ChildProcess }).process); };
+  const file = (name: string) => path.join(f.worktreePath, name);
+  /** Whole at once: the job must never read half a word. */
+  const say = (name: string, word: string) => {
+    fs.writeFileSync(file(`${name}.say.part`), word);
+    fs.renameSync(file(`${name}.say.part`), file(`${name}.say`));
+  };
+  // The files and processes are real: only the service's own timers are fake.
+  const until = async (what: string, check: () => boolean) => {
+    const giveUpAt = Date.now() + 15_000;
+    while (!check()) {
+      if (Date.now() > giveUpAt) throw new Error(`Never came: ${what}`);
+      await new Promise((resolve) => realSetTimeout(resolve, 5));
+    }
+  };
+  /** The shell of `line` has exited, its job is up, and the service has read that. */
+  const leftBehind = async (line: string, name: string) => {
+    const shell = () => spawned.find((child) => child.spawnargs?.some((arg) => arg.includes(line)));
+    await until(`the shell of "${line}"`, () => shell() !== undefined);
+    if (shell()!.exitCode === null && shell()!.signalCode === null) await once(shell()!, "exit");
+    await until(`"up ${name}"`, () => service.getProgress(LANE_ID)?.steps[0]?.detail === `up ${name}`);
+  };
+
+  beforeEach(() => {
+    f = fixture();
+    service = f.make();
+    fs.writeFileSync(file("job.mjs"), LEFT_JOB);
+    fs.writeFileSync(file("leave.mjs"), LEAVE_JOB);
+    diagnosticsChannel.subscribe("child_process", onSpawn);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    diagnosticsChannel.unsubscribe("child_process", onSpawn);
+    spawned.length = 0;
+    for (const name of fs.readdirSync(f.worktreePath).filter((entry) => entry.endsWith(".pid"))) {
+      const pid = Number(fs.readFileSync(file(name), "utf8"));
+      // 0 is this test run's own group.
+      if (!(pid > 0)) throw new Error(`No process number in ${name}`);
+      /** False when the process has ended. */
+      const signal = (sent: NodeJS.Signals | 0) => { try { return process.kill(pid, sent); } catch { return false; } };
+      signal("SIGKILL");
+      await until(`the end of process ${pid}`, () => !signal(0));
+    }
+  });
+
+  it("ends a quiet minute after its shell, with the shell's exit code, and the process can still print", async () => {
+    const lines = [shellLeavesJob("server"), "node leave.mjs detached 7"];
+    const run = service.initLaneEnvironment(f.lane, { setupScript: { commands: lines } }, {});
+    await leftBehind(lines[0]!, "server");
+    vi.advanceTimersByTime(60_000);
+    await leftBehind(lines[1]!, "detached");
+    vi.advanceTimersByTime(60_000);
+
+    const step = (await run).steps[0]!;
+    expect(step.commands?.map((command) => command.status)).toEqual(["completed", "failed"]);
+    expect(step.error).toContain("exited with code 7");
+
+    for (const name of ["server", "detached"]) say(name, "again");
+    await until("both prints after the end", () => ["server", "detached"].every((name) => fs.existsSync(file(`${name}.said`))));
+  });
+
+  it("is waited for while the process still prints, until a teardown stops the step at once", async () => {
+    const line = shellLeavesJob("job");
+    const steps = [{ commands: [line] }, { commands: ["echo next"] }];
+    const run = service.initLaneEnvironment(f.lane, { setupScript: { steps } }, {});
+    await leftBehind(line, "job");
+    for (const word of ["one", "two"]) {
+      vi.advanceTimersByTime(59_000);
+      say("job", word);
+      await until(`"${word}"`, () => service.getProgress(LANE_ID)?.steps[0]?.detail === word);
+    }
+    vi.advanceTimersByTime(59_000);
+    expect(service.getProgress(LANE_ID)?.steps[0]?.status).toBe("running");
+
+    service.abortLaneEnvironment(LANE_ID, f.worktreePath);
+    await until("the end of the run", () => service.getProgress(LANE_ID)?.overallStatus !== "running");
+    expect((await run).steps.map((step) => step.status)).toEqual(["skipped", "skipped"]);
   });
 });
 

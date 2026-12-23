@@ -166,31 +166,29 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     git(src, "commit", "-qm", "v3");
     const latestSha = git(src, "rev-parse", "HEAD");
 
-    const originUrl = "https://github.com/o/demo.git";
     const marker = path.join(rootPath, ".daex", "snapshot-provenance.json");
-    const reuse = () => service.cloneRepository({ url: originUrl, parentDir: projectsDir }, {
-      reuseExistingCheckout: true, partialClone: true, snapshotSync: { commitSha: bakedSha },
-    });
-    await expect(reuse()).rejects.toThrow(/preserved/);
     fs.mkdirSync(path.dirname(marker), { recursive: true });
-    fs.writeFileSync(marker, JSON.stringify({ commitSha: bakedSha, originUrl }));
+    fs.writeFileSync(marker, "{}");
+    const syncedDeltas: SnapshotDeltaSyncResult[] = [];
+    const reuse = () => service.cloneRepository({ url: "https://github.com/o/demo.git", parentDir: projectsDir }, {
+      reuseExistingCheckout: true, partialClone: true, snapshotSync: { commitSha: bakedSha, lockfileFingerprint: bakedLock },
+      onSnapshotSync: (delta) => { syncedDeltas.push(delta); },
+    });
+    // Somebody's change is never written over: the folder stays, and the answer says that it is old.
     const local = path.join(rootPath, "OBSOLETE.txt");
     fs.writeFileSync(local, "personal edit");
-    await expect(reuse()).rejects.toThrow(/preserved/);
+    await reuse();
+    expect(syncedDeltas.pop()).toMatchObject({ ok: false, commitsBehind: 2 });
     expect(fs.readFileSync(local, "utf8")).toBe("personal edit");
     expect(git(rootPath, "rev-parse", "HEAD")).toBe(bakedSha);
     git(rootPath, "restore", "OBSOLETE.txt");
+    if (branch !== "main") {
+      // The computer stopped inside the last update: HEAD had moved, the new index wasn't in place yet.
+      git(rootPath, "update-ref", "HEAD", latestSha);
+      fs.writeFileSync(path.join(rootPath, ".git", "index.daex-lean"), "");
+    }
 
-    const syncedDeltas: SnapshotDeltaSyncResult[] = [];
-    await service.cloneRepository(
-      { url: "https://github.com/o/demo.git", parentDir: projectsDir },
-      {
-        reuseExistingCheckout: true,
-        partialClone: true,
-        snapshotSync: { commitSha: bakedSha, lockfileFingerprint: bakedLock },
-        onSnapshotSync: (delta) => { syncedDeltas.push(delta); },
-      },
-    );
+    await reuse();
     const synced = syncedDeltas[0];
 
     expect(synced?.ok).toBe(true);
@@ -228,6 +226,9 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(isPureJsInstallCommand(["pnpm", "--filter", "web", "install"])).toBe(false);
 
     expect(fs.existsSync(marker)).toBe(false);
+    // A restart runs it again.
+    await reuse();
+    expect(syncedDeltas.pop()).toMatchObject({ ok: true, commitSha: latestSha });
     fs.rmSync(path.join(rootPath, ".git", "index"), { force: true });
     await expect(reuse()).rejects.toThrow(/preserved/);
     expect(git(rootPath, "rev-parse", "HEAD")).toBe(latestSha);

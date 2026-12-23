@@ -70,14 +70,17 @@ export type ChatReadFailure = {
   detail: string;
   /**
    * Not read at all: the chat's ADE Cloud computer is asleep (or was
-   * deleted), so the read would only wait on it, and a read never wakes it.
-   * It reads again once the computer is awake.
+   * deleted), or restarts for a planned change, so the read would only wait
+   * on it, and a read never wakes it. It reads again once the computer is awake.
    */
-  away?: "asleep" | "gone";
+  away?: ChatComputerAway;
 };
 
+/** `unreachable`: the account says it is on, and this window has no link to it yet. */
+export type ChatComputerAway = "asleep" | "restarting" | "unreachable" | "gone";
+
 /** The read skipped because the chat's computer rests (`away`), or null when it is up. */
-export function chatComputerAwayFailure(away: "asleep" | "gone" | null): ChatReadFailure | null {
+export function chatComputerAwayFailure(away: ChatComputerAway | null): ChatReadFailure | null {
   return away ? { unreachable: true, detail: "", away } : null;
 }
 
