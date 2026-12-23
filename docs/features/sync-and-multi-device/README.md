@@ -119,6 +119,7 @@ the change.
   (no-project) chats on both ingress paths.
 - `apps/ade-cli/src/services/account/` — account session, directory, publisher:
   `accountAuthService.ts`, `accountSessionRotationJournal.ts`,
+  `accountUnsavedSession.ts`,
   `accountAttestationVerifier.ts`, `accountMachinePublisherService.ts`,
   `accountMachineDirectoryService.ts`, `hardwareAnchor.ts`,
   `machinePairingRepair.ts`, `machinePairingAutoRecovery.ts`,

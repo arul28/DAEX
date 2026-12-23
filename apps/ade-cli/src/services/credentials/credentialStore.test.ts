@@ -120,23 +120,32 @@ describe("EncryptedFileCredentialStore", () => {
     // Long enough that a blocked loop (sync) and a free one (async) sit far
     // apart, so CI load cannot push the async lag across the line.
     const heldForMs = 300;
-    const lockMetadata = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() });
-    const releaseFromPeer = (): Promise<void> => new Promise((resolve, reject) => {
+    // The peer keeps its lock file open until it removes it, as a real holder
+    // does: on Windows that is what tells a held lock from an abandoned one.
+    const holdFromPeer = async (): Promise<{ released: Promise<void> }> => {
       const child = spawn(process.execPath, [
         "-e",
-        "setTimeout(() => require('node:fs').unlinkSync(process.argv[1]), Number(process.argv[2]))",
+        `const fs = require("node:fs");
+        const [lockPath, heldForMs] = process.argv.slice(1);
+        const fd = fs.openSync(lockPath, "wx");
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+        process.stdout.write("held");
+        setTimeout(() => { fs.unlinkSync(lockPath); fs.closeSync(fd); }, Number(heldForMs));`,
         lockPath,
         String(heldForMs),
-      ], { stdio: "ignore" });
-      child.once("error", reject);
-      child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`lock holder exited ${code}`)));
-    });
-    fs.writeFileSync(lockPath, lockMetadata);
+      ], { stdio: ["ignore", "pipe", "ignore"] });
+      const released = new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`lock holder exited ${code}`)));
+      });
+      await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), released]);
+      return { released };
+    };
+    const { released: peerRelease } = await holdFromPeer();
     const beforeStartedAt = Date.now();
     const syncTimerScheduledAt = Date.now();
     let syncTimerLagMs = 0;
     setTimeout(() => { syncTimerLagMs = Date.now() - syncTimerScheduledAt - 20; }, 20);
-    const peerRelease = releaseFromPeer();
     try {
       store.setSync("sync-lock-baseline", "value");
       await peerRelease;
@@ -145,13 +154,12 @@ describe("EncryptedFileCredentialStore", () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
       const syncDelayMaxMs = delay.max / 1e6;
 
-      fs.writeFileSync(lockPath, lockMetadata);
+      const { released: asyncPeerRelease } = await holdFromPeer();
       delay.reset();
       const asyncStartedAt = Date.now();
       const asyncTimerScheduledAt = Date.now();
       let asyncTimerLagMs = 0;
       setTimeout(() => { asyncTimerLagMs = Date.now() - asyncTimerScheduledAt - 20; }, 20);
-      const asyncPeerRelease = releaseFromPeer();
       await store.set("async-lock-test", "value");
       await asyncPeerRelease;
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -175,16 +183,30 @@ describe("EncryptedFileCredentialStore", () => {
   it("answers repeated reads of a missing credential file without taking the lock", () => {
     const store = new EncryptedFileCredentialStore({ secretsDir: tempDir });
     expect(store.getSync("agent.token")).toBeNull();
-    // A peer holding the lock would make an uncached read wait the full 15 s timeout.
-    const lockPath = `${path.join(tempDir, "credentials.json.enc")}.lock`;
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+    const open = vi.spyOn(fs, "openSync");
     try {
-      const startedAt = Date.now();
       expect(store.getSync("agent.token")).toBeNull();
-      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(open).not.toHaveBeenCalled();
     } finally {
-      fs.unlinkSync(lockPath);
+      open.mockRestore();
     }
+  });
+
+  // A cloud computer starts its brain under the same process id every time, so
+  // a killed brain's lock carried the id of the brain that replaced it, and no
+  // sign-in could be saved for 14 hours.
+  it.each([
+    ["this process's own id, from an older build", () => ({ pid: process.pid })],
+    ["this process's own id, from an earlier run", () => ({ id: "earlier-run", pid: process.pid, startId: "boot:1" })],
+  ])("saves at once past a lock left behind under %s", (_name, record) => {
+    const store = new EncryptedFileCredentialStore({ secretsDir: tempDir });
+    const lockPath = `${path.join(tempDir, "credentials.json.enc")}.lock`;
+    fs.writeFileSync(lockPath, JSON.stringify({ ...record(), createdAt: new Date().toISOString() }));
+
+    store.setSync("agent.token", "saved");
+
+    expect(store.getSync("agent.token")).toBe("saved");
+    expect(fs.readdirSync(tempDir).filter((name) => name.includes(".lock"))).toEqual([]);
   });
 
   it("never makes a deleted project's folder again, on a read, a delete or a write", async () => {

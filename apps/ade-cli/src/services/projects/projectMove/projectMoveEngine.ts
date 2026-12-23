@@ -11,6 +11,7 @@ import type {
   ProjectMoveRecord,
   ProjectMoveStepId,
 } from "../../../../../desktop/src/shared/types/projectMove";
+import { ownProcessStartId } from "../../../../../desktop/src/main/services/shared/lockFile";
 import { nonAsarFs } from "../../../../../desktop/src/main/services/shared/nonAsarFs";
 import { removeTreeOffProcess } from "../../../../../desktop/src/main/services/shared/removeTreeOffProcess";
 import { listAppleDeviceMarkers, writeAppleDeviceMarker } from "../../../../../desktop/src/main/services/ios/appleDeviceMarker";
@@ -404,6 +405,7 @@ export async function runProjectMove(args: {
     problems: [],
     pid: process.pid,
     bootMinute: currentBootMinute(),
+    startId: ownProcessStartId() ?? undefined,
     resume: { sourceSpellings: rootSpellings(sourceRoot), knownPaths: [sourceRoot], moveAgentHistory: args.moveAgentHistory, outsideLanes: [] },
   };
   writeMoveRecord(record);

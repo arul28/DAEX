@@ -49604,7 +49604,19 @@ async function runAccountLogin(
       );
     }
 
-    const finishSignedIn = (authStatus: JsonObject): { output: string; exitCode: number } => {
+    const finishSignedIn = async (authStatus: JsonObject): Promise<{ output: string; exitCode: number }> => {
+      // "Signed in" is what the next command will find, not what this sign-in
+      // said about itself: an older brain can answer that without a saved session.
+      const saved = await runAccountAction("status");
+      const isAnotherAccount = asString(saved.userId) !== null
+        && asString(authStatus.userId) !== null
+        && asString(saved.userId) !== asString(authStatus.userId);
+      if (saved.signedIn !== true || isAnotherAccount) {
+        process.stderr.write(
+          `${BRAND.NAME} could not save your sign-in on this computer${isAnotherAccount ? ", so the earlier account is still signed in" : ", so you are not signed in"}. Run \`daex login\` again.\n`,
+        );
+        return { output: formatOutput(saved, options, "account-auth"), exitCode: 1 };
+      }
       const identity = asString(authStatus.email)
         ?? asString(authStatus.name)
         ?? asString(authStatus.userId)
@@ -49632,7 +49644,7 @@ async function runAccountLogin(
       const finalPoll = await runAccountAction(pollAction, { sessionId });
       const finalPollStatus = asString(finalPoll.status);
       const authStatus = isRecord(finalPoll.authStatus) ? finalPoll.authStatus : finalPoll;
-      if (finalPollStatus === "signed_in") return finishSignedIn(authStatus);
+      if (finalPollStatus === "signed_in") return await finishSignedIn(authStatus);
       process.stderr.write(`${BRAND.NAME} account sign-in timed out.\n`);
       return {
         output: formatOutput({ signedIn: false }, options, "account-auth"),
@@ -49678,7 +49690,7 @@ async function runAccountLogin(
         const poll = readDeviceSignInPoll(
           await runAccountAction("pollDeviceLogin", { sessionId: device.sessionId }),
         );
-        if (poll.kind === "signed_in") return finishSignedIn(poll.authStatus);
+        if (poll.kind === "signed_in") return await finishSignedIn(poll.authStatus);
         if (poll.kind === "waiting") {
           intervalSec = poll.intervalSec ?? intervalSec;
           if (Number.isFinite(deadlineMs) && Date.now() >= deadlineMs) {
@@ -49773,7 +49785,7 @@ async function runAccountLogin(
       sleep,
       write: (text) => process.stderr.write(text),
     });
-    if (result.winner === "browser") return finishSignedIn(result.authStatus);
+    if (result.winner === "browser") return await finishSignedIn(result.authStatus);
     if (result.winner === "device") {
       // The other device won. Close this machine's listener first, so the
       // browser tab that is still open here cannot complete a second time.
@@ -49783,7 +49795,7 @@ async function runAccountLogin(
         // The listener expires on its own.
       }
       otherDeviceSessionId = null;
-      return finishSignedIn(result.authStatus);
+      return await finishSignedIn(result.authStatus);
     }
     // The browser sign-in was still open at the deadline: one last look at it.
     if (!result.browserStatus) return timedOut("pollLogin", sessionId);
