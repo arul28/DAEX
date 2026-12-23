@@ -416,6 +416,7 @@ export function AddProjectForm({
   const signedOutLocalClone = !opensCopy && !opensProjectTab && !webMode;
   const localMachine = machines.find((machine) => machine.isLocal) ?? null;
   const localMachineFolder = localMachine ? (folderOf(localMachine) ?? "") : "";
+  const localFailure = localMachine ? jobByMachine.get(localMachine.machineId)?.failure ?? null : null;
 
   // A ticked row that is not connected (awake per the account, or still
   // connecting) is connected before its clone starts.
@@ -706,6 +707,7 @@ export function AddProjectForm({
               }}
             />
           ) : null}
+          {localFailure ? <p className="ade-project-error" role="alert" title={localFailure.detail}>{localFailure.reason}</p> : null}
         </div>
       ) : machines.length === 0 ? (
         // No computer connected (or none at all): the project goes on the
@@ -892,12 +894,7 @@ function MachineRow({
       } else {
         lead = glyph(<XCircle size={14} weight="fill" color={COLORS.danger} />);
         detail = (
-          <span
-            className="ade-project-detail"
-            data-wrap={job.failure?.kind === "private_files" || undefined}
-            style={{ color: COLORS.danger }}
-            title={job.failure?.detail}
-          >
+          <span className="ade-project-detail" style={{ color: COLORS.danger }} title={job.failure?.detail}>
             {job.failure?.reason ?? "Couldn't add the copy"}
             {folder.trim() && folder.trim() !== (job.parentDir ?? "") ? ` · Retry uses ${folder.trim()}` : null}
           </span>

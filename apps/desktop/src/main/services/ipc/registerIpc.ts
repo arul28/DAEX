@@ -4718,6 +4718,7 @@ export function registerIpc({
     readOriginUrl: readGitOriginUrl,
     isSignedIn: () => resolveCurrentAttentionAccountOwnerId() !== null,
     encoder: { nativeImage },
+    databaseUse: databaseUse ?? (() => null),
     logger: { warn: (event, data) => getCtx().logger.warn(event, data) },
   });
   // Display names: the account's for a repository (through the addresses this

@@ -1119,7 +1119,7 @@ export function resolveProjectIconOverridePath(projectRoot: string): string | nu
  * project files again. Writes nothing when there is no setting, or in a
  * project that DAEX does not open. True when it changed the file.
  */
-export function clearProjectIconOverride(projectRoot: string, usedHere: UsedHere = () => null): boolean {
+export function clearProjectIconOverride(projectRoot: string, usedHere: UsedHere): boolean {
   const root = canonicalProjectRoot(projectRoot);
   if (readProjectIconOverride(createProjectTreeScan(root)) === undefined) return false;
   // One that the repository's file sets is not the person's to take out.

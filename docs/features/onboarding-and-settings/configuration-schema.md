@@ -83,9 +83,15 @@ list of shared names is private to a computer.
 - **Private, named by the repository:** the project does not open. The error
   (`project_private_files`) names the files and the git commands to take them
   out. An open project closes when a pull or a checkout brings such a file. The
-  same goes for a link or a submodule in place of a private folder, and for
-  private files that a pull, merge or rebase left on disk when it stopped before
-  git's index names them.
+  same goes for a link or a submodule in place of a private folder.
+- **Left on disk by a pull that stopped** (a full disk, a name too long): git
+  names no such file, so DAEX compares. A new private file counts as the
+  repository's when its text is exactly what git writes for a commit that the
+  branch, the followed branch or the remote's main branch stood at. A file the
+  person took out of git (`git rm --cached`) stays theirs: HEAD's log shows git
+  had named it after it was written. The person moves or deletes the files and
+  opens the project again. A folder with more names than git can list in 64 MB
+  is refused too.
 - **The person's own files in the repository** are fine. A project this computer
   used before the check existed keeps every name its repository has. The project
   list says so (`projectRegistry.databaseUse`: the database there is the one this

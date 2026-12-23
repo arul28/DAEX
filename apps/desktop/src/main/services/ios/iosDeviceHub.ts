@@ -70,6 +70,7 @@ import {
 import { areTwoControls, coveringElement, holdsPoint } from "./iosTapCover";
 import { BRAND } from "../../../shared/brand";
 import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
+import { ignoreCacheFolder } from "./cacheFolderIgnore";
 
 /**
  * The device half of the iOS simulator surface.
@@ -1908,6 +1909,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           throw new Error(`${IOS_SIMULATOR_OUT_PATH_OUTSIDE_ROOT_CODE}: ${dir} is outside the build root ${buildRoot}.`);
         }
       }
+      if (!requested) ignoreCacheFolder(resolveLaneAdeDir(path.resolve(buildRoot)), "proof");
       await fileSystem.mkdir(dir);
 
       const screenshotPath = path.join(dir, "screen.png");

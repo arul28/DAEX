@@ -347,6 +347,9 @@ describe("projectConfigService - what a repository can bring into the data folde
   const usedHere = (): Use => "before-check";
   const fresh = (): Use => null;
 
+  /** Git finds out when it comes to this one, which is the last. */
+  const NO_DISK_HAS = `zz/${"z".repeat(300)}`;
+
   /** A clone, and what the other people of its repository push. */
   function makeClone() {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-repository-"));
@@ -384,7 +387,7 @@ describe("projectConfigService - what a repository can bring into the data folde
       commitMine: (...names: string[]) => commit(root, ...names.map((name) => `${ADE_DIR_NAME}/${name}`)),
       push: (files: Record<string, string>) => {
         put(path.join(theirs, ADE_DIR_NAME), files);
-        commit(theirs, ADE_DIR_NAME);
+        commit(theirs, ".");
       },
       pushLink: (name: string, target: string) => {
         fs.mkdirSync(path.dirname(path.join(theirs, name)), { recursive: true });
@@ -402,11 +405,20 @@ describe("projectConfigService - what a repository can bring into the data folde
         git(theirs, "update-index", "--add", "--cacheinfo", `160000,${git(theirs, "rev-parse", "HEAD").trim()},${ADE_DIR_NAME}/${name}`);
         git(theirs, "commit", "-q", "-m", "submodule");
       },
-      /** A pull up to where it stopped: these files are on disk, and nothing in git's index says so. */
-      stopPull: (files: Record<string, string>) => {
-        git(root, "fetch", "-q");
-        git(root, "update-ref", "ORIG_HEAD", "HEAD");
-        put(adeDir, files);
+      /** They push these files and one that no disk can have, and git stops at that one. */
+      stopPull: (files: Record<string, string>, ...how: string[]) => {
+        put(path.join(theirs, ADE_DIR_NAME), files);
+        git(theirs, "add", "-f", ADE_DIR_NAME);
+        git(theirs, "update-index", "--add", "--cacheinfo", `100644,${git(theirs, "hash-object", "-w", "README.md").trim()},${NO_DISK_HAS}`);
+        git(theirs, "commit", "-q", "-m", "change");
+        expect(() => git(root, "pull", "-q", ...how)).toThrow();
+        expect(git(root, "ls-files", ADE_DIR_NAME)).toBe("");
+        for (const name of Object.keys(files)) expect(fs.existsSync(path.join(adeDir, name))).toBe(true);
+      },
+      /** The same without that file, as a later commit. */
+      pushRepaired: (...names: string[]) => {
+        git(theirs, "rm", "-q", "--cached", NO_DISK_HAS, ...names.map((name) => `${ADE_DIR_NAME}/${name}`));
+        git(theirs, "commit", "-q", "-m", "repaired");
       },
       pushRemoval: (...names: string[]) => {
         git(theirs, "rm", "-r", "-q", ...names.map((name) => `${ADE_DIR_NAME}/${name}`));
@@ -522,22 +534,55 @@ describe("projectConfigService - what a repository can bring into the data folde
       pull();
       expect(git("status", "--porcelain")).toBe("");
     } },
-    { name: "files a stopped pull left behind in other words than the repository has", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, stopPull }) => {
+    { name: "files a stopped pull left behind in other words than the repository has", opens: false, known: usedHere, arrange: async ({ clone, mine, open, pull, stopPull }) => {
       clone();
       mine({ "ade.db": "mine" });
+      pull();
       expect(await open()).toBe(true);
-      push({ ".gitattributes": "* text eol=crlf\n", "secrets/api-keys.json": "theirs\n" });
-      stopPull({ "secrets/api-keys.json": "theirs\r\n" });
+      stopPull({ ".gitattributes": "* text eol=crlf\n", "secrets/api-keys.json": "theirs\n" }, "--ff-only");
     } },
-    { name: "files a stopped rebase onto another history left behind", opens: false, known: usedHere, arrange: async ({ clone, mine, open, theirGit, push, stopPull }) => {
+    { name: "files a stopped rebase onto another history left behind", opens: false, known: usedHere, arrange: async ({ clone, mine, open, theirGit, stopPull }) => {
       clone();
       mine({ "ade.db": "mine" });
       expect(await open()).toBe(true);
       const branch = theirGit("symbolic-ref", "--short", "HEAD").trim();
       theirGit("checkout", "-q", "--orphan", "other");
-      push({ "secrets/api-keys.json": "theirs" });
+      theirGit("commit", "-q", "-m", "other");
       theirGit("branch", "-q", "-M", branch);
+      stopPull({ "secrets/api-keys.json": "theirs" }, "--rebase");
+    } },
+    { name: "files a stopped pull left behind, which the next pull finished without", opens: false, known: usedHere, arrange: async ({ clone, mine, open, stopPull, pushRepaired, pull }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
       stopPull({ "secrets/api-keys.json": "theirs" });
+      pushRepaired("secrets/api-keys.json");
+      pull();
+    } },
+    { name: "files a stopped first pull left behind", opens: false, arrange: ({ root, theirs, git, mine, theirGit, stopPull }) => {
+      fs.mkdirSync(root);
+      git("init", "-q");
+      mine({ "../notes.md": "mine" });
+      git("add", "notes.md");
+      stopPull({ "secrets/api-keys.json": "theirs" }, theirs, theirGit("symbolic-ref", "--short", "HEAD").trim());
+    } },
+    { name: "the person's own files by names that a pull was refused for", opens: true, known: usedHere, arrange: async ({ root, clone, mine, open, push, pull }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "../README.md": "theirs", "ade.db": "theirs", "ade.db-wal": "theirs", "secrets/data-folder-check.json": "{}" });
+      fs.writeFileSync(path.join(root, "README.md"), "mine");
+      mine({ "ade.db-wal": "mine" });
+      expect(pull).toThrow();
+    } },
+    { name: "the person's own files that they pushed, and took out again", opens: true, known: usedHere, arrange: async ({ clone, mine, open, git, commitMine }) => {
+      clone();
+      expect(await open()).toBe(true);
+      mine({ "secrets/api-keys.json": "mine" });
+      commitMine("secrets/api-keys.json");
+      git("push", "-q", "origin", "HEAD:refs/heads/mine");
+      git("fetch", "-q", "origin", "mine");
+      git("reset", "-q", "HEAD~1");
     } },
     { name: "the person's own new file after a pull that finished", opens: true, known: usedHere, arrange: async ({ clone, mine, open, push, pull }) => {
       clone();

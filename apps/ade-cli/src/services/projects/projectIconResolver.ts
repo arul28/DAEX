@@ -8,6 +8,7 @@ import {
 } from "../../../../desktop/src/main/services/projects/projectIconResolver";
 import { encodeProjectRecordIcon } from "../../../../desktop/src/main/services/projects/projectRecordHost";
 import type { ProjectRecordIconValue } from "../../../../desktop/src/shared/projectRecord";
+import { localDatabaseUse } from "./projectRegistry";
 
 export {
   clearProjectIconOverride,
@@ -95,7 +96,7 @@ export function resolveRemoteProjectIconForRecord(
   const root = projectRoot.trim();
   if (mode === "detected") {
     try {
-      clearProjectIconOverride(root);
+      clearProjectIconOverride(root, localDatabaseUse);
     } catch {
       // The override is ignored below either way.
     }

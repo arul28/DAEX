@@ -63,6 +63,7 @@ import { extractFirstJsonObject } from "../ai/utils";
 import { asString, isRecord, parseDiffNameOnly, parseDiffNameOnlySorted, parseNumstatRecordsZ, safeJsonParse, uniqueSorted } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
 import { resolveLaneAdeDir } from "../../../shared/adeDirNames";
+import { ignoreCacheFolder } from "../ios/cacheFolderIgnore";
 
 type PredictionStatus = "clean" | "conflict" | "unknown";
 
@@ -367,7 +368,9 @@ function safeParseMetadata(raw: string | null | undefined): Record<string, unkno
 }
 
 function writePatchFile(content: string, worktreePath: string): string {
-  const patchDir = path.join(resolveLaneAdeDir(worktreePath), "tmp", "conflict-proposals");
+  const adeDir = resolveLaneAdeDir(worktreePath);
+  ignoreCacheFolder(adeDir, "tmp");
+  const patchDir = path.join(adeDir, "tmp", "conflict-proposals");
   fs.mkdirSync(patchDir, { recursive: true });
   const filePath = path.join(patchDir, `proposal-${randomUUID()}.patch`);
   fs.writeFileSync(filePath, content, "utf8");

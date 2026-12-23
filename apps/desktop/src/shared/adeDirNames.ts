@@ -345,6 +345,8 @@ function ownerOfLane(laneRoot: string): string {
  * PROJECT uses, so the project's own ignore rules cover it (`.daex/` in the
  * local exclude of a project that moved, the repository's `.ade/.gitignore`
  * or `.ade/` in the exclude of one that keeps `.ade`; DAEX-TRACKED-ADE).
+ * A project that is a linked worktree has no rule that reaches its lanes, so
+ * what writes there puts its folder out of git itself (`ignoreCacheFolder`).
  * The project is found from the lane's path (`<project>/<data folder>/worktrees/`)
  * or from git's files (an attached lane elsewhere). Outside any repository the
  * folder resolves like a project. A lane whose project cannot be found gets

@@ -12731,6 +12731,7 @@ import {
 } from "./permissionMapping";
 import { BRAND } from "../../../shared/brand";
 import { resolveDefaultAdeHome, resolveLaneAdeDir } from "../../../shared/adeDirNames";
+import { ignoreCacheFolder } from "../ios/cacheFolderIgnore";
 
 /** The stale-run sweep's notes for a spawned chat that only went quiet: its card says done. */
 const SWEEP_STOP_SUMMARIES: ReadonlySet<string> = new Set([
@@ -79480,6 +79481,7 @@ export function createAgentChatService(args: {
     }
     if (!Array.isArray(artifacts) || !artifacts.length) return;
 
+    ignoreCacheFolder(resolveLaneAdeDir(managed.laneWorktreePath));
     const destDir = cloudArtifactsDirFor(managed, args.agentId, args.runId);
     // Keep one navigable card per run while retaining the legacy per-file chips.
     const proofCardId = `cloud-artifacts:${args.runId}`;

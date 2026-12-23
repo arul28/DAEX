@@ -14,6 +14,7 @@ import type { ProjectMetadataClient } from "./accountProjectMetadata";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import type { ProjectIcon } from "../../../shared/types";
 import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
+import type { UsedHere } from "../config/dataFolderCheck";
 import { clearProjectIconOverride, resolveProjectIconOverridePath } from "./projectIconResolver";
 import {
   claimProjectRecordMigration,
@@ -88,6 +89,7 @@ export function createDesktopProjectRecords(args: {
   /** Whether an ADE account is signed in on this computer (a refused write while signed out stays pending). */
   isSignedIn: () => boolean;
   encoder: ProjectRecordIconEncoder;
+  databaseUse: UsedHere;
   logger: RecordLogger;
 }) {
   const scopeOf = (projectRoot: string): string | null => {
@@ -209,7 +211,7 @@ export function createDesktopProjectRecords(args: {
         const icon = accountProjectIcon(row);
         if (icon) return icon;
         if (row.iconSource === "none") {
-          clearProjectIconOverride(projectRoot);
+          clearProjectIconOverride(projectRoot, args.databaseUse);
           return resolveLocal({ ignoreOverride: true });
         }
         const url = args.thumbnail(projectRoot);
@@ -223,7 +225,7 @@ export function createDesktopProjectRecords(args: {
       if (decision.use === "record") return decision.icon;
       if (decision.use === "detected") {
         try {
-          clearProjectIconOverride(projectRoot);
+          clearProjectIconOverride(projectRoot, args.databaseUse);
         } catch (error) {
           args.logger.warn("project.record_override_clear_failed", { error: errorText(error) });
         }
@@ -268,13 +270,13 @@ export function createDesktopProjectRecords(args: {
       const row = args.linked(projectRoot);
       if (row) {
         await args.metadata.update(row, { iconSource: "none" });
-        clearProjectIconOverride(projectRoot);
+        clearProjectIconOverride(projectRoot, args.databaseUse);
         return resolveLocal({ ignoreOverride: true });
       }
       const scope = scopeOf(projectRoot);
       if (!scope) return removeLocal();
       await send(projectRoot, scope, PROJECT_RECORD_NO_ICON, "user");
-      clearProjectIconOverride(projectRoot);
+      clearProjectIconOverride(projectRoot, args.databaseUse);
       return resolveLocal({ ignoreOverride: true });
     },
   };
