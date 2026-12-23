@@ -33,6 +33,14 @@
  * the wake. It lives in memory only: a brain that starts again starts
  * unfrozen.
  *
+ * The delete at the end of a lane's move freezes too
+ * (`freezeCloudComputerForMoveDelete`): the person's app deletes the computer
+ * right after it asked whether everything is off it, with no save in between.
+ * It holds from before that read (`cloudPushWork.ts`,
+ * `readComputerWorkForDelete`) for `CLOUD_MOVE_DELETE_FREEZE_MS`, and ends at
+ * once when the answer keeps the computer. Two apps may ask at a time: each
+ * has its own hold.
+ *
  * Both sleeps refuse with `CLOUD_COMPUTER_SLEEPING_CODE` (`cloudFreezeRefusal`):
  * the sender's DAEX queues a chat send on the account, or wakes the computer
  * for a launch.
@@ -57,6 +65,13 @@ export const CLOUD_COMPUTER_REMOVING_SENTENCE =
  */
 export const CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS = 30_000;
 
+/** The move's last check (`BATCH_SOURCE_CHECK_TIMEOUT_MS`, 3 min) and the app's delete after it, with room to spare. */
+export const CLOUD_MOVE_DELETE_FREEZE_MS = 5 * 60_000;
+
+/** Said to a person or an agent whose work reaches the computer while a move is about to delete it. */
+export const CLOUD_COMPUTER_MOVE_DELETE_SENTENCE =
+  `A lane moved off this ${BRAND.CLOUD_NAME} computer, and ${BRAND.NAME} is deleting it. Send again in a few minutes.`;
+
 /** Said to a person or an agent whose work reaches the computer while it goes to sleep. */
 export const CLOUD_COMPUTER_SLEEPING_SENTENCE =
   `This ${BRAND.CLOUD_NAME} computer is going to sleep, and its work is saved. Send again in a moment: ${BRAND.NAME} wakes it for your message.`;
@@ -64,6 +79,15 @@ export const CLOUD_COMPUTER_SLEEPING_SENTENCE =
 let frozenUntil = 0;
 let sleepFrozenUntil = 0;
 let idleFrozenUntil = 0;
+const moveDeleteHolds = new Set<{ until: number }>();
+const moveDeleteFrozen = (now: number): boolean => [...moveDeleteHolds].some((hold) => hold.until > now);
+
+/** Starts one move's freeze. The answer ends that one only (the computer stays). */
+export function freezeCloudComputerForMoveDelete(now: number = Date.now()): () => void {
+  const hold = { until: now + CLOUD_MOVE_DELETE_FREEZE_MS };
+  moveDeleteHolds.add(hold);
+  return () => { moveDeleteHolds.delete(hold); };
+}
 
 /** Starts (or extends) the freeze, from `now` for `ms`. */
 export function freezeCloudComputerForDelete(now: number = Date.now(), ms: number = CLOUD_DELETE_FREEZE_MS): void {
@@ -93,7 +117,8 @@ export function liftCloudIdleSleepFreeze(now: number = Date.now()): boolean {
 
 /** Ends every freeze (the server keeps the computer). True when one was in force. */
 export function liftCloudDeleteFreeze(now: number = Date.now()): boolean {
-  const wasFrozen = frozenUntil > now || sleepFrozenUntil > now || idleFrozenUntil > now;
+  const wasFrozen = frozenUntil > now || sleepFrozenUntil > now || idleFrozenUntil > now || moveDeleteFrozen(now);
+  moveDeleteHolds.clear();
   frozenUntil = 0;
   sleepFrozenUntil = 0;
   idleFrozenUntil = 0;
@@ -119,6 +144,7 @@ export function cloudFreezeHolds(kind: "delete" | "sleep" | "idle", now: number 
  */
 export function cloudFreezeRefusal(now: number = Date.now()): { message: string; code: string | null } | null {
   if (frozenUntil > now) return { message: CLOUD_COMPUTER_REMOVING_SENTENCE, code: null };
+  if (moveDeleteFrozen(now)) return { message: CLOUD_COMPUTER_MOVE_DELETE_SENTENCE, code: null };
   if (sleepFrozenUntil > now || idleFrozenUntil > now) return { message: CLOUD_COMPUTER_SLEEPING_SENTENCE, code: CLOUD_COMPUTER_SLEEPING_CODE };
   return null;
 }

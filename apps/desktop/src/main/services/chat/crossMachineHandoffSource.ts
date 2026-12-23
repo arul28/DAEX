@@ -52,6 +52,7 @@ import {
 } from "./crossMachineHandoffOrchestrator";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
+import { markExpected } from "../../../shared/expectedError";
 
 type RunGit = (args: string[], opts: GitRunOptions) => Promise<GitRunResult>;
 
@@ -575,6 +576,10 @@ export type CrossMachineBatchChatState = {
 export type CrossMachineComputerWorkRead = () => Promise<{
   failed: number;
   lanes: ReadonlyArray<{ laneId: string; laneName: string; state: "clean" | "pushed" | "failed" | "unpushed" }>;
+  /** An agent works here now, so nothing was read: its files may still change. */
+  working?: boolean;
+  /** A DAEX Cloud computer refuses new work from before the read until its delete; this ends that. */
+  keepComputer?: () => void;
 }>;
 
 /**
@@ -728,6 +733,20 @@ export function createCrossMachineBatchSource(deps: {
     if (!deps.readComputerWork) throw new Error(`This ${BRAND.NAME} can't check the whole computer.`);
     // First, because it takes the longest: an edit in a moved lane meanwhile is seen below.
     const work = await deps.readComputerWork();
+    const answer = await compareWithBatch(batch, work).catch((error: unknown) => {
+      work.keepComputer?.();
+      throw error;
+    });
+    if (answer.changed) work.keepComputer?.();
+    return answer;
+  };
+
+  /** The computer's work against what the batch carried. */
+  const compareWithBatch = async (
+    batch: AgentChatCrossMachineBatchMoveRecord,
+    work: Awaited<ReturnType<CrossMachineComputerWorkRead>>,
+  ): Promise<AgentChatCrossMachineBatchSourceChangedResult> => {
+    if (work.working) throw markExpected(new Error("An agent or a setup may still be running on it. Try again in a few minutes."), "user");
     for (const item of batch.items) {
       if (item.kind !== "lane") continue;
       if (!item.carriedHeadSha || !item.carriedTreeSha) {

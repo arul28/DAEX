@@ -2581,7 +2581,9 @@ never a pin.
   with the row selected).
 - **Move this lane to** one of the person's computers (`components/laneMove/`,
   iOS `LaneMoveSheet`): awake -> a batch move, then the computer is deleted after
-  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`);
+  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`:
+  every lane of every project, and no agent at work; new work is refused from
+  before that read until the delete, `readComputerWorkForDelete`);
   asleep with every lane saved -> no wake: the destination deletes the computer
   with `keepLane: { onlyIfSaved: true }` and restores from the backup and saved
   copies (`keptLaneRestore.ts`); not saved -> **Wake and move**; deleted -> the

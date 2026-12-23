@@ -7,6 +7,8 @@
 import type { AdeRuntime } from "../../bootstrap";
 import { classifyGitPushFailure } from "../../../../desktop/src/main/services/git/gitPushFailure";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
+import { freezeCloudComputerForMoveDelete } from "./cloudDeleteFreeze";
 import { checkPushForSecrets, type PushSecretCheck } from "./cloudPushSecretCheck";
 
 const COMMIT_MESSAGE = `Work saved from ${BRAND.CLOUD_NAME}`;
@@ -232,4 +234,29 @@ export async function pushCloudComputerWork(args: {
   }
   args.logger?.info("cloud.push_work", { pushed: tally.pushed, failed: tally.failed, skipped: tally.skipped, check: args.check === true });
   return tally;
+}
+
+/** Of the busy list (`decideCloudBusy`): agents or a new lane's setup, which write files. A dev server left running is not work. */
+const WRITES_FILES: ReadonlySet<string> = new Set(["chat", "agent_cli", "shell_agent_cli", "setup", "lane_setup", "lane_launch", "first_clone", "unknown"]);
+
+/**
+ * The read a move asks for before the person's app deletes this computer. The
+ * delete follows the answer with no save in between, so new work is refused
+ * from before the read (`cloudDeleteFreeze.ts`) until the delete, or until
+ * `keepComputer`. An agent already at work may write after its lane was read,
+ * so that is an answer of its own.
+ */
+export async function readComputerWorkForDelete(args: {
+  readBusy: () => Promise<{ reasons: readonly string[] }>;
+  readWork: () => Promise<CloudPushWorkResult>;
+}): ReturnType<CrossMachineComputerWorkRead> {
+  const keepComputer = freezeCloudComputerForMoveDelete();
+  try {
+    const { reasons } = await args.readBusy();
+    if (reasons.some((reason) => WRITES_FILES.has(reason))) return { failed: 0, lanes: [], working: true, keepComputer };
+    return { ...await args.readWork(), keepComputer };
+  } catch (error) {
+    keepComputer();
+    throw error;
+  }
 }

@@ -61,7 +61,7 @@ import { prepareCloudComputerToStop } from "./cloudPrepareStop";
 import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
-import { pushCloudComputerWork } from "./cloudPushWork";
+import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
 import { checkPushForSecrets } from "./cloudPushSecretCheck";
 import { createCloudMacDriveCare } from "./cloudMacDriveCare";
 
@@ -2366,6 +2366,34 @@ describe("cloud prepare-stop before a delete", () => {
     await expect(prepareCloudComputerToStop({ runtimes: [broken], timeoutMs: 40_000, forDelete: true })).rejects.toThrow("chat service gone");
 
     expect(cloudDeleteFreezeRefusal()).toBeNull();
+  });
+
+  // After a move the app deletes the computer on this answer, with no save in between.
+  it("a move's last read refuses new work from before it until the delete, and only while the computer goes", async () => {
+    const clean = { readsRemotes: true as const, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+    let refusedDuringRead: string | null = null;
+    const readWork = async () => {
+      refusedDuringRead = cloudDeleteFreezeRefusal();
+      return clean;
+    };
+    // A dev server left running writes no work; an agent does, so nothing is read past it.
+    const first = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["terminal", "in_use"] }), readWork });
+    expect(refusedDuringRead).not.toBeNull();
+    expect(first.working).toBeUndefined();
+    const second = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: ["chat"] }), readWork: async () => { throw new Error("read past an agent"); } });
+    expect(second.working).toBe(true);
+
+    // The second app's answer keeps the computer; the first app's delete is still under way.
+    second.keepComputer?.();
+    expect(cloudDeleteFreezeRefusal()).not.toBeNull();
+    first.keepComputer?.();
+    expect(cloudDeleteFreezeRefusal()).toBeNull();
+
+    await expect(readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork: async () => { throw new Error("no git"); } })).rejects.toThrow("no git");
+    expect(cloudDeleteFreezeRefusal()).toBeNull();
+    // A delete that never comes gives the computer back on its own.
+    await readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork });
+    expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS)).toBeNull();
   });
 });
 

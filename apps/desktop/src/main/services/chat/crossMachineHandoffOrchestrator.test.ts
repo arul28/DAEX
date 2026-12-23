@@ -1151,6 +1151,7 @@ describe("handoff git bundle", () => {
       failed: 0,
       lanes: [{ laneId: "lane-1", laneName: "feature", state: "unpushed" }, { laneId: "lane-other", laneName: "other", state: elsewhere ?? "clean" }],
     };
+    let kept = 0;
     const kv = new Map<string, unknown>();
     const store = createCrossMachineHandoffSource({
       runGit,
@@ -1167,7 +1168,7 @@ describe("handoff git bundle", () => {
       store,
       runGit,
       laneService,
-      readComputerWork: async () => others,
+      readComputerWork: async () => ({ ...others, keepComputer: () => { kept += 1; } }),
       listChatSessions: () => [],
       readLaneOrigin: () => null,
       localMachineKey: () => "source-machine",
@@ -1209,9 +1210,14 @@ describe("handoff git bundle", () => {
     const answer = await batchSource.batchSourceChanged("batch-1");
     // Only an answer about everything on the computer lets a client delete it.
     expect([answer.changed, answer.wholeComputer === true]).toEqual([changed, !changed]);
+    // New work stays refused only while the computer goes.
+    expect(kept).toBe(changed ? 1 : 0);
     // A project that would not open may hold work: no answer, so the computer stays.
     others.failed = 1;
-    if (!changed) await expect(batchSource.batchSourceChanged("batch-1")).rejects.toThrow(/couldn't read all the work/);
+    if (!changed) {
+      await expect(batchSource.batchSourceChanged("batch-1")).rejects.toThrow(/couldn't read all the work/);
+      expect(kept).toBe(1);
+    }
   });
 
   it("offers bringing changes along for an unpublished branch only when something can travel", async () => {

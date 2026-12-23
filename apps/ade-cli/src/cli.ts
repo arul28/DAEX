@@ -38128,7 +38128,12 @@ async function runServe(
     // its chat services never sweep any).
     ...(embedded ? {} : { crossMachineHandoffTransport: () => crossMachineHandoffTransport }),
     ...(embedded ? {} : {
-      readComputerWork: async () => await pushEveryProject({ check: true }),
+      readComputerWork: async () => {
+        const readWork = () => pushEveryProject({ check: true });
+        if (!cloudKeepAwake) return await readWork();
+        const { readComputerWorkForDelete } = await import("./services/power/cloudPushWork");
+        return await readComputerWorkForDelete({ readBusy: cloudKeepAwake.readBusyState, readWork });
+      },
     }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),
     ...(embedded ? {} : { releaseRemoteWorkOfEndedChat: (event: RemoteWorkChatEnded) => releaseRemoteWorkOfEndedChat?.(event) }),
