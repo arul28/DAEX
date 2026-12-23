@@ -406,7 +406,11 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     // than trusting the verdict the candidate list was built from.
     if (!chatRuntimeAdoptable(sessionId, { quiet: true })) return null;
     if (deps.runsElsewhere?.(managed)) {
-      return { ...EMPTY_OUTCOME, subagentsLeftRunning: stale.background.length + stale.subagents.length };
+      // Only a chat it started in DAEX can have ended here without its provider's word.
+      const spawned = stale.subagents.filter((snapshot) => resolveOrphanChildChat(sessionId, snapshot));
+      const outcome = withoutIds(emitStaleTerminals(managed, restartRecoveryStopAttribution(sessionId), { background: [], subagents: spawned }));
+      const skipped = stale.background.length + stale.subagents.length - spawned.length;
+      return { ...outcome, subagentsLeftRunning: outcome.subagentsLeftRunning + skipped };
     }
     // Loading it ran its restart recovery, which closed these rows already.
     if (loadedHere && managed.restartRecoveryClosedRows) {

@@ -2031,9 +2031,6 @@ import {
 } from "./cursorSdkPool";
 import {
   cloudConversationHasTurns,
-  cloudTaskOutcome,
-  cloudTasks,
-  type CloudTask,
   CURSOR_CLOUD_CONVERSATION_RETRY_ATTEMPTS,
   CURSOR_CLOUD_CONVERSATION_RETRY_MS,
   CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT,
@@ -38851,23 +38848,22 @@ export function createAgentChatService(args: {
     });
   };
 
-  /** A runtime's process ended: its rows close with it, unless its work runs on the provider's own computers. */
+  /** A runtime's process ended: its rows close with it. `processRows` leaves out what runs in Cursor Cloud; all of a Devin Cloud chat does. */
   const closeRowsOfEndedProcess = (
     managed: ManagedChatSession,
     runtime: ChatRuntime,
     args: { cause: BackgroundLossCause; atRest: boolean },
   ): void => {
-    const runsElsewhere = (runtime.kind === "cursor" && (Boolean(runtime.activeCloudRunId) || runtime.cloudRuns.size > 0))
-      || (runtime.kind === "acp" && isDevinCloudAcpSession(managed.session));
-    if (!runsElsewhere) processRows.closeEnded(managed, args);
+    if (runtime.kind === "acp" && isDevinCloudAcpSession(managed.session)) return;
+    processRows.closeEnded(managed, args);
   };
 
-  /** An SDK worker that dies between turns fails no request: only its exit says that its helpers ended. */
-  const closeRowsOnIdleWorkerExit = (managed: ManagedChatSession, runtime: CursorRuntime | DroidRuntime): void => {
+  /** An SDK worker that dies outside a turn fails no turn: only its exit says that its helpers ended. */
+  const closeRowsOnWorkerExit = (managed: ManagedChatSession, runtime: CursorRuntime | DroidRuntime): void => {
     const { sdk } = runtime;
     sdk.bridge.onExit = () => {
-      if (managed.runtime !== runtime || runtime.sdk !== sdk || runtime.busy) return;
-      closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: true });
+      if (managed.runtime !== runtime || runtime.sdk !== sdk) return;
+      closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
     };
   };
 
@@ -51013,6 +51009,19 @@ export function createAgentChatService(args: {
     emitOpenCodeChildEvent(managed, openCodeChildSettled(openCodeChildState(runtime), childId, status, summary));
   };
 
+  /** Settles the child's run of now as stopped, whenever it is called: the answer to a stop can come after the next run began. */
+  const openCodeChildRunStopper = (
+    managed: ManagedChatSession,
+    runtime: OpenCodeRuntime,
+    childId: string,
+    summary: string,
+  ): (() => void) => {
+    const run = runtime.subagents.get(childId)?.run;
+    return () => {
+      if (runtime.subagents.get(childId)?.run === run) settleOpenCodeChild(managed, runtime, childId, "stopped", summary);
+    };
+  };
+
   /** Mark a child (subagent) blocked on an ask, or clear it. */
   const emitOpenCodeChildBlocked = (
     managed: ManagedChatSession,
@@ -51431,7 +51440,7 @@ export function createAgentChatService(args: {
   const stopOpenCodeChildren = (managed: ManagedChatSession, runtime: OpenCodeRuntime, options?: { now?: boolean }): number => {
     const children = [...runtime.subagents.entries()].filter(([, child]) => !child.settled).map(([id]) => id);
     for (const childId of children) {
-      const settle = () => settleOpenCodeChild(managed, runtime, childId, "stopped", "Subagent stopped");
+      const settle = openCodeChildRunStopper(managed, runtime, childId, "Subagent stopped");
       const interrupted = runtime.handle.client.session.interrupt({ sessionID: childId });
       if (options?.now) settle();
       void interrupted.then(() => settle(), (error) => {
@@ -53834,6 +53843,7 @@ export function createAgentChatService(args: {
       // parent's tool call as cancelled. A server without jobs, or no job
       // naming this child, falls back to interrupting the child session.
       const client = runtime.handle.client;
+      const settle = openCodeChildRunStopper(managed, runtime, taskId, "Stopped by user");
       let cancelledJob = false;
       try {
         const jobs = await client.experimental.job.list({ sessionID: runtime.handle.sessionId, kind: "subagent", status: "running" });
@@ -53856,7 +53866,7 @@ export function createAgentChatService(args: {
           return { sessionId, taskId, stopped: false, reason: error instanceof Error ? error.message : String(error) };
         }
       }
-      if (managed.runtime === runtime) settleOpenCodeChild(managed, runtime, taskId, "stopped", "Stopped by user");
+      if (managed.runtime === runtime) settle();
       return { sessionId, taskId, stopped: true };
     }
     const result = await runtime.backgroundShells.stopOne(taskId);
@@ -55045,7 +55055,7 @@ export function createAgentChatService(args: {
     const state = runtime.codexSubagentThreads.get(threadId);
     if (!state) return false;
     // Most of what a child streams stays in its own transcript, so no chat event says it works.
-    if (method.startsWith("item/")) quietTurns.helperActivity(managed.session.id);
+    if (method.startsWith("item/") && state.status === "running") quietTurns.helperActivity(managed.session.id);
     const turnIdFromParams = extractCodexTurnId(params);
 
     if (method === "turn/started") {
@@ -77270,7 +77280,7 @@ export function createAgentChatService(args: {
   };
 
   const wireDroidSdkBridgeHandlers = (managed: ManagedChatSession, runtime: DroidRuntime): void => {
-    closeRowsOnIdleWorkerExit(managed, runtime);
+    closeRowsOnWorkerExit(managed, runtime);
     runtime.sdk.bridge.onReady = (ready) => {
       if (managed.runtime !== runtime) return;
       applyDroidSdkReadyState(managed, runtime, ready);
@@ -77440,7 +77450,7 @@ export function createAgentChatService(args: {
   };
 
   const wireCursorSdkBridgeHandlers = (managed: ManagedChatSession, runtime: CursorRuntime): void => {
-    closeRowsOnIdleWorkerExit(managed, runtime);
+    closeRowsOnWorkerExit(managed, runtime);
     runtime.sdk.bridge.onRunStarted = (event, meta) => {
       const pendingDispatchAck = runtime.pendingDispatchAck;
       if (pendingDispatchAck && pendingDispatchAck.turnId === runtime.activeTurnId) {
@@ -80648,48 +80658,27 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * This chat's Cursor Cloud runs ended: every helper of theirs still open ends
-   * too. How one ended is said only when Cursor's record leaves no doubt
-   * (`cloudTaskOutcome`); otherwise it ended with its run, and no more is known.
+   * This chat's latest Cursor Cloud run ended: every cloud helper still open
+   * ended with it. How it ended is not said, because the run's record names no
+   * helper; its own result still counts whenever it comes.
    */
-  const closeHelpersOfEndedCloudRuns = (
-    managed: ManagedChatSession,
-    /** `tasks`: every helper call of the ended runs; null when one of them could not be read. */
-    args: { latestRunId: string; tasks: CloudTask[] | null; turnId: string },
-  ): void => {
+  const closeHelpersOfEndedCloudRuns = (managed: ManagedChatSession, latestRunId: string): void => {
     // A run started here since the list was read keeps its helpers.
     const newerTurnIds = new Set(managed.runtime?.kind === "cursor"
-      ? [...managed.runtime.cloudRuns.values()].filter((run) => run.runId !== args.latestRunId).map((run) => run.turnId)
+      ? [...managed.runtime.cloudRuns.values()].filter((run) => run.runId !== latestRunId).map((run) => run.turnId)
       : []);
     const saved = readFullTranscriptEnvelopesForSessionId(managed.session.id);
     // Only cloud helpers: the chat can hold another agent's by now. With the
     // newest events, which may not have reached the file yet.
-    const helperEvents = () => mergeEnvelopeStreams(saved, eventHistoryBySession.get(managed.session.id) ?? [])
+    const helperEvents = mergeEnvelopeStreams(saved, eventHistoryBySession.get(managed.session.id) ?? [])
       .filter(({ event }) => event.type === "subagent_result"
         || ((event.type === "subagent_started" || event.type === "subagent_progress")
           && (event as { runtime?: AgentChatRuntime }).runtime === "cloud"
           && !newerTurnIds.has(event.turnId ?? null)));
-    const rows = new Map<string, { start: Extract<AgentChatEvent, { type: "subagent_started" }>; ended: boolean }>();
-    for (const { event } of helperEvents()) {
-      if (event.type === "subagent_started") rows.set(event.taskId, { start: event, ended: false });
-      if (event.type !== "subagent_result") continue;
-      for (const [id, row] of rows) {
-        if (id === event.taskId || row.start.agentId === event.taskId) row.ended = true;
-      }
-    }
-    for (const [callId, { start, ended }] of rows) {
-      const outcome = ended || !args.tasks ? null : cloudTaskOutcome(args.tasks, start.description);
-      if (!outcome) continue;
-      const events = mapCursorSdkMessageToChatEvents(
-        { type: "tool_call", name: "task", call_id: callId, args: outcome.args, result: outcome.result, status: "completed" },
-        { turnId: start.turnId ?? args.turnId, cwd: managed.laneWorktreePath, runtime: "cloud", state: createCursorSdkEventMapperState() },
-      );
-      for (const event of events) if (event.type === "subagent_result") emitChatEvent(managed, event);
-    }
     staleRunSweep.terminalizeStaleRowsForSession(
       managed,
-      { stopSource: "provider", stopReason: CHAT_STOP_REASON_PROVIDER_ENDED_TURN },
-      helperEvents(),
+      { stopSource: "system", stopReason: CHAT_STOP_REASON_PROVIDER_ENDED_TURN },
+      helperEvents,
     );
   };
 
@@ -80699,17 +80688,8 @@ export function createAgentChatService(args: {
   const cursorCloudRemoteNameReadAt = new Map<string, number>();
   /** Empty conversation reads of a terminal run, per session id and run id. */
   const cursorCloudEmptyRunReads = new Map<string, Map<string, number>>();
-  /**
-   * Per session: the helper calls of ended runs whose rows are not settled yet,
-   * the failed conversation reads of each ended run, the ended runs that gave
-   * an empty conversation, and the runs whose helpers were settled.
-   */
-  const cursorCloudEndedRuns = new Map<string, {
-    tasks: CloudTask[];
-    failedReads: Map<string, number>;
-    empty: Set<string>;
-    settled: Set<string>;
-  }>();
+  /** The latest run whose end closed its helpers, per session id. */
+  const cursorCloudClosedRunIds = new Map<string, string>();
   /** Event-driven name reads made while the title was still a default, per session id. */
   const cursorCloudPlaceholderNameReads = new Map<string, number>();
   /** The run whose model this session last adopted, per session id. */
@@ -80725,7 +80705,7 @@ export function createAgentChatService(args: {
     cursorCloudHydratedRunIds.delete(sessionId);
     cursorCloudRemoteNameReadAt.delete(sessionId);
     cursorCloudEmptyRunReads.delete(sessionId);
-    cursorCloudEndedRuns.delete(sessionId);
+    cursorCloudClosedRunIds.delete(sessionId);
     cursorCloudPlaceholderNameReads.delete(sessionId);
     cursorCloudModelAdoptedRunIds.delete(sessionId);
   };
@@ -80736,7 +80716,7 @@ export function createAgentChatService(args: {
     cursorCloudHydratedRunIds.clear();
     cursorCloudRemoteNameReadAt.clear();
     cursorCloudEmptyRunReads.clear();
-    cursorCloudEndedRuns.clear();
+    cursorCloudClosedRunIds.clear();
     cursorCloudPlaceholderNameReads.clear();
     cursorCloudModelAdoptedRunIds.clear();
   };
@@ -80882,17 +80862,9 @@ export function createAgentChatService(args: {
       const hydrated = cursorCloudHydratedRunIds.get(managed.session.id) ?? new Set<string>();
       const hydratedBefore = new Set(hydrated);
       const emptyReads = cursorCloudEmptyRunReads.get(managed.session.id) ?? new Map<string, number>();
-      const endedRuns = cursorCloudEndedRuns.get(managed.session.id)
-        ?? { tasks: [], failedReads: new Map<string, number>(), empty: new Set<string>(), settled: new Set<string>() };
-      cursorCloudEndedRuns.set(managed.session.id, endedRuns);
       for (const run of [...runs].reverse()) {
         const conversation = conversationByRunId.get(run.runId);
-        if (!conversation) {
-          if (!isCloudRunStillLive(run.status) && !hydrated.has(run.runId)) {
-            endedRuns.failedReads.set(run.runId, (endedRuns.failedReads.get(run.runId) ?? 0) + 1);
-          }
-          continue;
-        }
+        if (!conversation) continue;
         const hasConversationTurns = cloudConversationHasTurns(conversation);
         if (hasConversationTurns && hydrateCursorCloudConversationEvents(managed, conversation, { turnId: hydrateTurnId })) {
           emittedVisible = true;
@@ -80906,13 +80878,10 @@ export function createAgentChatService(args: {
         // times in a row (an ERROR run with no visible turns never gets one)
         // would otherwise be refetched on every mirror tick forever.
         if (hasConversationTurns) {
-          endedRuns.tasks.push(...cloudTasks(conversation));
           hydrated.add(run.runId);
           emptyReads.delete(run.runId);
-          endedRuns.empty.delete(run.runId);
           continue;
         }
-        endedRuns.empty.add(run.runId);
         const attempts = (emptyReads.get(run.runId) ?? 0) + 1;
         if (attempts >= CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT) {
           hydrated.add(run.runId);
@@ -80943,20 +80912,13 @@ export function createAgentChatService(args: {
         }
       }
 
-      if (latestRun?.status && !isCloudRunStillLive(latestRun.status) && !endedRuns.settled.has(latestRun.runId)) {
-        // Once, with every ended run read: a helper does not say which run it was
-        // in. A run that never gives its conversation is given up after a few tries.
-        const toSettle = runs.filter((run) => !isCloudRunStillLive(run.status) && !endedRuns.settled.has(run.runId));
-        const missing = toSettle.filter((run) => !hydrated.has(run.runId));
-        if (missing.every((run) => (endedRuns.failedReads.get(run.runId) ?? 0) >= CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT)) {
-          for (const run of toSettle) endedRuns.settled.add(run.runId);
-          const tasks = endedRuns.tasks.splice(0);
-          closeHelpersOfEndedCloudRuns(managed, {
-            latestRunId: latestRun.runId,
-            tasks: missing.length || toSettle.some((run) => endedRuns.empty.has(run.runId)) ? null : tasks,
-            turnId: hydrateTurnId,
-          });
-        }
+      if (
+        latestRun?.status
+        && !isCloudRunStillLive(latestRun.status)
+        && cursorCloudClosedRunIds.get(managed.session.id) !== latestRun.runId
+      ) {
+        cursorCloudClosedRunIds.set(managed.session.id, latestRun.runId);
+        closeHelpersOfEndedCloudRuns(managed, latestRun.runId);
       }
 
       if (emittedVisible) {
@@ -92702,6 +92664,15 @@ export function createAgentChatService(args: {
       provider,
       model,
       interactionMode: liveSession?.interactionMode ?? persisted?.interactionMode ?? null,
+    };
+  };
+
+  /** What a chat does now, for notifications: its turn, and the work beside it that the Work row counts. */
+  const getLiveWork = (sessionId: string): { turnActive: boolean; helpersWorking: boolean } => {
+    const managed = managedSessions.get(sessionId);
+    return {
+      turnActive: managed?.session.status === "active",
+      helpersWorking: runtimeBackgroundWork(managed?.runtime ?? null).workingCount > 0,
     };
   };
 
@@ -105474,7 +105445,10 @@ export function createAgentChatService(args: {
     const ownedElsewhere = !claude && chatOwnedByAnotherBrain(normalizedSessionId);
     return readClaudeTeamBoard({
       // Teammates live in Claude's process, as Antigravity's workers do in agy's.
-      activeSince: claude ? claude.queryOpenedAt ?? 0 : ownedElsewhere ? 0 : Number.POSITIVE_INFINITY,
+      // A clock set back since leaves an opening time in the future, which says nothing.
+      activeSince: claude
+        ? (claude.queryOpenedAt ?? 0) > Date.now() ? 0 : claude.queryOpenedAt ?? 0
+        : ownedElsewhere ? 0 : Number.POSITIVE_INFINITY,
       leadWorking: ownedElsewhere || managed?.session.status === "active",
       claudeSessionId,
       cwd,
@@ -110370,6 +110344,7 @@ ${schedule.prompt}`
     listSessions,
     listRosterLiveSessions,
     getRunMetaLight,
+    getLiveWork,
     getKnownLiveTranscriptFlushState: readKnownLiveTranscriptFlushState,
     listProviderAccountChatLoad,
     listSubagentLinks,

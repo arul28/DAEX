@@ -427,7 +427,9 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
         : null;
       // The agent's process, its turn or the chat is gone: no helper can work for it.
       if (!evidence) stopEvidencePoll(sessionId);
-      else if (evidence.helperActiveAt) watchdog.helperActivity(sessionId, evidence.helperActiveAt);
+      else if (evidence.helperActiveAt) {
+        watchdog.helperActivity(sessionId, evidence.helperActiveAt, evidence.helperStopped ? "helper_ended" : "helper");
+      }
     }, CARD_EVIDENCE_POLL_MS);
     (poll as { unref?: () => void }).unref?.();
     evidencePolls.set(sessionId, poll);

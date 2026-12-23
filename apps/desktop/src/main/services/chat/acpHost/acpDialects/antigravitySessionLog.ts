@@ -552,6 +552,8 @@ export type AntigravityRunState = {
   state: "working" | "waiting";
   /** The newest step's own time; null when none of the steps read carries one. */
   atMs: number | null;
+  /** The same without the steps that only wait (`swarm_wait`): when it last did something. */
+  workedAtMs: number | null;
   /** It is inside a tool call: no new step comes until that call ends. */
   toolRunning?: true;
 };
@@ -574,14 +576,18 @@ export function readAntigravityRunState(file: string): AntigravityRunState | nul
 /** The same, from the log's newest steps (`ANTIGRAVITY_RUN_STATE_STEPS`), oldest first. */
 export function antigravityRunStateOf(steps: readonly AntigravityStep[]): AntigravityRunState | null {
   if (!steps.length) return null;
-  const atMs = steps.reduce<number | null>((newest, step) => {
+  const newestAt = (of: readonly AntigravityStep[]) => of.reduce<number | null>((newest, step) => {
     const at = antigravityStepAtMs(step);
     return at != null && (newest == null || at > newest) ? at : newest;
   }, null);
+  const times = {
+    atMs: newestAt(steps),
+    workedAtMs: newestAt(steps.filter((step) => step.kind !== "tool" || step.toolCall.name !== "swarm_wait")),
+  };
   const newest = steps.at(-1)!;
   if (newest.kind === "reply") {
     const closed = newest.status === "done" && !newest.toolCalls.length && Boolean(newest.text.trim());
-    return { state: closed ? "waiting" : "working", atMs };
+    return { state: closed ? "waiting" : "working", ...times };
   }
   if (newest.kind === "tool") {
     // The results of the turn's last tool batch: a turn that parked in
@@ -594,11 +600,11 @@ export function antigravityRunStateOf(steps: readonly AntigravityStep[]): Antigr
       if (step.toolCall.name === "swarm_wait" && (step.status === "done" || step.status === "running")) parked = true;
       if (step.status === "running") toolRunning = true;
     }
-    if (parked) return { state: "waiting", atMs };
-    return { state: "working", atMs, ...(toolRunning ? { toolRunning } : {}) };
+    if (parked) return { state: "waiting", ...times };
+    return { state: "working", ...times, ...(toolRunning ? { toolRunning } : {}) };
   }
-  if (newest.kind === "error" && RUN_ENDED_ERROR.test(newest.text)) return { state: "waiting", atMs };
-  return { state: "working", atMs };
+  if (newest.kind === "error" && RUN_ENDED_ERROR.test(newest.text)) return { state: "waiting", ...times };
+  return { state: "working", ...times };
 }
 
 // No word boundary before it: the length byte in front can read as a letter.

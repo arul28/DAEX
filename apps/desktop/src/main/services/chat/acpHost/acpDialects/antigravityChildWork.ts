@@ -332,7 +332,11 @@ export function createAntigravityBackgroundWork(args: {
     lastTickAt = at;
     if (!ms) return;
     sleeps.push({ endedAt: at, ms });
-    if (sleeps.length > MAX_REMEMBERED_SLEEPS) sleeps.shift();
+    if (sleeps.length > MAX_REMEMBERED_SLEEPS) {
+      // The two oldest become one: a helper still inside a tool can be older than both.
+      const oldest = sleeps.shift()!;
+      sleeps[0]!.ms += oldest.ms;
+    }
     workflows.discountSleep(ms);
   };
 
@@ -572,10 +576,12 @@ export function createAntigravityBackgroundWork(args: {
         before = step.idx;
         const at = antigravityStepAtMs(step);
         if (at === null) continue;
-        if (at < openedAt) return firstNew === null ? newest : firstNew - 1;
+        // Whole seconds: one from the second this opened in counts as new. A false start is better than a missed one.
+        if (at + 999 < openedAt) return firstNew === null ? newest : firstNew - 1;
         firstNew = step.idx;
       }
-      if (!read.more) break;
+      // A batch of unreadable rows says nothing about where the next one starts.
+      if (!read.more || !read.rows.length) break;
     }
     return firstNew === null ? newest : firstNew - 1;
   };
@@ -897,7 +903,7 @@ export function createAntigravityBackgroundWork(args: {
     swarmWorkerState: (conversationId) =>
       children.get(conversationId)?.swarm?.state ?? (refusedSwarmIds.has(conversationId) ? "stopped" : null),
     quietEvidence(sinceMs) {
-      if (disposed) return { helperActiveAt: null, retry: null };
+      if (disposed) return { helperActiveAt: null, helperStopped: false, retry: null };
       noteSleep();
       /** Each helper's log, and whether this process is known to run it. */
       const files = new Map<string, boolean>();
@@ -911,19 +917,24 @@ export function createAntigravityBackgroundWork(args: {
         if (!member.record.removed) watch(member.conversationId, false);
       }
       let newest = 0;
+      let stopped = false;
       const at = now();
       for (const [file, ours] of files) {
         const run = readRunState(file);
         // A step "later than now" was written before the clock was set back.
-        if (!run?.atMs || run.atMs > at + CLOCK_TOLERANCE_MS) continue;
+        if (!run?.atMs || !run.workedAtMs || run.atMs > at + CLOCK_TOLERANCE_MS) continue;
         // A long tool writes nothing until it ends: its helper is at work now.
         const inTool = run.toolRunning && (ours || run.atMs >= openedAt) && awakeSince(run.atMs) <= antigravityHelperSilenceLimitMs(true);
-        newest = Math.max(newest, inTool ? at : run.atMs);
+        const workedAt = inTool ? at : run.workedAtMs;
+        if (workedAt < newest) continue;
+        stopped = run.state === "waiting";
+        newest = workedAt;
       }
       // The parent's cursor stands where this turn began: an older failed try is an earlier turn's.
       const failed = parentFile && cursor !== undefined && turnBoundaryKnown ? readRetry(parentFile) : null;
       return {
         helperActiveAt: newest > sinceMs ? newest : null,
+        helperStopped: stopped,
         retry: failed && failed.idx > cursor! ? failed.retry : null,
       };
     },

@@ -13,7 +13,8 @@ import type { OrphanStopAttribution } from "../../../shared/chatOrphanRunReconci
  * without reading the transcript again.
  *
  * A spawned DAEX chat is not in here: it is a chat of its own, and the end of
- * its parent's process does not stop it.
+ * its parent's process does not stop it. Nor is a helper of a cloud run, which
+ * works on the provider's computers.
  */
 
 /** Three events for each helper at most; a chat that ran more than this forgets its oldest ended rows. */
@@ -63,14 +64,19 @@ export function createChatProcessRows<TChat extends { session: { id: string }; d
   };
 
   const observe = (chat: TChat, event: AgentChatEvent): void => {
+    if ("runtime" in event && event.runtime === "cloud") return;
     let id: string;
     let step: "start" | "progress" | "end";
     let rows = chats.get(chat);
     if (event.type === "subagent_started" || event.type === "subagent_progress" || event.type === "subagent_result") {
       id = event.taskId;
-      if (rows && !rows.open.has(id)) id = rows.startIdByAgentId.get(id) ?? rows.startIdByAgentId.get(event.agentId ?? "") ?? id;
-      if (id.startsWith("chat:")) return;
       step = event.type === "subagent_started" ? "start" : event.type === "subagent_progress" ? "progress" : "end";
+      if (rows && !rows.open.has(id)) {
+        // A new start of an agent is a row of its own, whatever the agent ran before.
+        const byAgentId = step === "start" ? undefined : rows.startIdByAgentId.get(event.agentId ?? "");
+        id = rows.startIdByAgentId.get(id) ?? byAgentId ?? id;
+      }
+      if (id.startsWith("chat:")) return;
     } else if (event.type === "scheduled_work_update" && event.kind === "background_task") {
       id = `work:${event.id}`;
       step = event.status !== "running" && event.status !== "scheduled"

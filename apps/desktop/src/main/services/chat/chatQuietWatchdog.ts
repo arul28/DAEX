@@ -179,6 +179,8 @@ export type QuietResolution = "activity" | "helper" | "helper_ended" | "ended";
 export type QuietEvidence = {
   /** The newest thing a helper did since the silence began (ms). Null when none did. */
   helperActiveAt: number | null;
+  /** That helper has stopped or stands by since. */
+  helperStopped?: boolean;
   /** The agent is retrying its model request. Null without a record of one: nothing is guessed. */
   retry: AgentChatProviderRetry | null;
 };

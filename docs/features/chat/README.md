@@ -1144,9 +1144,8 @@ decides for every restart kind.
   lost and tells the agent with its next turn. Nothing here closes a helper
   chat on another machine (its own machine reports its end) or the helpers of a
   Cursor Cloud or Devin Cloud chat (the provider says when they end). When
-  DAEX was away for that, a Cursor Cloud helper takes Cursor's result only if
-  every call of its name ended the same way (`cloudTaskOutcome`): the record
-  names no ids. Otherwise it just ended with its run.
+  DAEX was away for that, a Cursor Cloud helper is closed as ended with its run
+  and no outcome is claimed: Cursor's record of a run names no helper.
 - Entry points all go through `runRestartRecoveryIfPending`: the stale-run sweep
   (5 s after start, then every minute), load/startup for `detached` rows, and a
   turn start.
