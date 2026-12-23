@@ -969,7 +969,7 @@ import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/p
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
-import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { CLOUD_LAUNCH_HOLD, isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
@@ -36923,7 +36923,7 @@ async function runServe(
         // Idle and behind its channel's checked image: update now (it restarts), not sleep.
         updateIfBehind: async (stillIdle) => await cloudComputerReports?.updateIfBehind(stillIdle) ?? false,
         reportBooted: async () => await cloudComputerReports?.reportBooted() ?? { sleepWhenIdle: false },
-        reportBusy: async () => { await cloudComputerReports?.reportBusy(); },
+        reportBusy: async (busy) => { await cloudComputerReports?.reportBusy(busy); },
         sampleCpu: cloudCpuWatch ? (at, reasons) => cloudCpuWatch.sample(at, reasons) : undefined,
         careForDrive: cloudMacDriveCare
           ? (reasons) => cloudMacDriveCare.check(reasons)
@@ -37014,8 +37014,10 @@ async function runServe(
             release();
           }
           cloudKeepAwake.refreshState();
+          // A new computer's own launch is no use of it. Its checks see the launch's hold the whole time.
+          const launchWork = reason === CLOUD_LAUNCH_HOLD || cloudWorkRunning.has(CLOUD_LAUNCH_HOLD);
           const shouldNoteUse = options?.noteUse === undefined
-            ? true
+            ? !launchWork
             : typeof options.noteUse === "function"
               ? (ranOk ? options.noteUse(outcome!) : false)
               : options.noteUse;

@@ -85,7 +85,7 @@ import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady } from "./clou
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
-import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { CLOUD_LAUNCH_HOLD, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { providerFieldsNameAccess, type SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
 
 type Logger = {
@@ -1450,7 +1450,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         });
         await Promise.all([sleepSetup, recordKey]);
       },
-      hold: host.holdCloudWork ? (run) => host.holdCloudWork!("lane_launch", 30 * 60_000, run) : undefined,
+      hold: host.holdCloudWork ? (run) => host.holdCloudWork!(CLOUD_LAUNCH_HOLD, 30 * 60_000, run) : undefined,
       holdFor: host.holdCloudWork ?? undefined,
       ...(host.onSignInWait ? { onSignInWait: host.onSignInWait } : {}),
     });

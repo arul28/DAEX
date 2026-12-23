@@ -5360,6 +5360,10 @@ describe("ADE Cloud server launcher", () => {
     it("the step says what the wait costs; once someone used the computer, it says it uses credits", async () => {
       await startWaiting();
       expect((await read()).signIn?.charge).toEqual({ free: true, sentence: "Nothing is charged if you cancel here." });
+      // A Mac's brain, busy with nothing but this wait: nobody used the computer.
+      at(8);
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, { launchOnly: true })).status).toBe(200);
+      expect(await read()).toMatchObject({ signIn: { charge: { free: true } }, computerInUse: false });
       at(12);
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
       expect((await read()).signIn?.charge).toEqual({ free: false, sentence: "This Medium computer uses credits while it waits." });

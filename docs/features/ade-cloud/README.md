@@ -2480,6 +2480,11 @@ and cloud automations send it with no computer. Routes:
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
+- A Mac's brain reports `/use` every few minutes while it is busy, so NoMac
+  does not stop it. A launch's own clone, setup and sign-in wait keep it busy
+  too, so that report says `launchOnly` until anything else ran there once
+  (`cloudKeepAwake.ts`). The server then keeps the Mac awake and does not
+  count it as used. A report without the word counts as use: the Mac is kept.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see
   [Continue a chat whose computer is gone](#continue-a-chat-whose-computer-is-gone-fork-continue).

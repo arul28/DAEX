@@ -3146,8 +3146,12 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
  * message drained, a person at its terminal). Moves `last_active_at`, which
  * calls an idle cleanup's delete off (`cameBack`, `claimDelete`), and marks
  * the use during a save like a person's start (`recordIdleUse`).
+ *
+ * A Mac's brain also sends it while it is busy. `launchOnly`: only with its
+ * launch's own clone, setup or sign-in wait, so nobody used the computer yet.
  */
-async function handleComputerUse(env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+async function handleComputerUse(request: Request, env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+  const launchOnly = (await readJson(request))?.launchOnly === true;
   await env.DB.prepare("update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?) where instance_id = ? and deleted_at is null")
     .bind(now, computer.instance_id).run();
   // A Mac's busy brain: a command keeps NoMac's idle clock from stopping it (`touchMac`). Never holds the answer.
@@ -3158,10 +3162,12 @@ async function handleComputerUse(env: CloudEnv, computer: ComputerRow, now: numb
     if (waitUntil) waitUntil(touch);
     else await touch;
   }
-  // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
-  if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
-  // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
-  await noteLaunchComputerUse(env, computer.instance_id, now);
+  if (!launchOnly) {
+    // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
+    if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
+    // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
+    await noteLaunchComputerUse(env, computer.instance_id, now);
+  }
   const refused = await idleUseRefusal(env, computer, now);
   return refused ?? json({ ok: true });
 }
@@ -3600,7 +3606,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (!computer) return notFound();
     if (computerRoute.action === "messages") return routeComputerMessages(request, env, computer, computerRoute.rest, now);
     if (computerRoute.rest.length || request.method !== "POST") return notFound();
-    return handleComputerUse(env, computer, now, waitUntil);
+    return handleComputerUse(request, env, computer, now, waitUntil);
   }
   // Hosted PR proof upload fallback (ADE-343): R2 + D1 daily cap, no provider.
   if (path === CLOUD_PATHS.prProof) {
