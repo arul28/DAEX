@@ -1765,8 +1765,13 @@ describe("browser sync connection and client", () => {
     // No network for a while: the backoff has grown to half a minute.
     hostUp = false;
     script.sockets.at(-1)!.close(1006, "network");
-    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.advanceTimersByTimeAsync(190_000);
     const dials = script.sockets.length;
+    // A look at another tab for a moment is no reason to dial.
+    visibility.setVisibility("hidden");
+    visibility.setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(1_010);
+    expect(script.sockets).toHaveLength(dials);
     hostUp = true;
     network.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(1_010);
@@ -1780,8 +1785,13 @@ describe("browser sync connection and client", () => {
     visibility.setVisibility("visible");
     await vi.advanceTimersByTimeAsync(20_000);
     expect(script.sockets.at(-1)).toBe(link);
-    answersPing = false;
+    // The network changes twice; the second time the page is hidden for a moment.
     network.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(3_000);
+    answersPing = false;
+    visibility.setVisibility("hidden");
+    network.dispatchEvent(new Event("online"));
+    visibility.setVisibility("visible");
     await vi.advanceTimersByTimeAsync(12_000);
     expect(link.closedWith?.code).toBe(4008);
     expect(script.sockets.at(-1)).not.toBe(link);
