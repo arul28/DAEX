@@ -1,13 +1,11 @@
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
-import { EMPTY_TREE, startBranchAtFirstCommit, writeFirstCommit } from "../git/firstCommit";
-import { snapshotFolderTree } from "../git/folderSnapshot";
+import { startBranchAtFirstCommit, writeFirstCommit } from "../git/firstCommit";
 import { runGit } from "../git/git";
 import { GIT_REMOTE_FETCH_TIMEOUT_MS } from "../git/gitTimeouts";
 import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
 import type { Logger } from "../logging/logger";
-import type { LaneStartFolder } from "./laneStartResolver";
 
 const LOCAL_TIMEOUT_MS = 10_000;
 const REMOTE_LOOK_TIMEOUT_MS = 20_000;
@@ -17,7 +15,7 @@ export type EmptyRepositoryStart =
   /** There is work now, fetched from the remote or committed here meanwhile: resolve the start again. */
   | { kind: "has_work" }
   /** The repository has its first commit now, and the lane starts there. */
-  | { kind: "started"; branch: string; startRef: string; sha: string; copyFrom: LaneStartFolder | null; notes: string[] }
+  | { kind: "started"; branch: string; startRef: string; sha: string; notes: string[] }
   /** Not an empty repository, or it can't start this way. */
   | { kind: "no" };
 
@@ -57,19 +55,19 @@ async function pushFirstCommit(cwd: string, branch: string, logger?: Logger): Pr
   if (fetchRule.exitCode !== 0) {
     await runGit(["config", "remote.origin.fetch", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
   }
-  return (await runGit(["update-ref", `refs/remotes/origin/${branch}`, FIRST_COMMIT.oid], { cwd, timeoutMs: LOCAL_TIMEOUT_MS })).exitCode === 0;
+  // Only when Git noted nothing itself: a fetch meanwhile can have brought a newer commit.
+  const ref = `refs/remotes/origin/${branch}`;
+  await runGit(["update-ref", ref, FIRST_COMMIT.oid, ""], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  return (await runGit(["rev-parse", "--verify", "--quiet", ref], { cwd, timeoutMs: LOCAL_TIMEOUT_MS })).stdout.trim() === FIRST_COMMIT.oid;
 }
 
 /**
  * The start of a lane in a repository with no commit at all: DAEX makes the
  * first one (`FIRST_COMMIT`, no files), so a person is never asked to. The
- * remote is looked at before: work there is fetched and used instead. Files
- * in the main folder that were never committed go to the lane as uncommitted
- * changes; when they can't be read, the answer is `no`.
+ * remote is looked at before: work there is fetched and used instead.
  */
 export async function startEmptyRepository(
   projectRoot: string,
-  primary: LaneStartFolder | null,
   logger?: Logger,
 ): Promise<EmptyRepositoryStart> {
   const git = (args: string[]) => runGit(args, { cwd: projectRoot, timeoutMs: LOCAL_TIMEOUT_MS });
@@ -90,8 +88,7 @@ export async function startEmptyRepository(
   const remote = await lookAtRemote(projectRoot);
   if (remote === "has_work" && await fetchedRemoteWork()) return { kind: "has_work" };
 
-  const files = primary ? await snapshotFolderTree(primary.worktreePath).catch(() => null) : EMPTY_TREE;
-  if (files === null || !await writeFirstCommit(projectRoot)) return { kind: "no" };
+  if (!await writeFirstCommit(projectRoot)) return { kind: "no" };
 
   let pushed = false;
   if (remote === "empty" && isAdeCloudComputer()) {
@@ -103,13 +100,12 @@ export async function startEmptyRepository(
   const start = await startBranchAtFirstCommit(projectRoot, branch);
   if (!start) return { kind: "no" };
   if (start !== FIRST_COMMIT.oid) return { kind: "has_work" };
-  logger?.info("lane.empty_start.started", { branch, remote, pushed, hasFiles: files !== EMPTY_TREE });
+  logger?.info("lane.empty_start.started", { branch, remote, pushed });
   return {
     kind: "started",
     branch,
     startRef: pushed ? `origin/${branch}` : branch,
     sha: FIRST_COMMIT.oid,
-    copyFrom: files === EMPTY_TREE ? null : primary,
     notes: remote === "not_reached" ? [EMPTY_PROJECT_WORDS.startedEmptyOffline] : [],
   };
 }

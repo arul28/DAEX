@@ -1,4 +1,5 @@
 import { ensureDirectory, hasCompleteCheckout } from "./projectScaffoldService";
+import { hasLocalBranch } from "../git/branchSafety";
 import { runGit } from "../git/git";
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 import { renameRetryingOnWindowsAsync } from "../state/durableFile";
@@ -72,17 +73,17 @@ async function stat(file: string) {
 }
 
 /**
- * A finished copy of a project that had no commit then: no ref at all, and the
- * branch that Git sets up as a clone's last step. The project itself can have
- * its first commit by now, from another computer that started beside this one.
+ * A finished copy of a project that had no commit then: the branch that Git
+ * sets up as a clone's last step is there, and has no commit. The project can
+ * have work by now, from another computer, also fetched or in a lane here.
  */
 async function isCopyOfEmptyProject(folder: string): Promise<boolean> {
   if (await stat(path.join(folder, ".git", "index.lock"))) return false;
   const read = (args: string[]) => runGit(args, { cwd: folder, timeoutMs: 10_000 });
-  const refs = await read(["for-each-ref", "--count=1", "--format=%(refname)"]);
-  if (refs.exitCode !== 0 || refs.stdout.trim()) return false;
   const branch = (await read(["symbolic-ref", "--quiet", "--short", "HEAD"])).stdout.trim();
-  return Boolean(branch) && (await read(["config", "--local", "--get", `branch.${branch}.merge`])).exitCode === 0;
+  // A damaged branch throws, and is no finished copy.
+  if (!branch || await hasLocalBranch(folder, branch).catch(() => true)) return false;
+  return (await read(["config", "--local", "--get", `branch.${branch}.merge`])).exitCode === 0;
 }
 
 async function matches(folder: string, aliases: Set<string>) {

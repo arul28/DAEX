@@ -683,9 +683,8 @@ export async function restoreLaneBackupIfNeeded(args: {
   // Every part, checked against the size the server committed.
   const content = await readBackupBundleParts(api, backup.machineKey, laneId, backup.bundleParts);
   if (content.byteLength !== backup.bundleBytes) throw new Error("This lane's saved work arrived damaged.");
-  // Saved from a project with no commit, for a project that has none here either.
-  const current = (await resolveCommit(cwd, "HEAD"))
-    ?? (tip === FIRST_COMMIT.oid && await hasNoCommitYet(cwd) ? await startBranchAtFirstCommit(cwd, branch) : null);
+  // Saved from a project that started with no commit, for a copy that has none yet.
+  const current = (await resolveCommit(cwd, "HEAD")) ?? (await hasNoCommitYet(cwd) ? await startBranchAtFirstCommit(cwd, branch) : null);
   if (!current) return "failed";
   const dirty = Boolean(await git(cwd, ["status", "--porcelain=v1"]));
   // The objects first, so the checks below can read them (`applyHandoffGitBundle` fetches again from the same file).

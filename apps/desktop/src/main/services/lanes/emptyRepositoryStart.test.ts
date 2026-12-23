@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
+import { startBranchAtFirstCommit } from "../git/firstCommit";
 import { createGitOperationsService } from "../git/gitOperationsService";
 import { copyUncommittedChanges, resolveLaneStart } from "./laneStartResolver";
 
@@ -94,6 +95,8 @@ it("brings files that were never committed to the first lane, and leaves the per
   expect(git(cwd, "status", "--porcelain")).toBe(before);
   expect(git(cwd, "show", ":staged.txt")).toBe("staged");
   expect(online()).toBe("");
+  // The next lane, or this one again after a stop before its files came along.
+  expect(await startIn(cwd)).toMatchObject({ startSha: FIRST_COMMIT.oid, copyFrom: { worktreePath: cwd } });
 });
 
 it("brings files that were never committed also when a cloud computer started the project first", async () => {
@@ -118,26 +121,39 @@ it("pushes a folder that never uploaded although a cloud computer put the empty 
   git(mine, "add", "open.txt");
   vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcdefghij");
   await startIn(folder("cloud", "clone"));
+  // Refused for another reason: nothing of the try stays.
+  const hook = path.join(remote, "hooks", "pre-receive");
+  fs.writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await expect(operations(mine).push({ laneId: "main" })).rejects.toThrow();
+  expect(git(mine, "log", "--format=%s")).toBe("mine");
+  fs.rmSync(hook);
   await operations(mine).push({ laneId: "main" });
   expect(git(remote, "show", "trunk:work.txt")).toBe("work");
   expect(git(mine, "status", "--porcelain")).toBe("A  open.txt");
 });
 
-it("a folder that never uploaded gets other work with Pull, a file on both sides included, and then pushes", async () => {
-  const theirs = folder("theirs", "init");
+it.each(["on its own root", "on the first commit"])("a folder %s that never uploaded gets the project's work with Pull, a file on both sides included, and then pushes", async (made) => {
+  vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcdefghij");
+  const theirs = folder("theirs", "clone");
+  await startIn(theirs);
+  vi.unstubAllEnvs();
   write(theirs, "both.txt", "theirs");
   write(theirs, "theirs.txt", "theirs");
   git(theirs, "add", ".");
   git(theirs, "commit", "-qm", "theirs");
   git(theirs, "push", "-q", "-u", "origin", "trunk");
   const mine = folder("mine", "init");
+  // As today's app makes a project; an older one makes a root of its own.
+  if (made === "on the first commit") await startBranchAtFirstCommit(mine, "trunk");
+  const commits = () => git(mine, "log", "--format=%H");
   write(mine, "both.txt", "mine");
   write(mine, "mine.txt", "mine");
   git(mine, "add", ".");
   git(mine, "commit", "-qm", "mine");
   const service = operations(mine);
-  await expect(service.push({ laneId: "main" })).rejects.toThrow(EMPTY_PROJECT_WORDS.otherWorkOnline);
-  expect(git(mine, "log", "--format=%s")).toBe("mine");
+  const own = commits();
+  await expect(service.push({ laneId: "main" })).rejects.toThrow();
+  expect(commits()).toBe(own);
   // What the desktop's Pull button runs. The file on both sides stops it as any conflict does.
   await service.sync({ laneId: "main", mode: "merge", baseRef: "trunk" });
   expect(await service.getConflictState({ laneId: "main" })).toMatchObject({ kind: "merge", conflictedFiles: ["both.txt"] });

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
+import { writeFirstCommit } from "../git/firstCommit";
 import { runGitOrThrow } from "../git/git";
 import { createProjectCopyService, type ReadAccountProjectsFn } from "./projectCopyService";
 
@@ -105,6 +107,10 @@ it("installs a copy of a project with no commit, and finds it again after a rest
   try {
     const rootPath = path.join(parentDir, "project");
     expect(await start()).toMatchObject({ rootPath });
+    expect(await start()).toMatchObject({ rootPath });
+    // Another computer's work came in, and a lane here is on it. The main folder itself still has no commit.
+    await writeFirstCommit(rootPath);
+    for (const ref of ["refs/remotes/origin/main", "refs/heads/lane"]) await runGitOrThrow(["update-ref", ref, FIRST_COMMIT.oid], { cwd: rootPath, timeoutMs: 10_000 });
     expect(await start()).toMatchObject({ rootPath });
     expect(clone).toHaveBeenCalledTimes(1);
   } finally {

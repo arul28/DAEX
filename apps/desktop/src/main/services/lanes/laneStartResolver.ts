@@ -132,17 +132,24 @@ export async function resolveLaneStart(args: {
   const remoteRef = `origin/${sourceBranch}`;
   /** A repository with no commit at all starts from its remote's work, or from the first commit made now. */
   const emptyRepositoryStart = async (): Promise<ResolvedLaneStart | null> => {
-    const empty = await startEmptyRepository(projectRoot, args.primary, args.logger);
+    const empty = await startEmptyRepository(projectRoot, args.logger);
     if (empty.kind === "has_work") return await resolveLaneStart({ ...args, skipFetch: true, fetchedRemote: null });
     if (empty.kind === "no") return null;
-    return { start, sourceBranch: empty.branch, startRef: empty.startRef, startSha: empty.sha, copyFrom: empty.copyFrom, notes: empty.notes };
+    return { start, sourceBranch: empty.branch, startRef: empty.startRef, startSha: empty.sha, copyFrom: await neverCommitted(empty.sha), notes: empty.notes };
   };
 
-  /** The project is online with its first commit only, and the main folder here holds files that were never committed: they come along, as they do when that commit is made here. */
+  /**
+   * A lane that starts on the empty first commit takes along the files the
+   * main folder holds and nobody ever committed: without them it would look as
+   * if they were gone. Files that can't be read count as there, so the copy
+   * itself says what is wrong.
+   */
   const neverCommitted = async (sha: string): Promise<LaneStartFolder | null> => {
-    if (sha !== FIRST_COMMIT.oid || !args.primary || !await hasNoCommitYet(args.primary.worktreePath).catch(() => false)) return null;
-    const files = await snapshotFolderTree(args.primary.worktreePath).catch(() => EMPTY_TREE);
-    return files === EMPTY_TREE ? null : args.primary;
+    const main = args.primary;
+    if (sha !== FIRST_COMMIT.oid || !main) return null;
+    const onlyTheFirst = await verifyCommit("HEAD", main.worktreePath) === FIRST_COMMIT.oid || await hasNoCommitYet(main.worktreePath).catch(() => false);
+    if (!onlyTheFirst) return null;
+    return await snapshotFolderTree(main.worktreePath).catch(() => null) === EMPTY_TREE ? null : main;
   };
 
   if (start.on === "remote") {
@@ -160,7 +167,7 @@ export async function resolveLaneStart(args: {
     const localSha = await verifyCommit(`refs/heads/${sourceBranch}`, projectRoot);
     if (localSha) {
       notes.push(`${sourceBranch} isn't on the remote yet; started from your local ${sourceBranch}.`);
-      return { start, sourceBranch, startRef: sourceBranch, startSha: localSha, copyFrom: null, notes };
+      return { start, sourceBranch, startRef: sourceBranch, startSha: localSha, copyFrom: await neverCommitted(localSha), notes };
     }
     const empty = await emptyRepositoryStart();
     if (empty) return empty;

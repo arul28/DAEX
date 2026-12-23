@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
@@ -37,6 +38,28 @@ export async function hasNoCommitYet(cwd: string, timeoutMs = LOCAL_TIMEOUT_MS):
 }
 
 /**
+ * A clone of an empty project has no index, and DAEX takes a folder with a
+ * commit and no index for a copy that was cut off. An empty one is made beside
+ * its place, so an index that comes meanwhile (`git add`) is never replaced.
+ */
+async function ensureIndex(cwd: string): Promise<boolean> {
+  const found = await runGit(["rev-parse", "--git-path", "index"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  if (found.exitCode !== 0) return false;
+  const index = path.resolve(cwd, found.stdout.trim());
+  if (fs.existsSync(index)) return true;
+  const own = `${index}.daex-${randomUUID()}`;
+  try {
+    const empty = await runGit(["read-tree", "--empty"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS, env: { GIT_INDEX_FILE: own } });
+    if (empty.exitCode === 0) await fs.promises.copyFile(own, index, fs.constants.COPYFILE_EXCL);
+  } catch {
+    // Somebody's index is there now, or the folder can't be written.
+  } finally {
+    await fs.promises.rm(own, { force: true }).catch(() => undefined);
+  }
+  return fs.existsSync(index);
+}
+
+/**
  * Puts `branch`, which has no commit, on the first commit. It writes no file
  * and no index entry: what the folder holds stays there as uncommitted work.
  * Returns the branch's commit: another one when somebody was faster, and null
@@ -45,16 +68,10 @@ export async function hasNoCommitYet(cwd: string, timeoutMs = LOCAL_TIMEOUT_MS):
 export async function startBranchAtFirstCommit(cwd: string, branch: string): Promise<string | null> {
   if (!await writeFirstCommit(cwd)) return null;
   const ref = `refs/heads/${branch}`;
+  if (!await ensureIndex(cwd)) return null;
   // The empty old value: only while the branch is not there.
   const made = await runGit(["update-ref", ref, FIRST_COMMIT.oid, ""], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
-  if (made.exitCode === 0) {
-    // A clone of an empty project has no index, and DAEX takes a folder without one for a copy that was cut off.
-    const index = await runGit(["rev-parse", "--git-path", "index"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
-    if (index.exitCode === 0 && !fs.existsSync(path.resolve(cwd, index.stdout.trim()))) {
-      await runGit(["read-tree", FIRST_COMMIT.oid], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
-    }
-    return FIRST_COMMIT.oid;
-  }
+  if (made.exitCode === 0) return FIRST_COMMIT.oid;
   const taken = await runGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
   return taken.exitCode === 0 ? taken.stdout.trim() : null;
 }
