@@ -162,7 +162,7 @@ jobs:
         run: cd apps/desktop && node --test ./scripts/windows-uninstall-cleanup.test.mjs
 
       # Consolidated desktop-platform Vitest run so localRuntimeConnectionPool
-      # overlaps with the 29 path/spawn/window/update/SDK/smoke suites on all 4
+      # overlaps with the path/spawn/window/update/SDK/smoke suites on all 4
       # Windows workers instead of paying four separate cold Vitest boots.
       - name: Test Windows desktop runtime, path, spawn, window, SDK, and update contracts
         if: matrix.group == 'desktop-platform'
@@ -185,6 +185,8 @@ jobs:
           src/main/services/uiProtocol/daexUiProtocol.test.ts
           src/main/services/uiProtocol/legacyOriginMigration.test.ts
           src/main/windowAppearance.test.ts
+          src/main/services/config/projectConfigService.test.ts
+          src/main/services/projects/projectLifecycle.test.ts
           src/renderer/lib/pathUtils.test.ts
           src/main/services/shared/pathCompare.test.ts
           src/main/services/chat/codexApprovalContainment.test.ts

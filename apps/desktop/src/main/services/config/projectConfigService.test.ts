@@ -367,7 +367,8 @@ describe("projectConfigService - what a repository can bring into the data folde
       }
     };
     const commit = (cwd: string, ...names: string[]) => {
-      git(cwd, "add", "-f", ...names);
+      // What is only in git, as a link made there, stays.
+      git(cwd, "add", "-f", "--ignore-removal", ...names);
       git(cwd, "commit", "-q", "-m", "change");
     };
     const adeDir = path.join(root, ADE_DIR_NAME);
@@ -389,15 +390,10 @@ describe("projectConfigService - what a repository can bring into the data folde
         put(path.join(theirs, ADE_DIR_NAME), files);
         commit(theirs, ".");
       },
+      /** Straight into git, which takes what Windows has for a link to a folder for the folder itself. */
       pushLink: (name: string, target: string) => {
-        fs.mkdirSync(path.dirname(path.join(theirs, name)), { recursive: true });
-        createTestDirectoryLink(target, path.join(theirs, name));
-        commit(theirs, name);
-      },
-      /** The link DAEX leaves at the folder's old name. Straight into git: not every disk lets a test make a relative link. */
-      pushOldNameLink: () => {
-        put(theirs, { target: ADE_DIR_NAME });
-        git(theirs, "update-index", "--add", "--cacheinfo", `120000,${git(theirs, "hash-object", "-w", "target").trim()},${LEGACY_ADE_DIR_NAME}`);
+        put(theirs, { target: target.split(path.sep).join("/") });
+        git(theirs, "update-index", "--add", "--cacheinfo", `120000,${git(theirs, "hash-object", "-w", "target").trim()},${name}`);
         git(theirs, "commit", "-q", "-m", "link");
       },
       /** A plain clone makes an empty folder for it. */
@@ -509,8 +505,8 @@ describe("projectConfigService - what a repository can bring into the data folde
       push({ "automation-rules.state.json": "{}" });
       pull();
     } },
-    { name: "a private file that came with a later pull, where the repository has the link between the two folder names", opens: false, known: usedHere, arrange: async ({ pushOldNameLink, clone, mine, open, push, pull }) => {
-      pushOldNameLink();
+    { name: "a private file that came with a later pull, where the repository has the link between the two folder names", opens: false, known: usedHere, arrange: async ({ pushLink, clone, mine, open, push, pull }) => {
+      pushLink(LEGACY_ADE_DIR_NAME, ADE_DIR_NAME);
       clone();
       mine({ "ade.db": "mine" });
       expect(await open()).toBe(true);
@@ -680,7 +676,7 @@ describe("projectConfigService - what a repository can bring into the data folde
       baseLocalHash: snapshot.trust.localHash,
     });
     expect(repo.settings().get().effective.laneEnvInit?.setupScript?.commands).toEqual(["mine"]);
-    expect(fs.readFileSync(path.join(repo.adeDir, "local.yaml"), "utf8") === SETTINGS).toBe(isRepositorys);
+    expect(fs.readFileSync(path.join(repo.adeDir, "local.yaml"), "utf8").replaceAll("\r\n", "\n") === SETTINGS).toBe(isRepositorys);
   });
 
   it.each([["local.yaml", true], ["secrets/local.yaml", false]])("keeps the person's settings in use while a pull brings %s, and stays open: %s", async (name, opens) => {
