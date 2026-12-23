@@ -1230,7 +1230,6 @@ export type FormatterId =
   | "settings-find"
   | "settings-list"
   | "settings-value"
-  | "settings-path"
   | "status"
   | "doctor"
   | "brain-status"
@@ -24964,7 +24963,14 @@ function buildSettingsPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "path") {
-    return { kind: "execute", label: "settings path", formatter: "settings-path", steps: [actionStep("result", "project_config", "get")] };
+    const pathOf = (value: unknown): string => String((value as { paths?: { localPath?: string } } | null)?.paths?.localPath ?? "");
+    return {
+      kind: "execute",
+      label: "settings path",
+      steps: [actionStep("result", "project_config", "get")],
+      shapeResult: (values) => ({ path: pathOf(unwrapActionEnvelope(values.result)) }),
+      formatText: (value) => String((value as { path?: string }).path ?? ""),
+    };
   }
   if (sub === "get" || sub === "set" || sub === "reset") {
     const on = readRepeatedValues(args, ["--on"]);
@@ -47916,8 +47922,6 @@ function formatTextOutput(
       return formatSettingsFind(value);
     case "settings-list":
       return formatSettingsList(value);
-    case "settings-path":
-      return String((isRecord(value) && isRecord(value.paths) ? value.paths.localPath : null) ?? "");
     case "settings-value":
       return formatSettingsValue(value);
     case "status":
