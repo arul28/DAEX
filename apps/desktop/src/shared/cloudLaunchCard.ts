@@ -243,7 +243,7 @@ export function cloudServerLaunchRequestOf(
  * What the join row says while the computer waits for an approval, for an app
  * that can approve it itself. `url: null` offers no link and no button.
  */
-export type CloudLaunchApprovalWords = (approval: NonNullable<CloudLaunchRecord["approval"]>) => { detail: string; url: string | null };
+export type CloudLaunchApprovalWords = (approval: NonNullable<CloudLaunchRecord["approval"]>) => { detail: string | null; url: string | null };
 
 /** What one read of the server's record moved on the card. */
 export type CloudLaunchShown = {

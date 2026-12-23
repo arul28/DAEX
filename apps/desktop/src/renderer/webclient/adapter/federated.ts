@@ -59,6 +59,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { createAccountSettingsNamespace } from "./accountSettings";
 import { createWebBots } from "./bots";
 import { createCloudChatLaunches } from "./cloudChatLaunches";
+import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
 import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { bytesToBase64 } from "../../../shared/base64";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -1767,6 +1768,7 @@ export function createFederatedWebAdapter({
         : await chat.saveTempAttachment({ data: bytesToBase64(bytes), filename }, pin);
     },
     onStarted: () => captureWebPreConnectStep("cloud_started", accountClient.getSnapshot().userId ?? null),
+    onChatOpened: captureCloudChatAutoOpened,
     onComputersChanged: () => {
       invalidateServerComputers();
       void import("../../components/remoteTargets/useCloudMachines").then((module) => module.refreshCloudMachines());

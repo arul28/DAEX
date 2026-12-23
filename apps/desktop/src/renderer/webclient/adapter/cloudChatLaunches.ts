@@ -65,7 +65,6 @@ import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { base64ToBytes } from "../../lib/base64";
 import { createBackoffPoller } from "../../lib/backoffPoller";
-import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
 import { captureCloudComputerCreate, classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
@@ -114,6 +113,8 @@ export type CloudChatLaunchHostDeps = {
   onComputersChanged?: () => void;
   /** The server took a start sent from this tab. */
   onStarted?: () => void;
+  /** How long a chat that already ran took to show in the tab that sent it. */
+  onChatOpened?: (opened: { outcome: "opened" | "timed_out"; waitMs: number }) => void;
 };
 
 /** A message that waits in this tab for the chat's computer: one with files or issues, or one the server couldn't take. */
@@ -309,7 +310,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
   /** Counts how long the person waited from a chat that runs to the chat on screen. Only a chat sent from this tab. */
   const noteChatOpened = (record: HeldLaunch, outcome: "opened" | "timed_out"): void => {
     if (record.chatReadyAt == null) return;
-    captureCloudChatAutoOpened({ outcome, waitMs: Date.now() - record.chatReadyAt });
+    deps.onChatOpened?.({ outcome, waitMs: Date.now() - record.chatReadyAt });
     record.chatReadyAt = null;
   };
 
