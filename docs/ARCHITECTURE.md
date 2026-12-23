@@ -649,7 +649,11 @@ never leaves the device. `initializeOrRepairAdeProject(projectRoot, { mode })`
 picks `shared`, `auto` (the `openProject` default: local-only until scaffold
 files exist, with `.ade/` in `.git/info/exclude`) or `local`. No config arrives
 from a repository: settings are in the account and in DAEX's home, never read
-from the project folder.
+from the project folder. An open never changes a file the repository tracks
+(`trackedDataFiles.ts`). `.ade/` and `.daex/` are hidden by the exclude file
+of the repository's own git folder, also in a submodule; when git would still
+show DAEX's keys, or can't say, DAEX writes its own `.gitignore` in the data
+folder.
 
 The storage domain (`apps/desktop/src/main/services/storage/`) gates writes on
 disk pressure and runs the storage doctor; `storageLedger` declares a bounding

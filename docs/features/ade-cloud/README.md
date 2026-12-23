@@ -736,6 +736,31 @@ a private index) is saved as a `git bundle` (exact restore) and a binary patch
 (download). Nothing is pushed. `readGithubBase` asks `git ls-remote --heads origin`
 for the current branch tips.
 
+- **What counts as work.** Everything git would show, in `.ade` and `.daex`
+  too: only DAEX's live files there (databases, sockets, secrets, chats) are left
+  out. An edit to a file the repository tracks in a live folder is saved
+  (`readHandoffWorkingTreeSha`).
+  DAEX itself never edits a file there that the repository tracks when it opens
+  a project (`trackedDataFiles.ts`), so a change there is a person's. The one
+  exception is a data folder `.gitignore` whose rules would show the person's
+  keys to git: DAEX puts its own in its place. The lean
+  main folder is read with its hidden files revealed (`revealLeanPrimaryWork`),
+  and a lane whose folder is gone is saved from its branch.
+- **A failed call is tried once more after 2 s**, except a refusal: the backup
+  list, the look at GitHub, an upload, a prune and the report. A lane that still
+  fails keeps the computer, with its reason, and the next rest saves again.
+- **A lane whose folder is gone keeps a saved copy that holds uncommitted
+  files.** Newer commits on its branch don't replace that copy: the lane is
+  refused until the branch is pushed.
+- **Archive & Reclaim** removes the folder and sets its uncommitted files aside
+  in the repository (`listFreedLaneSaves`). They are the lane's work: the
+  backup saves them, and they count as not on GitHub (`readUnsavedWork`,
+  `setAside`) until the lane gets them back or the 30 days end.
+- **A lane whose folder left its branch** is clean only when the branch and the
+  folder's commit are both on GitHub.
+- **A new file staged past the ignore rules** (`git add -f`) stays staged after a
+  restore, so the next save still sees it.
+
 - After each save, `POST /cloud/backups/report` names every lane; it is `current`
   only when every lane is clean or saved. The sleep request names the report,
   then `backup_rest_at` is set; any start clears it.
@@ -2564,7 +2589,18 @@ never a pin.
   with the row selected).
 - **Move this lane to** one of the person's computers (`components/laneMove/`,
   iOS `LaneMoveSheet`): awake -> a batch move, then the computer is deleted after
-  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`);
+  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`:
+  every lane of every project, and no agent at work; new work is refused from
+  before that read until the delete, `readComputerWorkForDelete`). Which busy
+  reasons count as work there is one table, `MOVE_DELETE_WAITS_FOR`
+  (`cloudKeepAwake.ts`): a new hold's name picks its side, and an unknown one
+  counts as work. The moved lane counts too: a file edited inside a submodule,
+  a commit on its branch, files set aside, or a lane that could not be read.
+  The computer takes work again 5 minutes after the check
+  (`CLOUD_MOVE_DELETE_FREEZE_MS`), so the app deletes only on an answer under
+  4 minutes old and else asks again (`checkSource`, `onlyBefore`; iOS
+  `LaneMoveRuns.checkSource`). Only the saved copies of the chats that moved
+  are deleted (`onlyChats`), on the desktop and on the web;
   asleep with every lane saved -> no wake: the destination deletes the computer
   with `keepLane: { onlyIfSaved: true }` and restores from the backup and saved
   copies (`keptLaneRestore.ts`); not saved -> **Wake and move**; deleted -> the

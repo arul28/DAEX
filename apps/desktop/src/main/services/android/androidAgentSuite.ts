@@ -1127,7 +1127,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     async capabilities(sdk: AndroidSdkStatus): Promise<AndroidCapabilities> {
       const adb = sdk.tools.some((tool) => tool.id === "platform-tools" && tool.available);
       const { uiTree, androidCli } = await ui.source(sdk, adb);
-      const stream = adb && fs.existsSync(deps.serverJarPath);
+      const stream = adb && await fs.promises.access(deps.serverJarPath).then(() => true, () => false);
       const { jdk } = await locateAndroidJdk({ env: deps.env, platform });
       return {
         adb,

@@ -583,7 +583,7 @@ export function createComputerUseArtifactBrokerService(args: {
   const backendProbeCommands = process.platform === "darwin"
     ? ["agent-browser", "screencapture", "open", "swift", "osascript"]
     : ["agent-browser"];
-  prewarmCommandExists(backendProbeCommands);
+  void prewarmCommandExists(backendProbeCommands);
 
   const emit = (payload: ComputerUseEventPayload): void => {
     try {

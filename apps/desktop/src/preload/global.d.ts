@@ -1121,6 +1121,7 @@ import type {
   IosSimulatorShutdownResult,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   IosSimulatorStreamStatus,
   IosSimulatorAppLifecycleArgs,
   IosSimulatorRelaunchArgs,
@@ -3895,6 +3896,7 @@ declare global {
       iosSimulator: {
         getStatus: (
           pin?: OpenProjectBinding | null,
+          args?: Pick<IosSimulatorStatusArgs, "known">,
         ) => Promise<IosSimulatorStatus>;
         listDevices: (
           pin?: OpenProjectBinding | null,

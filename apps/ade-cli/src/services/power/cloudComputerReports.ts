@@ -21,7 +21,6 @@ import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
 import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
 import { probeLocalDatabaseHealth } from "../../../../desktop/src/main/services/updates/updateTransaction";
 import { listLocalDatabases } from "../../../../desktop/src/main/services/startupRecovery/databaseCopies";
-import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 
 /**
  * After a failed update check or start, the idle step waits this long before
@@ -94,7 +93,7 @@ export function createCloudComputerReports(deps: {
   };
   return {
     /**
-     * "Work not on GitHub yet": an uncommitted file, or a commit no remote has
+     * "Work not on GitHub yet": an uncommitted file, one Archive & Reclaim set aside, or a commit no remote has
      * (`readUnsavedWork`), not commits past the lane's base. A pushed branch
      * is saved, a squash-merged one whose PR head is the branch is saved, and
      * the main checkout's own commits count. A lane git can't read counts as
@@ -113,10 +112,8 @@ export function createCloudComputerReports(deps: {
           if (lane.laneType !== "primary") prState ??= runtime.prService?.getForLane(lane.id)?.state ?? null;
           if (unpushed) continue;
           try {
-            // A lean main folder keeps most files off disk; work put there is made visible to git first.
-            if (lane.laneType === "primary" && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath, deps.logger);
             const work = await runtime.laneService.readUnsavedWork(lane.id);
-            if (work.dirty) unpushed = true;
+            if (work.dirty || work.setAside) unpushed = true;
             else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;
           } catch (error) {
             unpushed = true;

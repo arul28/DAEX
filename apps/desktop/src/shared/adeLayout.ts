@@ -182,6 +182,31 @@ export function buildAdeGitignore(): string {
   ].join("\n");
 }
 
+/** Whether `line` is an ignore rule for the data folder named `name` (`.daex` or `.ade`). */
+export function isDataFolderIgnoreRule(line: string, name: string): boolean {
+  const trimmed = line.trim();
+  return trimmed === name
+    || trimmed === `${name}/`
+    || trimmed === `${name}/*`
+    || trimmed === `${name}/**`
+    || trimmed === `/${name}`
+    || trimmed === `/${name}/`
+    || trimmed === `/${name}/*`
+    || trimmed === `/${name}/**`;
+}
+
+/** An ignore rule for either data folder name (DAEX-TRACKED-ADE: a project that keeps `.ade` has `.ade` rules). */
+function isAdeRootIgnoreRule(line: string): boolean {
+  return isDataFolderIgnoreRule(line, ADE_DIR_NAME) || isDataFolderIgnoreRule(line, LEGACY_ADE_DIR_NAME);
+}
+
+/** An ignore file's text without the rules that hide the whole data folder, as DAEX writes it back. */
+export function withoutAdeRootIgnoreRules(text: string): string {
+  const lines = text.split(/\r?\n/).filter((line) => !isAdeRootIgnoreRule(line));
+  while (lines.length > 0 && lines[lines.length - 1]?.trim() === "") lines.pop();
+  return `${lines.join("\n")}\n`;
+}
+
 /**
  * Runtime state under a project's data folder that the Files view, file
  * search and file watchers never touch: databases, sockets, secrets, caches,
@@ -190,18 +215,23 @@ export function buildAdeGitignore(): string {
  * (DAEX-TRACKED-ADE). The watcher also skips its noisier folders.
  */
 const VOLATILE_ADE_DIRS = ["artifacts", "cache", "secrets", "transcripts", "worktrees"] as const;
-const WATCHER_VOLATILE_ADE_DIRS = [...VOLATILE_ADE_DIRS, "agent-configs", "logs", "tmp", "runtime"] as const;
+/** DAEX's own state, all of it. A backup and a lane move leave these out too: a folder added here is no longer saved. */
+const LIVE_ADE_DIRS = [...VOLATILE_ADE_DIRS, "agent-configs", "logs", "tmp", "runtime"] as const;
 const VOLATILE_ADE_FILES = ["ade.db", "ade.db-shm", "ade.db-wal", "ade.sock", "local.secret.yaml"] as const;
 
-export type VolatileAdePathScope = "files" | "watcher";
+/** With the CTO's notes, a database the brain keeps open. */
+const LIVE_ADE_FILES = [...VOLATILE_ADE_FILES, "cto/archive.db"] as const;
+
+export type VolatileAdePathScope = "files" | "watcher" | "live";
 
 /** The volatile folders and files, relative to the project root, under both data folder names (for git pathspecs). */
 export function volatileAdeRuntimePaths(scope: VolatileAdePathScope = "files"): { dirs: string[]; files: string[] } {
-  const dirs = scope === "watcher" ? WATCHER_VOLATILE_ADE_DIRS : VOLATILE_ADE_DIRS;
+  const dirs = scope === "files" ? VOLATILE_ADE_DIRS : LIVE_ADE_DIRS;
+  const files = scope === "live" ? LIVE_ADE_FILES : VOLATILE_ADE_FILES;
   const names = [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME];
   return {
     dirs: names.flatMap((name) => dirs.map((dir) => `${name}/${dir}`)),
-    files: names.flatMap((name) => VOLATILE_ADE_FILES.map((file) => `${name}/${file}`)),
+    files: names.flatMap((name) => files.map((file) => `${name}/${file}`)),
   };
 }
 
@@ -209,7 +239,9 @@ export function volatileAdeRuntimePaths(scope: VolatileAdePathScope = "files"): 
  * Whether a project-relative path (`/`-separated) is one of those runtime
  * paths, under either data folder name. `scope: "watcher"` adds the watcher's
  * noisy folders and every `ade.db-*` file, and leaves `local.secret.yaml`
- * watchable (its edits reload config).
+ * watchable (its edits reload config). `scope: "live"` is what a backup and a
+ * lane move leave out: the watcher's folders, and each volatile file with
+ * every name that starts like it (`ade.db.bak`, `local.secret.yaml.old`).
  */
 export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePathScope = "files"): boolean {
   const canonical = withCurrentAdeDirName(relPath);
@@ -217,8 +249,9 @@ export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePath
   if (!canonical.startsWith(prefix)) return false;
   const inner = canonical.slice(prefix.length);
   const first = inner.split("/")[0] ?? "";
-  const dirs: readonly string[] = scope === "watcher" ? WATCHER_VOLATILE_ADE_DIRS : VOLATILE_ADE_DIRS;
+  const dirs: readonly string[] = scope === "files" ? VOLATILE_ADE_DIRS : LIVE_ADE_DIRS;
   if (dirs.includes(first)) return true;
+  if (scope === "live") return LIVE_ADE_FILES.some((file) => inner.startsWith(file));
   if (scope === "watcher") return inner === "ade.db" || inner === "ade.sock" || inner.startsWith("ade.db-");
   return (VOLATILE_ADE_FILES as readonly string[]).includes(inner);
 }
