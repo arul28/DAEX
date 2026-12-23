@@ -31,9 +31,10 @@ import path from "node:path";
 import WebSocket from "ws";
 import { killWindowsProcessTree, killWindowsProcessTreeAsync } from "../../../../desktop/src/main/services/shared/processExecution";
 import { signalProcessGroup } from "../../../../desktop/src/main/services/shared/childProcessTree";
+import type { CloudApprovalWindowResult } from "../../../../desktop/src/shared/adeCloud";
 
 /** How the approval ended; the same values as the desktop's window (`CloudApprovalWindowResult`). */
-export type HeadlessApprovalResult = "signed_in" | "closed" | "timed_out" | "cancelled";
+export type HeadlessApprovalResult = CloudApprovalWindowResult;
 
 type Logger = {
   info?(event: string, meta?: Record<string, unknown>): void;
@@ -354,13 +355,11 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
  * The direct approval's answer.
  * - `unused`: stopped deterministically before the ticket was spent (untrusted
  *   link or non-transient refusal), so a browser may still open the same link.
- * - `unused_transient`: Step 1 failed transiently (5xx/429/network) after
- *   retries; ticket may still be unused and the caller should retry automatic join.
- * - `transient`: Step 2 (/oauth/authorize or /device/callback) failed transiently
- *   (e.g. Cloudflare 522) after retries; ticket was spent, so the caller should
- *   retry automatic join with a fresh device sign-in instead of asking a person.
+ * - `transient`: Step 1 or Step 2 failed transiently (5xx/429/408/network or
+ *   mid-body stream drop) after retries; caller should retry automatic join
+ *   with a fresh device sign-in instead of asking a person.
  */
-export type DirectApprovalResult = "signed_in" | "closed" | "cancelled" | "unused" | "unused_transient" | "transient";
+export type DirectApprovalResult = "signed_in" | "closed" | "cancelled" | "unused" | "transient";
 
 /**
  * Where this machine's sign-in links may lead, from the config it already
@@ -470,55 +469,82 @@ export async function approveSignInLinkDirectly(args: {
   };
   const cookieHeader = () => [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
 
+  type FetchStepResult =
+    | { kind: "ok"; response: Response; sawTransient: boolean }
+    | { kind: "cancelled" }
+    | { kind: "network" }
+    | { kind: "http"; status: number };
+
+  const fetchStepWithRetry = async (
+    targetUrl: string,
+    init: Omit<RequestInit, "redirect" | "signal">,
+    onRetry: (attempt: number, detail: { status: number } | { reason: "network" }) => void,
+  ): Promise<FetchStepResult> => {
+    let sawTransient = false;
+    for (let attempt = 1; attempt <= DIRECT_STEP_ATTEMPTS; attempt += 1) {
+      if (args.signal.aborted) return { kind: "cancelled" };
+      let res: Response;
+      try {
+        res = await fetch(targetUrl, { ...init, redirect: "manual", signal: step(args.signal) });
+      } catch {
+        if (args.signal.aborted) return { kind: "cancelled" };
+        sawTransient = true;
+        if (attempt < DIRECT_STEP_ATTEMPTS) {
+          onRetry(attempt, { reason: "network" });
+          await wait(DIRECT_RETRY_BASE_MS * attempt);
+          continue;
+        }
+        return { kind: "network" };
+      }
+      if (isTransientHttpStatus(res.status)) {
+        await res.body?.cancel().catch(() => undefined);
+        sawTransient = true;
+        if (attempt < DIRECT_STEP_ATTEMPTS) {
+          onRetry(attempt, { status: res.status });
+          await wait(DIRECT_RETRY_BASE_MS * attempt);
+          continue;
+        }
+        return { kind: "http", status: res.status };
+      }
+      return { kind: "ok", response: res, sawTransient };
+    }
+    return { kind: "network" };
+  };
+
   // 1. The ticket sign-in, as Clerk's hosted page sends it. Retry transient
   // edge/origin errors (e.g. Cloudflare 522, 5xx, 429, network blip) before giving up.
-  let signIn: Response | null = null;
-  let signInSawTransient = false;
-  for (let attempt = 1; attempt <= DIRECT_STEP_ATTEMPTS; attempt += 1) {
-    if (args.signal.aborted) return "cancelled";
-    let res: Response;
-    try {
-      res = await fetch(`${clerk}/v1/client/sign_ins`, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", origin: trusted.accountsOrigin },
-        body: new URLSearchParams({ strategy: "ticket", ticket }).toString(),
-        redirect: "manual",
-        signal: step(args.signal),
-      });
-    } catch {
-      if (args.signal.aborted) return "cancelled";
-      signInSawTransient = true;
-      if (attempt < DIRECT_STEP_ATTEMPTS) {
-        logger.warn?.("cloud.direct_approval_sign_in_retry", { host: authorize.host, attempt, reason: "network" });
-        await wait(DIRECT_RETRY_BASE_MS * attempt);
-        continue;
-      }
-      logger.warn?.("cloud.direct_approval_unreachable", { host: authorize.host });
-      return "unused_transient";
-    }
-    if (isTransientHttpStatus(res.status)) {
-      await res.body?.cancel().catch(() => undefined);
-      signInSawTransient = true;
-      if (attempt < DIRECT_STEP_ATTEMPTS) {
-        logger.warn?.("cloud.direct_approval_sign_in_retry", { host: authorize.host, status: res.status, attempt });
-        await wait(DIRECT_RETRY_BASE_MS * attempt);
-        continue;
-      }
-      logger.warn?.("cloud.direct_approval_sign_in_refused", { status: res.status, signIn: null });
-      return "unused_transient";
-    }
-    signIn = res;
-    break;
+  const signInStep = await fetchStepWithRetry(
+    `${clerk}/v1/client/sign_ins`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", origin: trusted.accountsOrigin },
+      body: new URLSearchParams({ strategy: "ticket", ticket }).toString(),
+    },
+    (attempt, detail) => logger.warn?.("cloud.direct_approval_sign_in_retry", { host: authorize.host, attempt, ...detail }),
+  );
+  if (signInStep.kind === "cancelled") return "cancelled";
+  if (signInStep.kind === "network") {
+    logger.warn?.("cloud.direct_approval_unreachable", { host: authorize.host });
+    return "transient";
   }
-  if (!signIn) return "unused_transient";
+  if (signInStep.kind === "http") {
+    logger.warn?.("cloud.direct_approval_sign_in_refused", { status: signInStep.status, signIn: null });
+    return "transient";
+  }
+  const signIn = signInStep.response;
   keepCookies(signIn);
-  const signedIn = await signIn.json().catch(() => null) as { response?: { status?: unknown }; status?: unknown } | null;
+  let signInBodyFailed = false;
+  const signedIn = await signIn.json().catch(() => {
+    signInBodyFailed = true;
+    return null;
+  }) as { response?: { status?: unknown }; status?: unknown } | null;
+  if (args.signal.aborted) return "cancelled";
   const signInStatus = signedIn?.response?.status ?? signedIn?.status;
   if (!signIn.ok || signInStatus !== "complete" || cookies.size === 0) {
-    // If an earlier attempt hit a transient error, it may have spent the one-time ticket before dropping
-    // the response — treat as transient so the caller mints a fresh join instead of falling back to a person.
+    // If an earlier attempt hit a transient error (or a 200 body dropped mid-stream), the one-time
+    // ticket may already be spent — surface as transient so the caller mints a fresh join cleanly.
     logger.warn?.("cloud.direct_approval_sign_in_refused", { status: signIn.status, signIn: typeof signInStatus === "string" ? signInStatus : null });
-    return signInSawTransient ? "transient" : "unused";
+    return signInStep.sawTransient || (signInBodyFailed && signIn.ok) ? "transient" : "unused";
   }
 
   // 2. The authorize step with that session, to the account service's callback.
@@ -526,62 +552,47 @@ export async function approveSignInLinkDirectly(args: {
   for (let hop = 0; hop < DIRECT_MAX_REDIRECTS; hop += 1) {
     if (args.signal.aborted) return "cancelled";
     const isCallback = next.origin === callback.origin && next.pathname === callback.pathname;
-    let sawTransient = false;
-    let response: Response | null = null;
-    for (let attempt = 1; attempt <= DIRECT_STEP_ATTEMPTS; attempt += 1) {
-      if (args.signal.aborted) return "cancelled";
-      let res: Response;
-      try {
-        res = await fetch(next.toString(), {
-          headers: next.origin === clerk ? { cookie: cookieHeader() } : {},
-          redirect: "manual",
-          signal: step(args.signal),
-        });
-      } catch {
-        if (args.signal.aborted) return "cancelled";
-        sawTransient = true;
-        if (attempt < DIRECT_STEP_ATTEMPTS) {
-          logger.warn?.("cloud.direct_approval_step_retry", { host: next.host, path: next.pathname, attempt, reason: "network" });
-          await wait(DIRECT_RETRY_BASE_MS * attempt);
-          continue;
-        }
-        logger.warn?.("cloud.direct_approval_step_failed", { host: next.host, path: next.pathname });
-        return "transient";
-      }
-      if (isTransientHttpStatus(res.status)) {
-        await res.body?.cancel().catch(() => undefined);
-        sawTransient = true;
-        if (attempt < DIRECT_STEP_ATTEMPTS) {
-          logger.warn?.("cloud.direct_approval_step_retry", { host: next.host, path: next.pathname, status: res.status, attempt });
-          await wait(DIRECT_RETRY_BASE_MS * attempt);
-          continue;
-        }
-        if (isCallback) {
-          logger.warn?.("cloud.direct_approval_callback_failed", { status: res.status, title: "" });
-        } else {
-          logger.warn?.("cloud.direct_approval_stopped", { host: next.host, path: next.pathname, status: res.status });
-        }
-        return "transient";
-      }
-      response = res;
-      break;
+    const hopStep = await fetchStepWithRetry(
+      next.toString(),
+      { headers: next.origin === clerk ? { cookie: cookieHeader() } : {} },
+      (attempt, detail) => logger.warn?.("cloud.direct_approval_step_retry", { host: next.host, path: next.pathname, attempt, ...detail }),
+    );
+    if (hopStep.kind === "cancelled") return "cancelled";
+    if (hopStep.kind === "network") {
+      logger.warn?.("cloud.direct_approval_step_failed", { host: next.host, path: next.pathname });
+      return "transient";
     }
-    if (!response) return "transient";
+    if (hopStep.kind === "http") {
+      if (isCallback) {
+        logger.warn?.("cloud.direct_approval_callback_failed", { status: hopStep.status, title: "" });
+      } else {
+        logger.warn?.("cloud.direct_approval_stopped", { host: next.host, path: next.pathname, status: hopStep.status });
+      }
+      return "transient";
+    }
+    const response = hopStep.response;
     if (next.origin === clerk) keepCookies(response);
     if (isCallback) {
-      const html = await response.text().catch(() => "");
+      let callbackBodyFailed = false;
+      const html = await response.text().catch(() => {
+        callbackBodyFailed = true;
+        return "";
+      });
+      if (args.signal.aborted) return "cancelled";
       const title = /<title>([^<]*)<\/title>/i.exec(html)?.[1]?.trim() ?? "";
       if (response.status === 200 && /signed in/i.test(title)) return "signed_in";
       logger.warn?.("cloud.direct_approval_callback_failed", { status: response.status, title: title.slice(0, 80) });
-      // A prior transient error on the callback may have consumed oauth_state_hash before dropping the response:
-      // surface as transient so the caller polls once for the completed session and otherwise rejoins cleanly.
-      return sawTransient ? "transient" : "closed";
+      // A prior transient error or mid-stream drop on the callback may have consumed oauth_state_hash:
+      // surface as transient so the caller polls for the completed session and otherwise rejoins cleanly.
+      return hopStep.sawTransient || (callbackBodyFailed && response.status === 200) ? "transient" : "closed";
     }
     const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
     if (!location) {
-      // Clerk answered with a page (a consent or a challenge): only a person goes on from here.
+      await response.body?.cancel().catch(() => undefined);
+      // Clerk answered with a page (a consent or a challenge): only a person goes on from here,
+      // unless a prior transient error left Clerk's one-time handshake returning 4xx.
       logger.warn?.("cloud.direct_approval_stopped", { host: next.host, path: next.pathname, status: response.status });
-      return "closed";
+      return hopStep.sawTransient && response.status >= 400 ? "transient" : "closed";
     }
     try {
       next = new URL(location, next);
@@ -623,7 +634,7 @@ export async function approveSignInLink(args: {
   // Transient 5xx/429/network failures (Step 1 or Step 2) return `timed_out` immediately rather
   // than spending ~25 s in headless Chromium on Linux hitting Turnstile against the same outage,
   // so `cloudBootLaunch` retries automatic join with backoff instead.
-  if (direct === "transient" || direct === "unused_transient") return "timed_out";
+  if (direct === "transient") return "timed_out";
   if (!args.binary) return "closed";
   return await approveInHeadlessChromium({ url: args.url, signal: args.signal, binary: args.binary, logger: args.logger, platform: args.platform });
 }

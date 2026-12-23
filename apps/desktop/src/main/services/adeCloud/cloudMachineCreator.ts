@@ -26,6 +26,7 @@ import {
   cloudInstanceType,
   cloudShape,
   isCloudMachineKind,
+  type CloudApprovalWindowResult,
   type CloudCreateMachineArgs,
   type CloudCreateMachineResult,
   type CloudCreateProgress,
@@ -43,7 +44,6 @@ import {
   type CloudPendingCreateStore,
   type CloudReconcileResult,
 } from "./cloudPendingCreates";
-import type { HeadlessApprovalResult } from "../../../../../ade-cli/src/services/account/cloudHeadlessApproval";
 import { CLOUD_JOIN_APPROVAL_WAIT_MS, cloudJoinApprovalWaitText } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
@@ -53,7 +53,7 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
  * `cancelled`: ADE closed the window itself because the box signed in another
  * way. Otherwise the same values as a brain's headless approval.
  */
-export type CloudApprovalWindowResult = HeadlessApprovalResult;
+export type { CloudApprovalWindowResult };
 
 /**
  * `ticket`: a one-time sign-in link from `/device/approve`; nothing to type,
@@ -66,6 +66,8 @@ export type CloudApprovalMode = "ticket" | "browser";
 export type CloudMachineCreatorDeps = {
   client: () => Promise<CloudProvider>;
   getAccountToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
+  /** The currently signed-in account user id, used to prevent cross-account approval races. */
+  getAccountUserId?: () => string | null;
   directoryBaseUrl: () => string | null;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
   renameMachine: (machineKey: string, name: string) => Promise<unknown>;

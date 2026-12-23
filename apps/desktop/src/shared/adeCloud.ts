@@ -536,6 +536,9 @@ export type CloudCreateMachineArgs = {
   name: string;
 };
 
+/** Outcome of an approval window or headless sign-in for a DAEX Cloud computer. */
+export type CloudApprovalWindowResult = "signed_in" | "closed" | "timed_out" | "cancelled";
+
 export type CloudCreateStage =
   | "creating"
   | "waiting_for_brain"
