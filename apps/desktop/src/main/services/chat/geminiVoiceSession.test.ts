@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Logger } from "../logging/logger";
 import { createGeminiVoiceSessions, type GeminiVoiceChat } from "./geminiVoiceSession";
 import { createVoiceLiveTraceStore } from "./voiceLiveTrace";
+import { VOICE_CALL_LIMIT_MS, VOICE_CALL_WARNING_MS } from "../../../shared/codexVoice";
 import { formatThreadReviewBlock } from "../../../shared/threadComments";
 import { scrubVoiceUserMessage } from "./voiceLiveTrace";
 
@@ -527,6 +528,44 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     expect(silentTexts.some((t) => t.includes("Latest written reply") && t.includes("delete both this lane and chat"))).toBe(true);
 
     await h.sessions.stop({ sessionId: h.chat.session.id, token: started.token, endReason: "user" });
+  });
+
+  it("warns a minute before the call's limit, past a backlog of updates, then ends it as a normal call", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = createHarness();
+      const sessionId = h.chat.session.id;
+      const { token, limitMs } = await h.sessions.start({ sessionId });
+      expect(limitMs).toBe(VOICE_CALL_LIMIT_MS);
+      const sync = () => h.sessions.syncState({ sessionId, token });
+      const advance = async (ms: number) => {
+        for (let left = ms; left > 0; left -= 10_000) {
+          await vi.advanceTimersByTimeAsync(Math.min(left, 10_000));
+          sync();
+        }
+      };
+      const warnings = () => sync().pendingInputs.filter((item) => item.mode === "queue" && item.text.includes("ends in one minute"));
+
+      // Connecting does not count: the clock starts with the first sync.
+      await vi.advanceTimersByTimeAsync(30_000);
+      sync();
+      await advance(VOICE_CALL_WARNING_MS - 1_000);
+      expect(warnings()).toEqual([]);
+      await advance(1_000);
+      for (let i = 0; i < 40; i += 1) {
+        h.sessions.observeChatEvent(h.chat, { type: "subagent_started", taskId: `t${i}`, description: `Task ${i}` });
+      }
+      expect(warnings()).toHaveLength(1);
+
+      await advance(VOICE_CALL_LIMIT_MS - VOICE_CALL_WARNING_MS);
+      expect(sync()).toMatchObject({ status: "ended", endCause: "ceiling_timeout", error: null });
+      expect(h.emitted.at(-1)).toMatchObject({
+        noticeKind: "info",
+        voiceSession: { endReason: "ceiling_timeout", error: null, durationMs: VOICE_CALL_LIMIT_MS },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

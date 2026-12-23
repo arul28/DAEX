@@ -41,6 +41,8 @@ export function useLiveSurfaceWatch({
     surface: string | null;
     surfaceLabel: string | null;
     lastFrameData: string | null;
+    /** The brain's name for that frame. Sent back, it spares the image while the screen stands still. */
+    frameId: string | null;
     consecutiveFailures: number;
     seq: number;
   }>({
@@ -50,6 +52,7 @@ export function useLiveSurfaceWatch({
     surface: null,
     surfaceLabel: null,
     lastFrameData: null,
+    frameId: null,
     consecutiveFailures: 0,
     seq: 0,
   });
@@ -61,6 +64,7 @@ export function useLiveSurfaceWatch({
     watch.active = false;
     watch.seq += 1;
     watch.lastFrameData = null;
+    watch.frameId = null;
     watch.consecutiveFailures = 0;
     if (watch.timer != null) {
       window.clearTimeout(watch.timer);
@@ -110,6 +114,7 @@ export function useLiveSurfaceWatch({
     watch.surface = null;
     watch.surfaceLabel = null;
     watch.lastFrameData = null;
+    watch.frameId = null;
     watch.consecutiveFailures = 0;
     setWatchingSurface(true);
     setLookingAtSurface(true);
@@ -150,11 +155,19 @@ export function useLiveSurfaceWatch({
           token: activeConn.token!,
           callId: firstTick ? `eye_${Date.now()}` : `eye_tick_${Date.now()}`,
           name: "look_at_surface",
-          arguments: { surface: watch.surface ?? "auto", ...(firstTick ? {} : { liveWatchTick: true }) },
+          arguments: {
+            surface: watch.surface ?? "auto",
+            ...(firstTick ? {} : { liveWatchTick: true, ...(watch.frameId ? { knownFrameId: watch.frameId } : {}) }),
+          },
         }, chatPin));
         if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
           return false;
         }
+        if (res.result.unchanged === true) {
+          watch.consecutiveFailures = 0;
+          return true;
+        }
+        const frameId = typeof res.result.frameId === "string" ? res.result.frameId : null;
         // An older brain may not name the surface. Then its label tells that
         // the brain picked another one, which the person never chose to show.
         const otherSurface = Boolean(res.videoFrame) && watch.surfaceLabel !== null
@@ -190,6 +203,7 @@ export function useLiveSurfaceWatch({
             }
             watch.consecutiveFailures = 0;
             watch.lastFrameData = frameData;
+            watch.frameId = frameId;
             // A changing screen is someone at work, so it keeps the call open.
             activeConn.lastActivityAt = Date.now();
             if (isInitialDelivery) {
@@ -216,6 +230,7 @@ export function useLiveSurfaceWatch({
             }
           } else {
             watch.consecutiveFailures = 0;
+            watch.frameId = frameId;
           }
           return true;
         }

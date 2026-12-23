@@ -704,6 +704,8 @@ export const IPC = {
   voiceReportUsage: "ade.voice.reportUsage",
   voiceSample: "ade.voice.sample",
   voiceSystemSuspend: "ade.voice.systemSuspend",
+  voiceCallInOtherWindow: "ade.voice.callInOtherWindow",
+  voiceEndCallsInOtherWindows: "ade.voice.endCallsInOtherWindows",
   agentChatCodexResetMemory: "ade.agentChat.codex.memory.reset",
   agentChatCodexTerminateBackgroundTerminal: "ade.agentChat.codex.backgroundTerminals.terminate",
   // Scenes — agent-authored HTML rendered in a sandboxed frame. `prepare` mints

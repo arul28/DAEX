@@ -54,6 +54,7 @@ import {
   formatCodexVoiceDuration,
   formatVoiceEndReason,
   normalizeCodexVoicePreferences,
+  VOICE_CALL_LIMIT_MS,
 } from "../../../shared/codexVoice";
 import { activeTurnDispatchModes } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
@@ -62,7 +63,7 @@ import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { invalidateActiveCopilotForChat } from "../cua/copilot/copilotService";
 import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
-import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
+import { createVoiceNarration, VOICE_CALL_LIMIT_PROMPT, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
 import { scrubVoiceFileContent, scrubVoiceUserMessage } from "./voiceLiveTrace";
@@ -771,6 +772,7 @@ export function createCodexVoiceSessions<
       visibleApps.length > 0 && `Open apps on this computer: ${visibleApps.join(", ")}`,
       glossaryTerms.length > 0 && `Vocabulary / proper nouns: ${glossaryTerms.join(", ")}`,
       "Subagents can outlive the current turn. Wait for their own results.",
+      VOICE_CALL_LIMIT_PROMPT,
       "Your settings are under Settings, Chat, Voice conversations. The following messages are recent chat history.",
     ].filter(Boolean).join("\n");
     const history = chat.recentConversationEntries
@@ -954,6 +956,10 @@ export function createCodexVoiceSessions<
             const live = sessionRef.current;
             if (live) finish(chat, live, null, true, "voice");
           },
+          timeUp: () => {
+            const live = sessionRef.current;
+            if (live) finish(chat, live, null, true, "ceiling_timeout");
+          },
           isLive: () => Boolean(sessionRef.current?.live),
         },
       }),
@@ -1078,9 +1084,12 @@ export function createCodexVoiceSessions<
         answerBytes: answerSdp.length,
         latencyMs: Date.now() - session.startedAt,
       });
+      // The call's length counts from here, as its limit does.
+      session.startedAt = Date.now();
+      session.narration.startCallClock();
       recordStart(chat, "completed");
       markFeatureFound("voice");
-      return { threadId: transport.threadId, sdp: answerSdp, token: session.token };
+      return { threadId: transport.threadId, sdp: answerSdp, token: session.token, limitMs: VOICE_CALL_LIMIT_MS };
     } catch (error) {
       const message = humanizeError(error instanceof Error ? error.message : String(error));
       // A start that fails releases whatever it opened, including a call the
@@ -1158,7 +1167,11 @@ export function createCodexVoiceSessions<
     for (const [sessionId, session] of [...sessions]) {
       const chat = lookupChat(sessionId);
       if (chat) finish(chat, session, `${BRAND.NAME} is shutting down.`, true, "error", true);
-      else session.transport?.release(true, true);
+      else {
+        if (session.orphanTimer) clearInterval(session.orphanTimer);
+        session.narration.clearTimers();
+        session.transport?.release(true, true);
+      }
     }
   };
 

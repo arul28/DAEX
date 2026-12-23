@@ -7,7 +7,7 @@ import type { GeminiVoiceToolDeclaration } from "../../../shared/types";
  * fast and accurate while routing every call in-process through DAEX's real
  * services (`adeActions`).
  */
-export const GEMINI_VOICE_TOOL_DECLARATIONS: readonly GeminiVoiceToolDeclaration[] = [
+const TOOL_DECLARATIONS: readonly GeminiVoiceToolDeclaration[] = [
   { type: "google_search" },
   {
     type: "function",
@@ -232,3 +232,24 @@ export const GEMINI_VOICE_TOOL_DECLARATIONS: readonly GeminiVoiceToolDeclaration
     },
   },
 ];
+
+/** A Scout without a project: the window has no project to open a file, panel or lane in, only web pages. */
+const SCOUT_NAVIGATE_UI: GeminiVoiceToolDeclaration = {
+  type: "function",
+  name: "navigate_ui",
+  description: "Open a web page in front of the user.",
+  parameters: {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["open_url"] },
+      url: { type: "string", description: "HTTP(S) URL." },
+    },
+    required: ["kind", "url"],
+  },
+};
+
+export function geminiVoiceToolDeclarations(options: { hasProject: boolean }): GeminiVoiceToolDeclaration[] {
+  return TOOL_DECLARATIONS.map((tool) => (
+    !options.hasProject && tool.type === "function" && tool.name === "navigate_ui" ? SCOUT_NAVIGATE_UI : tool
+  ));
+}

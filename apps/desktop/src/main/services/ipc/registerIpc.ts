@@ -143,7 +143,7 @@ import {
   readImageFileAsDataUrl,
   ImageAttachmentConversionError,
 } from "../chat/imageAttachmentConverter";
-import type { AcpChatProvider, ConvertImageToJpegResult } from "../../../shared/types/chat";
+import type { AcpChatProvider, ConvertImageToJpegResult, VoiceHangUpReason } from "../../../shared/types/chat";
 import { appendEvent as perfAppend, isRunActive as isPerfRunActive } from "../perf/perfLog";
 import { isAdeUsageRangePreset, isAdeUsageScope, isCtoNotesFile } from "../../../shared/types";
 import { isProviderLoginAction, type ProviderLoginStatus as AccountSignInsStatus } from "../../../shared/types/providerLogins";
@@ -13503,7 +13503,7 @@ export function registerIpc({
   };
 
   /** Every window hangs up its voice call: the computer sleeps or locks, or the account signed out. */
-  const broadcastVoiceSuspend = (reason: "suspend" | "lock-screen" | "signed-out") => {
+  const broadcastVoiceSuspend = (reason: Exclude<VoiceHangUpReason, "switched">) => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
         win.webContents.send(IPC.voiceSystemSuspend, { reason });

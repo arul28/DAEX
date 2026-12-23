@@ -16,7 +16,7 @@
 // ---------------------------------------------------------------------------
 
 import type { AgentChatEvent } from "../../../shared/types";
-import type { CodexVoiceUpdateLevel } from "../../../shared/codexVoice";
+import { VOICE_CALL_LIMIT_MS, VOICE_CALL_WARNING_MS, type CodexVoiceUpdateLevel } from "../../../shared/codexVoice";
 import type { Logger } from "../logging/logger";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { summarizeComputerUseCommand } from "../../../shared/computerUseActionSummary";
@@ -58,6 +58,11 @@ const FENCE_LINE = /^\s*(?:```|~~~)/;
 const LONG_COMMAND = /\b(?:test|tests|build|lint|typecheck|type-check|compile|e2e|install|migrate|deploy)\b/i;
 /** How long the voice gets to say goodbye before the call actually closes. */
 const END_GRACE_MS = 3_500;
+/** The last-minute warning waits at most this long for a user who does not pause. */
+const WARNING_MAX_HOLD_MS = 15_000;
+const LAST_MINUTE_WARNING = "This call ends in one minute. You can call back right after.";
+/** For the voice's own instructions, on both engines: the warning must be in the call's language. */
+export const VOICE_CALL_LIMIT_PROMPT = `Calls last at most ${VOICE_CALL_LIMIT_MS / 60_000} minutes. When DAEX says one minute is left, tell the user at once, in this call's language and your own words, and that they can call back.`;
 /**
  * Asking to hang up. Deliberately explicit: "is this going to end the call?"
  * must not hang up on the user, so a bare farewell counts only when it is the
@@ -110,13 +115,16 @@ type VoiceTurnStream = {
 type VoiceNarrationSink = {
   /**
    * Hands the voice one line to phrase and say now. False when the call is not
-   * live — the session's decision, not the narrator's.
+   * live — the session's decision, not the narrator's. `keep` marks a line that
+   * later ones must not push out.
    */
-  speak: (text: string) => boolean;
+  speak: (text: string, keep?: boolean) => boolean;
   /** Context the voice can use if asked. Never said on its own. */
   tell: (text: string) => void;
   /** End the call, once the goodbye has been given its moment. */
   end: () => void;
+  /** End the call: it reached its limit. */
+  timeUp: () => void;
   /** Whether there is still a call to say anything on. */
   isLive: () => boolean;
 };
@@ -148,6 +156,8 @@ export type VoiceNarrator = {
   /** Explicit answers to the user's last utterance need no narration pause. */
   reply: (text: string) => void;
   status: () => string | null;
+  /** The call is live from now: warns the user one minute before its limit, then ends it. */
+  startCallClock: () => void;
   /** The session is finishing. Nothing here may speak afterwards. */
   clearTimers: () => void;
 };
@@ -276,7 +286,7 @@ export function createVoiceNarration(options: {
   const scrub = (text: string): string => scrubVoiceFileContent(text, Number.POSITIVE_INFINITY);
   const sink: VoiceNarrationSink = {
     ...options.sink,
-    speak: (text) => options.sink.speak(scrub(text)),
+    speak: (text, keep) => options.sink.speak(scrub(text), keep),
     tell: (text) => options.sink.tell(scrub(text)),
   };
 
@@ -316,8 +326,8 @@ export function createVoiceNarration(options: {
   /** One line held back because the user was talking; said as soon as they stop. */
   let deferred: string | null = null;
   let deferTimer: NodeJS.Timeout | null = null;
-  /** Questions and approvals not said yet, by item id. */
-  const openAsks = new Map<string, string>();
+  /** Questions and approvals not said yet, by item id, oldest first. */
+  const openAsks = new Map<string, { line: string; openedAt: number }>();
   const seenAsks = new Set<string>();
   let askTimer: NodeJS.Timeout | null = null;
   /** The user asked for the call to be over, and the goodbye is playing out. */
@@ -329,6 +339,7 @@ export function createVoiceNarration(options: {
    */
   let endKind: "explicit" | "farewell" = "explicit";
   let endTimer: NodeJS.Timeout | null = null;
+  const callTimers: NodeJS.Timeout[] = [];
 
   const newTurnStream = (waitForNextTurn: boolean): VoiceTurnStream => ({
     text: "",
@@ -399,19 +410,50 @@ export function createVoiceNarration(options: {
     speakNow(text);
   };
 
+  const scheduleAsks = (delayMs: number): void => {
+    askTimer = setTimeout(sayOpenAsks, delayMs);
+    askTimer.unref?.();
+  };
+
+  /** Says the questions that stayed open long enough, and waits for the younger ones. */
+  const sayOpenAsks = (): void => {
+    askTimer = null;
+    const now = Date.now();
+    const due = [...openAsks].filter(([, ask]) => now - ask.openedAt >= ASK_HOLD_MS);
+    if (due.length) {
+      // Kept while the user talks: a question answered meanwhile is not said.
+      if (userHoldsFloor()) return scheduleAsks(BARGE_IN_HOLD_MS);
+      for (const [itemId] of due) openAsks.delete(itemId);
+      speakResult([...new Set(due.map(([, ask]) => ask.line))].join(" "));
+    }
+    const next = openAsks.values().next().value;
+    if (next) scheduleAsks(next.openedAt + ASK_HOLD_MS - now);
+  };
+
   /** Says, once each, what the agent is still waiting on the user for. */
   const noteAsk = (event: Extract<AgentChatEvent, { type: "approval_request" }>): void => {
     if (seenAsks.has(event.itemId)) return;
     seenAsks.add(event.itemId);
-    openAsks.set(event.itemId, describeAsk(event));
-    if (askTimer) return;
-    askTimer = setTimeout(() => {
-      askTimer = null;
-      const lines = [...new Set(openAsks.values())];
-      openAsks.clear();
-      if (lines.length) speakResult(lines.join(" "));
-    }, ASK_HOLD_MS);
-    askTimer.unref?.();
+    openAsks.set(event.itemId, { line: describeAsk(event), openedAt: Date.now() });
+    if (!askTimer) scheduleAsks(ASK_HOLD_MS);
+  };
+
+  const addCallTimer = (delayMs: number, run: () => void): void => {
+    const timer = setTimeout(run, delayMs);
+    timer.unref?.();
+    callTimers.push(timer);
+  };
+
+  /**
+   * Not a narrated line, so `quiet` does not silence it, and it does not use the
+   * one deferred slot, where the next update would replace it.
+   */
+  const warnLastMinute = (sayBy: number): void => {
+    if (endRequested || (userHoldsFloor() && Date.now() < sayBy)) {
+      addCallTimer(BARGE_IN_HOLD_MS, () => warnLastMinute(sayBy));
+      return;
+    }
+    if (sink.speak(LAST_MINUTE_WARNING, true)) lastSpokeAt = Date.now();
   };
 
   // ---------------------------------------------------------------------------
@@ -701,7 +743,12 @@ export function createVoiceNarration(options: {
       if (!endRequested && sink.speak(text)) lastSpokeAt = Date.now();
     },
     status: () => status,
+    startCallClock: () => {
+      addCallTimer(VOICE_CALL_WARNING_MS, () => warnLastMinute(Date.now() + WARNING_MAX_HOLD_MS));
+      addCallTimer(VOICE_CALL_LIMIT_MS, () => sink.timeUp());
+    },
     clearTimers: () => {
+      for (const timer of callTimers) clearTimeout(timer);
       if (statusTimer) clearTimeout(statusTimer);
       if (turn?.flushTimer) clearTimeout(turn.flushTimer);
       if (deferTimer) clearTimeout(deferTimer);

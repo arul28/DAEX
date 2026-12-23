@@ -95,6 +95,7 @@ type IncludedCall = {
   headers: Record<string, string>;
   settled: Promise<void>;
   markSettled: () => void;
+  startedAt: number;
 };
 
 function unavailableStatus(
@@ -203,7 +204,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     if (includedCalls.size >= MAX_REMEMBERED_CALLS) includedCalls.delete(includedCalls.keys().next().value!);
     let markSettled = (): void => {};
     const settled = new Promise<void>((resolve) => { markSettled = resolve; });
-    includedCalls.set(interactionId, { userId, headers, settled, markSettled });
+    includedCalls.set(interactionId, { userId, headers, settled, markSettled, startedAt: Date.now() });
   };
 
   /**
@@ -222,7 +223,9 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
    * `hangUp` tells the windows; each then sends its revoke and usage report.
    */
   const endCallsBeforeSignOut = async (hangUp: () => void): Promise<void> => {
-    const calls = [...includedCalls.values()];
+    // A call whose window crashed never settles, and can't be live this long after its start.
+    const calls = [...includedCalls.values()]
+      .filter((call) => Date.now() - call.startedAt < DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1_000);
     hangUp();
     if (calls.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -782,6 +785,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       cachedInputTokens: args.cachedInputTokens,
       outputAudioTokens: args.outputAudioTokens,
       outputTextTokens: args.outputTextTokens,
+      ...(args.groundedSearches ? { groundedSearches: args.groundedSearches } : {}),
       ...(args.skipAnalytics ? { skipAnalytics: true } : {}),
     });
     const maxAttempts = USAGE_REPORT_RETRY_DELAYS_MS.length + 1;

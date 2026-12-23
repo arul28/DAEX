@@ -55,6 +55,13 @@ export function isCodexVoiceName(value: unknown): value is string {
 export const DEFAULT_CODEX_VOICE_NAME: CodexVoiceName = "cove";
 
 /**
+ * The longest a voice call runs, on every engine and client. The voice says so
+ * itself at the warning, then the brain ends the call.
+ */
+export const VOICE_CALL_LIMIT_MS = 10 * 60_000;
+export const VOICE_CALL_WARNING_MS = 9 * 60_000;
+
+/**
  * Sent as `userSpokeText` when the user makes sound before any words are known.
  * Never blank: an older brain refuses a blank value over the web and
  * iPhone, and that ended the call.
@@ -428,7 +435,7 @@ export function formatVoiceEndReason(
     case "idle_timeout":
       return "ended after 30s idle";
     case "ceiling_timeout":
-      return "ended after 10m silence";
+      return "ended at the 10 minute limit";
     case "system_sleep":
       return "ended on sleep or lock";
     case "voice":

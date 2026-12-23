@@ -8169,6 +8169,8 @@ export type AgentChatCodexRealtimeStartResult = {
   sdp: string;
   /** Names this voice session; later reads and stops carry it. */
   token: string;
+  /** See `AgentChatGeminiVoiceStartResult.limitMs`. */
+  limitMs?: number;
 };
 
 export type AgentChatCodexRealtimeStopArgs = {
@@ -8242,6 +8244,12 @@ export type AgentChatGeminiVoiceStartResult = {
   language: string;
   isScout: boolean;
   working: boolean;
+  /**
+   * Set by a brain that has the voice announce the call's last minute and ends
+   * the call at this length (`endCause: "ceiling_timeout"`). Older brains omit
+   * it, so the client does both itself.
+   */
+  limitMs?: number;
 };
 
 export type AgentChatGeminiVoiceToolArgs = {
@@ -8375,9 +8383,17 @@ export type DaexVoiceUsageReportArgs = {
   cachedInputTokens: number;
   outputAudioTokens: number;
   outputTextTokens: number;
+  /** Google searches the voice ran. Billed by Google per search. */
+  groundedSearches?: number;
   provider?: string;
   sessionId?: string;
 };
+
+/** Why the app hangs up a window's call from outside it. `switched`: a call in another window took over. */
+export type VoiceHangUpReason = "suspend" | "lock-screen" | "signed-out" | "switched";
+
+/** A window's live call, as the question before a second call names it. */
+export type VoiceWindowCall = { sessionId: string; who: string };
 
 export type DaexVoiceSampleResult = {
   audioBase64: string;

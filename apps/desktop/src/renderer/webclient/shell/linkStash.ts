@@ -11,6 +11,8 @@ export type LinkStash<T> = {
   write(value: T, nowMs?: number): void;
   /** The kept value, if it is fresh and still parses; anything else is removed. */
   read(nowMs?: number): T | null;
+  /** When the kept value was saved. Null with none kept. */
+  savedAtMs(): number | null;
   remove(): void;
 };
 
@@ -51,6 +53,14 @@ export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: st
       }
       if (value === null) remove();
       return value;
+    },
+    savedAtMs() {
+      try {
+        const at = (JSON.parse(localStorage.getItem(key) ?? "null") as Partial<Stored> | null)?.savedAtMs;
+        return typeof at === "number" ? at : null;
+      } catch {
+        return null;
+      }
     },
     remove,
   };

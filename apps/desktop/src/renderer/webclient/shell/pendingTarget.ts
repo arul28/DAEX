@@ -56,6 +56,11 @@ export function readPendingTarget(nowMs = Date.now()): DeeplinkTarget | null {
   return stash.read(nowMs);
 }
 
+/** When the kept link was opened. Null with none kept. */
+export function pendingTargetSavedAtMs(): number | null {
+  return stash.savedAtMs();
+}
+
 export function stashPendingUpstreamPage(path: string): void {
   stashPendingTarget(null);
   upstreamPage.write(path);

@@ -889,8 +889,8 @@ rules as the rest of DAEX:
   pass a reason, so a refused offer or a failed revoke reaches Sentry and the
   `daex_voice_request` log line. A usage line also carries `elapsedSeconds`
   (mint to report): far more than `durationSeconds` hints at an under-reported
-  call. A call that never reports counts its $0.25 hold as spend after 35
-  minutes.
+  call. A call that never reports counts its $0.25 hold as spend 5 minutes after
+  its token expired, about 17 minutes after it started.
 
 ### Dashboards and surveys
 

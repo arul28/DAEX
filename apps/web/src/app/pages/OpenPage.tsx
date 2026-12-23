@@ -555,6 +555,12 @@ const APP_FALLBACK_MS = 2_500;
  * The old 0.8 s read as a flash with no chance to choose.
  */
 const AUTO_OPEN_MS = 1_500;
+/**
+ * Set on the history entry of a call link once its page has shown. The browser
+ * keeps it through a reload, Back and a restored tab, and none of those may
+ * dial by itself again.
+ */
+const CALL_SHOWN_STATE = "daexCallShown";
 /** `?choose=1` shows the choices even when one is remembered. */
 const CHOOSE_PARAM = "choose";
 
@@ -695,8 +701,11 @@ export function OpenPage() {
   const [preference, setPreference] = useState<OpenPreference | null>(() => readOpenPreference());
   // Only a choice remembered from an earlier visit opens on its own, after a
   // pause with Change in view. A choice made on this page has already opened.
-  // A call opens the microphone, so it always waits for a press here.
-  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(() => (forceChoice || target.kind === "call" ? null : preference));
+  // A call link does so only on the visit that opened it, never on a return.
+  const isCall = target.kind === "call";
+  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(
+    () => (forceChoice || (isCall && window.history.state?.[CALL_SHOWN_STATE]) ? null : preference),
+  );
   const [remember, setRemember] = useState(true);
   const [appAttempt, setAppAttempt] = useState<AppAttempt>("idle");
   const [attemptCount, setAttemptCount] = useState(0);
@@ -776,6 +785,10 @@ export function OpenPage() {
     setAppAttempt("idle");
   };
 
+  useEffect(() => {
+    if (isCall) window.history.replaceState({ ...window.history.state, [CALL_SHOWN_STATE]: true }, "");
+  }, [isCall]);
+
   // A remembered choice opens on its own after the pause. Without one nothing
   // launches until the person picks: a page can't tell whether an app took an
   // ade:// link (some browsers ask, some do nothing at all), so guessing would
@@ -786,12 +799,20 @@ export function OpenPage() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") changeChoice();
     };
+    // Leaving during the pause: Back can bring this same page back to life.
+    const onLeave = () => {
+      if (!isCall) return;
+      clearTimeout(timer);
+      changeChoice();
+    };
     window.addEventListener("keydown", onKey);
+    window.addEventListener("pagehide", onLeave);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pagehide", onLeave);
     };
-  }, [counting, autoOpen, autoOpenUrl]);
+  }, [counting, autoOpen, autoOpenUrl, isCall]);
 
   // Still here a while after trying the app: offer the browser and the
   // installer. A page that went to the background meanwhile handed off.

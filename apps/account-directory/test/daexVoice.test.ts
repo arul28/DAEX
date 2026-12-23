@@ -86,7 +86,7 @@ function mockGemini(options: {
           status === 200
             ? {
                 auth_token: options.authToken ?? `auth_tokens/${"a".repeat(64)}`,
-                expires_at: "2026-12-16T20:30:00.000Z",
+                expires_at: "2026-12-16T20:11:30.000Z",
               }
             : { error: { message: "token failed" } },
         ),
@@ -134,7 +134,7 @@ describe("DAEX Voice account-directory routes", () => {
     const custom = { ...env, GEMINI_API_BASE_URL: "https://other.example.com" };
     expect((await callVoice(custom, route, { body })).status).toBe(503);
     expect((await callVoice(env, route, { sub: "user_2", body })).status).toBe(404);
-    expect((await callVoice(env, route, { nowMs: NOW + 31 * 60_000, body })).status).toBe(404);
+    expect((await callVoice(env, route, { nowMs: NOW + 12 * 60_000, body })).status).toBe(404);
     expect((await callVoice(env, route, { body: { ...body, url: "https://example.com" } })).status).toBe(400);
     expect((await callVoice(env, route, { body: { ...body, offerSdp: "a".repeat(64001) } })).status).toBe(400);
     expect(calls).toHaveLength(2);
@@ -186,7 +186,7 @@ describe("DAEX Voice account-directory routes", () => {
         model: "attacker-override-ignored",
         systemInstruction: "Be concise.",
         voice: "Aoede",
-        language: "en-US",
+        language: "French",
         tools: [
           { type: "google_search" },
           { type: "function", name: "git_read", description: "Read git", parameters: { type: "object" } },
@@ -199,7 +199,7 @@ describe("DAEX Voice account-directory routes", () => {
     expect(body).toEqual({
       interactionId: "int_abc123",
       authToken: `auth_tokens/${"a".repeat(64)}`,
-      expiresAt: "2026-12-16T20:30:00.000Z",
+      expiresAt: "2026-12-16T20:11:30.000Z",
       planId: "pro",
       model: "gemini-live-1",
     });
@@ -209,6 +209,10 @@ describe("DAEX Voice account-directory routes", () => {
     expect(createPayload.model).toBe("gemini-live-1");
     expect(createPayload.store).toBe(false);
     expect(Array.isArray(createPayload.tools) && createPayload.tools).toHaveLength(2);
+    // The setting is free text; Google's speech setting takes a code.
+    expect((createPayload.generation_config as { speech_config: unknown }).speech_config).toEqual([{ voice: "Aoede", language: "fr" }]);
+    // The token outlives a full call by little: it is what ends a call no client ends.
+    expect(JSON.parse(String(calls[1]!.init!.body))).toEqual({ expire_time: "2026-12-16T20:11:30.000Z" });
     expect((calls[0]!.init!.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-gemini-secret-key");
     expect(calls[0]!.init!.redirect).toBe("manual");
     expect(calls[1]!.init!.redirect).toBe("manual");
@@ -281,6 +285,7 @@ describe("DAEX Voice account-directory routes", () => {
       cachedInputTokens: 500_000,
       outputAudioTokens: 500_000,
       outputTextTokens: 0,
+      groundedSearches: 0,
     })).toBe(8_175_000);
 
     // Zero-token abrupt disconnect falls back to conservative audio-in duration floor.
@@ -292,6 +297,7 @@ describe("DAEX Voice account-directory routes", () => {
       cachedInputTokens: 0,
       outputAudioTokens: 0,
       outputTextTokens: 0,
+      groundedSearches: 0,
     })).toBe(5_040);
 
     expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
@@ -314,11 +320,13 @@ describe("DAEX Voice account-directory routes", () => {
         inputAudioTokens: 300_000,
         cachedInputTokens: 200_000,
         outputAudioTokens: 50_000,
+        groundedSearches: 20,
       },
     });
     expect(settled.status).toBe(200);
-    // (0.3 - 0.2) * 3_000_000 ($0.30) + 0.2 * 150_000 ($0.03) + 0.05 * 12_000_000 ($0.60) = $0.93 = 930_000 micros
-    expect(await settled.json()).toEqual({ ok: true, estimatedCostMicros: 930_000 });
+    // (0.3 - 0.2) * 3_000_000 ($0.30) + 0.2 * 150_000 ($0.03) + 0.05 * 12_000_000 ($0.60)
+    // + 20 searches * 14_000 ($0.28) = $1.21
+    expect(await settled.json()).toEqual({ ok: true, estimatedCostMicros: 1_210_000 });
 
     // Replaying the same interactionId is idempotent and never double-credits spend.
     expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(0);
@@ -328,10 +336,10 @@ describe("DAEX Voice account-directory routes", () => {
     });
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual({ ok: true, duplicate: true });
-    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros)).toBe(930_000);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros)).toBe(1_210_000);
 
     const line = await voiceReportLine(env, "2026-12-01", DAY);
-    expect(line).toBe("DAEX Voice this month through 2026-12-16: 1 call, 3 minutes, $0.93 estimated Gemini spend.");
+    expect(line).toBe("DAEX Voice this month through 2026-12-16: 1 call, 3 minutes, $1.21 estimated Gemini spend including 20 Google searches.");
 
     // Concurrent calls reserve $0.25 each at admission, so a $1 spend cap blocks the 5th concurrent session.
     const capEnv = makeEnv({ DAEX_VOICE_DAILY_USER_CAP_USD: "1", DAEX_VOICE_DAILY_USER_CALL_CAP: "10" });
@@ -353,10 +361,12 @@ describe("DAEX Voice account-directory routes", () => {
     expect(zeroEarly.status).toBe(200);
     expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(1_000_000);
     expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
-    // Cron closes expired holds (past 30m token TTL + 5m grace): the settled call's is released, the three calls
+    // Cron closes expired holds (5 minutes past the token): the settled call's is released, the three calls
     // that never reported count as spend, once, and keep `settled_at` null so a late report still settles.
-    await cleanupVoiceUsageDays(capEnv, NOW + 40 * 60_000);
-    await cleanupVoiceUsageDays(capEnv, NOW + 41 * 60_000);
+    await cleanupVoiceUsageDays(capEnv, NOW + 16 * 60_000);
+    expect(capEnv.usageRow("user_cap")).toMatchObject({ reserved_cost_micros: 1_000_000, estimated_cost_micros: 0 });
+    await cleanupVoiceUsageDays(capEnv, NOW + 17 * 60_000);
+    await cleanupVoiceUsageDays(capEnv, NOW + 18 * 60_000);
     for (const row of ["user_cap", VOICE_FLEET_ROW]) {
       expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 750_000 });
     }
@@ -365,8 +375,8 @@ describe("DAEX Voice account-directory routes", () => {
     expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(403);
     const lateSettle = await callVoice(capEnv, "/voice/usage", {
       sub: "user_cap",
-      nowMs: NOW + 45 * 60_000,
-      body: { interactionId: "int_cap_0", durationSeconds: 2_400, inputAudioTokens: 100_000 },
+      nowMs: NOW + 20 * 60_000,
+      body: { interactionId: "int_cap_0", durationSeconds: 600, inputAudioTokens: 100_000 },
     });
     expect(lateSettle.status).toBe(200);
     expect(await lateSettle.json()).toEqual({ ok: true, estimatedCostMicros: 300_000 });

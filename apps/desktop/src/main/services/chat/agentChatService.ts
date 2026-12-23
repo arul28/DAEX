@@ -34589,6 +34589,7 @@ export function createAgentChatService(args: {
         laneName: row?.laneName ? sessionLaneDisplayName({ laneName: row.laneName, laneType: row.laneType }) : null,
         spawnKind: row?.spawnKind ?? null,
         isScout,
+        laneShared: sessionScoutOwnerNow(sessionId) !== null,
         scoutName,
         scoutPersona,
         modelDisplayName,

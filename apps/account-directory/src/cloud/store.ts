@@ -48,6 +48,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   SCOUT_TEXTS?: string;
   /** How many people may text at once; unset: 25, Photon's free plan. */
   SCOUT_TEXTS_SEATS?: string;
+  /** `on`: a texted contact card can also call the scout. Off (unset) until the iPhone app that opens call links is out. */
+  SCOUT_CALL_CARDS?: string;
   /** Secret. Photon's project key (`pho_sk_…`, `photon.ts`). Unset: texting is hidden. */
   PHOTON_API_KEY?: string;
   /** Photon's project (`pho_prj_…`). */

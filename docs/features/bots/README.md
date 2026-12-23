@@ -627,7 +627,10 @@ once those are taken.
   only a phone that sent one is held: until then the newest setup has it. The
   scout answers with its contact card, and its computer closes the card. Another
   scout can take over at any time: the line stays the same, and it sends its own
-  card.
+  card. With `SCOUT_CALL_CARDS` on, the card also has the scout's own call
+  address and a “Call in DAEX” link, which keep reaching that scout
+  ([voice calls](../sync-and-multi-device/ios-companion.md#voice-calls)). The
+  iPhone app's Add to Contacts makes the same card for any scout.
 - **The scout can check it.** `daex scouts texting`, from a scout's own chat, says
   whether it is on, what went wrong and what to do next (`scoutTextingReport`).
 - **A text in** reaches the server as a signed Photon event. It is matched by a

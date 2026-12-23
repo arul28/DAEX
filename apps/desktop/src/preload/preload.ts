@@ -13,6 +13,8 @@ import type {
   DaexVoiceMintSessionArgs,
   DaexVoiceMintSessionResult,
   DaexVoiceSampleResult,
+  VoiceHangUpReason,
+  VoiceWindowCall,
   DaexVoiceStatusResult,
   DaexVoiceUsageReportArgs,
 } from "../shared/types/chat";
@@ -6970,8 +6972,8 @@ const adeBridge = {
       ipcRenderer.send(IPC.appReportDirtyBufferCount, count),
     reportVoiceDictationActive: (active: boolean): void =>
       ipcRenderer.send(IPC.appReportVoiceDictationActive, active),
-    reportVoiceCallActive: (active: boolean): void =>
-      ipcRenderer.send(IPC.appReportVoiceCallActive, active),
+    reportVoiceCallActive: (active: boolean, call?: VoiceWindowCall): void =>
+      ipcRenderer.send(IPC.appReportVoiceCallActive, active, call),
   },
   storage: {
     getPressure: bindInvoke<DiskPressureSnapshot>(IPC.storageGetPressure),
@@ -11472,8 +11474,11 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.voiceReportUsage, args),
     sample: (voice: string): Promise<DaexVoiceSampleResult> =>
       ipcRenderer.invoke(IPC.voiceSample, { voice }),
-    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" | "signed-out" }) => void): (() => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" | "signed-out" }) => {
+    // Both are about this app's own windows, whichever computer their chats are on.
+    callInOtherWindow: (): Promise<VoiceWindowCall | null> => ipcRenderer.invoke(IPC.voiceCallInOtherWindow),
+    endCallsInOtherWindows: (): void => ipcRenderer.send(IPC.voiceEndCallsInOtherWindows),
+    onSystemSuspend: (listener: (payload: { reason: VoiceHangUpReason }) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: VoiceHangUpReason }) => {
         listener(payload);
       };
       ipcRenderer.on(IPC.voiceSystemSuspend, handler);

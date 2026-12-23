@@ -26,7 +26,7 @@ import { readFileWithinRootSecure, resolvePathWithinRoot } from "../shared/utils
 import { handleLookAtSurface } from "./geminiVoiceSurface";
 import { scrubVoiceFileContent, scrubVoiceTraceText, type VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
 
-export { GEMINI_VOICE_TOOL_DECLARATIONS } from "./geminiVoiceToolSchemas";
+export { geminiVoiceToolDeclarations } from "./geminiVoiceToolSchemas";
 
 const TOOL_TIMEOUT_MS = 12_000;
 const MAX_REPO_FILE_BYTES = 512 * 1024;
@@ -55,6 +55,8 @@ export type VoiceActionServicesMap = Partial<Record<AdeActionDomain, Record<stri
 export type GeminiVoiceToolContext = {
   sessionId: string;
   laneId: string | null;
+  /** Other Scouts' chats have this lane too, so what is this chat's own goes by the chat. */
+  laneShared?: boolean;
   worktreePath: string | null;
   projectRoot: string | null;
   projectName?: string | null;
@@ -733,7 +735,14 @@ export async function executeGeminiVoiceTool(
             : Array.isArray((raw as { servers?: unknown[] } | null)?.servers)
               ? (raw as { servers: unknown[] }).servers
               : [];
-          return wrap(true, "Dev servers", `${arr.length} running`, { servers: arr });
+          if (!ctx.laneShared) return wrap(true, "Dev servers", `${arr.length} running`, { servers: arr });
+          const terms = await callDomain(services, "terminal", "list", { chatSessionId: ctx.sessionId });
+          const own = new Set<unknown>([
+            ctx.sessionId,
+            ...(Array.isArray(terms) ? terms.map((term) => (term as { terminalId?: unknown }).terminalId) : []),
+          ]);
+          const servers = arr.filter((server) => own.has((server as { source?: { sessionId?: unknown } }).source?.sessionId));
+          return wrap(true, "Dev servers", `${servers.length} running`, { servers });
         }
         if (op === "probe_port") {
           const port = asNumber(params.port);
@@ -742,7 +751,10 @@ export async function executeGeminiVoiceTool(
           return wrap(true, `Port ${port}`, listening ? "open" : "closed", { port, listening: Boolean(listening) });
         }
         if (op === "list_terminals") {
-          const terms = await callDomain(services, "terminal", "list", ctx.laneId ? { laneId: ctx.laneId } : {});
+          const terms = await callDomain(services, "terminal", "list", {
+            ...(ctx.laneId ? { laneId: ctx.laneId } : {}),
+            ...(ctx.laneShared ? { chatSessionId: ctx.sessionId } : {}),
+          });
           const arr = Array.isArray(terms) ? terms : [];
           return wrap(true, "Terminals", `${arr.length} open`, {
             count: arr.length,
@@ -768,7 +780,9 @@ export async function executeGeminiVoiceTool(
 
       case "look_at_surface":
         return await handleLookAtSurface(
-          ctx,
+          // An app or a simulator is found by its lane: on a shared one it may be another Scout's.
+          // The browser tab is found by the chat.
+          ctx.laneShared ? { ...ctx, laneId: null } : ctx,
           services,
           (domain, action, ...callArgs) => callDomain(services, domain, action, ...callArgs),
           params,
@@ -783,8 +797,21 @@ export async function executeGeminiVoiceTool(
         if (kind === "open_file") {
           const p = asString(params.path, 300);
           if (!p || isSecretFilePath(p)) return wrap(false, "Open file", "blocked", { error: "Invalid or protected path." });
+          // The window opens its Files tool either way: it cannot tell that the file is missing,
+          // and it takes only a path from the chat's folder.
+          const root = ctx.worktreePath || ctx.projectRoot;
+          let file = p;
+          try {
+            if (root) {
+              const found = resolvePathWithinRoot(root, p, { allowMissing: false });
+              if (!fs.statSync(found).isFile()) throw new Error("not a file");
+              file = path.relative(resolvePathWithinRoot(root, "."), found).split(path.sep).join("/");
+            }
+          } catch {
+            return wrap(false, "Open file", "not found", { error: "That file is not in this chat's folder." });
+          }
           const line = asNumber(params.line);
-          uiAction = { kind: "open_file", path: p, ...(line ? { line: Math.max(1, Math.floor(line)) } : {}) };
+          uiAction = { kind: "open_file", path: file, ...(line ? { line: Math.max(1, Math.floor(line)) } : {}) };
           label = `Open ${path.basename(p)}`;
           detail = line ? `line ${Math.floor(line)}` : p;
         } else if (kind === "open_diff") {

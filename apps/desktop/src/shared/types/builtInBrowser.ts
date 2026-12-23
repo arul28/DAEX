@@ -1063,6 +1063,12 @@ export type BuiltInBrowserObservationArgs = BuiltInBrowserTabTargetArgs & {
    * without pixels is not proof.
    */
   requireScreenshot?: boolean;
+  /**
+   * A look that must not disturb the agent's own observations: nothing is
+   * saved, so there is no file, no element handle and no element map, and no
+   * older observation is pruned. `dataUrl` is a small JPEG.
+   */
+  ephemeral?: boolean;
 };
 
 export type BuiltInBrowserObservationCleanup = {

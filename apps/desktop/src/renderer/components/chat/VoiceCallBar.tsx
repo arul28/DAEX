@@ -104,7 +104,20 @@ function VoiceWaveform({
  */
 export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
   const elapsed = useElapsed(voice.startedAt);
-  if (voice.phase === "idle") return null;
+  const shell = React.useRef<HTMLDivElement>(null);
+  const shown = voice.phase !== "idle";
+  const { setBarOnScreen } = voice;
+  // A chat behind another tab stays mounted, so only the bar itself knows.
+  React.useEffect(() => {
+    if (!shown || !shell.current) return;
+    const observer = new IntersectionObserver((entries) => setBarOnScreen(entries.at(-1)!.isIntersecting));
+    observer.observe(shell.current);
+    return () => {
+      observer.disconnect();
+      setBarOnScreen(false);
+    };
+  }, [setBarOnScreen, shown]);
+  if (!shown) return null;
 
   const connecting = voice.phase === "connecting";
   const status = voice.speaking
@@ -122,6 +135,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
 
   return (
     <div
+      ref={shell}
       role="region"
       aria-label="Voice call"
       data-codex-voice-bar={voice.phase}
@@ -179,7 +193,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
               {status}
             </span>
             <span className="shrink-0 font-mono text-[length:calc(var(--chat-font-size)*10/14)] tabular-nums text-muted-fg/45">
-              {elapsed}
+              {voice.limitSecondsLeft == null ? elapsed : `Ends in ${voice.limitSecondsLeft}s`}
             </span>
           </>
         ) : null}

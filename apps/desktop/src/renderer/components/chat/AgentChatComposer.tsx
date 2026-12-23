@@ -353,9 +353,10 @@ import { openChatInWork } from "../../lib/workSessionRequests";
 import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../services/globalVoiceRecorder";
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import type { VoiceSurfaceKind } from "../../../shared/types";
-import { CodexVoiceBar, CodexVoiceButton, useCodexVoice, type CodexVoiceController } from "./CodexVoice";
+import { CodexVoiceBar, CodexVoiceButton, confirmVoiceCallSwitch, useCodexVoice, type CodexVoiceController } from "./CodexVoice";
 import { subscribePendingVoiceCall, takePendingVoiceCall, type PendingVoiceCallTarget } from "./pendingVoiceCallRequests";
 import { endScoutCallWake, useScoutCallWakes, wakeScoutForCall } from "./scoutCallWake";
+import { useLiveVoiceCall } from "./voiceCallConnection";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
@@ -4126,33 +4127,37 @@ function AgentChatComposerImpl({
     () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId))?.family,
     [modelCatalogScopeKey, modelId],
   );
-  const voiceHostEligible = Boolean(
+  const voiceHost = Boolean(
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
-    && managedHost
-    && !parallelChatMode
-    && layoutVariant !== "grid-tile",
+    && !parallelChatMode,
   );
+  const voiceHostEligible = voiceHost && managedHost && layoutVariant !== "grid-tile";
+  // A grid tile, or a web tab whose computer dropped out, offers no call, but it shows the one its chat is on.
+  const chatOnCall = useLiveVoiceCall((s) => s.call != null && s.call.sessionId === sessionId);
   const codexVoiceOffered = Boolean(
     voiceHostEligible
     && codexVoicePreferences.enabled
     && (daexVoiceReady || (!webVoice && codexAuth === "ok")),
   );
   const codexVoice = useCodexVoice({
-    sessionId: voiceHostEligible ? sessionId ?? null : null,
+    sessionId: voiceHostEligible || (voiceHost && chatOnCall) ? sessionId ?? null : null,
     laneId: sessionLaneId,
+    page: sessionId && chatPaneScope?.openChatTarget
+      ? chatPaneScope.openChatTarget(sessionId)
+      : surfaceProfile === "persistent_identity" ? { kind: "route", route: "/cto" } : null,
     provider: voiceChatProvider,
     runtimePin: chatRuntimePin,
     preferences: codexVoicePreferences,
     openSurfaces: openVoiceSurfaces,
     onUiAction: (action) => {
       if (action.kind === "open_panel") {
-        if (action.panel === "app_control" && onToggleAppControl) {
+        if (action.panel === "app_control" && showAppControlToggle && onToggleAppControl) {
           if (!appControlOpen) onToggleAppControl();
           return true;
         }
-        if (action.panel === "ios" && onToggleIosSimulator) {
+        if (action.panel === "ios" && showIosSimulatorToggle && onToggleIosSimulator) {
           if (!iosSimulatorOpen) onToggleIosSimulator();
           return true;
         }
@@ -4168,9 +4173,19 @@ function AgentChatComposerImpl({
   const scoutCallWake = useScoutCallWakes((wakes) => (voiceBotId ? wakes[voiceBotId] : undefined));
   const sleepingScoutKey = scoutAsleep ? chatPaneScope?.cloudMachine?.machineKey ?? null : null;
   const scoutName = chatPaneScope?.scoutName?.trim() || `the ${BRAND.BOT_NOUN}`;
-  const wakeScoutCall = useCallback(() => {
-    if (voiceBotId && sleepingScoutKey) void wakeScoutForCall({ botId: voiceBotId, name: scoutName, machineKey: sleepingScoutKey });
-  }, [scoutName, sleepingScoutKey, voiceBotId]);
+  // The question about another call goes away with the Scout it is about.
+  const wakeQuestionRef = useRef(new AbortController());
+  useEffect(() => {
+    const question = new AbortController();
+    wakeQuestionRef.current = question;
+    return () => question.abort();
+  }, [sleepingScoutKey, voiceBotId]);
+  const wakeScoutCall = useCallback(async () => {
+    if (!sessionId || !voiceBotId || !sleepingScoutKey) return;
+    const { signal } = wakeQuestionRef.current;
+    if (!await confirmVoiceCallSwitch({ sessionId, botId: voiceBotId, who: () => scoutName, signal }) || signal.aborted) return;
+    void wakeScoutForCall({ botId: voiceBotId, name: scoutName, machineKey: sleepingScoutKey });
+  }, [scoutName, sessionId, sleepingScoutKey, voiceBotId]);
   const canWakeScoutCall = Boolean(
     sessionId && voiceBotId && sleepingScoutKey && codexVoicePreferences.enabled && daexVoiceReady,
   );
@@ -4188,7 +4203,7 @@ function AgentChatComposerImpl({
         },
       };
     }
-    return canWakeScoutCall ? { ...codexVoice, canStart: true, start: wakeScoutCall } : codexVoice;
+    return canWakeScoutCall ? { ...codexVoice, canStart: true, start: () => void wakeScoutCall() } : codexVoice;
   }, [canWakeScoutCall, codexVoice, scoutCallWake, scoutName, voiceBotId, wakeScoutCall]);
 
   // Why this chat can't take a call, once that is certain. Null while it can,
@@ -4212,7 +4227,7 @@ function AgentChatComposerImpl({
   const voiceCallReady = voiceHostEligible && codexVoice.canStart;
   const voiceCallHandlerRef = useRef<() => void>(() => {});
   voiceCallHandlerRef.current = () => {
-    const inCall = codexVoice.phase !== "idle";
+    const inCall = codexVoice.phase !== "idle" || chatOnCall;
     // The computer is up: the pane that replaces this one takes the call. Read
     // from the store: the request can arrive before this pane renders again.
     if (scoutAsleep && voiceBotId && useScoutCallWakes.getState()[voiceBotId]?.awake) return;
@@ -4226,11 +4241,13 @@ function AgentChatComposerImpl({
     // so they do not linger and auto-redial immediately after hang-up.
     if (!asked || inCall) return;
     if (!voiceCallReady && canWakeScoutCall) {
-      wakeScoutCall();
+      void wakeScoutCall();
       return;
     }
+    // The person answered for a call in the way before the Scout's computer woke up.
+    const switchAgreed = Boolean(voiceBotId && useScoutCallWakes.getState()[voiceBotId]);
     if (voiceBotId) endScoutCallWake(voiceBotId);
-    if (voiceCallReady) codexVoice.start();
+    if (voiceCallReady) codexVoice.start({ switchAgreed });
     else setVoiceError(voiceCallRefusal);
   };
   useEffect(() => {

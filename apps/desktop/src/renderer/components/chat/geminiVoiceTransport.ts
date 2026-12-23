@@ -19,6 +19,8 @@ export type GeminiVoiceUsageCounters = {
   cachedInputTokens: number;
   outputAudioTokens: number;
   outputTextTokens: number;
+  /** Google searches the voice ran. Google bills each one. */
+  groundedSearches: number;
 };
 
 export type GeminiVoiceToolInvocation = {
@@ -104,6 +106,7 @@ const zeroUsage = (): GeminiVoiceUsageCounters => ({
   cachedInputTokens: 0,
   outputAudioTokens: 0,
   outputTextTokens: 0,
+  groundedSearches: 0,
 });
 
 type ModalityEntry = { modality?: unknown; tokens?: unknown };
@@ -139,6 +142,12 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
   const outText = sumModality(u.output_tokens_by_modality, "text")
     + (typeof u.total_thought_tokens === "number" && Number.isFinite(u.total_thought_tokens) ? Math.max(0, Math.floor(u.total_thought_tokens)) : 0)
     || (outAudio === 0 && typeof u.total_output_tokens === "number" ? Math.max(0, Math.floor(u.total_output_tokens)) : 0);
+  const searches = (Array.isArray(u.grounding_tool_count) ? u.grounding_tool_count as Array<{ count?: unknown; type?: unknown }> : [])
+    .reduce((total, entry) => total + (
+      entry?.type === "google_search" && typeof entry.count === "number" && Number.isFinite(entry.count)
+        ? Math.max(0, Math.floor(entry.count))
+        : 0
+    ), 0);
 
   if (cumulative) {
     target.inputAudioTokens = Math.max(target.inputAudioTokens, inAudio);
@@ -147,6 +156,7 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
     target.cachedInputTokens = Math.max(target.cachedInputTokens, cached);
     target.outputAudioTokens = Math.max(target.outputAudioTokens, outAudio);
     target.outputTextTokens = Math.max(target.outputTextTokens, outText);
+    target.groundedSearches = Math.max(target.groundedSearches, searches);
   } else {
     target.inputAudioTokens += inAudio;
     target.inputVideoTokens += inVideo;
@@ -154,6 +164,7 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
     target.cachedInputTokens += cached;
     target.outputAudioTokens += outAudio;
     target.outputTextTokens += outText;
+    target.groundedSearches += searches;
   }
 }
 
@@ -551,7 +562,7 @@ export async function connectGeminiVoiceWebRTC(args: {
       case "interaction.cancelled": {
         if (event.usage) {
           accumulateUsage(cumulativeUsage, event.usage, true);
-          hasFinalUsage = Object.values(cumulativeUsage).some((tokens) => tokens > 0);
+          hasFinalUsage = Object.values(cumulativeUsage).some((count) => count > 0);
         }
         return "terminal";
       }

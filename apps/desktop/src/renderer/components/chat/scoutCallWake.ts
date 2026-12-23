@@ -10,7 +10,7 @@ import { PENDING_VOICE_CALL_TTL_MS, requestPendingVoiceCall } from "./pendingVoi
  * up, and that one starts the call from the pending request. Until then nothing
  * takes the microphone.
  */
-type ScoutCallWake = { awake: boolean };
+type ScoutCallWake = { name: string; awake: boolean };
 
 export const useScoutCallWakes = create<Record<string, ScoutCallWake | undefined>>(() => ({}));
 
@@ -22,7 +22,7 @@ export function endScoutCallWake(botId: string): void {
 export async function wakeScoutForCall(args: { botId: string; name: string; machineKey: string }): Promise<void> {
   const { botId, name, machineKey } = args;
   if (useScoutCallWakes.getState()[botId]) return;
-  const wake: ScoutCallWake = { awake: false };
+  const wake: ScoutCallWake = { name, awake: false };
   useScoutCallWakes.setState({ [botId]: wake });
   const current = () => useScoutCallWakes.getState()[botId] === wake;
 
@@ -41,7 +41,7 @@ export async function wakeScoutForCall(args: { botId: string; name: string; mach
     });
     return;
   }
-  const awake: ScoutCallWake = { awake: true };
+  const awake: ScoutCallWake = { name, awake: true };
   useScoutCallWakes.setState({ [botId]: awake });
   requestPendingVoiceCall({ kind: "bot", botId });
   window.setTimeout(() => {

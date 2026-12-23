@@ -136,6 +136,10 @@ Lane, session, commit and artifact links also carry a portable **envelope**
 | `call/session/<id>` | `call` | Opens the chat and starts a live DAEX Voice call (`?type=call&session=<id>`); takes ownership like `session`. |
 | `open/<place>` | `open` | A page from `shared/openPlaces.ts`; chip click only, refused by the protocol handler. |
 
+**A call link dials at once**, from another app, a web page, the `/open` page or
+inside DAEX. Two limits hold. If a call is already live, DAEX asks before it
+switches to the new one. And a call link never dials late, as below.
+
 **A call link never calls later.** `call=1` in a route is one-shot: remembered
 project routes (`serializeStoredProjectRoute`) and the Scouts tab's memory drop
 it, and the wait for a slow list counts from when the link opened. A Scout's
@@ -162,7 +166,8 @@ Chat, lane and PR links carry `accountMachineKey` and `projectId` together
   `accountMachineKey`) clicked inside DAEX, whether as a chip, a markdown link,
   a terminal link or on the Scouts tab, uses `IPC.appOpenOwnedDeeplink`, never
   the browser. A gone item says "no longer in this project". An unreadable DAEX
-  link says so in a toast, clicked inside DAEX or opened from outside.
+  link says so in a toast, clicked inside DAEX or opened from outside. One that
+  starts DAEX is told in the first window; with no window open, one opens.
 - **A window opened for a link** waits briefly for its project binding and its
   connection list, and its own first binding and start-route redirect
   (`/` → `/work`) don't cancel the open.
@@ -200,8 +205,9 @@ Chat, lane and PR links carry `accountMachineKey` and `projectId` together
 (`daex://`), **Open in your browser** (`https://app.ade-app.dev/open`, the web
 client's own origin), **Install DAEX**, and on iPhone/iPad **Open in DAEX Beta**.
 **Remember my choice** stores `ade.openLinksIn` (`app` | `web`); a remembered
-choice opens after 1.5 s with Change and Open now, except for a call link,
-which always waits for a press. While choices show, the page
+choice opens after 1.5 s with Change and Open now. A call link does so only on
+the visit that opened it: after a reload, Back or a restored tab the page shows
+the choices (a mark in `history.state`). While choices show, the page
 frames the web client's `/link-status` for up to 4 s (only an
 `ade-link-status` message from that origin counts) and orders the choices by
 whether the account has a computer online. `apps/web/api/open.ts` rewrites title

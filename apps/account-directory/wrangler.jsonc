@@ -236,7 +236,7 @@
   //   wrangler secret put GEMINI_API_KEY
   //   wrangler secret put GEMINI_API_KEY --env production
   // Apply migrations/0125_daex_voice_usage.sql and
-  // 0146_voice_unreported_calls.sql first. Unset, `/voice/status`
+  // 0147_voice_unreported_calls.sql first. Unset, `/voice/status`
   // returns `configured: false` and `/voice/session` answers 503 `voice_not_configured`.
   // Optional silent safety-cap overrides (vars, never surfaced in UI):
   //   DAEX_VOICE_DAILY_USER_CAP_USD, DAEX_VOICE_DAILY_FLEET_CAP_USD,

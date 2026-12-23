@@ -774,9 +774,10 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
    switches between engines when the preferred engine is unavailable.
 
 - Shown when "Voice button in chats" is on, either DAEX Voice or Codex is ready,
-  and the composer is not a grid tile or parallel launch. The hosted web client
-  also needs a computer that supports calls. Calling a sleeping Cloud Scout
-  wakes it first (`scoutCallWake.ts`).
+  and the composer is not a grid tile or parallel launch. A grid tile does show
+  the call its chat is already on. The hosted web client also needs a computer
+  that supports calls. Calling a sleeping Cloud Scout wakes it first
+  (`scoutCallWake.ts`).
 - Voice chat actions (`startCodexRealtime`, `stopCodexRealtime`,
   `getCodexRealtimeState`, `startGeminiVoice`, `executeGeminiVoiceTool`,
   `syncGeminiVoiceState`, `stopGeminiVoice`) are `ADE_ACTION_USER_ONLY` and
@@ -799,18 +800,36 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
 - Connection-owned loops (`voiceCallConnection.ts`) stay attached across
   tab/pane switches (`retainedInWindowCalls`). A call ends:
   - after 30 seconds of real silence. Quiet speech, mute, a running lookup, a
-    followed turn and a reconnect hold it off, up to a 10-minute silent ceiling.
-    One soft tone marks the last 10 seconds.
-  - 15 seconds before its 30-minute token expires, after a one-minute countdown.
+    followed turn and a reconnect hold it off. One soft tone marks the last 10
+    seconds.
+  - after 10 minutes, always (`VOICE_CALL_LIMIT_MS`). At 9 minutes the voice
+    says so, and the call bar counts "Ends in 42s" in place of the time. A brain
+    that sends `limitMs` warns and ends the call itself; the client only backs
+    it up 5 seconds later. For an older brain the client does both (on ChatGPT
+    the bar alone warns). It is a normal end (`ceiling_timeout`).
   - when the chat's computer stays unreachable (20 seconds DAEX, 15 Codex) or
-    the microphone is unplugged.
+    the microphone is unplugged. A shorter drop shows "Reconnecting", on the web
+    too: the audio does not go through that computer.
   - on OS sleep, screen lock, sign-out or an account change
-    (`IPC.voiceSystemSuspend`).
+    (`IPC.voiceSystemSuspend`; on the web only sign-out). Each call and each
+    start listens for itself, with the pin of the account that pays for it.
+- While the call bar is off screen (another page, tab or project, a chat hidden
+  behind another), the top bar and a pop-out's header show the call:
+  name, time, Mute, End (`VoiceCallPill.tsx`, fed by `useLiveVoiceCall`). The
+  bar reports its own visibility, so a mounted but hidden chat counts as off
+  screen. The name goes back to the chat or Scout.
+- `navigate_ui` runs in the chat's own project and beside the chat, which comes
+  on screen first (`executeVoiceUiAction`). What did not open goes back to the
+  voice as an error, never as "done". A Scout's call opens only web pages, a
+  call on the web opens none, and a pop-out opens files, pull requests and lanes
+  in the main window but no tools.
 - A finished session leaves a `system_notice` `status: "voice_session"`
   (`VoiceSessionCard`) summarizing duration, lookups, handoffs, end reason, and
   expandable transcript.
-- One live call at a time per window. A new call ends the other one only once it
-  is ready, so a failed start costs nothing.
+- One live call at a time per window. A second one asks first ("You're on a call
+  with Ada. End it and call Bob?"), from a button or a link
+  (`confirmVoiceCallSwitch`). It ends the other one only once it is ready, so a
+  failed start costs nothing.
 
 ## Chips
 

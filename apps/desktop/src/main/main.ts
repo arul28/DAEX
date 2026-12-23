@@ -41,7 +41,7 @@ import {
   whenSystemCertificateReadSettles,
 } from "./services/shared/outboundNetwork";
 import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
-import type { AgentChatEventEnvelope } from "../shared/types/chat";
+import type { AgentChatEventEnvelope, VoiceHangUpReason, VoiceWindowCall } from "../shared/types/chat";
 import { BRAND } from "../shared/brand";
 import { coerceSavedWindowRepositoryTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import { captureError, captureProblem, flushSentry } from "../shared/sentry/capture";
@@ -2117,6 +2117,10 @@ const dispatchOrQueueAppNavigationRequest = (request: AppNavigationRequest): voi
   dispatchAppNavigationRequest(request);
 };
 
+// A notice about a link that came before a window could show it waits for the first one.
+let pendingLinkNotice: AppNavigationFailure | null = null;
+let showLinkNotice: ((notice: AppNavigationFailure) => void) | null = null;
+
 // Register the user-facing `ade://` deeplink scheme + single-instance lock so a
 // second `open ade://...` invocation reuses the running window. Dispatch to the
 // focused window's renderer via the existing IPC.appNavigate channel.
@@ -2157,6 +2161,10 @@ registerAdeProtocolHandler({
   log: (event, fields) => logMachineEvent("info", event, fields),
   flushLog: flushMachineMainLog,
   ...(app.isPackaged ? {} : { onLockLostWithoutForward: exitDevAppSharingUserData }),
+  showNotice: (notice) => {
+    if (showLinkNotice) showLinkNotice(notice);
+    else pendingLinkNotice = notice;
+  },
   // Read only when the lock is lost, for the log line: the update install writes
   // `pendingInstallUpdate` into the global state file, and only the launch that
   // lands the install clears it.
@@ -3291,7 +3299,8 @@ app.whenReady().then(async () => {
   // never silently discard unsaved files or drop an active recording.
   const dirtyBufferCountByWebContents = new Map<number, number>();
   const voiceDictationActiveByWebContents = new Map<number, boolean>();
-  const voiceCallWebContents = new Set<number>();
+  /** The windows with a live voice call. Null: the window did not say with whom. */
+  const voiceCallByWebContents = new Map<number, VoiceWindowCall | null>();
   const watchedActivityWebContents = new Set<number>();
   // Passive in-app input timestamp (keyDown + window focus) so TrueIdleGate
   // still detects active DAEX interaction when OS-wide idle time is unavailable
@@ -3301,7 +3310,7 @@ app.whenReady().then(async () => {
   const forgetRendererActivityState = (webContentsId: number): void => {
     dirtyBufferCountByWebContents.delete(webContentsId);
     voiceDictationActiveByWebContents.delete(webContentsId);
-    voiceCallWebContents.delete(webContentsId);
+    voiceCallByWebContents.delete(webContentsId);
   };
   const watchRendererActivitySender = (sender: WebContents): void => {
     const wcId = sender.id;
@@ -3318,7 +3327,7 @@ app.whenReady().then(async () => {
     return total;
   };
   const hasActiveVoiceDictation = (): boolean => voiceDictationActiveByWebContents.size > 0;
-  const hasActiveVoiceCall = (): boolean => voiceCallWebContents.size > 0;
+  const hasActiveVoiceCall = (): boolean => voiceCallByWebContents.size > 0;
   ipcMain.on(IPC.appReportDirtyBufferCount, (event, rawCount: unknown) => {
     if (!isTrustedAdeRendererSender(event)) return;
     watchRendererActivitySender(event.sender);
@@ -3332,11 +3341,32 @@ app.whenReady().then(async () => {
     if (rawActive === true) voiceDictationActiveByWebContents.set(event.sender.id, true);
     else voiceDictationActiveByWebContents.delete(event.sender.id);
   });
-  ipcMain.on(IPC.appReportVoiceCallActive, (event, rawActive: unknown) => {
+  ipcMain.on(IPC.appReportVoiceCallActive, (event, rawActive: unknown, rawCall: unknown) => {
     if (!isTrustedAdeRendererSender(event)) return;
     watchRendererActivitySender(event.sender);
-    if (rawActive === true) voiceCallWebContents.add(event.sender.id);
-    else voiceCallWebContents.delete(event.sender.id);
+    if (rawActive !== true) {
+      voiceCallByWebContents.delete(event.sender.id);
+      return;
+    }
+    const { sessionId, who } = (rawCall ?? {}) as Partial<VoiceWindowCall>;
+    voiceCallByWebContents.set(
+      event.sender.id,
+      typeof sessionId === "string" && typeof who === "string" ? { sessionId, who: who.slice(0, 200) } : null,
+    );
+  });
+  // One call at a time in the whole app: a window asks before it takes over
+  // another window's call, and then ends it.
+  ipcMain.handle(IPC.voiceCallInOtherWindow, (event): VoiceWindowCall | null => {
+    if (!isTrustedAdeRendererSender(event)) return null;
+    for (const [id, call] of voiceCallByWebContents) if (id !== event.sender.id && call) return call;
+    return null;
+  });
+  ipcMain.on(IPC.voiceEndCallsInOtherWindows, (event) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed() || win.webContents.id === event.sender.id) continue;
+      win.webContents.send(IPC.voiceSystemSuspend, { reason: "switched" satisfies VoiceHangUpReason });
+    }
   });
   const windowProjectTabRoots = new Map<number, Set<string>>();
   /**
@@ -12816,6 +12846,16 @@ app.whenReady().then(async () => {
     };
   };
 
+  /** Says in `target` why a link didn't open. With no window, one opens. */
+  const sendLinkNotice = async (target: BrowserWindow | null, notice: AppNavigationFailure): Promise<void> => {
+    let win = target;
+    if (!win) {
+      const opened = await openAdeWindow();
+      win = opened.windowId != null ? BrowserWindow.fromId(opened.windowId) : null;
+    }
+    if (win && !win.isDestroyed()) win.webContents.send(IPC.appNavigationFailed, notice);
+  };
+
   dispatchAppNavigationRequest = (incoming) => {
     const signId = `deeplink-opening-${++openingSignSeq}`;
     const whileSlow = <T,>(work: Promise<T>): Promise<T> => withOpeningSign(work, () => showOpeningSign(signId));
@@ -12943,15 +12983,8 @@ app.whenReady().then(async () => {
       // holds the whole app until it is closed. With no window, one opens.
       if (ownership) {
         const copy = ownerNavigationFailureCopy(error);
-        void (async () => {
-          let win = linkNoticeWindow();
-          if (!win) {
-            const opened = await openAdeWindow();
-            win = opened.windowId != null ? BrowserWindow.fromId(opened.windowId) : null;
-          }
-          // A cause the person settles (a computer they deleted) is not DAEX's to hear about.
-          if (win && !win.isDestroyed()) win.webContents.send(IPC.appNavigationFailed, { ...copy, expected: expectedErrorKind(error) === "user" });
-        })().catch(() => {});
+        // A cause the person settles (a computer they deleted) is not DAEX's to hear about.
+        void sendLinkNotice(linkNoticeWindow(), { ...copy, expected: expectedErrorKind(error) === "user" }).catch(() => {});
       }
     });
   };
@@ -14530,6 +14563,13 @@ app.whenReady().then(async () => {
   builtInBrowserService.attachToWindow(initialWindow);
   initialWindowNavigationReady = true;
   drainPendingAppNavigationRequests();
+  showLinkNotice = (notice) => {
+    const win = focusedProjectWindow() ?? liveProjectWindows()[0] ?? null;
+    if (win) foregroundAttentionWindow(win);
+    void sendLinkNotice(win, notice).catch(() => {});
+  };
+  if (pendingLinkNotice) showLinkNotice(pendingLinkNotice);
+  pendingLinkNotice = null;
   // Compile caches of earlier builds go once the first window is up. An explicit
   // ADE_COMPILE_CACHE_DIR or NODE_COMPILE_CACHE is the caller's directory, so it is left alone.
   if (!process.env.ADE_COMPILE_CACHE_DIR?.trim() && !process.env.NODE_COMPILE_CACHE?.trim()) {

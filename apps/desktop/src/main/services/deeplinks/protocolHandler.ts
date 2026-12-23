@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { app, BrowserWindow } from "electron";
 import { BRAND } from "../../../shared/brand";
-import { focusedProjectWindow, liveProjectWindows } from "../../projectWindows";
+import { liveProjectWindows } from "../../projectWindows";
 import { pathsEqual } from "../shared/pathCompare";
 import { windowsRegCommand } from "../shared/processExecution";
 
@@ -328,6 +328,8 @@ export function registerAdeProtocolHandler(options: {
    * otherwise exit without a word.
    */
   onLockLostWithoutForward?: () => void;
+  /** Shows a notice about a link from outside in a window. With none open yet, the caller holds it. */
+  showNotice?: (notice: AppNavigationFailure) => void;
   /**
    * True while an update install is pending (`pendingInstallUpdate` in the
    * global state, written just before the install quits the app). Read only
@@ -428,7 +430,7 @@ export function registerAdeProtocolHandler(options: {
 
   const open = (url: string, source: string) => {
     handleDeeplinkUrl(url, source, dispatch, log);
-    if (!parseDeeplink(url).ok && !BRING_FORWARD_LINK.test(url)) showUnreadableLinkNotice();
+    if (!parseDeeplink(url).ok && !BRING_FORWARD_LINK.test(url)) options.showNotice?.(UNREADABLE_LINK_NOTICE);
   };
   const consume = (url: string, source: string) => {
     if (!url) return;
@@ -512,20 +514,12 @@ function deeplinkForLog(rawUrl: string): string {
 const BRING_FORWARD_LINK = new RegExp(`^\\s*${ADE_DEEPLINK_SCHEME_SOURCE}(?:-beta)?:\\/*(?:github\\/|$)`, "i");
 
 /** A link from outside that can't be read says so in a window, as one clicked inside DAEX does. */
-function showUnreadableLinkNotice(): void {
-  const win = focusedProjectWindow() ?? liveProjectWindows()[0];
-  if (!win) return;
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
-  const notice: AppNavigationFailure = {
-    title: `${BRAND.NAME} can't read this link`,
-    message: `Ask for a new link, or update ${BRAND.NAME}.`,
-    detail: "",
-    expected: true,
-  };
-  win.webContents.send(IPC.appNavigationFailed, notice);
-}
+const UNREADABLE_LINK_NOTICE: AppNavigationFailure = {
+  title: `${BRAND.NAME} can't read this link`,
+  message: `Ask for a new link, or update ${BRAND.NAME}.`,
+  detail: "",
+  expected: true,
+};
 
 /**
  * Parse + dispatch a single URL. Exposed so callers (e.g., `ade open` CLI

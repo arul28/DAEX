@@ -29,7 +29,7 @@ import { parseCloudCode } from "../../../../../account-directory/src/cloud/invit
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { WEB_CLIENT_SIGN_IN_PATH, WEB_CLIENT_SIGN_IN_RETURN_PATH } from "../../../shared/webClientUrl";
 import { parseOpenTarget, parseWebPath } from "./webRoutes";
-import { pendingTargetAtAge, readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
+import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
 import {
   WEB_CLOUD_SETTINGS_PATH,
   cloudLinkFromSearch,
@@ -350,9 +350,10 @@ export function WebClientRoot({
   const accountRef = useRef(account);
   const pendingTargetRef = useRef<DeeplinkTarget | null>(null);
   const pendingTargetHeldAtRef = useRef(0);
+  /** Stash a new link first: one that waited through the sign-in is as old as its stored copy. */
   const holdTarget = useCallback((target: DeeplinkTarget | null) => {
     pendingTargetRef.current = target;
-    pendingTargetHeldAtRef.current = Date.now();
+    pendingTargetHeldAtRef.current = pendingTargetSavedAtMs() ?? Date.now();
   }, []);
   /** The link that waits, as it may open now (a call link that waited long opens without calling). */
   const readHeldTarget = useCallback((): DeeplinkTarget | null => (
@@ -954,9 +955,9 @@ export function WebClientRoot({
           : isAppRoute(path)
             ? parseWebPath(`${path}${window.location.search}`)
             : readPendingTarget();
-        holdTarget(pendingTarget);
         if (isUpstreamRoute(path)) stashPendingUpstreamPage(path);
         else if (linkInUrl) stashPendingTarget(pendingTarget);
+        holdTarget(pendingTarget);
 
         wasCallback = path === "/account/callback";
         if (!wasCallback) {
@@ -1228,8 +1229,8 @@ export function WebClientRoot({
     openOwnedDeeplinkRef.current = async (url) => {
       const parsed = parseDeeplink(url);
       if (!parsed.ok || !isOwnedOrAccountLink(parsed.target)) return false;
-      holdTarget(parsed.target);
       stashPendingTarget(parsed.target);
+      holdTarget(parsed.target);
       retryOwnedLink();
       return true;
     };

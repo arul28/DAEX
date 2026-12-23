@@ -8,6 +8,8 @@ import {
   codexPlanIncludesVoice,
   DEFAULT_CODEX_VOICE_PREFERENCES,
   normalizeCodexVoicePreferences,
+  VOICE_CALL_LIMIT_MS,
+  VOICE_CALL_WARNING_MS,
 } from "../../../shared/codexVoice";
 import type { Logger } from "../logging/logger";
 import { startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
@@ -698,6 +700,36 @@ describe("createCodexVoiceSessions", () => {
       });
     } finally {
       await harness.sessions.stop({ sessionId: "chat-1", token: result.token });
+      vi.useRealTimers();
+    }
+  });
+
+  it("warns a minute before the call's limit, then ends it as a normal call", async () => {
+    vi.useFakeTimers();
+    const harness = nativeVoiceHarness();
+    const { token, limitMs } = await harness.sessions.start({ sessionId: "chat-1", sdp: "offer\r\n" });
+    const state = () => harness.sessions.getState({ sessionId: "chat-1", token });
+    const advance = async (ms: number) => {
+      for (let left = ms; left > 0; left -= 10_000) {
+        await vi.advanceTimersByTimeAsync(Math.min(left, 10_000));
+        state();
+      }
+    };
+    const spoken = () => harness.runtimeRequest.mock.calls.filter(([method]) => method === "thread/realtime/appendSpeech");
+    try {
+      expect(limitMs).toBe(VOICE_CALL_LIMIT_MS);
+      await advance(VOICE_CALL_WARNING_MS - 1_000);
+      // The user is talking when the warning is due, so it waits for them.
+      harness.sessions.handleNotification(harness.chat, "thread/realtime/transcript/delta", { role: "user", delta: "and then" });
+      await advance(1_000);
+      expect(spoken()).toEqual([]);
+      await advance(5_000);
+      expect(spoken()).toHaveLength(1);
+      expect(state().status).toBe("live");
+      await advance(VOICE_CALL_LIMIT_MS - VOICE_CALL_WARNING_MS - 5_000);
+      expect(state()).toMatchObject({ status: "ended", endCause: "ceiling_timeout", error: null });
+    } finally {
+      await harness.sessions.stop({ sessionId: "chat-1", token });
       vi.useRealTimers();
     }
   });

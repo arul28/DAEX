@@ -10,36 +10,33 @@ type Voice = NonNullable<Window["ade"]["voice"]>;
 type Mint = Extract<DaexVoiceMintSessionResult, { ok: true }>;
 type Authorization = { lease: BrowserAccountSessionLease; bearer: string };
 
-// The federated surface can change its displayed binding during a call.
-const accountSessions = new WeakMap<BrowserAccountClient, Map<string, Authorization>>();
+type AccountVoice = {
+  /** The issuing account of each call, for its synchronous settlement on pagehide and sign-out. */
+  sessions: Map<string, Authorization>;
+  signOutListeners: Set<Parameters<Voice["onSystemSuspend"]>[0]>;
+};
+
+// Shared by the account's adapters. The federated surface can change its
+// displayed binding during a call, and a link that drops replaces its adapter.
+const accountVoices = new WeakMap<BrowserAccountClient, AccountVoice>();
 export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountClient): Voice {
   const samples = new Map<string, DaexVoiceSampleResult>();
-  const suspend = new Set<Parameters<Voice["onSystemSuspend"]>[0]>();
-  // Keep the issuing account for synchronous pagehide settlement, even during sign-out.
-  const sessions = accountSessions.get(account) ?? new Map<string, Authorization>();
-  accountSessions.set(account, sessions);
-  const stop = () => {
-    for (const listener of suspend) listener({ reason: "suspend" });
-  };
-  infra.addDispose(infra.client.subscribe(({ state }) => {
-    if (state !== "connected") stop();
-  }));
-  infra.addDispose(infra.events.on("projectBoundary", stop));
+  const shared: AccountVoice = accountVoices.get(account) ?? { sessions: new Map(), signOutListeners: new Set() };
+  accountVoices.set(account, shared);
+  const { sessions, signOutListeners } = shared;
   infra.addDispose(account.onSessionCleared?.(() => {
     samples.clear();
-    stop();
-    // All pinned adapters must get a chance to flush keepalive requests first.
+    // Only a sign-out ends a call here. A lost link does not: the audio goes
+    // straight to Google, and the call's own sync ends it when the link stays down.
+    for (const listener of signOutListeners) listener({ reason: "signed-out" });
+    // The calls must get a chance to flush their keepalive requests first.
     queueMicrotask(() => {
       for (const [id, auth] of sessions) {
         if (!account.isSessionLeaseCurrent(auth.lease)) sessions.delete(id);
       }
     });
   }) ?? (() => {}));
-  infra.addDispose(() => {
-    stop();
-    suspend.clear();
-    samples.clear();
-  });
+  infra.addDispose(() => samples.clear());
 
   async function request<T>(route: string, body?: object, authorization?: Authorization) {
     const base = account.getDirectoryBaseUrl();
@@ -74,8 +71,8 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
   const desktopOnly = async (): Promise<never> => { throw new Error("Personal voice keys require the desktop app."); };
   return {
     onSystemSuspend(listener) {
-      suspend.add(listener);
-      return () => { suspend.delete(listener); };
+      signOutListeners.add(listener);
+      return () => { signOutListeners.delete(listener); };
     },
     saveByoKey: desktopOnly,
     removeByoKey: desktopOnly,
@@ -124,14 +121,15 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
     },
     async reportUsage(args) {
       const { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens, inputTextTokens,
-        cachedInputTokens, outputAudioTokens, outputTextTokens, skipAnalytics } = args;
+        cachedInputTokens, outputAudioTokens, outputTextTokens, groundedSearches, skipAnalytics } = args;
       if (!interactionId) return;
       const auth = sessions.get(interactionId);
       if (!auth) return;
       // Removed at once, so a second report cannot run beside the retries.
       sessions.delete(interactionId);
       const usage = { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens,
-        inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens, skipAnalytics };
+        inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens,
+        ...(groundedSearches ? { groundedSearches } : {}), skipAnalytics };
       for (let attempt = 0; ; attempt += 1) {
         try {
           await request("usage", usage, auth);

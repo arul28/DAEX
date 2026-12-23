@@ -5,7 +5,7 @@ import { closeConnection, startConnectionLoops, type VoiceConnection } from "./v
 const quietSpeech = (tick: number) => (tick % 16 < 12 ? 0.012 : 0.001);
 const silence = () => 0.001;
 
-function startCall(options: { level?: (tick: number) => number; muted?: boolean; followed?: boolean } = {}) {
+function startCall(options: { level?: (tick: number) => number; muted?: boolean; followed?: boolean; limitMs?: number } = {}) {
   let tick = 0;
   const level = options.level ?? silence;
   const micAnalyser = {
@@ -22,7 +22,8 @@ function startCall(options: { level?: (tick: number) => number; muted?: boolean;
     pendingInputs: [],
     error: null,
   }));
-  const geminiStop = vi.fn(async (_args: { endReason?: string }) => {});
+  const geminiStop = vi.fn(async (_args: { endReason?: string; error?: string | null }) => {});
+  const sendInput = vi.fn(async () => true);
   const now = Date.now();
   const connection = {
     callId: "call",
@@ -35,6 +36,7 @@ function startCall(options: { level?: (tick: number) => number; muted?: boolean;
     fallbackFrom: null,
     token: "token",
     startedAt: now,
+    limitMs: options.limitMs,
     wentLive: false,
     media: {
       kind: "daex",
@@ -43,6 +45,7 @@ function startCall(options: { level?: (tick: number) => number; muted?: boolean;
         micAnalyser,
         getSpeakerAnalyser: () => null,
         isMuted: () => Boolean(options.muted),
+        sendInput,
         getUsage: () => ({}),
         close: async () => {},
       },
@@ -68,7 +71,7 @@ function startCall(options: { level?: (tick: number) => number; muted?: boolean;
     closed: false,
   } as unknown as VoiceConnection;
   startConnectionLoops(connection);
-  return { connection, geminiSync, endReason: () => geminiStop.mock.calls[0]?.[0].endReason };
+  return { connection, geminiSync, sendInput, endReason: () => geminiStop.mock.calls[0]?.[0].endReason };
 }
 
 describe("when a call ends by itself", () => {
@@ -101,7 +104,7 @@ describe("when a call ends by itself", () => {
     ["the person speaks quietly", { level: quietSpeech }],
     ["the call is muted", { muted: true }],
     ["an agent works on the answer", { followed: true }],
-  ])("goes on for minutes while %s, up to the 10 minute ceiling", async (_name, options) => {
+  ])("goes on for minutes while %s, up to the 10 minute limit", async (_name, options) => {
     const call = startCall(options);
     connection = call.connection;
     await vi.advanceTimersByTimeAsync(9 * 60_000);
@@ -126,15 +129,19 @@ describe("when a call ends by itself", () => {
     expect(call.endReason()).toBe("idle_timeout");
   });
 
-  it("says goodbye while the voice service still takes the call's token", async () => {
-    const call = startCall({ level: quietSpeech });
+  it("leaves the last-minute warning and the end to a brain that owns the limit, and ends the call when it does not", async () => {
+    const older = startCall({ level: quietSpeech });
+    await vi.advanceTimersByTimeAsync(600_100);
+    expect(older.sendInput).toHaveBeenCalledTimes(1);
+    expect(older.endReason()).toBe("ceiling_timeout");
+
+    const call = startCall({ level: quietSpeech, limitMs: 600_000 });
     connection = call.connection;
-    connection.expiresAt = Date.now() + 5 * 60_000;
-    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    await vi.advanceTimersByTimeAsync(602_000);
+    expect(call.sendInput).not.toHaveBeenCalled();
     expect(connection.closed).toBe(false);
-    await vi.advanceTimersByTimeAsync(50_000);
-    // Older brains refuse any end reason they do not know.
-    expect(call.endReason()).toBe("error");
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(call.endReason()).toBe("ceiling_timeout");
   });
 
   it("ends with a reason once the chat's computer is gone longer than the brain waits", async () => {
