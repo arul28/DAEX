@@ -3774,6 +3774,8 @@ export type PendingInputQuestion = {
   isSecret?: boolean;
   defaultAssumption?: string | null;
   impact?: string | null;
+  /** An example answer the agent gave, for the empty field. */
+  placeholder?: string | null;
 };
 
 export type PendingInputRequest = {
@@ -7453,12 +7455,26 @@ export type AgentChatSteerArgs = {
   includeGuestComments?: ChatThreadCommentSelection[];
   /** See `AgentChatSendArgs.excludeThreadCommentClientIds`. */
   excludeThreadCommentClientIds?: string[];
+  /**
+   * As `AgentChatSendArgs.clientSendId`. The first row the steer writes
+   * carries it, so the client that sent it knows its own message before the
+   * call answers with the steer id. An older host ignores it.
+   */
+  clientSendId?: string;
+  /** As `AgentChatSendArgs.clientSubmittedAtMs`; the host's `agent_chat.steer_timing` line reads it. */
+  clientSubmittedAtMs?: number;
 };
 
 export type AgentChatSteerResult = {
   steerId: string;
   queued: boolean;
   reason?: "queue_full";
+  /**
+   * False: the chat keeps no row for this message (a command that ran, a
+   * repeat the agent ignored), so a client must not wait for one. Set only
+   * for a steer with a `clientSendId`; absent from an older host.
+   */
+  recorded?: boolean;
 };
 
 /** A chat setting whose change is held while background work runs. */

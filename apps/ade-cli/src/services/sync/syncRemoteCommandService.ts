@@ -464,6 +464,8 @@ import {
 import { createArchiveService } from "../../../../desktop/src/main/services/archive/archiveService";
 import { resolveChatCreateModel } from "../../../../desktop/src/main/services/chat/chatCreateModelResolution";
 import {
+  clientSendIdField,
+  clientSubmittedAtField,
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
@@ -3187,6 +3189,8 @@ function parseAgentChatSteerArgs(value: Record<string, unknown>): AgentChatSteer
     ...(includeThreadComments ? { includeThreadComments: true } : {}),
     ...guestCommentsField(includeThreadComments, value.includeGuestComments),
     ...excludedThreadCommentsField(includeThreadComments, value.excludeThreadCommentClientIds),
+    ...clientSendIdField(value.clientSendId),
+    ...clientSubmittedAtField(value.clientSubmittedAtMs),
   };
 }
 

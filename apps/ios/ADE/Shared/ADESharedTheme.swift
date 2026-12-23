@@ -139,6 +139,7 @@ public enum ADESharedTheme {
         case "copilot":             return "ProviderGitHub"
         case "devin":               return "ProviderDevin"
         case "antigravity":         return "ProviderAntigravity"
+        case "google":              return "ProviderGemini"
         default:                    return nil
         }
     }

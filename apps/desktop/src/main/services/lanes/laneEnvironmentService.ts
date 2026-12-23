@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import type { Socket } from "node:net";
 import type {
   LaneEnvInitCommandTiming,
   LaneEnvInitConfig,
@@ -104,6 +105,7 @@ import { mergeLaneEnvInitConfig } from "./laneEnvInitMerge";
 import { createLaneEnvInitProgressStore, snapshotLaneEnvInitProgress } from "./laneEnvInitProgressStore";
 import { assignBatchKeys, groupBatches, laneSetupGroupConcurrency, lastOutputLine } from "./laneSetupSteps";
 import { runWithConcurrency } from "../../../shared/concurrency";
+import { BRAND } from "../../../shared/brand";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
 import type { LaneHotSparePool } from "./hotSparePool";
@@ -182,6 +184,25 @@ async function secureCopyPath(
     }
     throw error;
   }
+}
+
+/**
+ * A copy step's label once it ends: what it skipped, then what it was. File
+ * names come first because the iPhone's launch card cuts a label to one line.
+ */
+function copiedStepLabel(label: string, missingSources: string[]): string {
+  const sources = [...new Set(missingSources)];
+  if (sources.length === 0) return label;
+  const baseNames = sources.map((source) => path.basename(source));
+  // Two files with the same name are told apart by their paths.
+  const names = sources.map((source, index) =>
+    baseNames.filter((name) => name === baseNames[index]).length > 1 ? source : baseNames[index]!);
+  const shown = names.slice(0, 3);
+  const rest = names.length - shown.length;
+  const last = rest > 0 ? `${rest} more` : shown.length > 1 ? shown.pop()! : null;
+  const list = last ? `${shown.join(", ")} and ${last}` : shown[0]!;
+  const one = names.length === 1;
+  return `${list} ${one ? "isn't" : "aren't"} in this project folder, so ${BRAND.NAME} skipped ${one ? "it" : "them"}. ${label}`;
 }
 
 function escapeRegExp(value: string): string {
@@ -275,6 +296,17 @@ function linuxSetupShellNiceAdjustment(): number | null {
 export const LANE_ENV_COMMAND_TIMEOUT_MS = 20 * 60_000;
 const SETUP_SCRIPT_TIMEOUT_MS = LANE_ENV_COMMAND_TIMEOUT_MS;
 
+/**
+ * A command whose shell has exited is done when its output closes. A process
+ * it left running (`npm run dev &`) holds that output open for as long as it
+ * lives, so this long without a new line also ends the command.
+ */
+const LEFT_OUTPUT_QUIET_MS = 60_000;
+/** The same after a kill (the limit, a teardown, any signal): the killed processes close their output within moments. */
+const KILLED_OUTPUT_WAIT_MS = 2_000;
+/** For a child nobody waits for any more. Outside every closure, so it holds nothing in memory. */
+const ignoreLateError = (): void => {};
+
 export type LaneEnvInitOptions = {
   /**
    * Last-moment "is this init still wanted?" check, evaluated INSIDE the lane
@@ -317,7 +349,8 @@ type PlannedInitStep = {
   run: (progress: LaneEnvInitProgress, step: LaneEnvInitStep) => Promise<string | null>;
 };
 
-type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
+/** `exitCode` is the command's own (its shell's). `leftRunning`: something it started still held its output open when it ended. */
+type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; leftRunning?: boolean; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
 
 export function createLaneEnvironmentService({
   projectRoot,
@@ -525,18 +558,25 @@ export function createLaneEnvironmentService({
       if (step.status === "running") step.detail = line;
     });
     timing.durationMs = Date.now() - startedAt;
-    timing.status = result.exitCode === 0 && !result.stoppedBySignal && !result.stoppedForMemory ? "completed" : "failed";
+    const stopped = result.stoppedBySignal || result.stoppedForMemory || processes.isCleanupRequested(progress.laneId);
+    timing.status = result.exitCode === 0 && !stopped ? "completed" : "failed";
     logger.info("lane_env_init.command_done", {
       laneId: progress.laneId,
       step: step.id ?? step.kind,
       command: timing.label,
       exitCode: result.exitCode,
       durationMs: timing.durationMs,
+      ...(result.leftRunning ? { leftRunning: true } : {}),
     });
     return result;
   }
 
   /**
+   * Runs one command to its end: its output closed, or, once the command
+   * itself (its shell) has exited, a quiet minute or `timeoutMs` in total. A
+   * process it leaves running keeps running, and both pipes stay open and read
+   * after the end, because a closed one can stop that process at its next print.
+   *
    * `guardMemory`: a setup or install command that could take a cloud
    * computer's last memory. Never a teardown (it frees memory) or Docker (its
    * containers run under the daemon, outside the command's process group).
@@ -567,7 +607,6 @@ export function createLaneEnvironmentService({
         detached: process.platform !== "win32",
       });
       if (lowPriority && adjustment === null) lowerSetupChildPriority(child.pid);
-      processes.trackChild(child, cwd);
       // On a cloud computer, a command that takes the last memory is stopped before the provider restarts the computer.
       const memoryGuard = !guardMemory ? null : watchSetupMemory(child.pid, {
         onError: (error) => logger.warn("lane_env_init.memory_guard_failed", { error: error instanceof Error ? error.message : String(error) }),
@@ -576,59 +615,103 @@ export function createLaneEnvironmentService({
       let stderr = "";
       // Both streams' last 64 KB together, so a reason said past the 10 MB cap is still read.
       let tail = "";
-      let settled = false;
+      let exit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
       let timedOut = false;
+      // By the limit, a teardown or any signal: what outlives the kill is not waited for.
+      let killed = false;
+      let outputTimer: NodeJS.Timeout | undefined;
       const maxBuffer = 10 * 1024 * 1024;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        timedOut = true;
-        signalChildProcessTree(child, "SIGKILL");
-      }, timeoutMs);
-      const append = (current: string, chunk: Buffer): string =>
-        current.length >= maxBuffer
-          ? current
-          : current + chunk.toString("utf8").slice(0, maxBuffer - current.length);
-      const keepTail = (chunk: Buffer) => {
-        tail += chunk.toString("utf8");
-        if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
-      };
-      // The last line said, for a status reader (a field write, no event).
-      const noteLine = (chunk: Buffer) => {
-        if (!onLine) return;
-        const line = lastOutputLine(chunk.toString("utf8"));
-        if (line) onLine(line);
-      };
-      child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); keepTail(chunk); noteLine(chunk); });
-      child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); keepTail(chunk); noteLine(chunk); });
-      child.on("error", (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
+      const settle = (result: SpawnResult) => {
         memoryGuard?.dispose();
-        resolve({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
-      });
-      child.on("close", (code, signal) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const finish = () => {
-          memoryGuard?.dispose();
+        resolve(result);
+      };
+      /**
+       * Nothing is waited for or recorded after it. The child and its pipes live
+       * as long as a process the command left running, so none of our listeners
+       * stays on them: they would keep this whole service in memory.
+       */
+      const stopWaiting = () => {
+        clearTimeout(limitTimer);
+        clearTimeout(outputTimer);
+        processes.untrackChild(child);
+        child.off("error", onError).off("exit", onExit).off("close", onClose).on("error", ignoreLateError);
+        child.stdout?.off("data", onStdout);
+        child.stderr?.off("data", onStderr);
+        for (const pipe of [child.stdout, child.stderr] as Array<Socket | null>) {
+          // Still read, and dropped. An open pipe must not keep a one-shot CLI process alive.
+          pipe?.resume();
+          pipe?.unref();
+        }
+      };
+      const finish = (leftRunning: boolean) => {
+        if (!exit) return;
+        stopWaiting();
+        const { code, signal } = exit;
+        const end = () => {
           const stoppedForMemory = memoryGuard?.stopped() ?? null;
           // Killed by a signal, or a shell that exited 128 + HUP/INT/TERM: and not our timeout's or the memory guard's kill.
           const stoppedBySignal = !timedOut && !stoppedForMemory && (signal != null || code === 129 || code === 130 || code === 143);
-          resolve({
+          settle({
             exitCode: code ?? 1,
             stdout,
             stderr,
             tail: tail.slice(-OUTPUT_TAIL_CHARS),
+            ...(leftRunning ? { leftRunning } : {}),
             ...(stoppedBySignal ? { stoppedBySignal } : {}),
             ...(stoppedForMemory ? { stoppedForMemory } : {}),
           });
         };
         // The guard exits right after its kill; a SIGKILL'd command waits for it to know whether it was the guard's.
-        if (memoryGuard && (signal === "SIGKILL" || code === 137)) void memoryGuard.settled(2_000).then(finish);
-        else finish();
+        if (memoryGuard && (signal === "SIGKILL" || code === 137)) void memoryGuard.settled(2_000).then(end);
+        else end();
+      };
+      const waitForOutput = () => {
+        clearTimeout(outputTimer);
+        outputTimer = setTimeout(() => finish(true), killed ? KILLED_OUTPUT_WAIT_MS : LEFT_OUTPUT_QUIET_MS);
+      };
+      const limitTimer = setTimeout(() => {
+        if (exit) return finish(true);
+        timedOut = true;
+        killed = true;
+        signalChildProcessTree(child, "SIGKILL");
+      }, timeoutMs);
+      processes.trackChild(child, cwd, () => {
+        killed = true;
+        finish(true);
       });
+      const append = (current: string, chunk: Buffer): string =>
+        current.length >= maxBuffer
+          ? current
+          : current + chunk.toString("utf8").slice(0, maxBuffer - current.length);
+      const noteOutput = (chunk: Buffer) => {
+        tail += chunk.toString("utf8");
+        if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
+        if (exit && !killed) waitForOutput();
+        // The last line said, for a status reader (a field write, no event).
+        const line = onLine ? lastOutputLine(chunk.toString("utf8")) : null;
+        if (line) onLine?.(line);
+      };
+      const onStdout = (chunk: Buffer) => {
+        stdout = append(stdout, chunk);
+        noteOutput(chunk);
+      };
+      const onStderr = (chunk: Buffer) => {
+        stderr = append(stderr, chunk);
+        noteOutput(chunk);
+      };
+      const onError = (error: Error) => {
+        stopWaiting();
+        settle({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
+      };
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        exit = { code, signal };
+        if (signal) killed = true;
+        waitForOutput();
+      };
+      const onClose = () => finish(false);
+      child.stdout?.on("data", onStdout);
+      child.stderr?.on("data", onStderr);
+      child.on("error", onError).on("exit", onExit).on("close", onClose);
     });
   }
 
@@ -649,16 +732,20 @@ export function createLaneEnvironmentService({
     return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
+  /** Returns the sources the project folder doesn't have: skipped, never a reason to stop the setup. */
   async function copyEnvFiles(
     worktreePath: string,
     envFiles: LaneEnvFileConfig[],
     laneVars: Record<string, string>
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const missing: string[] = [];
     for (const file of envFiles) {
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
-        throw new Error("Needs you - " + path.basename(file.source) + " is missing. Add the file in the project folder and check again.");
+        logger.warn("lane_env_init.env_file_missing", { source: file.source });
+        missing.push(file.source);
+        continue;
       }
 
       let content = fs.readFileSync(sourcePath, "utf-8");
@@ -680,6 +767,7 @@ export function createLaneEnvironmentService({
       );
       logger.debug("lane_env_init.env_file_copied", { source: file.source, dest: file.dest });
     }
+    return missing;
   }
 
   async function startDocker(
@@ -937,11 +1025,13 @@ export function createLaneEnvironmentService({
     }
   }
 
+  /** Returns the sources the project folder doesn't have, like `copyEnvFiles`. */
   async function setupCopyPaths(
     worktreePath: string,
     copyPaths: LaneCopyPathConfig[],
     laneId: string,
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const missing: string[] = [];
     const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
@@ -953,7 +1043,9 @@ export function createLaneEnvironmentService({
       }
 
       if (!fs.existsSync(sourcePath)) {
-        throw new Error("Needs you - " + path.basename(cp.source) + " is missing. Restore it in the project folder and check again.");
+        logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
+        missing.push(cp.source);
+        continue;
       }
 
       await secureCopyPath(
@@ -986,6 +1078,7 @@ export function createLaneEnvironmentService({
         });
       });
     }
+    return missing;
   }
 
   /** The env setup commands run in: the lane's variables, and the primary checkout's path when asked for. */
@@ -1057,6 +1150,8 @@ export function createLaneEnvironmentService({
       if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
       const result = await timedCommand(progress, step, command.label, (onLine) =>
         runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, lowPriority: true, onLine }));
+      // Also after exit code 0: a teardown ends the wait for what the shell left running.
+      if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.setup_stopped_for_memory", { laneId, command: commandLabel(command.label), ...result.stoppedForMemory });
         return laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb);
@@ -1280,8 +1375,8 @@ export function createLaneEnvironmentService({
           id: "env-files",
           kind: "env-files",
           label: `Copy ${envFiles.length} env file(s)`,
-          run: async () => {
-            await copyEnvFiles(lane.worktreePath, envFiles, laneVars);
+          run: async (_progress, step) => {
+            step.label = copiedStepLabel(step.label, await copyEnvFiles(lane.worktreePath, envFiles, laneVars));
             return null;
           },
         });
@@ -1294,6 +1389,7 @@ export function createLaneEnvironmentService({
           label: "Start Docker services",
           run: async () => {
             const result = await startDocker(lane.worktreePath, docker, lane.id);
+            if (processes.isCleanupRequested(lane.id)) return CANCELLED_FOR_CLEANUP_MESSAGE;
             // A pull that fills the disk says so after pages of progress: the whole output is read for it.
             if (result.exitCode === 0) return null;
             return commandFailure(result).text || `exited with code ${result.exitCode}`;
@@ -1330,8 +1426,8 @@ export function createLaneEnvironmentService({
           id: "copy-paths",
           kind: "copy-paths",
           label: `Copy ${copyPaths.length} path(s)`,
-          run: async () => {
-            await setupCopyPaths(lane.worktreePath, copyPaths, lane.id);
+          run: async (_progress, step) => {
+            step.label = copiedStepLabel(step.label, await setupCopyPaths(lane.worktreePath, copyPaths, lane.id));
             return null;
           },
         });

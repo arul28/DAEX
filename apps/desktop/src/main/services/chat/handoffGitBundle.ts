@@ -260,7 +260,12 @@ const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(FOLDS
 async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv): Promise<void> {
   // A personal `core.safecrlf` must not refuse a file DAEX only snapshots.
   const add = ["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "add"];
-  await gitOut(topLevel, [...add, "--update", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  try {
+    await gitOut(topLevel, [...add, "--update", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  } catch (error) {
+    // Git refuses when it tracks no file there, as in a project with no file committed yet.
+    if ((await gitFiles(topLevel, ["ls-files", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env)).length) throw error;
+  }
   const listed = await gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
   const names = [...new Set(listed.map((file) => file.split("/", 1)[0]!))];
   if (names.length) await gitOut(topLevel, ["--literal-pathspecs", ...add, "--pathspec-from-file=-", "--pathspec-file-nul"], env, `${names.join("\0")}\0`);
@@ -318,8 +323,10 @@ async function refuseChangedSecrets(topLevel: string, between: string[], env?: N
  * ignored files excluded. Built in a private copy of the index so the user's
  * staging is untouched; copying (rather than `read-tree HEAD`) keeps the stat
  * cache and sparse-checkout bits. `including`: files read even when ignored.
+ * `head`: the commit to read against in a folder whose HEAD has none yet.
  */
-export async function readHandoffWorkingTreeSha(args: { worktreePath: string; including?: string[] }): Promise<string> {
+export async function readHandoffWorkingTreeSha(args: { worktreePath: string; including?: string[]; head?: string }): Promise<string> {
+  const head = args.head ?? "HEAD";
   const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
   // A lean main folder hides most files from git; work put there would read as unchanged.
   await revealLeanPrimaryWork(topLevel);
@@ -329,11 +336,11 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string; in
     const indexPath = path.join(tempDir, "index");
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
-    else await gitOut(topLevel, ["read-tree", "HEAD"], env);
-    await refuseChangedSecrets(topLevel, ["HEAD"], env);
+    else await gitOut(topLevel, ["read-tree", head], env);
+    await refuseChangedSecrets(topLevel, [head], env);
     await stageOutsideDataFolders(topLevel, env);
     await recordInIndex(topLevel, env, await unstagedDataFolderChanges(topLevel, env));
-    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
+    await gitOut(topLevel, ["reset", "-q", head, "--", ...LIVE_DATA_PATHSPECS], env);
     // The index has HEAD's live folders now, so what differs is the person's edit to a file the repository keeps there.
     await recordInIndex(topLevel, env, await changedSinceIndex(topLevel, env, SHARED_LIVE_DIR_PATHSPECS));
     await recordInIndex(topLevel, env, { gone: [], there: args.including ?? [] });

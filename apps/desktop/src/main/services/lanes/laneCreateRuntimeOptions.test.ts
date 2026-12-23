@@ -34,7 +34,7 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
 }
 
-async function setup(options: { fileCount?: number; fileBytes?: number; onDeleteEvent?: (event: { progress: LaneDeleteProgress }) => void } = {}) {
+async function setup(options: { fileCount?: number; fileBytes?: number; noCommit?: boolean; onDeleteEvent?: (event: { progress: LaneDeleteProgress }) => void } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-lane-create-opts-")));
   roots.push(root);
   const repo = path.join(root, "repo");
@@ -44,11 +44,11 @@ async function setup(options: { fileCount?: number; fileBytes?: number; onDelete
   git(repo, "config", "user.name", "Test");
   git(repo, "config", "commit.gpgsign", "false");
   const filler = "x".repeat(options.fileBytes ?? 0);
-  for (let index = 0; index < (options.fileCount ?? 60); index += 1) {
+  for (let index = 0; index < (options.noCommit ? 0 : options.fileCount ?? 60); index += 1) {
     fs.writeFileSync(path.join(repo, `file-${index}.txt`), `content ${index}\n${filler}`);
   }
   git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "init");
+  if (!options.noCommit) git(repo, "commit", "-q", "-m", "init");
 
   const db = await openFreshKvDb(path.join(root, "kv.sqlite"), logger);
   const now = new Date().toISOString();
@@ -71,6 +71,23 @@ afterEach(() => {
   vi.mocked(removeTreeOffProcess).mockImplementation(removeTreeForReal);
   // An aborted checkout's git can still write for a moment.
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
+
+it("a main folder with no commit holds nothing to save until a file or a commit is in the repository", async () => {
+  const { db, repo, service } = await setup({ noCommit: true });
+  try {
+    await service.ensurePrimaryLane();
+    const main = (await service.list({ includeStatus: false }))[0]!;
+    expect(await service.readUnsavedWork(main.id)).toEqual({ dirty: false, unpushedCommits: 0, setAside: false });
+    fs.writeFileSync(path.join(repo, "notes.txt"), "never committed\n");
+    expect(await service.readUnsavedWork(main.id)).toMatchObject({ dirty: true });
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "work");
+    git(repo, "switch", "-q", "--orphan", "other");
+    await expect(service.readUnsavedWork(main.id)).rejects.toThrow();
+  } finally {
+    db.close();
+  }
 });
 
 describe("laneService.create runtime options", () => {

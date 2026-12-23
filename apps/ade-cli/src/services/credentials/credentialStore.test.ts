@@ -1124,6 +1124,18 @@ describe("ElectronSafeStorageCredentialStore", () => {
     brainStore.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, "session-json-2");
     expect(store.getSync("linear.token.v1")).toBe("lin_secret");
     expect(brainStore.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY)).toBe("session-json-2");
+
+    // A second app that saw no safeStorage file before that migration reads it now.
+    const { readFileSync } = fs;
+    const read = vi.spyOn(fs, "readFileSync").mockImplementationOnce(() => readFileSync(path.join(tempDir, "missing")));
+    try {
+      const second = new ElectronSafeStorageCredentialStore({ secretsDir: tempDir, safeStorage });
+      expect(second.getSync("github.token.v1")).toBe("ghp_secret");
+      expect(read).toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+    expect(store.getSync("linear.token.v1")).toBe("lin_secret");
   });
 
   it("aborts the migration instead of destroying an unreadable legacy store", () => {
@@ -1275,9 +1287,12 @@ describe("ElectronSafeStorageCredentialStore", () => {
   it("keeps the safeStorage store separate from the headless fallback store", () => {
     const legacyStore = new EncryptedFileCredentialStore({ secretsDir: tempDir });
     legacyStore.setSync("linear.token.v1", "lin_secret");
+    const machineKey = fs.readFileSync(path.join(tempDir, ".machine-key"), "utf8");
 
     const desktopStore = new ElectronSafeStorageCredentialStore({ secretsDir: tempDir, safeStorage });
     expect(desktopStore.getSync("linear.token.v1")).toBe("lin_secret");
+    // A headless process that has this key in hand may still write the file again.
+    expect(fs.readFileSync(path.join(tempDir, ".machine-key"), "utf8")).toBe(machineKey);
 
     const fallbackStore = new EncryptedFileCredentialStore({ secretsDir: tempDir });
     fallbackStore.setSync("github.token.v1", "ghp_headless");

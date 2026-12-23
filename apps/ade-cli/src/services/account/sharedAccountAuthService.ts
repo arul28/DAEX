@@ -423,7 +423,6 @@ export function getSharedAccountAuthService(args: {
     unsavedSessionSpare: createUnsavedSessionSpare(new EncryptedFileCredentialStore({
       secretsDir,
       credentialsPath: path.join(secretsDir, "account-unsaved-session.v1.enc"),
-      cacheSettledReads: false,
     }), (op, error) => {
       args.logger?.warn("account.unsaved_session_failed", { op, error: error instanceof Error ? error.message : String(error) });
     }),

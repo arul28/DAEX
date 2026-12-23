@@ -105,3 +105,32 @@ export function createChatSendTiming(logger: Logger) {
 }
 
 export type ChatSendTiming = ReturnType<typeof createChatSendTiming>;
+
+export type SteerOutcome = "sent" | "queued" | "queue_full" | "failed";
+
+/** What the log says about one message to a running chat: how long each step took, and never its words. */
+export function steerTiming(steer: {
+  sessionId: string;
+  provider: string | undefined;
+  dispatchMode: string | undefined;
+  outcome: SteerOutcome;
+  clientSubmittedAtMs: unknown;
+  receivedAt: number;
+  /** When its row was written; null while it has none. */
+  writtenAt: number | null;
+}): Record<string, unknown> {
+  const { sessionId, outcome, receivedAt, writtenAt } = steer;
+  const submittedAt = typeof steer.clientSubmittedAtMs === "number" ? Math.round(steer.clientSubmittedAtMs) : null;
+  return {
+    sessionId,
+    provider: steer.provider ?? "unknown",
+    dispatchMode: steer.dispatchMode ?? "queue",
+    outcome,
+    clientSubmittedAtMs: submittedAt,
+    receivedAtMs: receivedAt,
+    // Wall clocks of one computer; a client on another machine can be off.
+    enterToReceiveMs: submittedAt != null ? receivedAt - submittedAt : null,
+    rowMs: writtenAt != null ? writtenAt - receivedAt : null,
+    answeredMs: Date.now() - receivedAt,
+  };
+}

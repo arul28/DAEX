@@ -15,7 +15,7 @@ export function installBrowserMockScoutTexts(ade: any, { scoutId, otherScoutId, 
   sessionIdOf: (botId: string) => string;
   emit: (sessionId: string, event: Record<string, unknown>) => void;
 }): void {
-  installBrowserMockCards((kind, event) => emit(sessionIdOf(scoutId), { ...event, itemId: `mock-card-${kind}` }));
+  installBrowserMockCards((kind, event, sessionId) => emit(sessionId ?? sessionIdOf(scoutId), { ...event, itemId: `mock-card-${kind}` }));
   const mode = new URLSearchParams(window.location.search).get("mockScoutTexts");
   if (!mode) return;
   const line = { number: "+14155550142", phoneLast4: "0199", link: "sms:+14155550142&body=Hi%20Release%20Scout%2C%20it's%20me%20(482913)" };

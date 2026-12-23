@@ -953,6 +953,13 @@ function requireChange(plan: Plan): D1PreparedStatement {
     select ?, 0 where changes() <> 1`).bind(plan.userId);
 }
 
+const HOSTED_PROJECTS_PER_DAY = 20;
+
+export async function hostedDailyLimitReached(db: D1Database, userId: string, day: string): Promise<boolean> {
+  return await db.prepare("select 1 from daex_hosted_usage_days where day = ? and user_id = ? and repos_created >= ?")
+    .bind(day, userId, HOSTED_PROJECTS_PER_DAY).first() != null;
+}
+
 // Reserve the slug and request key before any provider call. Until activation
 // there is no catalog entry, so the intent cannot be read, restored or cloned.
 export async function reserveHostedProject(db: D1Database, userId: string, slug: string, namespace: string,
@@ -962,9 +969,9 @@ export async function reserveHostedProject(db: D1Database, userId: string, slug:
     db.prepare(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,state,created_at,updated_at,create_request_id)
       select ?,?,?,?,'creating',?,?,? where not exists (select 1 from account_erasures where user_id = ?)
         and not exists (select 1 from cloud_blocks where user_id = ?)
-        and not exists (select 1 from daex_hosted_usage_days where day = ? and user_id = ? and repos_created >= 20)
+        and not exists (select 1 from daex_hosted_usage_days where day = ? and user_id = ? and repos_created >= ?)
         on conflict(user_id,create_request_id) where create_request_id is not null do nothing`)
-      .bind(id, userId, slug, namespace, now, now, requestId, userId, userId, day, userId),
+      .bind(id, userId, slug, namespace, now, now, requestId, userId, userId, day, userId, HOSTED_PROJECTS_PER_DAY),
     db.prepare(`insert into daex_hosted_usage_days(day,user_id,repos_created,updated_at) select ?,?,1,? where changes() = 1
       on conflict(day,user_id) do update set repos_created = repos_created + 1, updated_at = excluded.updated_at`)
       .bind(day, userId, now),

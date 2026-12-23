@@ -74,7 +74,7 @@ export type CloudChatQueueDeps = {
   chatModelId?: (projectId: string, sessionId: string) => Promise<string | null>;
   /** Resolves when the chat has no running turn (an event wait, never a poll); false at the wait's limit. */
   waitForChatIdle: (projectId: string, sessionId: string) => Promise<boolean>;
-  sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
+  sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
   /**
    * Applies the model and the settings picked with a message to the chat
    * (its `updateSession`) before the message goes. Chats only: a CLI ignores
@@ -425,6 +425,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           await deps.sendChatMessage(where.projectId, sessionId, {
             text: message.text,
             clientSendId: message.clientSendId || message.messageId,
+            // When the account took it: the chat then shows when the person sent it, not when the computer woke.
+            clientSubmittedAtMs: message.createdAt,
             ...(attachments.length ? { attachments } : {}),
             ...(compactFirst !== undefined ? { compactFirst } : {}),
           });
