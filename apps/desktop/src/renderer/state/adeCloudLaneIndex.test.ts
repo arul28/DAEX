@@ -233,7 +233,7 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     const unsubscribe = index.subscribeAdeCloudLaneComputers(() => { notified += 1; });
     try {
       replaceCloudConnectionTargets(cloudTargets);
-      const unloaded = { computers: [], cloudComputers: [], known: false, readAtMs: null };
+      const unloaded = { computers: [], cloudComputers: [], runners: [], known: false, readAtMs: null };
       const binding = bindingTargetId
         ? {
             kind: "remote" as const,

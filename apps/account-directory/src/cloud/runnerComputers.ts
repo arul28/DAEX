@@ -9,7 +9,7 @@
  * window, reply ads show in that local chat, and switching away lets the
  * bottom-left sidebar card keep it discounted until it goes idle.
  *
- * `cloud_chat_runners` (migration 0135) stores the ownership link because
+ * `cloud_chat_runners` (migration 0144) stores the ownership link because
  * `cloud_computers` is at D1's 99-column cap. Only the server writes
  * `CLOUD_RUNNER_METADATA` (`routes.ts` strips it from client metadata).
  */
@@ -18,6 +18,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudTierId } from "./contract";
 import { ROW_ID } from "./http";
 import { isMacRow } from "./macProvider";
+import { isRestingStatus } from "./plans";
 import { PENDING_TIMEOUT_MS, withBotLinks, type CloudDb, type ComputerRow } from "./store";
 
 export type CloudRunnerFacts = {
@@ -124,7 +125,15 @@ export function runnerRowTier(row: Pick<ComputerRow, "type" | "cpu" | "memory_gb
   return row.memory_gb >= 8 ? "medium" : "small";
 }
 
-/** True when `instanceId` is a live borrowed runner owned by `chatId`. */
+const TERMINAL_RUNNER_STATUSES: ReadonlySet<string> = new Set([
+  "failed", "error", "deleting", "deleted",
+]);
+
+/**
+ * True when `instanceId` is an active (awake/starting, non-resting, non-deleted)
+ * borrowed runner owned by `chatId`. Sleeping runners return false so local-chat
+ * text is never shared with Gravity once the runner sleeps.
+ */
 export async function isChatRunnerComputer(
   env: CloudDb,
   userId: string,
@@ -132,10 +141,12 @@ export async function isChatRunnerComputer(
   chatId: string,
 ): Promise<boolean> {
   const row = await env.DB.prepare(`
-    select 1 as hit from cloud_chat_runners r
+    select c.status from cloud_chat_runners r
     join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
     where r.user_id = ? and r.instance_id = ? and r.chat_id = ? and c.deleted_at is null
     limit 1
-  `).bind(userId, instanceId, chatId).first<{ hit: number }>();
-  return row != null;
+  `).bind(userId, instanceId, chatId).first<{ status: string | null }>();
+  if (!row) return false;
+  const status = row.status ?? "";
+  return !isRestingStatus(status) && !TERMINAL_RUNNER_STATUSES.has(status);
 }

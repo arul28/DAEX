@@ -48,8 +48,20 @@ import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
 
 const LINUX_READY_TIMEOUT_MS = 3 * 60_000;
-const MAC_READY_TIMEOUT_MS = 5 * 60_000;
+// Fits inside `CLOUD_RUNNER_ENSURE_TIMEOUT_MS` (15 min) with room for approval + connect;
+// if a queued Mac launch still hasn't finished by deadline, we cancel it on the server so
+// it doesn't finish later and bill unattached.
+const MAC_READY_TIMEOUT_MS = 12 * 60_000;
 const POLL_MS = 2_000;
+
+type InFlightRunnerPromise = Promise<CloudRunnerSummary & { created: boolean; woke: boolean }>;
+
+// Shared across `buildCloudRunnerActions` calls (the RPC server rebuilds cloud action
+// bundles per call), keyed by account scope + chat + OS so parallel tool commands never
+// race to open duplicate approval cards. Callers without `accountScope` fall back to a
+// WeakMap scoped to their `machines` handle so isolated unit tests don't collide.
+const sharedInFlightByAccount = new Map<string, InFlightRunnerPromise>();
+const fallbackInFlightByMachines = new WeakMap<object, Map<string, InFlightRunnerPromise>>();
 
 const TIER_RANK: Readonly<Record<CloudTierId, number>> = {
   small: 0,
@@ -94,6 +106,8 @@ export type CloudRunnerApproveFn = (
 }>;
 
 export type CloudRunnerActionDeps = {
+  /** Stable account identifier for process-wide deduplication across rebuilt RPC action bundles. */
+  accountScope?: (() => string | null) | null;
   machines: ReturnType<typeof createCloudMachines>;
   readMachines: () => Promise<CloudMachinesResult>;
   api: () => CloudApiClient | null;
@@ -194,9 +208,16 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
   const isOnCloud = deps.isOnCloudComputer ?? (() => Boolean(process.env.ADE_CLOUD_INSTANCE_ID?.trim()));
   const decline = deps.declineError ?? ((message: string) => new AdeExpectedError(message, "user"));
 
-  // Share concurrent `runner_ensure` calls for the same (chat, OS) so two parallel
-  // tool commands never race to open two approval cards or boot two computers.
-  const inFlightEnsure = new Map<string, Promise<CloudRunnerSummary & { created: boolean; woke: boolean }>>();
+  const inFlightMap = (): { map: Map<string, InFlightRunnerPromise>; prefix: string } => {
+    const scope = deps.accountScope?.()?.trim();
+    if (scope) return { map: sharedInFlightByAccount, prefix: `${scope}\u0000` };
+    let local = fallbackInFlightByMachines.get(deps.machines);
+    if (!local) {
+      local = new Map();
+      fallbackInFlightByMachines.set(deps.machines, local);
+    }
+    return { map: local, prefix: "" };
+  };
 
   const assertNotPlanMode = async (approval: CloudApproval, title: string): Promise<void> => {
     if (approval.by !== "agent" || approval.viaAdeMcp || !approval.chatSessionId || !deps.permissionLevel) return;
@@ -414,6 +435,27 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
           );
         }
         if (now() >= deadline) {
+          if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function") {
+            let cancelled = false;
+            try {
+              await api.cancelLaunch(recordNow.launchId);
+              cancelled = true;
+            } catch (error: unknown) {
+              logger.warn?.("cloud.runner_launch_timeout_cancel_failed", {
+                launchId: recordNow.launchId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+            const note = cancelled
+              ? "cancelled the unfinished launch so it won't bill"
+              : `couldn't cancel it automatically — check Settings › ${BRAND.CLOUD_NAME}`;
+            throw new AdeExpectedError(
+              os === "mac"
+                ? `Timed out waiting for a free ${CLOUD_MAC_NAME} runner (${note}). Try again in a moment.`
+                : `Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting (${note}). Try again in a moment.`,
+              "user",
+            );
+          }
           throw new Error(`Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting. ${WOKEN_MACHINE_STILL_STARTING}`);
         }
         await sleep(POLL_MS);
@@ -428,8 +470,15 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         recordNow.instanceId,
         Math.max(deadline, now() + wokenMachineConnectWaitMs(os === "mac")),
       );
+      const summary = summarizeRunner(ready.box, ready.all);
+      if (os === "linux" && requestedSize && summary.size && TIER_RANK[summary.size] < TIER_RANK[requestedSize]) {
+        throw new AdeExpectedError(
+          `This chat already has a ${summary.size} ${BRAND.CLOUD_NAME} runner, which is smaller than ${requestedSize}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${requestedSize} runner.`,
+          "user",
+        );
+      }
       logger.info?.("cloud.runner_launch_ready", { launchId: recordNow.launchId, instanceId: ready.box.instanceId, machineKey: ready.box.machineKey, created });
-      return { ...summarizeRunner(ready.box, ready.all), created, woke: false };
+      return { ...summary, created, woke: false };
     } finally {
       yes.release();
     }
@@ -482,7 +531,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         requestedSize = rawSize;
       }
 
-      const key = `${chatSessionId}\u0000${os}`;
+      const { map: inFlightEnsure, prefix } = inFlightMap();
+      const key = `${prefix}${chatSessionId}\u0000${os}`;
       const existingFlight = inFlightEnsure.get(key);
       if (existingFlight) {
         const result = await existingFlight;

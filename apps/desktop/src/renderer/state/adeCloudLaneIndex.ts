@@ -56,8 +56,8 @@ export type AdeCloudRunnerComputer = {
   os?: CloudComputerOs;
   macPhase?: CloudMacPhase | null;
   unsupported?: readonly CloudComputerAction[];
-  unavailable?: boolean;
-  updating?: boolean;
+  unavailable?: true;
+  updating?: true;
 };
 
 export type AdeCloudIndexState = IndexState;
@@ -200,8 +200,8 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       state: machine.state,
       ...(machine.os === "mac" ? { os: "mac" as const, macPhase: cloudMacPhaseOf(machine.mac, machine.status) } : {}),
       ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
-      ...(machine.unavailable ? { unavailable: true } : {}),
-      ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true } : {}),
+      ...(machine.unavailable ? { unavailable: true as const } : {}),
+      ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   noteCloudLaneComputers(computers, cloudComputers, runners);

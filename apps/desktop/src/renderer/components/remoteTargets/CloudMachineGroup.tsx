@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { CircleNotch, EyeSlash } from "@phosphor-icons/react";
+import { ArrowClockwise, CircleNotch, EyeSlash } from "@phosphor-icons/react";
 import {
   cloudAccountBanner,
   cloudHoursShownMilli,

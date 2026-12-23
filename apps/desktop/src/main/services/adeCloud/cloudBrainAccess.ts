@@ -9,7 +9,7 @@ import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
-import { cloudServerFor, getCloudProvider, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
+import { cloudServerFor, getCloudProvider, readCloudAccess, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
 import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
@@ -63,13 +63,22 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       machine: Pick<AdeAccountMachine, "machineKey" | "name">,
       callerChatSessionId: string | null,
     ): Promise<{ allowAutoClone: boolean }> {
-      const cloud = await client().catch((error: unknown) => {
-        credentials.logger?.warn("cloud.remote_work_check_client_failed", {
+      const access = await readCloudAccess(credentials).catch((error: unknown) => {
+        credentials.logger?.warn("cloud.remote_work_check_access_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
-        return null;
+        return { state: "unreadable" as const };
       });
-      if (!cloud) return { allowAutoClone: false };
+      // Confirmed signed-out or no DAEX Cloud access on this account: no cloud lanes to guard.
+      if (access.state === "no_access" || access.state === "signed_out") return { allowAutoClone: false };
+      if (access.state !== "ready") {
+        const label = machine.name?.trim() || machine.machineKey;
+        throw new AdeExpectedError(
+          `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
+          "user",
+        );
+      }
+      const cloud = access.provider;
       const instances = await Promise.race([
         cloud.listInstances().catch((error: unknown) => {
           credentials.logger?.warn("cloud.remote_work_check_list_failed", {

@@ -1014,12 +1014,12 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
 
     it("requires approval to start a new paid runner and blocks start when declined", async () => {
-      const declined = setupRunner({ level: "default", answer: "no" });
+      const declined = setupRunner({ level: "ask", answer: "no" });
       await expect(declined.actions.runner_ensure({ os: "linux", size: "medium", approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
       expect(declined.cards).toHaveLength(1);
       expect(declined.launchPayloads).toEqual([]);
 
-      const approved = setupRunner({ level: "default", answer: "yes" });
+      const approved = setupRunner({ level: "ask", answer: "yes" });
       const res = await approved.actions.runner_ensure({ os: "linux", approval: agent }) as { instanceId: string; machineKey: string; created: boolean };
       expect(approved.cards).toHaveLength(1);
       expect(res).toEqual(expect.objectContaining({ instanceId: "inst_runner_new", machineKey: "mk_runner_new", created: true }));
@@ -1041,7 +1041,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(planEnv.ran).toEqual([]);
 
       const delDeclined = setupRunner({
-        level: "default",
+        level: "ask",
         answer: "no",
         runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
       });
@@ -1050,7 +1050,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(delDeclined.ran).toEqual([]);
 
       const delApproved = setupRunner({
-        level: "default",
+        level: "ask",
         answer: "yes",
         runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
       });
@@ -1064,7 +1064,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       const prev = process.env.ADE_CLOUD_INSTANCE_ID;
       process.env.ADE_CLOUD_INSTANCE_ID = "inst_cloud_self";
       try {
-        const env = setupRunner({ level: "default", answer: "yes" });
+        const env = setupRunner({ level: "ask", answer: "yes" });
         await expect(env.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud/i);
         expect(env.launchPayloads).toEqual([]);
       } finally {

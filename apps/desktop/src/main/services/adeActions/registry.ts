@@ -6227,6 +6227,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     logger: runtime.logger,
   });
   const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
+    accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
     limits: agentLimits,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),

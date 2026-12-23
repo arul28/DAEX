@@ -1974,6 +1974,16 @@ async function liveRunnerLaunchAnswer(
   for (const row of liveRows) {
     const facts = runnerLaunchFactsOf(row);
     if (!facts || facts.os !== match.os) continue;
+    if (match.os === "linux" && match.sizeId) {
+      const liveTier = facts.sizeId ?? cloudSizeForTier(row.size_id)?.tier ?? "small";
+      if (runnerTierRank(liveTier) < runnerTierRank(match.sizeId)) {
+        return fail(
+          "runner_too_small",
+          `This chat already has a ${liveTier} ${BRAND.CLOUD_NAME} runner starting, which is smaller than ${match.sizeId}. Wait for it to finish, then resize or delete it before starting a larger one.`,
+          409,
+        );
+      }
+    }
     return json(recordOf(row, now), 200);
   }
   return null;

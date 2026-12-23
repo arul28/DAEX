@@ -7,6 +7,7 @@ vi.mock("@sentry/cloudflare", () => ({
 
 import type { CloudInstance } from "../src/cloud/contract";
 import { handleCloudRequest } from "../src/cloud/routes";
+import { isChatRunnerComputer } from "../src/cloud/runnerComputers";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
@@ -192,8 +193,10 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       { chat_id: CHAT, instance_id: "runner000001" },
     ]);
 
-    // Once the runner goes to sleep, local-chat messages MUST NOT count as ad proofs.
+    // Once the runner goes to sleep, local-chat messages MUST NOT count as ad proofs or share text with Gravity.
+    expect(await isChatRunnerComputer(db as never, OWNER, "runner000001", CHAT)).toBe(true);
     await db.DB.prepare("update cloud_computers set status = 'sleeping' where instance_id = 'runner000001'").run();
+    expect(await isChatRunnerComputer(db as never, OWNER, "runner000001", CHAT)).toBe(false);
     const asleepSent = await send("POST", "/cloud/sponsored/sent", {
       chatId: CHAT,
       messageId: "m-runner-asleep",
@@ -228,6 +231,17 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(activeResp.status).toBe(200);
     const active = await activeResp.json() as { launches: Array<Record<string, unknown>> };
     expect(active.launches).toEqual([]);
+
+    // While a Small runner launch is still in flight (not yet 'done'), requesting a larger tier returns 409.
+    const inFlightTooSmall = await send("POST", "/cloud/launches", {
+      launchId: "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+      kind: "runner",
+      chatSessionId: CHAT,
+      os: "linux",
+      sizeId: "large",
+    });
+    expect(inFlightTooSmall.status).toBe(409);
+    expect(creates).toHaveLength(1);
 
     // Requesting a larger tier while a Small Linux runner exists returns 409 instead of creating a second VM.
     expect((await send("PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "done" })).status).toBe(200);

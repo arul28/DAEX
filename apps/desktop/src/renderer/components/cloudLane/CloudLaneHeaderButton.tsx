@@ -203,7 +203,7 @@ function CloudComputerHeaderPill({
       ) : null}
       {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={cardHeading} initialMode={sizing} onClose={() => setSizing(null)} /> : null}
       {settling ? <CloudLaneSettleWatch /> : null}
-      <CloudLaneAwakeWatch awake={power === "awake"} online={isRunner ? computer.state === "running" : (scope.isRemote && scope.online)} />
+      <CloudLaneAwakeWatch awake={power === "awake"} online={isRunner ? false : (scope.isRemote && scope.online)} />
     </>
   );
 }

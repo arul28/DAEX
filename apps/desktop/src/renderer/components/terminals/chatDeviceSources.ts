@@ -185,7 +185,7 @@ export async function setChatDeviceSource(args: {
       ...(cloudSize ? { size: cloudSize } : {}),
       chosenAt: new Date().toISOString(),
     };
-  } else if (args.machine && "key" in args.machine) {
+  } else if (typeof args.machine === "object" && args.machine && "key" in args.machine) {
     next[args.kind] = { kind: "machine", machineKey: args.machine.key, machineName: args.machine.name, chosenAt: new Date().toISOString() };
   } else {
     delete next[args.kind];
@@ -200,7 +200,7 @@ export async function setChatDeviceSource(args: {
       kind: args.kind,
       source: isCloudSpec
         ? { kind: "cloud", ...(cloudOs ? { os: cloudOs } : {}), ...(cloudSize ? { size: cloudSize } : {}) }
-        : args.machine && "key" in args.machine
+        : typeof args.machine === "object" && args.machine && "key" in args.machine
           ? { kind: "machine", machineKey: args.machine.key, machineName: args.machine.name }
           : { kind: "here" },
     }, args.pin);

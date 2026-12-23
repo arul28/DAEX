@@ -207,6 +207,8 @@ export type CloudChatApprovals = {
 };
 
 export type CloudAgentActionDeps = {
+  /** Stable signed-in account id for sharing in-flight runner start locks across rebuilt action bundles. */
+  accountScope?: (() => string | null) | null;
   machines: ReturnType<typeof createCloudMachines>;
   limits: CloudAgentLimitsStore;
   /** ADE Cloud lane launches this brain owns (`lane_launch*`); null where it can't own them. */
@@ -1078,6 +1080,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
   // Borrowed DAEX Cloud runners scoped to the calling local chat (`cloudRunnerActions.ts`).
   const runnerActions = buildCloudRunnerActions({
+    accountScope: deps.accountScope,
     machines: deps.machines,
     readMachines,
     api: () => deps.lanes?.api() ?? null,
