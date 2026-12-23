@@ -29,7 +29,7 @@ import { parseCloudCode } from "../../../../../account-directory/src/cloud/invit
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { WEB_CLIENT_SIGN_IN_PATH, WEB_CLIENT_SIGN_IN_RETURN_PATH } from "../../../shared/webClientUrl";
 import { parseOpenTarget, parseWebPath } from "./webRoutes";
-import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
+import { readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
 import {
   WEB_CLOUD_SETTINGS_PATH,
   cloudLinkFromSearch,
@@ -66,6 +66,7 @@ import { primaryButton } from "./shellTokens";
 import { requirePin } from "../../lib/requirePin";
 import { clearWebAppNavigation } from "../adapter/appNavigation";
 import { showToast } from "../../components/app/toast/toastStore";
+import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
 import { claimWindowStripForAccount } from "../../components/app/windowStripStorage";
 import { BRAND } from "../../../shared/brand";
 import {
@@ -232,6 +233,7 @@ const APP_ROUTE_ROOTS = [
   "/shared",
   // DAEX Scouts: account data, listed with no computer of my own.
   "/bots",
+  "/upstream",
 ];
 
 function isAppRoute(pathname: string): boolean {
@@ -936,7 +938,8 @@ export function WebClientRoot({
             ? parseWebPath(`${path}${window.location.search}`)
             : readPendingTarget();
         pendingTargetRef.current = pendingTarget;
-        if (linkInUrl) stashPendingTarget(pendingTarget);
+        if (isUpstreamRoute(path)) stashPendingUpstreamPage(path);
+        else if (linkInUrl) stashPendingTarget(pendingTarget);
 
         wasCallback = path === "/account/callback";
         if (!wasCallback) {
@@ -984,7 +987,7 @@ export function WebClientRoot({
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
         // A link waits for the sign-in; the card says so.
-        const linkWaiting = (pendingTargetRef.current ?? readPendingTarget()) != null || peekCloudLink() != null;
+        const linkWaiting = (pendingTargetRef.current ?? readPendingTarget() ?? readPendingUpstreamPage()) != null || peekCloudLink() != null;
         const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
         captureWebPreConnectStep("gate_viewed", null);
         setPhase({
@@ -1058,18 +1061,20 @@ export function WebClientRoot({
         const settingsVisit = !restoredTarget && path === "/settings";
         // So are Scouts: the list and a resting cloud scout read from the account.
         const scoutsVisit = !restoredTarget && (path === "/bots" || path.startsWith("/bots/"));
+        // And DAEX Upstream: its projects and tasks come from the account. After a sign-in, its page waits in storage.
+        const upstreamPage = restoredTarget ? null : isUpstreamRoute(path) ? path : readPendingUpstreamPage();
         const machineFreeTarget = restoredTarget?.kind === "lane-share"
           || restoredTarget?.kind === "lane-share-link"
           || restoredTarget?.kind === "bot"
           || (restoredTarget?.kind === "call" && restoredTarget.targetKind === "bot")
           || restoredTarget?.kind === "settings"
-          || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit;
+          || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit || upstreamPage != null;
         initialPath = restored || machineFreeTarget
           ? restoredTarget
             ? targetToWebPath(restoredTarget)
-            : isAppRoute(path)
+            : upstreamPage ?? (isAppRoute(path)
               ? `${path}${window.location.search}${settingsVisit ? window.location.hash : ""}`
-              : WELCOME_PATH
+              : WELCOME_PATH)
           : WELCOME_PATH;
         if (restored || machineFreeTarget) clearPendingTarget();
       }

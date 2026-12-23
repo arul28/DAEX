@@ -1200,6 +1200,13 @@ export type AcpDialectBase = {
   readonly loadFailureOpensNewSession?: boolean;
 
   /**
+   * How long each try to open a session (new, resume or load) may take, for an
+   * agent that can hang there while a fresh process answers at once. Each try
+   * after the first is a new process. Absent: one try, with the usual time.
+   */
+  readonly sessionOpenTriesMs?: readonly number[];
+
+  /**
    * True when the agent keeps every session it opens, even an empty one after
    * `session/close`, so a model list read or a sign-in check must reuse one
    * saved session instead of opening its own (`acpProbeSession.ts`).

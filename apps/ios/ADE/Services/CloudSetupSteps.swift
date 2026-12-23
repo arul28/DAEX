@@ -14,8 +14,8 @@ struct CloudSetupStepStates: Equatable {
   var send: CloudSetupStepState
 }
 
-/// Pure: the setup card's four steps from a launch record, the same rules as
-/// the desktop and web card (`cloudSetupStepStates` in `CloudSetupCard.tsx`).
+/// Pure: the setup card's four steps from a launch record. The desktop and web
+/// card shows the same record row by row (`showCloudLaunchRecord` in `cloudLaunchCard.ts`).
 /// The computer's boot reports `computer`, `join`, `clone` and `sign_in`; its
 /// brain then reports the lane's own (`fetch`, `checkout`, `environment`,
 /// `agent`). `environment` is the lane's setup script, part of getting the

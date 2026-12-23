@@ -820,7 +820,7 @@ const WEB_DIRECT_ACTIONS = new Set([
 const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   outcome: new Set([
     "opened", "started", "completed", "cancelled", "failed", "blocked",
-    "deferred_hidden", "timed_out", "connect_failed",
+    "timed_out",
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
   ]),
   project_count_bucket: new Set(["0", "1", "2_5", "6_plus"]),

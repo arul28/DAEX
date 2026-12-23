@@ -112,6 +112,8 @@ export interface ContributionSkylineProps {
   unitPlural?: string;
   /** Formats a count (tokens read better as 1.2M). */
   formatCount?: (count: number) => string;
+  /** The least count that makes a full bar, for data where most days hold one. */
+  busyFloor?: number;
   /** Multiplies bar heights in 3D. */
   heightScale?: number;
   /** Morph length, ms. */
@@ -144,6 +146,7 @@ export default function ContributionSkyline({
   unit = "contribution",
   unitPlural,
   formatCount,
+  busyFloor = 0,
   heightScale = 1,
   duration = 1300,
   weekStart = 1,
@@ -159,16 +162,16 @@ export default function ContributionSkyline({
   title,
 }: ContributionSkylineProps) {
   const [box, setBox] = useState({ width: 0, height: 0 });
-  const [stageBox, setStageBox] = useState({ width: 0, height: 0 });
+  const [stageBox, setStageBox] = useState({ width: 0, height: 0, room: 0 });
   // Weeks follow the stage's width: a column narrower than ~10px stops reading as a day.
   const weeks = Math.max(8, Math.min(maxWeeks, stageBox.width > 0 ? Math.floor((stageBox.width - 8) / 11) : maxWeeks));
   const endKey = endDate == null ? null : dayMs(endDate);
   const model = useMemo(() => {
     const dates = data.map((d) => dayMs(d.date)).filter(Number.isFinite);
     const end = endKey ?? (dates.length ? Math.max(...dates, dayMs(new Date())) : dayMs(new Date()));
-    const grid = buildGrid(data, end, weeks, weekStart);
+    const grid = buildGrid(data, end, weeks, weekStart, busyFloor);
     return { ...grid, stats: computeStats(grid.cells), months: monthLabels(grid.cells, grid.weeks, locale) };
-  }, [data, endKey, weekStart, locale, weeks]);
+  }, [data, endKey, weekStart, locale, weeks, busyFloor]);
 
   const [innerView, setInnerView] = useState<View>(defaultView);
   const view = viewProp ?? innerView;
@@ -217,7 +220,8 @@ export default function ContributionSkyline({
       const r = root.getBoundingClientRect();
       setBox((b) => (Math.abs(b.width - r.width) < 1 && Math.abs(b.height - r.height) < 1 ? b : { width: r.width, height: r.height }));
       const s = stage.getBoundingClientRect();
-      setStageBox((b) => (Math.abs(b.width - s.width) < 1 && Math.abs(b.height - s.height) < 1 ? b : { width: s.width, height: s.height }));
+      // `room` is the height in the page's own pixels: a rect also counts the app's zoom.
+      setStageBox((b) => (Math.abs(b.width - s.width) < 1 && Math.abs(b.height - s.height) < 1 ? b : { width: s.width, height: s.height, room: stage.offsetHeight }));
     };
     read();
     const observer = new ResizeObserver(read);
@@ -280,6 +284,8 @@ export default function ContributionSkyline({
   const bigSize = Math.round(Math.max(22, Math.min(40, stageBox.width * 0.045, stageBox.height * 0.13)));
   // The 3D column stacks three or four of them, so they share the height.
   const sideSize = Math.round(Math.max(22, Math.min(bigSize, stageBox.height * 0.1)));
+  // Only whole ones: a stat is its number and two small lines (37px), 12px apart, inside 4px insets.
+  const cornerCount = Math.min(statCount, Math.max(1, Math.floor((stageBox.room - 8 + 12) / (sideSize + 37 + 12))));
   const span = stats.first && stats.last ? Math.round((dayMs(stats.last) - dayMs(stats.first)) / DAY_MS / 7) : 0;
   const statBlocks: StatBlock[] = [
     { label: span >= 52 ? "Last year" : `Last ${span} weeks`, short: span >= 52 ? "Last year" : `${span} weeks`, value: fmt(stats.total), unit: noun(stats.total), sub: range(stats.first, stats.last, true) },
@@ -333,8 +339,8 @@ export default function ContributionSkyline({
         {corners ? (
           <>
             <div ref={cornerRef} className="ade-skyline-corner" data-at="side" aria-hidden={!is3d} data-shown={is3d || undefined} style={{ transitionDelay: is3d ? `${Math.round(duration * 0.55)}ms` : "0ms" }}>
-              {(stageBox.height >= 300 ? [0, 1, 2, 3] : [0, 1, 2]).map((index) => (
-                <CornerStat key={statBlocks[index]!.label} block={statBlocks[index]!} size={sideSize} />
+              {statBlocks.slice(0, cornerCount).map((block) => (
+                <CornerStat key={block.label} block={block} size={sideSize} />
               ))}
             </div>
           </>

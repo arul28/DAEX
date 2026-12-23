@@ -83,7 +83,7 @@ struct LinearIssueDetailScreen: View {
             .foregroundStyle(ADEColor.accentText)
         }
       }
-      Text(issue.title)
+      issueTitleText(issue.title)
         .font(.title2.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -227,7 +227,7 @@ struct LinearIssueDetailScreen: View {
                 Text(related.identifier)
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(ADEColor.textMuted)
-                Text(related.title)
+                issueTitleText(related.title)
                   .font(.footnote)
                   .foregroundStyle(ADEColor.textPrimary)
                   .lineLimit(2)

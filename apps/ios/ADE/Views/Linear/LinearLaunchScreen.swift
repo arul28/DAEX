@@ -175,7 +175,7 @@ struct LinearLaunchScreen: View {
   private var issueSummary: some View {
     HStack(spacing: 10) {
       LinearStateIcon(stateType: issue.stateType, size: 16)
-      Text(issue.title)
+      issueTitleText(issue.title)
         .font(.subheadline.weight(.medium))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(2)

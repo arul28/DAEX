@@ -6,6 +6,7 @@ import { openLinkFromUi } from "../../lib/openExternal";
 import { LinearMark, LINEAR_BRAND } from "../lanes/linearBrand";
 import { LinearIssueBrowser, linearBrowserIssueToLaneIssue } from "./LinearIssueBrowser";
 import { LinearPaneModal } from "./LinearPaneModal";
+import { IssueTitleText } from "../issues/IssueTitleText";
 import { fgTint } from "../lanes/laneDesignTokens";
 
 export function LinearIssueSelectModal({
@@ -125,7 +126,7 @@ function LinearIssueDetails({
             </span>
           ) : null}
         </div>
-        <h2 className="mt-3 text-[18px] font-semibold text-fg">{issue.title}</h2>
+        <h2 className="mt-3 text-[18px] font-semibold text-fg"><IssueTitleText>{issue.title}</IssueTitleText></h2>
         {issue.description?.trim() ? (
           <pre className="mt-4 whitespace-pre-wrap font-sans text-[13px] leading-6 text-fg/80">{issue.description}</pre>
         ) : (

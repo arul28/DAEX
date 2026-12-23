@@ -247,6 +247,9 @@ const BrowserPage = React.lazy(() =>
 const MusicPage = React.lazy(() =>
   import("../music/MusicPage").then((m) => ({ default: m.MusicPage }))
 );
+const UpstreamPage = React.lazy(() =>
+  import("../upstream/UpstreamPage").then((m) => ({ default: m.UpstreamPage }))
+);
 const AccountPage = React.lazy(() =>
   import("../account/AccountPage").then((m) => ({ default: m.AccountPage }))
 );
@@ -274,6 +277,7 @@ import {
   createProjectAppStore,
   hasKnownProjectInfo,
   hydrateProjectAppStore,
+  projectSurfacePreferences,
   releaseProjectAppStore,
   retainProjectAppStoreState,
   selectActiveProjectRoot,
@@ -304,6 +308,9 @@ import {
 } from "../../lib/openExternal";
 import { isBrowserTabRoute } from "../browser/browserTab";
 import { isMusicTabRoute } from "../music/musicTab";
+import { isUpstreamRoute, upstreamChatOfRoute, upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
+import { openTargetBesideUpstreamChat } from "../upstream/upstreamChatLinks";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
 import {
   githubRepoSlugsEqual,
   parseGithubRemoteUrl,
@@ -1184,33 +1191,7 @@ function ProjectTabHost() {
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots ?? EMPTY_PROJECT_TAB_ROOTS);
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot ?? EMPTY_PROJECT_INFO_BY_ROOT);
-  const rootPrefs = useAppStore(useShallow((s) => ({
-    theme: s.theme,
-    themeId: s.themeId,
-    customThemes: s.customThemes,
-    themeFollowsSystem: s.themeFollowsSystem,
-    interfacePreferences: s.interfacePreferences,
-    systemColorScheme: s.systemColorScheme,
-    terminalPreferences: s.terminalPreferences,
-    codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
-    agentTurnCompletionSound: s.agentTurnCompletionSound,
-    agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
-    agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
-    chatFontSizePx: s.chatFontSizePx,
-    chatUserMinimapEnabled: s.chatUserMinimapEnabled,
-    chatTranscriptDensity: s.chatTranscriptDensity,
-    chatChromeTint: s.chatChromeTint,
-    chatUserBubbleFill: s.chatUserBubbleFill,
-    chatShellGeometry: s.chatShellGeometry,
-    smartTooltipsEnabled: s.smartTooltipsEnabled,
-    promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
-    launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
-    draftsButtonEnabled: s.draftsButtonEnabled,
-    voiceInputEnabled: s.voiceInputEnabled,
-    codexVoice: s.codexVoice,
-    appleDevice: s.appleDevice,
-    androidDevice: s.androidDevice,
-  })));
+  const rootPrefs = useAppStore(useShallow(projectSurfacePreferences));
   const storesRef = React.useRef(new Map<string, AppStoreApi>());
   const bindingsRef = React.useRef(new Map<string, OpenProjectBinding>());
   const filesCacheKeysRef = React.useRef(new Map<string, string>());
@@ -1222,7 +1203,9 @@ function ProjectTabHost() {
   const isMusicRoute = !webMode && isMusicTabRoute(location.pathname);
   // Lanes other accounts share with me: an account page, not a project's.
   const isSharedLanesRoute = location.pathname === "/shared";
-  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isSharedLanesRoute;
+  // DAEX Upstream: other people's open source projects, not the open one.
+  const isUpstream = isUpstreamRoute(location.pathname);
+  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstream || isSharedLanesRoute;
   const isAccountRoute = location.pathname === "/account" || location.pathname.startsWith("/account/");
   // Settings with no project open: the welcome screen's own Settings entry
   // sends you here, and the machine-scoped sections of the page are the only
@@ -1634,6 +1617,13 @@ function ProjectTabHost() {
           </React.Suspense>
         </PageErrorBoundary>
       ) : null}
+      {isUpstream ? (
+        <PageErrorBoundary>
+          <React.Suspense fallback={LazyFallback}>
+            <UpstreamPage />
+          </React.Suspense>
+        </PageErrorBoundary>
+      ) : null}
       {isSharedLanesRoute ? (
         <PageErrorBoundary>
           <React.Suspense fallback={LazyFallback}>
@@ -1703,6 +1693,8 @@ function AppNavigationBridge() {
   const [proof, setProof] = React.useState<{ id: string; pin: OpenProjectBinding } | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
+  const upstreamChatRef = React.useRef(upstreamChatOfRoute(location.pathname));
+  upstreamChatRef.current = upstreamChatOfRoute(location.pathname);
   const thisMachineKey = useThisMachineKey(true);
   const thisMachineKeyRef = React.useRef<string | null>(thisMachineKey);
   thisMachineKeyRef.current = thisMachineKey;
@@ -2037,7 +2029,14 @@ function AppNavigationBridge() {
       return null;
     };
 
+    if (upstreamChatRef.current && openTargetBesideUpstreamChat(upstreamChatRef.current, target)) return true;
     if (target.kind === "chat" || target.kind === "work") {
+      // A chat of a donated task opens in the Upstream tab, never in a project tab.
+      const upstreamRoute = upstreamChatRouteOf(cloudAccountNow()?.upstream, target);
+      if (upstreamRoute) {
+        navigate(upstreamRoute);
+        return true;
+      }
       if (target.sessionId && target.savedCopy && !options.forceLocal) {
         return await openFromSavedCopy(target.sessionId, target.laneId, {
           event: target.event,

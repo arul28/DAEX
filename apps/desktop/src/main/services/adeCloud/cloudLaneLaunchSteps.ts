@@ -1,5 +1,5 @@
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
-import type { ChatLaunchCloudRefusal } from "../../../shared/types";
+import type { ChatLaunchCloudRefusal, ChatLaunchCloudState } from "../../../shared/types";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { requireNormalizedUuid } from "../../../shared/uuid";
@@ -106,27 +106,14 @@ export type CloudLaneLaunchStartInput = {
   localCopies?: Record<string, string>;
 };
 
-export const MAX_QUEUED_MESSAGES = 10;
 export const CANCEL_PIPELINE_WAIT_MS = 15_000;
 export const DEFAULT_RESUME_DELAY_MS = 15_000;
-export const DEFAULT_FINISHED_RETENTION_MS = 10 * 60_000;
-/** A start the server can't answer yet (a create in flight, no answer, a busy server) is sent again this often, this long. */
-export const CREATE_IN_PROGRESS_POLL_MS = 5_000;
-export const CREATE_IN_PROGRESS_WAIT_MS = 6 * 60_000;
-/** The server's launch record is read this often while the computer sets itself up; slower once nothing changed for a minute. */
-export const SERVER_LAUNCH_POLL_MS = 3_000;
-export const SERVER_LAUNCH_SLOW_POLL_MS = 10_000;
-/** Past its clone, how long the computer's project and launch may take to show there before the launch fails. */
-export const SERVER_LAUNCH_BIND_WAIT_MS = 10 * 60_000;
 /** A cancel that found no computer yet keeps looking this long in case ADE Cloud still makes it. */
 export const CANCELLED_CREATE_FOLLOW_MS = 10 * 60_000;
 export const CANCELLED_CREATE_FOLLOW_POLL_MS = 15_000;
 export const CONNECT_RETRY_MS = 3_000;
 /** After the hand-off, how often a dropped event stream is followed again, and how many times. */
 export const RESUBSCRIBE_MS = 15_000;
-/** While a launch's brain can't be read, how often ADE Cloud is asked whether its computer is still there. */
-export const COMPUTER_GONE_CHECK_MS = 60_000;
-export const COMPUTER_DELETED_SENTENCE = `This lane's ${BRAND.CLOUD_NAME} computer was deleted before the lane finished starting. Send the prompt again to start it on a new computer.`;
 export const RESUBSCRIBE_ATTEMPTS = 20;
 
 export const CANT_MAKE_COMPUTER = `${BRAND.CLOUD_NAME} can't make a computer right now. Try again soon.`;
@@ -136,13 +123,6 @@ export const CANT_CARRY_FILES = `Files from this computer can't go to a new ${BR
 /** A cancelled launch's computer that is still there, named so a person can find and delete it. */
 export const cantDeleteComputer = (name: string): string =>
   `${BRAND.NAME} couldn't delete the computer "${name}" it made. It tries again for a few minutes and when ${BRAND.NAME} next opens, or delete it in Settings › ${BRAND.CLOUD_NAME}.`;
-/**
- * After a cancel's delete failed, while this app stays open: tries again after
- * each of these waits (about 10 minutes in all), then at the next open or on
- * the person's "Delete it now".
- */
-export const LEFT_COMPUTER_RETRY_MS = [30_000, 60_000, 2 * 60_000, 3 * 60_000, 4 * 60_000] as const;
-
 export class LaunchCancelled extends Error {
   constructor() { super("Launch cancelled."); }
 }
@@ -168,16 +148,18 @@ export class LaunchStepError extends Error {
    * row of its own on the card, so no row is marked failed (the first row not
    * done would be the brain's "Fetch base branch", which never ran).
    */
-  constructor(message: string, readonly refusal: ChatLaunchCloudRefusal | null = null, readonly onSignIn = false) {
+  constructor(
+    message: string,
+    readonly refusal: ChatLaunchCloudRefusal | null = null,
+    readonly onSignIn = false,
+    /** The GitHub page that fixes a refused start (`ChatLaunchCloudState.fix`). */
+    readonly fix: ChatLaunchCloudState["fix"] = null,
+  ) {
     super(message);
   }
 }
 
 export const requireLaunchId = (value: unknown): string => requireNormalizedUuid(value, "launchId must be a UUID.");
-
-export function isFinished(stage: Pick<ChatLaunchStage, "status"> | null | undefined): boolean {
-  return stage?.status === "done" || stage?.status === "skipped" || stage?.status === "warning";
-}
 
 export function clip(text: string, max = 240): string {
   const line = text.replace(/\s+/g, " ").trim();

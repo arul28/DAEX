@@ -58,6 +58,7 @@ import { CTO_MCP_SERVER_NAME } from "../../../../shared/callerMcpServers";
 import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
+  AcpRequestTimeoutError,
   AcpRpcError,
   type AcpConnection,
 } from "./acpConnection";
@@ -501,10 +502,28 @@ class AcpRejoinCrashedError extends Error {
  * the new session opens on a fresh one, once: a failure there is the open's
  * failure, and the dead id is never tried again. Every other dialect keeps
  * the stored id and fails the open with the agent's error.
+ *
+ * An agent that hangs here (`sessionOpenTriesMs`) is ended, and a fresh
+ * process gets the same open, stored id and all.
  */
 export async function openAcpSession(args: OpenAcpSessionArgs): Promise<AcpSession> {
+  const { dialect, logger } = args;
+  const tries = dialect.sessionOpenTriesMs;
+  for (let index = 0; ; index += 1) {
+    try {
+      return await openAcpSessionOrNew(args, tries?.[index]);
+    } catch (error) {
+      if (!tries || !(error instanceof AcpRequestTimeoutError)) throw error;
+      const last = index >= tries.length - 1;
+      logger?.warn("agent_chat.acp_session_open_hung", { provider: dialect.providerId, try: index + 1, last, error: error.message });
+      if (last) throw new Error(`${dialect.displayName} did not respond in time. Its service may have trouble: try again in a minute.`, { cause: error });
+    }
+  }
+}
+
+async function openAcpSessionOrNew(args: OpenAcpSessionArgs, answerMs: number | undefined): Promise<AcpSession> {
   try {
-    return await openAcpSessionOnce(args, null);
+    return await openAcpSessionOnce(args, null, answerMs);
   } catch (error) {
     if (!(error instanceof AcpRejoinCrashedError)) throw error;
     args.logger?.warn("agent_chat.acp_rejoin_crashed_opening_new", {
@@ -516,11 +535,12 @@ export async function openAcpSession(args: OpenAcpSessionArgs): Promise<AcpSessi
     return openAcpSessionOnce(
       { ...args, existingSessionId: null },
       `agent exited during session/${error.mode}; opened a new session on a fresh process`,
+      answerMs,
     );
   }
 }
 
-async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string | null): Promise<AcpSession> {
+async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string | null, answerMs: number | undefined): Promise<AcpSession> {
   const { dialect, callbacks } = args;
   const pool = args.pool ?? acpSessionPool;
 
@@ -920,7 +940,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       cwd: args.cwd,
       mcpServers: effectiveMcpServers,
       ...skillParams,
-    }));
+    }), { timeoutMs: answerMs });
     sessionId = response.sessionId;
     entryResponseMeta = metaRecord(response._meta);
     entrySessionModels = response.models ?? null;
@@ -957,6 +977,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         const response = await connection.request<AcpNewSessionResponse>(
           call.method,
           withEntryMeta({ ...call.params, ...skillParams }),
+          { timeoutMs: answerMs },
         );
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
@@ -1041,7 +1062,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     releaseSessionIdHold();
     for (const unsubscribe of unsubscribers) unsubscribe();
     permissionBridge.rejectAll("the session could not be opened");
-    leased.release();
+    leased.release({ keepWarm: !(error instanceof AcpRequestTimeoutError) });
     throw error;
   }
   rejoiningSessionId = "";

@@ -1,4 +1,4 @@
-import React, { startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { GearSix } from "@phosphor-icons/react";
 import { cn } from "../../ui/cn";
@@ -30,9 +30,11 @@ import {
   visibleProjectSidebarTabs,
 } from "./projectSidebarTabs";
 import { cssZoomOf } from "../../../lib/webZoom";
+import { useUpstreamReaches } from "../../../state/cloudAccountStore";
 import { BotsCluster } from "../../bots/BotsCluster";
 import { BotsTabBadge } from "../../bots/BotsTabBadge";
 import { BRAND } from "../../../../shared/brand";
+import { UPSTREAM_ROUTE } from "../../../../shared/upstreamRoutes";
 import { useGithubProjectRemote } from "../../../lib/useGithubProjectRemote";
 
 export { projectSidebarTabForPath };
@@ -111,7 +113,12 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   // page, so the page keeps its width either way.
   const hidden = drawer ? !drawerOpen : hiddenByPreference && !settingsActive && !sidebarOverlayActive;
   const settingsVisible = !isWebClientMode() || WEB_CLIENT_TAB_PATHS.has("/settings");
-  const [footerRef, compactFooter] = useCompactFooter(settingsVisible ? "settings" : "");
+  const upstreamReaches = useUpstreamReaches(!hidden);
+  const footerTabs = useMemo(
+    () => visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).filter((tab) => tab.to !== UPSTREAM_ROUTE || upstreamReaches),
+    [upstreamReaches],
+  );
+  const [footerRef, compactFooter] = useCompactFooter(`${settingsVisible ? "settings" : ""} ${footerTabs.length}`);
   const routeKey = projectRouteKey(bindingKey, projectRoot);
   // The star pill is a desktop-only nudge, shown under the Work session list.
   // Only while the sidebar shows: a nudge mounted in a hidden sidebar would spend the unasked budget unseen.
@@ -300,7 +307,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
       <SponsoredSidebarCard visible={active && !hidden && !drawer && !sidebarOverlayActive} />
 
       <div ref={footerRef} className="ade-project-sidebar-footer shrink-0" data-ph-unmask="" data-compact={compactFooter ? "true" : undefined}>
-        {visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).map((item) => {
+        {footerTabs.map((item) => {
           const active = activeTab === item.to;
           // History gives up its label first on a narrow sidebar.
           const iconOnly = compactFooter && item.to !== "/bots";

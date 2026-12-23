@@ -170,7 +170,8 @@ export function createProjectCopyService(deps: {
     const hosted = ref?.kind === "daex" && (row || (owner && isDaexCloneUrl(explicit)));
     if (!ref || !(ref.kind === "github" || hosted)) throw new Error("Choose a project on your account or a GitHub repository.");
     const aliases = new Set([ref.repoKey, ...(row?.aliases ?? [])]);
-    const key = JSON.stringify([home, owner, row?.id ?? ref.repoKey]);
+    // Not the row's id: on a new cloud computer the account's list comes in between the plan and the copy.
+    const key = JSON.stringify([home, owner, ref.repoKey]);
     const ssh = explicit?.trim();
     if (ssh && /^(?:git@|ssh:\/\/)/i.test(ssh)
       && !/^(?:git@[a-z0-9_.-]+:|ssh:\/\/(?:git@)?[a-z0-9_.-]+(?::\d+)?\/)[a-z0-9_.-]+\/[a-z0-9_.-]+\/?$/i.test(ssh)) {

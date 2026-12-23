@@ -5,11 +5,23 @@ import {
   chatLaunchAlreadyStartedMessage,
   chatLaunchKindOf,
   createChatLaunchSnapshot,
-  isChatLaunchCloudStageId,
   isChatLaunchTerminal,
   toQueuedMessage,
 } from "../../../shared/chatLaunch";
-import type { CloudAgentMaker } from "../../../shared/adeCloud";
+import { normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
+import {
+  adoptBrainLaunchSnapshot,
+  COMPUTER_DELETED_SENTENCE,
+  COMPUTER_GONE_CHECK_MS,
+  DEFAULT_FINISHED_RETENTION_MS,
+  failingChatLaunchStage,
+  LEFT_COMPUTER_RETRY_MS,
+  markCloudLaunchCancelled,
+  MAX_QUEUED_MESSAGES,
+  newCloudLaunchState,
+  setChatLaunchStage,
+  withKeptComputerSentence,
+} from "../../../shared/cloudLaunchCard";
 import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal, daexCloudClone } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { deriveDeterministicLaneNameFromPrompt, deriveDeterministicLaneTitleFromPrompt } from "../../../shared/laneNameFallback";
@@ -32,10 +44,10 @@ import type {
 } from "../../../shared/types";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { getErrorMessage } from "../shared/utils";
-import { CloudCreateCancelled, normalizeCloudMachineName } from "./cloudMachineCreator";
+import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { lookUpCloudInstance } from "./cloudPendingCreates";
 import { createCloudLaneComputerStages } from "./cloudLaneComputerStages";
-import { CLOUD_AUTO_SIZE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_DELETE_OWED, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_AUTO_SIZE, CLOUD_LAUNCH_DELETE_OWED, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
 import { launchFileName } from "./cloudLaunchFileCopies";
 import { createCloudLaneLaunchRecordStore, type CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
@@ -43,23 +55,17 @@ import {
   CANCELLED_CREATE_FOLLOW_MS,
   CANCELLED_CREATE_FOLLOW_POLL_MS,
   CANT_CARRY_FILES,
-  COMPUTER_DELETED_SENTENCE,
-  COMPUTER_GONE_CHECK_MS,
   cantDeleteComputer,
-  LEFT_COMPUTER_RETRY_MS,
-  DEFAULT_FINISHED_RETENTION_MS,
   DEFAULT_RESUME_DELAY_MS,
   LaunchCancelled,
   LaunchCancelledOnServer,
   LaunchStepError,
-  MAX_QUEUED_MESSAGES,
   RESUBSCRIBE_ATTEMPTS,
   RESUBSCRIBE_MS,
   clip,
   cloudLaneLaunchFailureSentence,
   githubClone,
   hasLocalAttachments,
-  isFinished,
   requireLaunchId,
   type CloudLaneLaunchDeps,
   type CloudLaneLaunchStartInput,
@@ -119,12 +125,6 @@ function requireChatModel(launch: { chat?: ChatLaunchChatArgs }): void {
   const create = launch.chat?.create;
   if (!create || create.modelId?.trim() || create.model?.trim()) return;
   throw new AdeExpectedError(launchModelRequiredMessage(create.provider ?? null, "model"), "user");
-}
-
-/** A cancel's end note (what the wait cost) with the kept sentence after it, once. */
-function withKeptSentence(endNote: string | null | undefined): string {
-  const note = endNote?.trim();
-  return note && !note.includes(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT) ? `${note} ${CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT}` : note || CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
 }
 
 export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
@@ -212,27 +212,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     status: ChatLaunchStageStatus,
     patch: Partial<Omit<ChatLaunchStage, "id" | "status">> = {},
   ): void => {
-    const stage = stageOf(record, id);
-    if (!stage) return;
-    const at = nowIso();
-    if (status === "running") {
-      // A step resumed after ADE restarted keeps the start it had (`resume`
-      // left it on the pending row); a new or retried step starts now.
-      stage.startedAt = stage.status === "pending" && stage.startedAt ? stage.startedAt : at;
-      stage.endedAt = null;
-      stage.error = null;
-      stage.percent = null;
-    } else if (status === "pending") {
-      stage.startedAt = null;
-      stage.endedAt = null;
-      stage.error = null;
-      stage.percent = null;
-    } else {
-      stage.startedAt ??= at;
-      stage.endedAt = at;
-    }
-    stage.status = status;
-    Object.assign(stage, patch);
+    setChatLaunchStage(record.snapshot, id, status, nowIso(), patch);
   };
 
   const stageDurationMs = (record: CloudLaneLaunchRecord, id: ChatLaunchStageId): number | null => {
@@ -241,9 +221,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     return Math.max(0, Date.parse(stage.endedAt) - Date.parse(stage.startedAt));
   };
 
-  const finishStage = (record: CloudLaneLaunchRecord, id: ChatLaunchCloudStageId, detail: string | null): void => {
-    setStage(record, id, "done", { detail });
-    publish(record);
+  const noteFinished = (record: CloudLaneLaunchRecord, id: ChatLaunchCloudStageId): void => {
     logger.info("cloud_lane_launch.stage_done", {
       launchId: record.snapshot.launchId,
       stage: id,
@@ -287,31 +265,15 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     brainSequences.set(record.snapshot.launchId, brain.sequence);
     const local = record.snapshot;
     const pending = local.queuedMessages.filter((message) => record.pendingMessageIds.includes(message.id));
-    const next = clone(brain);
-    // An older ADE on the computer drops `priorStages`. Keep this launch's own
-    // rows first, so the card never loses the steps that already ran here.
-    if (!next.stages.some((stage) => isChatLaunchCloudStageId(stage.id))) {
-      next.stages = [...clone(local.stages.filter((stage) => isChatLaunchCloudStageId(stage.id))), ...next.stages];
-    }
-    // An older ADE on the computer drops the opening message's issues: keep this launch's.
-    const contextAttachments = next.prompt.contextAttachments ?? local.prompt.contextAttachments;
-    record.snapshot = {
-      ...next,
-      prompt: { ...next.prompt, ...(contextAttachments?.length ? { contextAttachments } : {}) },
-      // An older ADE on the computer has no picked settings to show: keep this launch's.
-      chatSettings: next.chatSettings ?? local.chatSettings ?? null,
-      sequence: Math.max(local.sequence, record.sequenceBase + brain.sequence),
-      queuedMessages: [...clone(brain.queuedMessages), ...pending],
-      cloud: { ...local.cloud, handedOff: true },
-    };
+    record.snapshot = adoptBrainLaunchSnapshot(local, brain, { sequenceBase: record.sequenceBase, stillHere: pending });
     // The computer's brain renames its computer with the lane (cloudLaneNameSync.ts):
     // this launch's sentences name it the same, never the placeholder it started on.
-    const laneName = next.laneName?.trim();
+    const laneName = brain.laneName?.trim();
     if (laneName) record.computerName = normalizeCloudMachineName(laneName);
     // The brain's rows are the ones it was handed: the computer's row says the size this app knows now.
     showComputerSize(record);
     // Setup moved the computer up (the brain's sentence for it): the size comes from the server, once.
-    const environment = next.stages.find((stage) => stage.id === "environment");
+    const environment = brain.stages.find((stage) => stage.id === "environment");
     if (environment?.detail === cloudAutoSizeSentence("setup_memory") && record.snapshot.cloud.sizeId !== CLOUD_AUTO_SIZE.to) {
       void refreshServerSize(record).then((changed) => {
         if (!changed || records.get(record.snapshot.launchId) !== record) return;
@@ -369,7 +331,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
 
   const { providerClient, runServerLaunch, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords } = createCloudLaneComputerStages(
     deps,
-    { stageOf, setStage, finishStage, publish, persist: (record) => store.persist(record), assertActive },
+    { stageOf, setStage, noteFinished, nowIso, publish, persist: (record) => store.persist(record), assertActive },
     { logger, sleep },
   );
 
@@ -651,6 +613,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     // A refusal the card answers itself (the computer limit card); a retry clears it.
     if (error instanceof LaunchStepError && error.refusal) record.snapshot.cloud.refusal = error.refusal;
     else delete record.snapshot.cloud.refusal;
+    if (error instanceof LaunchStepError && error.fix) record.snapshot.cloud.fix = error.fix;
+    else delete record.snapshot.cloud.fix;
     publish(record);
     logger.warn("cloud_lane_launch.failed", {
       launchId: record.snapshot.launchId,
@@ -684,22 +648,13 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     logger.info("cloud_lane_launch.moved_to_server", { launchId });
   };
 
-  /**
-   * The row a failure lands on: the first step not done (the cloud steps come
-   * first; the brain's rows the server reported may be done already), else
-   * the brain's first step.
-   */
-  const failingStage = (record: CloudLaneLaunchRecord): ChatLaunchStageId =>
-    record.snapshot.stages.find((stage) => !isFinished(stage))?.id
-    ?? record.snapshot.stages.find((stage) => !isChatLaunchCloudStageId(stage.id))?.id
-    ?? "agent";
-
   const runPipelineOnce = async (record: CloudLaneLaunchRecord): Promise<void> => {
     const signal = runtimeFor(record.snapshot.launchId).abort.signal;
     try {
       record.snapshot.phase = "running";
       record.snapshot.error = null;
       delete record.snapshot.cloud.refusal;
+      delete record.snapshot.cloud.fix;
       // A new try has no end note yet; one from an earlier cancel doesn't speak for this one.
       delete record.snapshot.cloud.endNote;
       if (record.via !== "server") await startOverOnServer(record);
@@ -713,7 +668,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
         // Cancelled from the web, the phone, the CLI or another desktop: a cancel here too, not a failure to retry.
         // A computer that cancel kept (someone used it) stays, and the cancel's toast says so.
         const kept = error.keptComputerId != null;
-        record.snapshot.cloud.endNote = kept ? withKeptSentence(error.endNote) : error.endNote;
+        record.snapshot.cloud.endNote = kept ? withKeptComputerSentence(error.endNote) : error.endNote;
         markCancelled(record);
         stopFollowing(record.snapshot.launchId);
         publish(record);
@@ -721,7 +676,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
         await cleanUp(record, { serverCancelled: true, computerKept: kept });
         return;
       }
-      fail(record, error instanceof LaunchStepError && error.onSignIn ? null : failingStage(record), error);
+      fail(record, error instanceof LaunchStepError && error.onSignIn ? null : failingChatLaunchStage(record.snapshot), error);
     }
   };
 
@@ -742,17 +697,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   /** Cancel's cleanup; a create still in flight is followed until its computer shows up and is deleted. */
   /** Cancelled here: rows not done are skipped, and messages queued for the chat go with it. */
   const markCancelled = (record: CloudLaneLaunchRecord): void => {
-    record.snapshot.phase = "cancelled";
-    record.snapshot.error = null;
-    record.snapshot.queuedMessages = [];
+    markCloudLaunchCancelled(record.snapshot, nowIso());
     record.pendingMessageIds = [];
-    for (const stage of record.snapshot.stages) {
-      if (stage.status === "running" || stage.status === "pending") {
-        stage.status = "skipped";
-        stage.endedAt = nowIso();
-      }
-    }
-    record.snapshot.endedAt = nowIso();
   };
 
   /** Launches whose computer a cancel couldn't delete yet: the tries this app made while open (`LEFT_COMPUTER_RETRY_MS`). */
@@ -791,7 +737,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const keep = () => {
       logger.info("cloud_lane_launch.cancelled_computer_kept", { launchId, instanceId: record.snapshot.cloud.instanceId });
       // Said where the cancel's end note shows (the cancel's toast), after what the wait cost.
-      record.snapshot.cloud.endNote = withKeptSentence(record.snapshot.cloud.endNote);
+      record.snapshot.cloud.endNote = withKeptComputerSentence(record.snapshot.cloud.endNote);
       record.snapshot.error = null;
       computerNotLeft(record);
       record.cleanupDone = true;
@@ -981,14 +927,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       snapshot: {
         ...snapshot,
         cloud: {
-          sizeId: cloud.sizeId,
-          ...(cloud.sizeChoice ? { sizeChoice: cloud.sizeChoice } : {}),
-          ...(cloud.os === "mac" ? { os: "mac" as const } : {}),
-          projectOrigin: project.identity,
-          instanceId: null,
-          machineKey: null,
-          binding: null,
-          handedOff: false,
+          ...newCloudLaunchState(cloud, project.identity),
           ...(gitWarning ? { warning: gitWarning } : {}),
         },
       },

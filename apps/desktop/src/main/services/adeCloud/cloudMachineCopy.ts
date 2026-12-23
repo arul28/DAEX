@@ -33,14 +33,13 @@ import {
   type CloudMachineKind,
   type CloudShapeId,
 } from "../../../shared/adeCloud";
-import { cloudMadeByMetadata, type CloudAgentMaker } from "../../../shared/adeCloud";
+import { cloudMadeByMetadata, normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
 import { CLOUD_LANE_METADATA_KEYS } from "../../../shared/cloudLaneLaunch";
 import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger } from "./cloudProvider";
 import {
   CloudCreateCancelled,
   createCloudMachine,
-  normalizeCloudMachineName,
   type CloudMachineCreatorDeps,
 } from "./cloudMachineCreator";
 import { CLOUD_FORMER_MACHINE_KEYS_METADATA, CLOUD_MACHINE_KEY_METADATA, formerMachineKeysAfterMove } from "./cloudMachines";

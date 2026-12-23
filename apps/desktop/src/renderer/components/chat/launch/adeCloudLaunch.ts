@@ -2,6 +2,7 @@ import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, CloudSta
 import type { CloudAccountState } from "../../../../shared/adeCloud";
 import { createChatLaunchSnapshot } from "../../../../shared/chatLaunch";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock } from "../../../../shared/cloudLaneLaunch";
+import { newCloudLaunchState } from "../../../../shared/cloudLaunchCard";
 import { normalizeGitRemoteIdentity } from "../../../../shared/crossMachineHandoff";
 import {
   getChatLaunchOriginClientId,
@@ -45,15 +46,7 @@ export function adeCloudOptimisticSnapshot(
       includeCloud: true,
       nowIso: new Date().toISOString(),
     }),
-    cloud: {
-      sizeId,
-      ...(args.cloud?.os === "mac" ? { os: "mac" as const } : {}),
-      projectOrigin,
-      instanceId: null,
-      machineKey: null,
-      binding: null,
-      handedOff: false,
-    },
+    cloud: newCloudLaunchState({ sizeId, os: args.cloud?.os }, projectOrigin),
   };
 }
 

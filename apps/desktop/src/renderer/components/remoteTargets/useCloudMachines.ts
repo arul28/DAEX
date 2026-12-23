@@ -298,7 +298,7 @@ export function refreshCloudMachinesIfStale(): void {
  * and its main checkout stays out of the lane lists. Without this, a launch
  * made while no Connections surface was open left the index at its last read
  * (the second of two parallel lanes showed as a plain machine). ADE Web's
- * launches do the same in `accountCloudLaunches`.
+ * launches do the same in `cloudChatLaunches`.
  */
 const cloudLaunchReadsDone = new Set<string>();
 if (typeof window !== "undefined") {
