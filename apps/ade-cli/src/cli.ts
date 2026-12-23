@@ -969,7 +969,7 @@ import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/p
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
-import { CLOUD_LAUNCH_HOLD, isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
@@ -36965,6 +36965,7 @@ async function runServe(
    * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
    * typing, counted only within the keep-awake's guard.
    */
+  const SYNC_READ_COMMAND = /^(?:list|get|read|preview|refresh|status|search|query|index|suggest|check|inspect|poll|watch|subscribe|unsubscribe)/;
   const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
     if (use === "terminal_input") {
       noteRemoteInteraction();
@@ -36981,6 +36982,9 @@ async function runServe(
     } else if (kind === "typing") {
       noteRemoteInteraction();
       if (cloudKeepAwake) cloudKeepAwake.noteTyping();
+    } else if (!SYNC_READ_COMMAND.test(use.action.slice(dot + 1))) {
+      // Not known as work that keeps a computer awake (a new lane, a quick command), and not a read either.
+      cloudKeepAwake?.noteMaybeUsed();
     }
   };
   // Work the busy list can't see (a first clone, a push). Held while it runs
@@ -36999,6 +37003,9 @@ async function runServe(
       ): Promise<T> => {
         const release = cloudKeepAwakeModule.holdCloudBusy(layout.adeDir, reason, ttlMs);
         cloudWorkRunning.set(reason, (cloudWorkRunning.get(reason) ?? 0) + 1);
+        // A new computer's own launch is no use of it. Any other hold is, from its start.
+        const launchWork = cloudKeepAwakeModule.CLOUD_LAUNCH_HOLDS.has(reason);
+        if (!launchWork && options?.noteUse !== false) cloudKeepAwake.noteMaybeUsed();
         cloudKeepAwake.refreshState();
         let ranOk = false;
         let outcome: T;
@@ -37014,8 +37021,6 @@ async function runServe(
             release();
           }
           cloudKeepAwake.refreshState();
-          // A new computer's own launch is no use of it. Its checks see the launch's hold the whole time.
-          const launchWork = reason === CLOUD_LAUNCH_HOLD || cloudWorkRunning.has(CLOUD_LAUNCH_HOLD);
           const shouldNoteUse = options?.noteUse === undefined
             ? !launchWork
             : typeof options.noteUse === "function"
@@ -37072,6 +37077,8 @@ async function runServe(
     // A first clone can take many minutes; the machine stays awake for it.
     return {
       ...service,
+      createLocalProject: (input: Parameters<typeof service.createLocalProject>[0]) =>
+        holdCloudWork("project_create", 5 * 60_000, () => service.createLocalProject(input)),
       cloneRepository: (input: Parameters<typeof service.cloneRepository>[0]) =>
         holdCloudWork("first_clone", 30 * 60_000, () => cloneWithHydration(input)),
     };
@@ -39349,6 +39356,7 @@ async function runServe(
       chatLaunchService: async (projectId) => (await scopeRegistry.get(projectId)).runtime.chatLaunchService,
       cloudClient: async () => await (await getCloudBrainAccess()).client(),
       holdCloudWork: holdCloudWork ?? null,
+      ...(cloudKeepAwake ? { usedOnlyByLaunch: () => cloudKeepAwake.usedOnlyByLaunch() } : {}),
       // The wait is free on the server until someone uses the computer: the first remote work is told at once.
       ...(cloudRest ? { onSignInWait: (waiting: boolean) => cloudRest.noteSignInWait(waiting) } : {}),
       providerReady: cloudProviderReady,

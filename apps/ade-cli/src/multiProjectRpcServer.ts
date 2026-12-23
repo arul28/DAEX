@@ -6349,10 +6349,10 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "projects.create") {
-      const result =
-        await (await createMachineProjectScaffoldService()).createLocalProject(
-          readCreateProjectInput(params),
-        );
+      const input = readCreateProjectInput(params);
+      const create = async () => await (await createMachineProjectScaffoldService()).createLocalProject(input);
+      // Held as a clone is: a project someone makes on a cloud computer is use of it.
+      const result = await (options.holdCloudWork ? options.holdCloudWork("project_create", 5 * 60_000, create) : create());
       return publicProjectRecord(await decorateProjectWithIcon(
         projectRegistry.add(
           result.rootPath,

@@ -86,7 +86,7 @@ import type { GravityEnv } from "./gravity";
 import { ACCOUNT_BLOCKED_MESSAGE } from "./blocks";
 import { freePlanGithubOf } from "./freePlanGithub";
 import { FILE_ID, handleGetFile, handlePutFile, r2KeyOf, r2PrefixOf } from "./launchFiles";
-import { LAUNCH_AGENT_STAGE, launchComputerInUse } from "./launchComputerUse";
+import { LAUNCH_AGENT_STAGE, launchComputerInUse, noteLaunchComputerUse } from "./launchComputerUse";
 import {
   boughtPlanIdOf,
   LAUNCH_COMPUTER_DELETED,
@@ -291,6 +291,7 @@ const notFound = () => fail("not_found", NOT_FOUND, 404);
 const JOIN_REFUSED = "This computer can't join with that code.";
 /** What a launch that never signed its computer in shows once its join window closed. */
 const JOIN_NEVER_FINISHED = "The new computer couldn't sign in.";
+const isMacLaunch = (row: Pick<LaunchRow, "request_json">): boolean => row.request_json?.includes('"os":"mac"') === true;
 /** What a Mac launch shows when DAEX failed to start on its Mac at every try (`bootFailed` in macProvider.ts). */
 const MAC_BOOT_NEVER_FINISHED = "DAEX didn't start on this Mac. Retry to start the lane on a new Mac.";
 
@@ -584,7 +585,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
     computerInUse,
     keptComputerId: row.state === "cancelled" && row.error === CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? row.instance_id : null,
-    ...(row.kind !== "machine" && row.kind !== "bot" && row.request_json?.includes('"os":"mac"') ? { os: "mac" as const } : {}),
+    ...(row.kind !== "machine" && row.kind !== "bot" && isMacLaunch(row) ? { os: "mac" as const } : {}),
     ...(snapshot ? { snapshot } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -2434,6 +2435,11 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
+  // A Mac has a person's screen and apps, and a lost report can hide their work. So a failed one is kept as used,
+  // unless it gave up on the sign-in itself and says that nobody used it. A Mac from before that word is kept.
+  if (state === "failed" && isMacLaunch(row) && !(error === SIGN_IN_NEVER_FINISHED && body.computerUnused === true)) {
+    await noteLaunchComputerUse(env, row.instance_id, now);
+  }
   const report = env.DB.prepare(`
     update cloud_launches set
       state = coalesce(?, state), lane_id = coalesce(?, lane_id),
@@ -3575,6 +3581,8 @@ export async function failUnjoinedLaunches(
     logCloud("cloud.launch_sign_in_never_finished", { userId: row.user_id, launchId: row.launch_id, instanceId: row.instance_id });
     await failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now).run();
     try {
+      // A Mac that stopped answering can't say that nobody used it.
+      if (isMacLaunch(row) && row.instance_id) await noteLaunchComputerUse(env, row.instance_id, now);
       // A computer the person used meanwhile stays (a terminal, another chat): only the chat didn't start.
       if (await launchComputerInUse(env, row, now)) logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId: row.instance_id, why: "sign_in" });
       else await deleteLaunchComputer(env, provider, row, now, { who: "launch_sign_in", reason: "launch_sign_in_never_finished" });

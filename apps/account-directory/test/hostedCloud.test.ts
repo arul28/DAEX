@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { replaceMachineCopies } from "../src/accountProjects/store";
-import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from "../src/cloud/contract";
+import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, type CloudLaunchRecord } from "../src/cloud/contract";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
@@ -246,21 +246,25 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
   expect(starts).toHaveLength(0);
 });
 
-it("counts a Mac as used from the first report that names more than its own launch", async () => {
+it.each<[string, { reports: object[]; look?: boolean; last: object }, boolean]>([
+  ["it says that nobody used it", { reports: [{ launchOnly: true }], last: { computerUnused: true } }, false],
+  // Lost its reports, restarted in the middle, or from before that word.
+  ["it can't say that", { reports: [{ launchOnly: true }], last: {} }, true],
+  ["it reported any other work before", { reports: [{ launchOnly: true }, {}, { launchOnly: true }], last: { computerUnused: true } }, true],
+  ["someone opened its screen, which it can't see", { reports: [], look: true, last: { computerUnused: true } }, true],
+])("after a sign-in that never came, a Mac is kept unless nobody used it: %s", async (_label, { reports, look, last }, kept) => {
   const { exec, project, launch, send } = await setup(true);
   const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
   // The clone and the wait for the provider's sign-in keep a new Mac busy too.
   const now = Date.now();
   exec("update cloud_launches set state = 'waiting_for_sign_in', sign_in_free_at = ? where launch_id = ?", now - 60_000, launchId);
   exec("update cloud_computers set free_wake_started_at = ?, awake_since = ? where instance_id = ?", now - 60_000, now + 600_000, instanceId);
-  const used = async (report: object) => {
-    expect((await send("POST", `/cloud/instances/${instanceId}/use`, report)).status).toBe(200);
-    return (await (await send("GET", "/cloud/launches/" + launchId)).json() as CloudLaunchRecord).computerInUse;
-  };
-  expect(await used({ launchOnly: true })).toBe(false);
-  // Also the report of a Mac from before that word.
-  expect(await used({})).toBe(true);
-  expect(await used({ launchOnly: true })).toBe(true);
+  for (const report of reports) expect((await send("POST", `/cloud/instances/${instanceId}/use`, report)).status).toBe(200);
+  // Not running in this test, so there is no picture. The person asked for it all the same.
+  if (look) await send("POST", `/cloud/instances/${instanceId}/mac-view`, {});
+  const ended = await send("PUT", `/cloud/launches/${launchId}/stages`, { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, ...last });
+  expect(ended.status).toBe(200);
+  expect(await (await send("GET", "/cloud/launches/" + launchId)).json()).toMatchObject({ state: "failed", computerInUse: kept });
 });
 
 it("counts registration and manual runs once and rechecks soft limits on the unattended launch", async () => {

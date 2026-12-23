@@ -2481,10 +2481,17 @@ and cloud automations send it with no computer. Routes:
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
 - A Mac's brain reports `/use` every few minutes while it is busy, so NoMac
-  does not stop it. A launch's own clone, setup and sign-in wait keep it busy
-  too, so that report says `launchOnly` until anything else ran there once
-  (`cloudKeepAwake.ts`). The server then keeps the Mac awake and does not
-  count it as used. A report without the word counts as use: the Mac is kept.
+  does not stop it. A launch keeps it busy too, with its clone and its wait
+  for a provider sign-in: two holds that nothing else uses
+  (`CLOUD_LAUNCH_HOLDS`, `cloudKeepAwake.ts`). While only those hold the Mac,
+  the report says `launchOnly`: the free wait goes on, and the Mac does not
+  count as used. Any other work, once, ends that for good.
+- A failed launch's Mac is kept as used. The one exception is a sign-in
+  timeout the Mac reports itself with `computerUnused`: nothing but its launch
+  ran since its brain started, and that brain ran the whole launch. A Mac that
+  restarted, lost a report, stopped answering or runs an older DAEX says
+  nothing, and stays. A command sent to it or a look at its screen, which go
+  past the brain, count as use on the server.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see
   [Continue a chat whose computer is gone](#continue-a-chat-whose-computer-is-gone-fork-continue).

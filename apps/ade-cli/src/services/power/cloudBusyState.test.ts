@@ -172,10 +172,10 @@ describe("cloud busy-state freshness & live RPC", () => {
     }
   });
 
-  it("a Mac says that only its launch works on it, until anything else ran there once", async () => {
+  it.each(["an action", "a clone beside the launch"])("a Mac says that only its launch works on it, until someone uses it once: %s", async (use) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-mac-launch-"));
     let clock = 5_000_000;
-    let reasons = ["lane_launch", "first_clone"];
+    let reasons = ["lane_launch"];
     const reports: boolean[] = [];
     const keepAwake = createCloudKeepAwake({
       env: { ADE_CLOUD_INSTANCE_ID: `mac${"a".repeat(32)}` },
@@ -191,12 +191,13 @@ describe("cloud busy-state freshness & live RPC", () => {
       await keepAwake.tick();
     };
     try {
-      await check(0, ["lane_launch", "project_opening", "first_clone"]);
+      await check(0, ["lane_launch", "project_opening"]);
       await check(5, ["provider_sign_in"]);
       expect(reports).toEqual([true, true]);
-      // A person's action: told at the next check, and never taken back.
-      await keepAwake.noteUse();
-      await check(1, ["lane_launch", "provider_sign_in"]);
+      // Told at once, and never taken back.
+      if (use === "an action") await keepAwake.noteUse();
+      else await check(1, ["lane_launch", "provider_sign_in", "first_clone"]);
+      expect(reports).toEqual([true, true, false]);
       await check(5, ["lane_launch", "provider_sign_in"]);
       expect(reports).toEqual([true, true, false, false]);
     } finally {

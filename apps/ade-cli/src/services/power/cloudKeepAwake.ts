@@ -192,10 +192,11 @@ export const CLOUD_MAC_BUSY_REPORT_MS = 5 * 60_000;
 
 /** A project still boots here. It runs no agent work yet; the next check reads it. */
 export const CLOUD_PROJECT_OPENING_BUSY_REASON = "project_opening";
-/** What only a new computer's launch does. The wait for the provider's sign-in can outlast the launch's own hold. */
-const LAUNCH_HOLDS = [CLOUD_LAUNCH_HOLD, "provider_sign_in"];
-/** Those, and what runs beside them as the launch's part: its project's opening, its clone and its lane's setup. */
-const LAUNCH_WORK_REASONS: ReadonlySet<string> = new Set([...LAUNCH_HOLDS, CLOUD_PROJECT_OPENING_BUSY_REASON, "first_clone", "setup", "lane_setup"]);
+/**
+ * A new computer's launch holds it with these two names, and nothing else does (its clone runs under the first).
+ * Work under any other name is someone's use of the computer: when in doubt, it is use, and the computer is kept.
+ */
+export const CLOUD_LAUNCH_HOLDS: ReadonlySet<string> = new Set([CLOUD_LAUNCH_HOLD, "provider_sign_in"]);
 
 /** What the busy list reads, per runtime on this brain. */
 export type CloudBusyTerminal = {
@@ -574,6 +575,10 @@ export type CloudKeepAwake = {
    * them. Pings at once unless one went out within the interval.
    */
   noteUse(): Promise<void>;
+  /** Someone may have used the machine: no work to stay awake for, but {@link usedOnlyByLaunch} is false from here on. */
+  noteMaybeUsed(): void;
+  /** Since the brain started, nothing but its launch's own work ran here, as far as it can see. */
+  usedOnlyByLaunch(): boolean;
   /**
    * Someone is typing in a chat of this machine. Counts as use (the machine
    * sleeps three minutes after the last keystroke) only within
@@ -1338,8 +1343,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         lastPingOk = await ping(url);
         lastPingAt = now();
       }
-      if (state.busy && !usedBesidesLaunch
-        && !(LAUNCH_HOLDS.some((hold) => state.reasons.includes(hold)) && state.reasons.every((reason) => LAUNCH_WORK_REASONS.has(reason)))) {
+      // A project that opens beside the launch runs no work yet. Alone it counts as use: no launch holds the computer.
+      const work = state.reasons.filter((reason) => reason !== CLOUD_PROJECT_OPENING_BUSY_REASON);
+      if (state.busy && !usedBesidesLaunch && (work.length === 0 || work.some((reason) => !CLOUD_LAUNCH_HOLDS.has(reason)))) {
         usedBesidesLaunch = true;
         // The server hears it at once.
         lastBusyReportAt = null;
@@ -1568,8 +1574,16 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       lastWorkAt = lastBusyAt;
       lastUseAt = lastBusyAt;
       lastNonTypingActivityAt = lastBusyAt;
-      if (pingIsDue()) await tick();
+      // A Mac that only its launch used so far: the server hears of the first use now, before a sweep could delete it.
+      if (pingIsDue() || (onMac && !usedBesidesLaunch)) await tick();
     },
+    noteMaybeUsed() {
+      if (usedBesidesLaunch) return;
+      usedBesidesLaunch = true;
+      // The next check tells the server.
+      lastBusyReportAt = null;
+    },
+    usedOnlyByLaunch: () => !usedBesidesLaunch && !usedSinceTick,
     noteTyping() {
       if (!enabled) return false;
       const at = now();
