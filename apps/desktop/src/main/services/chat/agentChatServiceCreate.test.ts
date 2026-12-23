@@ -453,7 +453,7 @@ describe("createAgentChatService", () => {
   ])("%s", async (_label, modelId, runs) => {
     installClaudeResponseFixture({ sdkSessionId: "sdk-newer-model", responseText: "Done." });
     const { service } = createService();
-    const session = await service.createSession({ laneId: "lane-1", provider: "claude", modelId });
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "", modelId });
     await service.runSessionTurn({ sessionId: session.id, text: "Go." });
     // The harness stubs the launch's last step (`resolveClaudeCliModel`), so the real alias table runs here.
     const launched = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as { model?: string } | undefined;
