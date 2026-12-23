@@ -354,20 +354,10 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
     },
 
     /**
-     * Only this computer's own secrets, without waiting, without asking who is
-     * signed in, and whatever the Passwords switch says: for sign-in's account
-     * server (`SIGN_IN_CONFIG_SECRET_NAMES`), which is read before anyone is
-     * signed in and must not lock a person out of signing in.
-     */
-    deviceSecretsSnapshot(projectScope: ProjectScopeKeys): Map<string, ProjectSecretEntry> {
-      return secretsForScope(deviceEntries(device.readSync()), projectScope);
-    },
-
-    /**
      * Save a secret. Without an id, a secret with the same name for the same
      * project in the same place is updated rather than doubled. See
-     * `ProjectSecretSaveInput.deviceOnly` for where it goes. Sign-in's account
-     * server names always stay on this computer.
+     * `ProjectSecretSaveInput.deviceOnly` for where it goes. The names in
+     * `SIGN_IN_CONFIG_SECRET_NAMES` always stay on this computer.
      */
     saveSecret: (input: ProjectSecretSaveInput): Promise<PasswordItemSummary> => oneAtATime(async () => {
       const name = input.name.trim();
@@ -377,9 +367,8 @@ export function createProjectSecrets(ctx: ProjectSecretsContext) {
       let deviceOnly: boolean;
       if (input.id) {
         deviceOnly = isDeviceId(input.id);
-        // Sign-in's settings are read only from this computer's own store.
         if (!deviceOnly && SIGN_IN_CONFIG_SECRET_NAMES.has(name)) {
-          throw new Error(`${name} is one of sign-in's settings and stays on this computer only. Make it as a new secret instead of renaming this one.`);
+          throw new Error(`${name} stays on this computer only. Make it as a new secret instead of renaming this one.`);
         }
       } else if (SIGN_IN_CONFIG_SECRET_NAMES.has(name)) deviceOnly = true;
       else if (input.deviceOnly !== undefined) deviceOnly = input.deviceOnly;

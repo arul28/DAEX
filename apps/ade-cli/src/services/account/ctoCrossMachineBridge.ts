@@ -193,7 +193,6 @@ export function createCtoCrossMachineBridge(
     deviceName: () => `${BRAND.NAME} CTO on ${os.hostname()}`,
     initializeParams: ctoCallerInitializeParams,
     appVersion: options.appVersion,
-    projectRoots: () => [options.projectRoot],
     who: "the CTO",
     requestNoun: "CTO requests",
     logPrefix: "cto_cross_machine",

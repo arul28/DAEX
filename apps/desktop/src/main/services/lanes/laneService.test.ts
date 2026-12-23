@@ -1885,6 +1885,55 @@ describe("laneService symlinked project root path space", () => {
     }
   });
 
+  it("sweeps leftover folders only in the project's own worktrees folder", async () => {
+    vi.mocked(runGit).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as any);
+    vi.mocked(runGitOrThrow).mockResolvedValue("" as any);
+    const rowSql = "select lane_id from local_worktree_residual_cleanups where worktree_path = ?";
+
+    for (const linked of [false, true]) {
+      const projectId = `proj-sweep-own-folder-${linked}`;
+      // Both projects are opened through a link in a parent folder.
+      const fixture = await makeSymlinkedProject(projectId, "ade-lane-sweep-own-folder-");
+      try {
+        if (linked) {
+          const elsewhere = path.join(fixture.realBase, "elsewhere");
+          fs.mkdirSync(elsewhere);
+          fs.rmdirSync(fixture.realWorktreesDir);
+          fs.symlinkSync(elsewhere, fixture.realWorktreesDir, DIRECTORY_LINK_TYPE);
+        }
+        const leftover = path.join(fixture.linkWorktreesDir, "leftover-1234abcd");
+        fs.mkdirSync(leftover);
+        fs.writeFileSync(path.join(leftover, "file.txt"), "content\n", "utf8");
+        fixture.db.run(
+          `insert into local_worktree_residual_cleanups(
+            id, project_id, lane_id, branch_ref, worktree_path, reason, attempts, last_error, created_at, updated_at
+          ) values (?, ?, ?, ?, ?, 'delete_residual', 0, ?, ?, ?)`,
+          [`cleanup-${linked}`, projectId, "lane-gone", "ade/gone", leftover, "leftover", NOW, NOW],
+        );
+        const infoLog = vi.fn();
+        const service = createLaneService({
+          db: fixture.db,
+          projectRoot: fixture.linkRoot,
+          projectId,
+          defaultBaseRef: "main",
+          worktreesDir: fixture.linkWorktreesDir,
+          logger: { ...createLogger(), info: infoLog } as any,
+        });
+
+        await service.list({ includeStatus: false });
+
+        // The sweep runs behind the list; its log line says that it is done.
+        await vi.waitFor(() => expect(infoLog.mock.calls.map(([event]) => event)).toContain(
+          linked ? "lane.residual_worktree_cleanup.skipped_linked_folder" : "lane.residual_worktree_cleanup.removed",
+        ));
+        expect(fs.existsSync(path.join(leftover, "file.txt"))).toBe(linked);
+        expect(fixture.db.get(rowSql, [leftover]) != null).toBe(linked);
+      } finally {
+        fixture.cleanup();
+      }
+    }
+  });
+
   it("finds the lane for a path through a symlinked root, preferring the nested lane", async () => {
     const projectId = "proj-symlink-lane-for-path";
     const fixture = await makeSymlinkedProject(projectId, "ade-lane-symlink-for-path-");

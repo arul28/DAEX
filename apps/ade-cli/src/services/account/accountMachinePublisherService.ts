@@ -64,7 +64,7 @@ import {
 } from "./accountAuthService";
 import {
   getSharedAccountAuthService,
-  resolveOfficialAccountDirectoryBaseUrl,
+  getSharedAccountDirectoryBaseUrl,
 } from "./sharedAccountAuthService";
 import {
   createMachineIdentitySigningStore,
@@ -1640,9 +1640,10 @@ export function createAccountMachinePublisherService(options: {
         warnDevelopmentClerkIgnored();
         packagedSafeBaseUrl = undefined;
       }
-      baseUrl = resolveTrustedAccountDirectoryBaseUrl(
-        packagedSafeBaseUrl,
-      );
+      // Null: the computer names an address that failed its check. Publish nowhere then.
+      baseUrl = packagedSafeBaseUrl === null
+        ? null
+        : resolveTrustedAccountDirectoryBaseUrl(packagedSafeBaseUrl);
     } catch {
       baseUrl = null;
     }
@@ -2555,7 +2556,6 @@ export function createBrainAccountMachinePublisherService(options: {
   secretsDir: string;
   /** The running DAEX version: its track, when the person never chose one. Left out, no track is sent. */
   runningVersion?: string;
-  projectRoots: () => Iterable<string>;
   isSyncEnabled: () => boolean;
   getSnapshot: () => Promise<AccountMachineRegistrationSnapshot | null>;
   getMachineKey: () => string;
@@ -2594,7 +2594,6 @@ export function createBrainAccountMachinePublisherService(options: {
 }): AccountMachinePublisherService {
   const accountAuthService = getSharedAccountAuthService({
     secretsDir: options.secretsDir,
-    projectRoots: options.projectRoots,
     logger: options.logger,
   });
   const signingStore = createMachineIdentitySigningStore({
@@ -2721,19 +2720,7 @@ export function createBrainAccountMachinePublisherService(options: {
     // machine-id for the same reason).
     readAccountHardwareId: (userId) =>
       isAdeCloudComputer() ? null : readAccountHardwareId(userId, path.dirname(options.secretsDir)),
-    directoryBaseUrl: () => {
-      const explicit = options.directoryBaseUrl?.();
-      if (explicit?.trim()) {
-        if (!shouldIgnoreDevelopmentAccountDirectoryUrl(explicit, process.env)) {
-          return explicit;
-        }
-        warnDevelopmentClerkIgnored();
-      }
-      return resolveOfficialAccountDirectoryBaseUrl({
-        env: process.env,
-        projectRoots: options.projectRoots(),
-      });
-    },
+    directoryBaseUrl: options.directoryBaseUrl ?? (() => getSharedAccountDirectoryBaseUrl()),
     subscribeToSignIn: (listener) => accountAuthService.onSignedIn(listener),
     logger: options.logger,
     captureAnalytics: options.captureAnalytics,

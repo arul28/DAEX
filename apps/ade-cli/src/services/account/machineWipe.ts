@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ADE_DIR_NAMES, machineAdeHomeHoldsState } from "../../../../desktop/src/shared/adeDirNames";
+import { GIT_CONFIG_OVERRIDE_ARGS } from "../../../../desktop/src/main/services/git/gitReadEnv";
 import { DESKTOP_APP_RECORD_FILE } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
 import {
   MACHINE_WIPE_DESKTOP_FILE,
@@ -256,7 +257,7 @@ function isProtectedFolder(candidate: string, userHome: string, platform: NodeJS
  * cannot answer.
  */
 function gitTrackedBelow(dir: string, platform: NodeJS.Platform): { files: Set<string>; dirs: Set<string> } | null {
-  const result = spawnSync("git", ["-C", dir, "ls-files", "-z"], {
+  const result = spawnSync("git", [...GIT_CONFIG_OVERRIDE_ARGS, "-C", dir, "ls-files", "-z"], {
     encoding: "utf8",
     timeout: 10_000,
     windowsHide: true,
