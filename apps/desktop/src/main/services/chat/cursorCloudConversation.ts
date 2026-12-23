@@ -306,20 +306,20 @@ export function nextCursorCloudMirrorDelay(
   return CURSOR_CLOUD_MIRROR_BACKOFF_MS[Math.min(index + 1, CURSOR_CLOUD_MIRROR_BACKOFF_MS.length - 1)];
 }
 
-/** A `task` call that a run's conversation says ended. Its step carries no call id. */
-export type EndedCloudTask = { args: Record<string, unknown> | null; result: Record<string, unknown> };
+/** One `task` call in a run's conversation, with its result once it ended. Its step carries no call id. */
+export type CloudTask = { args: Record<string, unknown> | null; result: Record<string, unknown> | null };
 
-export function endedCloudTasks(conversation: unknown): EndedCloudTask[] {
-  const tasks: EndedCloudTask[] = [];
+export function cloudTasks(conversation: unknown): CloudTask[] {
+  const tasks: CloudTask[] = [];
   for (const raw of flattenCloudConversationMessages(conversation)) {
     const turn = unwrapCloudConversationTurn(raw);
     if (turn?.kind !== "agent") continue;
     for (const rawStep of turn.steps) {
       const message = asRecord(asRecord(rawStep)?.message);
-      const result = asRecord(message?.result);
-      if (message?.type === "task" && (result?.status === "success" || result?.status === "error")) {
-        tasks.push({ args: asRecord(message.args), result });
-      }
+      if (message?.type !== "task") continue;
+      const result = asRecord(message.result);
+      const ended = result?.status === "success" || result?.status === "error";
+      tasks.push({ args: asRecord(message.args), result: ended ? result : null });
     }
   }
   return tasks;

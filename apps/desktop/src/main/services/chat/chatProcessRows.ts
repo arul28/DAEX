@@ -85,10 +85,7 @@ export function createChatProcessRows<TChat extends { session: { id: string }; d
     if (step === "start") {
       rows.open.add(id);
       rows.events.delete(`end:${id}`);
-      if (event.type === "subagent_started") {
-        retirePlaceholder(rows, id, event.parentToolUseId);
-        if (event.agentId && event.agentId !== id) rows.startIdByAgentId.set(event.agentId, id);
-      }
+      if (event.type === "subagent_started") retirePlaceholder(rows, id, event.parentToolUseId);
     } else if (!rows.open.has(id)) {
       return;
     } else if (step === "end") {
@@ -98,6 +95,9 @@ export function createChatProcessRows<TChat extends { session: { id: string }; d
         rows.startIdByAgentId.clear();
         return;
       }
+    }
+    if ((event.type === "subagent_started" || event.type === "subagent_progress") && event.agentId && event.agentId !== id) {
+      rows.startIdByAgentId.set(event.agentId, id);
     }
     const key = `${step}:${id}`;
     if (step === "start" && rows.events.has(key)) return;

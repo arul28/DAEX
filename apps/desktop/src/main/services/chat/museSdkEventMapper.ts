@@ -332,6 +332,12 @@ function noteItemFacts(item: Item, state: MuseEventMapperState): void {
   }
 }
 
+/** The helper's own id, on every event of its row: an event without it would open a second one. */
+function subagentIdOf(state: MuseEventMapperState, itemId: string): { agentId?: string } {
+  const agentId = state.subagentByItemId.get(itemId);
+  return agentId ? { agentId } : {};
+}
+
 function textPhaseOf(state: MuseEventMapperState, itemId: string): { phase?: NonNullable<TextEvent["phase"]> } {
   const phase = state.phaseByItemId.get(itemId);
   return phase ? { phase } : {};
@@ -577,7 +583,7 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
       return [{
         type: "subagent_started",
         taskId: itemId,
-        ...(item.subagentId ? { agentId: item.subagentId } : {}),
+        ...subagentIdOf(state, itemId),
         provider: "muse",
         ...(item.childSessionId ? { providerSessionId: item.childSessionId } : {}),
         ...(item.role ? { agentType: item.role } : {}),
@@ -732,7 +738,7 @@ export function mapItemCompleted(item: Item, context: MuseMapContext, state: Mus
       events.push({
         type: "subagent_result",
         taskId: itemId,
-        ...(item.subagentId ? { agentId: item.subagentId } : {}),
+        ...subagentIdOf(state, itemId),
         provider: "muse",
         ...(item.role ? { agentType: item.role } : {}),
         status: subagentResultStatus(item.status),
@@ -825,11 +831,10 @@ function mapDelta(params: ItemDeltaParams, context: MuseMapContext, state: MuseE
     }
   }
   if ((kind === "subagent" || kind === "workflow") && params.delta.trim()) {
-    const agentId = state.subagentByItemId.get(itemId);
     return [{
       type: "subagent_progress",
       taskId: itemId,
-      ...(agentId ? { agentId } : {}),
+      ...subagentIdOf(state, itemId),
       provider: "muse",
       summary: params.delta,
       ...(turnId ? { turnId } : {}),
@@ -892,11 +897,10 @@ export function mapMuseNotification(
       noteItemFacts(item, state);
       if (notification.method === "item/updated" || state.startedItemIds.has(item.itemId)) {
         if ((item.kind === "subagent" || item.kind === "workflow") && item.statusLine) {
-          const agentId = state.subagentByItemId.get(item.itemId);
           return [{
             type: "subagent_progress",
             taskId: item.itemId,
-            ...(agentId ? { agentId } : {}),
+            ...subagentIdOf(state, item.itemId),
             provider: "muse",
             summary: item.statusLine,
             ...(item.turnId ? { turnId: item.turnId } : {}),

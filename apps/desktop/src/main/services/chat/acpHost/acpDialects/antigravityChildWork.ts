@@ -70,6 +70,7 @@ import {
   readAntigravityRetry,
   readAntigravityRunState,
   readAntigravitySteps,
+  readAntigravityStepsBefore,
   readAntigravitySwarmRoster,
   readAntigravityTail,
   type AntigravityRunState,
@@ -538,10 +539,24 @@ export function createAntigravityBackgroundWork(args: {
 
   /** For a log first read some time after the open: its last step from before that, undefined while unreadable. */
   const historyEnd = (file: string): number | undefined => {
-    const tail = readAntigravityTail(file, READ_BATCH);
-    if (!tail) return undefined;
-    const isNew = tail.findIndex((step) => (antigravityStepAtMs(step) ?? 0) >= openedAt - STEP_TIME_GRAIN_MS);
-    return isNew < 0 ? tail.at(-1)?.idx ?? -1 : tail[isNew]!.idx - 1;
+    let newest = -1;
+    let firstNew: number | null = null;
+    let before: number | null = null;
+    // Back from the end to the first step that says it is older.
+    for (let batch = 0; batch < MAX_READ_BATCHES; batch++) {
+      const read = readAntigravityStepsBefore(file, before, READ_BATCH);
+      if (!read) return undefined;
+      for (const { step } of read.rows) {
+        newest = Math.max(newest, step.idx);
+        before = step.idx;
+        const at = antigravityStepAtMs(step);
+        if (at === null) continue;
+        if (at < openedAt - STEP_TIME_GRAIN_MS) return firstNew === null ? newest : firstNew - 1;
+        firstNew = step.idx;
+      }
+      if (!read.more) break;
+    }
+    return firstNew === null ? newest : firstNew - 1;
   };
 
   /**
@@ -631,8 +646,9 @@ export function createAntigravityBackgroundWork(args: {
         }
         // Nested subagents (`/boost`, `/teamwork`): a child can spawn its own
         // children and receive their completion messages in its log.
-        if (step.kind === "tool" && step.toolCall.name === "invoke_subagent" && (step.atMs ?? 0) >= historyBefore) {
-          launch(step, events, child.taskId, child.depth + 1);
+        if (step.kind === "tool" && step.toolCall.name === "invoke_subagent") {
+          if ((step.atMs ?? 0) >= historyBefore) launch(step, events, child.taskId, child.depth + 1);
+          else for (const id of antigravityLaunchedConversationIds(step.text)) seenChildIds.add(id);
         }
         if (step.kind === "message") deliverChildResult(step, child.taskId, events);
         if (step.kind === "tool" && step.refused) {
@@ -755,7 +771,8 @@ export function createAntigravityBackgroundWork(args: {
     lastTickAt = at;
     if (!slept) return;
     for (const child of children.values()) {
-      if (child.lastActivityAt) child.lastActivityAt = Math.min(at, child.lastActivityAt + slept);
+      // An earlier process's last step stays before this one's open.
+      if (child.lastActivityAt >= openedAt - STEP_TIME_GRAIN_MS) child.lastActivityAt = Math.min(at, child.lastActivityAt + slept);
       if (child.foundAt) child.foundAt = Math.min(at, child.foundAt + slept);
     }
     for (const [idx, since] of commands) commands.set(idx, Math.min(at, since + slept));
