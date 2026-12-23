@@ -93,6 +93,8 @@ struct RemoteProjectAddSheet: View {
   @State private var needsVerification = false
   /// GitHub refused to let the create step make the repository.
   @State private var gitHubApproval: ProjectGitHubApproval?
+  /// GitHub already has the shown owner and name: offer to use it if it is empty.
+  @State private var offersExistingRepository = false
   @State private var isSubmitting = false
   @State private var outcome: ProjectAddOutcome?
   @State private var publishOwner = ""
@@ -251,10 +253,7 @@ struct RemoteProjectAddSheet: View {
                   createdRepositoryVisibility: matchingCreatedRepositoryVisibility,
                   onConnect: { Task { await accountGitHub.connect() } },
                   isSubmitting: isSubmitting,
-                  showFooterButtons: false,
-                  onChooseParent: { screen = .parentPicker(.create) },
-                  onCancel: { screen = .chooser },
-                  onCreate: { Task { await createProject() } }
+                  onChooseParent: { screen = .parentPicker(.create) }
                 )
               case .clone:
                 targetLine
@@ -264,11 +263,7 @@ struct RemoteProjectAddSheet: View {
                   url: $cloneUrl,
                   name: $cloneName,
                   parentDir: $cloneParentDir,
-                  isSubmitting: isSubmitting,
-                  showFooterButtons: false,
-                  onChooseParent: { screen = .parentPicker(.clone) },
-                  onCancel: { screen = .openChoices },
-                  onClone: { Task { await cloneProject() } }
+                  onChooseParent: { screen = .parentPicker(.clone) }
                 )
               case .gitHub where gitHubDirect:
                 ProjectAccountGitHubRepoPicker(
@@ -312,10 +307,23 @@ struct RemoteProjectAddSheet: View {
                 ProjectGitHubApprovalCard(
                   approval: gitHubApproval,
                   owner: repositoryOwner,
-                  retryTitle: "Create and publish"
+                  retryTitle: "Create and publish",
+                  offersNewRepository: true,
+                  isPrivate: repositoryPrivate,
+                  onUseExisting: canCreateProject && !isSubmitting
+                    ? { Task { await createProject(existingEmptyRepo: true) } } : nil
                 )
-              } else if let actionError {
+              }
+              if let actionError {
                 InlineProjectNotice(message: actionError, tone: .danger)
+                if screen == .create, publishOnCreate, offersExistingRepository, gitHubApproval == nil, !mustCheckRepository {
+                  Button("Use existing empty repository") {
+                    Task { await createProject(existingEmptyRepo: true) }
+                  }
+                  .buttonStyle(ADEKitButtonStyle(wide: true))
+                  .disabled(!canCreateProject || isSubmitting)
+                  .accessibilityIdentifier("Project.Create.UseExistingRepository")
+                }
               } else if mustCheckRepository {
                 InlineProjectNotice(
                   message: "GitHub did not confirm \(repositoryOwner)/\(repositoryName). It may exist. Check for it before you create it again.",
@@ -382,6 +390,9 @@ struct RemoteProjectAddSheet: View {
       guard screen == .create else { return }
       actionError = nil
       needsVerification = false
+      // The approval's own link carries the name.
+      gitHubApproval = nil
+      offersExistingRepository = false
     }
     // The approval names one owner.
     .onChange(of: publishOwner) { _, _ in gitHubApproval = nil }
@@ -622,6 +633,7 @@ struct RemoteProjectAddSheet: View {
   private func goBack() {
     actionError = nil
     gitHubApproval = nil
+    offersExistingRepository = false
     switch screen {
     case .chooser, .success:
       break
@@ -657,8 +669,11 @@ struct RemoteProjectAddSheet: View {
 
   /// The GitHub repository for the new project: the one an earlier try made,
   /// the one a check finds (`checking`), or a new one. A create whose answer
-  /// was lost is never sent again before a check.
-  private func projectRepository(owner: String, name: String, checking: Bool) async throws -> GitHubDirectClient.CreatedProjectRepository {
+  /// was lost is never sent again before a check. `existingEmptyRepo`: the
+  /// empty one the person made on GitHub, never a new one.
+  private func projectRepository(
+    owner: String, name: String, checking: Bool, existingEmptyRepo: Bool
+  ) async throws -> GitHubDirectClient.CreatedProjectRepository {
     let account = accountProjects.activeUserId
     let unfinished = accountProjects.unfinishedRepository(owner: owner, name: name)
     if case .created(let created) = unfinished { return created }
@@ -674,6 +689,13 @@ struct RemoteProjectAddSheet: View {
     }
     guard unfinished != .unconfirmed else {
       throw AccountProjectsClient.ChangeError(status: nil, message: "Check GitHub for \(owner)/\(name) first.")
+    }
+    if existingEmptyRepo {
+      let used = try await GitHubDirectClient.shared.useExistingEmptyRepository(
+        owner: owner, name: name, isPrivate: repositoryPrivate
+      )
+      accountProjects.setUnfinishedRepository(.created(used), owner: owner, name: name, account: account)
+      return used
     }
     do {
       let created = try await GitHubDirectClient.shared.createProjectRepository(
@@ -695,7 +717,7 @@ struct RemoteProjectAddSheet: View {
 
   /// Makes the project. `checkingGitHub`: look for the repository an
   /// unconfirmed create may have made, and never create another.
-  private func createProject(checkingGitHub: Bool = false) async {
+  private func createProject(checkingGitHub: Bool = false, existingEmptyRepo: Bool = false) async {
     guard !isSubmitting else { return }
     let name = createName.trimmingCharacters(in: .whitespacesAndNewlines)
     if !governsAccount {
@@ -705,7 +727,9 @@ struct RemoteProjectAddSheet: View {
       return
     }
     isSubmitting = true
+    actionError = nil
     gitHubApproval = nil
+    offersExistingRepository = false
     needsVerification = false
     defer { isSubmitting = false }
     do {
@@ -714,7 +738,9 @@ struct RemoteProjectAddSheet: View {
         let owner = repositoryOwner
         let repository = repositoryName
         let account = accountProjects.activeUserId
-        let created = try await projectRepository(owner: owner, name: repository, checking: checkingGitHub)
+        let created = try await projectRepository(
+          owner: owner, name: repository, checking: checkingGitHub, existingEmptyRepo: existingEmptyRepo
+        )
         guard created.isPrivate == repositoryPrivate else {
           let actualLabel = created.isPrivate ? "private" : "public"
           actionError = "\(created.identity.owner)/\(created.identity.name) was already created on GitHub as \(actualLabel). Keep \(actualLabel) to finish adding it, change visibility on GitHub first, or choose a new name."
@@ -735,7 +761,10 @@ struct RemoteProjectAddSheet: View {
       }
       // The approval has its own card; its message holds a bare address.
       gitHubApproval = ProjectGitHubApproval(error)
-      actionError = gitHubApproval == nil ? changeMessage(error) : nil
+      let change = error as? AccountProjectsClient.ChangeError
+      // 422: GitHub has a repository with this name.
+      offersExistingRepository = publishOnCreate && (existingEmptyRepo || change?.status == 422)
+      actionError = gitHubApproval == nil ? changeMessage(error) : existingEmptyRepo ? change?.message : nil
     }
   }
 

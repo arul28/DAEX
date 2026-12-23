@@ -88,8 +88,8 @@ import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
-import { createDaexGitTokenClient } from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
-import { resolveAccountProjectIdByDaexSlug, readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
+import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
+import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
 import { setAccountProjectMainCheckout } from "./services/projects/accountProjectMain";
 import { peekSharedUsageTrackingService } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { readProjectFolderPresence, readProjectFolderStates } from "./services/projects/projectFolderPresence";
@@ -1439,14 +1439,7 @@ async function createMachineProjectScaffoldService(cloneUrl?: string) {
   return createProjectScaffoldService({
     logger: machineProjectLogger,
     githubService: githubService as never,
-    getDaexGitTokenClient: () => createDaexGitTokenClient({
-      ...machineAccountAppGithubOptions(account.accountUserId),
-      getMachineKey: () => process.env.ADE_MACHINE_KEY?.trim() || createSyncCloudRelayStore({
-        filePath: path.join(resolveMachineAdeLayout().secretsDir, "sync-cloud-relay.json"),
-      }).getMachineIdentity().machineKey,
-      resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(resolveMachineAdeLayout().adeDir, account.accountUserId(), slug),
-      logger: machineProjectLogger,
-    }),
+    getDaexGitTokenClient: () => cliGitTokenClient(getSharedAccountAuthService({ logger: machineProjectLogger }), machineProjectLogger),
   });
 }
 
@@ -2212,11 +2205,13 @@ async function cloneRepositoryForRemoteAgent(
   const identity = peerGitRemoteIdentity(originUrl);
   if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
   const asked: ProjectRegistrationIntent = { catalogVisibility: "recent", registrationSource: "cli-explicit" };
-  const service = createProjectCopyService(projectRegistry, () => getMachineAccountStores(machineProjectLogger).accountUserId(),
-    (input) => cloneIntoFolder(input, async () => {
+  const service = createProjectCopyService({
+    registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(), logger: machineProjectLogger,
+    clone: (input) => cloneIntoFolder(input, async () => {
       const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
       if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
-    }));
+    }),
+  });
   const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
 }
@@ -2329,12 +2324,10 @@ export function createMultiProjectRpcRequestHandler(
     : options.productAnalyticsService?.capture
       ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.capture?.(input); } }
       : null;
-  const copies = createProjectCopyService(
-    projectRegistry,
-    () => getMachineAccountStores(machineProjectLogger).accountUserId(),
-    cloneIntoFolder,
-    copyAnalytics,
-  );
+  const copies = createProjectCopyService({
+    registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(),
+    clone: cloneIntoFolder, analytics: copyAnalytics, logger: machineProjectLogger,
+  });
   const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService({
     projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
   });

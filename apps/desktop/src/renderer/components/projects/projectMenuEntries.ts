@@ -1,6 +1,9 @@
 import { Copy, DownloadSimple, FolderSimpleDashed, ImageSquare, PencilSimple, PushPin, PushPinSlash, Textbox } from "@phosphor-icons/react";
 
 import { readAccountProjectList, thisMachineKeyNow } from "../../state/accountProjectListStore";
+import { remoteTargetMachineKeyNow } from "../../state/projectMachines";
+import type { AccountProjectView } from "../../../shared/accountProject";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -8,6 +11,7 @@ import type { ContextMenuEntry } from "../ui/ContextMenu";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import { isMacPlatform } from "../../lib/platform";
+import { arePathsEqual } from "../../lib/pathUtils";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
 
@@ -28,7 +32,29 @@ export type ProjectMenuProject = {
   shownName?: string | null;
   /** The copy's git origin: a project with one has an account-wide name. */
   gitOriginUrl?: string | null;
+  /** The account project this is, when the surface knows it; null when it is none. Left out, it is looked up. */
+  accountProjectId?: string | null;
 };
+
+/**
+ * The account project a menu is about. A surface that knows its id decides.
+ * Else the repository's address, under any name it had, decides before a
+ * folder does: a folder can hold another repository now than the account
+ * lists there. Only a project with no address is found by computer and path.
+ */
+function menuAccountProject(project: ProjectMenuProject): AccountProjectView | undefined {
+  const { projects } = readAccountProjectList();
+  if (project.accountProjectId !== undefined) return projects.find((row) => row.id === project.accountProjectId);
+  const remote = project.binding?.kind === "remote" ? project.binding : null;
+  const byId = remote ? projects.find((row) => row.id === remote.projectId) : undefined;
+  if (byId) return byId;
+  const scope = projectRecordScope(project.gitOriginUrl ?? project.binding?.gitOriginUrl ?? null);
+  if (scope) return projects.find((row) => row.repoKey === scope) ?? projects.find((row) => row.aliases.includes(scope));
+  const machineKey = remote ? remoteTargetMachineKeyNow(remote.targetId) : thisMachineKeyNow();
+  if (!machineKey) return undefined;
+  return projects.find((row) => row.copies.some((copy) =>
+    sameMachineKey(copy.machineKey, machineKey) && arePathsEqual(copy.rootPath, project.rootPath)));
+}
 
 function folderNameOf(rootPath: string): string {
   return rootPath.split(/[\\/]/u).filter(Boolean).pop() ?? rootPath;
@@ -93,10 +119,7 @@ export function projectMenuSections(
     : [];
 
   const projectRows: ContextMenuEntry[] = [];
-  const scope = projectRecordScope(project.gitOriginUrl ?? project.binding?.gitOriginUrl ?? null);
-  const account = readAccountProjectList().projects.find((row) =>
-      row.id === remote?.projectId || (scope && (row.repoKey === scope || row.aliases.includes(scope)))
-      || (!remote && row.copies.some((copy) => copy.rootPath === project.rootPath && copy.machineKey === thisMachineKeyNow())));
+  const account = menuAccountProject(project);
   if (account || (!webMode && project.available)) {
     projectRows.push({
       kind: "item",

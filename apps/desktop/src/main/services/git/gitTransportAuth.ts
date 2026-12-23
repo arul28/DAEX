@@ -1,3 +1,4 @@
+import { DAEX_GIT_HOSTS } from "../../../shared/codeHost";
 import fs from "node:fs";
 import path from "node:path";
 import { pathKey } from "../shared/pathCompare";
@@ -228,7 +229,8 @@ export async function privateSaveDestination(cwd: string, allowLegacySuffix = fa
   const fetchUrl = await git(["remote", "get-url", "--all", "origin"]);
   const url = fetchUrl.stdout.replace(/\r?\n$/, "");
   if (fetchUrl.exitCode !== 0 || fetchUrl.stdoutTruncated
-    || !/^https:\/\/git(?:-dev)?\.ade-app\.dev\/p\/[a-z0-9]{24}(?:\.git)?$/.test(url)
+    || !/^https:\/\/[a-z.-]+\/p\/[a-z0-9]{24}(?:\.git)?$/.test(url)
+    || !DAEX_GIT_HOSTS.has(url.split("/")[2]!)
     || (!allowLegacySuffix && !url.endsWith(".git"))) return null;
   // A configured pushurl can mask pushInsteadOf when Git resolves origin.
   // Check the literal destination too, including system/global config.
@@ -450,6 +452,7 @@ export async function runGitWithGithubAuthFallback(
     });
     const firstAttempt = await runGit(args, withDaexEnv(runOpts, credential));
     if (firstAttempt.exitCode !== 0 && !firstAttempt.timedOut && !firstAttempt.cancelled && isGitAuthFailure(resultOutput(firstAttempt))) {
+      if (resolvedHost.ref.stableId) getDefaultDaexGitTokenClient()?.forgetToken(resolvedHost.ref.stableId, credential.password);
       resolvedHost.driver.invalidateCredential?.(resolvedHost.ref, scope);
       const refreshed = await resolvedHost.driver.getGitCredential(resolvedHost.ref, scope);
       if (refreshed && refreshed.password !== credential.password) {

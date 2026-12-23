@@ -1,4 +1,5 @@
 import type { CopyPlan } from "../../../shared/projectCopyPlan";
+import { arePathsEqual } from "../../lib/pathUtils";
 
 /** The folder the person agreed to: its full path on the computer, and what happens there. */
 export type CopyDestination = {
@@ -22,7 +23,7 @@ export function copyDestinationOf(
  * window already sent there: the folder it finds now can be its own.
  */
 export function sameCopyDestination(agreed: CopyDestination, next: CopyDestination, tried = false): boolean {
-  if (agreed.path !== next.path) return false;
+  if (!arePathsEqual(agreed.path, next.path)) return false;
   return (agreed.placement === "clone") === (next.placement === "clone") || (tried && agreed.placement === "clone");
 }
 

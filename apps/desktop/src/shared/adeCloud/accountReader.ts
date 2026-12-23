@@ -1,3 +1,4 @@
+import { captureError } from "../sentry/capture";
 import { parseCodeHostRemote } from "../codeHost";
 import type { AccountProjectListResult } from "../accountProject";
 /**
@@ -335,7 +336,11 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   };
 
   const workspaces = async (scope: AdeCloudReadScope): Promise<FilesWorkspace[]> => {
-    const lanes: FilesWorkspace[] = (await lanesOf(scope).catch((error) => { if (hosted(scope)) return []; throw error; }))
+    const lanes: FilesWorkspace[] = (await lanesOf(scope).catch((error) => {
+      if (!hosted(scope)) throw error;
+      captureError(new Error("Hosted workspace lane listing failed"));
+      return [];
+    }))
       .filter((lane) => lane.branch)
       .map((lane) => ({
         id: adeCloudWorkspaceId(lane.laneId),

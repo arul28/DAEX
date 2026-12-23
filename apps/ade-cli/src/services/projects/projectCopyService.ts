@@ -6,18 +6,15 @@ import type { ProjectRegistry } from "./projectRegistry";
 
 type Clone = (input: CloneProjectInput) => Promise<CloneProjectResult>;
 
-export function createProjectCopyService(
-  registry: ProjectRegistry,
-  user: () => string | null,
-  clone: Clone,
-  analytics?: FeatureAnalytics | null,
-) {
-  return createDesktopProjectCopyService(
-    registry,
-    user,
-    clone,
-    (home, owner) => readAccountProjectListForRpc(home, owner).projects,
-    analytics,
-    "api",
-  );
+export function createProjectCopyService(deps: {
+  registry: ProjectRegistry;
+  user: () => string | null;
+  clone: Clone;
+  analytics?: FeatureAnalytics | null;
+  logger?: { warn(event: string): void };
+}) {
+  return createDesktopProjectCopyService({
+    ...deps,
+    readAccountProjects: (home, owner) => readAccountProjectListForRpc(home, owner).projects,
+  });
 }

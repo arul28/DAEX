@@ -1,4 +1,3 @@
-import { BRAND } from "../../../shared/brand";
 import type { CodeHostRef } from "../../../shared/codeHost";
 import type { CodeHostGitCredential, CodeHostTransportDriver } from "./codeHostRegistry";
 
@@ -30,12 +29,8 @@ export function createGithubCodeHostDriver(
         username: "x-access-token",
         password: token,
         httpConfigScope: "https://github.com/",
-        authScheme: "basic",
         expiresAtMs: null,
       };
-    },
-    async describeMissingCredential(): Promise<string | null> {
-      return `Connect GitHub in ${BRAND.NAME} Settings > Integrations > GitHub to authenticate Git operations.`;
     },
   };
 }

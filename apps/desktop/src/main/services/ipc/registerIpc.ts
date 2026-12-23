@@ -5038,8 +5038,8 @@ export function registerIpc({
     if (!COPY_ACTIONS.some((name) => name === method)) throw new Error("Unknown project request.");
     if (targetId) return runtimeBridge.callMachineMethod(targetId, method, args, { timeoutMs: 30_000 });
     if (localRuntimeConnectionPool) return localRuntimeConnectionPool.callSync(method, args, { timeoutMs: 30_000 });
-    return createProjectCopyService(new ProjectRegistry(), () => accountBridge.status().userId ?? null,
-      (input) => getCtx().projectScaffoldService.cloneRepository(input), undefined, productAnalyticsService, "desktop").command(method, args);
+    return createProjectCopyService({ registry: new ProjectRegistry(), user: () => accountBridge.status().userId ?? null,
+        clone: (input) => getCtx().projectScaffoldService.cloneRepository(input), analytics: productAnalyticsService, analyticsSurface: "desktop", logger: getCtx().logger }).command(method, args);
   };
   handle(IPC.projectsCopyOperation, (_event, { method, args, targetId }) => copyOperation(method, args, targetId));
   // Home can be open without a runtime event stream. Watch the parent
@@ -5060,7 +5060,7 @@ export function registerIpc({
       watcher.on("error", () => watcher.close());
       app.once("will-quit", () => { watcher.close(); clearTimeout(timer); });
     } catch {
-      // Runtime and foreground notifications remain available.
+      getCtx().logger.warn("project.account_list_watch_failed");
     }
   }
   handle(IPC.projectAccountList, async (_event, arg?: { targetId?: unknown }): Promise<AccountProjectListResult> => {
@@ -5352,8 +5352,8 @@ export function registerIpc({
           result = await localRuntimeConnectionPool.callSync<CloneProjectResult>("projects.clone",
             { url, name, parentDir: arg.parentDir, catalogVisibility: "recent", registrationSource: "desktop" }, { timeoutMs: 600_000 });
         } else {
-          result = await createProjectCopyService(new ProjectRegistry(), () => accountBridge.status().userId ?? null,
-            getCtx().projectScaffoldService.cloneRepository, undefined, productAnalyticsService, "desktop").legacy({ url, name, parentDir: arg.parentDir });
+          result = await createProjectCopyService({ registry: new ProjectRegistry(), user: () => accountBridge.status().userId ?? null,
+        clone: getCtx().projectScaffoldService.cloneRepository, analytics: productAnalyticsService, analyticsSurface: "desktop", logger: getCtx().logger }).legacy({ url, name, parentDir: arg.parentDir });
         }
       } catch (error) {
         captureProjectClone("failed", projectCloneFailureKind(error));
@@ -5866,7 +5866,7 @@ export function registerIpc({
       execFile(
         "/usr/bin/osascript",
         ["-l", "JavaScript", "-e", "ObjC.import('ServiceManagement'); $.SMAppService.openSystemSettingsLoginItems(); 'ok'"],
-        { timeout: 5_000 },
+        { timeout: 5_000, windowsHide: true },
         (error) => resolve(!error),
       );
     });

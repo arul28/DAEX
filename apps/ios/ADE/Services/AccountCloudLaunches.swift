@@ -2,6 +2,9 @@ import Foundation
 import OSLog
 import SwiftUI
 
+/// The desktop's name for a project's own checkout (`PRIMARY_LANE_DISPLAY_NAME`).
+private let cloudLaunchPrimaryLaneName = "Main checkout"
+
 private let cloudLaunchLog = Logger(subsystem: "com.ade.ios", category: "cloud-launches")
 
 // A chat on ADE Cloud started from the phone with no computer of the
@@ -377,6 +380,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// Starts a chat on ADE Cloud for one of the account's projects: on a new
   /// cloud lane named from the prompt, or on an existing cloud lane
   /// (`existingLane`, its lane id and name), with or without a computer.
+  /// `checkoutMode` "primary" (a new project's first message) works in the
+  /// main checkout: the start names no lane of its own.
   /// Answers the launch id.
   @discardableResult
   func start(
@@ -396,6 +401,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     existingLane: (id: String, name: String)? = nil,
     existingBranch: String? = nil,
     newLaneName: String? = nil,
+    checkoutMode: String? = nil,
     os: String? = nil,
     sizeId: String? = nil,
     sizeChoice: String? = nil,
@@ -500,7 +506,12 @@ final class AccountCloudLaunchStore: ObservableObject {
       fields["sizeId"] = .string(sizeId)
       if let sizeChoice { fields["sizeChoice"] = .string(sizeChoice) }
     }
-    if let existingLane {
+    if checkoutMode == "primary", existingLane == nil {
+      // A name without `autoName`: the server gives a start with no name one
+      // from the message, and the computer would then rename the checkout.
+      fields["checkoutMode"] = .string("primary")
+      fields["lane"] = .object(["name": .string(cloudLaunchPrimaryLaneName)])
+    } else if let existingLane {
       // Only a lane whose computer was deleted starts here (a lane with a
       // computer starts its chat on that computer): its new computer checks
       // out the lane's branch, not a fresh one from the default branch.

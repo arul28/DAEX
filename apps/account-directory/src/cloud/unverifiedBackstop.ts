@@ -82,20 +82,6 @@ export async function tightenedBar(env: CloudDb, userId: string, now: number): P
     .bind(userId, now - DAY, now - 7 * DAY).first();
 }
 
-export async function recordUnverifiedSpend(
-  env: CloudEnv,
-  userId: string,
-  kind: Kind,
-  micros: number,
-  now: number,
-  waitUntil?: CloudWaitUntil,
-) {
-  const statements = spendStatements(env, userId, kind, micros, now);
-  if (!statements.length) return;
-  const [charge] = await env.DB.batch(statements);
-  if (charge.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
-}
-
 // Include the whole boundary hour: a conservative rolling 24 to <25 hours.
 export async function unverifiedSummary(env: CloudDb, now: number) {
   const cutoff = Math.floor((now - DAY) / HOUR);

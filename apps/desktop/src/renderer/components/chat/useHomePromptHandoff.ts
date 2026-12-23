@@ -13,6 +13,7 @@ import {
   subscribeHomeSendCover,
   type HomePromptHandoff,
   type HomePromptHandoffTarget,
+  type HomePromptLaunch,
 } from "../../lib/homePromptHandoff";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import { whenChatLaunchTaken } from "../../state/chatLaunchStore";
@@ -32,6 +33,23 @@ function matchesCurrentDestination(
     bindingKey: scope.bindingKey,
     accountProjectId: scope.accountProjectId,
   });
+}
+
+/** What Home picked for a DAEX Cloud start. `operationId` is the launch id, so a retry of the same send is the same launch. */
+export type HomeCloudLaunchOptions = {
+  readonly checkoutMode?: "primary";
+  readonly sizeId?: string;
+  readonly os?: "linux" | "mac";
+  readonly operationId?: string;
+};
+
+export function homeCloudLaunchOptions(launch: HomePromptLaunch, laneId: string | null | undefined): HomeCloudLaunchOptions {
+  return {
+    ...(!laneId?.trim() && launch.laneMode === "primary" ? { checkoutMode: "primary" as const } : {}),
+    ...(launch.cloudSizeId ? { sizeId: launch.cloudSizeId } : {}),
+    ...(launch.cloudOs ? { os: launch.cloudOs } : {}),
+    ...(launch.operationId ? { operationId: launch.operationId } : {}),
+  };
 }
 
 export function stripHomeHandoffAttachmentChips(text: string): string {
@@ -72,7 +90,8 @@ export function useHomePromptHandoff(args: {
   applyDraft: (text: string) => void;
   addAttachments: (attachments: readonly AgentChatFileRef[]) => void;
   focusComposer: () => void;
-  submit: () => void;
+  /** Sends the draft with what Home picked for it. The options go with this one send only. */
+  submit: (handoff: HomePromptHandoff) => void;
   /** Runs when Home handed off a Shell or Import shelf action instead of a chat prompt. */
   onOpenShell?: () => void;
   onOpenImport?: () => void;
@@ -212,7 +231,7 @@ export function useHomePromptHandoff(args: {
           return;
         }
         setHomeSendCoverPhase(handoff.id, "submitted");
-        latest.submit();
+        latest.submit(handoff);
         submittedOperationRef.current = handoff.launch.operationId ?? null;
         handoff.onLaunchAccepted?.();
       });

@@ -12,6 +12,7 @@ import "../../desktop/src/shared/envAliasesInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 // Then: bootstrap is loaded only on demand, and this flag must not wait for it.
 import "./lib/packagedRuntimeFlag";
+import type { PublishToGithubRequestInput } from "../../desktop/src/shared/publishToGithubRequest";
 import {
   asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, BUNDLED_VERSION, buildInitializeParams, PLACEHOLDER_VERSION,
   proofCallerRootArgs, PROTOCOL_VERSION, resolveCliPathArg, VERSION,
@@ -10128,10 +10129,7 @@ function buildLanePlan(args: string[]): CliPlan {
           "result",
           "lane",
           "undoFinish",
-          collectGenericObjectArgs(args, {
-            laneId,
-            ...(mergeCommitSha ? { mergeCommitSha } : {}),
-          }),
+          { laneId, ...(mergeCommitSha ? { mergeCommitSha } : {}) },
         ),
       ],
       shapeResult: (values) => unwrapActionEnvelope(values.result),
@@ -32281,19 +32279,21 @@ function buildProjectsPlan(args: string[], target: { remote: boolean } = { remot
       label: "projects publish-github",
       steps: [actionStep("result", "project_publish", "request", {
         reason: reason.trim(),
-        ...(suggestedName?.trim() ? { suggestedName: suggestedName.trim() } : {}),
+        ...(suggestedName?.trim() ? { name: suggestedName.trim() } : {}),
         ...(owner?.trim() ? { owner: owner.trim() } : {}),
         ...(isPrivate !== undefined ? { isPrivate } : {}),
         timeoutMs,
         ...(sessionId ? { chatSessionId: sessionId } : {}),
-      })],
+      } satisfies PublishToGithubRequestInput)],
       shapeResult: (values) => unwrapActionEnvelope(values.result),
       minTimeoutMs: timeoutMs + 30_000,
       progressNotice: "Asked the user to publish this project to GitHub in the chat. Waiting for their decision...",
       formatText: (result) => {
         if (!isRecord(result)) return JSON.stringify(result);
-        const outcome = asString(result.outcome);
-        if (result.published === true || outcome === "published" || outcome === "already_github") {
+        if (result.reason === "already_github") return "This project is already on GitHub.";
+        if (result.reason === "declined") return "Publishing declined.";
+        if (result.reason === "timed_out") return "Publish request timed out.";
+        if (result.published === true) {
           const url = asString(result.htmlUrl) ?? asString(result.fullName) ?? "GitHub";
           return [asString(result.message) ?? "Published to " + url + ".", asString(result.recoveryNote)].filter(Boolean).join("\n");
         }
@@ -36977,17 +36977,12 @@ async function runServe(
       },
     );
     // A paired controller can copy before the first project runtime boots.
-    const { createDaexGitTokenClient } = await import("../../desktop/src/main/services/codeHosts/daexGitTokenClient");
-    const { resolveAccountProjectIdByDaexSlug } = await import("./services/projects/accountProjectSync");
+    const { cliGitTokenClient } = await import("./services/github/cliGitTokenClient");
     const service = createProjectScaffoldService({
       logger: headlessProjectLogger,
       githubService,
-      getDaexGitTokenClient: () => createDaexGitTokenClient({
-        ...brainGithubAccountOptions(),
-        getMachineKey: () => process.env.ADE_MACHINE_KEY?.trim() || machineCloudRelayStore.getMachineIdentity().machineKey,
-        resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(layout.adeDir, brainAccountUserId(), slug),
-        logger: headlessProjectLogger,
-      }),
+      getDaexGitTokenClient: () => cliGitTokenClient(brainAccountAuthService, headlessProjectLogger, layout.adeDir,
+        () => process.env.ADE_MACHINE_KEY?.trim() || machineCloudRelayStore.getMachineIdentity().machineKey),
     });
     const cloneWithHydration = async (input: Parameters<typeof service.cloneRepository>[0]) => {
       if (!isDaexHostedRemote(input.url) && stores && brainAccountAuthService.getStatus().signedIn) {
@@ -37012,9 +37007,10 @@ async function runServe(
         holdCloudWork("first_clone", 30 * 60_000, () => cloneWithHydration(input)),
     };
   };
-  const copies = createProjectCopyService(projectRegistry, brainAccountUserId,
-    async (input) => (await createHeadlessProjectScaffoldService()).cloneRepository(input),
-    brainProductAnalytics);
+  const copies = createProjectCopyService({
+    registry: projectRegistry, user: brainAccountUserId, analytics: brainProductAnalytics,
+    clone: async (input) => (await createHeadlessProjectScaffoldService()).cloneRepository(input),
+  });
   const resolveHeadlessMobileProjectRoot = async (
     rootPath: string | null | undefined,
   ): Promise<string> => {
@@ -52302,13 +52298,11 @@ async function main(): Promise<void> {
       const [
         { createBrainGitTokens, formatGitCredentialMissingMessage, readHostedCredential, runGitCredentialHelper },
         { getSignedInAccountAccessToken },
-        { createDaexGitTokenClient },
-        { resolveAccountProjectIdByDaexSlug },
+        { cliGitTokenClient },
       ] = await Promise.all([
         import("./services/github/gitCredentialHelper"),
         import("./services/account/accountAuthService"),
-        import("../../desktop/src/main/services/codeHosts/daexGitTokenClient"),
-        import("./services/projects/accountProjectSync"),
+        import("./services/github/cliGitTokenClient"),
       ]);
       const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
       if (configureOutboundProxyFromEnv(process.env, quiet)) {
@@ -52330,25 +52324,19 @@ async function main(): Promise<void> {
         },
         getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
       });
-      const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
-      const daexTokenClient = createDaexGitTokenClient({
-        getMachineKey: () => process.env.ADE_MACHINE_KEY?.trim() || createSyncCloudRelayStore({
-          filePath: path.join(resolveMachineAdeLayout().secretsDir, "sync-cloud-relay.json"),
-        }).getMachineIdentity().machineKey,
-        resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(resolveMachineAdeDir(), accountAuth.getStatus().userId, slug),
-        getAccountAccessToken: (options) => getSignedInAccountAccessToken(accountAuth, options),
-        getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
-        logger: quiet,
-      });
-      const brainTokens = createBrainGitTokens({ env: process.env, sockDir: resolveMachineAdeLayout().sockDir });
+      const daexTokenClient = cliGitTokenClient(accountAuth, quiet);
+      const brainTokens = createBrainGitTokens({ env: process.env, sockDir: resolveMachineAdeLayout().sockDir, logger: quiet });
       let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {
         readToken: async ({ owner }) => {
           resolvedOwner = owner ?? (await githubService.detectRepo())?.owner ?? null;
           return await githubService.getGitTransportTokenOrThrowAsync({ owner: resolvedOwner });
         },
-        readDaexToken: ({ slug }) => readHostedCredential(async (scope) =>
-          await brainTokens.read(slug, scope) ?? (await daexTokenClient.getTokenForSlug(slug, scope))?.token ?? null),
+        readDaexToken: ({ slug }) => readHostedCredential(async (scope) => {
+          const brokerToken = await brainTokens.read(slug, scope);
+          if (brokerToken || brainTokens.required) return brokerToken;
+          return (await daexTokenClient.getTokenForSlug(slug, scope))?.token ?? null;
+        }),
         forgetDaexToken: ({ slug, token }) => brainTokens.forget(slug, token),
         describeFailure: ({ owner, error }) => {
           // Only attach cached App state when lookup genuinely found no credential;

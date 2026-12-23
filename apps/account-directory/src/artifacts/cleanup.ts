@@ -1,5 +1,6 @@
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { artifacts, DeletionRefusedError, deleteRepository, missing, type ArtifactsEnv } from "./binding";
+import { CREATION_GRACE_MS } from "./contract";
 import { inventory, isManifest, uniqueSaves, verifyDestination, type Manifest } from "./manifest";
 
 type Candidate = {
@@ -37,6 +38,8 @@ async function verifyBackup(env: CloudEnv, row: Candidate, now: number) {
 export async function runHostedRepoCleanupCron(env: CloudEnv, now: number) {
   const expiry = now - 900_000;
   await env.DB.batch([
+    env.DB.prepare(`update daex_hosted_repos set state = 'pending_delete', create_request_id = null, delete_after_at = ?, updated_at = ?
+      where state = 'creating' and created_at <= ?`).bind(now, now, now - CREATION_GRACE_MS),
     env.DB.prepare("delete from daex_hosted_pushes where expires_at <= ?").bind(now),
     env.DB.prepare("update daex_hosted_repo_publish_moves set state = 'aborted', updated_at = ? where (state = 'frozen' and frozen_at <= ?) or (state = 'checking' and updated_at <= ?)").bind(now, expiry, expiry),
     env.DB.prepare("update daex_hosted_repos set state = 'active', frozen_at = null, updated_at = ? where state = 'frozen_for_publish' and frozen_at <= ?").bind(now, expiry),
@@ -64,11 +67,13 @@ export async function runHostedRepoCleanupCron(env: CloudEnv, now: number) {
       // has no refs left to inventory and needs only the D1 transition.
       let absent = false;
       if (row.claimed_at != null) {
-        const repo = await artifacts(env)!.get(row.slug);
-        try { await repo.info(); } catch (error) {
+        try {
+          const repo = await artifacts(env)!.get(row.slug);
+          try { await repo.info(); } finally { repo[Symbol.dispose]?.(); }
+        } catch (error) {
           if (!missing(error)) throw error;
           absent = true;
-        } finally { repo[Symbol.dispose]?.(); }
+        }
       }
       const check = absent ? "verified" : await verifyBackup(env, row, now);
       if (check !== "verified") {
@@ -78,13 +83,13 @@ export async function runHostedRepoCleanupCron(env: CloudEnv, now: number) {
       // The claim and restore guards serialize in D1. Once physical deletion
       // might have begun, an ambiguous response must never allow a revival.
       const claim = await env.DB.prepare(`insert into daex_hosted_cleanup(project_id,claimed_at,next_cleanup_attempt_at)
-        select r.project_id, ?, ? from daex_hosted_repos r join account_projects p on p.id = r.project_id and p.user_id = r.user_id
+        select r.project_id, ?, ? from daex_hosted_repos r left join account_projects p on p.id = r.project_id and p.user_id = r.user_id
         where r.project_id = ? and r.user_id = ? and r.slug = ? and r.namespace = ? and r.state = ?
           and r.delete_after_at = ? and r.delete_after_at <= ? and r.published_github_repo_id is ?
           and r.hard_locked_at is null and not exists(select 1 from account_erasures where user_id = r.user_id)
           and not exists(select 1 from daex_hosted_pushes where project_id = r.project_id and expires_at > ?)
           and (
-            (r.state = 'pending_delete' and p.host = 'daex' and p.removed_at is not null)
+            (r.state = 'pending_delete' and (p.id is null or (p.host = 'daex' and p.removed_at is not null)))
             or (r.state = 'published_locked' and p.host = 'github.com' and p.repo_id = r.published_github_repo_id
               and exists (select 1 from daex_hosted_repo_publish_moves m join daex_hosted_publish_manifests f using(move_id)
                 where m.project_id = r.project_id and m.user_id = r.user_id and m.state = 'switched'
@@ -125,12 +130,19 @@ export async function eraseHosted(env: ArtifactsEnv & { DB: D1Database }, userId
       create_request_id = null, last_known_main_oid = null, previous_main_oid = null, published_github_repo_key = null,
       published_github_repo_id = null where user_id = ?`).bind(Date.now(), userId),
   ]);
-  const { results } = await db.prepare("select slug,namespace from daex_hosted_repos where user_id = ?")
-    .bind(userId).all<{ slug: string; namespace: string }>();
+  const { results } = await db.prepare(`select slug,namespace,
+    (state = 'creating' or (state = 'pending_delete' and delete_after_at > ?
+      and not exists(select 1 from account_projects p where p.id = r.project_id)))
+      and created_at > ? as settling
+    from daex_hosted_repos r where user_id = ?`)
+    .bind(Date.now(), Date.now() - CREATION_GRACE_MS, userId).all<{ slug: string; namespace: string; settling: number }>();
   let failed = false;
   for (let i = 0; i < results.length; i += 4) {
     const batch = await Promise.allSettled(results.slice(i, i + 4).map(async (row) => {
       if (row.namespace !== env.ARTIFACTS_NAMESPACE) throw new Error("Repository namespace changed");
+      // A 404 during an in-flight create is not proof of deletion. Keep the
+      // hard-locked intent for the next erasure pass.
+      if (row.settling) throw new Error("Creation in progress");
       await deleteRepository(env, row.slug);
       await db.prepare("delete from daex_hosted_repos where user_id = ? and slug = ? and namespace = ?")
         .bind(userId, row.slug, row.namespace).run();

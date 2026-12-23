@@ -43,6 +43,15 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+it.each(["expo", "swiftui"] as const)("commits all generated %s starter files", async (template) => {
+  const service = createProjectScaffoldService({
+    logger: { warn() {}, info() {}, debug() {}, error() {} } as never, githubService: {} as never,
+  });
+  const { rootPath } = await service.createLocalProject({ template, name: "Starter", parentDir: root, initialCommit: true });
+  expect(git("-C", rootPath, "ls-tree", "-r", "--name-only", "HEAD")).toMatch(template === "expo" ? /package\.json/ : /\.swift/);
+  expect(git("-C", rootPath, "status", "--porcelain")).toBe("");
+});
+
 it("keeps the checkout and isolated helper when initial push verification goes offline", async () => {
   const home = path.join(root, "home");
   vi.stubEnv("ADE_HOME", home);
@@ -210,7 +219,7 @@ it("answers a second undo with the first one, so the next merge still brings the
   expect(fs.readFileSync(path.join(cwd, "feature"), "utf8")).toBe("lane work");
   // An older merge that main no longer has cannot be undone into an empty commit.
   await service.undoLaneFinish(args);
-  await expect(service.undoLaneFinish({ ...args, mergeCommitSha: merged.mergeCommitSha })).rejects.toMatchObject({ code: "nothing_to_undo" });
+  await expect(service.undoLaneFinish({ ...args, mergeCommitSha: merged.mergeCommitSha })).rejects.toMatchObject({ code: "invalid_undo_commit" });
 });
 
 // A folder without write permission stops Git like an open file does on Windows. Root ignores it.
@@ -260,6 +269,15 @@ it("names the file and commit of a secret in public history, and lets harmless n
   git("add", "-f", ".env");
   git("commit", "-qm", "env");
   await expect(checkPublishHistory(cwd, false)).rejects.toThrow("'.env' (commit");
+});
+
+it("checks every public blob pathname, including copies of safe files after a secret-looking directory", async () => {
+  fs.mkdirSync(path.join(cwd, "empty.key"));
+  fs.writeFileSync(path.join(cwd, "empty.key", "file"), "safe");
+  fs.writeFileSync(path.join(cwd, ".env"), "safe");
+  git("add", "-f", ".");
+  git("commit", "-qm", "copy");
+  await expect(checkPublishHistory(cwd, false)).rejects.toThrow("'.env'");
 });
 
 it("checks public history on outgoing branches even when HEAD is clean", async () => {
@@ -316,10 +334,16 @@ it("serializes publish after a private push and resumes a verified transfer afte
       return result;
     }
     if (args.includes("push")) githubPushes++;
-    return runGit(args.map((arg) => arg === "origin" ? source : arg === github ? destination : arg), opts);
+    return runGit(args.map((arg) => arg === "origin" || arg === hosted ? source : arg === github ? destination : arg), opts);
   });
   expect((await createDaexAutoSaveService().saveLaneSnapshot(saveArgs())).status).toBe("saved");
   expect(await pending).toBeInstanceOf(Error);
+  git("tag", "-f", "v1", frozen);
+  await expect(publish()).rejects.toMatchObject({ code: "repo_name_taken" });
+  git("tag", "-f", "v1", tip);
+  git("reset", "--soft", frozen);
+  await expect(publish()).rejects.toMatchObject({ code: "repo_name_taken" });
+  git("reset", "--soft", tip);
   // Work goes on between the tries: a new lane's branch, and a commit on main.
   git("branch", "new-lane", frozen);
   git("commit", "--allow-empty", "-qm", "later");

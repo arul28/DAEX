@@ -173,9 +173,8 @@ export function githubRepoIdentityFromOrigin(origin: string | null | undefined):
 /** The DAEX-hosted repository a folder's origin names, or null when not a DAEX remote. */
 export function daexRepoIdentityFromOrigin(
   origin: string | null | undefined,
-  extraDaexHosts?: readonly string[],
 ): DaexRepoIdentity | null {
-  const ref = parseCodeHostRemote(origin, extraDaexHosts);
+  const ref = parseCodeHostRemote(origin);
   if (!ref || ref.kind !== "daex" || !ref.stableId) return null;
   const gitHost = daexGitHostFromRef(ref) ?? "git.ade-app.dev";
   return {
@@ -190,9 +189,8 @@ export function daexRepoIdentityFromOrigin(
 /** Which kind of remote a folder's origin is (see `ProjectOriginKind`). */
 export function projectOriginKind(
   origin: string | null | undefined,
-  extraDaexHosts?: readonly string[],
 ): ProjectOriginKind {
-  const ref = parseCodeHostRemote(origin, extraDaexHosts);
+  const ref = parseCodeHostRemote(origin);
   if (!ref || ref.kind === "local") return "local_only";
   return ref.kind;
 }

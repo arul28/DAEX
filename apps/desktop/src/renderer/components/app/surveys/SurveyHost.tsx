@@ -1,4 +1,5 @@
 import { subscribeVisibleTurnFinished } from "../../../lib/visibleTurnFinished";
+import { reportQuietFailure } from "../../../lib/quietFailure";
 import { lazy, Suspense, useEffect, useState } from "react";
 import type { ProductSurvey } from "../../../../shared/types/productSurveys";
 import { onboardingSettledBeforeThisLaunch } from "../../../onboarding/onboardingProgress";
@@ -35,6 +36,11 @@ export function SurveyHost(): JSX.Element | null {
     let deadline = 0;
     let page = "";
     let idle: number | undefined;
+    // Moves on with each touch of the window: an answer for an older idle spell waits for the next quiet spell.
+    let idleGeneration = 0;
+    let asking = false;
+    let askAgain = false;
+    let bufferedSurvey: ProductSurvey | null = null;
     const quiet = () => {
       if (!document.hasFocus() || document.hidden || location.href !== page || Date.now() >= deadline) return false;
       if (document.querySelector('[role="dialog"],[role="menu"],[role="alertdialog"],[data-onboarding-tour], [data-launch-state="running"],[aria-label="Stop generating"],[data-onboarding-hint]')) return false;
@@ -43,21 +49,47 @@ export function SurveyHost(): JSX.Element | null {
       return !Array.from(document.querySelectorAll('textarea,[contenteditable="true"]')).some((el) =>
         el.getClientRects().length && (el instanceof HTMLTextAreaElement ? el.value : el.textContent)?.trim());
     };
-    const drop = () => { deadline = 0; window.clearTimeout(idle); };
+    const drop = () => { idleGeneration += 1; deadline = 0; window.clearTimeout(idle); };
+    const askService = async () => {
+      // One request at a time: the spell that ended during it asks once it is back.
+      if (asking) {
+        askAgain = true;
+        return;
+      }
+      if (!quiet() || !unaskedAllowed()) return;
+      if (bufferedSurvey) {
+        const next = bufferedSurvey;
+        bufferedSurvey = null;
+        eligible = false;
+        drop();
+        setSurvey(next);
+        return;
+      }
+      const generation = idleGeneration;
+      asking = true;
+      askAgain = false;
+      const next = await bridge.getEligible().catch((error: unknown) => {
+        reportQuietFailure("survey", "eligibility", error);
+        return null;
+      });
+      asking = false;
+      if (cancelled) return;
+      if (next && generation === idleGeneration && quiet() && unaskedAllowed()) {
+        eligible = false;
+        drop();
+        setSurvey(next);
+      } else {
+        if (next) bufferedSurvey = next;
+        if (askAgain) void askService();
+      }
+    };
     const activity = (event?: Event) => {
+      idleGeneration += 1;
+      askAgain = false;
       window.clearTimeout(idle);
       if (event instanceof KeyboardEvent && event.key === "Enter" && !event.shiftKey) return drop();
       if (!deadline || Date.now() + 15000 >= deadline) return;
-      idle = window.setTimeout(async () => {
-        if (!quiet() || !unaskedAllowed()) return;
-        const turn = deadline;
-        const next = await bridge.getEligible().catch(() => null);
-        if (!cancelled && next && deadline === turn && quiet() && unaskedAllowed()) {
-          eligible = false;
-          drop();
-          setSurvey(next);
-        }
-      }, 15000);
+      idle = window.setTimeout(() => void askService(), 15000);
     };
     const unsubscribe = subscribeVisibleTurnFinished(({ completedAt }) => {
       if (!eligible || document.hidden || !document.hasFocus()) return;

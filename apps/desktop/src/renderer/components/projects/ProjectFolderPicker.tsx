@@ -2,6 +2,7 @@ import { ArrowLeft, ArrowUp, CaretRight, FolderSimple, House } from "@phosphor-i
 import { useEffect, useRef, useState } from "react";
 import type { ProjectBrowseResult } from "../../../shared/types";
 import { Dialog } from "../ui/dialog";
+import { Banner } from "../ui/notice";
 import { MiddleTruncatedPath, welcomeDisplayPath } from "./projectPathText";
 import "./projectFlow.css";
 
@@ -285,23 +286,34 @@ function Browser({ targetId, initialPath, childFolderName, onSelect, onOpenChang
             </button>
           );
         })}
-        {!page?.entries.length ? (
+        {error ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "project-folder-unavailable",
+              tone: "warning",
+              title: "Folder unavailable",
+              detail: "Check the path and permissions.",
+              report: false,
+            }}
+          />
+        ) : !page?.entries.length ? (
           <p role="status" className="p-3 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-            {error
-              ? "Folder unavailable. Check the path and permissions."
-              : !page
-                ? "Reading folders..."
-                : selected
-                  ? "Empty folder"
-                  : "No matching folders"}
+            {!page ? "Reading folders..." : selected ? "Empty folder" : "No matching folders"}
           </p>
         ) : null}
       </div>
 
       {preview && /[\\/](OneDrive|Dropbox|iCloud Drive|Google Drive)/i.test(preview) ? (
-        <p className="m-0 text-[11.5px]" style={{ color: "var(--kit-warn)" }}>
-          File syncing may interrupt Git operations in this folder.
-        </p>
+        <Banner
+          layout="inline"
+          model={{
+            id: "project-folder-file-sync",
+            tone: "warning",
+            title: "File syncing may interrupt Git operations in this folder.",
+            report: false,
+          }}
+        />
       ) : null}
 
       {/* Footer: final path with folder name highlighted in accent + actions */}

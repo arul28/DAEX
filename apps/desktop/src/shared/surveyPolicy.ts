@@ -154,7 +154,7 @@ export function parseSurveysResponse(body: unknown, nowMs: number): ProductSurve
     const rawQuestions = Array.isArray(value.questions) ? value.questions : [];
     if (rawQuestions.length === 0 || rawQuestions.length > MAX_QUESTIONS) continue;
     const questions = rawQuestions.map(parseQuestion);
-    if (questions.some((question) => question == null)) continue;
+    if (questions.some((question) => question == null) || new Set(questions.map((q) => q?.id)).size !== questions.length) continue;
     const iteration = typeof value.current_iteration === "number" && Number.isInteger(value.current_iteration)
       ? value.current_iteration
       : null;
@@ -262,6 +262,8 @@ export function validateSurveyAnswers(
   const out: Record<string, ProductSurveyAnswer> = Object.create(null);
   for (const question of survey.questions) {
     const raw = Object.prototype.hasOwnProperty.call(input, question.id) ? input[question.id] : undefined;
+    if ((typeof raw === "string" && raw.length > SURVEY_RESPONSE_MAX_LENGTH)
+      || (Array.isArray(raw) && raw.some((item) => typeof item !== "string" || item.length > SURVEY_RESPONSE_MAX_LENGTH))) return null;
     const empty = raw == null || raw === "" || (Array.isArray(raw) && raw.length === 0);
     if (empty) {
       if (question.optional || question.type === "link") continue;

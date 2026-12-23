@@ -4,7 +4,7 @@ import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { artifacts, artifactsGitHost, type ArtifactsRepoHandle, type Refs } from "./binding";
 import type { GitScope } from "./contract";
 import { denied, verifyToken, type HostedRow } from "./tokens";
-import { meter, pushAllowance } from "./usage";
+import { meter, reservePush } from "./usage";
 
 export const isGitProxyRequest = (url: URL, env: CloudEnv) => url.hostname === artifactsGitHost(env);
 const MAX_PUSH = 64 * 1024 * 1024;
@@ -250,17 +250,20 @@ async function prunePins(env: CloudEnv, row: HostedRow, repo: ArtifactsRepoHandl
   if (oldest.length) await updatePins(recovery.upstream, recovery.token, oldest, true);
 }
 
-async function confirmPush(env: CloudEnv, row: HostedRow, change: MainUpdate, accepted: boolean, recovery?: Recovery) {
+const UNKNOWN_PUSH_SETTLE_MS = 30_000;
+
+async function confirmPush(env: CloudEnv, row: HostedRow, change: MainUpdate, outcome: PushOutcome, recovery?: Recovery): Promise<boolean> {
   const repo = await artifacts(env)!.get(row.slug);
   try {
-    // A failed response can also mean a lost acknowledgement. Only undo
-    // the pin if the authoritative branch still points at the old commit.
+    // A failed or cancelled response can mean the provider is still applying
+    // the pack. Only undo the recovery pin on a confirmed rejection when the
+    // authoritative branch still points at the old commit.
     const current = await tip(repo, row.default_branch);
     if (recovery) {
-      if (!accepted && current === change.old) await updatePins(recovery.upstream, recovery.token, [recovery.pin], true);
+      if (outcome === "rejected" && current === change.old) await updatePins(recovery.upstream, recovery.token, [recovery.pin], true);
       else await prunePins(env, row, repo, recovery);
     }
-    if (current !== change.next) return;
+    if (current !== change.next) return false;
     if (change.old !== ZERO) {
       const log = await repo.log({ ref: change.next, limit: 64 });
       // A full page cannot prove divergence. Long fast-forwards are common.
@@ -275,24 +278,33 @@ async function confirmPush(env: CloudEnv, row: HostedRow, change: MainUpdate, ac
     await env.DB.prepare(`update daex_hosted_repos set previous_main_oid = ?, last_known_main_oid = ?
       where project_id = ? and (last_known_main_oid is null or last_known_main_oid = ?)`)
       .bind(change.old === ZERO ? null : change.old, change.next, row.project_id, change.old).run();
+    return true;
   } finally { repo[Symbol.dispose]?.(); }
 }
 
 // Relay bytes under downstream backpressure. Keep only a bounded status
 // report for accounting, never a second branch of the request or response.
-function receiveBody(body: ReadableStream<Uint8Array>, report: boolean, finish: (ok: boolean) => Promise<void>) {
+type PushOutcome = "accepted" | "rejected" | "unknown";
+function receiveBody(body: ReadableStream<Uint8Array>, report: boolean, finish: (outcome: PushOutcome) => Promise<void>) {
   const reader = body.getReader();
   let status = new Uint8Array(0), size = 0;
   let finished: Promise<void> | undefined;
-  const complete = (ok: boolean) => finished ??= finish(ok);
-  function accepted() {
-    if (!size) return !report;
-    if (size > MAX_COMMANDS) return false;
+  const complete = (outcome: PushOutcome) => finished ??= finish(outcome);
+  function outcome(): PushOutcome {
+    if (!size && !report) return "accepted";
+    if (!size || size > MAX_COMMANDS) return "unknown";
     try {
       const lines = decodePackets(status.subarray(0, size), status[4] <= 3);
-      return lines.shift() === "unpack ok" && lines.pop() === "" && lines.some((line) => line.startsWith("ok "))
-        && lines.every((line) => line.startsWith("ok ") || line.startsWith("option "));
-    } catch { return false; }
+      const unpack = lines.shift();
+      lines.pop(); // decodePackets requires the terminal flush.
+      if (unpack !== "unpack ok") return unpack?.startsWith("unpack ") ? "rejected" : "unknown";
+      // Without atomic, one successful ref can retain the entire pack.
+      if (lines.some((line) => line.startsWith("ok "))) return "accepted";
+      if (lines.length && lines.every((line) => line.startsWith("ng "))) return "rejected";
+    } catch {
+      reportCloudFailure("artifacts.push_status_invalid", { surface: "worker", component: "artifacts-proxy" }, "artifacts");
+    }
+    return "unknown";
   }
   return new ReadableStream<Uint8Array<ArrayBuffer>>({
     async pull(controller) {
@@ -300,7 +312,7 @@ function receiveBody(body: ReadableStream<Uint8Array>, report: boolean, finish: 
         const chunk = await reader.read();
         if (finished) return;
         if (chunk.done) {
-          await complete(accepted());
+          await complete(outcome());
           controller.close();
           return;
         }
@@ -316,13 +328,13 @@ function receiveBody(body: ReadableStream<Uint8Array>, report: boolean, finish: 
         size = next;
         controller.enqueue(chunk.value as Uint8Array<ArrayBuffer>);
       } catch (error) {
-        await complete(false);
+        await complete("unknown");
         controller.error(error);
       }
     },
     async cancel(reason) {
       void reader.cancel(reason).catch(() => {});
-      await complete(false);
+      await complete("unknown");
     },
   }, { highWaterMark: 0 });
 }
@@ -345,37 +357,15 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
   const refusal = await denied(env, request, row, write, now, row.scope === "read");
   if (refusal) return plain(refusal.status, refusal.message);
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
-  const reportProxyPushLimit = (reason: "push_too_large" | "commands_too_large" | "upstream_413"): void => {
-    captureArtifactsEvent(
-      env,
-      waitUntil,
-      row.user_id,
-      { action: "proxy_push_limit", httpStatus: 413, reason },
-      row.project_id,
-      now,
-    );
-    reportCloudFailure(
-      "artifacts.proxy_push_limit",
-      { surface: "worker", component: "artifacts-proxy", code: reason },
-      "artifacts",
-      { status: 413 },
-    );
-  };
-  const reportProxyUpstreamError = (
+  const reportProxyFailure = (
     status: number,
-    reason: "storage_unavailable" | "upstream_5xx" | "upstream_error",
+    reason: "push_too_large" | "commands_too_large" | "upstream_413" | "storage_unavailable" | "upstream_5xx" | "upstream_error",
     upstreamStatus?: number,
   ): void => {
-    captureArtifactsEvent(
-      env,
-      waitUntil,
-      row.user_id,
-      { action: "proxy_upstream_error", httpStatus: status, reason },
-      row.project_id,
-      now,
-    );
+    const action = status === 413 ? "proxy_push_limit" : "proxy_upstream_error";
+    captureArtifactsEvent(env, waitUntil, row.user_id, { action, httpStatus: status, reason }, row.project_id, now);
     reportCloudFailure(
-      "artifacts.proxy_upstream_error",
+      "artifacts." + action,
       { surface: "worker", component: "artifacts-proxy", code: reason },
       "artifacts",
       { status, ...(upstreamStatus != null ? { upstreamStatus } : {}) },
@@ -383,7 +373,7 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
   };
   const namespace = artifacts(env);
   if (!namespace || row.namespace !== env.ARTIFACTS_NAMESPACE) {
-    reportProxyUpstreamError(503, "storage_unavailable");
+    reportProxyFailure(503, "storage_unavailable");
     return plain(503, "Storage unavailable.");
   }
   let body = request.body;
@@ -394,36 +384,59 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
   let recovery: Recovery | undefined;
   let report = false, probe = false;
   let allowance = Infinity;
+  let fallback: PushOutcome = "rejected";
   const quotaExceeded = () => plain(413, "storage_quota_exceeded: Project or account storage limit exceeded.");
-  const record = (pushed: boolean) => meter(env, row, now, pushed, received, waitUntil)
-    .catch(() => reportCloudFailure("artifacts.meter_or_tip_failed",
-      { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" }, "artifacts"));
-  const finish = async (id: string, accepted: boolean) => {
+  const record = (push?: { leaseId: string; ambiguous: boolean }) =>
+    meter(env, row, now, !!push, Math.min(received, allowance), waitUntil, push)
+      .then(() => true)
+      .catch(() => {
+        reportCloudFailure("artifacts.meter_or_tip_failed",
+          { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" }, "artifacts");
+        return false;
+      });
+  const finish = async (id: string, outcome: PushOutcome) => {
+    let metered = outcome === "rejected" || probe;
+    let settledMain = false;
     try {
-      if (change) await confirmPush(env, row, change, accepted, recovery).catch(() => reportCloudFailure(
-        "artifacts.confirm_push_failed", { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" }, "artifacts",
-      ));
-      if (accepted && !probe) await record(true);
+      if (outcome !== "rejected" && !probe) metered = await record({ leaseId: id, ambiguous: outcome === "unknown" });
+      if (change && (recovery || outcome !== "rejected")) {
+        settledMain = await confirmPush(env, row, change, outcome, recovery).catch(() => {
+          reportCloudFailure(
+            "artifacts.confirm_push_failed", { projectId: row.project_id, surface: "worker", component: "artifacts-proxy" }, "artifacts",
+          );
+          return false;
+        });
+      }
     } finally {
-      await env.DB.prepare("delete from daex_hosted_pushes where lease_id = ?").bind(id).run()
-        .catch(() => reportCloudFailure("artifacts.lease_release_failed",
-          { surface: "worker", component: "artifacts-proxy" }, "artifacts"));
+      if (!metered) {
+        // Keep the reservation row intact so uncommitted bytes stay counted
+        // and publish freeze stays blocked until reconciliation or expiry.
+      } else if (outcome === "unknown" && !probe && !settledMain) {
+        // Metering already cleared reserved_bytes; keep a short settle window
+        // so publish/freeze does not race an in-flight provider update.
+        await env.DB.prepare("update daex_hosted_pushes set expires_at = min(expires_at, ?) where lease_id = ?")
+          .bind(Date.now() + UNKNOWN_PUSH_SETTLE_MS, id).run()
+          .catch(() => reportCloudFailure("artifacts.lease_release_failed",
+            { surface: "worker", component: "artifacts-proxy" }, "artifacts"));
+      } else {
+        await env.DB.prepare("delete from daex_hosted_pushes where lease_id = ?").bind(id).run()
+          .catch(() => reportCloudFailure("artifacts.lease_release_failed",
+            { surface: "worker", component: "artifacts-proxy" }, "artifacts"));
+      }
     }
   };
   try {
     if (!get && write) {
-      if (Number(request.headers.get("content-length")) > MAX_PUSH) {
-        reportProxyPushLimit("push_too_large");
+      const length = request.headers.get("content-length");
+      const declared = length == null ? null : Number(length);
+      if (declared != null && (!Number.isSafeInteger(declared) || declared <= 0)) return invalid();
+      if (declared != null && declared > MAX_PUSH) {
+        reportProxyFailure(413, "push_too_large");
         return plain(413, "Push exceeds 64 MiB.");
       }
       if (!body) return invalid();
       const encoding = request.headers.get("content-encoding")?.toLowerCase() ?? "identity";
       if (encoding !== "identity" && encoding !== "gzip") return plain(415, "Unsupported encoding.");
-      allowance = await pushAllowance(env, row, now);
-      if (allowance <= 0 || Number(request.headers.get("content-length")) > allowance) {
-        discardBody(request);
-        return quotaExceeded();
-      }
       let inspecting = true;
       const source = body.getReader();
       const [inspect, replay] = new ReadableStream<Uint8Array<ArrayBuffer>>({
@@ -445,6 +458,15 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
         : inspect;
       ({ update: change, report, probe } = await commands(decoded, row.default_branch));
       inspecting = false;
+      if (declared != null && received > declared) throw invalid();
+      const claim = await reservePush(env, row, declared ?? received, declared ?? (probe ? received : MAX_PUSH));
+      if (!claim) {
+        void replay.cancel().catch(() => {});
+        return quotaExceeded();
+      }
+      lease = claim.id;
+      allowance = claim.bytes;
+      if (received > allowance) throw quotaExceeded();
     }
     repo = await namespace.get(slug);
     if (change && row.last_known_main_oid !== change.old) {
@@ -452,17 +474,6 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
       // A previous confirmation may have failed. Do not overwrite a concurrent confirmation.
       await env.DB.prepare("update daex_hosted_repos set last_known_main_oid = ? where project_id = ? and last_known_main_oid is ?")
         .bind(change.old, row.project_id, row.last_known_main_oid).run();
-    }
-    if (write && !get) {
-      if (received > allowance) throw quotaExceeded();
-      const id = crypto.randomUUID();
-      const at = Date.now();
-      const claim = await env.DB.prepare(`insert into daex_hosted_pushes
-        select ?, project_id, user_id, ? from daex_hosted_repos r where project_id = ? and state = 'active'
-        and hard_locked_at is null and not exists(select 1 from account_erasures where user_id = r.user_id)
-        and not exists(select 1 from cloud_blocks where user_id = r.user_id)`).bind(id, at + 900_000, row.project_id).run();
-      if (!claim.meta.changes) throw plain(403, "The project is read-only.");
-      lease = id;
     }
     const upstream = await upstreamUrl(env, row, repo) + action + (get ? "?service=" + service : "");
     const headers = new Headers();
@@ -479,6 +490,8 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
         await updatePins(upstream, token, [pin], false);
         recovery = { upstream, token, pin };
       }
+      // After dispatch, a lost acknowledgement cannot prove that no refs moved.
+      fallback = "unknown";
       const response = await fetch(upstream, { method: request.method, headers, body, redirect: "manual",
         signal: AbortSignal.timeout(lease ? 840_000 : get ? 15_000 : 120_000) });
       if (response.status === 401) cache.delete(key);
@@ -487,12 +500,13 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
         continue;
       }
       if (!response.ok) {
+        if (response.status < 500) fallback = "rejected";
         discardBody(response);
         if (response.status === 413) {
-          reportProxyPushLimit("upstream_413");
+          reportProxyFailure(413, "upstream_413");
           return plain(413, "Git storage refused this request.");
         }
-        reportProxyUpstreamError(502, response.status >= 500 ? "upstream_5xx" : "upstream_error", response.status);
+        reportProxyFailure(502, response.status >= 500 ? "upstream_5xx" : "upstream_error", response.status);
         return plain(502, "Git storage refused this request.");
       }
       const safe = new Headers({ "cache-control": "private, no-store" });
@@ -502,8 +516,8 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
       }
       if (lease && response.body) {
         const id = lease;
-        const stream = receiveBody(response.body, report, (ok) => {
-          const work = finish(id, ok && response.status === 200);
+        const stream = receiveBody(response.body, report, (outcome) => {
+          const work = finish(id, response.status === 200 ? outcome : "unknown");
           ctx?.waitUntil(work);
           return work;
         });
@@ -512,7 +526,7 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
         return result;
       }
       if (!lease) {
-        const work = record(false);
+        const work = record();
         if (ctx) ctx.waitUntil(work);
         else await work;
       }
@@ -526,20 +540,24 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
     }
     if (received > MAX_PUSH) {
       if (error instanceof Response) discardBody(error);
-      reportProxyPushLimit("push_too_large");
+      reportProxyFailure(413, "push_too_large");
       return plain(413, "Push exceeds 64 MiB.");
     }
     if (error instanceof Response) {
       if (error.status === 413) {
-        reportProxyPushLimit("commands_too_large");
+        reportProxyFailure(413, "commands_too_large");
       }
       return error;
     }
     if (!repo && write && !get && error instanceof TypeError) return invalid();
-    reportProxyUpstreamError(502, "upstream_error");
+    reportProxyFailure(502, "upstream_error");
   } finally {
     repo?.[Symbol.dispose]?.();
-    if (lease) await finish(lease, false);
+    if (lease) {
+      const work = finish(lease, fallback);
+      ctx?.waitUntil(work);
+      await work;
+    }
   }
   return plain(502, "Git storage unavailable.");
 }

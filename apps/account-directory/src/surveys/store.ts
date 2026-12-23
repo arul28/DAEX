@@ -1,12 +1,13 @@
 import { workerKeyedHash } from "../cloud/freePlan";
 import { fail, json } from "../cloud/http";
-import type { CloudEnv } from "../cloud/store";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { accountDistinctId, sha256Hex } from "../sinkUtils";
 import { catalog, deliver, eventProperties, submissionUuid, surveyTarget } from "./analytics";
 import { DAY, SURVEY_ID, type Receipt, type SurveyEvent, type SurveyOffer, type SurveyOfferRequest } from "./contract";
 
 type Surface = "web" | "desktop";
 const cooldown = 21 * DAY;
+const claimMs = 10_000; // Longer than the delivery timeout, including across offer expiry.
 const conflict = () => fail("survey_conflict", "This survey is no longer available.", 409);
 const schemaHash = (schema: object) => sha256Hex(JSON.stringify(schema));
 
@@ -23,7 +24,7 @@ export async function reserveOffer(env: CloudEnv, userId: string, surface: Surfa
     && Number.isSafeInteger(prior.lastShownAtMs) && prior.lastShownAtMs > 0;
   const shownAt = reconcile ? Math.min(now, prior.lastShownAtMs) : 0;
   const ids = reconcile ? prior.shownSurveyIds.filter((s) => typeof s === "string" && SURVEY_ID.test(s)).slice(0, 100) : [];
-  const [, , , , , history, days, seen] = await db.batch<Record<string, unknown>>([
+  const [, , , , , , history, days, seen] = await db.batch<Record<string, unknown>>([
     db.prepare(`insert into account_survey_history (user_id,first_seen_at,last_active_at,launches,last_launch,last_shown_at)
       select ?,?,?,1,?,? where not exists(select 1 from account_erasures where user_id = ?)
       on conflict(user_id) do update set
@@ -36,8 +37,12 @@ export async function reserveOffer(env: CloudEnv, userId: string, surface: Surfa
     db.prepare(`insert or ignore into account_survey_seen select ?,value,? from json_each(?)
       where not exists (select 1 from account_erasures where user_id = ?)`).bind(userId, shownAt, JSON.stringify(ids), userId),
     db.prepare(`delete from account_survey_offers where user_id = ? and state = 'reserved' and
-      (expires_at <= ? or exists(select 1 from account_survey_seen where user_id = ? and survey_id = account_survey_offers.survey_id))`)
-      .bind(userId, now, userId),
+      (expires_at <= ? or exists(select 1 from account_survey_seen where user_id = ? and survey_id = account_survey_offers.survey_id))
+      and not exists(select 1 from account_survey_events where offer_id = account_survey_offers.offer_id
+        and accepted_at is null and claimed_at >= ?)`)
+      .bind(userId, now, userId, now - claimMs),
+    db.prepare(`delete from account_survey_events where user_id = ? and accepted_at is null
+      and not exists(select 1 from account_survey_offers where offer_id = account_survey_events.offer_id)`).bind(userId),
     db.prepare("select * from account_survey_history where user_id = ?").bind(userId),
     db.prepare("select count(*) as days, sum(day >= ?) as recent from account_survey_days where user_id = ?").bind(day - 27, userId),
     db.prepare("select survey_id from account_survey_seen where user_id = ?").bind(userId),
@@ -97,11 +102,10 @@ export async function acceptEvent(env: CloudEnv, userId: string, surface: Surfac
   const properties = eventProperties(input, survey, uuid);
   if (!properties) return fail("bad_request", "Check the survey answers.", 400);
 
-  // One pending delivery per offer. Shown consumes the budget in this same
-  // transaction. Interaction waits for its receipt. Retries reuse the UUID.
+  // The reserved offer excludes other surfaces while delivery is in flight.
+  // Only a successful receipt spends the display budget.
   const at = Date.now();
-  const [claim] = await db.batch([
-    db.prepare(`insert or ignore into account_survey_events
+  const claim = await db.prepare(`insert or ignore into account_survey_events
       select ?,?,?,?, ?,?,null from account_survey_offers o where user_id = ? and offer_id = ?
         and not exists(select 1 from account_erasures where user_id = ?)
         and ((? = 'shown' and state = 'reserved' and expires_at > ?
@@ -110,24 +114,19 @@ export async function acceptEvent(env: CloudEnv, userId: string, surface: Surfac
           or (? <> 'shown' and state = 'shown' and exists(select 1 from account_survey_events where offer_id = o.offer_id and kind = 'shown' and accepted_at is not null)))
       on conflict(user_id,event_id) do update set claimed_at = excluded.claimed_at
         where accepted_at is null and fingerprint = excluded.fingerprint and claimed_at < ?`)
-      .bind(userId, eventId, offerId, kind, fingerprint, at, userId, offerId, userId, kind, at, at - cooldown, kind, at - 10_000),
-    ...(kind === "shown" ? [
-      db.prepare("update account_survey_offers set state = 'shown' where offer_id = ? and changes() = 1").bind(offerId),
-      db.prepare("insert or ignore into account_survey_seen select ?,?,? where changes() = 1").bind(userId, surveyId, at),
-      db.prepare("update account_survey_history set last_shown_at = ? where user_id = ? and changes() = 1").bind(at, userId),
-    ] : []),
-  ]);
+    .bind(userId, eventId, offerId, kind, fingerprint, at, userId, offerId, userId, kind, at, at - cooldown, kind, at - claimMs).run();
   if (!claim.meta.changes) {
-    if (!prior) return conflict();
+    // Only legacy Workers could leave an unaccepted event on a shown offer.
+    if (!prior || kind !== "shown" || offer.state !== "shown") return conflict();
     const retry = await db.prepare(`update account_survey_events set claimed_at = ? where user_id = ? and event_id = ?
-      and accepted_at is null and fingerprint = ? and claimed_at < ?`).bind(at, userId, eventId, fingerprint, at - 10_000).run();
+      and accepted_at is null and fingerprint = ? and claimed_at < ?`).bind(at, userId, eventId, fingerprint, at - claimMs).run();
     if (!retry.meta.changes) return conflict();
   }
   try {
     await deliver(target, input, surface, properties, uuid);
   } catch {
-    // Shown already consumed the display budget. Keep its retry identity,
-    // but let a failed interaction be edited or dismissed.
+    reportCloudFailure("surveys.delivery_failed", { surface: "worker", component: "account-surveys", code: kind }, "surveys");
+    // Preserve the shown UUID, but allow edits or dismissal after a failed send.
     const release = kind === "shown" ? "update account_survey_events set claimed_at = 0" : "delete from account_survey_events";
     await db.prepare(release + " where user_id = ? and event_id = ? and claimed_at = ? and accepted_at is null")
       .bind(userId, eventId, at).run();
@@ -137,7 +136,14 @@ export async function acceptEvent(env: CloudEnv, userId: string, surface: Surfac
   const [finished] = await db.batch([
     db.prepare("update account_survey_events set accepted_at = ? where user_id = ? and event_id = ? and claimed_at = ? and accepted_at is null")
       .bind(acceptedAt, userId, eventId, at),
-    db.prepare("update account_survey_offers set state = ? where offer_id = ? and state = 'shown' and changes() = 1").bind(kind, offerId),
+    db.prepare("update account_survey_offers set state = ? where offer_id = ? and state = ? and changes() = 1")
+      .bind(kind, offerId, kind === "shown" ? "reserved" : "shown"),
+    ...(kind === "shown" ? [
+      db.prepare(`insert into account_survey_seen select ?,?,? where changes() = 1
+        on conflict(user_id,survey_id) do update set shown_at = max(shown_at,excluded.shown_at)`).bind(userId, surveyId, acceptedAt),
+      db.prepare("update account_survey_history set last_shown_at = max(coalesce(last_shown_at,0),?) where user_id = ? and changes() = 1")
+        .bind(acceptedAt, userId),
+    ] : []),
   ]);
   return finished.meta.changes ? receipt(acceptedAt) : conflict();
 }

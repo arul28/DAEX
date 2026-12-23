@@ -1,3 +1,9 @@
+import { ensureDirectory, hasCompleteCheckout } from "./projectScaffoldService";
+import { runGit } from "../git/git";
+import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
+import { canonicalGitOriginUrl } from "../github/githubSshAlias";
+import { renameRetryingOnWindowsAsync } from "../state/durableFile";
+import type { Logger } from "../logging/logger";
 import { readProjectSnapshot } from "./accountProjectMetadata";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -64,14 +70,27 @@ async function stat(file: string) {
   }
 }
 
-async function matches(folder: string, aliases: Set<string>) {
+async function isVerifiedEmptyFreshClone(folder: string, remoteUrl: string): Promise<boolean> {
+  if ((await stat(path.join(folder, ".git", "index.lock"))) !== null) return false;
+  const localRefs = await runGit(["for-each-ref", "--format=%(refname)"], { cwd: folder, timeoutMs: 10_000 });
+  if (localRefs.exitCode !== 0 || localRefs.stdoutTruncated || localRefs.stdout.trim() !== "") return false;
+  const remoteRefs = await runGitWithGithubAuthFallback(
+    ["ls-remote", "--refs", "--heads", "--tags", remoteUrl],
+    { cwd: folder, timeoutMs: 15_000 },
+  );
+  return remoteRefs.exitCode === 0 && !remoteRefs.stdoutTruncated && remoteRefs.stdout.trim() === "";
+}
+
+async function matches(folder: string, aliases: Set<string>, options?: { emptyFreshCloneRemoteUrl?: string }) {
   const dir = await stat(folder);
   if (!dir?.isDirectory() || (process.getuid && dir.uid !== process.getuid())) return false;
   const git = path.join(folder, ".git");
   if (!(await stat(git))?.isDirectory() || !(await stat(path.join(git, "config")))?.isFile()
     || !(await stat(path.join(git, "HEAD")))?.isFile()) return false;
-  const origin = parseCodeHostRemote((await readCheckoutOrigins(folder)).simple);
-  return Boolean(origin && aliases.has(origin.repoKey));
+  const origin = parseCodeHostRemote(canonicalGitOriginUrl((await readCheckoutOrigins(folder)).simple));
+  if (!origin || !aliases.has(origin.repoKey)) return false;
+  if (await hasCompleteCheckout(folder)) return true;
+  return Boolean(options?.emptyFreshCloneRemoteUrl) && await isVerifiedEmptyFreshClone(folder, options!.emptyFreshCloneRemoteUrl!);
 }
 
 async function findNearby(parents: Set<string>, aliases: Set<string>) {
@@ -109,14 +128,16 @@ function validName(name: string) {
   return name;
 }
 
-export function createProjectCopyService(
-  registry: ProjectCopyRegistry,
-  user: () => string | null,
-  clone: Clone,
-  readAccountProjects: ReadAccountProjectsFn = readCachedAccountProjects,
-  analytics?: FeatureAnalytics | null,
-  analyticsSurface: ProductAnalyticsSurface = "api",
-) {
+export function createProjectCopyService(deps: {
+  registry: ProjectCopyRegistry;
+  user: () => string | null;
+  clone: Clone;
+  readAccountProjects?: ReadAccountProjectsFn;
+  analytics?: FeatureAnalytics | null;
+  analyticsSurface?: ProductAnalyticsSurface;
+  logger?: Pick<Logger, "warn">;
+}) {
+  const { registry, user, clone, readAccountProjects = readCachedAccountProjects, analytics, analyticsSurface = "api", logger } = deps;
   const captureCopyOutcome = (outcome: ProjectCopyOutcome, durationMs: number): void => {
     analytics?.captureInternal({
       event: "ade_feature_used",
@@ -139,7 +160,7 @@ export function createProjectCopyService(
     const id = request.source && "accountProjectId" in request.source ? request.source.accountProjectId : request.accountProjectId;
     const explicit = request.source && "explicitCloneUrl" in request.source ? request.source.explicitCloneUrl : null;
     const rows = readAccountProjects(home, owner);
-    const given = parseCodeHostRemote(explicit);
+    const given = parseCodeHostRemote(canonicalGitOriginUrl(explicit));
     const row = id ? rows.find((p) => p.id === id) : rows.find((p) => p.repoKey === given?.repoKey);
     if (id && !row) throw new Error("Refresh this computer's project list and try again.");
     if (row?.storageKind === "local") throw new Error("Publish to GitHub on the original computer first.");
@@ -150,7 +171,14 @@ export function createProjectCopyService(
     if (!ref || !(ref.kind === "github" || hosted)) throw new Error("Choose a project on your account or a GitHub repository.");
     const aliases = new Set([ref.repoKey, ...(row?.aliases ?? [])]);
     const key = JSON.stringify([home, owner, row?.id ?? ref.repoKey]);
-    return { owner, key, aliases, url: canonicalCloneUrl(ref)!, name: validName(request.projectName?.trim() || row?.name || ref.name) };
+    const ssh = explicit?.trim();
+    if (ssh && /^(?:git@|ssh:\/\/)/i.test(ssh)
+      && !/^(?:git@[a-z0-9_.-]+:|ssh:\/\/(?:git@)?[a-z0-9_.-]+(?::\d+)?\/)[a-z0-9_.-]+\/[a-z0-9_.-]+\/?$/i.test(ssh)) {
+      throw new Error("Invalid GitHub SSH repository URL.");
+    }
+    const url = ssh && /^(?:git@|ssh:\/\/)/i.test(ssh) && given?.kind === "github" && given.repoKey === ref.repoKey
+      ? ssh : canonicalCloneUrl(ref)!;
+    return { owner, key, aliases, url, name: validName(request.projectName?.trim() || row?.name || ref.name) };
   }
   async function planCopy(request: CopyRequest): Promise<CopyPlan> {
     const { owner, key, url, name, aliases } = source(request);
@@ -176,17 +204,21 @@ export function createProjectCopyService(
     const parents = new Set<string>();
     let unavailable = false;
     for (const record of records) {
-      const known = aliases.has(parseCodeHostRemote(record.gitOriginUrl)?.repoKey ?? "");
+      const known = aliases.has(parseCodeHostRemote(canonicalGitOriginUrl(record.gitOriginUrl))?.repoKey ?? "");
       if (known && (!exact || pathKey(record.rootPath) === pathKey(target))) {
         if (await matches(record.rootPath, aliases)) return finish("registered", record.rootPath);
         unavailable = true;
       }
-      if (parents.size < 21 && (await stat(record.rootPath).catch(() => null))?.isDirectory()) parents.add(path.dirname(record.rootPath));
+      if (parents.size < 21 && (await stat(record.rootPath).catch(() => {
+        logger?.warn("project_copy.registry_stat_failed");
+        return null;
+      }))?.isDirectory()) parents.add(path.dirname(record.rootPath));
     }
     if (await matches(target, aliases)) return finish("found", target, [target]);
     if (!exact && !request.parentOverride) {
       parents.add(fallback);
       const scan = await findNearby(parents, aliases);
+      if (scan.incomplete) logger?.warn("project_copy.nearby_scan_incomplete");
       if (scan.found.length === 1) return finish("found", scan.found[0]!, scan.found);
       if (scan.found.length > 1) return finish("choose", target, scan.found, "Choose an existing project folder.");
       if (unavailable || scan.incomplete) return finish("blocked", target, [], unavailable
@@ -239,8 +271,9 @@ export function createProjectCopyService(
     const startedAt = Date.now();
     job.done = (async () => {
       let result: CloneProjectResult = { rootPath: root };
+      const freshMatchOpts = plan.placement === "clone" ? { emptyFreshCloneRemoteUrl: plan.url } : undefined;
       if (plan.placement === "clone") {
-        await fs.mkdir(plan.parent, { recursive: true });
+        ensureDirectory(plan.parent);
         if (pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent) || await stat(root)) throw new Error("The destination changed. Check again.");
         check();
         update("copying");
@@ -248,27 +281,24 @@ export function createProjectCopyService(
         try {
           const copied = await executor({ url: plan.url, parentDir: stage, name: path.basename(root) });
           check();
-          if (!(await matches(copied.rootPath, plan.aliases)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
+          if (!(await matches(copied.rootPath, plan.aliases, freshMatchOpts)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
             throw new Error("Could not verify the copy. Check the destination.");
           }
           check();
           update("setting_up");
-          for (let attempt = 0; ; attempt++) {
-            try {
-              await fs.rename(copied.rootPath, root);
-              break;
-            } catch (error) {
-              const code = (error as NodeJS.ErrnoException).code;
-              if (process.platform !== "win32" || attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(code ?? "")) throw error;
-              await new Promise((resolve) => setTimeout(resolve, 60 * 2 ** attempt));
-              if (await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) throw error;
+          await renameRetryingOnWindowsAsync(copied.rootPath, root, async () => {
+            check();
+            if (await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
+              throw new Error("The destination changed. Check again.");
             }
-          }
+            return true;
+          });
           result = { ...copied, rootPath: root };
         } finally {
-          await fs.rm(stage, { recursive: true, force: true }).catch(() => undefined);
+          await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }
-      } else if (!(await matches(root, plan.aliases))) throw new Error("The existing checkout changed. Check again.");
+      }
+      if (!(await matches(root, plan.aliases, freshMatchOpts))) throw new Error("The existing checkout changed. Check again.");
       check();
       const record = registry.add(root, { catalogVisibility: "recent", registrationSource: "desktop" });
       update("ready", { result: { ...result, projectId: record.projectId, displayName: record.displayName } });
@@ -281,6 +311,7 @@ export function createProjectCopyService(
     })().catch((error) => {
       job.error = error;
       if (job.state.stage !== "cancelled") {
+        logger?.warn("project_copy.failed", { placement: plan.placement });
         update("failed", { reason: "Couldn't copy the project. Check access, disk space and the destination." });
         captureCopyOutcome("failed", Date.now() - startedAt);
       }

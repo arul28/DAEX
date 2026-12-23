@@ -546,7 +546,7 @@ function publishDigest(machineKey: string, copies: AccountProjectCopyInput[], st
     copies: copies.map(({ add: _add, ...copy }) => copy),
     known,
   };
-  return createHash("sha256").update(JSON.stringify(body)).digest("hex");
+  return "v2:" + createHash("sha256").update(JSON.stringify(body)).digest("hex");
 }
 
 // ---------------------------------------------------------------------------
@@ -929,7 +929,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
 
     if (needsPublish && !publishBlocked) {
       const body: AccountProjectCopiesRequest = { machineKey: event.machineKey, copies };
-      const result = await request<AccountProjectCopiesResponse>(event, "PUT", ACCOUNT_PROJECT_PATHS.copies, body);
+      const result = await request<AccountProjectCopiesResponse>(event, "PUT", ACCOUNT_PROJECT_PATHS.copies + "?hosted=1", body);
       if (stopped || gen !== purgeGeneration || options.getAccountUserId() !== userId) return;
       if (result.ok && Array.isArray(result.value?.copies)) {
         const linked = new Map<string, string>();

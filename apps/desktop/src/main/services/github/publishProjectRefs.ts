@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { codedError } from "../../../shared/codedError";
-import { containsSecretContent, forEachGitObject, isSecretFileName } from "../git/daexAutoSaveService";
+import { checkGitHistory } from "../git/gitHistorySafety";
 import type { CodeHostRef } from "../../../shared/codeHost";
 import { redactGitOutput } from "../../utils/redaction";
 import { gitCommonDirFor, runGit } from "../git/git";
@@ -69,76 +69,8 @@ function parseRefs(output: string, prefix = "refs/") {
   return refs;
 }
 
-/**
- * Names that can hold a secret but usually do not: committed defaults, public
- * certificates, Keynote files and npm settings. Their content decides.
- */
-const CONTENT_DECIDES_NAME_PATTERN =
-  /(?:^|\/)(?:\.env\.(?:development|dev|test|testing|ci|example|sample|template|dist|defaults?)|\.npmrc|debug\.keystore|[^/]*\.(?:key|pem|p8))$/i;
-/** An npm password or token in the file itself, not a reference to a variable. */
-const NPMRC_CREDENTIAL_PATTERN = /(?:_authToken|_auth|_password)\s*=\s*(?!\$\{|\s)\S/;
-
-// Only inspect objects reachable from branches and tags. In particular a private
-// save must never enter either the publish payload or the public preflight.
 export async function checkPublishHistory(cwd: string, isPrivate: boolean, tips?: string[]) {
-  const checked = async (args: string[], stdin?: string) => {
-    const result = await runGit(args, { cwd, stdin, timeoutMs: 60_000, maxOutputBytes: 128 * 1024 * 1024 });
-    if (result.exitCode !== 0 || result.stdoutTruncated) throw new Error("Could not inspect all outgoing Git objects. Retry publishing.");
-    return result.stdout;
-  };
-  const revisions = tips ? ["--stdin"] : ["--branches", "--tags"];
-  const revisionInput = tips ? tips.join("\n") + "\n" : undefined;
-  const objects = await checked(["rev-list", "--objects", ...revisions], revisionInput);
-  const ids: string[] = [];
-  const pathById = new Map<string, string>();
-  let blockedName: { id: string; file: string } | null = null;
-  for (const line of objects.split("\n").filter(Boolean)) {
-    if (!/^[a-f0-9]{40}(?: |$)/.test(line)) throw new Error("Invalid Git object listing.");
-    const id = line.slice(0, 40);
-    const file = line.slice(41);
-    ids.push(id);
-    pathById.set(id, file);
-    if (isSecretFileName(file) && !CONTENT_DECIDES_NAME_PATTERN.test(file)) blockedName ??= { id, file };
-  }
-  if (!ids.length) return;
-  /** The commit that added an object, as ` (commit abc1234)`. Empty when Git can't say (a change made in a merge). */
-  const addedIn = async (id: string) => {
-    const log = await runGit(["log", "--format=%h", "--find-object=" + id, ...revisions], {
-      cwd, stdin: revisionInput, timeoutMs: 60_000, maxOutputBytes: 1024 * 1024,
-    }).catch(() => null);
-    const commit = log?.exitCode === 0 && !log.stdoutTruncated ? log.stdout.trim().split(/\r?\n/).at(-1) : "";
-    return commit ? ` (commit ${commit})` : "";
-  };
-  const refuse = (message: string) => codedError(message, "secret_detected_public_publish");
-  const info = await checked(["cat-file", "--batch-check"], ids.join("\n") + "\n");
-  const lines = info.trimEnd().split("\n");
-  if (lines.length !== ids.length) throw new Error("Incomplete Git object listing.");
-  const typeById = new Map<string, string>();
-  for (const [index, line] of lines.entries()) {
-    const [id, type, size] = line.trim().split(" ");
-    if (!id || id !== ids[index] || !type || !size || !/^\d+$/.test(size)) throw new Error("Cannot read outgoing Git object.");
-    if (type === "blob" && Number(size) > 100 * 1024 * 1024) {
-      throw codedError(`Remove '${pathById.get(id)}'${await addedIn(id)} from Git history before publishing. GitHub takes files up to 100 MB.`, "file_too_large_for_github");
-    }
-    // A key pasted in a commit or tag message is as public as one in a file.
-    if (type !== "tree") typeById.set(id, type);
-  }
-  if (isPrivate) return;
-  if (blockedName && typeById.get(blockedName.id) === "blob") {
-    throw refuse(`'${blockedName.file}'${await addedIn(blockedName.id)} can hold a secret. Remove it from Git history, or publish to a private repository.`);
-  }
-  let found: string | null = null;
-  await forEachGitObject(cwd, [...typeById.keys()], (id, content) => {
-    if (found || content === "too_large") return;
-    const text = content.toString("utf8");
-    if (containsSecretContent(text) || (/(?:^|\/)\.npmrc$/i.test(pathById.get(id) ?? "") && NPMRC_CREDENTIAL_PATTERN.test(text))) found = id;
-  }, { maxObjectBytes: 100 * 1024 * 1024 + 1, maxBatchBytes: 8 * 1024 * 1024 });
-  if (found) {
-    const type = typeById.get(found);
-    const where = type === "blob" ? `'${pathById.get(found)}'${await addedIn(found)}`
-      : `The message of ${type} ${String(found).slice(0, 7)}`;
-    throw refuse(`${where} contains a secret. Remove it from Git history and replace the key before you publish publicly.`);
-  }
+  await checkGitHistory(cwd, isPrivate ? "private" : "public", tips);
 }
 
 /**
@@ -158,7 +90,8 @@ async function readPendingPublish(cwd: string, target: string): Promise<Set<stri
   try {
     const saved = JSON.parse(await fs.promises.readFile(await pendingPublishPath(cwd), "utf8")) as Partial<PendingPublish>;
     return saved?.target === target && Array.isArray(saved.sent) ? new Set(saved.sent.map(String)) : null;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Cannot verify the previous publish.");
     return null;
   }
 }
@@ -193,7 +126,7 @@ async function copyRefs(options: PublishOptions, staging: string, manifest?: Rec
   }
   /** Null when Git can't compare them, for example when a commit is not here. */
   const isAncestor = async (a: string, b: string) => {
-    const result = await runGit(["merge-base", "--is-ancestor", a, b], opts);
+    const result = await runGit(["--no-replace-objects", "merge-base", "--is-ancestor", a, b], opts);
     return result.exitCode === 0 ? true : result.exitCode === 1 ? false : null;
   };
   const fastForwardedFrom: Record<string, string> = {};
@@ -238,7 +171,7 @@ async function copyRefs(options: PublishOptions, staging: string, manifest?: Rec
       if (wanted === sha) continue;
       // Sent before, and deleted here since: it stays on GitHub.
       if (!wanted && ours) expected.set(ref, sha);
-      else if (!wanted || (!ours && !(ref.startsWith("refs/heads/") && await isAncestor(sha, wanted)))) throw taken();
+      else if (!wanted || !ref.startsWith("refs/heads/") || !await isAncestor(sha, wanted)) throw taken();
     }
   }
   const missing = [...expected].filter(([ref, sha]) => actual.get(ref) !== sha);
@@ -321,7 +254,7 @@ async function publishLocked(options: PublishOptions) {
       if (update.exitCode !== 0) throw new Error("Could not update origin: " + redactGitOutput(update.stderr.trim()));
       await invalidateRepoTransportCache(cwd);
     }
-    if (target.repoId) await fs.promises.rm(await pendingPublishPath(cwd), { force: true }).catch(() => undefined);
+    if (target.repoId) await fs.promises.rm(await pendingPublishPath(cwd), { force: true }).catch(() => logger.warn("github.publish.cleanup_pending_failed", {}));
     if (switched) {
       await callAccountPublishEndpoint(options, "confirm-computer", { moveId, machineKey: options.getMachineKey?.() })
         .catch(() => logger.warn("github.publish.confirm_computer_failed", { moveId }));
@@ -340,8 +273,10 @@ async function publishLocked(options: PublishOptions) {
     throw error;
   } finally {
     const refs = await runGit(["for-each-ref", "--format=delete %(refname)", staging], { ...opts, maxOutputBytes: 32 * 1024 * 1024 }).catch(() => null);
+    if (!refs || refs.exitCode || refs.stdoutTruncated) logger.warn("github.publish.list_staging_failed", {});
     if (refs?.exitCode === 0 && !refs.stdoutTruncated && refs.stdout) {
-      await runGit(["update-ref", "--stdin"], { ...opts, stdin: refs.stdout }).catch(() => undefined);
+      const cleaned = await runGit(["update-ref", "--stdin"], { ...opts, stdin: refs.stdout }).catch(() => null);
+      if (cleaned?.exitCode !== 0) logger.warn("github.publish.cleanup_staging_failed", {});
     }
   }
 }

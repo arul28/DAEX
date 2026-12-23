@@ -1,3 +1,7 @@
+import { captureError } from "./sentry/capture";
+
+const REPORT_AFTER_CONSECUTIVE_FAILURES = 5;
+
 // Hold one authenticated cursor request open. A missed wake or an older
 // directory leaves normal focus and heartbeat reads intact.
 export function watchAccountProjects(options: {
@@ -6,6 +10,8 @@ export function watchAccountProjects(options: {
   fetchImpl?: typeof fetch;
 }): () => void {
   const controller = new AbortController();
+  let reported = false;
+  let consecutiveFailures = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   async function wait() {
     let retry = 15_000;
@@ -24,6 +30,7 @@ export function watchAccountProjects(options: {
       if (!response.ok) return;
       const { cursor } = await response.json() as { cursor: number };
       if (controller.signal.aborted || !Number.isSafeInteger(cursor)) return;
+      consecutiveFailures = 0;
       if (cursor !== auth.cursor) {
         await options.changed(cursor);
         // A web listener starts a read asynchronously. Avoid a request
@@ -31,7 +38,15 @@ export function watchAccountProjects(options: {
         retry = 1500;
       } else retry = 250;
     } catch {
-      // An interrupted connection retries with current credentials.
+      consecutiveFailures += 1;
+      if (!controller.signal.aborted && !reported && consecutiveFailures >= REPORT_AFTER_CONSECUTIVE_FAILURES) {
+        reported = true;
+        captureError(new Error("Account project change stream interrupted"), {
+          level: "warning",
+          fingerprint: ["account-project-changes", "stream-interrupted"],
+          handled: true,
+        });
+      }
     } finally {
       if (!controller.signal.aborted) timer = setTimeout(() => void wait(), retry);
     }

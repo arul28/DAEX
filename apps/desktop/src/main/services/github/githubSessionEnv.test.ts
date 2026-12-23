@@ -14,7 +14,6 @@ import {
   githubShellShimEnv,
   noteGuestTurnForGitTokens,
   resetGithubShellShim,
-  setDaexGitTokenAnswer,
   setGithubShellTokenAnswer,
 } from "./githubShellShim";
 
@@ -117,7 +116,8 @@ function userMessage(metadata?: Record<string, unknown>): AgentChatEvent {
 describe.skipIf(process.platform === "win32")("DAEX Git tokens for a session", () => {
   beforeEach(async () => {
     // A Unix socket path has a limit of about 100 bytes.
-    base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gs-")));
+    const tmpRoot = process.platform !== "win32" && os.tmpdir().length > 40 ? "/tmp" : os.tmpdir();
+    base = fs.realpathSync(fs.mkdtempSync(path.join(tmpRoot, "gs-")));
     projectRoot = path.join(base, "project");
     fs.mkdirSync(projectRoot);
     execFileSync("git", ["init", "-q"], { cwd: projectRoot });
@@ -129,8 +129,14 @@ describe.skipIf(process.platform === "win32")("DAEX Git tokens for a session", (
     sockDir = resolveMachineAdeLayout(env).sockDir;
     writesFrozen = false;
     forgetToken.mockReset();
-    setDefaultDaexGitTokenClient({ forgetToken, clear: () => {} } as unknown as DaexGitTokenClient);
-    setDaexGitTokenAnswer(async (_slug, { scope }) => scope === "read" ? token("r") : writesFrozen ? null : token("w"));
+    setDefaultDaexGitTokenClient({
+      forgetToken,
+      clear: () => {},
+      getTokenForSlug: async (_slug: string, scope: "read" | "write") => {
+        const value = scope === "read" ? token("r") : writesFrozen ? null : token("w");
+        return value ? { token: value, expiresAt: Date.now() + 60_000, scope } : null;
+      },
+    } as unknown as DaexGitTokenClient);
     expect(configureGithubShellShim({ env, shimsRoot: path.join(base, "shims") })).toBeNull();
     const projectKey = setGithubShellTokenAnswer(githubAnswer);
     await vi.waitFor(() => {
@@ -143,7 +149,6 @@ describe.skipIf(process.platform === "win32")("DAEX Git tokens for a session", (
   afterEach(async () => {
     await resetGithubShellShim();
     setGithubShellTokenAnswer(null);
-    setDaexGitTokenAnswer(null);
     setDefaultDaexGitTokenClient(null);
     fs.rmSync(base, { recursive: true, force: true });
   });
@@ -168,13 +173,13 @@ describe.skipIf(process.platform === "win32")("DAEX Git tokens for a session", (
     }));
     await expect(tokensFor("chat-guest").read(slug, "write")).rejects.toBeInstanceOf(GitTokenRefusedError);
     for (const spoofed of [tokensFor("chat-host"), tokensFor(undefined), terminal()]) {
-      expect(await spoofed.read(slug, "write")).toBeNull();
+      await expect(spoofed.read(slug, "write")).rejects.toBeInstanceOf(GitTokenRefusedError);
     }
     expect((await git("fill", requestFor(slug))).stdout).not.toContain("daex_git_v1_");
 
     // The host writes while the guest's turn runs: the turn is still the guest's.
     noteGuestTurnForGitTokens(projectRoot, "chat-guest", userMessage());
-    expect(await tokensFor("chat-host").read(slug, "write")).toBeNull();
+    await expect(tokensFor("chat-host").read(slug, "write")).rejects.toBeInstanceOf(GitTokenRefusedError);
     noteGuestTurnForGitTokens(projectRoot, "chat-guest", { type: "done" } as AgentChatEvent);
     noteGuestTurnForGitTokens(projectRoot, "chat-guest", userMessage());
     expect(await tokensFor("chat-guest").read(slug, "write")).toBe(token("w"));

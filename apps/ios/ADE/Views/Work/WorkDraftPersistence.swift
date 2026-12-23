@@ -287,7 +287,8 @@ enum WorkComposerDraftStore {
     // Parallel to `attachments` or empty: a short id list would pair the
     // wrong id with a ref.
     next.attachmentIds = attachmentIds.count >= capped.count ? Array(attachmentIds.prefix(capped.count)) : []
-    next.localFiles = Array(localFiles.prefix(WorkComposerDraftAttachmentCache.maxFilesPerKey))
+    // The stager already bounded these (`stageFiles`).
+    next.localFiles = localFiles
     next.attachmentOwner = owner
     next.attachmentOrder = Array(orderedIds.prefix(workChatInputAttachmentLimit))
     next.attachmentOrdinals = ordinals
@@ -315,14 +316,16 @@ enum WorkComposerDraftStore {
     }
 
     /// This content first, then `newer`. Each `[Image #k]` / `[File #k: name]`
-    /// follows its own file to the number the joined list gives it.
+    /// follows its own file to the number the joined list gives it. Every file
+    /// stays, over the per-message limit too: the person picks what to remove,
+    /// and Send waits for that (`workChatInputMarkingLimit`).
     @MainActor
     func joined(with newer: ComposerContent) -> ComposerContent {
       if newer.isEmpty || (newer.text == text && newer.attachments.map(\.id) == attachments.map(\.id)) { return self }
       if isEmpty { return newer }
       let ids = Set(attachments.map(\.id))
       let all = attachments + newer.attachments.filter { !ids.contains($0.id) }
-      let kept = Array(all.filter { !workChatInputAttachmentIsLimitNotice($0) }.prefix(workChatInputAttachmentLimit))
+      let kept = all.filter { !workChatInputAttachmentIsLimitNotice($0) }
       let texts = [self, newer].map { content in
         WorkAttachmentTokenGrammar.renumbered(
           content.text, from: AttachmentOrdinals(numbering: content.attachments), to: kept
@@ -332,7 +335,7 @@ enum WorkComposerDraftStore {
         text: texts
           .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
           .joined(separator: "\n\n"),
-        attachments: kept
+        attachments: workChatInputMarkingLimit(kept)
       )
     }
   }
@@ -340,7 +343,7 @@ enum WorkComposerDraftStore {
   /// Writes the text and the files of a composer that keeps bytes only (the
   /// Hub's), in one entry. The files are on disk before the entry names them.
   static func saveComposer(_ content: ComposerContent, for key: String) {
-    let files = WorkComposerDraftAttachmentCache.stageFiles(content.attachments.filter(\.isReady), for: key)
+    let files = WorkComposerDraftAttachmentCache.stageFiles(content.attachments.filter(\.isReady), for: key, keepsAll: true)
     saveDraft(text: content.text, attachments: [], owner: nil, localFiles: files, for: key)
     WorkComposerDraftAttachmentCache.pruneUnusedFiles(keeping: files, for: key)
   }
@@ -350,7 +353,7 @@ enum WorkComposerDraftStore {
     guard let entry = loadEntry(key) else { return ComposerContent(text: "", attachments: []) }
     return ComposerContent(
       text: entry.text,
-      attachments: WorkComposerDraftAttachmentCache.read(entry.localFiles, for: key)
+      attachments: WorkComposerDraftAttachmentCache.read(entry.localFiles, for: key, keepsAll: true)
     )
   }
 
@@ -459,6 +462,9 @@ class WorkPendingSubmissionStore: ObservableObject {
     let issues: [WorkLaunchIssue]
     /// The id of the project this message makes: each try sends the same one.
     let hostedRequestId: String?
+    /// "primary" for a new project's first message. Decided before the project
+    /// exists: once it does, the pick reads as an ordinary project.
+    let checkoutMode: String?
     var failure: Failure?
   }
 
@@ -481,6 +487,10 @@ class WorkPendingSubmissionStore: ObservableObject {
 
   var failedSubmissionId: UUID? { submission.flatMap { $0.failure == nil ? nil : $0.id } }
 
+  /// The files a failed start brings back: they hold their slots in the
+  /// composer until the start is accepted.
+  var reservedAttachmentCount: Int { submission?.attachments.count ?? 0 }
+
   func isSubmitting(outside owner: UUID) -> Bool {
     isSubmitting && submission?.owner != owner
   }
@@ -498,7 +508,8 @@ class WorkPendingSubmissionStore: ObservableObject {
     text: String,
     attachments: [WorkChatInputAttachment],
     issues: [WorkLaunchIssue],
-    hostedRequestId: String? = nil
+    hostedRequestId: String? = nil,
+    checkoutMode: String? = nil
   ) -> UUID {
     let next = Submission(
       accountUserId: AccountProjectStore.shared.activeUserId,
@@ -506,7 +517,8 @@ class WorkPendingSubmissionStore: ObservableObject {
       text: text,
       attachments: attachments,
       issues: issues,
-      hostedRequestId: hostedRequestId
+      hostedRequestId: hostedRequestId,
+      checkoutMode: checkoutMode
     )
     WorkComposerDraftStore.saveComposer(.init(text: text, attachments: attachments), for: heldKey)
     WorkComposerDraftStore.clear(draftKey)

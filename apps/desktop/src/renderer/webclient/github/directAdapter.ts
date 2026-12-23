@@ -1,5 +1,5 @@
 import { appGrantAllowsCapability, appInstallationGrantForOwner } from "../../../shared/github/githubAppGrant";
-import { encodeCodedErrorMessage } from "../../../shared/codedError";
+import { encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
 import type {
   GithubDirectClientState,
   GithubDirectData,
@@ -13,6 +13,21 @@ import type {
 } from "../../../shared/types";
 import { createGithubDirectClient } from "../../../shared/github/directClient";
 import { createWebGithubAccountCredential, type WebGithubAccountSource } from "./accountCredential";
+import {
+  GITHUB_RATE_LIMITED_CODE,
+  confirmedGithubRepo,
+  forgetPendingGithubRepo,
+  githubRateLimitError,
+  keepPendingGithubRepo,
+  pendingGithubRepo,
+  repoNotFoundError,
+  repoVisibilityError,
+  unconfirmedRepoError,
+  type PendingGithubRepo,
+} from "./repositoryCreate";
+
+/** GitHub makes a repository in seconds. After this the answer counts as lost. */
+const CREATE_TIMEOUT_MS = 60_000;
 
 const GITHUB_OWNER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/;
 const GITHUB_REPO_PATTERN = /^[a-zA-Z0-9._-]{1,100}$/;
@@ -59,6 +74,7 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       throw new Error("Enter a valid GitHub username or organization.");
     }
     const scopeBefore = credential.scopeKey();
+    if (!scopeBefore) throw new Error("Sign in before creating a GitHub repository.");
     const tokenAnswer = await credential.getToken();
     if (!tokenAnswer.ok) {
       throw new Error(tokenAnswer.error.message || "Connect GitHub before creating a GitHub repository.");
@@ -67,7 +83,7 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       if (credential.scopeKey() !== scopeBefore) throw new Error("Your account changed while creating the repository. Try again.");
     };
     let token = tokenAnswer.token;
-    const get = async (path: string) => {
+    const read = async (path: string) => {
       const send = () => fetch("https://api.github.com" + path, {
         headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" },
         credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
@@ -84,12 +100,114 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       }
       const data = await response.json().catch(() => null);
       checkScope();
-      if (!response.ok && response.status !== 403) throw new Error(parseGithubErrorMessage(data, response.status));
+      const limited = githubRateLimitError(response, data);
+      if (limited) throw limited;
+      return { status: response.status, ok: response.ok, data };
+    };
+    const get = async (path: string) => {
+      const { status, ok, data } = await read(path);
+      if (!ok && status !== 403) throw new Error(parseGithubErrorMessage(data, status));
       return data;
     };
     const login = personalLogin || (await get("/user"))?.login;
     const target = owner || login;
     if (typeof target !== "string" || !GITHUB_OWNER_PATTERN.test(target)) throw new Error("Check your GitHub connection.");
+    const repoPath = "/repos/" + target + "/" + repoName;
+    const request: PendingGithubRepo = {
+      accountUserId: scopeBefore,
+      owner: target,
+      name: repoName,
+      isPrivate: input.isPrivate,
+      existingEmptyRepo: input.existingEmptyRepo === true,
+      state: "unconfirmed",
+    };
+    /** The repository an answer confirms. The record of the create goes with it. */
+    const confirm = (body: unknown): WebCreateGithubRepoResult => {
+      const repo = confirmedGithubRepo(body, target, repoName);
+      if (!repo) throw unconfirmedRepoError();
+      if (repo.isPrivate !== input.isPrivate) throw repoVisibilityError(repo);
+      forgetPendingGithubRepo(request);
+      return repo;
+    };
+    /** Sends the write once it is on record: an answer that never comes, or says nothing certain, leaves the record. */
+    const sendCreate = async (
+      send: () => Promise<Response>,
+      record: PendingGithubRepo = request,
+    ): Promise<{ status: number; body: unknown }> => {
+      keepPendingGithubRepo(record);
+      let response: Response;
+      try {
+        response = await send();
+      } catch {
+        checkScope();
+        throw unconfirmedRepoError();
+      }
+      const body = await response.json().catch(() => null);
+      checkScope();
+      if (response.status >= 500) throw unconfirmedRepoError();
+      const limited = githubRateLimitError(response, body);
+      if (response.status >= 400) forgetPendingGithubRepo(record);
+      if (limited) throw limited;
+      return { status: response.status, body };
+    };
+    // An earlier create got no answer: look for its repository before another write.
+    const earlier = pendingGithubRepo(scopeBefore, target, repoName);
+    const lookedAndFoundNothing = earlier?.state === "not_found";
+    if (earlier?.state === "unconfirmed") {
+      const found = await read(repoPath).catch((error: unknown) => {
+        checkScope();
+        if (isCodedError(error, GITHUB_RATE_LIMITED_CODE)) throw error;
+        throw unconfirmedRepoError("GitHub could not check for the repository. Check again before you create it.");
+      });
+      if (found.status === 404) {
+        keepPendingGithubRepo({ ...earlier, state: "not_found" });
+        throw repoNotFoundError(target, repoName);
+      }
+      if (!found.ok) throw unconfirmedRepoError("GitHub could not check for the repository. Check again before you create it.");
+      let filled = true;
+      if (earlier.existingEmptyRepo) {
+        const foundId = (found.data as { id?: unknown } | null)?.id;
+        if (earlier.repoId != null && foundId !== earlier.repoId) {
+          forgetPendingGithubRepo(earlier);
+          const code: PublishProjectErrorCode = "destination_not_empty";
+          throw Object.assign(new Error(encodeCodedErrorMessage(code, "The repository changed before initialization completed. Check GitHub and try again.")), { code });
+        }
+        const branches = await get(repoPath + "/branches?per_page=2");
+        if (!Array.isArray(branches)) throw unconfirmedRepoError();
+        if (branches.length === 0) {
+          filled = false;
+        } else if (branches.length === 1 && earlier.initMarker) {
+          const headSha = (branches[0] as { commit?: { sha?: unknown } } | null)?.commit?.sha;
+          if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha)) throw unconfirmedRepoError();
+          const commit = await get(repoPath + "/commits/" + headSha);
+          const message = typeof commit?.commit?.message === "string" ? commit.commit.message : "";
+          const parents = Array.isArray(commit?.parents) ? commit.parents : null;
+          const files = Array.isArray(commit?.files) ? commit.files : null;
+          const treeSha = typeof commit?.commit?.tree?.sha === "string" ? commit.commit.tree.sha : null;
+          const tree = treeSha ? await get(repoPath + "/git/trees/" + treeSha) : null;
+          const treeItems = Array.isArray(tree?.tree) ? tree.tree : null;
+          const isOurInit = Boolean(
+            parents && parents.length === 0
+            && message.includes(`DAEX-Init: ${earlier.initMarker}`)
+            && files && files.length === 1 && files[0]?.filename === "README.md"
+            && treeItems && treeItems.length === 1 && treeItems[0]?.path === "README.md" && treeItems[0]?.type === "blob",
+          );
+          if (!isOurInit) {
+            forgetPendingGithubRepo(earlier);
+            const code: PublishProjectErrorCode = "destination_not_empty";
+            throw Object.assign(new Error(encodeCodedErrorMessage(code, "Choose an empty GitHub repository without branches or tags.")), { code });
+          }
+          filled = true;
+        } else {
+          forgetPendingGithubRepo(earlier);
+          const code: PublishProjectErrorCode = "destination_not_empty";
+          throw Object.assign(new Error(encodeCodedErrorMessage(code, "Choose an empty GitHub repository without branches or tags.")), { code });
+        }
+      }
+      if (filled) return confirm(found.data);
+      // The person's own repository is still empty: the first commit never arrived.
+      forgetPendingGithubRepo(earlier);
+    }
     let grant = appInstallationGrantForOwner(null, target);
     for (let page = 1; page <= 10; page++) {
       const data = await get("/user/installations?per_page=100&page=" + page);
@@ -106,7 +224,6 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
     };
     if (input.existingEmptyRepo) {
       if (!grant.installationId || !appGrantAllowsCapability(grant, "git")) throw approval();
-      const repoPath = "/repos/" + target + "/" + repoName;
       const repo = await get(repoPath);
       if (!Number.isSafeInteger(repo?.id) || repo.owner?.login?.toLowerCase() !== target.toLowerCase()
         || repo.name?.toLowerCase() !== repoName.toLowerCase() || repo.private !== input.isPrivate
@@ -130,15 +247,19 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
         }
       }
       checkScope();
-      const initialized = await fetch("https://api.github.com" + repoPath + "/contents/README.md", {
+      const initMarker = crypto.randomUUID();
+      const initRecord: PendingGithubRepo = { ...request, repoId: repo.id, initMarker };
+      const initialized = await sendCreate(() => fetch("https://api.github.com" + repoPath + "/contents/README.md", {
         method: "PUT", credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
         headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json", "Content-Type": "application/json" },
-        body: JSON.stringify({ message: "Initial commit", content: btoa("# " + repoName + "\n") }),
-      });
-      checkScope();
-      if (initialized.status !== 201) throw new Error("Could not initialize this repository. Check GitHub before retrying.");
-      const htmlUrl = "https://github.com/" + target + "/" + repoName;
-      return { owner: target, name: repoName, htmlUrl, cloneUrl: htmlUrl + ".git", isPrivate: input.isPrivate, defaultBranch: repo.default_branch };
+        body: JSON.stringify({ message: `Initial commit\n\nDAEX-Init: ${initMarker}`, content: btoa("# " + repoName + "\n") }),
+        signal: AbortSignal.timeout(CREATE_TIMEOUT_MS),
+      }), initRecord);
+      if (initialized.status !== 201) {
+        forgetPendingGithubRepo(initRecord);
+        throw new Error("Could not initialize this repository. Check GitHub before retrying.");
+      }
+      return confirm(repo);
     }
     if (!appGrantAllowsCapability(grant, "repo-create")) throw approval();
     const useUserEndpoint = !owner || owner.toLowerCase() === login?.toLowerCase();
@@ -161,48 +282,37 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
       credentials: "omit",
       referrerPolicy: "no-referrer",
       cache: "no-store",
+      signal: AbortSignal.timeout(CREATE_TIMEOUT_MS),
     });
-    let response = await postWith(token);
-    if (response.status === 401) {
+    let created = await sendCreate(() => postWith(token));
+    if (created.status === 401) {
       const refreshed = await credential.onRejected(token);
       checkScope();
-      if (refreshed) response = await postWith(refreshed);
+      if (refreshed) created = await sendCreate(() => postWith(refreshed));
     }
-    const body = await response.json().catch(() => null);
-    checkScope();
-    if (response.status === 403) throw approval();
-    if (response.status !== 201 || !body || typeof body !== "object") {
-      throw new Error(parseGithubErrorMessage(body, response.status));
+    if (created.status === 403) throw approval();
+    // The look found nothing, and now the name is taken: it is there, where the look cannot see it.
+    if (created.status === 422 && lookedAndFoundNothing) {
+      keepPendingGithubRepo(request);
+      throw unconfirmedRepoError(`GitHub says ${target}/${repoName} exists, but does not show it. Give DAEX access to it on GitHub, then check again, or use another name.`);
     }
-    const record = body as {
-      name?: unknown;
-      html_url?: unknown;
-      clone_url?: unknown;
-      private?: unknown;
-      default_branch?: unknown;
-      owner?: { login?: unknown };
-    };
-    const actualOwner = typeof record.owner?.login === "string" ? record.owner.login.trim() : owner;
-    const actualName = typeof record.name === "string" ? record.name.trim() : repoName;
-    if (!actualOwner || !actualName) {
-      throw new Error("GitHub returned an incomplete repository response.");
+    if (created.status === 422) {
+      const msg = parseGithubErrorMessage(created.body, created.status);
+      const errors = created.body && typeof created.body === "object"
+        ? (created.body as { errors?: Array<{ field?: unknown; message?: unknown }> }).errors
+        : null;
+      const nameTaken = /already exists/i.test(msg)
+        || (Array.isArray(errors) && errors.some((e) => e?.field === "name" || (typeof e?.message === "string" && /already exists/i.test(e.message))));
+      if (nameTaken) {
+        const code = "repo_name_taken";
+        throw Object.assign(new Error(encodeCodedErrorMessage(code, msg)), { code });
+      }
+      throw new Error(msg);
     }
-    const htmlUrl = typeof record.html_url === "string" && record.html_url.trim()
-      ? record.html_url.trim()
-      : `https://github.com/${actualOwner}/${actualName}`;
-    const cloneUrl = typeof record.clone_url === "string" && record.clone_url.trim()
-      ? record.clone_url.trim()
-      : `${htmlUrl}.git`;
-    return {
-      owner: actualOwner,
-      name: actualName,
-      htmlUrl,
-      cloneUrl,
-      isPrivate: typeof record.private === "boolean" ? record.private : input.isPrivate,
-      defaultBranch: typeof record.default_branch === "string" && record.default_branch.trim()
-        ? record.default_branch.trim()
-        : null,
-    };
+    if (created.status >= 400) throw new Error(parseGithubErrorMessage(created.body, created.status));
+    // A success GitHub does not describe in full is no confirmation.
+    if (created.status !== 201) throw unconfirmedRepoError();
+    return confirm(created.body);
   }
 
   return {

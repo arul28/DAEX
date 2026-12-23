@@ -796,6 +796,14 @@ struct WorkNewChatScreen: View {
   /// A project whose computer did not answer: the pills keep showing it and
   /// Send waits, until a retry reaches it or the person picks another place.
   @State private var unreachedPlace: WorkNewChatOpenTarget?
+  /// A computer without the project: Send copies the project there first.
+  @State private var copyFirst: WorkCopyFirstPick?
+  /// The copy Send asks the person to confirm. The message stays in the composer.
+  @State private var copySheet: WorkCopyFirstPick?
+  /// Goes up when the project's new copy is open and the message can go.
+  @State private var resumeSend = 0
+  /// This copy of the page (`WorkNewChatPoseCarry.layoutId`).
+  @State private var layoutId = UUID()
   @State private var importPresented = false
   /// That machine's lanes (namespaced ids), when it is not the primary one.
   @State private var remoteLanes: [LaneSummary] = []
@@ -854,6 +862,9 @@ struct WorkNewChatScreen: View {
   @State private var launchAccountState = WorkLaunchAccountState()
   /// The account the next launch runs on; nil = the machine picks its default.
   @State var selectedLaunchAccountId: String?
+  /// The account picked before a fold, while this copy of the page is not on
+  /// its provider and machine yet (`adoptKeptLaunchAccount`).
+  @State private var keptLaunchAccount: WorkNewChatPoseCarry.LaunchAccount?
   /// Issues the next launch starts with, from the menu's issue-context section.
   @State var launchIssues: [WorkLaunchIssue] = []
   @State private var linearIssuePickerPresented = false
@@ -1114,7 +1125,7 @@ struct WorkNewChatScreen: View {
   /// The open project is only on a computer that is away, and DAEX Cloud
   /// can't run it: nothing here can take the chat.
   private var hasNoStartPlace: Bool {
-    selectedMachineKey == nil && openingPlace == nil && unreachedPlace == nil
+    selectedMachineKey == nil && openingPlace == nil && unreachedPlace == nil && copyFirst == nil
       && syncService.isAccountProjectScope && projectCloudRefusal != nil
   }
 
@@ -1150,6 +1161,7 @@ struct WorkNewChatScreen: View {
   /// for its one lane: its main checkout is only the clone that lane came
   /// from, so it is left out (the desktop's rule, `crossMachineLanes.ts`).
   var visibleLanes: [LaneSummary] {
+    guard copyFirst == nil else { return [] }
     guard selectedMachineKey == nil else { return remoteLanes }
     return focusedIsCloudComputer ? lanes.filter { $0.laneType != "primary" } : lanes
   }
@@ -1192,7 +1204,8 @@ struct WorkNewChatScreen: View {
   }
 
   var canUploadAttachments: Bool {
-    isCloudSelected || (attachmentsAvailable && syncService.connectionState == .connected)
+    // Send asks for the copy first; its computer is checked once it is open.
+    isCloudSelected || copyFirst != nil || (attachmentsAvailable && syncService.connectionState == .connected)
   }
 
   /// Fast mode only applies to in-app chat sessions on fast-tier models. The
@@ -1417,6 +1430,7 @@ struct WorkNewChatScreen: View {
       let carry = WorkNewChatPoseCarry.shared
       if !poseCarryChecked {
         poseCarryChecked = true
+        carry.layoutId = layoutId
         pageLifetime.hold(pageId)
         if let pageId, carry.pageId == pageId, let kept = carry.picks {
           restore(kept)
@@ -1438,7 +1452,7 @@ struct WorkNewChatScreen: View {
         }
       }
       // A lane of another machine opens the page on that machine.
-      if selectedMachineKey == nil, openingPlace == nil,
+      if selectedMachineKey == nil, openingPlace == nil, copyFirst == nil,
          let preferredLaneId,
          let remote = workParseRemoteLaneId(preferredLaneId),
          remote.machineKey != syncService.focusedMachineKey {
@@ -1481,6 +1495,7 @@ struct WorkNewChatScreen: View {
       // same-provider pick, but a provider switch must never forward the old id
       // (the host would treat it as an explicit choice and skip Smart balance).
       selectedLaunchAccountId = nil
+      adoptKeptLaunchAccount()
     }
     .task { await applyHostLaunchDefaults() }
     // "A newer version is out" for the composer's model on the chosen machine.
@@ -1516,6 +1531,7 @@ struct WorkNewChatScreen: View {
         isBusy: false,
         onSelectPreset: { preset in
           modelPickedByPerson = true
+          keptLaunchAccount = nil
           freeDefaultSelection = nil
           selectedPreset = preset
           selectedModelOption = nil
@@ -1543,6 +1559,7 @@ struct WorkNewChatScreen: View {
         catalogMachine: pickerCatalogMachine,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           modelPickedByPerson = true
+          keptLaunchAccount = nil
           // An older version picked by hand turns its newer-version pair down.
           // The picker also reports effort and Fast changes on the current
           // model; those are not a pick and decline nothing.
@@ -1946,6 +1963,9 @@ struct WorkNewChatScreen: View {
     if let asked = openingPlace ?? unreachedPlace {
       return .init(name: asked.copy.machineName, symbol: asked.machineSymbol, isLive: false)
     }
+    if let copyFirst {
+      return .init(name: copyFirst.candidate.name, symbol: copyFirst.candidate.symbol, isLive: copyFirst.candidate.isLive)
+    }
     if hasNoStartPlace { return .init(name: "Select computer", symbol: "desktopcomputer", isLive: false) }
     let machine = selectedMachineOption
     return machine.isCloud
@@ -1996,7 +2016,10 @@ struct WorkNewChatScreen: View {
       hostLaunchDefaultsChecked: hostLaunchDefaultsChecked,
       fastModeAllowed: fastModeAllowed,
       opening: openingPlace,
-      unreached: unreachedPlace
+      unreached: unreachedPlace,
+      launchAccount: launchAccountPick,
+      copyFirst: copyFirst,
+      copySheet: copySheet
     )
   }
 
@@ -2006,11 +2029,15 @@ struct WorkNewChatScreen: View {
       selectMachine(workNewChatCloudOption())
     } else if let key = kept.machineKey {
       selectedMachineKey = key
-      if kept.unreached == nil { startRemoteLanesLoad(keepSelection: true) }
+      if kept.unreached == nil, kept.copyFirst == nil { startRemoteLanesLoad(keepSelection: true) }
     } else {
       selectedMachineKey = nil
     }
     unreachedPlace = kept.unreached
+    copyFirst = kept.copyFirst
+    copySheet = kept.copySheet
+    keptLaunchAccount = kept.launchAccount
+    adoptKeptLaunchAccount()
     // The copy of the page before this one began this open: follow the same one.
     if let target = kept.opening, let open = WorkNewChatPoseCarry.shared.openTask, open.target == target {
       follow(open.task, to: target)
@@ -2048,7 +2075,9 @@ struct WorkNewChatScreen: View {
       }
       unreachedPlace = nil
     }
-    guard option.machineKey != selectedMachineKey else {
+    let leavesCopyFirst = copyFirst != nil
+    copyFirst = nil
+    guard option.machineKey != selectedMachineKey || leavesCopyFirst else {
       // DAEX Cloud picked again: a new lane there, as the first pick gives.
       if option.isCloud { selectedLaneId = workAutoCreateLaneSentinelId }
       return
@@ -2057,6 +2086,7 @@ struct WorkNewChatScreen: View {
     // The account id and issue links name things on the previous machine;
     // neither may ride along to the next launch.
     selectedLaunchAccountId = nil
+    keptLaunchAccount = nil
     launchIssues.removeAll()
     launchAccountState.clear()
     let keepsAutoCreate = isAutoCreateLane
@@ -2228,6 +2258,25 @@ struct WorkNewChatScreen: View {
     return launchAccountChoices.first { $0.id == selectedLaunchAccountId }
   }
 
+  /// The computer an account pick belongs to, by its own key: "the open one"
+  /// can be another computer after a fold.
+  private var launchAccountMachineKey: String? { selectedMachineKey ?? syncService.focusedMachineKey }
+
+  /// The account pick with the provider and the computer it was made for.
+  private var launchAccountPick: WorkNewChatPoseCarry.LaunchAccount? {
+    guard let selectedLaunchAccountId, let provider = launchAccountProvider else { return keptLaunchAccount }
+    return .init(id: selectedLaunchAccountId, provider: provider.rawValue, machineKey: launchAccountMachineKey)
+  }
+
+  /// Puts the pick of the page before the fold back, once this copy runs the
+  /// same provider on the same computer.
+  private func adoptKeptLaunchAccount() {
+    guard let kept = keptLaunchAccount, kept.provider == launchAccountProvider?.rawValue,
+          kept.machineKey == launchAccountMachineKey else { return }
+    selectedLaunchAccountId = kept.id
+    keptLaunchAccount = nil
+  }
+
   private var launchAccountsScope: String {
     WorkLaunchAccountState.scope(
       provider: launchAccountProvider,
@@ -2266,13 +2315,16 @@ struct WorkNewChatScreen: View {
   /// accounts any launch can switch to.
   @MainActor
   private func loadLaunchAccounts() async {
-    await launchAccountState.load(
+    let machineKey = launchAccountMachineKey
+    let answered = await launchAccountState.load(
       provider: launchAccountProvider,
       machineKey: selectedMachineKey,
       machineFleet: machineFleet,
       syncService: syncService
     )
-    guard !launchAccountState.error,
+    // A read that failed, was cancelled or belongs to another provider or
+    // computer says nothing about the pick.
+    guard answered, machineKey == launchAccountMachineKey,
           launchAccountState.loadedScope == launchAccountsScope else { return }
     // A pick that is no longer a choice (signed out, or now the only working
     // login, which is the machine default) is dropped, so the Account row and
@@ -2291,14 +2343,14 @@ struct WorkNewChatScreen: View {
   /// through the account when no computer answers for the project.
   private var canAttachLinearLaunchIssue: Bool {
     if isCloudSelected { return true }
-    return selectedMachineKey == nil
+    return selectedMachineKey == nil && copyFirst == nil
       && syncService.canInvokeRemoteAction("lanes.attachLinearIssueToSession")
   }
 
   private var canAttachGitHubLaunchIssue: Bool {
     guard sessionMode == .chat else { return false }
     if isCloudSelected { return true }
-    return selectedMachineKey == nil
+    return selectedMachineKey == nil && copyFirst == nil
       && syncService.canInvokeRemoteAction("lanes.attachGitHubIssueToSession")
   }
 
@@ -2556,7 +2608,9 @@ struct WorkNewChatScreen: View {
       runOnRows: { runOnRows },
       onPickRunOn: pickRunOn,
       place: { AnyView(placeSheet) },
-      importPage: { AnyView(importPage) }
+      importPage: { AnyView(importPage) },
+      copySheet: $copySheet,
+      onCopied: copyIsReady
     )
   }
 
@@ -2567,7 +2621,10 @@ struct WorkNewChatScreen: View {
     if placePresented { loadNewLaneStartDetailIfNeeded() }
     // An open this page began settles the place itself when it ends.
     guard openingPlace == nil, !busy else { return }
-    if unreachedPlace != nil {
+    if let copyFirst {
+      // The copy itself can open the new folder of this same project.
+      if let id = syncService.activeAccountProjectForCloud?.id, id != copyFirst.project.id { startOver() }
+    } else if unreachedPlace != nil {
       // Still the project that did not answer, unless a computer's is open now.
       guard syncService.activeProjectId != nil else { return }
       startOver()
@@ -2661,9 +2718,10 @@ struct WorkNewChatScreen: View {
   }
 
   /// Opens the project on its computer and waits for that computer.
-  private func openOnComputer(_ target: WorkNewChatOpenTarget) {
+  private func openOnComputer(_ target: WorkNewChatOpenTarget, thenSend: Bool = false) {
     guard !isSending, openingPlace == nil else { return }
     let carry = WorkNewChatPoseCarry.shared
+    carry.copiedSend = thenSend ? .init(target: target, accountUserId: AccountProjectStore.shared.activeUserId) : nil
     carry.projectChangePageId = pageId
     errorMessage = nil
     unreachedPlace = nil
@@ -2679,6 +2737,7 @@ struct WorkNewChatScreen: View {
       switch result {
       case .reached:
         startOver()
+        sendAfterCopy(target)
       case .unreached:
         keepUnreached(target)
       case .elsewhere:
@@ -2686,6 +2745,75 @@ struct WorkNewChatScreen: View {
         if !syncService.projectHubPresented { startOver() }
       }
     }
+  }
+
+  // MARK: Copy first
+
+  /// A computer without the project: a new lane there, once Send copied the
+  /// project to it.
+  private func pickCopyFirst(_ candidate: StartOnCandidate, of project: AccountProject) {
+    guard !isSending, openingPlace == nil else { return }
+    clearPlacePicks()
+    selectedPreset = nil
+    selectedMachineKey = candidate.fleetKey == syncService.focusedMachineKey
+      ? nil : candidate.fleetKey ?? candidate.accountMachineKey
+    copyFirst = WorkCopyFirstPick(
+      project: project, candidate: candidate, accountUserId: AccountProjectStore.shared.activeUserId
+    )
+  }
+
+  /// The project is on the picked computer: opens it there, then sends. A
+  /// changed account, project or pick sends nothing, and the message stays.
+  private func copyIsReady(_ pick: WorkCopyFirstPick, folder: MobileProjectSummary, phoneKey: String) {
+    let carry = WorkNewChatPoseCarry.shared
+    // A fold built the page again: its own sheet finds the folder.
+    guard carry.layoutId == layoutId else { return }
+    copySheet = nil
+    let openId = syncService.activeAccountProjectForCloud?.id
+    guard copyFirst == pick, pick.isCurrent,
+          openId == pick.project.id || (openId == nil && syncService.activeProjectId == folder.id) else {
+      errorMessage = "The project or the computer changed, so nothing was sent. Pick a computer, then send again."
+      return
+    }
+    let copy = HubComposerCopy(
+      machineKey: phoneKey, machineName: pick.candidate.name,
+      accountMachineKey: pick.candidate.accountMachineKey, project: folder
+    )
+    openOnComputer(
+      WorkNewChatOpenTarget(
+        copy: copy,
+        entry: HubComposerProjectEntry(
+          id: pick.project.id, accountProjectId: pick.project.id, name: pick.project.shownName,
+          iconDataUrl: pick.project.shownIcon(folder.iconDataUrl), copies: [copy]
+        ),
+        machineKey: phoneKey,
+        machineSymbol: pick.candidate.symbol
+      ),
+      thenSend: true
+    )
+  }
+
+  /// The new copy is open: the message that waited for it goes there.
+  private func sendAfterCopy(_ target: WorkNewChatOpenTarget) {
+    let carry = WorkNewChatPoseCarry.shared
+    guard let waiting = carry.copiedSend, carry.layoutId == layoutId else { return }
+    carry.copiedSend = nil
+    let root = syncNormalizedProjectRootScope(target.copy.project.rootPath)
+    let isOpen = syncService.activeProjectId == target.copy.project.id
+      || (root != nil && syncNormalizedProjectRootScope(syncService.activeProjectRootPath) == root)
+    guard waiting.target == target, waiting.accountUserId == AccountProjectStore.shared.activeUserId,
+          selectedMachineKey == nil, syncService.focusedMachineKey == target.machineKey, isOpen else {
+      noteCopiedWithoutSend()
+      return
+    }
+    // The computer can't run the picked model: the hint says so, and the
+    // person decides.
+    guard machineModelHint == nil else { return }
+    resumeSend += 1
+  }
+
+  private func noteCopiedWithoutSend() {
+    errorMessage = "The project is copied. Check where the chat starts, then send your message."
   }
 
   /// The computer did not answer: the pills keep it, for a new lane there.
@@ -2702,9 +2830,11 @@ struct WorkNewChatScreen: View {
     errorMessage = nil
     machineModelHint = nil
     unreachedPlace = nil
+    copyFirst = nil
     clearRemoteLanes()
     selectedLaneId = workAutoCreateLaneSentinelId
     selectedLaunchAccountId = nil
+    keptLaunchAccount = nil
     launchIssues.removeAll()
     launchAccountState.clear()
   }
@@ -2714,7 +2844,7 @@ struct WorkNewChatScreen: View {
   /// computer that has it. True when it picked one.
   @discardableResult
   private func selectDefaultMachine() -> Bool {
-    guard selectedMachineKey == nil, openingPlace == nil, unreachedPlace == nil else { return false }
+    guard selectedMachineKey == nil, openingPlace == nil, unreachedPlace == nil, copyFirst == nil else { return false }
     if workNewChatPrefersCloud(syncService: syncService) {
       selectMachine(workNewChatCloudOption())
       return true
@@ -2765,7 +2895,7 @@ struct WorkNewChatScreen: View {
     }
     let second = folders?.second ?? []
     let machines = (options.filter(\.isCloud) + options.filter { !$0.isCloud }).flatMap { option in
-      let isSelected = option.machineKey == selectedMachineKey
+      let isSelected = option.machineKey == selectedMachineKey && copyFirst == nil
       let detail: String? = if let refusal = option.refusal {
         refusal
       } else if option.isCloud {
@@ -2787,7 +2917,18 @@ struct WorkNewChatScreen: View {
       // The computer's other folders of the project, right under it.
       return [row] + folderRows(second.filter { $0.machineKey == option.machineKey })
     }
-    return machines + folderRows(second.filter { copy in !options.contains { $0.machineKey == copy.machineKey } })
+    return machines
+      + folderRows(second.filter { copy in !options.contains { $0.machineKey == copy.machineKey } })
+      + workCopyFirstRows(copyFirstMachines(options), beside: options.map(\.name), pickedId: copyFirst?.candidate.id)
+  }
+
+  /// The computers a copy of the open project can go to first.
+  private func copyFirstMachines(_ options: [WorkNewChatMachineOption]) -> [StartOnCandidate] {
+    guard let project = syncService.activeAccountProjectForCloud else { return [] }
+    return workCopyFirstMachines(
+      for: project, syncService: syncService,
+      listed: Set(options.map { $0.machineKey ?? syncService.focusedMachineKey ?? "" })
+    )
   }
 
   private func pickRunOn(_ row: WorkRunOnRow) {
@@ -2795,6 +2936,9 @@ struct WorkNewChatScreen: View {
       // A second folder is another checkout: the page opens it.
       if let folders = projectFolders, let copy = folders.second.first(where: { $0.id == row.id }) {
         openProject(copy, of: folders.entry)
+      } else if let project = syncService.activeAccountProjectForCloud,
+                let candidate = copyFirstMachines(machineOptions).first(where: { workCopyFirstRowId($0) == row.id }) {
+        pickCopyFirst(candidate, of: project)
       }
       return
     }
@@ -3023,6 +3167,8 @@ struct WorkNewChatScreen: View {
         modelPickerPresented = true
       },
       launchMenu: AnyView(launchOptionsMenu),
+      resumeSend: resumeSend,
+      onResumeBlocked: noteCopiedWithoutSend,
       onSend: send(text:attachments:),
       onTakeFailed: takeFailedSubmission(before:)
     )
@@ -3032,9 +3178,14 @@ struct WorkNewChatScreen: View {
 
   /// Sends the message. The shared store holds it, on disk too, until the
   /// start is accepted; a failure gives it to the composer on screen then.
+  /// False: nothing was sent, and the composer keeps the message.
   @MainActor
-  private func send(text: String, attachments: [WorkChatInputAttachment]) {
+  private func send(text: String, attachments: [WorkChatInputAttachment]) -> Bool {
     errorMessage = nil
+    if let copyFirst {
+      copySheet = copyFirst
+      return false
+    }
     let id = pendingSubmission.begin(
       owner: submissionOwner, text: text, attachments: attachments, issues: launchIssues
     )
@@ -3046,6 +3197,7 @@ struct WorkNewChatScreen: View {
         pendingSubmission.fail(id, message: errorMessage)
       }
     }
+    return true
   }
 
   /// The message that did not start, for this composer, with the reason.
@@ -3058,7 +3210,8 @@ struct WorkNewChatScreen: View {
     if failed.owner == submissionOwner {
       launchIssues = failed.issues + launchIssues.filter { issue in !failed.issues.contains { $0.id == issue.id } }
     }
-    if let message = failed.failure?.message { errorMessage = message }
+    let reasons = [failed.failure?.message, workChatInputLimitMessage(content.attachments)].compactMap { $0 }
+    if !reasons.isEmpty { errorMessage = reasons.joined(separator: " ") }
     return content
   }
 
@@ -3184,7 +3337,12 @@ private struct WorkNewChatComposerBar: View {
   /// Launch options the ⋯ menu draws (account, issue context), owned by the
   /// screen so the picks survive the composer's own state.
   var launchMenu: AnyView? = nil
-  let onSend: @MainActor (String, [WorkChatInputAttachment]) -> Void
+  /// Goes up when a message that waited for a copy of its project can go.
+  var resumeSend = 0
+  /// The message can't go after all: it stays here.
+  var onResumeBlocked: () -> Void = {}
+  /// False when nothing was sent: the message stays here.
+  let onSend: @MainActor (String, [WorkChatInputAttachment]) -> Bool
   /// Takes back a message whose start failed, joined with what is typed here.
   let onTakeFailed: @MainActor (WorkComposerDraftStore.ComposerContent) -> WorkComposerDraftStore.ComposerContent?
 
@@ -3227,7 +3385,7 @@ private struct WorkNewChatComposerBar: View {
   private func dispatch() {
     guard canSend else { return }
     composerFocused = false
-    onSend(draft, attachments)
+    guard onSend(draft, attachments) else { return }
     draft = ""
     attachments.removeAll()
   }
@@ -3247,6 +3405,7 @@ private struct WorkNewChatComposerBar: View {
       attachments: $attachments,
       placeholder: placeholder,
       acceptsPastedImages: attachmentsAvailable,
+      reservedAttachmentCount: pendingSubmission.reservedAttachmentCount,
       sendEnabled: canSend && !busy,
       sending: busy,
       dictationTargetId: dictationTargetId,
@@ -3302,6 +3461,9 @@ private struct WorkNewChatComposerBar: View {
     .onChange(of: pendingSubmission.failedSubmissionId, initial: true) { _, failed in
       if failed != nil { takeFailedSubmission() }
     }
+    .onChange(of: resumeSend) { _, _ in
+      if canSend, !busy { dispatch() } else { onResumeBlocked() }
+    }
     .workChatFileAttachmentPickers(
       presentedPicker: $presentedPicker,
       attachments: $attachments,
@@ -3343,9 +3505,12 @@ private struct WorkNewChatStartSheets: ViewModifier {
   let onPickRunOn: (WorkRunOnRow) -> Void
   let place: () -> AnyView
   let importPage: () -> AnyView
+  @Binding var copySheet: WorkCopyFirstPick?
+  let onCopied: (WorkCopyFirstPick, MobileProjectSummary, String) -> Void
 
   func body(content: Content) -> some View {
     content
+      .workCopyFirstSheet($copySheet, onCopied: onCopied)
       .sheet(isPresented: $placePresented, onDismiss: onClosed) { place() }
       .workRunOnSheet(
         isPresented: $runOnPresented, computer: computer, onDismiss: onClosed,
@@ -3529,10 +3694,30 @@ final class WorkNewChatPoseCarry {
     var fastModeAllowed: Bool
     var opening: WorkNewChatOpenTarget?
     var unreached: WorkNewChatOpenTarget?
+    var launchAccount: LaunchAccount?
+    var copyFirst: WorkCopyFirstPick?
+    var copySheet: WorkCopyFirstPick?
+  }
+
+  /// A picked provider account: its id means nothing for another provider or
+  /// on another computer.
+  struct LaunchAccount: Equatable {
+    let id: String
+    let provider: String
+    let machineKey: String?
+  }
+
+  /// A send that waits until the project's new copy is open on its computer.
+  struct CopiedSend {
+    let target: WorkNewChatOpenTarget
+    let accountUserId: String?
   }
 
   var pageId: UUID?
   var picks: Picks?
+  /// The newest copy of the page: only it acts on a copy that ended.
+  var layoutId: UUID?
+  var copiedSend: CopiedSend?
   /// The newest open of a project on another computer, for the copy of the
   /// page that began it and for one built meanwhile.
   private(set) var openTask: (target: WorkNewChatOpenTarget, task: Task<WorkNewChatOpenResult, Never>)?
@@ -3590,6 +3775,8 @@ final class WorkNewChatPoseCarry {
       pageId = nil
       picks = nil
       openTask = nil
+      layoutId = nil
+      copiedSend = nil
     }
     if projectChangePageId == closed { projectChangePageId = nil }
   }
@@ -3600,6 +3787,7 @@ final class WorkNewChatPoseCarry {
     pageId = nil
     picks = nil
     openTask = nil
+    copiedSend = nil
     projectChangePageId = nil
   }
 }

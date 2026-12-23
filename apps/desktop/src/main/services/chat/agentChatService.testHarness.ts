@@ -856,6 +856,7 @@ vi.mock("../ai/tools/ctoOperatorTools", async () => {
 });
 
 vi.mock("../ai/tools/systemPrompt", () => ({
+  resolveCodeHostKindForCwd: () => "github",
   buildCodingAgentSystemPrompt: vi.fn(() => "system prompt"),
   buildNativeSubagentRoutingGuidance: vi.fn(() => "native subagent routing"),
   composeSystemPrompt: vi.fn(() => "system prompt"),

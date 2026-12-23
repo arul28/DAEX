@@ -137,8 +137,9 @@ enum CrashReporting {
 
   /// Reports a handled error. `context` holds short facts such as `area`; values
   /// are scrubbed before they are sent. Cancellations and benign offline states
-  /// are dropped, because they are not bugs.
-  static func capture(_ error: Error, context: [String: String] = [:]) {
+  /// are dropped, because they are not bugs. `withText: false` leaves out what
+  /// the error says: a computer's answer can name a project or a folder.
+  static func capture(_ error: Error, context: [String: String] = [:], withText: Bool = true) {
     if error is CancellationError { return }
     if let urlError = error as? URLError, benignURLErrorCodes.contains(urlError.code) { return }
     // A paired machine that is asleep, busy or on a slow link; the user is
@@ -147,13 +148,49 @@ enum CrashReporting {
     let area = context["area"] ?? "unknown"
     let typeName = errorTypeName(error)
     let fingerprint = ["ios", area, typeName]
-    _ = SentrySDK.capture(error: reportableError(error, typeName: typeName)) { scope in
+    var reported = reportableError(error, typeName: typeName)
+    if !withText {
+      let bare = reported as NSError
+      reported = NSError(domain: bare.domain, code: bare.code, userInfo: [NSLocalizedDescriptionKey: typeName])
+    }
+    _ = SentrySDK.capture(error: reported) { scope in
       scope.setFingerprint(fingerprint)
       scope.setTag(value: area, key: "area")
       scope.setContext(value: ADECrashScrubber.scrubDictionary(context as [String: Any]), key: "ade")
+      guard withText else { return }
       // The associated values, which the title must not carry, with every
       // quoted value (a machine name, a route label) left out.
       scope.setExtra(value: redactedErrorDescription(error), key: "error_description")
+    }
+  }
+
+  /// Reports a project change or copy that failed beside the message the
+  /// person sees: its category and codes, never its text. An expected refusal
+  /// (no connection, a rule of the account, a folder to choose) is not a bug,
+  /// so it stays a breadcrumb.
+  static func captureProjectFailure(_ error: Error, area: String) {
+    var context = ["area": area]
+    var expected = false
+    if let change = error as? AccountProjectsClient.ChangeError {
+      if let status = change.status {
+        context["category"] = status >= 500 || change.unconfirmed ? "server" : "refused"
+        context["status"] = String(status)
+      } else {
+        context["category"] = "no_answer"
+      }
+      context["code"] = change.code
+      expected = change.status == nil || change.code == "verification_required"
+    } else if let copy = error as? PhoneCopyFailure {
+      context["category"] = copy.isRefusal ? "refused" : "copy_stopped"
+      expected = copy.isRefusal
+    } else {
+      context["category"] = "failed"
+      context["code"] = String((error as NSError).code)
+    }
+    if expected {
+      breadcrumb(area, message: "expected refusal", data: context)
+    } else {
+      capture(error, context: context, withText: false)
     }
   }
 

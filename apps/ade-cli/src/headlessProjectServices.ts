@@ -13,7 +13,8 @@ import {
   type HeadlessLinearDeps,
   type HeadlessLinearServices,
 } from "./headlessLinearServices";
-import { getDefaultDaexGitTokenClient, localAccountProjectId } from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
+import { localAccountProjectId } from "../../desktop/src/main/services/projects/accountProjectMetadata";
+import { getDefaultDaexGitTokenClient } from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
 import { resolveAccountProjectIdByDaexSlug } from "./services/projects/accountProjectSync";
 import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";

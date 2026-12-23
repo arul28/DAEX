@@ -113,6 +113,70 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
   return named + [workNewChatCloudOption(projectRefusal: workNewChatProjectCloudRefusal(syncService: syncService))]
 }
 
+// MARK: - Copy the project first
+
+/// A picked computer that does not hold the project yet, with the account and
+/// the project it was picked for.
+struct WorkCopyFirstPick: Equatable, Identifiable {
+  let project: AccountProject
+  let candidate: StartOnCandidate
+  let accountUserId: String?
+
+  var id: String { "\(project.id)|\(candidate.id)" }
+
+  /// The same account is signed in and still has the project.
+  @MainActor
+  var isCurrent: Bool {
+    let store = AccountProjectStore.shared
+    return store.activeUserId == accountUserId && store.liveProjects.contains { $0.id == project.id }
+  }
+}
+
+/// The online computers a copy of `project` can go to first (`StartOnCandidate.Kind.cloneFirst`),
+/// without the ones the list already shows (`listed`, phone keys) and the ones
+/// that hold a folder the account does not list yet.
+@MainActor
+func workCopyFirstMachines(for project: AccountProject, syncService: SyncService, listed: Set<String>) -> [StartOnCandidate] {
+  syncService.startOnCandidates(for: project).filter { candidate in
+    guard candidate.kind == .cloneFirst else { return false }
+    guard let key = candidate.fleetKey else { return true }
+    return !listed.contains(key) && !syncService.liveRosterHasFolder(of: project, phoneKey: key)
+  }
+}
+
+func workCopyFirstRowId(_ candidate: StartOnCandidate) -> String { "copy-first:\(candidate.id)" }
+
+/// Their Run on rows. A name another row shows gets a tag of its own.
+func workCopyFirstRows(_ candidates: [StartOnCandidate], beside names: [String], pickedId: String?) -> [WorkRunOnRow] {
+  let shown = distinctMachineNames(
+    names.map { (id: "listed:\($0)", tagSource: $0, name: $0) }
+      + candidates.map { (id: $0.id, tagSource: $0.accountMachineKey, name: $0.name) }
+  )
+  return candidates.map { candidate in
+    WorkRunOnRow(
+      id: workCopyFirstRowId(candidate), name: shown[candidate.id] ?? candidate.name, symbol: candidate.symbol,
+      detail: "Copies the project first", isSelected: candidate.id == pickedId
+    )
+  }
+}
+
+extension View {
+  /// The confirmation of a copy, on Send. A cancel or a swipe sends nothing.
+  func workCopyFirstSheet(
+    _ pick: Binding<WorkCopyFirstPick?>,
+    onCopied: @escaping (WorkCopyFirstPick, MobileProjectSummary, String) -> Void
+  ) -> some View {
+    sheet(item: pick) { asked in
+      PhoneCopySheet(
+        project: asked.project,
+        machineKey: asked.candidate.accountMachineKey,
+        name: asked.candidate.name,
+        onReady: { folder, phoneKey in onCopied(asked, folder, phoneKey) }
+      )
+    }
+  }
+}
+
 /// The lanes the DAEX Cloud option lists: each cloud computer's that
 /// the fleet lists, then the focused cloud computer's own. The fleet never
 /// lists the focused machine, so without them its lanes left the picker (and

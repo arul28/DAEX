@@ -7,8 +7,6 @@ import {
   canFinishLaneClient,
   finishLaneClient,
   undoFinishLaneClient,
-  type LaneFinishClientResult,
-  type LaneUndoFinishClientResult,
 } from "../../lib/projectActions";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
@@ -25,14 +23,12 @@ export type FinishLaneReviewProps = {
   onSeeChanges?: () => void;
   /** Called after a merge or undo completes so git views refresh. */
   onCompleted?: () => void;
-  /** Optional custom conflict repair handler (defaults to sending a repair prompt into this lane's chat). */
-  onAskAgentToFixConflict?: (conflictingFiles: readonly string[], targetBranch: string) => void;
 };
 
 type MergeState =
   | { kind: "idle" }
   | { kind: "merging" }
-  | { kind: "merged"; targetBranch: string; mergeCommitSha: string; primaryNeedsUpdate: boolean }
+  | { kind: "merged"; targetBranch: string; mergeCommitSha: string; primaryNeedsUpdate: boolean; primaryLockedPath: string | null; skippedSecretFiles: readonly string[] }
   | { kind: "already_merged"; targetBranch: string }
   | { kind: "uncommitted"; files: string[] }
   | { kind: "conflict"; targetBranch: string; conflictingFiles: string[] }
@@ -46,6 +42,15 @@ function middleTruncateBranch(raw: string, maxChars = 22): string {
   const keepStart = Math.ceil((maxChars - 3) / 2);
   const keepEnd = Math.floor((maxChars - 3) / 2);
   return `${raw.slice(0, keepStart)}...${raw.slice(raw.length - keepEnd)}`;
+}
+
+/** "a, b, c and 2 more". */
+function fileListText(files: readonly string[]): string {
+  return `${files.slice(0, 3).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}`;
+}
+
+function lockedFolderText(lockedPath: string): string {
+  return `Another program has ${lockedPath} open, so your main folder still has the old version. Close it there, then update your main folder.`;
 }
 
 /** Draws a crisp checkmark stroke in 240ms while respecting reduced motion. */
@@ -105,7 +110,7 @@ function AnimatedMergeCheck() {
  * Safe off-worktree Merge-to-main + Undo surface for non-GitHub child lanes.
  *
  * Uses `window.ade.lanes.finish` and `window.ade.lanes.undoFinish` (via
- * `projectActions.ts`), surfaces conflicts with "These changes overlap with
+ * `projectActions.ts`), shows conflicts with "These changes overlap with
  * newer work" + "Let the agent fix it" routed to the lane's chat, and shows
  * "Merged to main - Undo" with a non-destructive revert commit.
  */
@@ -119,20 +124,14 @@ export function FinishLaneReview({
   runtimePin,
   onSeeChanges,
   onCompleted,
-  onAskAgentToFixConflict,
 }: FinishLaneReviewProps) {
   const [state, setState] = useState<MergeState>({ kind: "idle" });
   const runtimePinRef = useRef(runtimePin);
   runtimePinRef.current = runtimePin;
-  const runtimePinKey = runtimePin?.key ?? null;
   const handOff = useLaneChatHandoff(runtimePin, { startDraftInLane: true });
   const branchLabel = targetBranch?.trim() || "main";
 
   const triggerConflictRepair = useCallback((files: readonly string[], target: string) => {
-    if (onAskAgentToFixConflict) {
-      onAskAgentToFixConflict(files, target);
-      return;
-    }
     const fileList = files.slice(0, 12).map((file) => `- ${file}`).join("\n");
     const prompt = [
       `This lane's changes overlap with newer commits on \`${target}\`.`,
@@ -140,7 +139,7 @@ export function FinishLaneReview({
       `Please rebase or merge \`${target}\` into this lane, resolve the conflicts carefully without discarding newer work, verify tests/checks, and let me know when it is ready to merge again.`,
     ].filter(Boolean).join("\n\n");
     handOff({ laneId, sessionId: null, prompt });
-  }, [handOff, laneId, onAskAgentToFixConflict]);
+  }, [handOff, laneId]);
 
   const triggerUndoConflictRepair = useCallback((files: readonly string[], target: string, mergeCommitSha: string) => {
     const fileList = files.slice(0, 12).map((file) => `- ${file}`).join("\n");
@@ -155,7 +154,7 @@ export function FinishLaneReview({
   const handleUndo = useCallback(async (target: string, mergeCommitSha: string) => {
     setState({ kind: "undoing", targetBranch: target, mergeCommitSha });
     try {
-      const result: LaneUndoFinishClientResult = await undoFinishLaneClient(
+      const result = await undoFinishLaneClient(
         { laneId, mergeCommitSha },
         runtimePinRef.current,
       );
@@ -163,9 +162,12 @@ export function FinishLaneReview({
         setState({ kind: "idle" });
         showToast({
           id: `lane-undo-finish:${laneId}`,
-          tone: "success",
+          tone: result.primaryLockedPath ? "warning" : "success",
+          ...(result.primaryLockedPath ? { durationMs: READABLE_TOAST_DURATION_MS } : {}),
           title: `Undid merge to ${result.targetBranch}`,
-          message: "Created a revert commit on the target branch.",
+          message: result.primaryLockedPath
+            ? lockedFolderText(result.primaryLockedPath)
+            : "Created a revert commit on the target branch.",
         });
         onCompleted?.();
         return;
@@ -184,12 +186,12 @@ export function FinishLaneReview({
         message: extractError(error) || "Couldn't undo the merge.",
       });
     }
-  }, [laneId, onCompleted, runtimePinKey]);
+  }, [laneId, onCompleted]);
 
   const runFinish = useCallback(async (autoCommit: boolean) => {
     setState({ kind: "merging" });
     try {
-      const result: LaneFinishClientResult = await finishLaneClient(
+      const result = await finishLaneClient(
         { laneId, autoCommit },
         runtimePinRef.current,
       );
@@ -199,6 +201,8 @@ export function FinishLaneReview({
           targetBranch: result.targetBranch,
           mergeCommitSha: result.mergeCommitSha,
           primaryNeedsUpdate: result.primaryNeedsUpdate,
+          primaryLockedPath: result.primaryLockedPath ?? null,
+          skippedSecretFiles: result.skippedSecretFiles ?? [],
         });
         showToast({
           id: `lane-finish:${laneId}`,
@@ -232,7 +236,7 @@ export function FinishLaneReview({
     } catch (error) {
       setState({ kind: "error", message: extractError(error) || `Couldn't merge to ${branchLabel}.` });
     }
-  }, [branchLabel, handleUndo, laneId, laneName, onCompleted, runtimePinKey]);
+  }, [branchLabel, handleUndo, laneId, laneName, onCompleted]);
 
   if (!canFinishLaneClient()) return null;
 
@@ -269,7 +273,7 @@ export function FinishLaneReview({
           {state.kind === "merged" ? (
             <span className="text-[12px] font-medium text-fg">
               Merged
-              {state.primaryNeedsUpdate ? (
+              {state.primaryNeedsUpdate && !state.primaryLockedPath ? (
                 <span className="ml-1.5 font-normal" style={{ color: "var(--kit-text-2)" }}>
                   Your main folder needs an update.
                 </span>
@@ -337,6 +341,32 @@ export function FinishLaneReview({
         </div>
       </div>
 
+      {state.kind === "merged" && state.skippedSecretFiles.length > 0 ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `finish-lane-skipped-secrets:${laneId}`,
+            tone: "warning",
+            title: `${state.skippedSecretFiles.length} ${state.skippedSecretFiles.length === 1 ? "file was" : "files were"} not merged`,
+            detail: `${fileListText(state.skippedSecretFiles)} can hold a secret, so ${state.skippedSecretFiles.length === 1 ? "it stays" : "they stay"} uncommitted in this lane.`,
+            report: false,
+          }}
+        />
+      ) : null}
+
+      {state.kind === "merged" && state.primaryLockedPath ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `finish-lane-locked:${laneId}`,
+            tone: "warning",
+            title: "Your main folder needs an update",
+            detail: lockedFolderText(state.primaryLockedPath),
+            report: false,
+          }}
+        />
+      ) : null}
+
       {state.kind === "uncommitted" ? (
         <Banner
           layout="inline"
@@ -363,7 +393,7 @@ export function FinishLaneReview({
             icon: <Warning size={15} weight="fill" />,
             title: "These changes overlap with newer work",
             detail: state.conflictingFiles.length > 0
-              ? `Overlap in ${state.conflictingFiles.slice(0, 3).join(", ")}${state.conflictingFiles.length > 3 ? ` and ${state.conflictingFiles.length - 3} more` : ""}.`
+              ? `Overlap in ${fileListText(state.conflictingFiles)}.`
               : `This lane overlaps with newer commits on ${state.targetBranch}.`,
             actions: [
               {
@@ -390,7 +420,7 @@ export function FinishLaneReview({
             icon: <Warning size={15} weight="fill" />,
             title: "Couldn't cleanly undo the merge",
             detail: state.conflictingFiles.length > 0
-              ? `Reverting ${state.mergeCommitSha.slice(0, 8)} on ${state.targetBranch} overlaps with newer commits in ${state.conflictingFiles.slice(0, 3).join(", ")}${state.conflictingFiles.length > 3 ? ` and ${state.conflictingFiles.length - 3} more` : ""}.`
+              ? `Reverting ${state.mergeCommitSha.slice(0, 8)} on ${state.targetBranch} overlaps with newer commits in ${fileListText(state.conflictingFiles)}.`
               : `Reverting ${state.mergeCommitSha.slice(0, 8)} overlaps with newer commits on ${state.targetBranch}.`,
             actions: [
               {

@@ -2471,9 +2471,9 @@ describe("sync host account authentication", () => {
       ...accountDependencies(),
       projectCatalogProvider: {
         ...baseArgs.projectCatalogProvider,
-        copyCommand: createProjectCopyService({
+        copyCommand: createProjectCopyService({ registry: {
           path: path.join(secretsDir, "projects.json"), list: () => [], add: vi.fn(),
-        }, () => ownerUserId, vi.fn()).command,
+        }, user: () => ownerUserId, clone: vi.fn() }).command,
       },
       pinStore,
       pairingSecretsPath,

@@ -103,7 +103,10 @@ export async function publishMove(env: CloudEnv & { PROJECT_CHANGES?: DurableObj
     let verified = false;
     if (!local && move.state === "frozen") {
       const check = await verifyDestination(env, userId, now, repoId, move.targetOwner + "/" + move.targetName, source, refs)
-        .catch(() => "unavailable");
+        .catch(() => {
+          reportCloudFailure("artifacts.destination_check_failed", { surface: "worker", component: "publish-move" }, "artifacts");
+          return "unavailable";
+        });
       verified = check === "verified";
       if (!verified && (directId || check !== "no_token" || changed.some(([name, oid]) => forwarded?.[name] !== oid))) {
         return reportConflict("switch");
@@ -117,7 +120,7 @@ export async function publishMove(env: CloudEnv & { PROJECT_CHANGES?: DurableObj
     }
     captureArtifactsEvent(env, waitUntil, userId, { action: "publish_switched", storageKind }, moveId, now);
     const [project, cursor] = await Promise.all([readProject(db, userId, id), readAccountProjectsCursor(db, userId)]);
-    const notify = notifyProjectChanges(env, userId, cursor).catch(() => null);
+    const notify = notifyProjectChanges(env, userId, cursor);
     if (waitUntil) waitUntil(notify);
     else await notify;
     return json({ moveId, state: "switched", project, cursor, retainedPrivateSaves: move.retainedPrivateSaves });

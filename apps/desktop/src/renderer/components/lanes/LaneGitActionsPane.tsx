@@ -366,6 +366,12 @@ function LaneGitActionsPaneOnMachine({
   const refreshLanes = useAppStore((s) => s.refreshLanes);
   const selectLane = useAppStore((s) => s.selectLane);
   const pin = runtimePin;
+  const pinKey = pin?.key ?? null;
+  // A rebuilt pin of the same machine restarts nothing: effects depend on
+  // `pinKey`, and a callback reads this ref once, before its first await, so a
+  // machine switch never moves an action that already runs.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   // Lane ids are only unique per machine, so a pinned panel gets its own cache
   // namespace. Always key through `projectStateKeyForBinding` of the effective
   // session machine: local stays on the checkout path across a bound→pinned
@@ -691,6 +697,7 @@ function LaneGitActionsPaneOnMachine({
   };
 
   const refreshLaneGitState = useCallback(async (targetLaneId: string | null) => {
+    const startPin = pinRef.current;
     await Promise.all([
       refreshChanges(targetLaneId),
       // The global lane store belongs to the tab's bound machine. A foreign
@@ -700,8 +707,8 @@ function LaneGitActionsPaneOnMachine({
       pinTargetsTab ? refreshLanes({ includeStatus: true, includeSnapshots: false }) : Promise.resolve(),
       refreshGitMeta(targetLaneId),
     ]);
-    if (!pinTargetsTab && pin) requestCrossMachineLanesForMachine(machineIdForBinding(pin));
-  }, [pin, pinTargetsTab, refreshChanges, refreshGitMeta, refreshLanes]);
+    if (!pinTargetsTab && startPin) requestCrossMachineLanesForMachine(machineIdForBinding(startPin));
+  }, [pinTargetsTab, refreshChanges, refreshGitMeta, refreshLanes]);
 
   const refreshAll = async (options?: { fetchRemote?: boolean }, targetLaneId: string | null = laneId) => {
     if (targetLaneId && options?.fetchRemote) {
@@ -832,13 +839,13 @@ function LaneGitActionsPaneOnMachine({
     return /non-fast-forward|\(fetch first\)/i.test(rawMessage);
   }, []);
 
-  const formatActionError = useCallback((actionName: string, rawMessage: string): string => {
+  const formatActionError = useCallback((actionName: string, rawMessage: string, actionPin: OpenProjectBinding | null): string => {
     const message = stripElectronErrorWrapper(rawMessage);
     if ((actionName === "push" || actionName === "force push") && isNonFastForwardError(message)) {
       return "Push rejected because remote history changed. Use Force Push (lease) after a rebase, amend, or other rewritten history.";
     }
-    return formatLaneGitError(message, pin);
-  }, [isNonFastForwardError, pin]);
+    return formatLaneGitError(message, actionPin);
+  }, [isNonFastForwardError]);
 
   const runAction = async (actionName: string, fn: () => Promise<void>) => {
     const actionLaneId = laneId;
@@ -914,7 +921,7 @@ function LaneGitActionsPaneOnMachine({
       patchLaneGitActionRuntimeStateIfCurrent(actionScopeKey, actionVersion, {
         busyAction: null,
         notice: null,
-        error: formatActionError(actionName, message),
+        error: formatActionError(actionName, message, pin),
       });
     }
   };
@@ -976,7 +983,7 @@ function LaneGitActionsPaneOnMachine({
     setConflictState(cached?.conflictState ?? null);
     setStuckRebase(cached?.stuckRebase ?? null);
     // A lane switch only: a show after a park keeps the view (folds, amend) as it was.
-  }, [laneGitActionScopeKey, laneId, listBranchRef, listScope, pin, projectStateKey]);
+  }, [laneGitActionScopeKey, laneId, listBranchRef, listScope, pinKey, projectStateKey]);
 
   // The lane's reads: on open and lane switch, and after a park only when the
   // page's read gate says the data may have moved (`pageReadGate.tsx`). In
@@ -1173,6 +1180,7 @@ function LaneGitActionsPaneOnMachine({
   };
 
   const newLaneWithChanges = useCallback(async () => {
+    const startPin = pinRef.current;
     if (!laneId || busyAction != null) return;
     if (!hasStaged && !hasUnstaged) {
       patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
@@ -1195,12 +1203,12 @@ function LaneGitActionsPaneOnMachine({
       // its own machine.
       let machineLanes: LaneSummary[];
       try {
-        machineLanes = await window.ade.lanes.list({ includeStatus: false }, pin);
+        machineLanes = await window.ade.lanes.list({ includeStatus: false }, startPin);
       } catch (err) {
-        console.warn("lane_git_actions.branch_lookup_failed", { laneId, pinned: Boolean(pin), error: err });
+        console.warn("lane_git_actions.branch_lookup_failed", { laneId, pinned: Boolean(startPin), error: err });
         patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
           notice: null,
-          error: `${BRAND.NAME} couldn't read which branch this lane is on: ${formatLaneGitError(err, pin)}`,
+          error: `${BRAND.NAME} couldn't read which branch this lane is on: ${formatLaneGitError(err, startPin)}`,
         });
         return;
       }
@@ -1237,7 +1245,7 @@ function LaneGitActionsPaneOnMachine({
         { name: name.trim(), scopeKey: tabScopeKey },
         () => window.ade.lanes.create(
           { name: name.trim(), start: { from: "branch", branch, on: "uncommitted" } },
-          pin,
+          startPin,
         ),
       );
       // The lane is made even when the copy did not apply (or a fallback was
@@ -1276,7 +1284,7 @@ function LaneGitActionsPaneOnMachine({
       patchLaneGitActionRuntimeStateIfCurrent(actionScopeKey, actionVersion, {
         busyAction: null,
         notice: null,
-        error: formatLaneGitError(err, pin),
+        error: formatLaneGitError(err, startPin),
       });
     }
   }, [
@@ -1287,7 +1295,6 @@ function LaneGitActionsPaneOnMachine({
     laneGitActionScopeKey,
     laneId,
     navigate,
-    pin,
     pinTargetsTab,
     tabScopeKey,
     lane?.branchRef,
@@ -1313,7 +1320,7 @@ function LaneGitActionsPaneOnMachine({
     if (!lane) return null;
     // When pinned, "current" is the chat's machine, not the tab's binding —
     // otherwise the guard warns that a machine diverged from itself.
-    const guardBinding = pin ?? projectBinding;
+    const guardBinding = pinRef.current ?? projectBinding;
     const activeMachineId = currentMachineId
       ?? (guardBinding?.kind === "remote" ? guardBinding.targetId : THIS_MACHINE_GUARD_ID);
     const activeMachineName = currentMachineName ?? machineNameForBinding(guardBinding);
@@ -1347,7 +1354,6 @@ function LaneGitActionsPaneOnMachine({
     lane,
     lanes,
     otherMachineBranchStates,
-    pin,
     projectBinding,
     syncStatus,
   ]);
@@ -1418,7 +1424,6 @@ function LaneGitActionsPaneOnMachine({
   // The remote branch went away. If the lane's PR merged, that was the normal
   // end of the lane and there is nothing to push. Asked of the lane's machine.
   const [mergedPrNumber, setMergedPrNumber] = useState<number | null>(null);
-  const pinKey = pin?.key ?? null;
   useEffect(() => {
     setMergedPrNumber(null);
   }, [laneId, pinKey, upstreamMissing]);

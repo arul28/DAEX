@@ -1,4 +1,3 @@
-import { BRAND } from "../../../shared/brand";
 import { canonicalCloneUrl, isDaexHostedRemote, type CodeHostRef } from "../../../shared/codeHost";
 import type { CodeHostGitCredential, CodeHostTransportDriver } from "./codeHostRegistry";
 import { getDefaultDaexGitTokenClient, type DaexGitTokenClient } from "./daexGitTokenClient";
@@ -35,16 +34,12 @@ export function createDaexCodeHostDriver(
         username: "x",
         password: result.token,
         httpConfigScope: scopeUrl,
-        authScheme: "basic",
         expiresAtMs: result.expiresAtMs,
       };
     },
     invalidateCredential(ref: CodeHostRef, scope?: "read" | "write"): void {
       if (!ref.stableId) return;
       getClient()?.invalidateSlug(ref.stableId, scope);
-    },
-    async describeMissingCredential(): Promise<string | null> {
-      return `Sign in to ${BRAND.NAME} to sync this project.`;
     },
   };
 }

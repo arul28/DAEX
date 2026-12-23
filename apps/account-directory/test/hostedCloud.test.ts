@@ -6,7 +6,7 @@ import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
 import { MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
-import { clientPrefixHash, recordUnverifiedSpend, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { clientPrefixHash, spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { runJob } from "../src/cloud/jobs";
 import type { CloudProvider } from "../src/cloud/provider";
 import { enqueueRepoSnapshotBuild } from "../src/cloud/repoSnapshots";
@@ -288,7 +288,7 @@ it("ignores invalid micros without writing a spend bucket", async () => {
   const { env, rows } = await unverifiedProject();
   const now = Date.now();
   for (const amount of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-    await recordUnverifiedSpend(env, owner, "artifacts", amount, now);
+    expect(spendStatements(env, owner, "artifacts", amount, now)).toEqual([]);
   }
   expect(rows("select * from cloud_unverified_spend_buckets")).toEqual([]);
   expect((await unverifiedSummary(env, now)).totalMicros).toBe(0);

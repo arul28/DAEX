@@ -34,7 +34,7 @@ import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
-import { recordUnverifiedSpend, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
 import { handleOwnerPromo } from "../src/cloud/promoCodes";
@@ -8430,7 +8430,7 @@ describe("ADE Cloud iPhone", () => {
     seedPhoneTester("nomac", "off", { free: true });
     const asked = phoneStartNetwork("ok");
     expect((await startPhone()).status).toBe(200);
-    await recordUnverifiedSpend(harness.env, OWNER, "compute", 49_985_000, clock);
+    await harness.env.DB.batch(spendStatements(harness.env, OWNER, "compute", 49_985_000, clock));
     const end = () => nomacDelivery("ses_new", clock, "phone.ended", {
       state: "ended", cost: { billed_seconds: 60, accrued_microunits: "15000" },
     });

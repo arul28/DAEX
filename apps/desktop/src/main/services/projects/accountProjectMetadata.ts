@@ -1,3 +1,6 @@
+import { captureError } from "../../../shared/sentry/capture";
+import { DAEX_SLUG_PATTERN, daexSlugFromRemote } from "../../../shared/codeHost";
+import { pathKey } from "../shared/pathCompare";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -21,7 +24,8 @@ export function readProjectSnapshot(adeDir: string, userId: string | null) {
     if ((state.version !== 2 && state.version !== 1) || state.userId !== userId || !Number.isSafeInteger(state.cursor)
       || !state.projects || typeof state.projects !== "object") return null;
     return { projects: state.projects, cursor: state.cursor };
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") captureError(new Error("Account project snapshot unavailable"));
     return null;
   }
 }
@@ -44,7 +48,7 @@ export function createAccountProjectMetadata(args: {
   function snapshot(user: string): Record<string, AccountProjectView> {
     let stat: fs.Stats | undefined;
     try { stat = fs.statSync(accountProjectStatePath(args.adeDir), { throwIfNoEntry: false }); }
-    catch { return {}; }
+    catch { args.warn("project.snapshot_stat_failed"); return {}; }
     const version = [user, stat?.ino, stat?.mtimeMs, stat?.size].join(":");
     if (stamp !== version) {
       stamp = version;
@@ -102,3 +106,19 @@ export function createAccountProjectMetadata(args: {
 }
 
 export type ProjectMetadataClient = ReturnType<typeof createAccountProjectMetadata>;
+
+export function resolveAccountProjectIdByDaexSlugFromCache(adeDir: string, userId: string | null, slug: string): string | null {
+  const clean = slug.trim().toLowerCase();
+  if (!DAEX_SLUG_PATTERN.test(clean)) return null;
+  const rows = readProjectSnapshot(adeDir, userId)?.projects ?? {};
+  return Object.values(rows).find((project) => project && project.removedAt == null && project.mergedInto == null
+    && (project.stableId === clean || daexSlugFromRemote(project.repoKey) === clean
+      || project.aliases?.some((alias) => daexSlugFromRemote(alias) === clean)))?.id ?? null;
+}
+
+export function localAccountProjectId(adeDir: string, userId: string, machineKey: string | null | undefined, root: string): string | null {
+  if (!machineKey) return null;
+  const rows = readProjectSnapshot(adeDir, userId)?.projects ?? {};
+  return Object.values(rows).find((p) => p?.host === "local" && p.removedAt == null && p.mergedInto == null
+    && p.copies?.some((copy) => copy.machineKey === machineKey && copy.rootPath && pathKey(copy.rootPath) === pathKey(root)))?.id ?? null;
+}

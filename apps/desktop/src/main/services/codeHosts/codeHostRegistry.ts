@@ -14,7 +14,6 @@ export type CodeHostGitCredential = {
   password: string;
   /** Exact URL prefix for `http.<prefix>.extraheader` (e.g. "https://github.com/" or "https://git.ade-app.dev/p/<slug>.git"). */
   httpConfigScope: string;
-  authScheme: "basic" | "bearer";
   expiresAtMs: number | null;
 };
 
@@ -23,7 +22,6 @@ export interface CodeHostTransportDriver {
   matchesUrl(url: string): boolean;
   getGitCredential(ref: CodeHostRef, scope: "read" | "write"): Promise<CodeHostGitCredential | null>;
   invalidateCredential?(ref: CodeHostRef, scope?: "read" | "write"): void;
-  describeMissingCredential(ref: CodeHostRef): Promise<string | null>;
 }
 
 /**
@@ -37,9 +35,7 @@ export function codeHostCredentialGitEnv(credential: CodeHostGitCredential): Nod
   const password = credential.password.trim();
   if (!password) return env;
 
-  const authValue = credential.authScheme === "bearer"
-    ? `Bearer ${password}`
-    : `basic ${Buffer.from(`${credential.username}:${password}`, "utf8").toString("base64")}`;
+  const authValue = `basic ${Buffer.from(`${credential.username}:${password}`, "utf8").toString("base64")}`;
 
   const scopes = [credential.httpConfigScope];
   if (credential.httpConfigScope.endsWith(".git")) {
@@ -73,11 +69,10 @@ export class CodeHostRegistry {
 
   resolveForUrl(
     url: string | null | undefined,
-    extraDaexHosts?: readonly string[],
   ): { driver: CodeHostTransportDriver; ref: CodeHostRef } | null {
     const trimmed = typeof url === "string" ? url.trim() : "";
     if (!trimmed) return null;
-    const ref = parseCodeHostRemote(trimmed, extraDaexHosts);
+    const ref = parseCodeHostRemote(trimmed);
     if (!ref) return null;
     for (const driver of this.drivers.values()) {
       if (driver.matchesUrl(trimmed)) {

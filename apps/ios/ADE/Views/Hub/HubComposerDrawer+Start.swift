@@ -12,16 +12,37 @@ import SwiftUI
 /// its text.
 @MainActor
 enum HubNewProjectRequest {
-  private static var pending: (accountUserId: String?, fingerprint: String, id: String)?
+  private static var pending: (accountUserId: String?, fingerprint: String, id: String, createdProjectId: String?)?
 
   static func id(forPrompt prompt: String) -> String {
     let accountUserId = AccountProjectStore.shared.activeUserId
-    let message = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    let fingerprint = SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+    let fingerprint = fingerprint(of: prompt)
     if let pending, pending.accountUserId == accountUserId, pending.fingerprint == fingerprint { return pending.id }
     let id = UUID().uuidString
-    pending = (accountUserId, fingerprint, id)
+    pending = (accountUserId, fingerprint, id, nil)
     return id
+  }
+
+  /// Records the exact project id confirmed by the server for this pending prompt.
+  static func recordCreatedProject(_ projectId: String, forPrompt prompt: String) {
+    let accountUserId = AccountProjectStore.shared.activeUserId
+    let fingerprint = fingerprint(of: prompt)
+    let id = pending?.accountUserId == accountUserId && pending?.fingerprint == fingerprint
+      ? pending!.id
+      : UUID().uuidString
+    pending = (accountUserId, fingerprint, id, projectId)
+  }
+
+  /// True only when this prompt confirmed creating this exact project id and its launch has not succeeded yet.
+  static func isConfirmedCreatedProject(_ projectId: String, forPrompt prompt: String) -> Bool {
+    guard let pending, let createdProjectId = pending.createdProjectId, createdProjectId == projectId else { return false }
+    return pending.accountUserId == AccountProjectStore.shared.activeUserId
+      && pending.fingerprint == fingerprint(of: prompt)
+  }
+
+  private static func fingerprint(of prompt: String) -> String {
+    let message = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    return SHA256.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
   static func clearAll() { pending = nil }
@@ -347,14 +368,16 @@ extension HubInlineComposer {
         name: hubProjectName(fromPrompt: prompt),
         requestId: requestId ?? HubNewProjectRequest.id(forPrompt: prompt)
       )
-      // Stays picked if the launch fails later: the next send runs in it.
+      // Stays picked if the launch fails later: the next send runs in this confirmed project.
+      HubNewProjectRequest.recordCreatedProject(project.id, forPrompt: prompt)
       pickedProjectId = project.id
       return project
     } catch {
       ADEHaptics.error()
+      CrashReporting.captureProjectFailure(error, area: "hub.first_project")
       let change = error as? AccountProjectsClient.ChangeError
-      // The id names a project that was removed since: the next send makes a new one.
-      if change?.status == 404 { HubNewProjectRequest.clearAll() }
+      // Clear pending state on any definitive rejection so retries never carry over stale state.
+      if change?.unconfirmed != true { HubNewProjectRequest.clearAll() }
       errorMessage = change?.message ?? SyncUserFacingError.message(for: error)
       // The account must connect GitHub or add a card first: the server's
       // sentence shows with the control that connects GitHub.
@@ -495,9 +518,10 @@ extension HubInlineComposer {
       files: files,
       existingLane: existingLane,
       existingBranch: existingBranch,
-      newLaneName: existingLane == nil
+      newLaneName: existingLane == nil && submission.checkoutMode != "primary"
         ? workDeterministicAutoLaneName(from: rawText, genericSuffix: workAutoLaneGenericSuffix())
         : nil,
+      checkoutMode: submission.checkoutMode,
       os: pick.os,
       sizeId: pick.sizeId,
       sizeChoice: pick.sizeChoice,

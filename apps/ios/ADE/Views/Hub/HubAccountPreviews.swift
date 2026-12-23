@@ -533,9 +533,7 @@ private struct AccountCreatePreview: View {
             isPrivate: .constant(true),
             onConnect: {},
             isSubmitting: false,
-            onChooseParent: {},
-            onCancel: {},
-            onCreate: {}
+            onChooseParent: {}
           )
         }
         .padding(20)

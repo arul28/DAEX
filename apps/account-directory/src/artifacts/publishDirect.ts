@@ -2,7 +2,7 @@ import { appGrantAllowsCapability, appInstallationGrantForOwner } from "../../..
 import type { AccountProjectMetadataResponse } from "../accountProjects/contract";
 import type { CloudWaitUntil } from "../cloud/analytics";
 import { fail, json } from "../cloud/http";
-import type { CloudEnv } from "../cloud/store";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { githubAppRuntime, serveToken } from "../githubApp/grants";
 import { discardBody, readBoundedBytes } from "../sinkUtils";
 import { artifacts } from "./binding";
@@ -278,10 +278,20 @@ export async function publishDirect(env: CloudEnv, request: Request, row: Hosted
       pushedBranches: names.filter((ref) => ref.startsWith("refs/heads/")).map((ref) => ref.slice(11)),
       pushedTags: names.filter((ref) => ref.startsWith("refs/tags/")).map((ref) => ref.slice(10)), project, cursor });
   } catch (error) {
-    return error instanceof Response ? error : error instanceof RangeError ? tooLarge() : unavailable();
+    if (error instanceof RangeError) return tooLarge();
+    if (!(error instanceof Response) || error.status >= 500) {
+      reportCloudFailure("artifacts.publish_direct_failed", { surface: "worker", component: "publish-direct" }, "artifacts");
+    }
+    return error instanceof Response ? error : unavailable();
   } finally {
     try {
-      if (started) await step("publish/abort").then(discardBody, () => {});
+      if (started) {
+        const abort = await step("publish/abort");
+        if (abort.status >= 500) reportCloudFailure("artifacts.publish_abort_failed", { status: abort.status }, "artifacts");
+        discardBody(abort);
+      }
+    } catch {
+      reportCloudFailure("artifacts.publish_abort_failed", { surface: "worker", component: "publish-direct" }, "artifacts");
     } finally { publishing = false; }
   }
 }

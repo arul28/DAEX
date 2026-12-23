@@ -720,6 +720,7 @@ export function ProjectWelcomePage() {
           gitOriginUrl: rp.gitOriginUrl ?? rp.remote?.gitOriginUrl,
         }),
         gitOriginUrl: rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null,
+        accountProjectId: row.kind === "account" ? row.key : null,
       },
       { webMode },
       {

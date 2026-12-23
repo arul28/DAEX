@@ -1,16 +1,19 @@
-import { createHostedProject } from "../src/accountProjects/store";
+import { createHostedProject, reserveHostedProject } from "../src/accountProjects/store";
 import { artifactsGitHost } from "../src/artifacts/binding";
 import { publishMove } from "../src/artifacts/publishMove";
+import { utcDay } from "../src/cloud/plans";
 import type { CloudEnv } from "../src/cloud/store";
 
 /** Exercise the real account aliases and publish transaction without a network upload. */
 export async function hostedCloudProject(env: CloudEnv, userId: string, now: number) {
   const slug = "abc123".repeat(4);
   const origin = `${artifactsGitHost(env)}/p/${slug}`;
+  const intent = await reserveHostedProject(env.DB, userId, slug, env.ARTIFACTS_NAMESPACE ?? "test", now, utcDay(now), null);
+  if (!intent) throw new Error("Hosted project reservation failed");
   const id = await createHostedProject(env.DB, userId, {
     host: "daex", stableId: slug, repoKey: `repo:${origin}`, name: "My Project", owner: "p",
     defaultBranch: "main", canonicalRepoKey: null, repoId: null,
-  }, env.ARTIFACTS_NAMESPACE ?? "test", now);
+  }, intent, now);
   const publish = async () => {
     const fixture = { ...env, ARTIFACTS_NAMESPACE: env.ARTIFACTS_NAMESPACE ?? "test", ARTIFACTS: {
       get: async () => ({ listRefs: async () => ({ head: null, refs: [] }) }),

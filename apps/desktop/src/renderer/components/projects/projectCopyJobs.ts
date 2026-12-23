@@ -6,7 +6,9 @@ import {
   sameCopyDestination,
   type CopyDestination,
 } from "./copyDestination";
-import { ensurePlannedCopy } from "./useCopyPlan";
+import { captureError } from "../../../shared/sentry/capture";
+import { arePathsEqual } from "../../lib/pathUtils";
+import { ensurePlannedCopy, type CopyRun } from "./useCopyPlan";
 import { showToast } from "../app/toast/toastStore";
 import {
   describeCopyFailure,
@@ -74,18 +76,20 @@ export type StartCopyJobInput = Omit<CopyJob, "key" | "status" | "failure" | "re
 
 type ReadyCallback = (target: CopyOpenTarget) => void;
 
+type JobRun = CopyRun & {
+  /** A surface asked for this copy for itself, so a send that joined it cannot cancel it. */
+  wanted: boolean;
+};
+
 const jobs = new Map<string, CopyJob>();
-/** Which run of a job is current, so a stale run's answer is ignored. */
-const runIds = new Map<string, number>();
+/** The current run of each job, so a stale run's answer is ignored. */
+const runs = new Map<string, JobRun>();
 const readyCallbacks = new Map<string, Set<ReadyCallback>>();
-/** The machine's own id of a running copy, for a cancel. */
-const machineJobIds = new Map<string, string>();
 const watchersByRepo = new Map<string, number>();
 const listeners = new Set<() => void>();
 const readyListeners = new Set<(job: CopyJob) => void>();
 const EMPTY: readonly CopyJob[] = Object.freeze([]);
 let listsByRepo = new Map<string, readonly CopyJob[]>();
-let nextRunId = 1;
 
 export function copyJobKey(repoKey: string, machineId: string): string {
   return `${repoKey}\u0000${machineId}`;
@@ -115,35 +119,51 @@ function isWatched(repoKey: string): boolean {
 
 function dropJob(key: string): void {
   jobs.delete(key);
-  runIds.delete(key);
+  runs.delete(key);
   readyCallbacks.delete(key);
-  machineJobIds.delete(key);
 }
 
-async function cloneOnMachine(job: CopyJob): Promise<CopyOpenTarget> {
+/** Stops a copy on its machine. The machine keeps one that another request joined. */
+function cancelOnMachine(machineJobId: string): void {
+  void window.ade?.projects?.cancelCopy?.(machineJobId).catch((error: unknown) => {
+    captureError(error, { fingerprint: ["project-copy", "cancel"], level: "warning", handled: true });
+  });
+}
+
+/** A cancelled run's job, named only after the cancel. A newer run that joined the same job keeps it. */
+function cancelLateJob(key: string, machineJobId: string): void {
+  if (runs.get(key)?.jobId !== machineJobId) cancelOnMachine(machineJobId);
+}
+
+async function cloneOnMachine(job: CopyJob, run: CopyRun): Promise<CopyOpenTarget> {
   const targetId = job.machine.targetId;
   const planCopy = window.ade?.projects?.planCopy;
   let planId = job.planId && (job.planExpiresAt == null || Date.now() < job.planExpiresAt) ? job.planId : null;
+  let chosenMatch = job.chosenMatch ?? null;
   if (!planId) {
     if (!planCopy) throw new Error("Project copy is not available in this environment.");
     const plan = await planCopy(job.request ?? {
       targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir, projectName: job.name,
     });
+    if (run.cancelled) throw new Error("The copy was cancelled.");
+    const picked = job.chosenMatch;
+    const match = picked ? plan.matches.find((path) => arePathsEqual(path, picked)) ?? null : null;
     if (job.destination) {
       if (plan.placement === "blocked") throw new Error(plan.reason ?? "Choose another folder.");
-      const match = job.chosenMatch && plan.matches.includes(job.chosenMatch) ? job.chosenMatch : null;
       const next = copyDestinationOf(plan, match);
       if (!next || !sameCopyDestination(job.destination, next, job.tried)) {
         throw new CopyDestinationChangedError(next, job.machine.targetId ? job.machine.name : "this computer");
       }
     }
+    chosenMatch = plan.placement === "choose" ? match : null;
     planId = plan.planId;
   }
   const result = await ensurePlannedCopy(
     planId,
     targetId,
-    job.chosenMatch ?? null,
-    (jobId) => machineJobIds.set(job.key, jobId),
+    chosenMatch,
+    run,
+    (machineJobId) => cancelLateJob(job.key, machineJobId),
   );
   const { rootPath, projectId } = result;
   return targetId ? { kind: "remote", targetId, projectId, rootPath, displayName: job.displayName }
@@ -162,11 +182,11 @@ async function machineStillOnline(job: CopyJob): Promise<boolean> {
   }
 }
 
-function runJob(job: CopyJob): void {
-  const runId = nextRunId++;
-  runIds.set(job.key, runId);
-  const current = () => runIds.get(job.key) === runId;
-  void cloneOnMachine(job).then(
+function runJob(job: CopyJob, wanted: boolean): void {
+  const run: JobRun = { cancelled: false, jobId: null, wanted };
+  runs.set(job.key, run);
+  const current = () => !run.cancelled && runs.get(job.key) === run;
+  void cloneOnMachine(job, run).then(
     (result) => {
       if (!current()) return;
       const done: CopyJob = { ...job, status: "ready", result, failure: null };
@@ -185,6 +205,7 @@ function runJob(job: CopyJob): void {
       }
     },
     async (error: unknown) => {
+      if (!current()) return;
       const online = await machineStillOnline(job);
       if (!current()) return;
       const failure = describeCopyFailure(error, online);
@@ -224,7 +245,7 @@ export function afterFailedTry<T extends StartCopyJobInput>(job: T, error: unkno
 /** Whether a job goes to another folder than `input` agreed to. A job with no agreed folder says nothing. */
 function goesElsewhere(job: CopyJob, input: StartCopyJobInput): boolean {
   const path = job.result?.rootPath ?? job.destination?.path;
-  return Boolean(input.destination && path && path !== input.destination.path);
+  return Boolean(input.destination && path && !arePathsEqual(path, input.destination.path));
 }
 
 /**
@@ -237,10 +258,18 @@ function goesElsewhere(job: CopyJob, input: StartCopyJobInput): boolean {
  * comes back and `onReady` does not run for it.
  */
 export function startCopyJob(input: StartCopyJobInput, onReady?: ReadyCallback): CopyJob {
+  return startOrJoin(input, true, onReady);
+}
+
+function startOrJoin(input: StartCopyJobInput, wanted: boolean, onReady?: ReadyCallback): CopyJob {
   const key = copyJobKey(input.repoKey, input.machine.machineId);
   const existing = jobs.get(key);
   if (existing?.status === "cloning") {
-    if (onReady && !goesElsewhere(existing, input)) addReadyCallback(key, onReady);
+    if (!goesElsewhere(existing, input)) {
+      if (onReady) addReadyCallback(key, onReady);
+      const run = runs.get(key);
+      if (run && wanted) run.wanted = true;
+    }
     return existing;
   }
   if (existing?.status === "ready" && existing.result && !goesElsewhere(existing, input)) {
@@ -250,7 +279,7 @@ export function startCopyJob(input: StartCopyJobInput, onReady?: ReadyCallback):
   const job: CopyJob = { ...input, key, status: "cloning", failure: null, result: null };
   jobs.set(key, job);
   if (onReady) addReadyCallback(key, onReady);
-  runJob(job);
+  runJob(job, wanted);
   emit();
   return job;
 }
@@ -273,7 +302,7 @@ export function retryCopyJob(key: string, change: { parentDir?: string | null } 
     result: null,
   };
   jobs.set(key, job);
-  runJob(job);
+  runJob(job, true);
   emit();
 }
 
@@ -304,11 +333,16 @@ export async function runCopyJob(input: StartCopyJobInput): Promise<CopyOpenTarg
         return true;
       };
       const unsubscribe = subscribe(() => void settle());
-      startCopyJob(input);
+      leaveBySend.set(input, () => {
+        unsubscribe();
+        release();
+        reject(new Error("The copy was cancelled."));
+      });
+      startOrJoin(input, false);
       settle();
     });
     // A copy this send joined before its folder was known can end in another one.
-    if (agreed && target.rootPath !== agreed.path) {
+    if (agreed && !arePathsEqual(target.rootPath, agreed.path)) {
       throw new CopyDestinationChangedError(
         { placement: "registered", path: target.rootPath },
         input.machine.targetId ? input.machine.name : "this computer",
@@ -316,20 +350,32 @@ export async function runCopyJob(input: StartCopyJobInput): Promise<CopyOpenTarg
     }
     return target;
   } finally {
+    leaveBySend.delete(input);
     release();
   }
 }
 
-/** Stops the running copy of `input`, unless something besides the caller still shows it or it goes to another folder. */
+/** Ends the wait of a send on its copy, by the job input the send passed to `runCopyJob`. */
+const leaveBySend = new Map<StartCopyJobInput, () => void>();
+
+/**
+ * Stops the running copy of `input`, unless a surface asked for that copy too,
+ * something besides the caller still shows it, or it goes to another folder.
+ * A copy the machine has not named yet stops as soon as it does.
+ */
 export function cancelCopyJob(input: StartCopyJobInput): void {
   const { repoKey } = input;
   const key = copyJobKey(repoKey, input.machine.machineId);
+  // The caller stops waiting in every case, so it never counts as someone who still wants the copy.
+  leaveBySend.get(input)?.();
   const running = jobs.get(key);
-  if (running?.status !== "cloning" || goesElsewhere(running, input) || (watchersByRepo.get(repoKey) ?? 0) > 1) return;
-  const machineJobId = machineJobIds.get(key);
+  const run = runs.get(key);
+  if (running?.status !== "cloning" || !run || run.wanted
+    || goesElsewhere(running, input) || isWatched(repoKey)) return;
+  run.cancelled = true;
   dropJob(key);
   emit();
-  if (machineJobId) void window.ade?.projects?.cancelCopy?.(machineJobId).catch(() => undefined);
+  if (run.jobId) cancelOnMachine(run.jobId);
 }
 
 function addReadyCallback(key: string, callback: ReadyCallback): void {

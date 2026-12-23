@@ -7,7 +7,7 @@ import {
   PROJECT_PUBLISH_REASON_MAX_CHARS,
   type PublishToGithubRequestCard,
   type PublishToGithubRequestResult,
-  type PublishToGithubSizeWarning,
+  parseSizeWarning,
 } from "../../../shared/publishToGithubRequest";
 import type { PublishProjectInput, PublishProjectResult } from "../../../shared/types/core";
 import {
@@ -31,6 +31,7 @@ import {
 
 export type PublishToGithubRequestDeps = {
   projectRoot: string;
+  logger?: { warn(event: string): void };
   requestChatInput: CardRequestChatInput;
   readOriginUrl: () => Promise<string | null> | string | null;
   readGithubConnectionStatus: () => Promise<{ connected: boolean; userLogin: string | null }>;
@@ -38,22 +39,6 @@ export type PublishToGithubRequestDeps = {
 };
 
 const inFlight = new Map<string, Promise<PublishToGithubRequestResult>>();
-
-function parseSizeWarning(raw: unknown): PublishToGithubSizeWarning | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
-  const percentUsed = typeof obj.percentUsed === "number" && Number.isFinite(obj.percentUsed)
-    ? obj.percentUsed
-    : undefined;
-  const largeFile = typeof obj.largeFile === "string" && obj.largeFile.trim()
-    ? obj.largeFile.trim()
-    : undefined;
-  if (percentUsed === undefined && largeFile === undefined) return undefined;
-  return {
-    ...(percentUsed !== undefined ? { percentUsed } : {}),
-    ...(largeFile !== undefined ? { largeFile } : {}),
-  };
-}
 
 export async function requestPublishToGithub(
   deps: PublishToGithubRequestDeps,
@@ -72,7 +57,10 @@ async function askToPublish(
   args: Record<string, unknown>,
   chatSessionId: string,
 ): Promise<PublishToGithubRequestResult> {
-  const originUrl = (await Promise.resolve(deps.readOriginUrl()).catch(() => null))?.trim() || null;
+  const originUrl = (await Promise.resolve().then(deps.readOriginUrl).catch(() => {
+    deps.logger?.warn("publish.read_origin_failed");
+    throw new Error("Cannot verify the current project origin.");
+  }))?.trim() || null;
   const parsed = parseCodeHostRemote(originUrl);
   if (parsed && (parsed.kind === "github" || parsed.kind === "github_enterprise")) {
     return { published: false, reason: "already_github" };
@@ -84,7 +72,10 @@ async function askToPublish(
     throw new Error("Say why you want to publish this project to GitHub (--reason). The person decides from that one line.");
   }
 
-  const ghStatus = await deps.readGithubConnectionStatus().catch(() => ({ connected: false, userLogin: null }));
+  const ghStatus = await deps.readGithubConnectionStatus().catch(() => {
+    deps.logger?.warn("publish.github_status_failed");
+    return { connected: false, userLogin: null };
+  });
   const suggestedName = (typeof args.name === "string" && args.name.trim())
     ? args.name.trim()
     : path.basename(deps.projectRoot) || "project";
@@ -156,9 +147,11 @@ async function askToPublish(
     if (visAnswer !== "private" && visAnswer !== "public") throw new Error("Choose the repository visibility.");
     resolvedPrivate = visAnswer === "private";
 
+    const description = firstAnswer(answers, PROJECT_PUBLISH_QUESTION_IDS.description).trim();
     publishedResult = await deps.publishCurrentProject({
       owner: ownerAnswer,
       name: nameAnswer,
+      ...(description ? { description } : {}),
       isPrivate: resolvedPrivate,
     });
   };

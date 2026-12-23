@@ -1,6 +1,6 @@
-import { watchAccountProjects } from "../../../shared/accountProjectChanges";
 import { encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../shared/codedError";
 import { fetchDevTestSessionToken } from "./devTestSession";
+import { createProjectChangeWatch } from "./projectChangeWatch";
 import {
   CLOUD_ACCESS_PATH,
   CLOUD_ACCOUNT_PATH,
@@ -432,16 +432,18 @@ function devTestSnapshotOf(dev: DevTestSession, previous: BrowserAccountSnapshot
 const LATEST_RELEASES_REUSE_MS = 10 * 60_000;
 
 export class BrowserAccountClient {
+  private readonly projectChangeWatch = createProjectChangeWatch({
+    fetchImpl: (input, init) => (this.options.fetchImpl ?? fetch)(input, init),
+    credentials: async (forceRefresh) => {
+      const cache = this.accountProjects;
+      if (!this.config || !cache || cache.userId !== this.snapshot.userId) return null;
+      return { baseUrl: this.config.directoryBaseUrl, accessToken: await this.getAccessToken({ forceRefresh }), cursor: cache.cursor };
+    },
+  });
+
+  /** Calls `notify` when the account's projects changed. Every caller shares one held request. */
   watchProjects(notify: () => void): () => void {
-    return watchAccountProjects({
-      fetchImpl: this.options.fetchImpl,
-      credentials: async () => {
-        const cache = this.accountProjects;
-        if (!this.config || !cache || cache.userId !== this.snapshot.userId) return null;
-        return { baseUrl: this.config.directoryBaseUrl, accessToken: await this.getAccessToken(), cursor: cache.cursor };
-      },
-      changed: async () => { notify(); },
-    });
+    return this.projectChangeWatch.watch(notify);
   }
 
   private session: BrowserAccountSession | null = null;
@@ -487,8 +489,10 @@ export class BrowserAccountClient {
   /** Every account state change passes here, so the marker cookie follows it. */
   private set snapshot(next: BrowserAccountSnapshot) {
     const wasSignedIn = browserAccountIsSignedIn(this.currentSnapshot.state);
+    const previousUserId = this.currentSnapshot.userId;
     this.currentSnapshot = next;
     const signedIn = browserAccountIsSignedIn(next.state);
+    if (signedIn !== wasSignedIn || next.userId !== previousUserId) this.projectChangeWatch.accountChanged();
     if (signedIn !== wasSignedIn || (!signedIn && next.state !== "loading")) {
       this.writeSignedInMarker(signedIn);
     }
@@ -1810,8 +1814,9 @@ export class BrowserAccountClient {
    * list once, then only the changes (`since` the last cursor), merged here.
    * Removed and merged rows are kept as `retired`, so a link that names one
    * is followed or told. One read per call; the caller decides when.
+   * A failed read answers with the last list; `requireFresh` throws instead.
    */
-  async readAccountProjects(): Promise<AccountProjectListResult> {
+  async readAccountProjects(options?: { requireFresh?: boolean }): Promise<AccountProjectListResult> {
     const config = this.config;
     const userId = this.snapshot.userId;
     if (!config || !userId || !browserAccountIsSignedIn(this.snapshot.state)) return { state: "signed_out", projects: [] };
@@ -1823,6 +1828,10 @@ export class BrowserAccountClient {
     }
     const { ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
     const cached = () => this.cachedAccountProjects(userId, coerceAccountProjectListResult);
+    const failed = () => {
+      if (options?.requireFresh) throw new Error("Could not read your projects.");
+      return cached();
+    };
     const cache = this.accountProjects?.userId === userId ? this.accountProjects : null;
     const path = `${ACCOUNT_PROJECT_PATHS.root}?hosted=1${cache ? `&since=${cache.cursor}` : ""}`;
     const send = async (accessToken: string): Promise<Response> => {
@@ -1855,22 +1864,24 @@ export class BrowserAccountClient {
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        return response.status === 401 ? { state: "signed_out", projects: [] } : cached();
+        return response.status === 401 ? { state: "signed_out", projects: [] } : failed();
       }
       body = await readBoundedAccountDirectoryJson(response, 24 * 1024 * 1024);
     } catch {
-      return cached();
+      return failed();
     }
     if (this.snapshot.userId !== userId) return { state: "not_loaded", projects: [] };
     const answer = body && typeof body === "object" ? body as Record<string, unknown> : null;
-    if (!answer || typeof answer.cursor !== "number" || !Array.isArray(answer.projects)) return cached();
+    if (!answer || typeof answer.cursor !== "number" || !Array.isArray(answer.projects)) return failed();
     const rows = answer.reset === true || !cache ? new Map<string, Record<string, unknown>>() : new Map(cache.rows);
     for (const row of answer.projects) {
       if (row && typeof row === "object" && typeof (row as Record<string, unknown>).id === "string") {
         rows.set((row as Record<string, unknown>).id as string, row as Record<string, unknown>);
       }
     }
+    const cursorMoved = cache?.cursor !== answer.cursor;
     this.accountProjects = { userId, cursor: answer.cursor, rows };
+    if (cursorMoved) this.projectChangeWatch.listChanged();
     return cached();
   }
 

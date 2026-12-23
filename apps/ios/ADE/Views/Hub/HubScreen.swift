@@ -1230,6 +1230,7 @@ struct HubScreen: View {
           projectOpenFailureToast = ADEToastMessage(text: "Changed the icon for \(project.displayName).", kind: .info)
         } catch {
           projectOpenFailureToast = ADEToastMessage(text: "Could not save the project icon. Try again.", kind: .failure)
+          CrashReporting.captureProjectFailure(error, area: "hub.project_icon")
         }
         return
       }

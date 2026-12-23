@@ -12,11 +12,10 @@ import { extractCodeFromMessage } from "../../lib/codedError";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import {
-  createHostedProject,
   getDefaultProjectsFolder,
   resolveHomeProjectName,
 } from "../../lib/projectActions";
-import { accountProjectListUserId, noteAccountProjectChange } from "../../state/accountProjectListClient";
+import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import { readAccountProjectList } from "../../state/accountProjectListStore";
 import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
@@ -24,8 +23,7 @@ import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
 import type { NoticeAction } from "../ui/notice";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
-import { captureInstantProjectCreated } from "../home/homeAnalytics";
-import { classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
+import { createHostedProjectTracked } from "./hostedProjectCreate";
 
 /** How many numbered folders a name DAEX chose tries before it gives up. */
 const FOLDER_NAME_TRIES = 20;
@@ -69,26 +67,14 @@ async function hostedProjectForSend(args: {
   notePendingHomeOperation(userId, args.operationId, { phase: "creating", projectName: args.name });
   const current = readPendingHomeOperation(userId);
   const requestId = args.operationId && current?.requestId === args.operationId ? current.createRequestId : args.operationId;
-  const startedAt = Date.now();
-  try {
-    const created = await createHostedProject({
-      name: args.name,
-      initialSeed: args.initialSeed,
-      ...(requestId ? { requestId } : {}),
-    });
-    captureInstantProjectCreated({ outcome: "completed", durationMs: Date.now() - startedAt });
-    noteAccountProjectChange({ added: created.project });
-    const project = { id: created.project.id, name: created.project.name || args.name, remoteUrl: created.remoteUrl };
-    notePendingHomeOperation(userId, args.operationId, { phase: "created", createdProject: project });
-    return project;
-  } catch (error) {
-    captureInstantProjectCreated({
-      outcome: "failed",
-      durationMs: Date.now() - startedAt,
-      reason: classifyCloudCreateFailure(error).reason,
-    });
-    throw error;
-  }
+  const created = await createHostedProjectTracked({
+    name: args.name,
+    initialSeed: args.initialSeed,
+    ...(requestId ? { requestId } : {}),
+  });
+  const project = { id: created.project.id, name: created.project.name || args.name, remoteUrl: created.remoteUrl };
+  notePendingHomeOperation(userId, args.operationId, { phase: "created", createdProject: project });
+  return project;
 }
 
 type WebMachine = ReturnType<typeof useWebMachines>[number];

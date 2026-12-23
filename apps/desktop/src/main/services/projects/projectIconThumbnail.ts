@@ -90,6 +90,7 @@ function defaultSipsRasterizer(sourcePath: string, outputPath: string, edge: num
     outputPath,
   ], {
     stdio: "ignore",
+    windowsHide: true,
     timeout: 500,
   });
 }

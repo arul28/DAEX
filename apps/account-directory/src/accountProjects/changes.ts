@@ -1,3 +1,5 @@
+import { reportCloudFailure } from "../cloud/store";
+
 // One ephemeral notification channel per account. Only the cursor travels
 // here. D1 remains authoritative across reconnects and object evictions.
 export class ProjectChanges {
@@ -30,5 +32,12 @@ export class ProjectChanges {
 
 export async function notifyProjectChanges(env: { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, cursor: number) {
   const channel = env.PROJECT_CHANGES;
-  if (channel) await channel.get(channel.idFromName(userId)).fetch("https://projects/changes?cursor=" + cursor, { method: "POST" });
+  if (!channel) return;
+  try {
+    const response = await channel.get(channel.idFromName(userId)).fetch("https://projects/changes?cursor=" + cursor, { method: "POST" });
+    if (response.ok) return;
+  } catch {
+    // The committed cursor remains authoritative if the wake-up fails.
+  }
+  reportCloudFailure("account_project.notify_failed", { surface: "worker", component: "project-changes" }, "account_projects");
 }

@@ -58,6 +58,41 @@ final class WorkComposerDraftAttachmentTests: XCTestCase {
     XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
   }
 
+  /// A failed start gives back a full set of files while the person pasted
+  /// one more: every file must come back, on screen and on disk, and the
+  /// message must wait until one is removed.
+  @MainActor
+  func testAFailedSendAtTheAttachmentLimitKeepsTheFilePastedMeanwhile() {
+    let held = key()
+    let draft = key()
+    defer {
+      WorkComposerDraftStore.clear(held)
+      WorkComposerDraftStore.clear(draft)
+    }
+    func file(_ name: String) -> WorkChatInputAttachment {
+      WorkChatInputAttachment(uploadData: Data(name.utf8), filename: name, kind: .file, state: .ready)
+    }
+    let sent = (1...workChatInputAttachmentLimit).map { file("sent-\($0).txt") }
+    let pasted = file("pasted.txt")
+    let names = Set((sent + [pasted]).map(\.filename))
+    let store = WorkPendingSubmissionStore(heldKey: held, draftKey: draft)
+    let id = store.begin(owner: UUID(), text: "Read these", attachments: sent, issues: [])
+    XCTAssertEqual(store.reservedAttachmentCount, sent.count)
+
+    store.fail(id, message: "No answer")
+    let taken = store.takeFailed(before: .init(text: "", attachments: [pasted]))
+    var back = taken?.content.attachments ?? []
+    XCTAssertEqual(Set(back.filter { $0.state == .ready }.map(\.filename)), names)
+    XCTAssertEqual(Set(WorkComposerDraftStore.loadComposer(draft).attachments.filter { $0.state == .ready }.map(\.filename)), names)
+    XCTAssertEqual(store.reservedAttachmentCount, 0)
+
+    XCTAssertFalse(workChatInputCanSend(text: "Read these", attachments: back, baseEnabled: true, canUploadAttachments: true))
+    back.removeAll { $0.filename == "sent-1.txt" }
+    XCTAssertTrue(workChatInputCanSend(
+      text: "Read these", attachments: workChatInputMarkingLimit(back), baseEnabled: true, canUploadAttachments: true
+    ))
+  }
+
   /// v1 held `{text, updatedAt}` under `ade.work.composerDrafts.v1`. The lift to
   /// v2 must keep the text: an unsent prompt is the entire reason this store
   /// exists, and dropping it on upgrade would be the regression the store was

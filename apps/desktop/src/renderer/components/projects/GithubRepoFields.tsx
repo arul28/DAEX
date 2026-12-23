@@ -4,14 +4,14 @@ import { BrandMark } from "../terminals/workToolBrandMarks";
 import "./projectFlow.css";
 
 /** GitHub's avatar for a login, or the GitHub mark while there is none. */
-export function ProjectGithubAvatar({ login }: { login: string }) {
+export function ProjectGithubAvatar({ login, size = 18 }: { login: string; size?: number }) {
   const [failed, setFailed] = useState<string | null>(null);
-  if (!login || login === failed) return <BrandMark brand="github" size={16} />;
+  if (!login || login === failed) return <BrandMark brand="github" size={size - 2} />;
   return (
     <img
-      src={`https://avatars.githubusercontent.com/${encodeURIComponent(login)}?size=40`}
-      width={18}
-      height={18}
+      src={`https://avatars.githubusercontent.com/${encodeURIComponent(login)}?size=${size * 2}`}
+      width={size}
+      height={size}
       alt=""
       className="shrink-0 rounded-full"
       onError={() => setFailed(login)}

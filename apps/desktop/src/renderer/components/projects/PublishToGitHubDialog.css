@@ -29,20 +29,6 @@
   font: 13px var(--font-mono);
 }
 
-.ade-gh-publish-avatar {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  border-radius: 999px;
-  object-fit: cover;
-  background: var(--kit-active);
-  box-shadow: 0 0 0 1px var(--project-edge, var(--kit-rule));
-}
-
-.ade-gh-publish-avatar[data-fallback="true"] {
-  color: var(--kit-text-2);
-}
-
 .ade-gh-publish-link {
   align-self: flex-start;
   gap: 5px;

@@ -175,12 +175,11 @@ function isGithubHttpsRequest(fields: Record<string, string>): boolean {
   return (fields.host ?? "").toLowerCase() === "github.com";
 }
 
-function isDaexHttpsRequest(fields: Record<string, string>, extraDaexHosts?: readonly string[]): boolean {
+function isDaexHttpsRequest(fields: Record<string, string>): boolean {
   if ((fields.protocol ?? "https") !== "https") return false;
   const host = (fields.host ?? "").trim().toLowerCase().replace(/:\d+$/, "");
   if (!host) return false;
-  if (DAEX_GIT_HOSTS.has(host)) return true;
-  return Boolean(extraDaexHosts?.some((candidate) => candidate.trim().toLowerCase().replace(/:\d+$/, "") === host));
+  return DAEX_GIT_HOSTS.has(host);
 }
 
 /** Extract the 24-character DAEX repository slug from git's `path=p/<slug>.git` field, or null. */
@@ -226,23 +225,25 @@ export class GitTokenRefusedError extends Error {}
  * editor shares the brain's one token instead of making its own at each fetch.
  * A session DAEX started sends the project key DAEX gave it; any other
  * terminal uses the key in the discovery file, which only this user can read.
- * Null when no brain answers or it has no token: the caller makes one itself.
+ * Only a standalone terminal may mint its own token when the broker is unavailable.
  */
-export function createBrainGitTokens(args: { env: NodeJS.ProcessEnv; sockDir: string }) {
-  const sessionEndpoint = args.env.ADE_GH_TOKEN_ENDPOINT?.trim();
+export function createBrainGitTokens(args: { env: NodeJS.ProcessEnv; sockDir: string; logger?: { warn(event: string): void } }) {
+  const sessionEndpoint = args.env.ADE_GITHUB_SHIM_ENDPOINT?.trim() || args.env.ADE_GH_TOKEN_ENDPOINT?.trim();
+  const required = args.env.ADE_GITHUB_SHIM_ENDPOINT !== undefined || args.env.ADE_GH_TOKEN_ENDPOINT !== undefined
+    || args.env.ADE_CHAT_SESSION_ID !== undefined;
   const project = args.env.ADE_GH_SHIM_PROJECT?.trim();
   const chat = encodeURIComponent(args.env.ADE_CHAT_SESSION_ID?.trim() ?? "");
   let target: { endpoint: string; query: string } | null = null;
   if (sessionEndpoint && project) {
     target = { endpoint: sessionEndpoint, query: `project=${encodeURIComponent(project)}&chat=${chat}` };
-  } else {
+  } else if (!required) {
     try {
       const found = JSON.parse(fs.readFileSync(path.join(args.sockDir, GIT_TOKEN_DISCOVERY_FILE), "utf8")) as Partial<GitTokenDiscovery>;
       if (typeof found.endpoint === "string" && typeof found.key === "string") {
         target = { endpoint: found.endpoint, query: `key=${encodeURIComponent(found.key)}&chat=${chat}` };
       }
-    } catch {
-      // No brain runs, or one from before this file.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") args.logger?.warn("git_credential.discovery_failed");
     }
   }
 
@@ -264,17 +265,25 @@ export function createBrainGitTokens(args: { env: NodeJS.ProcessEnv; sockDir: st
       request.end(body);
     });
     // Gone or stuck: do not make Git wait for it again.
-    if (!answer) target = null;
+    if (!answer) {
+      args.logger?.warn("git_credential.broker_unavailable");
+      target = null;
+    }
     return answer;
   };
 
   return {
+    required,
     async read(slug: string, scope: "read" | "write"): Promise<string | null> {
       const answer = await ask("GET", `slug=${encodeURIComponent(slug)}&scope=${scope}`);
       if (answer?.status === 403) {
         throw new GitTokenRefusedError("a guest started this turn, so it cannot use the project owner's Git sign-in.");
       }
-      return answer?.status === 200 && /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/.test(answer.text) ? answer.text : null;
+      if (answer?.status === 200 && /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/.test(answer.text)) return answer.text;
+      if (required && !(scope === "write" && answer?.status === 204)) {
+        throw new GitTokenRefusedError("DAEX could not authorize this session. Retry from the project owner's terminal.");
+      }
+      return null;
     },
     async forget(slug: string, token: string): Promise<void> {
       await ask("POST", `slug=${encodeURIComponent(slug)}`, token);
@@ -319,8 +328,6 @@ export async function runGitCredentialHelper(
     readDaexToken?: (context: { slug: string; host: string }) => Promise<string | null>;
     /** Git refused `token` for this repository (`erase`): forget it, so the next request gets a new one. */
     forgetDaexToken?: (context: { slug: string; host: string; token: string }) => Promise<void>;
-    /** Optional extra DAEX git hosts (for dev/tests). */
-    extraDaexHosts?: readonly string[];
     /** Optional plain explanation of why no credential could answer (no secrets). */
     describeFailure?: (context: { owner: string | null; error: unknown }) => Promise<string | null> | string | null;
     stdin?: NodeJS.ReadableStream;
@@ -335,14 +342,15 @@ export async function runGitCredentialHelper(
   if (operation !== "get" && operation !== "erase") return 0;
   const fields = parseGitCredentialRequest(request);
   if (operation === "erase") {
-    const slug = isDaexHttpsRequest(fields, deps.extraDaexHosts) ? daexSlugFromCredentialPath(fields.path) : null;
+    const slug = isDaexHttpsRequest(fields) ? daexSlugFromCredentialPath(fields.path) : null;
     const token = fields.password?.trim() ?? "";
     // Git ignores a helper's failure here, and the refused token ends by itself.
-    if (slug && token) await deps.forgetDaexToken?.({ slug, host: fields.host ?? "", token }).catch(() => undefined);
+    if (slug && token) await deps.forgetDaexToken?.({ slug, host: fields.host ?? "", token }).catch(() =>
+      writeAndFlush(stderr, "daex git credential: could not invalidate the rejected credential.\n"));
     return 0;
   }
 
-  if (isDaexHttpsRequest(fields, deps.extraDaexHosts)) {
+  if (isDaexHttpsRequest(fields)) {
     const host = (fields.host ?? "git.ade-app.dev").trim().toLowerCase();
     const slug = daexSlugFromCredentialPath(fields.path);
     if (!slug) {
@@ -357,6 +365,7 @@ export async function runGitCredentialHelper(
       const token = (await deps.readDaexToken({ slug, host }))?.trim() ?? "";
       if (token) await writeAndFlush(stdout, `username=x\npassword=${token}\n`);
     } catch (error) {
+      if (error instanceof GitTokenRefusedError) await writeAndFlush(stdout, "quit=true\n");
       await writeAndFlush(stderr, error instanceof GitTokenRefusedError
         ? `daex git credential: ${error.message}\n`
         : `daex git credential: sign in to ${BRAND.NAME} to access this project.\n`);
@@ -527,9 +536,9 @@ export async function ensureCloudGitCredentialHelper(deps: {
     if (!changed) return { state: "current", launcher };
     deps.logger?.info("cloud.git_credential_helper_written", { launcher });
     return { state: "written", launcher };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    deps.logger?.warn("cloud.git_credential_helper_failed", { error: message });
+  } catch {
+    const message = "Git credential helper configuration failed.";
+    deps.logger?.warn("cloud.git_credential_helper_failed");
     return { state: "failed", error: message };
   }
 }
@@ -554,11 +563,8 @@ export async function repairCloudLocalCredentialHelper(
     if (!changed) return "unchanged";
     deps.logger?.info("cloud.git_local_credential_helper_repaired", { rootPath, launcher: deps.launcher });
     return "repaired";
-  } catch (error) {
-    deps.logger?.warn("cloud.git_local_credential_helper_repair_failed", {
-      rootPath,
-      error: error instanceof Error ? error.message : String(error),
-    });
+  } catch {
+    deps.logger?.warn("cloud.git_local_credential_helper_repair_failed");
     return "failed";
   }
 }

@@ -8,12 +8,10 @@ import {
   diagnoseRepoCreateAccess,
   gateAppCandidates,
 } from "../../../shared/github/githubAppGrant";
-import { parseCodeHostRemote } from "../../../shared/codeHost";
 
-import { withProjectMutationLock } from "../lanes/laneFinishService";
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliOnlyFromCache } from "./githubConnectMode";
+import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory, githubCliOnlyFromCache } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
 import { createGithubOriginReader } from "./gitConfigOrigin";
 import type { GitHubIssueLike, GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
@@ -24,8 +22,7 @@ import type { Logger } from "../logging/logger";
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { markExpected } from "../../../shared/expectedError";
 import { markExpectedGithubFailure } from "./githubExpectedFailure";
-import { runGit } from "../git/git";
-import { checkPublishHistory, publishProjectRefs } from "./publishProjectRefs";
+import { publishProjectToGithub } from "./publishProjectToGithub";
 import type {
   GitHubAuthFailure,
   GitHubAppDeviceAuthPollResult,
@@ -61,7 +58,6 @@ import {
   type GithubOperationCredentialCapability,
 } from "../../../shared/githubOperationCredential";
 import {
-  assertGithubRepositoryOwner,
   classifyGitHubRepositoryApiPath,
   createGithubRepositoryRequestFallback,
   GITHUB_OWNER_NOT_FOUND_CODE,
@@ -689,7 +685,6 @@ export function createGithubService({
   getAccountDirectoryBaseUrl,
   getMachineKey,
   resolveAccountProjectId,
-  onPublishedToGithub,
   productAnalyticsService,
 }: {
   logger: Logger;
@@ -705,10 +700,9 @@ export function createGithubService({
   getAccountDirectoryBaseUrl?: (() => string | null | undefined) | null;
   getMachineKey?: (() => string | null | undefined) | null;
   resolveAccountProjectId?: ((daexSlug?: string | null) => Promise<string | null> | string | null) | null;
-  onPublishedToGithub?: ((result: PublishProjectResult) => void) | null;
   productAnalyticsService?: GithubAuthTelemetryCapture | null;
 }) {
-  let publishedToGithubListener: ((result: PublishProjectResult) => void) | null = onPublishedToGithub ?? null;
+  let publishedToGithubListener: ((result: PublishProjectResult) => void) | null = null;
   const cliOnly = githubCliOnlyFromCache(resolveMachineAdeDir(), getAccountUserId);
   const legacyGithubStateDir = resolveAdeLayout(projectRoot).githubSecretsDir;
   const legacyTokenPath = path.join(legacyGithubStateDir, AUTH_STORE_FILE_NAME);
@@ -2951,136 +2945,12 @@ export function createGithubService({
   const publishCurrentProject = async (
     args: { owner?: string; name: string; description?: string; isPrivate: boolean },
   ): Promise<PublishProjectResult> => {
-    return await withProjectMutationLock(projectRoot, async () => {
-      const requestedOwner = asString(args.owner).trim() || null;
-      const inventory = await readCredentialInventory();
-      const hasAppCandidate = inventory.candidates.some((c) => c.source === "account_app" || c.source === "app");
-      const readAuth = hasAppCandidate ? await readAuthToken("read").catch(() => null) : null;
-      const targetOwner = requestedOwner
-        ?? (readAuth?.token
-          ? (await validateToken(readAuth.token, accountingTokenSource(readAuth.source)).catch(() => null))?.userLogin ?? null
-          : null);
-
-      const repoCreateAuth = await readAuthToken("repo-create", targetOwner);
-      const token = repoCreateAuth.token;
-      let appOnlyExisting: Awaited<ReturnType<typeof getRepository>> | null = null;
-      if (!token) {
-        const appOnly = Boolean(readAuth?.token) && (readAuth?.source === "app" || readAuth?.source === "account_app");
-        if (!appOnly) {
-          const err = new Error(cliOnly()
-            ? GITHUB_CLI_SIGN_IN_REQUIRED
-            : GITHUB_NOT_CONNECTED_MESSAGE) as Error & { code?: string };
-          err.code = "github_not_connected";
-          throw err;
-        }
-        const existing = targetOwner ? await getRepository(targetOwner, args.name).catch(() => null) : null;
-        if (!existing || existing.isPrivate !== args.isPrivate) {
-          throw await diagnoseAccountAppRepoCreateError(targetOwner, args.name);
-        }
-        appOnlyExisting = existing;
-      }
-
-      const existingRemote = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8_000 });
-      const originUrl = existingRemote.exitCode === 0 ? existingRemote.stdout.trim() : "";
-      const parsedOrigin = originUrl ? parseCodeHostRemote(originUrl) : null;
-      const isDaexOrigin = parsedOrigin?.kind === "daex";
-      if (originUrl.length > 0 && !isDaexOrigin) {
-        const err = new Error("This project already has a GitHub remote named 'origin'.") as Error & { code?: string };
-        err.code = "remote_already_exists";
-        throw err;
-      }
-
-      const daexSlug = parsedOrigin?.kind === "daex" ? parsedOrigin.stableId : null;
-      const accountProjectId = (await resolveAccountProjectId?.(daexSlug))?.trim() || null;
-      if (isDaexOrigin && !accountProjectId) throw new Error("Refresh the DAEX project before publishing.");
-
-      if (isDaexOrigin || !args.isPrivate) {
-        // Step 0: Preflight checks before creating the GitHub repository.
-        await checkPublishHistory(projectRoot, args.isPrivate);
-      }
-
-      // Step 1: Create empty target GitHub repository (reusing empty matching-visibility repo on 422).
-      let created: { owner: string; name: string; fullName: string; repoId?: number | null; cloneUrl: string; sshUrl: string; htmlUrl: string; defaultBranch: string; isPrivate: boolean };
-      if (appOnlyExisting) {
-        created = {
-          owner: appOnlyExisting.owner,
-          name: appOnlyExisting.name,
-          fullName: appOnlyExisting.fullName,
-          repoId: appOnlyExisting.repoId,
-          cloneUrl: appOnlyExisting.cloneUrl,
-          sshUrl: appOnlyExisting.sshUrl,
-          htmlUrl: appOnlyExisting.htmlUrl,
-          defaultBranch: appOnlyExisting.defaultBranch,
-          isPrivate: appOnlyExisting.isPrivate,
-        };
-      } else {
-        try {
-          created = await createRepository({
-            owner: requestedOwner,
-            name: args.name,
-            description: args.description,
-            isPrivate: args.isPrivate,
-          });
-        } catch (createErr) {
-          const message = createErr instanceof Error ? createErr.message : String(createErr);
-          const isNameTaken = /already exists/i.test(message);
-          if (!isNameTaken) throw createErr;
-
-          const owner = targetOwner
-            ?? (token
-              ? (await validateToken(token, accountingTokenSource(repoCreateAuth.source)).catch(() => null))?.userLogin ?? null
-              : null);
-          if (!owner) throw createErr;
-
-          const existing = await getRepository(owner, args.name);
-          const takenReason = existing.isPrivate !== args.isPrivate
-              ? `already exists and is ${existing.isPrivate ? "private" : "public"}`
-              : null;
-          if (takenReason) {
-            const taken = new Error(
-              `A GitHub repo named '${owner}/${args.name}' ${takenReason}. Pick a different name.`,
-            ) as Error & { code?: string };
-            taken.code = "repo_name_taken";
-            throw taken;
-          }
-          created = {
-            owner: existing.owner,
-            name: existing.name,
-            fullName: existing.fullName,
-            repoId: existing.repoId,
-            cloneUrl: existing.cloneUrl,
-            sshUrl: existing.sshUrl,
-            htmlUrl: existing.htmlUrl,
-            defaultBranch: existing.defaultBranch,
-            isPrivate: existing.isPrivate,
-          };
-        }
-      }
-      assertGithubRepositoryOwner(requestedOwner, created);
-
-      const resultState = await publishProjectRefs({
-        projectRoot, origin: parsedOrigin, accountProjectId, target: created, logger,
-        getAccountDirectoryBaseUrl, getAccountAccessToken, getMachineKey,
-      });
-
-      invalidateStatusCache();
-
-      const result: PublishProjectResult = {
-        ...resultState,
-        owner: created.owner,
-        name: created.name,
-        fullName: created.fullName,
-        ...(created.repoId != null ? { repoId: created.repoId } : {}),
-        htmlUrl: created.htmlUrl,
-        isPrivate: created.isPrivate,
-      };
-      try {
-        publishedToGithubListener?.(result);
-      } catch {
-        // best-effort active-chat notification
-      }
-      return result;
-    });
+    return publishProjectToGithub({
+      projectRoot, logger, getAccountDirectoryBaseUrl, getAccountAccessToken, getMachineKey, resolveAccountProjectId,
+      readCredentialInventory, readAuthToken, cliOnly, diagnoseAccountAppRepoCreateError, getRepository, createRepository,
+      validateLogin: async (token, source) => (await validateToken(token, accountingTokenSource(source))).userLogin,
+      invalidateStatusCache, notify: (result) => publishedToGithubListener?.(result),
+    }, args);
   };
 
   const readUploadToken = (): string | null => {

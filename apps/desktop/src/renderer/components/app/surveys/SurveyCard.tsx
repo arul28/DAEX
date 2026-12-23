@@ -15,6 +15,7 @@ import {
 } from "../../../../shared/types/productSurveys";
 import { APP_BANNER_PRIORITY, useAppBanner, useVisibleAppSuggestion, type NoticeAction } from "../../ui/notice";
 import { showToast } from "../toast/toastStore";
+import { reportQuietFailure } from "../../../lib/quietFailure";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { BRAND } from "../../../../shared/brand";
 
@@ -42,7 +43,10 @@ async function deliverSurveyDismissal(args: {
     shownForMs: args.shownForMs,
   };
   for (let attempt = 0; attempt <= DISMISS_RETRY_DELAYS_MS.length; attempt += 1) {
-    const result = await args.bridge.record(payload).catch(() => null);
+    const result = await args.bridge.record(payload).catch((error: unknown) => {
+      if (attempt === DISMISS_RETRY_DELAYS_MS.length) reportQuietFailure("survey", "record_dismissed", error);
+      return null;
+    });
     if (result?.accepted) return;
     const delayMs = DISMISS_RETRY_DELAYS_MS[attempt];
     if (delayMs == null) return;
@@ -157,7 +161,11 @@ export default function SurveyCard({
       shownRef.current = true;
       shownReceipt.current = bridge?.record({ kind: "shown", surveyId: survey.id })
         .then(({ accepted }) => { if (accepted) markUnaskedShown(); else onDone(); return accepted; })
-        .catch(() => { onDone(); return false; }) ?? null;
+        .catch((error: unknown) => {
+          reportQuietFailure("survey", "record_shown", error);
+          onDone();
+          return false;
+        }) ?? null;
     }
     return () => {
       if (onScreenSinceRef.current != null) onScreenMsRef.current += performance.now() - onScreenSinceRef.current;
@@ -207,7 +215,7 @@ export default function SurveyCard({
       if (!getStatus) return;
       void getStatus().then((status) => {
         if (status && status.enabled === false) finish();
-      }).catch(() => {});
+      }).catch((error: unknown) => reportQuietFailure("survey", "consent_check", error));
     };
     const onStorage = (event: StorageEvent) => {
       if (!event.key || event.key === "ade:web-product-analytics-enabled") checkConsent();
@@ -269,12 +277,18 @@ export default function SurveyCard({
       moveTo("open");
       return;
     }
-    const result = await bridge?.record({ kind: "sent", surveyId: survey.id, answers, shownForMs: shownForMs() }).catch(() => null);
+    const result = await bridge?.record({ kind: "sent", surveyId: survey.id, answers, shownForMs: shownForMs() }).catch((error: unknown) => {
+      reportQuietFailure("survey", "record_sent", error);
+      return null;
+    });
     if (ended()) return;
     // Thank the person only for an answer that left; otherwise keep the card so they can try again.
     if (!result?.accepted) {
       const consentStillOn = !isWebClientMode() || webAnalyticsAllowed();
-      const desktopStatus = await window.ade?.analytics?.getStatus?.().catch(() => null);
+      const desktopStatus = await window.ade?.analytics?.getStatus?.().catch((error: unknown) => {
+        reportQuietFailure("survey", "consent_check_after_send", error);
+        return null;
+      });
       if (!consentStillOn || desktopStatus?.enabled === false) {
         finish();
         return;

@@ -1323,3 +1323,56 @@ export type LaneCreatedFrom = {
   /** Plain-language notes about fallbacks (a failed fetch, a missing branch). */
   notes: string[];
 };
+
+export type LaneFinishResult =
+  | {
+      status: "merged";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+      parentMainSha: string;
+      laneSha: string;
+      primaryUpdated: boolean;
+      primaryNeedsUpdate: boolean;
+      /** The file another program holds open, so the main checkout could not take the new version. */
+      primaryLockedPath?: string;
+      /** Changed files the lane commit left out because they can hold a secret. */
+      skippedSecretFiles?: string[];
+    }
+  | {
+      status: "already_merged";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+    }
+  | {
+      status: "conflict";
+      laneId: string;
+      targetBranch: string;
+      conflictingFiles: string[];
+    }
+  | {
+      status: "uncommitted_changes";
+      laneId: string;
+      files: string[];
+    };
+
+export type LaneUndoFinishResult =
+  | {
+      status: "undone";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+      undoCommitSha: string;
+      primaryUpdated: boolean;
+      primaryNeedsUpdate: boolean;
+      /** The file another program holds open, so the main checkout could not take the new version. */
+      primaryLockedPath?: string;
+    }
+  | {
+      status: "conflict";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+      conflictingFiles: string[];
+    };

@@ -253,6 +253,9 @@ export function checkRemoteAdeCommand(
   // CLI's agent bridge: so `--machine`, and `--to` on `chat handoff|move`
   // (another machine, as the destination), are refused. The one exception is
   // a new ADE Cloud lane (`--machine cloud`), which reaches no existing machine.
+  if ((command === "projects" || command === "project") && (words[0] === "publish" || words[0] === "publish-github")) {
+    return { ok: false, reason: "Publishing to GitHub requires confirmation in a local DAEX chat." };
+  }
   const movesChat = (command === "chat" || command === "chats") && (words[0] === "handoff" || words[0] === "move");
   const namesMachine = args.some((word) => MACHINE_TARGET_FLAG.test(word) || (movesChat && MOVE_DESTINATION_FLAG.test(word)));
   if (namesMachine && !isCloudLaneMachineUse(command, args)) {

@@ -3,11 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_ADE_ACCOUNT_DIRECTORY_URL } from "../../../../desktop/src/shared/accountDirectory";
-import { createDaexGitTokenClient } from "../../../../desktop/src/main/services/codeHosts/daexGitTokenClient";
+import { createDaexGitTokenClient, machineGitTokenClient, setDefaultDaexGitTokenClient } from "../../../../desktop/src/main/services/codeHosts/daexGitTokenClient";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ADE_GIT_CREDENTIAL_HELPER_KEY,
+  createBrainGitTokens,
   adeGitCredentialHelperValue,
   ensureCloudGitCredentialHelper,
   formatGitCredentialMissingMessage,
@@ -39,6 +40,16 @@ async function invokeHelper(
   const exitCode = await runGitCredentialHelper(operation, { ...deps, stdin, stdout, stderr });
   return { exitCode, stdout: out, stderr: err };
 }
+
+it("stops the credential chain when an agent cannot reach the broker", async () => {
+  const slug = "abcdefghijklmnopqrstuvwx";
+  const broker = createBrainGitTokens({ env: { ADE_CHAT_SESSION_ID: "chat" }, sockDir: path.join(os.tmpdir(), "no-broker") });
+  const answer = await invokeHelper("get", "protocol=https\nhost=git.ade-app.dev\npath=p/" + slug + ".git\n\n", {
+    readToken: async () => null,
+    readDaexToken: () => readHostedCredential((scope) => broker.read(slug, scope)),
+  });
+  expect(answer.stdout).toBe("quit=true\n");
+});
 
 describe("resolveDaexCredentialLauncherPath", () => {
   const original = Object.getOwnPropertyDescriptor(process.versions, "electron");
@@ -110,6 +121,48 @@ describe("runGitCredentialHelper", () => {
     expect(requests).toEqual(["/account/projects?hosted=1", "/account/projects/" + id + "/git-token"]);
     expect(readDaexToken).toHaveBeenCalledTimes(2);
     expect(readToken).not.toHaveBeenCalled();
+  });
+
+  it("clears cached and pending Git credentials across machine account transitions", async () => {
+    let signedOut!: () => void;
+    let signedIn!: () => void;
+    const detach = vi.fn();
+    const auth = {
+      onSignedOut: (listener: () => void) => { signedOut = listener; return detach; },
+      onSignedIn: (listener: () => void) => { signedIn = listener; return detach; },
+    };
+    const slug = "abcdefghijklmnopqrstuvwx";
+    const token = (letter: string) => "daex_git_v1_" + letter.repeat(32);
+    let resolveMint!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolveMint = resolve; });
+    let started!: () => void;
+    const mintStarted = new Promise<void>((resolve) => { started = resolve; });
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(Response.json({ token: token("a") }))
+      .mockImplementationOnce(() => { started(); return pending; })
+      .mockResolvedValueOnce(Response.json({ token: token("b") }));
+    const deps = {
+      getAccountAccessToken: async () => "account-fixture",
+      getAccountDirectoryBaseUrl: () => DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
+      getMachineKey: () => "machine-fixture",
+      resolveProjectIdBySlug: () => "ap_" + "a".repeat(32),
+      fetchImpl,
+    };
+    try {
+      const first = machineGitTokenClient(auth, deps);
+      const second = machineGitTokenClient(auth, deps);
+      expect((await first.getTokenForSlug(slug, "read"))?.token).toBe(token("a"));
+      const oldWrite = second.getTokenForSlug(slug, "write");
+      await mintStarted;
+      signedOut();
+      signedIn();
+      resolveMint(Response.json({ token: token("x") }));
+      expect(await oldWrite).toBeNull();
+      expect((await second.getTokenForSlug(slug, "read"))?.token).toBe(token("b"));
+    } finally {
+      setDefaultDaexGitTokenClient(null);
+    }
+    expect(detach).toHaveBeenCalledTimes(2);
   });
 
   it("recovers a published alias with read scope when writes are frozen", async () => {

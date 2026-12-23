@@ -14,9 +14,27 @@ export async function usedBytes(env: CloudEnv, userId: string) {
   return usage?.bytes ?? 0;
 }
 
-export async function pushAllowance(env: CloudEnv, row: HostedRow, now: number) {
-  const [account, used] = await Promise.all([loadAccount(env, row.user_id, now), usedBytes(env, row.user_id)]);
-  return Math.min(GB - row.size_bytes, accountCapBytesFor(planIdOf(account)) - used);
+// The INSERT sees committed storage and all other live leases in one D1
+// statement. Chunked uploads reserve up to the limit and stream within it.
+export async function reservePush(env: CloudEnv, row: HostedRow, minimum: number, maximum: number) {
+  const account = await loadAccount(env, row.user_id, Date.now());
+  const cap = accountCapBytesFor(planIdOf(account));
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  const claim = await env.DB.prepare(`insert into daex_hosted_pushes(lease_id,project_id,user_id,expires_at,reserved_bytes)
+    select ?, project_id, user_id, ?, min(?, available) from (
+      select r.project_id, r.user_id, min(
+        ? - r.size_bytes - (select coalesce(sum(reserved_bytes),0) from daex_hosted_pushes
+          where project_id = r.project_id and expires_at > ?),
+        ? - (select coalesce(sum(size_bytes),0) from daex_hosted_repos where user_id = r.user_id and state <> 'deleted')
+          - (select coalesce(sum(reserved_bytes),0) from daex_hosted_pushes where user_id = r.user_id and expires_at > ?)
+      ) as available from daex_hosted_repos r where r.project_id = ? and r.user_id = ? and r.state = 'active'
+        and r.hard_locked_at is null and not exists(select 1 from account_erasures where user_id = r.user_id)
+        and not exists(select 1 from cloud_blocks where user_id = r.user_id)
+    ) where available >= ? returning reserved_bytes`)
+    .bind(id, now + 900_000, maximum, GB, now, cap, now, row.project_id, row.user_id, minimum)
+    .first<{ reserved_bytes: number }>();
+  return claim ? { id, bytes: claim.reserved_bytes } : null;
 }
 
 export async function meter(
@@ -26,18 +44,30 @@ export async function meter(
   pushed = false,
   received = 0,
   waitUntil?: CloudWaitUntil,
+  push?: { leaseId: string; ambiguous: boolean },
 ) {
   const id = row.project_id;
   let repoSizeBytes: number | null = null;
   if (pushed) {
     // Count every pack until Artifacts provides a measurement. Retransmits may overestimate storage.
+    // Guard conversion by lease_id + reserved_bytes > 0 so retries are idempotent and a failed
+    // batch leaves reserved_bytes intact in daex_hosted_pushes until reconciliation.
+    const sizeUpdate = push
+      ? env.DB.prepare(`update daex_hosted_repos set size_bytes = max(size_bytes, min(?, size_bytes + ?)), updated_at = ?
+          where project_id = ? and exists(select 1 from daex_hosted_pushes where lease_id = ? and reserved_bytes > 0)`)
+          .bind(GB, received, now, id, push.leaseId)
+      : env.DB.prepare("update daex_hosted_repos set size_bytes = max(size_bytes, min(?, size_bytes + ?)), updated_at = ? where project_id = ?")
+          .bind(GB, received, now, id);
     const [claim, , estimate] = await env.DB.batch<{ size_bytes: number }>([
       env.DB.prepare("update daex_hosted_repos set last_push_at = ? where project_id = ? and (last_push_at is null or last_push_at <= ?)").bind(now, id, now - 60_000),
-      env.DB.prepare("update daex_hosted_repos set size_bytes = max(size_bytes, min(?, size_bytes + ?)), updated_at = ? where project_id = ?").bind(GB, received, now, id),
+      sizeUpdate,
       env.DB.prepare("select size_bytes from daex_hosted_repos where project_id = ?").bind(id),
+      // Convert the reservation to committed usage without counting both.
+      ...(push ? [env.DB.prepare("update daex_hosted_pushes set reserved_bytes = 0 where lease_id = ?").bind(push.leaseId)] : []),
     ]);
     repoSizeBytes = Number(estimate.results[0]?.size_bytes ?? 0);
-    if (claim.meta.changes) {
+    // On a lost response the provider may still be applying the pack.
+    if (claim.meta.changes && !push?.ambiguous) {
       let repo;
       try {
         repo = await artifacts(env)?.get(row.slug);

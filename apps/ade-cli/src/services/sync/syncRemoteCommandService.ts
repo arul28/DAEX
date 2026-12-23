@@ -4681,7 +4681,10 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
     return resolveProjectNameFromPrompt({ prompt: requireString(payload.prompt, "Enter a prompt."), sessionModelId: asTrimmedString(payload.modelId) });
   });
   for (const action of ["lanes.finish", "lanes.undoFinish"] as const) {
-    register(action as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    register(action as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+      if (context.readOnly || context.author || context.machineDesktopPeer?.laneShareGuest) {
+        throw new Error("Only the project owner can merge or undo a lane.");
+      }
       const { buildLaneFinishServiceForRuntime } = await import("../../../../desktop/src/main/services/adeActions/registry");
       const service = buildLaneFinishServiceForRuntime({
         projectRoot: requireProjectRoot(args, action), logger: args.logger, laneService: args.laneService,

@@ -131,7 +131,7 @@ function isExistingDirectory(dirPath: string): boolean {
  * fails with EPERM, so a folder that exists is never made again; a folder this
  * account may not create is a plain answer naming it.
  */
-function ensureDirectory(dirPath: string): void {
+export function ensureDirectory(dirPath: string): void {
   if (isExistingDirectory(dirPath)) return;
   try {
     fs.mkdirSync(dirPath, { recursive: true });
@@ -260,6 +260,10 @@ async function isCompleteCheckoutOf(rootPath: string, target: Pick<CloneTarget, 
     const parsedOrigin = parseCodeHostRemote(origin);
     if (!parsedOrigin || parsedOrigin.repoKey.toLowerCase() !== target.codeHostRef.repoKey.toLowerCase()) return false;
   }
+  return hasCompleteCheckout(rootPath, logger);
+}
+
+export async function hasCompleteCheckout(rootPath: string, logger?: Pick<Logger, "warn">): Promise<boolean> {
   // `git clone` writes HEAD before it checks files out; the index appears only
   // when the checkout finishes, and `index.lock` is there while it runs.
   const gitDir = resolveGitMetadataDirectory(rootPath);
@@ -269,10 +273,7 @@ async function isCompleteCheckoutOf(rootPath: string, target: Pick<CloneTarget, 
     return head.exitCode === 0;
   } catch (error) {
     // A real checkout then answers target_exists; say why.
-    logger.warn("project_scaffold.clone_reuse_check_failed", {
-      rootPath,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    logger?.warn("project_scaffold.clone_reuse_check_failed", { failed: error instanceof Error });
     return false;
   }
 }
@@ -309,7 +310,7 @@ export function createProjectScaffoldService({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const warmPromise = ensureProjectLocalDatabase(rootPath, logger);
     // Prevent an unhandled rejection if the timeout wins and warm-up rejects later.
-    warmPromise.catch(() => undefined);
+    warmPromise.catch(() => logger.warn("project_scaffold.warm_failed"));
     try {
       await Promise.race([
         warmPromise,
@@ -374,14 +375,14 @@ export function createProjectScaffoldService({
         if (symbolicRef.exitCode !== 0) {
           logger.warn("project_scaffold.symbolic_ref_failed", {
             rootPath,
-            stderr: symbolicRef.stderr.trim(),
+            exitCode: symbolicRef.exitCode,
           });
         }
       }
 
       // New Project in the app is always blank; `expo` / `swiftui` come only
       // from a programmatic caller (CLI, RPC) that names the template.
-      await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
+      const { written } = await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
       initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
 
       const daexRef = parseCodeHostRemote(daexRemoteUrl);
@@ -398,7 +399,7 @@ export function createProjectScaffoldService({
         await recordDaexCredentialHelper(rootPath, gitHost, launcher);
       }
 
-      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath)) {
+      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath, written)) {
         throw codedError("Could not create the initial commit.", "initial_commit_failed");
       }
       if (daexRef) {
@@ -555,27 +556,26 @@ export function createProjectScaffoldService({
    * present, or a one-shot `-c` fallback (`DAEX <noreply@ade-app.dev>`) without
    * writing to the user's Git config.
    */
-  const createInitialCommitIfEmpty = async (rootPath: string): Promise<boolean> => {
-    const headCheck = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 })
-      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+  const createInitialCommitIfEmpty = async (rootPath: string, written: readonly string[] = []): Promise<boolean> => {
+    const headCheck = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 });
     if (headCheck.exitCode === 0) return false;
 
     const dataDir = resolveProjectAdeDir(rootPath);
     const dataFiles = [".gitignore", ...ADE_TRACKED_PLACEHOLDER_PATHS].map((rel) =>
       path.relative(rootPath, path.join(dataDir, ...rel.split("/"))),
     );
-    const candidateFiles = ["README.md", ".gitignore", ...dataFiles].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
+    const candidateFiles = [...new Set(["README.md", ".gitignore", ...dataFiles, ...written])].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
     if (candidateFiles.length > 0) {
-      const addRes = await runGit(["add", "--", ...candidateFiles], { cwd: rootPath, timeoutMs: 15_000 });
+      const addRes = await runGit(["--literal-pathspecs", "add", "--", ...candidateFiles], { cwd: rootPath, timeoutMs: 15_000 });
       if (addRes.exitCode !== 0) {
-        logger.warn("project_scaffold.initial_commit_stage_failed", { rootPath, error: redactGitOutput(addRes.stderr.trim()).slice(0, 200) });
+        logger.warn("project_scaffold.initial_commit_stage_failed", { rootPath, exitCode: addRes.exitCode });
         return false;
       }
     }
 
     const [nameRes, emailRes] = await Promise.all([
-      runGit(["config", "--get", "user.name"], { cwd: rootPath, timeoutMs: 5_000 }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" })),
-      runGit(["config", "--get", "user.email"], { cwd: rootPath, timeoutMs: 5_000 }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" })),
+      runGit(["config", "--get", "user.name"], { cwd: rootPath, timeoutMs: 5_000 }),
+      runGit(["config", "--get", "user.email"], { cwd: rootPath, timeoutMs: 5_000 }),
     ]);
     const identityArgs: string[] = [];
     if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) identityArgs.push("-c", `user.name=${BRAND.NAME}`);
@@ -593,7 +593,7 @@ export function createProjectScaffoldService({
     ];
     const commitRes = await runGit(commitArgs, { cwd: rootPath, timeoutMs: 15_000 });
     if (commitRes.exitCode !== 0) {
-      logger.warn("project_scaffold.initial_commit_failed", { rootPath, error: redactGitOutput(commitRes.stderr.trim()).slice(0, 200) });
+      logger.warn("project_scaffold.initial_commit_failed", { rootPath, exitCode: commitRes.exitCode });
       return false;
     }
     return true;
@@ -648,14 +648,14 @@ export function createProjectScaffoldService({
     for (const [index, value] of ["", adeGitCredentialHelperValue(launcher)].entries()) {
       const result = await configure(["--add", ADE_GIT_CREDENTIAL_HELPER_KEY, value]);
       if (result.exitCode === 0) continue;
-      logger.warn("project_scaffold.clone_credential_helper_failed", { step: index === 0 ? "reset" : "helper", error: redactGitOutput(String(result.stderr ?? "")).slice(0, 200) });
+      logger.warn("project_scaffold.clone_credential_helper_failed", { step: index === 0 ? "reset" : "helper", exitCode: result.exitCode });
       // A reset with no helper after it would leave this clone with none at
       // all, not even the person's own: undo it (the clone is fresh, so these
       // entries are only ours).
       if (index > 0) {
         const undo = await configure(["--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY]);
         if (undo.exitCode !== 0) {
-          logger.warn("project_scaffold.clone_credential_helper_undo_failed", { error: redactGitOutput(String(undo.stderr ?? "")).slice(0, 200) });
+          logger.warn("project_scaffold.clone_credential_helper_undo_failed", { exitCode: undo.exitCode });
         }
       }
       return false;
@@ -690,7 +690,10 @@ export function createProjectScaffoldService({
     let cloneEnv: NodeJS.ProcessEnv = {};
 
     if (isDaexTarget) {
-      const cred = await daexDriver.getGitCredential(target.codeHostRef, "read").catch(() => null);
+      const cred = await daexDriver.getGitCredential(target.codeHostRef, "read").catch(() => {
+        logger.warn("project_scaffold.daex_credential_lookup_failed");
+        return null;
+      });
       if (cred) cloneEnv = codeHostCredentialGitEnv(cred);
     } else {
       if (!authHeader) {
@@ -699,6 +702,7 @@ export function createProjectScaffoldService({
           const basic = Buffer.from(`x-access-token:${storedToken}`, "utf8").toString("base64");
           authHeader = `basic ${basic}`;
         } catch {
+          logger.info("project_scaffold.github_credential_unavailable");
           authHeader = "";
         }
       }

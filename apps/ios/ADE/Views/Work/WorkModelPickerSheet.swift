@@ -1151,37 +1151,52 @@ struct WorkModelPickerSheet: View {
   private func refreshFreeCatalog() async {
     guard cloudCatalog == nil else { return }
     let scope = catalogMachineKey
+    let host = freeModelsHost
     freeCatalogRefreshing = true
     defer { freeCatalogRefreshing = false }
     if separateFreeModelsHost != nil {
-      await loadSeparateFreeCatalog(mode: "force", refreshProvider: "opencode")
-    } else if let fresh = try? await modelCatalog(mode: "force", refreshProvider: "opencode"),
-              loadedCatalogMachineKey == scope {
-      apply(hostCatalog: fresh)
+      guard await loadSeparateFreeCatalog(mode: "force", refreshProvider: "opencode") else { return }
+    } else {
+      do {
+        let fresh = try await modelCatalog(mode: "force", refreshProvider: "opencode")
+        guard !Task.isCancelled, loadedCatalogMachineKey == scope, catalogMachineKey == scope else { return }
+        apply(hostCatalog: fresh)
+      } catch {
+        CrashReporting.capture(error, context: ["area": "model_picker.free_refresh"], withText: false)
+        return
+      }
     }
-    // The New Chat page tries its free default again with the new list.
-    if let host = freeModelsHost {
-      WorkFreeModelsStatusStore.shared.freeCatalogDidRefresh(for: host)
-    }
+    // The New Chat page tries its free default again with the new list. A
+    // read that failed, or one for another machine, has no new list.
+    if let host { WorkFreeModelsStatusStore.shared.freeCatalogDidRefresh(for: host) }
   }
 
   /// Reads the free machine's catalog when it is not the main catalog's
-  /// machine. A failed read keeps what the page lists now.
+  /// machine. A failed read keeps what the page lists now. True when the
+  /// page lists the answer.
   @MainActor
-  private func loadSeparateFreeCatalog(mode: String, refreshProvider: String? = nil) async {
+  @discardableResult
+  private func loadSeparateFreeCatalog(mode: String, refreshProvider: String? = nil) async -> Bool {
     guard let host = separateFreeModelsHost else {
       freeHostCatalogGroups = nil
-      return
+      return false
     }
     let key = WorkFreeModelsStatusStore.key(for: host)
-    guard let hostCatalog = await workModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider),
-          !Task.isCancelled, freeModelsHostKey == key else { return }
+    let read: AgentChatModelCatalog?
+    do {
+      read = try await workReadModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider)
+    } catch {
+      CrashReporting.capture(error, context: ["area": "model_picker.free_catalog", "mode": mode], withText: false)
+      return false
+    }
+    guard let hostCatalog = read, !Task.isCancelled, freeModelsHostKey == key else { return false }
     freeHostCatalogGroups = workModelCatalogGroups(
       hostCatalog: hostCatalog,
       currentModelId: currentModelId,
       currentProvider: currentProvider
     )
     rescopeCatalog()
+    return true
   }
 
   @MainActor
@@ -1207,6 +1222,7 @@ struct WorkModelPickerSheet: View {
       }
     } catch {
       // Keep stale catalog visible.
+      CrashReporting.capture(error, context: ["area": "model_picker.refresh", "provider": groupKey], withText: false)
     }
   }
 

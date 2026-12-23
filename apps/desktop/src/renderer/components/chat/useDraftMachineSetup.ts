@@ -5,8 +5,10 @@ import { BRAND } from "../../../shared/brand";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types/remoteRuntime";
 import { ipcErrorMessage } from "../../lib/format";
+import { arePathsEqual } from "../../lib/pathUtils";
 import { isWebClientMode } from "../../lib/webClientMode";
 import type { ChatLaunchCopyFirst } from "../../state/chatLaunchStore";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import type { LaneMachineOption } from "../lanes/laneMachines";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
@@ -35,18 +37,21 @@ type CopyPick = { targetId: string; name: string };
 
 /** Each project's draft keeps its pick while its pane is away (another tab, a chat opened by a send). */
 const picksByScope = new Map<string, CopyPick>();
+// The picked computer belongs to the account that was signed in.
+registerAccountOwnedCache("draftCopyPicks", () => picksByScope.clear());
 
 /** The picked computer with no copy of the project, read before the rows so the caller knows its target. */
 export function useDraftCopyPick(scopeKey: string) {
-  const [saved, setSaved] = useState<{ scopeKey: string; pick: CopyPick | null }>(
-    () => ({ scopeKey, pick: picksByScope.get(scopeKey) ?? null }),
+  const epoch = useAccountOwnedDropEpoch();
+  const [saved, setSaved] = useState<{ scopeKey: string; epoch: number; pick: CopyPick | null }>(
+    () => ({ scopeKey, epoch, pick: picksByScope.get(scopeKey) ?? null }),
   );
-  const pick = saved.scopeKey === scopeKey ? saved.pick : picksByScope.get(scopeKey) ?? null;
+  const pick = saved.scopeKey === scopeKey && saved.epoch === epoch ? saved.pick : picksByScope.get(scopeKey) ?? null;
   const setPick = useCallback((next: CopyPick | null) => {
     if (next) picksByScope.set(scopeKey, next);
     else picksByScope.delete(scopeKey);
-    setSaved({ scopeKey, pick: next });
-  }, [scopeKey]);
+    setSaved({ scopeKey, epoch, pick: next });
+  }, [epoch, scopeKey]);
   return { pick, setPick };
 }
 
@@ -197,8 +202,9 @@ export function useDraftMachineSetup({
       return { kind: "blocked", reason: answer.reason ?? `${BRAND.NAME} can't copy the project to ${active.name}.` };
     }
     // The picked folder counts only while the computer still finds it.
-    const chosenMatch = answer.placement === "choose" && plan.chosenMatch && answer.matches.includes(plan.chosenMatch)
-      ? plan.chosenMatch
+    const picked = plan.chosenMatch;
+    const chosenMatch = answer.placement === "choose" && picked
+      ? answer.matches.find((match) => arePathsEqual(match, picked)) ?? null
       : null;
     if (answer.placement === "choose" && !chosenMatch) {
       if (plan.planId !== answer.planId) plan.refresh();

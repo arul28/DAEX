@@ -200,7 +200,7 @@ class Plan {
   private makeRoomForRow(): void {
     if (this.snapshot.projects.size < ACCOUNT_PROJECT_MAX_ROWS) return;
     const tombstones = [...this.snapshot.projects.values()]
-      .filter((row) => row.removed_at != null && row.host !== "daex" && !row.live_backup && !this.touched.has(row.id))
+      .filter((row) => row.removed_at != null && !row.live_backup && !this.touched.has(row.id))
       .sort((left, right) => {
         const leftMerged = left.merged_into ? 0 : 1;
         const rightMerged = right.merged_into ? 0 : 1;
@@ -222,11 +222,11 @@ class Plan {
   }
 
   /** A new project with every address the request names. */
-  create(input: IdentityInput, explicit: boolean): ProjectRow {
+  create(input: IdentityInput, explicit: boolean, id = newAccountProjectId()): ProjectRow {
     if (this.liveCount() >= ACCOUNT_PROJECT_MAX_LIVE) throw new AccountProjectLimitError("live_projects");
     this.makeRoomForRow();
     const row: ProjectRow = {
-      id: newAccountProjectId(),
+      id,
       user_id: this.userId,
       host: input.host,
       repo_id: input.repoId,
@@ -953,15 +953,35 @@ function requireChange(plan: Plan): D1PreparedStatement {
     select ?, 0 where changes() <> 1`).bind(plan.userId);
 }
 
-export async function createHostedProject(db: D1Database, userId: string, input: IdentityInput, namespace: string, now: number, requestId: string | null = null) {
+// Reserve the slug and request key before any provider call. Until activation
+// there is no catalog entry, so the intent cannot be read, restored or cloned.
+export async function reserveHostedProject(db: D1Database, userId: string, slug: string, namespace: string,
+  now: number, day: string, requestId: string | null) {
+  const id = newAccountProjectId();
+  const [reserved] = await db.batch([
+    db.prepare(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,state,created_at,updated_at,create_request_id)
+      select ?,?,?,?,'creating',?,?,? where not exists (select 1 from account_erasures where user_id = ?)
+        and not exists (select 1 from cloud_blocks where user_id = ?)
+        and not exists (select 1 from daex_hosted_usage_days where day = ? and user_id = ? and repos_created >= 20)
+        on conflict(user_id,create_request_id) where create_request_id is not null do nothing`)
+      .bind(id, userId, slug, namespace, now, now, requestId, userId, userId, day, userId),
+    db.prepare(`insert into daex_hosted_usage_days(day,user_id,repos_created,updated_at) select ?,?,1,? where changes() = 1
+      on conflict(day,user_id) do update set repos_created = repos_created + 1, updated_at = excluded.updated_at`)
+      .bind(day, userId, now),
+  ]);
+  return reserved.meta.changes ? id : null;
+}
+
+export async function createHostedProject(db: D1Database, userId: string, input: IdentityInput, id: string, now: number) {
   return withRetry(async () => {
     const plan = new Plan(db, userId, await loadSnapshot(db, userId, null), now);
-    const row = plan.create(input, true);
+    const row = plan.create(input, true, id);
     plan.statements.push(
-      db.prepare(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,created_at,updated_at,create_request_id)
-        select ?,?,?,?,?,?,? where not exists (select 1 from account_erasures where user_id = ?)
+      db.prepare(`update daex_hosted_repos set state = 'active', updated_at = ?
+        where project_id = ? and user_id = ? and slug = ? and state = 'creating' and hard_locked_at is null
+        and not exists (select 1 from account_erasures where user_id = ?)
         and not exists (select 1 from cloud_blocks where user_id = ?)`)
-        .bind(row.id, userId, row.stable_id, namespace, now, now, requestId, userId, userId),
+        .bind(now, id, userId, row.stable_id, userId, userId),
       requireChange(plan),
       db.prepare("update account_project_aliases set pinned = 1 where user_id = ? and project_id = ?").bind(userId, row.id),
     );

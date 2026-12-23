@@ -3327,23 +3327,21 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         return { ...result, setupWarning: getErrorMessage(error) };
       }
     },
-    finish: async (args?: { laneId?: string; commitMessage?: string; autoCommit?: boolean; isGuest?: boolean }) => {
+    finish: async (args?: { laneId?: string; commitMessage?: string; autoCommit?: boolean }) => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       const finishService = buildLaneFinishServiceForRuntime(runtime);
       return await finishService.finishLane({
         laneId,
         ...(typeof args?.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
         ...(args?.autoCommit === true ? { autoCommit: true } : {}),
-        ...(args?.isGuest === true ? { isGuest: true } : {}),
       });
     },
-    undoFinish: async (args?: { laneId?: string; mergeCommitSha?: string; isGuest?: boolean }) => {
+    undoFinish: async (args?: { laneId?: string; mergeCommitSha?: string }) => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       const finishService = buildLaneFinishServiceForRuntime(runtime);
       return await finishService.undoLaneFinish({
         laneId,
         ...(typeof args?.mergeCommitSha === "string" ? { mergeCommitSha: args.mergeCommitSha } : {}),
-        ...(args?.isGuest === true ? { isGuest: true } : {}),
       });
     },
     initEnv: async (args?: { laneId?: string }): Promise<LaneEnvInitProgress> => {
@@ -6644,8 +6642,8 @@ export function buildLaneFinishServiceForRuntime(runtime: Pick<AdeRuntime, "proj
         branchRef: found.branchRef ?? null,
       };
     },
-    getDefaultBranch: (laneId) => runtime.laneService.getCompareBase(laneId) || "main",
-    isLaneTurnInProgress: (laneId) => (runtime.agentChatService?.countActiveForLane?.(laneId) ?? 0) > 0,
+    getDefaultBranch: () => runtime.laneService.getDefaultBranch() || "main",
+    isLaneTurnInProgress: (laneId) => runtime.agentChatService?.hasRunningTurnForLane?.(laneId) ?? false,
     notifyLaneMerged: async ({ laneId, laneName, branch, mergeCommitSha }) => {
       await runtime.automationService?.notifyLaneMerged?.({
         laneId,
@@ -6664,6 +6662,7 @@ function buildProjectPublishDomainService(runtime: AdeRuntime): OpaqueService {
   return {
     request: (args?: unknown) => requestPublishToGithub({
       projectRoot: runtime.projectRoot,
+      logger: runtime.logger,
       requestChatInput: (input) => agentChatService.requestChatInput(input),
       readOriginUrl: () => readGitOriginUrl(runtime.projectRoot),
       readGithubConnectionStatus: async () => {

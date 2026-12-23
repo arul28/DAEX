@@ -1673,10 +1673,13 @@ describe("calls from another machine's agents", () => {
       await expect(clone("relative")).rejects.toThrow(/full folder path/);
       await expect(clone(42)).rejects.toThrow(/cloneDir/);
       await expect(clone(root)).rejects.toThrow(/already exists/);
-      const git = path.join(projectRoot, ".git");
-      fs.mkdirSync(git);
-      fs.writeFileSync(path.join(git, "HEAD"), "ref: refs/heads/main\n");
-      fs.writeFileSync(path.join(git, "config"), '[remote "origin"]\n\turl = git@github.com:example/project.git\n');
+      const git = (...args: string[]) => gitModule.runGitOrThrow(args, { cwd: projectRoot, timeoutMs: 10_000 });
+      await git("init", "-b", "main");
+      await git("remote", "add", "origin", "git@github.com:example/project.git");
+      await expect(clone(root)).rejects.toThrow(/already exists/);
+      fs.writeFileSync(path.join(projectRoot, "README.md"), "project");
+      await git("add", "README.md");
+      await git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "initial");
       await expect(clone(root)).resolves.toMatchObject({ rootPath: projectRoot });
       expect(registry.list()).toHaveLength(1);
     } finally {

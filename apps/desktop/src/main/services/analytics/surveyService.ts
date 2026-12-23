@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { CloudSurveyRewardRequest } from "../../../../../account-directory/src/cloud/contract";
 import type { Logger } from "../logging/logger";
 import { safeJsonParse, writeTextAtomic } from "../shared/utils";
@@ -57,6 +57,8 @@ type SurveyState = {
   activeDays: string[];
   lastActiveAtMs: number | null;
   shown: Record<string, number>;
+  accountHash: string | null;
+  accountShown: Record<string, number>;
   lastShownAtMs: number | null;
   /** The ADE surveys from the last fetch, slimmed to the fields ADE reads; re-parsed on every read. */
   cache: { fetchedAtMs: number; surveys: unknown[] } | null;
@@ -107,8 +109,18 @@ function normalizeSurveyState(value: unknown, nowMs: number, firstSeenFallbackMs
       if (SURVEY_ID.test(id) && atMs != null) shown[id] = atMs;
     }
   }
+  const accountHash = typeof raw.accountHash === "string" && /^ade_user_[a-f0-9]{32}$/.test(raw.accountHash) ? raw.accountHash : null;
+  const accountShown: Record<string, number> = {};
+  if (accountHash) {
+    for (const [id, at] of Object.entries(raw.accountShown ?? shown)) {
+      const ms = finiteMs(at);
+      if (SURVEY_ID.test(id) && ms != null) accountShown[id] = ms;
+    }
+  }
   return {
     version: 1,
+    accountHash,
+    accountShown,
     // A new history starts at the analytics install time, so an install that
     // predates surveys is not mistaken for a brand-new one.
     firstSeenAtMs: Math.min(nowMs, finiteMs(raw.firstSeenAtMs) ?? firstSeenFallbackMs()),
@@ -373,10 +385,26 @@ export function createSurveyService(args: {
   let account: import("../account/accountBridge").AccountBridge | null = null;
   let synced: ProductSurveyBridge | null = null;
   let remoteOffer = false;
+  const currentAccountHash = () => {
+    const userId = account?.status().userId?.trim();
+    return userId ? "ade_user_" + createHash("sha256").update("ade-product-analytics-account-v1:" + userId).digest("hex").slice(0, 32) : null;
+  };
   const connectAccount = (bridge: import("../account/accountBridge").AccountBridge) => {
     account = bridge;
     synced = accountSurveys({ owner: () => bridge.status().userId ?? null, enabled: analyticsOn,
-      post: (path, body) => bridge.projectRequest(path, body) });
+      post: (path, body) => {
+        if (path === "/account/surveys/offer") {
+          const state = read();
+          const accountHash = currentAccountHash();
+          const shownSurveyIds = Object.keys(state.accountShown);
+          if (accountHash && state.accountHash === accountHash && shownSurveyIds.length) {
+            return bridge.projectRequest(path, { ...body, history: {
+              accountHash, shownSurveyIds, lastShownAtMs: Math.max(...Object.values(state.accountShown)),
+            } });
+          }
+        }
+        return bridge.projectRequest(path, body);
+      } });
   };
   const getEligibleSurvey = async (): Promise<ProductSurvey | null> => {
     if (analyticsOn()) await retryPendingReward();
@@ -384,7 +412,11 @@ export function createSurveyService(args: {
     if (!launchNoted) noteLaunch();
     let state = read();
     if (account?.status().signedIn && synced) {
-      const survey = await synced.getEligible().catch(() => null);
+      if (state.lastShownAtMs != null && now() - state.lastShownAtMs < SURVEY_GLOBAL_COOLDOWN_MS) return null;
+      const survey = await synced.getEligible().catch(() => {
+        args.logger.warn("product_surveys.offer_failed");
+        return null;
+      });
       if (!survey || offeredThisLaunch || !analyticsOn()) return null;
       offeredThisLaunch = true;
       remoteOffer = true;
@@ -419,8 +451,23 @@ export function createSurveyService(args: {
     const survey = offered;
     if (!survey || survey.id !== input.surveyId || !analyticsOn()) return { accepted: false };
     if (remoteOffer) {
-      const receipt = await synced?.record(input).catch(() => null);
-      if (!receipt?.accepted || input.kind !== "sent") return receipt ?? { accepted: false };
+      const accountHash = currentAccountHash();
+      const receipt = await synced?.record(input).catch(() => {
+        args.logger.warn("product_surveys.event_failed");
+        return null;
+      });
+      if (!receipt?.accepted || !analyticsOn() || !accountHash || accountHash !== currentAccountHash()) return { accepted: false };
+      if (input.kind === "shown") {
+        const at = now();
+        update((state) => {
+          if (state.accountHash !== accountHash) state.accountShown = {};
+          state.accountHash = accountHash;
+          state.accountShown[survey.id] = at;
+          state.shown[survey.id] = at;
+          state.lastShownAtMs = at;
+        });
+      }
+      if (input.kind !== "sent") return receipt;
     } else if (account?.status().signedIn) return { accepted: false };
     const base = {
       surveyId: survey.id,

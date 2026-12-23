@@ -2814,8 +2814,8 @@ declare global {
         onUpdate: (cb: (snapshot: UsageSnapshot) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       lanes: {
-        finish(args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null): Promise<import("../main/services/lanes/laneFinishService").LaneFinishResult>;
-        undoFinish(args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null): Promise<import("../main/services/lanes/laneFinishService").LaneUndoFinishResult>;
+        finish(args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneFinishResult>;
+        undoFinish(args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneUndoFinishResult>;
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,

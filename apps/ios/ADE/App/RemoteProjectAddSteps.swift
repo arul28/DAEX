@@ -853,21 +853,9 @@ struct RemoteProjectCreateForm: View {
   var createdRepositoryVisibility: Bool? = nil
   let onConnect: () -> Void
   let isSubmitting: Bool
-  var showFooterButtons: Bool = true
   let onChooseParent: () -> Void
-  let onCancel: () -> Void
-  let onCreate: () -> Void
 
   private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-  private var trimmedOwner: String { owner.trimmingCharacters(in: .whitespacesAndNewlines) }
-  private var repositoryName: String {
-    ProjectRepositoryName.effective(custom: customRepository, projectName: name)
-  }
-  private var canCreate: Bool {
-    ProjectName.isValid(name)
-      && (publish != nil || !parentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-      && (publish?.wrappedValue != true || connected && GitHubOwnerName.isValid(trimmedOwner) && ProjectRepositoryName.isValid(repositoryName))
-  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -903,12 +891,6 @@ struct RemoteProjectCreateForm: View {
 
       if let publish {
         destinationSection(publish)
-      }
-
-      if showFooterButtons {
-        Button(publish?.wrappedValue == true ? "Create and publish" : "Create project", action: onCreate)
-          .buttonStyle(ProjectPinnedPrimaryButtonStyle())
-          .disabled(!canCreate || isSubmitting)
       }
     }
   }
@@ -1148,31 +1130,14 @@ struct RemoteProjectCloneForm: View {
   @Binding var url: String
   @Binding var name: String
   @Binding var parentDir: String
-  let isSubmitting: Bool
-  var showFooterButtons: Bool = true
   let onChooseParent: () -> Void
-  let onCancel: () -> Void
-  let onClone: () -> Void
 
   @State private var repos: [MobileGitHubRepoSummary] = []
   @State private var repoSearch = ""
   @State private var reposLoading = false
   @State private var reposError: String?
 
-  private var trimmedUrl: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-  private var hasGitHubHost: Bool {
-    if trimmedUrl.lowercased().hasPrefix("git@github.com:") {
-      return true
-    }
-    guard let host = URL(string: trimmedUrl)?.host?.lowercased() else { return false }
-    return host == "github.com" || host.hasSuffix(".github.com")
-  }
-  private var canClone: Bool {
-    hasGitHubHost
-      && !trimmedName.isEmpty
-      && !parentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -1208,11 +1173,6 @@ struct RemoteProjectCloneForm: View {
       }
       if !parentDir.isEmpty && !trimmedName.isEmpty {
         InlineProjectNotice(message: projectJoinPath(parentDir, trimmedName), tone: .muted)
-      }
-      if showFooterButtons {
-        Button("Clone repository", action: onClone)
-          .buttonStyle(ProjectPinnedPrimaryButtonStyle())
-          .disabled(!canClone || isSubmitting)
       }
     }
   }
@@ -1498,6 +1458,8 @@ struct ProjectGitHubApprovalCard: View {
   let retryTitle: String
   /// An empty repository the person makes on GitHub works too.
   var offersNewRepository = false
+  /// Who can see the project, so also the repository the person makes.
+  var isPrivate = true
   /// Publishes into the empty repository the person made; nil hides the button.
   var onUseExisting: (() -> Void)? = nil
 
@@ -1530,7 +1492,7 @@ struct ProjectGitHubApprovalCard: View {
           .foregroundStyle(ADEColor.accentText)
           .frame(maxWidth: .infinity, minHeight: 32)
         if let onUseExisting {
-          Text("Make it private and empty: no README, commits or branches. Let \(Brand.name) access it on GitHub, then use it here.")
+          Text("Make it \(isPrivate ? "private" : "public") and empty: no README, commits or branches. Let \(Brand.name) access it on GitHub, then use it here.")
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)

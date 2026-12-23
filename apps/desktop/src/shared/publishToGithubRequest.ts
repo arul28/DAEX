@@ -37,9 +37,37 @@ export type PublishToGithubRequestCard = {
   sizeWarning?: PublishToGithubSizeWarning;
 };
 
+export type PublishToGithubRequestInput = {
+  reason: string;
+  name?: string;
+  owner?: string;
+  isPrivate?: boolean;
+  public?: boolean;
+  sizeWarning?: PublishToGithubSizeWarning;
+  chatSessionId?: string;
+  timeoutMs?: number;
+};
+
+export function parseSizeWarning(raw: unknown): PublishToGithubSizeWarning | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const percentUsed = typeof obj.percentUsed === "number" && Number.isFinite(obj.percentUsed)
+    ? obj.percentUsed
+    : undefined;
+  const largeFile = typeof obj.largeFile === "string" && obj.largeFile.trim()
+    ? obj.largeFile.trim()
+    : undefined;
+  if (percentUsed === undefined && largeFile === undefined) return undefined;
+  return {
+    ...(percentUsed !== undefined ? { percentUsed } : {}),
+    ...(largeFile !== undefined ? { largeFile } : {}),
+  };
+}
+
 export type PublishToGithubRequestResult =
   | {
       published: true;
+      recoveryNote?: string;
       fullName: string;
       htmlUrl: string;
       owner: string;
@@ -70,17 +98,7 @@ export function readPublishToGithubRequestCard(
   const suggestedOwner = typeof record.suggestedOwner === "string" && record.suggestedOwner.trim()
     ? record.suggestedOwner.trim()
     : null;
-  const rawWarning = readRecord(record.sizeWarning);
-  const sizeWarning: PublishToGithubSizeWarning | undefined = rawWarning
-    ? {
-        ...(typeof rawWarning.percentUsed === "number" && Number.isFinite(rawWarning.percentUsed)
-          ? { percentUsed: rawWarning.percentUsed }
-          : {}),
-        ...(typeof rawWarning.largeFile === "string" && rawWarning.largeFile.trim()
-          ? { largeFile: rawWarning.largeFile.trim() }
-          : {}),
-      }
-    : undefined;
+  const sizeWarning = parseSizeWarning(record.sizeWarning);
   return {
     reason: typeof record.reason === "string" ? record.reason.trim() : "",
     suggestedName,
@@ -88,7 +106,7 @@ export function readPublishToGithubRequestCard(
     defaultPrivate: record.defaultPrivate !== false,
     githubConnected: record.githubConnected === true,
     currentStorageKind: storage,
-    ...(sizeWarning && (sizeWarning.percentUsed !== undefined || sizeWarning.largeFile !== undefined)
+    ...(sizeWarning
       ? { sizeWarning }
       : {}),
   };

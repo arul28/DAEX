@@ -751,9 +751,6 @@ export function installGithubShellShim(args: {
  */
 export type GithubShellTokenAnswer = (owner: string | null, options?: { use?: GithubShellTokenUse }) => Promise<string | null>;
 
-/** Answers `/v1/daex-git-token` requests for a DAEX-hosted project slug. */
-export type DaexGitTokenAnswer = (slug: string, options: { scope: "read" | "write" }) => Promise<string | null>;
-
 /** Who asks for a DAEX project's token, in the caller's own words. */
 export type DaexGitTokenRequest = { slug: string; project: string; chat: string; key: string };
 /**
@@ -803,7 +800,6 @@ function sweepDeadEndpoints(sockDir: string): void {
 export function createGithubShellTokenServer(args: {
   endpoint: string;
   answer: (project: string) => GithubShellTokenAnswer | null;
-  answerDaexGitToken?: () => DaexGitTokenAnswer | null;
   /** Without it, no request gets a DAEX project's token. */
   authorizeDaexGit?: (request: DaexGitTokenRequest) => DaexGitTokenDecision;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -849,13 +845,10 @@ export function createGithubShellTokenServer(args: {
       const decision = args.authorizeDaexGit?.({ slug, project: param("project"), chat: param("chat"), key: param("key") }) ?? "skip";
       if (decision !== "allow") return finish(decision === "refuse" ? 403 : 204);
       const scope = param("scope") === "read" ? "read" : "write";
-      const daexAnswer = args.answerDaexGitToken?.() ?? null;
       let token: string | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const lookup = daexAnswer
-          ? daexAnswer(slug, { scope })
-          : getDefaultDaexGitTokenClient()?.getTokenForSlug(slug, scope).then((res) => res?.token ?? null) ?? Promise.resolve(null);
+        const lookup = getDefaultDaexGitTokenClient()?.getTokenForSlug(slug, scope).then((res) => res?.token ?? null) ?? Promise.resolve(null);
         token = await Promise.race([
           lookup,
           new Promise<null>((resolve) => {
@@ -863,6 +856,7 @@ export function createGithubShellTokenServer(args: {
           }),
         ]);
       } catch {
+        args.logger?.warn("github.shell_daex_token_lookup_failed");
         token = null;
       } finally {
         if (timer) clearTimeout(timer);
@@ -892,6 +886,7 @@ export function createGithubShellTokenServer(args: {
         }),
       ]);
     } catch {
+      args.logger?.warn("github.shell_token_lookup_failed");
       token = null;
     } finally {
       if (timer) clearTimeout(timer);
@@ -914,6 +909,7 @@ export function createGithubShellTokenServer(args: {
       }
       server = http.createServer((request, response) => {
         void handle(request, response).catch(() => {
+          args.logger?.warn("github.shell_token_request_failed");
           if (!response.headersSent) {
             response.writeHead(500);
             response.end();
@@ -976,14 +972,9 @@ type ShimState = {
 
 let shimState: ShimState | null = null;
 let registeredAnswer: GithubShellTokenAnswer | null = null;
-let registeredDaexAnswer: DaexGitTokenAnswer | null = null;
 /** For terminals and editors DAEX did not start (`GIT_TOKEN_DISCOVERY_FILE`). */
 const externalKey = randomBytes(32).toString("hex");
 let disabledReason: string | null = "not configured";
-
-export function setDaexGitTokenAnswer(answer: DaexGitTokenAnswer | null): void {
-  registeredDaexAnswer = answer;
-}
 
 // A first chat can start before Git has resolved its owner. Several projects
 // share the endpoint, so that lookup must go back to the service that started
@@ -1024,21 +1015,20 @@ export function noteGuestTurnForGitTokens(projectRoot: string, sessionId: string
  * Everything a caller sends can be made up by the agent in a guest's turn,
  * except the two keys this process made. So a chat id can only refuse, and
  * while a guest drives any chat of the project, nobody gets the token here:
- * the request cannot be told from the guest's own. The host user's other
- * chats and terminals sign in by themselves then (`ade git credential`).
+ * the request cannot be told from the guest's own. Refuse every fallback.
  */
 function authorizeDaexGitRequest(request: DaexGitTokenRequest): DaexGitTokenDecision {
   if (request.chat && guestChats.has(request.chat)) return "refuse";
-  if (request.key && request.key === externalKey) return guestChats.size > 0 ? "skip" : "allow";
+  if (request.key && request.key === externalKey) return [...guestChats.values()].some((guest) => guest.turnOpen) ? "refuse" : "allow";
   const root = request.project ? projectRoots.get(request.project) : undefined;
   if (!root) return "skip";
   const folder = pathKey(path.resolve(root));
-  if ([...guestChats.values()].some((guest) => guest.root === folder)) return "skip";
+  if ([...guestChats.values()].some((guest) => guest.root === folder && guest.turnOpen)) return "refuse";
   const origin = parseCodeHostRemote(readGitOriginUrlWithoutGit(root));
   return origin?.kind === "daex" && origin.stableId === request.slug ? "allow" : "skip";
 }
 
-function writeGitTokenDiscovery(sockDir: string, endpoint: string): () => void {
+function writeGitTokenDiscovery(sockDir: string, endpoint: string, logger?: { warn(event: string): void }): () => void {
   const file = path.join(sockDir, GIT_TOKEN_DISCOVERY_FILE);
   const discovery: GitTokenDiscovery = { endpoint, pid: process.pid, key: externalKey };
   const temp = `${file}.${process.pid}.tmp`;
@@ -1056,7 +1046,7 @@ function writeGitTokenDiscovery(sockDir: string, endpoint: string): () => void {
     fs.renameSync(temp, file);
     process.once("exit", remove);
   } catch {
-    // Other terminals make their own tokens then.
+    logger?.warn("github.shell_token_discovery_failed");
     fs.rmSync(temp, { force: true });
   }
   return remove;
@@ -1135,7 +1125,6 @@ export function configureGithubShellShim(args: {
   const server = createGithubShellTokenServer({
     endpoint,
     answer: (project) => project ? projectAnswers.get(project)?.deref() ?? null : registeredAnswer,
-    answerDaexGitToken: () => registeredDaexAnswer,
     authorizeDaexGit: authorizeDaexGitRequest,
     logger: args.logger,
     platform,
@@ -1144,7 +1133,7 @@ export function configureGithubShellShim(args: {
     disabledReason = "the token endpoint could not start";
     return disabledReason;
   }
-  shimState = { install: installed.install, server, removeDiscovery: writeGitTokenDiscovery(layout.sockDir, endpoint) };
+  shimState = { install: installed.install, server, removeDiscovery: writeGitTokenDiscovery(layout.sockDir, endpoint, args.logger) };
   disabledReason = null;
   return null;
 }

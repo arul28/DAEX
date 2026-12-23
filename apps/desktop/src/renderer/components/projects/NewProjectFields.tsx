@@ -84,6 +84,8 @@ export function NewProjectFields({
                 <small>
                   {state.publishToGithub
                     ? "Creates a repository right away"
+                    : state.openWithoutGithub
+                      ? "The folder is ready and does not sync yet"
                     : state.keepLocalOnly
                       ? `Stays only on ${machineName === "This computer" ? "this computer" : machineName}`
                       : `Syncs privately across your ${BRAND.NAME} devices. Publish to GitHub anytime.`}
@@ -181,12 +183,19 @@ export function NewProjectFields({
             layout="inline"
             model={{
               id: "new-project-error",
-              tone: "error",
+              tone: state.pendingRepoState ? "warning" : "error",
               // The folder is there; only GitHub failed.
-              title: state.openWithoutGithub ? "The project is ready, but GitHub isn't" : "Couldn't create the project",
+              title: state.openWithoutGithub ? "The project is ready, but GitHub isn't"
+                : state.pendingRepoState === "unconfirmed" ? "Check GitHub for the repository"
+                  : state.pendingRepoState === "not_found" ? "The repository isn't on GitHub"
+                    : "Couldn't create the project",
               detail: state.error,
-              ...(state.openWithoutGithub ? { actions: [{ label: "Open without GitHub", onClick: state.openWithoutGithub }] } : {}),
-              report: { surface: "new_project", code: "create_failed", technicalDetail: state.error },
+              ...(state.openWithoutGithub
+                ? { actions: [{ label: "Open without GitHub", onClick: state.openWithoutGithub }] }
+                : state.canUseExistingRepo && state.useExistingRepo
+                  ? { actions: [{ label: "Use existing empty repository", onClick: state.useExistingRepo }] }
+                  : {}),
+              report: state.pendingRepoState ? false : { surface: "new_project", code: "create_failed", technicalDetail: state.error },
             }}
           />
         ) : null}

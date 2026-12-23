@@ -1,6 +1,6 @@
 import type { CloneProjectResult, OpenProjectBinding, ProjectBrowseInput, ProjectBrowseResult } from "./types";
 import { GIT_ORIGIN, validHostedRequestId, type HostedCreateRequest, type HostedCreateResponse } from "../../../account-directory/src/artifacts/contract";
-import type { ResolvedProjectName } from "../main/services/projects/projectNaming";
+import type { ResolvedProjectName } from "./projectName";
 
 export type { HostedCreateRequest, HostedCreateResponse };
 

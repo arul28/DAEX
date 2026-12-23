@@ -1,6 +1,3 @@
-import { pathKey } from "../shared/pathCompare";
-import fs from "node:fs";
-import path from "node:path";
 import { DAEX_SLUG_PATTERN, daexSlugFromRemote } from "../../../shared/codeHost";
 import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 
@@ -72,12 +69,16 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     try {
       baseUrl = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
     } catch {
+      deps.logger?.warn?.("daex_git_token.base_unavailable");
       baseUrl = null;
     }
     if (!baseUrl) return null;
 
-    const bearer = (await deps.getAccountAccessToken().catch(() => null))?.trim() ?? "";
-    if (!bearer) return null;
+    const bearer = (await deps.getAccountAccessToken().catch(() => {
+      deps.logger?.warn?.("daex_git_token.account_unavailable");
+      return null;
+    }))?.trim() ?? "";
+    if (!bearer || sentIn.signIn !== signIn) return null;
 
     const machineKey = deps.getMachineKey()?.trim();
     if (!machineKey) return null;
@@ -110,7 +111,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
         return null;
       }
 
-      const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      const payload = (await response.json()) as Record<string, unknown> | null;
       const token = typeof payload?.token === "string" ? payload.token.trim() : "";
       if (!token || !DAEX_GIT_TOKEN_PATTERN.test(token)) return null;
 
@@ -131,10 +132,10 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       if (sentIn.signIn !== signIn) return null;
       if (sentIn.cacheAge === cacheAge) cache.set(cacheKey(projectId, scope), { result, slug, projectId });
       return result;
-    } catch (error) {
+    } catch {
       deps.logger?.warn?.("daex_git_token.mint_failed", {
         scope,
-        error: error instanceof Error ? error.name : "unknown",
+        timedOut: controller.signal.aborted,
       });
       return null;
     } finally {
@@ -207,8 +208,9 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       }
     }
 
+    const started = signIn;
     const projectId = (await resolveProjectIdBySlug(cleanSlug))?.trim() ?? "";
-    if (!projectId) return null;
+    if (!projectId || signIn !== started) return null;
     return await getToken(projectId, scope, { slug: cleanSlug, forceRefresh: options.forceRefresh });
   };
 
@@ -263,11 +265,21 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
 
 export type DaexGitTokenClient = ReturnType<typeof createDaexGitTokenClient>;
 
+type MachineAuth = {
+  onSignedIn?(listener: () => void): () => void;
+  onSignedOut?(listener: () => void): () => void;
+};
+
+let machineAuth: MachineAuth | null = null;
+let detachAuth: (() => void) | null = null;
 let defaultClient: DaexGitTokenClient | null = null;
 
 /** Register this process's in-memory DAEX Git token client (cleared on sign-out). */
 export function setDefaultDaexGitTokenClient(client: DaexGitTokenClient | null): void {
   if (defaultClient && defaultClient !== client) {
+    detachAuth?.();
+    detachAuth = null;
+    machineAuth = null;
     defaultClient.clear();
   }
   defaultClient = client;
@@ -278,60 +290,18 @@ export function getDefaultDaexGitTokenClient(): DaexGitTokenClient | null {
   return defaultClient;
 }
 
-/**
- * Resolve an `ap_...` account project id for a DAEX slug (`^[a-z0-9]{24}$`)
- * from the cached `<adeDir>/account-projects.json` state file.
- */
-export function resolveAccountProjectIdByDaexSlugFromCache(
-  adeDir: string,
-  accountUserId: string | null,
-  slug: string,
-): string | null {
-  const cleanSlug = slug.trim().toLowerCase();
-  if (!cleanSlug || !DAEX_SLUG_PATTERN.test(cleanSlug)) return null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(adeDir, "account-projects.json"), "utf8")) as {
-      userId?: unknown;
-      projects?: Record<string, {
-        id?: unknown;
-        stableId?: unknown;
-        repoKey?: unknown;
-        aliases?: unknown;
-        removedAt?: unknown;
-        mergedInto?: unknown;
-      }>;
-    };
-    if (!raw || typeof raw !== "object" || !raw.projects || typeof raw.projects !== "object") return null;
-    if (accountUserId && raw.userId !== accountUserId) return null;
-    for (const project of Object.values(raw.projects)) {
-      if (!project || typeof project !== "object") continue;
-      if (project.removedAt != null || project.mergedInto != null) continue;
-      const id = typeof project.id === "string" ? project.id.trim() : "";
-      if (!id) continue;
-      if (typeof project.stableId === "string" && project.stableId.trim().toLowerCase() === cleanSlug) return id;
-      if (typeof project.repoKey === "string" && daexSlugFromRemote(project.repoKey) === cleanSlug) return id;
-      if (Array.isArray(project.aliases) && project.aliases.some((a) => typeof a === "string" && daexSlugFromRemote(a) === cleanSlug)) {
-        return id;
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
 
-export function localAccountProjectId(adeDir: string, userId: string, machineKey: string | null | undefined, root: string): string | null {
-  if (!machineKey) return null;
-  try {
-    const state = JSON.parse(fs.readFileSync(path.join(adeDir, "account-projects.json"), "utf8")) as {
-      userId: string;
-      projects: Record<string, { id: string; host: string; removedAt: number | null; mergedInto: string | null;
-        copies: Array<{ machineKey: string; rootPath: string }> }>;
-    };
-    if (state.userId !== userId) return null;
-    return Object.values(state.projects).find((p) => p.host === "local" && p.removedAt == null && p.mergedInto == null
-      && p.copies.some((copy) => copy.machineKey === machineKey && pathKey(copy.rootPath) === pathKey(root)))?.id ?? null;
-  } catch {
-    return null;
-  }
+// The credential broker survives closing any individual project runtime.
+export function machineGitTokenClient(auth: MachineAuth, deps: DaexGitTokenClientDeps): DaexGitTokenClient {
+  if (machineAuth === auth && defaultClient) return defaultClient;
+  const client = createDaexGitTokenClient(deps);
+  setDefaultDaexGitTokenClient(client);
+  machineAuth = auth;
+  const stopSignIn = auth.onSignedIn?.(client.clear);
+  const stopSignOut = auth.onSignedOut?.(client.clear);
+  detachAuth = () => {
+    stopSignIn?.();
+    stopSignOut?.();
+  };
+  return client;
 }

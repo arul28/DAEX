@@ -116,17 +116,20 @@ function copy(machineRepo: IdentityInput, checkoutId: string): CopyPlanInput {
 }
 
 describe("account project store (service level, real SQLite behind the D1 adapter)", () => {
-  it("preserves a removed GitHub project while its hosted backup still exists", async () => {
+  it("evicts physically deleted hosted tombstones while protecting live repos and published backups", async () => {
     const db = openDb();
     db.engine.exec(`
       with recursive ids(i) as (values(1) union all select i + 1 from ids where i < 1000)
       insert into account_projects(id,user_id,host,repo_key,owner,name,added_at,removed_at,change_seq,updated_at)
         select 'p' || i, 'user-a', 'github.com', 'repo:github.com/a/' || i, 'a', i, 0, i, 0, 0 from ids;
       insert into daex_hosted_repos(project_id,user_id,slug,namespace,state,created_at,updated_at)
-        values('p1','user-a','backup','test','published_locked',0,0);
+        values('p1','user-a','backup','test','published_locked',0,0),
+              ('p2','user-a','pending','test','pending_delete',0,0),
+              ('p3','user-a','gone','test','deleted',0,0);
+      update account_projects set host = 'daex', storage_kind = 'daex' where id <> 'p1';
     `);
     await addProject(db as unknown as D1Database, USER, repo("octo", "new"), 2000);
-    expect(db.engine.prepare("select id from account_projects where id in ('p1','p2')").all()).toEqual([{ id: "p1" }]);
+    expect(db.engine.prepare("select id from account_projects where id in ('p1','p2','p3') order by id").all()).toEqual([{ id: "p1" }, { id: "p2" }]);
   });
 
   it("answers two address-only adds of one repository at once with one project and one address", async () => {

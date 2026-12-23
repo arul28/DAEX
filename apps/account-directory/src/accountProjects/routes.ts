@@ -2,7 +2,7 @@ import { notifyProjectChanges } from "./changes";
 import { artifactsGitHost } from "../artifacts/binding";
 import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
 import { handleHosted } from "../artifacts/hostedRepos";
-import type { CloudEnv } from "../cloud/store";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
@@ -205,7 +205,7 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         if ("iconSource" in patch && patch.iconSource === "detected" && project.storageKind === "local") {
           return fail("local_project_icon", "Choose a custom icon for a local project.", 403);
         }
-        const notify = notifyProjectChanges(env, userId, cursor).catch(() => null);
+        const notify = notifyProjectChanges(env, userId, cursor);
         if (ctx) ctx.waitUntil(notify);
         else await notify;
         return json({ project, cursor });
@@ -221,7 +221,10 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         ? fail("too_many_projects", "Your DAEX account has as many projects as it can hold. Remove one first.", 409)
         : fail("too_many_projects", "Your DAEX account can't hold more projects right now.", 409);
     }
-    if (route.kind === "hosted") return fail("storage_unavailable", "Project storage is unavailable. Try again soon.", 503);
+    if (route.kind === "hosted") {
+      reportCloudFailure("artifacts.hosted_request_failed", { surface: "worker", component: "hosted-projects" }, "artifacts");
+      return fail("storage_unavailable", "Project storage is unavailable. Try again soon.", 503);
+    }
     throw error;
   }
 }
@@ -385,7 +388,7 @@ async function handleAdd(request: Request, env: AccountProjectEnv, userId: strin
     revived: added.revived,
     cursor: await readAccountProjectsCursor(env.DB, userId),
   };
-  await notifyProjectChanges(env, userId, response.cursor).catch(() => null);
+  await notifyProjectChanges(env, userId, response.cursor);
   return json(response, added.created ? 201 : 200);
 }
 
@@ -397,7 +400,7 @@ async function handleRemove(env: AccountProjectEnv, userId: string, id: string, 
   if (!project) throw new Error("account_project_row_missing");
   logAccountProject({ event: "account_project.removed", userId, projectId: removedId });
   const response: AccountProjectRemoveResponse = { project, cursor: await readAccountProjectsCursor(env.DB, userId) };
-  await notifyProjectChanges(env, userId, response.cursor).catch(() => null);
+  await notifyProjectChanges(env, userId, response.cursor);
   return json(response);
 }
 
@@ -435,6 +438,6 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
   }
   const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now, new URL(request.url).searchParams.get("hosted") === "1");
   const response: AccountProjectCopiesResponse = { copies: results, cursor: await readAccountProjectsCursor(env.DB, userId) };
-  await notifyProjectChanges(env, userId, response.cursor).catch(() => null);
+  await notifyProjectChanges(env, userId, response.cursor);
   return json(response);
 }

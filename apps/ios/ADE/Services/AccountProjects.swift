@@ -393,6 +393,48 @@ struct AccountProjectsClient {
     }
   }
 
+  private struct ChangesAnswer: Decodable { let cursor: Int }
+
+  /// Waits (up to 45 s on the server) for a change after `since` and answers
+  /// the account's cursor. A connection failure keeps its `URLError`.
+  func changes(
+    baseURL: URL, token: String, since: Int, refreshToken: () async -> String?
+  ) async throws -> Int {
+    let url = baseURL.appendingPathComponent("account/projects/changes")
+      .appending(queryItems: [URLQueryItem(name: "since", value: String(since))])
+    func send(_ accessToken: String) async throws -> (Data, Int) {
+      var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 55)
+      request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+      let (data, response) = try await session.data(for: request)
+      guard let http = response as? HTTPURLResponse else { throw ListError.transport }
+      return (data, http.statusCode)
+    }
+    var (data, status) = try await send(token)
+    if status == 401 {
+      // No fresh token (offline) proves nothing about the sign-in.
+      guard let fresh = await refreshToken() else { throw ListError.transport }
+      (data, status) = try await send(fresh)
+    }
+    switch status {
+    case 200:
+      guard let answer = try? JSONDecoder().decode(ChangesAnswer.self, from: data) else { throw ListError.unreadable }
+      return answer.cursor
+    case 401: throw ListError.unauthorized
+    case 404: throw ListError.unsupported
+    default: throw ListError.server(status)
+    }
+  }
+
+  /// The same wait would fail the same way again: only a new sign-in or a
+  /// changed list is worth another one.
+  static func changesFailureRepeats(_ error: Error) -> Bool {
+    switch error as? ListError {
+    case .unauthorized, .unsupported, .unreadable: return true
+    case .server(let status): return (400..<500).contains(status) && ![408, 425, 429].contains(status)
+    case .transport, nil: return false
+    }
+  }
+
   /// A change the account refused or could not make, with the server's own
   /// sentence when it sent one.
   struct ChangeError: Error, Equatable {
@@ -603,7 +645,15 @@ final class AccountProjectStore: ObservableObject {
   /// Activated from the device owner before Clerk restored the session.
   private var awaitingSession = false
   private var inFlight: Task<Void, Never>?
+  /// The one wait for changes (`watchChanges`), with the number that tells it
+  /// from a wait it replaced.
   private var changes: Task<Void, Never>?
+  private var changesGeneration = 0
+  /// The wait sleeps after a failure. A list read that succeeds ends the sleep.
+  private var changesBackingOff = false
+  private var changesFailures = 0
+  /// The sign-in and cursor of a wait that failed for good.
+  private var changesStoppedAt: (authorization: AccountPairingAuthorization, cursor: Int)?
   /// Rows this phone added or removed, with the list cursor after each
   /// change. A read that answers an older cursor started before the change,
   /// so the row stays as the change left it until a read includes it.
@@ -651,8 +701,7 @@ final class AccountProjectStore: ObservableObject {
       return
     }
     awaitingSession = beforeSession
-    changes?.cancel()
-    changes = nil
+    stopWatchingChanges()
     inFlight?.cancel()
     inFlight = nil
     lastSuccessStartedAt = nil
@@ -678,8 +727,7 @@ final class AccountProjectStore: ObservableObject {
   /// account that left.
   func deactivate(deletingCacheOf ownerId: String?) {
     awaitingSession = false
-    changes?.cancel()
-    changes = nil
+    stopWatchingChanges()
     inFlight?.cancel()
     inFlight = nil
     lastSuccessStartedAt = nil
@@ -772,32 +820,76 @@ final class AccountProjectStore: ObservableObject {
     writeCache()
   }
 
+  private static let changesBackoff: [TimeInterval] = [15, 30, 60, 120, 300]
+  /// Failures in a row before a passing one (a slow server) is reported.
+  private static let changesFailuresToReport = 3
+  /// Least time between two waits that answered "nothing changed".
+  private static let changesQuietFloor: TimeInterval = 5
+
+  private func stopWatchingChanges() {
+    changes?.cancel()
+    changes = nil
+    changesGeneration &+= 1
+    changesBackingOff = false
+    changesFailures = 0
+    changesStoppedAt = nil
+  }
+
   // A cursor notification contains no project data. Fetch the authenticated
-  // delta, just as on foreground, and stop on an account change.
-  private func watchChanges(baseURL: URL, owner: String) {
-    guard changes == nil else { return }
+  // delta, just as on foreground, and stop on an account change. Every list
+  // read that succeeds calls this, so a wait that ended starts again there.
+  private func watchChanges(baseURL: URL, authorization: AccountPairingAuthorization) {
+    if let stopped = changesStoppedAt, stopped.authorization == authorization, stopped.cursor == state.cursor { return }
+    if changes != nil {
+      guard changesBackingOff else { return }
+      changes?.cancel()
+    }
+    changesStoppedAt = nil
+    changesBackingOff = false
+    changesGeneration &+= 1
+    let generation = changesGeneration
+    let owner = authorization.ownerId
     changes = Task {
-      while !Task.isCancelled, userId == owner, let cursor = state.cursor {
+      defer { if changesGeneration == generation { changes = nil } }
+      while !Task.isCancelled, changesGeneration == generation, userId == owner, let cursor = state.cursor {
+        var asked: AccountPairingAuthorization?
         do {
-          guard let auth = await AccountService.shared.pairingSession(), auth.authorization.ownerId == owner,
-                userId == owner else { throw AccountProjectsClient.ListError.unauthorized }
-          let url = baseURL.appendingPathComponent("account/projects/changes")
-            .appending(queryItems: [URLQueryItem(name: "since", value: String(cursor))])
-          var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 55)
-          request.setValue("Bearer \(auth.token)", forHTTPHeaderField: "Authorization")
-          let (data, response) = try await client.session.data(for: request)
-          guard !Task.isCancelled, userId == owner else { return }
-          if (response as? HTTPURLResponse)?.statusCode == 404 { return }
-          guard (response as? HTTPURLResponse)?.statusCode == 200,
-                let next = try JSONDecoder().decode([String: Int].self, from: data)["cursor"] else {
-            throw AccountProjectsClient.ListError.unreadable
+          let account = AccountService.shared
+          guard let session = await account.pairingSession() else { throw AccountProjectsClient.ListError.transport }
+          guard changesGeneration == generation, session.authorization.ownerId == owner else { return }
+          asked = session.authorization
+          let startedAt = Date()
+          let next = try await client.changes(baseURL: baseURL, token: session.token, since: cursor) {
+            try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
           }
+          guard !Task.isCancelled, changesGeneration == generation, userId == owner else { return }
           if next != cursor {
             await refresh(after: next)
+            // The list read reports its own failure.
             if state.cursor == cursor { throw AccountProjectsClient.ListError.transport }
+          } else if Date().timeIntervalSince(startedAt) < Self.changesQuietFloor {
+            try await Task.sleep(for: .seconds(Self.changesQuietFloor))
           }
+          changesFailures = 0
         } catch {
-          try? await Task.sleep(for: .seconds(15))
+          guard !Task.isCancelled, changesGeneration == generation, userId == owner else { return }
+          let repeats = AccountProjectsClient.changesFailureRepeats(error)
+          changesFailures += 1
+          let unexpected = error as? AccountProjectsClient.ListError != .unsupported
+            && error as? AccountProjectsClient.ListError != .transport
+          if unexpected, repeats || changesFailures == Self.changesFailuresToReport {
+            var context = ["area": "account-projects-watch", "category": repeats ? "stopped" : "retrying"]
+            if case .server(let status)? = error as? AccountProjectsClient.ListError { context["status"] = String(status) }
+            CrashReporting.capture(error, context: context, withText: false)
+          }
+          if repeats {
+            changesStoppedAt = asked.map { ($0, cursor) }
+            return
+          }
+          changesBackingOff = true
+          try? await Task.sleep(for: .seconds(Self.changesBackoff[min(changesFailures, Self.changesBackoff.count) - 1]))
+          guard changesGeneration == generation else { return }
+          changesBackingOff = false
         }
       }
     }
@@ -846,7 +938,7 @@ final class AccountProjectStore: ObservableObject {
       let changed = next != state || phase != .ready
       lastSuccessStartedAt = startedAt
       publish(state: next, display: display, lastSuccessAt: Date(), phase: .ready)
-      watchChanges(baseURL: baseURL, owner: requestedUserId)
+      watchChanges(baseURL: baseURL, authorization: session.authorization)
       // An unchanged list (most foreground reads) writes nothing: the cache
       // only needs a time to say it holds a list.
       guard changed else { return }

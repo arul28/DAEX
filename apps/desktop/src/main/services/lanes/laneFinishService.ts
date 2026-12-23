@@ -3,13 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { captureError } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { codedError } from "../../../shared/codedError";
-import { containsSecretContent, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "../git/daexAutoSaveService";
+import { containsSecretContent, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "../git/gitHistorySafety";
 import { runGit, runGitMergeTree } from "../git/git";
-import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
+import { isNonFastForward, isOnBranch } from "../git/branchSafety";
+import { renameRetryingOnWindowsAsync } from "../state/durableFile";
+import { checkIgnoredCollisions, dirtyFilesFromStatus, tryFastForwardPrimary, updateLocalDefaultBranchRef } from "./primaryCheckoutSync";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
-import { pathKey } from "../shared/pathCompare";
+import type { LaneFinishResult, LaneUndoFinishResult } from "../../../shared/types/lanes";
+export type { LaneFinishResult, LaneUndoFinishResult } from "../../../shared/types/lanes";
+import { withProjectMutationLock } from "../git/projectMutationLock";
 import type { Logger } from "../logging/logger";
 
 /**
@@ -38,132 +43,66 @@ export type LaneFinishRecord = {
   undoCommitSha: string | null;
 };
 
-export type LaneFinishResult =
-  | {
-      status: "merged";
-      laneId: string;
-      targetBranch: string;
-      mergeCommitSha: string;
-      parentMainSha: string;
-      laneSha: string;
-      primaryUpdated: boolean;
-      primaryNeedsUpdate: boolean;
-      /** The file another program holds open, so the main checkout could not take the new version. */
-      primaryLockedPath?: string;
-      /** Changed files the lane commit left out because they can hold a secret. */
-      skippedSecretFiles?: string[];
-    }
-  | {
-      status: "already_merged";
-      laneId: string;
-      targetBranch: string;
-      mergeCommitSha: string;
-    }
-  | {
-      status: "conflict";
-      laneId: string;
-      targetBranch: string;
-      conflictingFiles: string[];
-    }
-  | {
-      status: "uncommitted_changes";
-      laneId: string;
-      files: string[];
-    };
-
-export type LaneUndoFinishResult =
-  | {
-      status: "undone";
-      laneId: string;
-      targetBranch: string;
-      mergeCommitSha: string;
-      undoCommitSha: string;
-      primaryUpdated: boolean;
-      primaryNeedsUpdate: boolean;
-      /** The file another program holds open, so the main checkout could not take the new version. */
-      primaryLockedPath?: string;
-    }
-  | {
-      status: "conflict";
-      laneId: string;
-      targetBranch: string;
-      mergeCommitSha: string;
-      conflictingFiles: string[];
-    };
-
 export type OffWorktreeMergeCommitResult =
-  | { ok: true; commitSha: string; treeOid: string; usedWriteTree: boolean }
-  | { ok: false; fatal: boolean; conflictingFiles: string[]; stderr: string; usedWriteTree: boolean };
-
-/** Per-project exclusive lock shared between `laneFinishService` and `publishCurrentProject`. */
-const projectMutationLocks = new Map<string, Promise<unknown>>();
-
-export async function withProjectMutationLock<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
-  const key = pathKey(path.resolve(projectRoot));
-  const previous = projectMutationLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const tail = previous.then(() => gate, () => gate);
-  projectMutationLocks.set(key, tail);
-  await previous.catch(() => undefined);
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (projectMutationLocks.get(key) === tail) projectMutationLocks.delete(key);
-  }
-}
+  | { ok: true; commitSha: string; treeOid: string }
+  | { ok: false; fatal: boolean; conflictingFiles: string[]; stderr: string };
 
 function finishRecordsPath(projectRoot: string): string {
   return path.join(resolveProjectAdeDir(projectRoot), "cache", FINISH_RECORDS_FILE);
 }
 
-function readAllFinishRecords(projectRoot: string): Record<string, LaneFinishRecord> {
+type PendingAdvance = {
+  kind: "pendingFinish" | "pendingUndo";
+  oldMainSha: string;
+  newCommitSha: string;
+  targetBranch: string;
+  previous: LaneFinishRecord | null;
+  record: LaneFinishRecord;
+  skippedSecretFiles?: string[];
+};
+type FinishJournal = Record<string, LaneFinishRecord | PendingAdvance>;
+
+function readAllFinishRecords(projectRoot: string): FinishJournal {
   try {
     const raw = fs.readFileSync(finishRecordsPath(projectRoot), "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed as Record<string, LaneFinishRecord>;
-  } catch {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid lane journal.");
+    return parsed as FinishJournal;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Cannot read the lane finish journal.");
     return {};
   }
 }
 
-async function writeAllFinishRecords(projectRoot: string, records: Record<string, LaneFinishRecord>): Promise<void> {
+async function writeAllFinishRecords(projectRoot: string, records: FinishJournal): Promise<void> {
   const filePath = finishRecordsPath(projectRoot);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temp = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(records, null, 2)}\n`, "utf8");
   try {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await fs.promises.rename(temp, filePath);
-        return;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (process.platform !== "win32" || attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(code ?? "")) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 60 * 2 ** attempt));
-      }
-    }
+    await renameRetryingOnWindowsAsync(temp, filePath);
   } finally {
-    await fs.promises.rm(temp, { force: true }).catch(() => undefined);
+    await fs.promises.rm(temp, { force: true });
   }
 }
 
 export function readLaneFinishRecord(projectRoot: string, laneId: string): LaneFinishRecord | null {
-  return readAllFinishRecords(projectRoot)[laneId] ?? null;
+  const entry = readAllFinishRecords(projectRoot)[laneId];
+  return entry && "kind" in entry ? entry.previous : entry ?? null;
 }
 
-/** True when a lane's last non-GitHub merge was undone, so auto-archive must NOT treat it as merged. */
+/** True when a lane's last non-GitHub merge was undone (or has an unconfirmed undo in flight), so auto-archive must NOT treat it as merged. */
 export function isLaneFinishUndone(projectRoot: string, laneId: string): boolean {
-  const record = readLaneFinishRecord(projectRoot, laneId);
-  return Boolean(record && record.undoneAt != null);
+  const entry = readAllFinishRecords(projectRoot)[laneId];
+  if (!entry) return false;
+  if ("kind" in entry) return entry.kind === "pendingUndo" || Boolean(entry.previous && entry.previous.undoneAt != null);
+  return entry.undoneAt != null;
 }
 
 async function resolveCommitIdentityEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
   const [nameRes, emailRes] = await Promise.all([
-    runGit(["config", "--get", "user.name"], { cwd, timeoutMs: 5_000 }).catch(() => ({ exitCode: 1, stdout: "" })),
-    runGit(["config", "--get", "user.email"], { cwd, timeoutMs: 5_000 }).catch(() => ({ exitCode: 1, stdout: "" })),
+    runGit(["config", "--get", "user.name"], { cwd, timeoutMs: 5_000 }),
+    runGit(["config", "--get", "user.email"], { cwd, timeoutMs: 5_000 }),
   ]);
   const env: NodeJS.ProcessEnv = {};
   if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) {
@@ -212,14 +151,17 @@ async function detachedMergeTree(args: MergeArgs): Promise<OffWorktreeMergeCommi
     if (merge.exitCode !== 0) {
       const conflicts = await runGit(["diff", "--name-only", "--diff-filter=U", "-z"], temp);
       const conflictingFiles = conflicts.stdout.split("\0").filter(Boolean);
-      return { ok: false, fatal: !conflictingFiles.length, conflictingFiles, stderr: merge.stderr, usedWriteTree: false };
+      return { ok: false, fatal: !conflictingFiles.length, conflictingFiles, stderr: merge.stderr };
     }
     const tree = await runGit(["write-tree"], temp);
     if (tree.exitCode !== 0) throw new Error("Could not write the merged tree.");
-    return commitMergedTree(args, tree.stdout.trim(), false);
+    return commitMergedTree(args, tree.stdout.trim());
   } finally {
-    await runGit(["worktree", "remove", "--force", dir], opts).catch(() => undefined);
-    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    const removed = await runGit(["worktree", "remove", "--force", dir], opts).catch(() => null);
+    if (removed?.exitCode !== 0) captureError(new Error("Temporary merge worktree removal failed"));
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {
+      captureError(new Error("Temporary merge directory cleanup failed"));
+    });
   }
 }
 
@@ -238,7 +180,6 @@ export async function mergeTreeCommit(args: MergeArgs): Promise<OffWorktreeMerge
       fatal: true,
       conflictingFiles: [],
       stderr: result.stderr.trim() || "git merge-tree failed",
-      usedWriteTree: result.usedWriteTree,
     };
   }
   if (!result.treeOid || result.exitCode !== 0 || result.conflicts.length > 0) {
@@ -247,14 +188,13 @@ export async function mergeTreeCommit(args: MergeArgs): Promise<OffWorktreeMerge
       fatal: result.exitCode !== 1 && !result.treeOid,
       conflictingFiles: result.conflicts.map((conflict) => conflict.path),
       stderr: result.stderr.trim(),
-      usedWriteTree: result.usedWriteTree,
     };
   }
 
-  return commitMergedTree(args, result.treeOid, true);
+  return commitMergedTree(args, result.treeOid);
 }
 
-async function commitMergedTree(args: MergeArgs, treeOid: string, usedWriteTree: boolean): Promise<OffWorktreeMergeCommitResult> {
+async function commitMergedTree(args: MergeArgs, treeOid: string): Promise<OffWorktreeMergeCommitResult> {
   const identityEnv = await resolveCommitIdentityEnv(args.cwd);
   const parentArgs = args.parents.flatMap((sha) => ["-p", sha]);
   const commitRes = await runGit(["commit-tree", treeOid, ...parentArgs, "-m", args.message], {
@@ -268,29 +208,13 @@ async function commitMergedTree(args: MergeArgs, treeOid: string, usedWriteTree:
       fatal: true,
       conflictingFiles: [],
       stderr: commitRes.stderr.trim() || "git commit-tree failed",
-      usedWriteTree,
     };
   }
   return {
     ok: true,
     commitSha: commitRes.stdout.trim(),
     treeOid,
-    usedWriteTree,
   };
-}
-
-function parseDirtyFiles(porcelainZ: string): string[] {
-  const files: string[] = [];
-  const parts = porcelainZ.split("\0");
-  for (let i = 0; i < parts.length; i += 1) {
-    const token = parts[i];
-    if (!token || token.length < 4) continue;
-    const code = token.slice(0, 2);
-    const file = token.slice(3);
-    if (code[0] === "R" || code[0] === "C") i += 1;
-    if (file && !isIgnoredAutoSavePath(file)) files.push(file);
-  }
-  return files;
 }
 
 async function hasOriginRemote(cwd: string): Promise<boolean> {
@@ -307,225 +231,6 @@ async function fetchTarget(cwd: string, branch: string, remote: boolean) {
     { cwd, timeoutMs: 60_000 });
   if (result.exitCode !== 0) throw new Error(`Cannot fetch '${branch}' from origin. Check your connection and sign-in.`);
   return target;
-}
-
-async function isPrimaryOnBranch(projectRoot: string, branch: string): Promise<boolean> {
-  const head = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: projectRoot, timeoutMs: 5_000 })
-    .catch(() => ({ exitCode: 1, stdout: "" }));
-  return head.exitCode === 0 && head.stdout.trim() === branch;
-}
-
-async function isWorktreeClean(cwd: string): Promise<boolean> {
-  const status = await runGit(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, timeoutMs: 15_000 })
-    .catch(() => ({ exitCode: 1, stdout: "" }));
-  if (status.exitCode !== 0) return false;
-  return parseDirtyFiles(status.stdout).length === 0;
-}
-
-/**
- * Refuses `incoming` when it adds a path where the main checkout has an
- * ignored file. Only the added paths and their parent folders are looked up,
- * so the cost does not grow with `node_modules`. The disk does the lookup, so
- * a name that differs only by letter case or Unicode form counts where the
- * file system treats it as the same name.
- */
-async function checkIgnoredCollisions(cwd: string, branch: string, incoming: string): Promise<void> {
-  if (!await isPrimaryOnBranch(cwd, branch)) return;
-  const paths = async (args: string[]) => {
-    const result = await runGit(args, { cwd, timeoutMs: 30_000, maxOutputBytes: 128 * 1024 * 1024 });
-    if (result.exitCode !== 0 || result.stdoutTruncated) throw new Error("Cannot verify ignored files in the main checkout.");
-    return result.stdout.split("\0").filter(Boolean);
-  };
-  const statOf = async (file: string) => {
-    try {
-      return await fs.promises.lstat(path.join(cwd, file), { bigint: true });
-    } catch (error) {
-      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
-      throw error;
-    }
-  };
-  const added = await paths(["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", "HEAD", incoming, "--"]);
-  const parents = new Set<string>();
-  for (const file of added) {
-    for (let i = file.indexOf("/"); i >= 0; i = file.indexOf("/", i + 1)) parents.add(file.slice(0, i));
-  }
-  const files: Array<{ file: string; stat: fs.BigIntStats }> = [];
-  const directories: string[] = [];
-  for (const [file, isParent] of [...[...parents].map((dir) => [dir, true] as const), ...added.map((name) => [name, false] as const)]) {
-    const stat = await statOf(file);
-    if (!stat) continue;
-    if (!stat.isDirectory()) files.push({ file, stat });
-    else if (!isParent) directories.push(file);
-  }
-  const refuse = (file: string) => {
-    throw codedError("Move the ignored file '" + file + "' out of the main checkout before retrying. It would be overwritten.", "ignored_file_collision");
-  };
-  if (files.length > 0) {
-    const fold = (file: string) => file.normalize("NFC").toLowerCase();
-    const tracked = new Map<string, string[]>();
-    for (const file of await paths(["ls-files", "-z"])) tracked.set(fold(file), [...(tracked.get(fold(file)) ?? []), file]);
-    for (const { file, stat } of files) {
-      // A tracked file under another spelling (a rename that changes letter case) is the same file on disk.
-      let isTracked = false;
-      for (const name of tracked.get(fold(file)) ?? []) {
-        const other = name === file ? stat : await statOf(name);
-        if (other && other.ino === stat.ino && other.dev === stat.dev) isTracked = true;
-      }
-      if (!isTracked) refuse(file);
-    }
-  }
-  for (const directory of directories) {
-    const inside = await paths(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", `:(icase,literal)${directory}`]);
-    if (inside[0]) refuse(inside[0]);
-  }
-}
-
-/** Hashes working files as Git would store them. A file Git can't read has no entry. */
-async function hashWorkingFiles(cwd: string, files: readonly string[]): Promise<Map<string, string>> {
-  const hashes = new Map<string, string>();
-  if (!files.length) return hashes;
-  const quoted = (file: string) => (/^"|\n/.test(file)
-    ? `"${file.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}"`
-    : file);
-  const result = await runGit(["hash-object", "--stdin-paths"], {
-    cwd, timeoutMs: 60_000, stdin: files.map(quoted).join("\n") + "\n", maxOutputBytes: 32 * 1024 * 1024,
-  });
-  const lines = result.stdout.split(/\r?\n/).filter(Boolean);
-  if (result.exitCode === 0 && lines.length === files.length) {
-    files.forEach((file, index) => hashes.set(file, lines[index]!));
-  } else if (files.length > 1) {
-    // One unreadable file stops the whole batch.
-    const half = Math.ceil(files.length / 2);
-    for (const part of [files.slice(0, half), files.slice(half)]) {
-      for (const [file, hash] of await hashWorkingFiles(cwd, part)) hashes.set(file, hash);
-    }
-  }
-  return hashes;
-}
-
-/**
- * Puts back what a stopped fast-forward left in the working folder. Git keeps
- * HEAD and the index when it can't replace a file (open in another program on
- * Windows), but the files before and after it have the new version already.
- * Only a file that holds exactly the incoming version, or that Git removed, is
- * restored: an edit made in the meantime and an ignored file stay as they are.
- */
-async function restoreStoppedFastForward(cwd: string, incoming: string): Promise<{ restored: string[] }> {
-  const list = await runGit(["diff", "--no-renames", "--raw", "--no-abbrev", "-z", "HEAD", incoming, "--"], {
-    cwd, timeoutMs: 30_000, maxOutputBytes: 128 * 1024 * 1024,
-  });
-  if (list.exitCode !== 0 || list.stdoutTruncated) throw new Error("Cannot list the files the stopped merge changed.");
-  const parts = list.stdout.split("\0");
-  const changes: Array<{ file: string; status: string; sha: string }> = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const [, , , sha, status] = parts[i]!.split(" ");
-    changes.push({ file: parts[i + 1]!, status: status ?? "", sha: sha ?? "" });
-  }
-  const statOf = (file: string) => {
-    try {
-      return fs.lstatSync(path.join(cwd, file));
-    } catch {
-      return null;
-    }
-  };
-  const incomingFiles = changes.filter((change) => change.status !== "D" && statOf(change.file)?.isFile());
-  const hashes = await hashWorkingFiles(cwd, incomingFiles.map((change) => change.file));
-  for (const change of changes) {
-    if (change.status === "D" || !statOf(change.file)?.isSymbolicLink()) continue;
-    const target = Buffer.from(fs.readlinkSync(path.join(cwd, change.file)), "utf8");
-    hashes.set(change.file, crypto.createHash(change.sha.length === 64 ? "sha256" : "sha1")
-      .update(`blob ${target.length}\0`).update(target).digest("hex"));
-  }
-  const written = changes.filter((change) => change.status !== "D" && hashes.get(change.file) === change.sha);
-  const restored: string[] = [];
-  for (const { file } of written.filter((change) => change.status === "A")) {
-    await fs.promises.rm(path.join(cwd, file), { force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
-    restored.push(file);
-    // The folders the merge made for it. `rmdir` refuses one that holds anything.
-    for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) {
-      if (!await fs.promises.rmdir(path.join(cwd, dir)).then(() => true, () => false)) break;
-    }
-  }
-  const back = changes.filter((change) => change.status !== "A" && (written.includes(change) || !statOf(change.file))).map((change) => change.file);
-  if (back.length > 0) {
-    // From the index, which still matches HEAD. It needs no index lock.
-    await runGit(["checkout-index", "--force", "-z", "--stdin"], { cwd, timeoutMs: 60_000, stdin: back.join("\0") + "\0" });
-    restored.push(...back);
-  }
-  return { restored };
-}
-
-const LOCKED_PATH_PATTERN = /unable to (?:unlink(?: old)?|create(?: file)?|write(?: file)?|stat just-written file|checkout) '?(.+?)'?(?:: | \(|$)/m;
-
-/** Fast-forwards the clean main checkout, or leaves it as it was and names the file that blocked it. */
-async function fastForwardPrimary(cwd: string, commitSha: string): Promise<{ ok: boolean; lockedPath: string | null }> {
-  const ff = await runGit(["merge", "--no-overwrite-ignore", "--ff-only", commitSha], {
-    cwd, timeoutMs: 120_000, env: GIT_ENGLISH_MESSAGES_ENV,
-  }).catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
-  if (ff.exitCode === 0) return { ok: true, lockedPath: null };
-  const head = await runGit(["rev-parse", "HEAD"], { cwd, timeoutMs: 10_000 });
-  if (head.exitCode === 0 && head.stdout.trim() === commitSha) return { ok: true, lockedPath: null };
-  const { restored } = await restoreStoppedFastForward(cwd, commitSha);
-  return { ok: false, lockedPath: LOCKED_PATH_PATTERN.exec(ff.stderr)?.[1] ?? restored[0] ?? null };
-}
-
-async function tryFastForwardPrimary(
-  projectRoot: string,
-  defaultBranch: string,
-  commitSha: string,
-): Promise<{ primaryUpdated: boolean; primaryNeedsUpdate: boolean; primaryLockedPath?: string }> {
-  const onBranch = await isPrimaryOnBranch(projectRoot, defaultBranch);
-  if (!onBranch) {
-    return { primaryUpdated: false, primaryNeedsUpdate: false };
-  }
-  const clean = await isWorktreeClean(projectRoot);
-  if (!clean) {
-    return { primaryUpdated: false, primaryNeedsUpdate: true };
-  }
-  // The merge is on the remote already, so a locked file only leaves this checkout behind.
-  const ff = await fastForwardPrimary(projectRoot, commitSha).catch(() => ({ ok: false, lockedPath: null }));
-  return ff.ok
-    ? { primaryUpdated: true, primaryNeedsUpdate: false }
-    : { primaryUpdated: false, primaryNeedsUpdate: true, ...(ff.lockedPath ? { primaryLockedPath: ff.lockedPath } : {}) };
-}
-
-async function updateLocalDefaultBranchRef(
-  projectRoot: string,
-  defaultBranch: string,
-  newSha: string,
-  expectedOldSha: string,
-): Promise<{ updated: boolean; primaryUpdated: boolean; primaryNeedsUpdate: boolean }> {
-  const onBranch = await isPrimaryOnBranch(projectRoot, defaultBranch);
-  if (onBranch) {
-    const clean = await isWorktreeClean(projectRoot);
-    if (!clean) {
-      throw codedError(
-        `Main checkout has uncommitted changes on '${defaultBranch}'. Commit or stash them before merging.`,
-        "primary_dirty",
-      );
-    }
-    const ff = await fastForwardPrimary(projectRoot, newSha);
-    if (ff.lockedPath) {
-      throw codedError(
-        `Another program is using '${ff.lockedPath}' in the main checkout. Close it, then try again. Nothing was changed.`,
-        "primary_locked",
-      );
-    }
-    if (!ff.ok) {
-      return { updated: false, primaryUpdated: false, primaryNeedsUpdate: false };
-    }
-    return { updated: true, primaryUpdated: true, primaryNeedsUpdate: false };
-  }
-  const worktrees = await runGit(["worktree", "list", "--porcelain"], { cwd: projectRoot, timeoutMs: 10_000 });
-  if (worktrees.exitCode !== 0 || worktrees.stdoutTruncated) throw new Error("Cannot verify the checked-out branches.");
-  if (worktrees.stdout.split(/\r?\n/).includes(`branch refs/heads/${defaultBranch}`)) {
-    throw codedError(`'${defaultBranch}' is checked out in another worktree. Switch that checkout before merging.`, "branch_checked_out");
-  }
-  const upd = await runGit(
-    ["update-ref", `refs/heads/${defaultBranch}`, newSha, expectedOldSha],
-    { cwd: projectRoot, timeoutMs: 10_000 },
-  );
-  return { updated: upd.exitCode === 0, primaryUpdated: false, primaryNeedsUpdate: false };
 }
 
 export type LaneFinishServiceDeps = {
@@ -546,20 +251,89 @@ export type LaneFinishServiceDeps = {
   } | null;
   getDefaultBranch: (laneId: string) => string;
   isLaneTurnInProgress?: (laneId: string) => boolean;
-  settleLaneChats?: (laneId: string) => Promise<void> | void;
   notifyLaneMerged?: (args: {
     laneId: string;
     laneName: string;
     branch: string;
     mergeCommitSha: string;
   }) => Promise<void> | void;
-  onPrimaryNeedsUpdate?: (args: { targetBranch: string; mergeCommitSha: string }) => void;
 };
 
 export function createLaneFinishService(deps: LaneFinishServiceDeps) {
   const { projectRoot, logger } = deps;
 
-  const commitDirtyLaneFiles = async (cwd: string, files: string[], message: string): Promise<{ skippedSecretFiles: string[] }> => {
+  type Lane = NonNullable<Awaited<ReturnType<LaneFinishServiceDeps["getLane"]>>>;
+
+  const requireLane = async (lane: Lane) => {
+    if (deps.isLaneTurnInProgress?.(lane.id)) {
+      throw codedError("Wait for the active agent turn in this lane to finish.", "lane_turn_in_progress");
+    }
+    if (!await isOnBranch(lane.worktreePath, lane.branchRef)) {
+      throw codedError("Switch back to the recorded lane branch before continuing.", "lane_branch_changed");
+    }
+  };
+
+  const saveRecord = async (id: string, entry: FinishJournal[string] | null) => {
+    const records = readAllFinishRecords(projectRoot);
+    if (entry) records[id] = entry;
+    else delete records[id];
+    await writeAllFinishRecords(projectRoot, records);
+  };
+
+  const reconcile = async (lane: Lane, remote: boolean) => {
+    const pending = readAllFinishRecords(projectRoot)[lane.id];
+    if (!pending || !("kind" in pending)) return null;
+    if (!remote) throw new Error("Restore origin before retrying the pending lane change.");
+    const ref = await fetchTarget(lane.worktreePath, pending.targetBranch, remote);
+    const included = await runGit(["--no-replace-objects", "merge-base", "--is-ancestor", pending.newCommitSha, ref],
+      { cwd: lane.worktreePath, timeoutMs: 30_000 });
+    if (included.exitCode === 0) {
+      await saveRecord(lane.id, pending.record);
+      return pending;
+    }
+    if (included.exitCode !== 1) throw new Error("Cannot verify the pending lane merge. Retry after fetching.");
+    await saveRecord(lane.id, pending.previous);
+    return null;
+  };
+
+  const advanceTarget = async (lane: Lane, remote: boolean, oldMainSha: string, record: LaneFinishRecord,
+    skippedSecretFiles?: string[]) => {
+    const { targetBranch } = record;
+    const newCommitSha = record.undoCommitSha ?? record.mergeCommitSha;
+    await checkIgnoredCollisions(projectRoot, targetBranch, newCommitSha);
+    await requireLane(lane);
+    if (!remote) {
+      const local = await updateLocalDefaultBranchRef(projectRoot, targetBranch, newCommitSha, oldMainSha);
+      if (!local.updated) return null;
+      await saveRecord(lane.id, record);
+      return { primaryUpdated: local.primaryUpdated, primaryNeedsUpdate: local.primaryNeedsUpdate };
+    }
+    await saveRecord(lane.id, {
+      kind: record.undoCommitSha ? "pendingUndo" : "pendingFinish",
+      targetBranch, oldMainSha, newCommitSha, record, previous: readLaneFinishRecord(projectRoot, lane.id),
+      ...(skippedSecretFiles?.length ? { skippedSecretFiles } : {}),
+    });
+    const result = await runGitWithGithubAuthFallback(["push", "--no-follow-tags", "origin", newCommitSha + ":refs/heads/" + targetBranch],
+      { cwd: lane.worktreePath, timeoutMs: 60_000 }).catch(() => {
+        logger?.warn("lane_finish.push_ack_missing", { laneId: lane.id });
+        return null;
+      });
+    if (result?.exitCode === 0) {
+      await saveRecord(lane.id, record);
+    } else if (!await reconcile(lane, remote)) {
+      const output = result ? result.stderr + "\n" + result.stdout : "";
+      if (result && /\[remote rejected\]/i.test(output)) {
+        throw new Error(`The remote refused to update '${targetBranch}'. Check branch protection or server hooks on origin.`);
+      }
+      if (result && isNonFastForward(output)) return null;
+      throw new Error("Could not push the lane change. Check your connection and sign-in.");
+    }
+    // Record the remote result before attempting any fallible worktree changes.
+    return tryFastForwardPrimary(projectRoot, targetBranch, newCommitSha);
+  };
+
+  const commitDirtyLaneFiles = async (lane: Lane, files: string[], message: string): Promise<{ skippedSecretFiles: string[] }> => {
+    const cwd = lane.worktreePath;
     const approved = new Set(files.filter((file) => !isIgnoredAutoSavePath(file) && !isSecretFileName(file)));
     if (!approved.size) throw codedError("Only ignored or secret files are modified in this lane.", "uncommitted_secret_files");
     const opts = { cwd, timeoutMs: 30_000, maxOutputBytes: 64 * 1024 * 1024 };
@@ -603,7 +377,9 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
       await scan(env);
       const tree = (await checked(["write-tree"], env)).trim();
       const commit = (await checked(["commit-tree", tree, "-p", head, "-m", message], env)).trim();
-      await checked(["update-ref", "HEAD", commit, head]);
+      await requireLane(lane);
+      await checked(["update-ref", "refs/heads/" + lane.branchRef!.replace(/^refs\/heads\//, ""), commit, head]);
+      await requireLane(lane);
       // Refresh only committed paths, leaving excluded staged changes intact.
       await checked(["--literal-pathspecs", "reset", "--quiet", commit, ...pathspec], undefined, stdin);
     } finally {
@@ -616,11 +392,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
     laneId: string;
     commitMessage?: string;
     autoCommit?: boolean;
-    isGuest?: boolean;
   }): Promise<LaneFinishResult> => {
-    if (args.isGuest) {
-      throw codedError("Only the project owner can merge a lane into main.", "only_owner_can_merge");
-    }
     if (deps.isLaneTurnInProgress?.(args.laneId)) {
       throw codedError("Wait for the active agent turn in this lane to finish before merging.", "lane_turn_in_progress");
     }
@@ -632,6 +404,14 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
     }
 
     return await withProjectMutationLock(projectRoot, async () => {
+      await requireLane(lane);
+      const remoteExists = await hasOriginRemote(lane.worktreePath);
+      const recovered = await reconcile(lane, remoteExists);
+      if (recovered?.kind === "pendingFinish") {
+        const { targetBranch, mergeCommitSha, parentMainSha, laneSha } = recovered.record;
+        return { status: "merged", laneId: lane.id, targetBranch, mergeCommitSha, parentMainSha, laneSha,
+          skippedSecretFiles: recovered.skippedSecretFiles, ...await tryFastForwardPrimary(projectRoot, targetBranch, mergeCommitSha) };
+      }
       const statusRes = await runGit(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], {
         cwd: lane.worktreePath,
         timeoutMs: 15_000,
@@ -639,7 +419,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
       if (statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
         throw new Error(`Unable to inspect lane working tree: ${statusRes.stderr.trim()}`);
       }
-      const dirtyFiles = parseDirtyFiles(statusRes.stdout);
+      const dirtyFiles = dirtyFilesFromStatus(statusRes.stdout);
       let skippedSecretFiles: string[] = [];
       if (dirtyFiles.length > 0) {
         const msg = args.commitMessage?.trim();
@@ -648,14 +428,13 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           const partial = statusRes.stdout.split("\0").some((entry) =>
             /^[^ ?][^ ?] /.test(entry) && !isSecretFileName(entry.slice(3)) && !isIgnoredAutoSavePath(entry.slice(3)));
           if (partial) throw codedError("Review partially staged changes before merging this lane.", "partially_staged");
-          ({ skippedSecretFiles } = await commitDirtyLaneFiles(lane.worktreePath, dirtyFiles, msg || `Save ${lane.name}`));
+          ({ skippedSecretFiles } = await commitDirtyLaneFiles(lane, dirtyFiles, msg || `Save ${lane.name}`));
         } else {
           return { status: "uncommitted_changes", laneId: lane.id, files: dirtyFiles };
         }
       }
 
       const defaultBranch = (deps.getDefaultBranch(lane.id) || "main").trim().replace(/^refs\/heads\//, "");
-      const remoteExists = await hasOriginRemote(lane.worktreePath);
       const laneHeadRes = await runGit(["rev-parse", "--verify", "HEAD^{commit}"], {
         cwd: lane.worktreePath,
         timeoutMs: 10_000,
@@ -678,6 +457,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
         }
         const targetSha = targetShaRes.stdout.trim();
 
+        await requireLane(lane);
         let effectiveBaseTargetSha = targetSha;
         let parentsForFinalMerge: string[] = [targetSha, laneSha];
 
@@ -696,7 +476,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
             branchA: targetSha,
             branchB: undoParentRes.stdout.trim(),
             parents: [targetSha],
-            message: `Re-apply lane ${lane.name} after undo\n\nDAEX-Reapply-Undo: ${undoSha}\nDAEX-Lane-Id: ${lane.id}`,
+            message: `Re-apply lane ${lane.name} after undo\n\nDAEX-Reapply-Undo: ${undoSha}\nDAEX-Lane-Id: ${lane.id}\nDAEX-Merge-Of-Lane: ${lane.id}`,
             exactMergeBase: true,
           });
           if (!reversed.ok) {
@@ -734,7 +514,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           // No new commits after the undo; the reversed-undo commit IS the restored state.
           finalCommitSha = effectiveBaseTargetSha;
         } else {
-          const mergeMsg = `Merge lane ${lane.name} into ${defaultBranch}\n\nDAEX-Lane-Id: ${lane.id}`;
+          const mergeMsg = `Merge lane ${lane.name} into ${defaultBranch}\n\nDAEX-Lane-Id: ${lane.id}\nDAEX-Merge-Of-Lane: ${lane.id}`;
           const merged = await mergeTreeCommit({
             cwd: lane.worktreePath,
             mergeBase: mergeBase || effectiveBaseTargetSha,
@@ -757,44 +537,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           finalCommitSha = merged.commitSha;
         }
 
-        await checkIgnoredCollisions(projectRoot, defaultBranch, finalCommitSha);
-        let primaryUpdated = false;
-        let primaryNeedsUpdate = false;
-        let primaryLockedPath: string | undefined;
-        if (remoteExists) {
-          // Push WITHOUT `--force` so concurrent merges never overwrite main.
-          const pushRes = await runGitWithGithubAuthFallback(
-            ["push", "origin", `${finalCommitSha}:refs/heads/${defaultBranch}`],
-            { cwd: lane.worktreePath, timeoutMs: 60_000 },
-          );
-          if (pushRes.exitCode !== 0) {
-            const output = `${pushRes.stderr}\n${pushRes.stdout}`;
-            if (/non-fast-forward|fetch first|rejected/i.test(output) && attempt < MAX_MERGE_PUSH_ATTEMPTS) {
-              logger?.info("lane_finish.retry_after_non_ff", { laneId: lane.id, attempt });
-              continue;
-            }
-            throw new Error(`Failed to push merged '${defaultBranch}': ${pushRes.stderr.trim() || `exit ${pushRes.exitCode}`}`);
-          }
-          const primaryState = await tryFastForwardPrimary(projectRoot, defaultBranch, finalCommitSha);
-          primaryUpdated = primaryState.primaryUpdated;
-          primaryNeedsUpdate = primaryState.primaryNeedsUpdate;
-          primaryLockedPath = primaryState.primaryLockedPath;
-        } else {
-          const localRes = await updateLocalDefaultBranchRef(projectRoot, defaultBranch, finalCommitSha, targetSha);
-          if (!localRes.updated) {
-            if (attempt < MAX_MERGE_PUSH_ATTEMPTS) continue;
-            throw new Error(`Failed to advance local branch '${defaultBranch}' atomically.`);
-          }
-          primaryUpdated = localRes.primaryUpdated;
-          primaryNeedsUpdate = localRes.primaryNeedsUpdate;
-        }
-
-        if (primaryNeedsUpdate) {
-          deps.onPrimaryNeedsUpdate?.({ targetBranch: defaultBranch, mergeCommitSha: finalCommitSha });
-        }
-
-        const records = readAllFinishRecords(projectRoot);
-        records[lane.id] = {
+        const primary = await advanceTarget(lane, remoteExists, targetSha, {
           laneId: lane.id,
           targetBranch: defaultBranch,
           mergeCommitSha: finalCommitSha,
@@ -804,16 +547,14 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           finishedAt: Date.now(),
           undoneAt: null,
           undoCommitSha: null,
-        };
-        await writeAllFinishRecords(projectRoot, records);
-
-        await Promise.resolve(deps.settleLaneChats?.(lane.id)).catch(() => undefined);
+        }, skippedSecretFiles);
+        if (!primary) continue;
         await Promise.resolve(deps.notifyLaneMerged?.({
           laneId: lane.id,
           laneName: lane.name,
           branch: (lane.branchRef ?? "").replace(/^refs\/heads\//, "") || lane.name,
           mergeCommitSha: finalCommitSha,
-        })).catch(() => undefined);
+        })).catch(() => logger?.warn("lane_finish.notify_failed", { laneId: lane.id }));
 
         return {
           status: "merged",
@@ -822,9 +563,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           mergeCommitSha: finalCommitSha,
           parentMainSha: targetSha,
           laneSha,
-          primaryUpdated,
-          primaryNeedsUpdate,
-          ...(primaryLockedPath ? { primaryLockedPath } : {}),
+          ...primary,
           ...(skippedSecretFiles.length ? { skippedSecretFiles } : {}),
         };
       }
@@ -836,51 +575,24 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
   const undoLaneFinish = async (args: {
     laneId: string;
     mergeCommitSha?: string;
-    isGuest?: boolean;
   }): Promise<LaneUndoFinishResult> => {
-    if (args.isGuest) {
-      throw codedError("Only the project owner can undo a merge on main.", "only_owner_can_merge");
-    }
     const lane = await deps.getLane(args.laneId);
     if (!lane) throw codedError(`Lane not found: ${args.laneId}`, "lane_not_found");
 
     return await withProjectMutationLock(projectRoot, async () => {
-      const existing = readLaneFinishRecord(projectRoot, lane.id);
-      const targetMergeSha = args.mergeCommitSha?.trim() || existing?.mergeCommitSha || "";
-      if (!targetMergeSha || !/^[0-9a-f]{7,40}$/i.test(targetMergeSha)) {
-        throw codedError("No recorded merge commit found for this lane to undo.", "no_merge_to_undo");
-      }
-
-      // A second Undo of one merge (two clicks, a retry after a lost answer) is
-      // the first one's answer. A second commit would change nothing, and the
-      // next merge of this lane would reverse that one and lose the lane's work.
-      if (existing?.undoneAt != null && existing.undoCommitSha
-        && existing.mergeCommitSha.toLowerCase().startsWith(targetMergeSha.toLowerCase())) {
-        return {
-          status: "undone",
-          laneId: lane.id,
-          targetBranch: existing.targetBranch,
-          mergeCommitSha: existing.mergeCommitSha,
-          undoCommitSha: existing.undoCommitSha,
-          primaryUpdated: false,
-          primaryNeedsUpdate: false,
-        };
-      }
-
-      const defaultBranch = (existing?.targetBranch || deps.getDefaultBranch(lane.id) || "main")
-        .trim()
-        .replace(/^refs\/heads\//, "");
+      await requireLane(lane);
       const remoteExists = await hasOriginRemote(lane.worktreePath);
-
-      const parent1Res = await runGit(["rev-parse", "--verify", `${targetMergeSha}^1`], {
-        cwd: lane.worktreePath,
-        timeoutMs: 5_000,
-      });
-      if (parent1Res.exitCode !== 0 || !parent1Res.stdout.trim()) {
-        throw new Error(`Could not resolve first parent of merge commit ${targetMergeSha}.`);
-      }
-      const preReapplyMainSha = existing?.mergeCommitSha.startsWith(targetMergeSha.toLowerCase()) ? existing.preReapplyMainSha : undefined;
-      const parent1Sha = preReapplyMainSha ?? parent1Res.stdout.trim();
+      const recovered = await reconcile(lane, remoteExists);
+      const existing = readLaneFinishRecord(projectRoot, lane.id);
+      const requested = args.mergeCommitSha?.trim() || existing?.mergeCommitSha;
+      const invalid = () => codedError("Choose the current merge of this lane on the target branch.", "invalid_undo_commit");
+      if (lane.laneType === "primary" || (existing && existing.laneId !== lane.id)) throw invalid();
+      if (!requested) throw codedError("No recorded merge commit found for this lane to undo.", "no_merge_to_undo");
+      if (!/^[0-9a-f]{7,40}$/i.test(requested)) throw invalid();
+      const defaultBranch = (existing?.targetBranch || deps.getDefaultBranch(lane.id) || "main").trim().replace(/^refs\/heads\//, "");
+      const opts = { cwd: lane.worktreePath, timeoutMs: 30_000 };
+      const ancestor = async (sha: string, target: string) =>
+        (await runGit(["--no-replace-objects", "merge-base", "--is-ancestor", sha, target], opts)).exitCode === 0;
 
       for (let attempt = 1; attempt <= MAX_MERGE_PUSH_ATTEMPTS; attempt += 1) {
         const targetRef = await fetchTarget(lane.worktreePath, defaultBranch, remoteExists);
@@ -892,6 +604,26 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           throw new Error(`Could not resolve current tip of '${defaultBranch}'.`);
         }
         const currentMainSha = currentMainRes.stdout.trim();
+        const resolved = await runGit(["--no-replace-objects", "show", "-s", "--format=%H%n%P%n%(trailers:only)", requested + "^{commit}"], opts);
+        const [targetMergeSha, parentLine, ...trailers] = resolved.stdout.split(/\r?\n/);
+        if (resolved.exitCode || resolved.stdoutTruncated || !targetMergeSha || !/^[a-f0-9]{40}$/.test(targetMergeSha)
+          || !parentLine || (existing && existing.mergeCommitSha !== targetMergeSha)
+          || !await ancestor(targetMergeSha, currentMainSha)) throw invalid();
+        const parents = parentLine.split(" ");
+        if (!existing) {
+          const markers = trailers.filter((line) => /^DAEX-(Merge-Of-Lane|Lane-Id):/.test(line));
+          if (markers.some((line) => line.split(": ")[1] !== lane.id)) throw invalid();
+          if (!markers.includes("DAEX-Merge-Of-Lane: " + lane.id)) throw invalid();
+        }
+        if (existing?.undoneAt != null && existing.undoCommitSha) {
+          if (!await ancestor(existing.undoCommitSha, currentMainSha)) throw invalid();
+          return { status: "undone", laneId: lane.id, targetBranch: defaultBranch, mergeCommitSha: targetMergeSha,
+            undoCommitSha: existing.undoCommitSha,
+            ...(recovered?.kind === "pendingUndo" ? await tryFastForwardPrimary(projectRoot, defaultBranch, existing.undoCommitSha)
+              : { primaryUpdated: false, primaryNeedsUpdate: false }) };
+        }
+        const preReapplyMainSha = existing?.preReapplyMainSha;
+        const parent1Sha = preReapplyMainSha ?? parents[0]!;
         const undoMessage = `Undo: Merge lane ${lane.name}\n\nDAEX-Undo-Merge: ${targetMergeSha}\nDAEX-Undo-Of-Lane: ${lane.id}`;
 
         let undoCommitSha: string | null = null;
@@ -925,43 +657,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
         }
 
         if (!undoCommitSha) throw new Error("Failed to create undo commit.");
-        await checkIgnoredCollisions(projectRoot, defaultBranch, undoCommitSha);
-
-        let primaryUpdated = false;
-        let primaryNeedsUpdate = false;
-        let primaryLockedPath: string | undefined;
-        if (remoteExists) {
-          const pushRes = await runGitWithGithubAuthFallback(
-            ["push", "origin", `${undoCommitSha}:refs/heads/${defaultBranch}`],
-            { cwd: lane.worktreePath, timeoutMs: 60_000 },
-          );
-          if (pushRes.exitCode !== 0) {
-            const output = `${pushRes.stderr}\n${pushRes.stdout}`;
-            if (/non-fast-forward|fetch first|rejected/i.test(output) && attempt < MAX_MERGE_PUSH_ATTEMPTS) {
-              continue;
-            }
-            throw new Error(`Failed to push undo commit to '${defaultBranch}': ${pushRes.stderr.trim() || `exit ${pushRes.exitCode}`}`);
-          }
-          const primaryState = await tryFastForwardPrimary(projectRoot, defaultBranch, undoCommitSha);
-          primaryUpdated = primaryState.primaryUpdated;
-          primaryNeedsUpdate = primaryState.primaryNeedsUpdate;
-          primaryLockedPath = primaryState.primaryLockedPath;
-        } else {
-          const localRes = await updateLocalDefaultBranchRef(projectRoot, defaultBranch, undoCommitSha, currentMainSha);
-          if (!localRes.updated) {
-            if (attempt < MAX_MERGE_PUSH_ATTEMPTS) continue;
-            throw new Error(`Failed to advance local branch '${defaultBranch}' for undo.`);
-          }
-          primaryUpdated = localRes.primaryUpdated;
-          primaryNeedsUpdate = localRes.primaryNeedsUpdate;
-        }
-
-        if (primaryNeedsUpdate) {
-          deps.onPrimaryNeedsUpdate?.({ targetBranch: defaultBranch, mergeCommitSha: undoCommitSha });
-        }
-
-        const records = readAllFinishRecords(projectRoot);
-        records[lane.id] = {
+        const primary = await advanceTarget(lane, remoteExists, currentMainSha, {
           laneId: lane.id,
           targetBranch: defaultBranch,
           mergeCommitSha: targetMergeSha,
@@ -971,8 +667,8 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           finishedAt: existing?.finishedAt ?? Date.now(),
           undoneAt: Date.now(),
           undoCommitSha,
-        };
-        await writeAllFinishRecords(projectRoot, records);
+        });
+        if (!primary) continue;
 
         return {
           status: "undone",
@@ -980,9 +676,7 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
           targetBranch: defaultBranch,
           mergeCommitSha: targetMergeSha,
           undoCommitSha,
-          primaryUpdated,
-          primaryNeedsUpdate,
-          ...(primaryLockedPath ? { primaryLockedPath } : {}),
+          ...primary,
         };
       }
 
@@ -993,8 +687,6 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
   return {
     finishLane,
     undoLaneFinish,
-    readFinishRecord: (laneId: string) => readLaneFinishRecord(projectRoot, laneId),
-    isFinishUndone: (laneId: string) => isLaneFinishUndone(projectRoot, laneId),
   };
 }
 

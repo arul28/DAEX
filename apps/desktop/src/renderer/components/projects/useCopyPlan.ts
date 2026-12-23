@@ -102,22 +102,39 @@ export function useDestination({ enabled, accountProjectId, machineKey, targetId
   };
 }
 
+/** One run of a copy. `cancelled` ends it at its next step, also while the machine has not named its job yet. */
+export type CopyRun = { cancelled: boolean; jobId: string | null };
+
+function stopIfCancelled(run: CopyRun): void {
+  if (run.cancelled) throw new Error("The copy was cancelled.");
+}
+
+/**
+ * Starts the planned copy and follows it to its end. The machine's job id goes
+ * to `run`. A run that was cancelled before the machine answered gives its late
+ * job to `onLateJob`, which stops it on the machine.
+ */
 export async function ensurePlannedCopy(
   planId: string,
   targetId: string | null,
-  chosenMatch?: string | null,
-  /** The machine's own job id, as soon as it is known (a cancel needs it). */
-  onJob?: (jobId: string) => void,
+  chosenMatch: string | null,
+  run: CopyRun,
+  onLateJob: (jobId: string) => void,
 ) {
   const projectsApi = window.ade?.projects;
   if (!projectsApi?.ensureCopy || !projectsApi?.copyStatus) {
     throw new Error("Project copy is not available in this environment.");
   }
+  stopIfCancelled(run);
   let status: CopyStatus = await projectsApi.ensureCopy({ planId, targetId, chosenMatch, requestId: crypto.randomUUID() });
-  onJob?.(status.jobId);
+  if (run.cancelled) onLateJob(status.jobId);
+  else run.jobId = status.jobId;
+  stopIfCancelled(run);
   while (["checking", "copying", "setting_up"].includes(status.stage)) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
+    stopIfCancelled(run);
     status = await projectsApi.copyStatus(status.jobId);
+    stopIfCancelled(run);
   }
   if (!status.result || status.stage !== "ready") throw new Error(status.reason || "Copy cancelled.");
   return status.result;

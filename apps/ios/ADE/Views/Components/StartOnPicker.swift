@@ -386,7 +386,7 @@ extension SyncService {
       job = try decode(status, as: PhoneCopyJob.self)
     }
     guard job.stage == "ready", let path = job.result?.rootPath else {
-      throw PhoneCopyFailure(job.reason ?? "Copy stopped.")
+      throw PhoneCopyFailure(job.reason ?? "Copy stopped.", isRefusal: false)
     }
     return try await openMachineProject(rootPath: path, onMachine: key)
   }
@@ -399,7 +399,12 @@ extension SyncService {
 
 struct PhoneCopyFailure: LocalizedError {
   let errorDescription: String?
-  init(_ message: String) { errorDescription = message }
+  /// True when the copy never started: the person has something to do first.
+  let isRefusal: Bool
+  init(_ message: String, isRefusal: Bool = true) {
+    errorDescription = message
+    self.isRefusal = isRefusal
+  }
 }
 
 struct PhoneCopyPlan: Decodable {
@@ -556,7 +561,10 @@ struct PhoneCopySheet: View {
       let folder = try await sync.ensureProjectCopy(current, key: key, chosenMatch: chosenMatch)
       dismiss()
       onReady(folder, key)
-    } catch { problem = error.localizedDescription }
+    } catch {
+      problem = error.localizedDescription
+      CrashReporting.captureProjectFailure(error, area: "project-copy.start")
+    }
   }
 
   private func preview() async {
@@ -571,7 +579,10 @@ struct PhoneCopySheet: View {
         let next = try await sync.planProjectCopy(project, key: connected, parent: chosenParent)
         if let chosenMatch, !next.offers(chosenMatch) { self.chosenMatch = nil }
         plan = next
-      } catch { problem = error.localizedDescription }
+      } catch {
+        problem = error.localizedDescription
+        CrashReporting.captureProjectFailure(error, area: "project-copy.plan")
+      }
     }
   }
 }

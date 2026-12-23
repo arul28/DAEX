@@ -63,6 +63,14 @@ export function useFollowCloudChat(args: {
     deferredNavRef.current = null;
   }, []);
 
+  /** Ends the count of one automatic open and records how it went. A manual open is not counted. */
+  const settleAutoFollow = useCallback((launchId: string, outcome: "opened" | "connect_failed" | "timed_out") => {
+    const startedAt = autoFollowStartedAtRef.current.get(launchId);
+    if (startedAt == null) return;
+    autoFollowStartedAtRef.current.delete(launchId);
+    captureCloudChatAutoOpened({ outcome, waitMs: Date.now() - startedAt });
+  }, []);
+
   // If the tab was hidden when the chat became ready, open it when visible again.
   useEffect(() => {
     const flushDeferred = () => {
@@ -72,11 +80,7 @@ export function useFollowCloudChat(args: {
       deferredNavRef.current = null;
       if (currentOpenRef.current === pending.launchId) {
         currentOpenRef.current = null;
-        const startedAt = autoFollowStartedAtRef.current.get(pending.launchId);
-        autoFollowStartedAtRef.current.delete(pending.launchId);
-        if (startedAt != null) {
-          captureCloudChatAutoOpened({ outcome: "opened", waitMs: Date.now() - startedAt });
-        }
+        settleAutoFollow(pending.launchId, "opened");
         navigate(pending.path);
         markCloudLaunchFollowed(pending.launchId);
       }
@@ -87,7 +91,7 @@ export function useFollowCloudChat(args: {
       document.removeEventListener("visibilitychange", flushDeferred);
       window.removeEventListener("focus", flushDeferred);
     };
-  }, [navigate]);
+  }, [navigate, settleAutoFollow]);
 
   const machineOf = useCallback((record: CloudLaunchRecord) => {
     const machineKey = cloudIndex.computers
@@ -106,17 +110,14 @@ export function useFollowCloudChat(args: {
     }
     if (!workspace) {
       consumedAutoFollowIds.add(record.launchId);
-      if (!manual) {
-        autoFollowStartedAtRef.current.delete(record.launchId);
-        captureCloudChatAutoOpened({ outcome: "opened", waitMs: 0 });
-      }
+      settleAutoFollow(record.launchId, "opened");
       navigateToAppTarget({ kind: "chat", sessionId: record.sessionId, laneId: record.laneId ?? null });
       markCloudLaunchFollowed(record.launchId);
       return;
     }
     currentOpenRef.current = record.launchId;
     setOpening({ record, manual });
-  }, [workspace]);
+  }, [settleAutoFollow, workspace]);
 
   const openLaunchChat = useCallback((record: CloudLaunchRecord) => {
     beginOpen(record, true);
@@ -157,14 +158,8 @@ export function useFollowCloudChat(args: {
       },
       (error: unknown) => {
         setTimedOutLaunchId(record.launchId);
-        if (!manual) {
-          const startedAt = autoFollowStartedAtRef.current.get(record.launchId);
-          autoFollowStartedAtRef.current.delete(record.launchId);
-          if (startedAt != null) {
-            captureCloudChatAutoOpened({ outcome: "connect_failed", waitMs: Date.now() - startedAt });
-          }
-        }
-        if (manual) {
+        if (!manual) settleAutoFollow(record.launchId, "connect_failed");
+        else {
           showToast({
             tone: "error",
             title: `Couldn't connect to ${openingMachine.name}`,
@@ -176,7 +171,7 @@ export function useFollowCloudChat(args: {
       startedRef.current = null;
       setOpening((current) => (current?.record.launchId === record.launchId ? null : current));
     });
-  }, [opening, openingMachine, workspace]);
+  }, [opening, openingMachine, settleAutoFollow, workspace]);
 
   const connectedChatListed = connectedChat != null
     && slices.some((slice) => slice.sessions.some((session) => session.id === connectedChat.sessionId));
@@ -195,13 +190,7 @@ export function useFollowCloudChat(args: {
         deferredNavRef.current = { launchId: connectedChat.launchId, path: targetPath };
         return;
       }
-      if (!connectedChat.manual) {
-        const startedAt = autoFollowStartedAtRef.current.get(connectedChat.launchId);
-        autoFollowStartedAtRef.current.delete(connectedChat.launchId);
-        if (startedAt != null) {
-          captureCloudChatAutoOpened({ outcome: "opened", waitMs: Date.now() - startedAt });
-        }
-      }
+      if (!connectedChat.manual) settleAutoFollow(connectedChat.launchId, "opened");
       currentOpenRef.current = null;
       navigate(targetPath);
       markCloudLaunchFollowed(connectedChat.launchId);
@@ -212,7 +201,7 @@ export function useFollowCloudChat(args: {
     }
     const timer = window.setTimeout(go, CONNECTED_CHAT_WAIT_MS);
     return () => window.clearTimeout(timer);
-  }, [connectedChat, connectedChatListed, navigate]);
+  }, [connectedChat, connectedChatListed, navigate, settleAutoFollow]);
 
   useEffect(() => {
     if (!opening || openingListed) return;
@@ -226,14 +215,8 @@ export function useFollowCloudChat(args: {
         const wasManual = opening.manual;
         setOpening(null);
         setTimedOutLaunchId(launchId);
-        if (!wasManual) {
-          const startedAt = autoFollowStartedAtRef.current.get(launchId);
-          autoFollowStartedAtRef.current.delete(launchId);
-          if (startedAt != null) {
-            captureCloudChatAutoOpened({ outcome: "timed_out", waitMs: Date.now() - startedAt });
-          }
-        }
-        if (wasManual) {
+        if (!wasManual) settleAutoFollow(launchId, "timed_out");
+        else {
           showToast({
             tone: "error",
             title: "Chat is still connecting",
@@ -245,7 +228,7 @@ export function useFollowCloudChat(args: {
       refreshCloudMachines();
     }, 5_000);
     return () => window.clearInterval(timer);
-  }, [opening, openingListed]);
+  }, [opening, openingListed, settleAutoFollow]);
 
   const followingLaunchId = (opening && !opening.manual ? opening.record.launchId : null)
     ?? (connectedChat && !connectedChat.manual ? connectedChat.launchId : null);

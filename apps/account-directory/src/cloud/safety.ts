@@ -204,7 +204,10 @@ async function identityOf(env: CloudEnv, userId: string, blockIp = false) {
     })
     : [];
   const cards = [...new Set([...(claimed.results ?? []).map((row) => row.card_fingerprint), ...saved])];
-  const emailHash = await blockEmailHash(env, userId).catch(() => null);
+  const emailHash = await blockEmailHash(env, userId).catch(() => {
+    reportCloudFailure("cloud.block_email_hash_failed", { surface: "worker", component: "cloud-safety" });
+    return null;
+  });
   const ip = blockIp ? await env.DB.prepare("select ip_prefix_hash from cloud_unverified_ip_accounts where user_id = ? order by created_at desc limit 1")
     .bind(userId).first<{ ip_prefix_hash: string }>() : null;
   return { githubUserId: github?.github_user_id ?? null, cards, emailHash, ipPrefixHash: ip?.ip_prefix_hash ?? null };

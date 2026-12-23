@@ -745,13 +745,18 @@ export default function HomeComposer({
       && !openTabRoots.some((root) => arePathsEqual(root, destinationBinding.rootPath)));
   const attachmentUnavailable = webMode && !selected ? "Pick a project to add files." : null;
 
-  const resolvePromptDestination = (): HomePromptDestination => {
-    if (personal) return "personal";
-    if (isNewProject) return isCloudTarget ? "new_hosted" : "new_local";
-    if (projectOnGithub) return "existing_github";
-    if (projectOnDaex) return "existing_daex";
-    return "existing_local";
-  };
+  // What each prompt event says about this send: where it goes, its checkout and its model.
+  const promptDestination: HomePromptDestination = personal
+    ? "personal"
+    : isNewProject
+      ? (isCloudTarget ? "new_hosted" : "new_local")
+      : projectOnGithub
+        ? "existing_github"
+        : projectOnDaex
+          ? "existing_daex"
+          : "existing_local";
+  const promptCheckoutMode = laneMode === "primary" ? "primary" : "new_lane";
+  const promptModelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
 
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked) return;
@@ -763,22 +768,17 @@ export default function HomeComposer({
       setSendHint("Getting your projects ready...");
       return;
     }
-    const destination = resolvePromptDestination();
-    const checkoutMode = laneMode === "primary" ? "primary" : "new_lane";
-    const modelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
+    // One send says one thing in every event, whatever changes while it runs.
+    const about = { destination: promptDestination, checkoutMode: promptCheckoutMode, modelFamily: promptModelFamily } as const;
     captureHomePromptFunnel({
       stage: "attempted",
-      destination,
-      checkoutMode,
-      modelFamily,
+      ...about,
     });
     // No destination yet: say what to pick, and keep the draft.
     if (!selected || (!personal && !isNewProject && !pick)) {
       captureHomePromptFunnel({
         stage: "blocked",
-        destination,
-        checkoutMode,
-        modelFamily,
+        ...about,
         reason: "no_destination",
       });
       if (!selected) {
@@ -824,9 +824,7 @@ export default function HomeComposer({
         captureHomePromptSent(personal ? "personal" : isCloudTarget ? "cloud" : pick ? pick.kind : "local");
         captureHomePromptFunnel({
           stage: "sent",
-          destination,
-          checkoutMode,
-          modelFamily,
+          ...about,
         });
         // Only a model that can run becomes a recent: an unauthenticated
         // default must never follow the account to the next device.
@@ -839,9 +837,7 @@ export default function HomeComposer({
         settled = true;
         captureHomePromptFunnel({
           stage: "blocked",
-          destination,
-          checkoutMode,
-          modelFamily,
+          ...about,
           reason: "other",
         });
       };
@@ -876,9 +872,7 @@ export default function HomeComposer({
       if (!ok) {
         captureHomePromptFunnel({
           stage: "blocked",
-          destination,
-          checkoutMode,
-          modelFamily,
+          ...about,
           reason: isNewProject ? "project_create_failed" : "other",
         });
       }
@@ -1086,17 +1080,6 @@ export default function HomeComposer({
     : effectiveCloudNotice?.tone === "blocked"
       ? "account_notice"
       : null;
-  const promptDestination: HomePromptDestination = personal
-    ? "personal"
-    : isNewProject
-      ? (isCloudTarget ? "new_hosted" : "new_local")
-      : projectOnGithub
-        ? "existing_github"
-        : projectOnDaex
-          ? "existing_daex"
-          : "existing_local";
-  const promptCheckoutMode = laneMode === "primary" ? "primary" : "new_lane";
-  const promptModelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
   const blockedReportedRef = useRef<string | null>(null);
   useEffect(() => {
     const hasDraft = draft.trim().length > 0 || attachments.length > 0;

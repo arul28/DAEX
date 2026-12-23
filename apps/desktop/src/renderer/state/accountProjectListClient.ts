@@ -32,6 +32,8 @@ import { isWebClientMode } from "../lib/webClientMode";
 import { publishAccountProjectList, type AccountProjectListState } from "./useRepositoryCopies";
 
 export const ACCOUNT_PROJECT_LIST_CACHE_KEY = "ade.accountProjects.cache.v2";
+/** Written by older builds and read by none now: deleted at start and with every clear. */
+const RETIRED_CACHE_KEYS = ["ade.accountProjects.cache.v1"];
 const FOCUS_READ_MIN_MS = 15_000;
 /** The web reads the account directory, a server call: at most once a minute on focus. */
 const WEB_FOCUS_READ_MIN_MS = 60_000;
@@ -71,7 +73,16 @@ function readCache(): CachedList | null {
   }
 }
 
+function dropRetiredCaches(): void {
+  try {
+    for (const key of RETIRED_CACHE_KEYS) window.localStorage.removeItem(key);
+  } catch {
+    // Storage unavailable: nothing is kept there.
+  }
+}
+
 function writeCache(next: CachedList | null): void {
+  if (!next) dropRetiredCaches();
   try {
     // ADE Web keeps no copy; it also drops one an older build left.
     if (next && !isWebClientMode()) window.localStorage.setItem(ACCOUNT_PROJECT_LIST_CACHE_KEY, JSON.stringify(next));
@@ -344,6 +355,7 @@ function onChangeNotice(): void {
 function start(): () => void {
   starts += 1;
   if (starts === 1) {
+    dropRetiredCaches();
     // ADE Web keeps no copy: drop one an older build left, before any read.
     if (isWebClientMode()) writeCache(null);
     const cached = readCache();

@@ -8981,12 +8981,12 @@ const adeBridge = {
   },
   lanes: {
     finish: async (args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null) => {
-      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../main/services/lanes/laneFinishService").LaneFinishResult>(pin, "lane", "finish", { args });
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../shared/types/lanes").LaneFinishResult>(pin, "lane", "finish", { args });
       clearGitReadCaches();
       return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesFinish, args);
     },
     undoFinish: async (args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null) => {
-      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../main/services/lanes/laneFinishService").LaneUndoFinishResult>(pin, "lane", "undoFinish", { args });
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../shared/types/lanes").LaneUndoFinishResult>(pin, "lane", "undoFinish", { args });
       clearGitReadCaches();
       return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesUndoFinish, args);
     },

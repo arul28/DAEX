@@ -1,3 +1,5 @@
+import { reportQuietFailure } from "./quietFailure";
+
 export type VisibleTurnFinishedEvent = {
   sessionId: string;
   turnId: string;
@@ -16,8 +18,9 @@ export function emitVisibleTurnFinished(event: VisibleTurnFinishedEvent): void {
   for (const listener of [...listeners]) {
     try {
       listener(event);
-    } catch {
+    } catch (error) {
       // Never let one subscriber break others.
+      reportQuietFailure("chat_turn", "visible_turn_finished_listener", error);
     }
   }
 }

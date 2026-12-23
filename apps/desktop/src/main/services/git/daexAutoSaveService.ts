@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { DAEX_LOCAL_SAVE_REF_PREFIX, DAEX_SAVE_REF_PREFIX } from "../../../shared/codeHost";
-import { containsSecretToken } from "../../../shared/secretTokenShapes";
+import { isCodedError } from "../../../shared/codedError";
+import { MAX_ARTIFACT_FILE_BYTES, checkGitHistory, containsSecretContent, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "./gitHistorySafety";
+import { isNonFastForward, isOnBranch } from "./branchSafety";
 import { runGit } from "./git";
 import { privateSaveDestination, runGitWithGithubAuthFallback, withRepositoryBarrier } from "./gitTransportAuth";
 import type { Logger } from "../logging/logger";
@@ -27,41 +29,7 @@ import type { ProductAnalyticsSurface } from "../../../shared/types/productAnaly
  * - Pushes lane branches fast-forward only (NEVER `--force` on a branch).
  */
 
-export const MAX_ARTIFACT_FILE_BYTES = 31 * 1024 * 1024;
 export const DAEX_AUTO_SAVE_INTERVAL_MS = 10 * 60_000;
-
-export const SECRET_FILE_NAME_PATTERN =
-  /^(?:.*\/)?(?:\.env(?:\.[^/]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|p8|jks|keystore)|credentials\.json|service[-_]account[^/]*\.json|\.npmrc|\.pypirc|\.netrc|\.envrc|\.git-credentials|\.aws\/credentials|[^/]*\.tfvars(?:\.json)?|\.kube\/config|(?:[^/]*\.)?kubeconfig(?:\.ya?ml)?)$/i;
-
-const SAFE_ENV_EXAMPLE_PATTERN = /(?:^|\/)\.env\.(?:example|sample|template)$/i;
-
-export function isIgnoredAutoSavePath(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  return normalized === ".ade"
-    || normalized.startsWith(".ade/")
-    || normalized === ".daex"
-    || normalized.startsWith(".daex/");
-}
-
-export function isSecretFileName(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, "/");
-  if (SAFE_ENV_EXAMPLE_PATTERN.test(normalized)) return false;
-  return SECRET_FILE_NAME_PATTERN.test(normalized);
-}
-
-/** A private key's header with key data after it, for a file with no footer. The header alone is common in source code. */
-const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----\s+[A-Za-z0-9+/=:,\s-]{40}/;
-
-/**
- * Whether a file's text holds a secret. PowerShell writes UTF-16, where a NUL
- * between the letters hides a key from every pattern, so the text is checked
- * without its NUL bytes too. Not only without them: in a binary file a NUL can
- * be what separates a key from the bytes before it.
- */
-export function containsSecretContent(text: string): boolean {
-  const matches = (value: string) => containsSecretToken(value) || PRIVATE_KEY_BLOCK_PATTERN.test(value);
-  return matches(text) || (text.includes("\0") && matches(text.replaceAll("\0", "")));
-}
 
 export type DaexAutoSaveResult =
   | { status: "failed"; reason: "local_ref_failed"; error: string }
@@ -87,6 +55,7 @@ export type DaexAutoSaveResult =
     }
   | {
       status: "saved_local";
+      reason?: "secret_in_history" | "sync_failed";
       treeSha: string;
       headSha: string | null;
       commitSha: string;
@@ -108,7 +77,7 @@ type StatusEntry = {
   path: string;
 };
 
-function parsePorcelainZ(stdout: string): StatusEntry[] {
+export function parsePorcelainZ(stdout: string): StatusEntry[] {
   const entries: StatusEntry[] = [];
   const parts = stdout.split("\0");
   for (let i = 0; i < parts.length; i += 1) {
@@ -128,8 +97,6 @@ function parsePorcelainZ(stdout: string): StatusEntry[] {
 
 /** Lists of every path or object in a large repository. */
 const MAX_LIST_BYTES = 128 * 1024 * 1024;
-/** How much file content one `git cat-file --batch` holds in memory. */
-const MAX_BATCH_CONTENT_BYTES = 64 * 1024 * 1024;
 
 /** Null when Git could not answer: that is not the same as a file over the limit. */
 async function headRangeHasOversizedBlob(
@@ -161,57 +128,6 @@ async function headRangeHasOversizedBlob(
   return false;
 }
 
-/**
- * The content of each Git object in `oids`, read with one `git cat-file --batch`
- * for each `maxBatchBytes`. Each object is visited alone, so two files that
- * each hold half of a pattern never read as one secret.
- */
-export async function forEachGitObject(
-  cwd: string,
-  oids: readonly string[],
-  visit: (oid: string, content: Buffer | "too_large") => void,
-  { maxObjectBytes = MAX_ARTIFACT_FILE_BYTES, maxBatchBytes = MAX_BATCH_CONTENT_BYTES } = {},
-): Promise<void> {
-  if (!oids.length) return;
-  const failed = () => new Error("Cannot inspect the files for secrets.");
-  const sizes = await runGit(["cat-file", "--batch-check=%(objectname) %(objectsize)"], {
-    cwd, timeoutMs: 60_000, stdin: oids.join("\n") + "\n", maxOutputBytes: MAX_LIST_BYTES,
-  });
-  if (sizes.exitCode !== 0 || sizes.stdoutTruncated) throw failed();
-  const batches: Array<{ oids: string[]; bytes: number }> = [];
-  for (const line of sizes.stdout.split("\n").filter(Boolean)) {
-    const [oid, sizeText] = line.split(" ");
-    const size = Number(sizeText);
-    if (!oid || !Number.isFinite(size)) throw failed();
-    if (size >= maxObjectBytes) {
-      visit(oid, "too_large");
-      continue;
-    }
-    // The header line and the newline after each blob count too.
-    const bytes = size + 128;
-    const last = batches.at(-1);
-    if (last && last.bytes + bytes <= maxBatchBytes) {
-      last.oids.push(oid);
-      last.bytes += bytes;
-    } else batches.push({ oids: [oid], bytes });
-  }
-  for (const batch of batches) {
-    const result = await runGit(["cat-file", "--batch"], {
-      cwd, timeoutMs: 120_000, stdin: batch.oids.join("\n") + "\n", rawStdout: true, maxOutputBytes: batch.bytes,
-    });
-    const output = result.stdoutBuffer;
-    if (result.exitCode !== 0 || result.stdoutTruncated || !output) throw failed();
-    let at = 0;
-    for (const oid of batch.oids) {
-      const lineEnd = output.indexOf(10, at);
-      const size = Number(output.toString("latin1", at, lineEnd).split(" ")[2]);
-      if (lineEnd < 0 || !Number.isFinite(size) || lineEnd + 1 + size > output.length) throw failed();
-      visit(oid, output.subarray(lineEnd + 1, lineEnd + 1 + size));
-      at = lineEnd + size + 2;
-    }
-  }
-}
-
 function skippedCountBucket(count: number): "0" | "1" | "2_5" | "6_plus" {
   if (count <= 0) return "0";
   if (count === 1) return "1";
@@ -239,6 +155,7 @@ export function createDaexAutoSaveService(deps: {
   analytics?: FeatureAnalytics | null;
   analyticsSurface?: ProductAnalyticsSurface;
   onSkippedFilesNote?: (args: {
+    kind: "local" | "files" | "branch";
     laneId: string;
     skippedLargeFiles: string[];
     skippedSecretFiles: string[];
@@ -256,8 +173,7 @@ export function createDaexAutoSaveService(deps: {
     if (skippedLargeFiles.length > 0) {
       const first = skippedLargeFiles[0]!;
       const extra = skippedLargeFiles.length > 1 ? ` (+${skippedLargeFiles.length - 1} more)` : "";
-      const hhmm = new Date().toTimeString().slice(0, 5);
-      parts.push(`Not saved since ${hhmm}: ${first}${extra} is over 32 MB.`);
+      parts.push(`Not saved: ${first}${extra} exceeds the autosave size limit.`);
     }
     if (skippedSecretFiles.length > 0) {
       const first = skippedSecretFiles[0]!;
@@ -284,13 +200,14 @@ export function createDaexAutoSaveService(deps: {
       return { status: "skipped", reason: "not_daex" };
     }
 
-    const stateKey = `${args.laneId}:${args.machineKey}`;
+    const stateKey = JSON.stringify([args.laneId, args.machineKey, originUrl]);
     const lastSaved = lastSavedByKey.get(stateKey) ?? null;
 
     const headRes = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], {
       cwd: args.worktreePath,
       timeoutMs: 5_000,
-    }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+    });
+    if (headRes.exitCode !== 0 && headRes.exitCode !== 1) throw new Error("Cannot read the current checkout for autosave.");
     const headSha = headRes.exitCode === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(headRes.stdout.trim())
       ? headRes.stdout.trim()
       : null;
@@ -477,7 +394,7 @@ export function createDaexAutoSaveService(deps: {
           laneId: args.laneId,
           skippedLargeFiles,
           skippedSecretFiles,
-          note: skipNote,
+          kind: "files", note: skipNote,
         });
       }
 
@@ -501,7 +418,7 @@ export function createDaexAutoSaveService(deps: {
       // must stay reachable from the save. A HEAD the host refuses stays out.
       let headParent = headOversized ? null : headSha;
       if (headParent && previousSha) {
-        const included = await runGit(["merge-base", "--is-ancestor", headParent, previousSha], {
+        const included = await runGit(["--no-replace-objects", "merge-base", "--is-ancestor", headParent, previousSha], {
           cwd: args.worktreePath, timeoutMs: 30_000,
         });
         if (included.exitCode === 0) headParent = null;
@@ -514,20 +431,17 @@ export function createDaexAutoSaveService(deps: {
         "-m",
         "daex:auto-save",
       ];
-      const commitRes = await runGit(commitArgs, {
-        cwd: args.worktreePath,
-        timeoutMs: 20_000,
-        env: {
-          GIT_AUTHOR_NAME: "DAEX",
-          GIT_AUTHOR_EMAIL: "noreply@ade-app.dev",
-          GIT_COMMITTER_NAME: "DAEX",
-          GIT_COMMITTER_EMAIL: "noreply@ade-app.dev",
-        },
-      });
+      const identity = {
+        GIT_AUTHOR_NAME: "DAEX",
+        GIT_AUTHOR_EMAIL: "noreply@ade-app.dev",
+        GIT_COMMITTER_NAME: "DAEX",
+        GIT_COMMITTER_EMAIL: "noreply@ade-app.dev",
+      };
+      const commitRes = await runGit(commitArgs, { cwd: args.worktreePath, timeoutMs: 20_000, env: identity });
       if (commitRes.exitCode !== 0 || !commitRes.stdout.trim()) {
         throw new Error(`commit-tree failed: ${commitRes.stderr.trim()}`);
       }
-      const snapshotCommitSha = commitRes.stdout.trim();
+      let snapshotCommitSha = commitRes.stdout.trim();
 
       const machineKey = args.machineKey.trim().replace(/^\.+|\.+$/g, "").replace(/(?:\.lock)+$/i, "")
         .replace(/\.{2,}/g, ".").replace(/[^A-Za-z0-9_-]/g, "-") || "machine";
@@ -540,15 +454,55 @@ export function createDaexAutoSaveService(deps: {
       }
       lastSavedByKey.delete(stateKey);
       const pushArgs = ["-c", "http.followRedirects=false", "push", "--no-verify", "--no-follow-tags", "--recurse-submodules=no"];
-      const pushRes = originUrl !== await privateSaveDestination(args.worktreePath)
-        ? { exitCode: 1, stdout: "", stderr: "Private sync destination changed during autosave." }
-        : await runGitWithGithubAuthFallback(
-          [...pushArgs, "--force", originUrl, snapshotCommitSha + ":" + saveRef],
-          { cwd: args.worktreePath, timeoutMs: 120_000 },
+      const localOnly = (secret: boolean): DaexAutoSaveResult => {
+        const reason = secret ? "secret_in_history" : "sync_failed";
+        const error = secret
+          ? "Saved locally only. Git history may contain a secret. Review it before syncing."
+          : "Saved locally only. DAEX could not sync the recovery copy. Check your connection and sign-in.";
+        deps.logger?.warn("daex_auto_save.saved_local", { laneId: args.laneId, reason });
+        deps.onSkippedFilesNote?.({ laneId: args.laneId, skippedLargeFiles, skippedSecretFiles, kind: "local", note: error });
+        return { status: "saved_local", reason, treeSha, headSha, commitSha: snapshotCommitSha,
+          localRef, error, skippedLargeFiles, skippedSecretFiles };
+      };
+      const cwd = args.worktreePath;
+      const remote = (command: string[]) => runGitWithGithubAuthFallback(
+        ["-c", "http.followRedirects=false", ...command], { cwd, timeoutMs: 60_000 });
+      let pushRes;
+      try {
+        if (originUrl !== await privateSaveDestination(cwd)) return localOnly(false);
+        const listing = await remote(["ls-remote", "--refs", originUrl, saveRef]);
+        if (listing.exitCode || listing.stdoutTruncated) return localOnly(false);
+        const tip = listing.stdout.trim().split("\t")[0] ?? "";
+        if (listing.stdout.trim() && (!/^[a-f0-9]{40}$/.test(tip) || listing.stdout.trim() !== tip + "\t" + saveRef)) {
+          return localOnly(false);
+        }
+        if (tip) {
+          const fetched = await remote(["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", originUrl, saveRef]);
+          if (fetched.exitCode) return localOnly(false);
+          const included = await runGit(["--no-replace-objects", "merge-base", "--is-ancestor", tip, snapshotCommitSha], { cwd });
+          if (included.exitCode === 1) {
+            // Preserve both histories even after loss of the local recovery ref.
+            const joined = await runGit(["commit-tree", treeSha, "-p", snapshotCommitSha, "-p", tip, "-m", "daex:auto-save"], {
+              cwd, env: identity,
+            });
+            if (joined.exitCode || !joined.stdout.trim()) return localOnly(false);
+            const recorded = await runGit(["update-ref", localRef, joined.stdout.trim(), snapshotCommitSha], { cwd });
+            if (recorded.exitCode) return localOnly(false);
+            snapshotCommitSha = joined.stdout.trim();
+          } else if (included.exitCode !== 0) return localOnly(false);
+        }
+        // Include unsent snapshots, even those whose files have since been deleted.
+        await checkGitHistory(cwd, "autosave", [snapshotCommitSha, ...(headSha ? [headSha] : []), ...(tip ? ["^" + tip] : [])]);
+        if (originUrl !== await privateSaveDestination(cwd)) return localOnly(false);
+        pushRes = await runGitWithGithubAuthFallback(
+          [...pushArgs, "--force-with-lease=" + saveRef + ":" + tip, originUrl, snapshotCommitSha + ":" + saveRef],
+          { cwd, timeoutMs: 120_000 },
         );
+      } catch (error) {
+        return localOnly(isCodedError(error, "secret_detected_public_publish"));
+      }
 
       if (pushRes.exitCode !== 0) {
-        const error = pushRes.stderr.trim() || `exit ${pushRes.exitCode}`;
         const capReason = classifyAutoSaveCapReason(`${pushRes.stderr}\n${pushRes.stdout}`);
         if (capReason) {
           deps.analytics?.captureInternal({
@@ -565,21 +519,7 @@ export function createDaexAutoSaveService(deps: {
             },
           });
         }
-        deps.logger?.warn("daex_auto_save.push_failed_saved_local", {
-          laneId: args.laneId,
-          reason: args.reason ?? "turn_end",
-          error: error.slice(0, 200),
-        });
-        return {
-          status: "saved_local",
-          treeSha,
-          headSha,
-          commitSha: snapshotCommitSha,
-          localRef,
-          error,
-          skippedLargeFiles,
-          skippedSecretFiles,
-        };
+        return localOnly(false);
       }
 
       lastSavedByKey.set(stateKey, { treeSha, headSha, headOversized, commitSha: snapshotCommitSha });
@@ -589,16 +529,23 @@ export function createDaexAutoSaveService(deps: {
       let branchDiverged = false;
       const cleanBranch = args.branchName?.trim().replace(/^refs\/heads\//, "") ?? "";
       const cleanDefault = (args.defaultBranch?.trim() || "main").replace(/^refs\/heads\//, "");
-      if (headSha && cleanBranch && cleanBranch !== cleanDefault && !headOversized && originUrl === await privateSaveDestination(args.worktreePath)) {
+      if (headSha && cleanBranch && cleanBranch !== cleanDefault && !headOversized
+        && originUrl === await privateSaveDestination(cwd) && await isOnBranch(cwd, cleanBranch)) {
         const branchPush = await runGitWithGithubAuthFallback(
           [...pushArgs, originUrl, `${headSha}:refs/heads/${cleanBranch}`],
           { cwd: args.worktreePath, timeoutMs: 60_000 },
         ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
         if (branchPush.exitCode === 0) {
           branchPushed = true;
-        } else if (/non-fast-forward|fetch first|rejected/i.test(`${branchPush.stderr}\n${branchPush.stdout}`)) {
+        } else if (isNonFastForward(`${branchPush.stderr}\n${branchPush.stdout}`)) {
           branchDiverged = true;
+        } else {
+          deps.logger?.warn("daex_auto_save.branch_push_failed", { laneId: args.laneId });
         }
+      } else if (headSha && cleanBranch && cleanBranch !== cleanDefault && !headOversized) {
+        deps.logger?.warn("daex_auto_save.checkout_changed", { laneId: args.laneId });
+        deps.onSkippedFilesNote?.({ laneId: args.laneId, skippedLargeFiles, skippedSecretFiles,
+          kind: "branch", note: "Recovery copy saved. The lane checkout changed, so its branch was not pushed." });
       }
 
       deps.logger?.debug?.("daex_auto_save.completed", {
@@ -625,7 +572,7 @@ export function createDaexAutoSaveService(deps: {
       try {
         fs.rmSync(tempIndex, { force: true });
       } catch {
-        // best-effort temp index cleanup
+        deps.logger?.warn("daex_auto_save.index_cleanup_failed", { laneId: args.laneId });
       }
     }
   };
@@ -669,7 +616,7 @@ export function createDaexAutoSaveService(deps: {
   ): void => {
     if (periodicTimers.has(laneKey)) return;
     const timer = setInterval(() => {
-      void Promise.resolve(runTick()).catch(() => undefined);
+      void Promise.resolve().then(runTick).catch(() => deps.logger?.warn("daex_auto_save.tick_failed", {}));
     }, intervalMs);
     timer.unref?.();
     periodicTimers.set(laneKey, timer);
@@ -687,15 +634,11 @@ export function createDaexAutoSaveService(deps: {
     periodicTimers.clear();
   };
 
-  const lastSavedCommitFor = (laneId: string, machineKey: string): string | null =>
-    lastSavedByKey.get(`${laneId}:${machineKey}`)?.commitSha ?? null;
-
   return {
     saveLaneSnapshot,
     startPeriodicAutoSave,
     stopPeriodicAutoSave,
     stopAllPeriodicAutoSaves,
-    lastSavedCommitFor,
   };
 }
 

@@ -1,7 +1,7 @@
 import { discardBody } from "../sinkUtils";
 import { notifyProjectChanges } from "../accountProjects/changes";
 import { tip, upstreamUrl } from "./gitProxy";
-import { changeHostedDeletion, createHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
+import { changeHostedDeletion, createHostedProject, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
@@ -11,7 +11,7 @@ import { readCloudSettings } from "../cloud/settings";
 import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
-import { GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
+import { CREATION_GRACE_MS, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
 import { publishDirect } from "./publishDirect";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
@@ -23,7 +23,7 @@ const notFound = () => fail("not_found", "Project not found.", 404);
 
 async function changeCursor(env: CloudEnv & { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, ctx?: ExecutionContext) {
   const cursor = await readAccountProjectsCursor(env.DB, userId);
-  const notify = notifyProjectChanges(env, userId, cursor).catch(() => null);
+  const notify = notifyProjectChanges(env, userId, cursor);
   if (ctx) ctx.waitUntil(notify);
   else await notify;
   return cursor;
@@ -42,13 +42,13 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     return fail("bad_request", "Choose a valid project and branch name.", 400);
   }
   if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
-  // The unique key is written in the same batch as the project. Replays do
-  // not consume quota, and a concurrent loser removes only its own random slug.
+  // Concurrent retries must not create a second provider repository.
   const replay = async () => {
     if (!requestId) return null;
     const row = await env.DB.prepare("select project_id, slug, state from daex_hosted_repos where user_id = ? and create_request_id = ?")
       .bind(userId, requestId).first<{ project_id: string; slug: string; state: string }>();
     if (!row) return null;
+    if (row.state === "creating") return fail("creation_in_progress", "Project creation is still in progress. Retry shortly.", 409);
     const project = await readProject(env.DB, userId, row.project_id);
     if (row.state !== "active" || !project || project.removedAt != null || project.host !== "daex") return notFound();
     return json({ project, remoteUrl: remoteUrl(env, row.slug), cursor: await readAccountProjectsCursor(env.DB, userId) });
@@ -74,10 +74,14 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     );
     return fail("hosted_storage_quota_exceeded", "Publish a project to GitHub to make room.", 409);
   }
-  const reserved = await env.DB.prepare(`insert into daex_hosted_usage_days(day,user_id,repos_created,updated_at) values(?,?,1,?)
-    on conflict(day,user_id) do update set repos_created = repos_created + 1, updated_at = excluded.updated_at where repos_created < 20`)
-    .bind(utcDay(now), userId, now).run();
-  if (!reserved.meta.changes) {
+  const slug = Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => (x & 31).toString(32)).join("");
+  const day = utcDay(now);
+  const id = await reserveHostedProject(env.DB, userId, slug, env.ARTIFACTS_NAMESPACE, now, day, requestId ?? null);
+  if (!id) {
+    const winner = await replay();
+    if (winner) return winner;
+    if (await env.DB.prepare("select 1 from account_erasures where user_id = ? union all select 1 from cloud_blocks where user_id = ?")
+      .bind(userId, userId).first()) return accountBlocked();
     captureArtifactsEvent(
       env,
       waitUntil,
@@ -88,20 +92,32 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     );
     return fail("hosted_daily_limit", "Try creating another project tomorrow.", 429);
   }
-  const slug = Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => (x & 31).toString(32)).join("");
   const repoKey = "repo:" + artifactsGitHost(env) + "/p/" + slug;
-  let created = false, id: string;
+  let created = false;
   try {
     const result = await storage.create(slug, { setDefaultBranch: branch }) as { remote?: string } | undefined;
     created = true;
     if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now, result?.remote);
-    id = await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
-      defaultBranch: branch, canonicalRepoKey: null, repoId: null }, env.ARTIFACTS_NAMESPACE, now, requestId ?? null);
+    await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
+      defaultBranch: branch, canonicalRepoKey: null, repoId: null }, id, now);
   } catch (error) {
-    // A lost D1 acknowledgement may hide a committed row. Never remove a bound repo.
-    if (!await env.DB.prepare("select 1 from daex_hosted_repos where slug = ?").bind(slug).first()) {
-      if (created) await deleteRepository(env, slug);
-      await env.DB.prepare("update daex_hosted_usage_days set repos_created = repos_created - 1 where day = ? and user_id = ?").bind(utcDay(now), userId).run();
+    // A lost activation acknowledgement must never delete a committed repo.
+    // A lost provider acknowledgement can precede creation, so allow it to settle.
+    const [abandoned] = await env.DB.batch([
+      env.DB.prepare(`update daex_hosted_repos set state = 'pending_delete', create_request_id = null,
+        delete_after_at = ?, updated_at = ? where project_id = ? and state = 'creating'`)
+        .bind(created ? now : now + CREATION_GRACE_MS, now, id),
+      env.DB.prepare(`update daex_hosted_usage_days set repos_created = repos_created - 1
+        where day = ? and user_id = ? and changes() = 1`).bind(day, userId),
+    ]);
+    if (abandoned.meta.changes && created) {
+      try {
+        await deleteRepository(env, slug);
+        await env.DB.prepare(`update daex_hosted_repos set state = 'deleted', deleted_at = ?, updated_at = ?
+          where project_id = ? and state = 'pending_delete'`).bind(now, now, id).run();
+      } catch {
+        reportCloudFailure("artifacts.creation_cleanup_failed", { surface: "worker", component: "hosted-projects" }, "artifacts");
+      }
     }
     const winner = await replay();
     if (winner) return winner;

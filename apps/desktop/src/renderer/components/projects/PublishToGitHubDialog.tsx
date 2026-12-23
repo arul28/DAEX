@@ -36,8 +36,11 @@ import type {
   PublishTrigger,
 } from "../../../shared/types/productAnalytics";
 import { githubStatusHasWriteCredential } from "../../lib/githubIntegrationStatus";
+import { validateGithubOwner, validateGithubRepoName } from "../../lib/projectActions";
+import { reportQuietFailure } from "../../lib/quietFailure";
+import { PUBLISH_NOT_FINISHED_CODE, PUBLISH_UNCONFIRMED_CODE } from "../../lib/publishOutcome";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { GithubConnectBox, GithubRepoFields } from "./GithubRepoFields";
+import { GithubConnectBox, GithubRepoFields, ProjectGithubAvatar } from "./GithubRepoFields";
 import { GITHUB_REPO_APPROVAL_CODE, GithubRepoApprovalBanner, githubRepoApprovalOf, type GithubRepoApproval } from "./GithubRepoApprovalBanner";
 import {
   capturePublishToGithub,
@@ -54,8 +57,6 @@ export type PublishToGitHubDialogProps = {
   defaultRepoName: string;
   /** Runs once the repository exists (before the person closes the done screen). */
   onPublished: (result: PublishProjectResult, pin: OpenProjectBinding) => void;
-  /** The computers that clone the project once it is published: the description names them. */
-  copyToNames?: readonly string[];
   /** Current project storage backing before publish (`daex` vs `local`). */
   storageKind?: PublishStorageKind;
   /** A DAEX-hosted project the account publishes from the web, by its account id. No computer has to be on. */
@@ -71,33 +72,6 @@ type TokenError = { message: string; kind: NoticeKind };
 
 /** As wide as Add a project, so the same fields read the same. */
 const DIALOG_WIDTH = 540;
-
-type NameValidation = { ok: true } | { ok: false; reason: string };
-type OwnerValidation = { ok: true } | { ok: false; reason: string };
-
-const OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
-
-function validateRepoName(rawName: string): NameValidation {
-  const name = rawName.trim();
-  if (name.length === 0) return { ok: false, reason: "Enter a repository name" };
-  if (name.length > 100) return { ok: false, reason: "Name must be 100 characters or fewer" };
-  if (name.startsWith(".")) return { ok: false, reason: "Name cannot start with a dot" };
-  if (name.includes("..")) return { ok: false, reason: "Name cannot contain '..'" };
-  if (!/^[A-Za-z0-9._-]+$/.test(name)) {
-    return { ok: false, reason: "Use letters, numbers, '-', '_' or '.'" };
-  }
-  return { ok: true };
-}
-
-function validateOwner(rawOwner: string): OwnerValidation {
-  const owner = rawOwner.trim();
-  if (owner.length === 0) return { ok: true };
-  if (owner.length > 39) return { ok: false, reason: "Owner must be 39 characters or fewer" };
-  if (!OWNER_PATTERN.test(owner)) {
-    return { ok: false, reason: "Use a GitHub user or organization name" };
-  }
-  return { ok: true };
-}
 
 /** GitHub's own "New repository" form, filled in. */
 function newGithubRepoUrl(name: string, owner: string, isPrivate: boolean): string {
@@ -133,6 +107,8 @@ const PUBLISH_STATE_CODES = new Set<string>([
   DESTINATION_NOT_EMPTY,
   PUBLIC_NEEDS_DESKTOP,
   GITHUB_OWNER_NOT_FOUND_CODE,
+  PUBLISH_UNCONFIRMED_CODE,
+  PUBLISH_NOT_FINISHED_CODE,
 ]);
 
 /**
@@ -144,29 +120,6 @@ function publishLogin(status: GitHubStatus): string | null {
   const appLogin = status.accountApp?.connected ? status.accountApp.githubLogin : null;
   if (!status.connected) return appLogin;
   return status.writeUserLogin || status.userLogin || appLogin;
-}
-
-/** GitHub's avatar for a login, or the GitHub mark while the owner is blank or not a login yet. */
-function OwnerAvatar({ login, size = 20 }: { login: string; size?: number }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [login]);
-  if (!login || failed || !OWNER_PATTERN.test(login)) {
-    return (
-      <span className="ade-gh-publish-avatar" data-fallback="true" style={{ width: size, height: size }}>
-        <BrandMark brand="github" size={Math.round(size * 0.7)} />
-      </span>
-    );
-  }
-  return (
-    <img
-      className="ade-gh-publish-avatar"
-      src={`https://avatars.githubusercontent.com/${encodeURIComponent(login)}?size=${size * 2}`}
-      alt=""
-      width={size}
-      height={size}
-      onError={() => setFailed(true)}
-    />
-  );
 }
 
 export function PublishToGitHubDialog({
@@ -265,7 +218,7 @@ export function PublishToGitHubDialog({
     if (!pinRef.current || accountPublishes) return undefined;
     void window.ade.github.getStatus({ forceRefresh: false }, pinRef.current).then((status) => {
       if (!cancelled) applyStatus(status);
-    }).catch(() => {});
+    }).catch((error: unknown) => reportQuietFailure("project_flow", "publish_github_status", error));
     return () => {
       cancelled = true;
       if (copyResetTimerRef.current != null) {
@@ -293,7 +246,7 @@ export function PublishToGitHubDialog({
     const read = (forceRefresh: boolean) => {
       void window.ade.github.getStatus({ forceRefresh }, pinRef.current).then((status) => {
         if (!cancelled) applyStatus(status);
-      }).catch(() => {});
+      }).catch((error: unknown) => reportQuietFailure("project_flow", "publish_github_status_after_connect", error));
     };
     if (githubApp.connected) read(true);
     // The change already refreshed the computer's answer; a forced read here would announce another one.
@@ -304,16 +257,17 @@ export function PublishToGitHubDialog({
     };
   }, [accountPublishes, applyStatus, githubApp.connected, waitsForConnect]);
 
-  const ownerValidation = useMemo(() => validateOwner(owner), [owner]);
-  const validation = useMemo(() => validateRepoName(name), [name]);
+  // A blank owner is allowed: the publish then goes to the connected account.
+  const ownerError = useMemo(() => (owner.trim() ? validateGithubOwner(owner) : null), [owner]);
+  const nameError = useMemo(() => validateGithubRepoName(name), [name]);
   const trimmedOwner = owner.trim();
   const trimmedName = name.trim();
   const publicNeedsDesktop = accountPublishes && !isPrivate;
-  const canSubmit = ownerValidation.ok && validation.ok && !pending && pin != null && !publicNeedsDesktop;
+  const canSubmit = !ownerError && !nameError && !pending && pin != null && !publicNeedsDesktop;
 
   const handleSubmit = useCallback(async (existingEmptyRepo = false) => {
     const pin = pinRef.current;
-    if (!ownerValidation.ok || !validation.ok || pending || !pin || publicNeedsDesktop) return;
+    if (ownerError || nameError || pending || !pin || publicNeedsDesktop) return;
     // The way round a missing permission stays on screen until one attempt works.
     const openApproval = error?.approval;
     setPending(true);
@@ -330,7 +284,7 @@ export function PublishToGitHubDialog({
         ...(existingEmptyRepo ? { existingEmptyRepo } : {}),
         ...(trimmedOwner ? { owner: trimmedOwner } : {}),
         name: trimmedName,
-        description: description.trim() || undefined,
+        ...(description.trim() ? { description: description.trim() } : {}),
         isPrivate,
       }, pin);
       setPublishedPrivate(isPrivate);
@@ -375,7 +329,10 @@ export function PublishToGitHubDialog({
         // not a replacement token.
         const status = await window.ade.github
           .getStatus({ forceRefresh: true }, pin)
-          .catch(() => null);
+          .catch((statusError: unknown) => {
+            reportQuietFailure("project_flow", "publish_github_status_after_refusal", statusError);
+            return null;
+          });
         if (status) applyStatus(status);
         // Connected, and still refused: only the CLI or a token can create it.
         if (!status || status.connected || status.credentialStoreUnreadable) setConnectMode(true);
@@ -399,7 +356,7 @@ export function PublishToGitHubDialog({
     } finally {
       setPending(false);
     }
-  }, [accountPublishes, applyStatus, credentialSource, description, error?.approval, isPrivate, onPublished, ownerValidation.ok, pending, publicNeedsDesktop, storageKind, trigger, trimmedName, trimmedOwner, validation.ok]);
+  }, [accountPublishes, applyStatus, credentialSource, description, error?.approval, isPrivate, nameError, onPublished, ownerError, pending, publicNeedsDesktop, storageKind, trigger, trimmedName, trimmedOwner]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -421,7 +378,8 @@ export function PublishToGitHubDialog({
       setConnectMode(false);
       // The token just worked, so the form shows while the status is read.
       setConnection("connected");
-      void window.ade.github.getStatus({ forceRefresh: true }, pin).then(applyStatus).catch(() => {});
+      void window.ade.github.getStatus({ forceRefresh: true }, pin).then(applyStatus)
+        .catch((error: unknown) => reportQuietFailure("project_flow", "publish_github_status_after_token", error));
     } catch (err) {
       setTokenError({ message: extractError(err), kind: "failure" });
     } finally {
@@ -553,7 +511,7 @@ export function PublishToGitHubDialog({
         <div className="ade-gh-publish-body">
           <div className="ade-gh-publish-repo">
             <div className="ade-gh-publish-repo-top">
-              <OwnerAvatar login={success.owner} size={32} />
+              <ProjectGithubAvatar login={success.owner} size={32} />
               <div className="ade-gh-publish-repo-text">
                 <span className="ade-gh-publish-repo-name">{success.fullName || success.htmlUrl}</span>
                 <span className="ade-gh-publish-repo-url">{success.htmlUrl}</span>
@@ -840,7 +798,7 @@ export function PublishToGitHubDialog({
             onClick={() => void handleSubmit()}
           >
             {pending ? <SpinnerGap size={14} weight="bold" className="motion-safe:animate-spin" aria-hidden /> : null}
-            {isPrivate ? "Publish to GitHub" : "Publish publicly"}
+            {error?.code === PUBLISH_UNCONFIRMED_CODE ? "Check again" : isPrivate ? "Publish to GitHub" : "Publish publicly"}
           </button>
         </div>
       }
@@ -857,17 +815,17 @@ export function PublishToGitHubDialog({
             value: owner,
             onChange: setOwner,
             placeholder: "Your account or an organization",
-            error: ownerValidation.ok ? null : ownerValidation.reason,
+            error: ownerError,
             inputRef: ownerRef,
           }}
           name={{
             value: name,
             onChange: setName,
             placeholder: "my-project",
-            error: !validation.ok && name.length > 0 ? validation.reason : null,
+            error: name.length > 0 ? nameError : null,
             inputRef: nameRef,
           }}
-          avatarLogin={ownerValidation.ok ? trimmedOwner : ""}
+          avatarLogin={ownerError ? "" : trimmedOwner}
           shownOwner={trimmedOwner}
           shownName={trimmedName}
           description={description}
@@ -961,6 +919,15 @@ export function PublishToGitHubDialog({
               id: "publish-github-error",
               tone: PUBLISH_STATE_CODES.has(error.code) ? "warning" : "error",
               title: error.message,
+              ...(error.code === "repo_name_taken" && accountPublishes
+                ? {
+                    actions: [{
+                      label: "Use existing empty repo",
+                      variant: "link" as const,
+                      onClick: () => void handleSubmit(true),
+                    }],
+                  }
+                : {}),
               report: PUBLISH_STATE_CODES.has(error.code) ? false : { surface: "publish_to_github", code: error.code },
             }}
           />

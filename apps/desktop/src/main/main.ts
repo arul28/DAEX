@@ -450,13 +450,10 @@ import {
   registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
-import {
-  createDaexGitTokenClient,
-  localAccountProjectId,
-  resolveAccountProjectIdByDaexSlugFromCache,
-  setDefaultDaexGitTokenClient,
-} from "./services/codeHosts/daexGitTokenClient";
-import { noteGuestTurnForGitTokens, setDaexGitTokenAnswer } from "./services/github/githubShellShim";
+import { isDaexHostedRemote } from "../shared/codeHost";
+import { machineGitTokenClient } from "./services/codeHosts/daexGitTokenClient";
+import { localAccountProjectId, resolveAccountProjectIdByDaexSlugFromCache } from "./services/projects/accountProjectMetadata";
+import { noteGuestTurnForGitTokens } from "./services/github/githubShellShim";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
@@ -3423,6 +3420,14 @@ app.whenReady().then(async () => {
   const localRuntimeLogger = createFileLogger(path.join(app.getPath("userData"), "local-runtime.jsonl"));
   const envAliasConflicts = describeDaexEnvAliasConflicts(takeDaexEnvAliasConflicts());
   if (envAliasConflicts) localRuntimeLogger.warn("env.daex_alias_conflict", { detail: envAliasConflicts });
+  const desktopGitTokenClient = (auth: AccountAuthService, logger: Logger) => machineGitTokenClient(auth, {
+    getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
+    resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
+    getAccountAccessToken: (options) => getSignedInAccountAccessToken(auth, options),
+    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    logger,
+  });
+
   /**
    * The signed-in account owner, once there is an auth service to ask.
    *
@@ -6128,34 +6133,17 @@ app.whenReady().then(async () => {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
-    const daexGitTokenClient = createDaexGitTokenClient({
-      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
-      resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, accountAuthService.getStatus().userId, slug),
-      getAccountAccessToken,
-      getAccountDirectoryBaseUrl: () => {
-        try {
-          return getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
-        } catch {
-          return null;
-        }
-      },
-      logger,
-    });
-    setDefaultDaexGitTokenClient(daexGitTokenClient);
+    const daexGitTokenClient = desktopGitTokenClient(accountAuthService, logger);
     const oldOrigin = readGitOriginUrlWithoutGit(projectRoot);
-    if (oldOrigin?.includes(".ade-app.dev/p/")) {
+    if (oldOrigin && isDaexHostedRemote(oldOrigin)) {
       const { migratePublishedOrigin } = await import("./services/projects/publishedOrigin");
-      const list = await ipcBridge?.readAccountProjectList().catch(() => null);
+      const list = await ipcBridge?.readAccountProjectList().catch(() => {
+        logger.warn("project.origin_inventory_failed");
+        return null;
+      });
       await migratePublishedOrigin(projectRoot, oldOrigin, list?.projects ?? [])
         .catch(() => logger.warn("project.origin_migration_failed", { projectRoot }));
     }
-    setDaexGitTokenAnswer(async (slug, { scope }) => {
-      const result = await daexGitTokenClient.getTokenForSlug(slug, scope);
-      return result?.token ?? null;
-    });
-    accountAuthService.onSignedOut?.(() => {
-      daexGitTokenClient.clear();
-    });
     const diskPressureMonitor = createDiskPressureMonitor({
       roots: [projectRoot, machineAdeLayout.adeDir],
       logger,
@@ -8455,8 +8443,7 @@ app.whenReady().then(async () => {
       },
       projectCatalogProvider: {
         listProjects: listMobileSyncProjects,
-        copyCommand: createProjectCopyService(new ProjectRegistry(machineAdeLayout),
-          readAccountOwnerId, projectScaffoldService.cloneRepository).command,
+        copyCommand: createProjectCopyService({ registry: new ProjectRegistry(machineAdeLayout), user: readAccountOwnerId, logger, clone: projectScaffoldService.cloneRepository }).command,
         prepareProjectConnection: prepareMobileSyncProjectConnection,
         completeProjectConnection: completeMobileSyncProjectConnection,
         browseDirectories: async (input: ProjectBrowseInput) => {
@@ -9369,13 +9356,7 @@ app.whenReady().then(async () => {
     const dormantProjectScaffoldService = createProjectScaffoldService({
       logger,
       githubService: dormantGithubService,
-      getDaexGitTokenClient: () => createDaexGitTokenClient({
-        getAccountAccessToken: (options) => getSignedInAccountAccessToken(dormantAccountAuthService, options),
-        getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
-        getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
-        resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, dormantAccountAuthService.getStatus().userId, slug),
-        logger,
-      }),
+      getDaexGitTokenClient: () => desktopGitTokenClient(dormantAccountAuthService, logger),
     });
     const adeCliService = createAdeCliService({
       isPackaged: app.isPackaged,
@@ -10361,8 +10342,7 @@ app.whenReady().then(async () => {
     input: CloneProjectInput,
     scaffoldService: ReturnType<typeof createProjectScaffoldService>,
   ): Promise<SyncMobileProjectSummary> {
-    const result = await createProjectCopyService(new ProjectRegistry(machineAdeLayout),
-      readAccountOwnerId, scaffoldService.cloneRepository).legacy(input);
+    const result = await createProjectCopyService({ registry: new ProjectRegistry(machineAdeLayout), user: readAccountOwnerId, clone: scaffoldService.cloneRepository }).legacy(input);
     return await mobileProjectSummaryForRoot(result.rootPath);
   }
 
