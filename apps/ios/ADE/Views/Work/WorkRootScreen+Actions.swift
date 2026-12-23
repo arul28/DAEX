@@ -130,7 +130,8 @@ extension WorkRootListScreen {
       organization: WorkSessionOrganization(rawValue: sessionOrganizationRaw) ?? .byLane,
       pinnedLaneIds: workPinnedLaneIds,
       foldBusyLanes: foldBusyLanes,
-      laneReturnState: bookkeeping.laneReturnState
+      laneReturnState: bookkeeping.laneReturnState,
+      hiddenSessionIds: syncService.cloudDeletesToHide()
     )
 
     sessionPresentationRebuildTask = Task.detached(priority: .utility) {
@@ -1290,6 +1291,26 @@ extension WorkRootListScreen {
   }
 
   func deleteChatSession(_ session: TerminalSessionSummary) {
+    deleteChatSession(session, confirmed: false)
+  }
+
+  /// With its computer deleted, a session is only its saved copy: that delete
+  /// has no Recently deleted to come back from, so it asks first.
+  private func asksBeforeDeletingSavedCopy(_ session: TerminalSessionSummary, confirmed: Bool) -> Bool {
+    guard !confirmed, syncService.cloudSessionRest(session.id) == .deleted else { return false }
+    savedCopyDeleteTarget = session
+    return true
+  }
+
+  func deleteSavedCopy(_ session: TerminalSessionSummary) {
+    if isChatSession(session) {
+      deleteChatSession(session, confirmed: true)
+    } else {
+      deleteWorkSession(session, confirmed: true)
+    }
+  }
+
+  private func deleteChatSession(_ session: TerminalSessionSummary, confirmed: Bool) {
     // Deleting a pending-sync row cancels the queued creation locally.
     if workIsPendingChatCreationSession(session) {
       syncService.cancelPendingChatCreation(id: workPendingChatCreationCommandId(session))
@@ -1309,9 +1330,10 @@ extension WorkRootListScreen {
       }
       return
     }
+    if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
     Task {
       do {
-        try await syncService.deleteChatSession(sessionId: session.id)
+        try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed)
         let localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
         let prunedLocal = localIds.subtracting([session.id])
         archivedSessionIdsStorage = prunedLocal.sorted().joined(separator: "\n")
@@ -1341,10 +1363,15 @@ extension WorkRootListScreen {
   /// serves both "Stop & delete" and "Delete session" — the label differs
   /// because the consequence does, not the transport.
   func deleteWorkSession(_ session: TerminalSessionSummary) {
+    deleteWorkSession(session, confirmed: false)
+  }
+
+  private func deleteWorkSession(_ session: TerminalSessionSummary, confirmed: Bool) {
     if discardPhoneRunLaunch(session) { return }
+    if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
     Task {
       do {
-        try await syncService.deleteWorkSession(sessionId: session.id)
+        try await syncService.deleteWorkSession(sessionId: session.id, permanent: confirmed)
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()
@@ -1442,6 +1469,19 @@ extension WorkRootListScreen {
         actionErrorMessage = error.localizedDescription
       }
     }
+  }
+
+  func wakeLaneComputer(_ lane: LaneSummary) {
+    guard let fleetKey = cloudLaneFleetKey(lane.id, sync: syncService) else { return }
+    wakeCloudLaneComputer(fleetKey: fleetKey, sync: syncService)
+  }
+
+  /// Deletes a lane on its own DAEX Cloud computer, awake or asleep; its sheet asks first.
+  func deleteCloudLane(_ lane: LaneSummary) {
+    guard let target = cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService, onDeleted: {
+      await reload(refreshRemote: true)
+    }) else { return }
+    CloudLaneActions.shared.delete(target, fromMenu: true)
   }
 
   /// Presents the Lanes tab's own manage sheet rather than a Work-local copy, so
@@ -1670,7 +1710,21 @@ extension WorkRootListScreen {
   func handleSessionHandoff(_ session: TerminalSessionSummary, intent: WorkSessionHandoffIntent) {
     switch intent {
     case .local:
-      localHandoffSubject = handoffSubject(for: session)
+      let subject = handoffSubject(for: session)
+      guard syncService.cloudSessionRest(session.id) != nil else {
+        localHandoffSubject = subject
+        return
+      }
+      // Its computer writes the brief, so it wakes first.
+      Task {
+        do {
+          try await syncService.wakeCloudComputerForChat(sessionId: session.id)
+          localHandoffSubject = subject
+        } catch {
+          ADEHaptics.error()
+          actionErrorMessage = error.localizedDescription
+        }
+      }
     case .auto:
       autoHandoffSubject = handoffSubject(for: session)
     case .remote:
@@ -1836,6 +1890,8 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var foldBusyLanes: Bool
   var laneReturnState: WorkLaneReturnState
   var seenAtBySessionIdOverride: [String: Date]? = nil
+  /// Deleted while their DAEX Cloud computer rested (`cloudDeletesToHide`).
+  var hiddenSessionIds: Set<String> = []
 }
 
 struct WorkRootPreparedPresentationResult: @unchecked Sendable {
@@ -1914,7 +1970,7 @@ func workPrepareAndBuildRootSessionPresentation(
     deletingLaneIds: input.deletingLaneIds,
     focusedRosterLive: input.focusedRosterLive
   )
-  let sessionsSnapshot = laneFiling.sessions
+  let sessionsSnapshot = laneFiling.sessions.filter { !input.hiddenSessionIds.contains($0.id) }
   let lanesSnapshot = laneFiling.lanes.filter { !input.deletingLaneIds.contains($0.id) }
   let archivedLanesSnapshot = laneFiling.archivedLanes
   let baseOptimistic = input.includeFocusedOptimistic ? optimisticSessions : [:]

@@ -1912,9 +1912,14 @@ extension WorkSessionDestinationContent {
   }
 
   @MainActor
-  func deleteCurrentChatSession() async {
+  func deleteCurrentChatSession(confirmed: Bool = false) async {
+    // With its computer deleted there is no Recently deleted to come back from.
+    if !confirmed, syncService.cloudSessionRest(sessionId) == .deleted {
+      savedCopyDeleteConfirmPresented = true
+      return
+    }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId)
+      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }

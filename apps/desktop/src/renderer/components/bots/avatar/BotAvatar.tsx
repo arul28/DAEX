@@ -103,7 +103,7 @@ function a11y(title: string | undefined) {
  * React Compiler never memoizes a stale `null` from `peekSkinnedUrl` across
  * the async recolouring step.
  */
-function useSkinnedStillUrl(url: string, hue: number): string | null {
+export function useSkinnedStillUrl(url: string, hue: number): string | null {
   const key = `${hue}|${url}`;
   const [resolved, setResolved] = useState<{ key: string; src: string } | null>(() => {
     const hit = peekSkinnedUrl(url, hue, "still");

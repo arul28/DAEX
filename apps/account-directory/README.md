@@ -1544,6 +1544,21 @@ another machine of the same account.
 - When the owner starts a move, the owner's account email goes to the guest,
   so the guest's computer can share the new lane back.
 
+## Texting a scout
+
+`/cloud/scout-texts` (`src/cloud/scoutTexts.ts`, `src/cloud/photon.ts`): an
+account texts one scout over Photon's shared iMessage lines. How it works:
+[`docs/features/bots/README.md`](../../docs/features/bots/README.md#texting-a-scout).
+
+- Off until the var `SCOUT_TEXTS` is set (`all`, or user ids with commas).
+  `SCOUT_TEXTS_SEATS` caps the people (25).
+- Secrets: `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `PHOTON_WEBHOOK_SECRET` (the
+  destination's `whsec_…`, shown once when it is made). Also needs the
+  `WEBHOOK_RELAY` binding and `CLOUD_CHAT_MASTER_KEY`.
+- The Photon destination: this Worker's `/cloud/scout-texts/webhook`, API
+  version `2026-07-01`, events `message.received` and `message.updated`. Ping it
+  after a change: `POST /v1/projects/{id}/webhooks/destinations/{id}/pings`.
+
 ## Account projects
 
 The account keeps a list of its projects (`src/accountProjects`, tables in

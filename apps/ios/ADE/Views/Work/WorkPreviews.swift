@@ -2,7 +2,7 @@
 import SwiftUI
 
 @MainActor
-private enum WorkPreviewData {
+enum WorkPreviewData {
   // The lane mirrors the local .ade database in this worktree. This checkout
   // does not currently have saved chat sessions, so the chat transcript below
   // is representative data attached to that real lane.
@@ -2285,6 +2285,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botSettingsMemory = "bot-settings-memory"
   case botSettingsComputer = "bot-settings-computer"
   case botSettingsOffline = "bot-settings-offline"
+  case botSettingsTexting = "bot-settings-texting"
   /// The launch update gate: the phone's cover (App Store, TestFlight) and a
   /// machine's card (from the phone, too old, ADE Cloud). See `UpdateGateViews.swift`.
   case updateGatePhone = "update-gate-phone"
@@ -2315,6 +2316,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleNoMac = "cloud-iphone-idle-nomac"
   case cloudIphoneIdleRevyl = "cloud-iphone-idle-revyl"
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
+  /// A scout's texting setup card; `-scoutTexts` picks the step (`BotsPreviews`).
+  case scoutTextingCard = "scout-texting-card"
   /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
   /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   case applePlanPreview = "apple-plan-preview"
@@ -2883,6 +2886,8 @@ struct ADEPreviewScreenHost: View {
       BotSettingsPreviewScreen(route: .home)
     case .botSettingsOffline:
       BotSettingsPreviewScreen(route: .memory, offline: true)
+    case .botSettingsTexting:
+      BotSettingsPreviewScreen(route: ProcessInfo.processInfo.arguments.contains("-scoutTextsHome") ? nil : .texting, texts: BotsPreviewData.texts)
     case .updateGatePhone:
       PhoneUpdateGatePreviewHost()
     case .updateGatePhoneTestFlight:
@@ -2976,6 +2981,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanNamed: WorkApplePlanCardPreview(variant: "named")
     case .applePlanNamedLong: WorkApplePlanCardPreview(variant: "named-long")
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
+    case .scoutTextingCard: ScoutTextingCardPreview()
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
     case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")

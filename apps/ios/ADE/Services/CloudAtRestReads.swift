@@ -201,7 +201,7 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   let sessionId: String
   /// `cli` (a provider's CLI in an ADE terminal) or `shell`.
   let kind: String
-  let title: String?
+  var title: String?
   let laneId: String?
   let laneName: String?
   /// The CLI's tool type (`claude-code`, `codex`, …); nil for a shell.
@@ -217,12 +217,17 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   let updatedAt: Double
   /// The lane's color (`#rrggbb`) as its computer saved it; nil from an older one.
   let laneColor: String?
+  /// Pinned, settled at, and the ISO time a snooze ends. Older computers and servers leave them out.
+  var pinned = false
+  var settledAt: String? = nil
+  var snoozedUntil: String? = nil
 
   var id: String { "\(machineKey)\n\(sessionId)" }
   var isShell: Bool { kind == "shell" }
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, status, lastActivityAt, lineCount, updatedAt, laneColor
+    case pinned, settledAt, snoozedUntil
   }
 
   init(
@@ -262,6 +267,9 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     lineCount = c.lenient(Int.self, forKey: .lineCount) ?? 0
     updatedAt = c.lenient(Double.self, forKey: .updatedAt) ?? 0
     laneColor = cloudLaneColor(c.lenient(String.self, forKey: .laneColor))
+    pinned = c.lenient(Bool.self, forKey: .pinned) ?? false
+    settledAt = c.lenient(String.self, forKey: .settledAt)
+    snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
   }
 }
 
@@ -863,6 +871,8 @@ final class CloudAtRestStore: ObservableObject {
   /// Lane Git summaries by `machineKey|laneId`.
   @Published private(set) var summaries: [String: Read<CloudGitSummary>] = [:]
   private var overviewReadAt: [String: Date] = [:]
+  /// Bumped when a change made here shows: a read that began before it is old.
+  private var sessionEdits = 0
   private var summaryReadAt: [String: Date] = [:]
   /// Saved `@` menus by `machineKey|projectKey|laneId`, and when each was last asked.
   private var mentionMenus: [String: (snapshot: CloudMentionSnapshot?, checkedAt: Date)] = [:]
@@ -948,6 +958,18 @@ final class CloudAtRestStore: ObservableObject {
       .sorted { $0.updatedAt > $1.updatedAt }
   }
 
+  /// Shows a change to one saved copy now, before the next read; `change` returns nil for a delete.
+  func updateSession(machineKey: String, sessionId: String, _ change: (CloudSessionRow) -> CloudSessionRow?) {
+    let key = machineKey.lowercased()
+    sessionEdits += 1
+    for (origin, overview) in overviews {
+      guard let index = overview.sessions.firstIndex(where: { $0.sessionId == sessionId && $0.machineKey.lowercased() == key }) else { continue }
+      var next = overview
+      if let row = change(overview.sessions[index]) { next.sessions[index] = row } else { next.sessions.remove(at: index) }
+      overviews[origin] = next
+    }
+  }
+
   /// The machine keys with saved CLI or shell copies.
   var sessionMachineKeys: Set<String> {
     Set(overviews.values.flatMap(\.sessions).map(\.machineKey))
@@ -977,8 +999,18 @@ final class CloudAtRestStore: ObservableObject {
     overviewReadAt[origin] = Date()
     let started = generation
     do {
-      let overview = try await client.projectOverview(origin: origin)
+      var edits = sessionEdits
+      var overview = try await client.projectOverview(origin: origin)
+      // A change made while it was read isn't in the answer: read once more.
+      if edits != sessionEdits, started == generation {
+        edits = sessionEdits
+        overview = try await client.projectOverview(origin: origin)
+      }
       guard started == generation else { return }
+      guard edits == sessionEdits else {
+        overviewReadAt.removeValue(forKey: origin)
+        return
+      }
       overviews[origin] = overview
       overviewFailures.removeValue(forKey: origin)
     } catch CloudServerClient.Failure.noAccess {

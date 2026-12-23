@@ -6876,7 +6876,7 @@ async function runCtoOperatorBridgeTool(
     getChatStatus: agentChatService.getSessionSummary,
     getChatTranscript: agentChatService.getChatTranscript,
     getChatTranscriptPage: agentChatService.getChatTranscriptPage,
-    createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }),
+    createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }, { anyLane: true }),
     updateChatSession: async (args) => agentChatService.updateSession({ ...args, runtimeActor: await bridgeActor() }),
     sendChatMessage: (args) => agentChatService.messageSession({ ...args, kind: "auto" }),
     interruptChat: async (args) => {
@@ -9999,8 +9999,11 @@ async function runTool(args: {
   if (name === "list_lanes") {
     const includeArchived = asBoolean(toolArgs.includeArchived, false);
     const lanes = await runtime.laneService.list({ includeArchived });
+    // A cloud computer says which lane work goes in when the caller names none; elsewhere that is the main checkout.
+    const cloudLane = runtime.laneService.getCloudComputerLane?.() ?? null;
     return {
-      lanes: lanes.map((lane) => mapLaneSummary(lane as unknown as Record<string, unknown>))
+      lanes: lanes.map((lane) => mapLaneSummary(lane as unknown as Record<string, unknown>)),
+      ...(cloudLane ? { defaultLaneId: cloudLane.id } : {}),
     };
   }
 

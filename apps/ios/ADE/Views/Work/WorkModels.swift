@@ -435,6 +435,8 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
   /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
   var applePlanCard: WorkApplePlanCardModel? = nil
+  /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
+  var scoutTextingCard: WorkScoutTextingCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }
@@ -2845,7 +2847,7 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil
   var userMessageProvenance: WorkChatProvenance? = nil
-  var userMessageSentThroughMcp = false
+  var userMessageCarriesSenderNote = false
   var userMessageIsRecoveryHandOff = false
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.

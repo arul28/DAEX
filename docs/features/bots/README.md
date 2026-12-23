@@ -24,7 +24,7 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/desktop/src/shared/botRegistry.ts` | Row keys (`bots.<part>.<id>`), `parseBotRows`, `parseBotPins`, `parseBotGroups`, a project CTO's id (`ctoBotIdFor`), a new id (`newBotId`), the default look. Pure; runs everywhere. |
 | `apps/desktop/src/shared/botGroups.ts` | Pure edits to the account's groups (`bots.groups`): add, rename, reorder, collapse, delete, assign and remove members. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | `botsCallRefusal`, `BOTS_CALL_READ_METHODS`, `BOTS_CALL_PERSON_ONLY_METHODS`: who may call what on a scout's home. |
-| `apps/desktop/src/main/services/bots/` | Desktop side: `botCallRouter.ts` (a call goes only to the scout's home), `botRegistryWrites.ts` (tombstone first, 50 cap), `botEventStream.ts`. |
+| `apps/desktop/src/main/services/bots/` | Desktop side: `botCallRouter.ts` (a call goes only to the scout's home, with bounded per-method RPC timeouts), `botRegistryWrites.ts` (tombstone first, 50 cap), `botEventStream.ts`. |
 | `apps/desktop/src/main/services/cto/botServices.ts`, `skillShelf.ts`, `aboutYouStore.ts` | One service set per scout (memory, learning, routines, the account copy); the shared skill shelf; "about you" notes shared by every scout. |
 | `apps/desktop/src/main/services/chat/agentChatService.ts`, `scoutMirroredChildCards.ts`, `botHostPort.ts`, `botAskRelay.ts` | A session carries `botId`; `ensureIdentitySession({ botId })`; `acceptBotAsk` (holds replies until spawned child subagents / onward asks settle); mirrors blocking child subagent cards into the parent scout's composer queue; the seam to the brain; an ask's answer through the cross-scope outbox. |
 | `apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts` | A scout's own tools: `listBots`, `askBot`, `createBot`, `updateBot` (core pack). |
@@ -38,6 +38,8 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/ade-cli/src/cliBots.ts` | `daex scouts` (alias `daex bots`). |
 | `apps/ade-cli/src/services/remoteMcp/remoteMcpTools.ts` | DAEX MCP tools `bots_list` and `bots_ask`. |
 | `apps/account-directory/src/cloud/botComputers.ts`, `botComputerRelease.ts`, `ctoCopy.ts` | A scout's DAEX Cloud computer (`kind: "bot"` launches; only that launch names a computer's scout, a client's `ade_bot_id` metadata is dropped); freeing a deleted scout's computer; the account copy and shelf reads that wake nothing. |
+| `apps/account-directory/src/cloud/scoutTexts.ts`, `photon.ts` | Texting a scout: the number, the setup code, Photon's signed events, the daily limits, quiet numbers. |
+| `apps/ade-cli/src/services/bots/botTexting.ts`, `botTextFormat.ts` | The texted scout's home: texts in, answers and questions out ([Texting a scout](#texting-a-scout)). |
 | `apps/desktop/src/shared/ctoTailParser.ts` | Shared `User:` / `Assistant:` parser for `CtoAccountCopy.tail` (used for resting cloud previews and offline-home fallback). |
 | `apps/desktop/src/renderer/components/bots/` | The Scouts tab, the scout page, `ProjectScoutSetup.tsx` (lazy per-project scout setup on `/cto`), `scoutSetupFields.tsx` (shared look/home/brain setup controls), `BotCloudLaunchStrip.tsx` (cloud startup progress strip), `BotLookPicker.tsx` / `botTheme.ts` (inline animal & colour pickers and per-animal tinting), side panel and settings, the new-scout sheet, the avatar (`avatar/`). |
 | `apps/desktop/src/renderer/components/bots/BotChildChatPage.tsx`, `botChildChats.ts`, `botsTabMemory.ts` | A chat a CTO scout started, read in the Scouts tab through the CTO's project copy, with its header; the Activity list's summaries it draws from; where the tab was, for a return. |
@@ -515,6 +517,69 @@ the tool, never the model): on "peer" the chat records a release, not the
 person's takeover, and on "subagent" the chat refuses if the person took it
 over after the check. The CTO's own shell may likewise run `daex chat demote <child>` on
 its direct children; the runtime stamps the same marker.
+
+### Texting a scout
+
+Anyone signed in can text one scout of their choosing from the iPhone's
+Messages app. The numbers are Photon's shared iMessage lines: 25 people on
+Photon's free plan (`SCOUT_TEXTS_SEATS`), and nothing is offered to anyone else
+once those are taken.
+
+- **What an account sees** is the server's answer, `GET /cloud/scout-texts`:
+  `hidden` (switched off, or no spot left: every client draws nothing), `off`,
+  `pending`, `on`. A `problem` (a green text, no code, another sender, ran out
+  of time, the day's limit) says why the last text didn't count.
+- **Setup is in the chat.** A one-time note at the top of the scout's profile, drawn
+  as a lock screen with the scout's first text on it, and Settings › Texting both
+  send the scout a message as the person (`scoutTexts.ts`, `BotTexting.tsx`,
+  `BotTextingPage.swift`); asking the scout in words does the same. They are offered
+  only where the scout's home says it can text (`BotStatus.texts`, which an updated
+  home adds to its scouts' rows by itself); Settings says why when it can't. The scout runs
+  `daex scouts texting setup`, which raises a card (`shared/scoutTexting.ts`,
+  `ScoutTextingCard.tsx`, `WorkScoutTextingCard.swift`), drawn as the text
+  thread it turns into (`textingScene.tsx`, `TextingScene.swift`). The person types their
+  number into it, and that goes from their app to the account server, never
+  through the scout: a scout can't pick which phone may text it, and only the
+  person can answer the card (`isUserOnlyConsentCard`). Their first text carries
+  a 6-digit code (20 minutes), so nobody can hook up someone else's phone, and
+  only a phone that sent one is held: until then the newest setup has it. The
+  scout answers with its contact card, and its computer closes the card. Another
+  scout can take over at any time: the line stays the same, and it sends its own
+  card.
+- **The scout can check it.** `daex scouts texting`, from a scout's own chat, says
+  whether it is on, what went wrong and what to do next (`scoutTextingReport`).
+- **A text in** reaches the server as a signed Photon event. It is matched by a
+  keyed hash of the phone, only from iMessage, then put on a webhook relay hook
+  that the scout's home drains (`bots.texting`, the account settings row, names
+  the scout). A DAEX Cloud home at rest wakes for it. A home that doesn't pick
+  it up in 3 minutes gets the person one "My computer looks off right now".
+- **When a text can't be handed on.** Photon delivers in order and turns a
+  destination off after 20 failures, so a 503 (send it again) is only for a
+  failure that passes, for 5 minutes at most. Otherwise the text is dropped and
+  the person is told "I missed your last text. Can you send it again?".
+- **An answer out** is the last message of the turn that read the text, as
+  plain text in at most 5 bubbles (`botTextFormat.ts`). A `replyNow` goes at
+  once; a child or another scout reporting back within a day of the last text
+  goes too. `daex scouts text "…" [--file <path>]`, from the scout's own chat,
+  sends a picture or something sooner. An answer that couldn't go out is kept on
+  the home (`texting.json`) and tried every 5 minutes for 6 hours.
+- **Questions** go out one at a time with choices to tap. A card only the person
+  may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
+  asked or answered by text: the text links to the scout in DAEX.
+- **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
+  with no text a warning email goes out, and on day 15 the number is given back.
+  Deleting the texted scout gives it back too, from any of the person's computers.
+- **Switch.** `SCOUT_TEXTS` on the account Worker: unset is off for everyone, a
+  comma-separated list of user ids is only them, `all` is everyone. It also
+  needs `PHOTON_API_KEY`, `PHOTON_PROJECT_ID` and `PHOTON_WEBHOOK_SECRET`, and a
+  Photon webhook destination for `/cloud/scout-texts/webhook`.
+- **When spots run out.** At 80% and 100% of the seats the owner gets a Sentry
+  issue (`scout_texts.seats_low`, `scout_texts.seats_full`) and `ade_scout_texts`
+  carries `seats` and `missed` (a day someone was not offered it) to PostHog.
+- **Kept.** The phone number and the person's name for the scout are sealed; no
+  word of a text is stored on the account server or logged, and the relay holds
+  one only until the scout's home takes it. Texts pass through
+  Photon and Apple, which the privacy policy says.
 
 ### Asking a scout
 

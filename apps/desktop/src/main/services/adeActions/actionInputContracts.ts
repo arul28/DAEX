@@ -482,7 +482,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud chats read <chat id> --text",
     },
     saved_chat_delete: {
-      description: "Delete one saved chat from DAEX Cloud for good. Refused while the chat's computer still runs it. Asks the person first, as a delete.",
+      description: "Delete one DAEX Cloud chat with no wake. It leaves every list now; an asleep computer moves its own copy to Recently deleted when it next wakes. With the computer deleted, the saved copy goes for good. Asks the person first, as a delete.",
       input: "object { chatId: string, machineKey?: string }",
       example: "daex cloud chats delete <chat id>",
     },

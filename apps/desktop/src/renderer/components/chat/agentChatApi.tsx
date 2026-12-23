@@ -1,5 +1,5 @@
 import React, { createContext, useContext } from "react";
-import type { ComputerUseArtifactView } from "../../../shared/types";
+import type { AppNavigationTarget, ComputerUseArtifactView } from "../../../shared/types";
 import type { AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 
 /**
@@ -19,9 +19,10 @@ export type AgentChatApi = Window["ade"]["agentChat"];
 
 /**
  * The personal chat adapter. It is bound to one machine when it is made, so
- * its event feed needs no pin (a pin passed to it is ignored).
+ * its event feed and its sends need no pin (a pin passed to it is ignored).
  */
 export type MachineBoundAgentChatApi = AgentChatApi & {
+  send(args: Parameters<AgentChatApi["send"]>[0]): ReturnType<AgentChatApi["send"]>;
   onEvent(listener: (event: Parameters<Parameters<AgentChatApi["onEvent"]>[0]>[0]) => void): () => void;
   slashCommands(args: Parameters<AgentChatApi["slashCommands"]>[0]): ReturnType<AgentChatApi["slashCommands"]>;
   getImageDataUrl(path: string): Promise<{ dataUrl: string }>;
@@ -80,6 +81,8 @@ export type ChatPaneScope = {
   cloudMachine?: AdeCloudMachineRef | null;
   /** A scout's name: its cards say who asks. */
   scoutName?: string;
+  /** Where an off-chat toast's "Open chat" button should navigate for a session in this scope. */
+  openChatTarget?: (sessionId: string) => AppNavigationTarget | null;
   /**
    * Proof its messages cite, read from the place the chat lives. Null while
    * that place can't answer; absent where a project runtime serves it.

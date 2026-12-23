@@ -302,11 +302,13 @@ async function mintToken(
   expires = true,
   issuer = ISSUER,
   clientId?: string,
+  sessionId?: string,
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   let token = new SignJWT({
     ...(authorizedParty ? { azp: authorizedParty } : {}),
     ...(clientId ? { client_id: clientId } : {}),
+    ...(sessionId ? { sid: sessionId } : {}),
   })
     .setProtectedHeader({ alg: "RS256", kid: "account-test" })
     .setIssuer(issuer)
@@ -442,6 +444,11 @@ describe("account integration re-keying", () => {
       "Token audience is not allowed",
     );
     await expect(verifyAccountToken(await mintToken("user_1", null, null), env)).rejects.toThrow(
+      "Token audience is not allowed",
+    );
+    // The iPhone app's Clerk session. Another OAuth client's token is no such session, whatever it claims.
+    await expect(verifyAccountToken(await mintToken("user_1", null, null, true, ISSUER, undefined, "sess_1"), env)).resolves.toBe("user_1");
+    await expect(verifyAccountToken(await mintToken("user_1", null, null, true, ISSUER, "wrong-client", "sess_1"), env)).rejects.toThrow(
       "Token audience is not allowed",
     );
   });

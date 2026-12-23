@@ -100,6 +100,10 @@ export const OPTIONAL_SECRETS = [
     name: "CLOUD_LAUNCH_JOIN_KEY",
     effect: "starting an ADE Cloud lane from the web, the phone or an automation (POST /cloud/launches) answers 503",
   },
+  ...["PHOTON_API_KEY", "PHOTON_PROJECT_ID", "PHOTON_WEBHOOK_SECRET"].map((name) => ({
+    name,
+    effect: "texting a scout from Messages is hidden for everyone (/cloud/scout-texts)",
+  })),
 ];
 export const ENVIRONMENTS = ["default", "production"];
 /** A well-formed code that no sign-in holds; the page must carry it through. */

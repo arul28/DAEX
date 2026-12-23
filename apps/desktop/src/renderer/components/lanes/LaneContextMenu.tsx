@@ -18,6 +18,7 @@ import {
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { useLaneShareMenu } from "../laneShare/useLaneShareMenu";
+import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 
 export const menuItemStyle: React.CSSProperties = {
   display: "flex",
@@ -110,7 +111,7 @@ function LaneMenuEntryView({
     case "action":
       return (
         <HoverButton
-          style={menuItemStyle}
+          style={entry.danger ? { ...menuItemStyle, color: COLORS.danger } : menuItemStyle}
           dataTour={entry.dataTour}
           onClick={entry.onSelect}
           disabled={entry.disabledReason != null}
@@ -233,6 +234,7 @@ export function LaneContextMenu({
   const openInTarget = lanePin ? resolveOpenInTarget({ worktreePath: ctxLane?.worktreePath, binding: lanePin }) : null;
   const openIn = openInTarget ? { ...openInTarget, pin: lanePin } : null;
   const share = useLaneShareMenu({ laneId: ctxLane?.id ?? null, laneName: ctxLane?.name ?? null, laneType: ctxLane?.laneType ?? null, pin: lanePin });
+  const cloud = useCloudLaneMenu({ laneId: laneContextMenu.laneId, laneName: ctxLane?.name ?? null, pin: lanePin, onClose });
   const args: LaneMenuArgs = {
     laneId: laneContextMenu.laneId,
     lane: ctxLane,
@@ -253,6 +255,7 @@ export function LaneContextMenu({
     ...(workPinnedLaneIds ? { workPinnedLaneIds } : {}),
     ...(openIn ? { openIn } : {}),
     share,
+    cloud,
   };
 
   return (

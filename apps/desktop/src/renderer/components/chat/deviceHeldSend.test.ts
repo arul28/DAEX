@@ -14,6 +14,10 @@ import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChat
 import { deleteHeldThreadComment } from "./threadCommentsHeldOnDevice";
 import { createThreadCommentService } from "../../../main/services/chat/threadCommentService";
 import { addLocalThreadComment, countThreadCommentsReadyToSend, currentThreadComments, holdThreadCommentOnDevice } from "./threadCommentsStore";
+import { sendArrivedInEnvelopes } from "./chatUnconfirmedSends";
+import { buildOffChatNoticeToast, buildUnsentMessageToast, describeUnsentSendReason } from "./unsentMessageToast";
+import { formatThreadReviewBlock, threadReviewBatchSignature } from "../../../shared/threadComments";
+import type { AgentChatEventEnvelope } from "../../../shared/types";
 
 const PIN: OpenProjectBinding = { kind: "local", key: "machine-a", rootPath: "/work/widgets", displayName: "Studio" };
 
@@ -268,5 +272,81 @@ describe("prepareDeviceHeldForSend", () => {
       replaceCloudConnectionTargets([]);
       replaceSavedChatLocations([]);
     }
+  });
+
+  it("dedupes overlapping transcript tails for unconfirmed sends and masks replay-sensitive unsent toast text", () => {
+    const sentAt = "2026-12-23T03:00:00.000Z";
+    const priorCopy: AgentChatEventEnvelope = {
+      sessionId: "chat-1",
+      timestamp: "2026-12-23T02:59:00.000Z",
+      event: { type: "user_message", text: "retry me", turnId: "t-old" },
+    };
+    const otherComment = {
+      messageExcerpt: "Plan",
+      anchor: { kind: "text" as const, quote: "step one", prefix: "", suffix: "" },
+      body: "Other comment",
+    };
+    const sentComment = {
+      messageExcerpt: "Plan",
+      anchor: { kind: "text" as const, quote: "step two", prefix: "", suffix: "" },
+      body: "Fix step two",
+    };
+    const otherBatchEvent: AgentChatEventEnvelope = {
+      sessionId: "chat-1",
+      timestamp: "2026-12-23T03:00:05.000Z",
+      event: { type: "user_message", text: formatThreadReviewBlock([otherComment])!, turnId: "t-other" },
+    };
+    const sentBatchEvent: AgentChatEventEnvelope = {
+      sessionId: "chat-1",
+      timestamp: "2026-12-23T03:00:08.000Z",
+      event: { type: "user_message", text: formatThreadReviewBlock([sentComment])!, turnId: "t-sent" },
+    };
+
+    // Overlapping local + fetched host tails must not double-count a baseline copy as a new arrival.
+    expect(sendArrivedInEnvelopes([[priorCopy], [priorCopy]], {
+      texts: ["retry me"],
+      submittedAt: sentAt,
+      alreadyThere: 1,
+    })).toBe(false);
+
+    const expectedSig = threadReviewBatchSignature([sentComment]);
+    expect(sendArrivedInEnvelopes([[otherBatchEvent]], {
+      texts: [],
+      submittedAt: sentAt,
+      alreadyThere: 0,
+      threadReviewSignature: expectedSig,
+    })).toBe(false);
+    expect(sendArrivedInEnvelopes([[otherBatchEvent], [otherBatchEvent, sentBatchEvent]], {
+      texts: [],
+      submittedAt: sentAt,
+      alreadyThere: 0,
+      threadReviewSignature: expectedSig,
+    })).toBe(true);
+
+    // Privacy & action contract: mask interpolated machine/reason/user text in replay, never copy synthetic comment labels.
+    const reason = describeUnsentSendReason(new Error("RPC timeout after 25000ms"), "Mac Studio");
+    const commentToast = buildUnsentMessageToast({
+      context: {
+        sessionId: "chat-1",
+        chatTitle: "Release fix",
+        machineName: "Mac Studio",
+        openTarget: { kind: "work", sessionId: "chat-1", laneId: "lane-1" },
+      },
+      commentCount: 1,
+      unconfirmed: true,
+      reason,
+      technicalDetail: "RPC timeout after 25000ms",
+    });
+    expect(commentToast.replayMask).toEqual({ message: true });
+    expect(commentToast.actions?.map((a) => a.label)).toEqual(["Open chat"]);
+    expect(commentToast.report && typeof commentToast.report === "object" ? commentToast.report.technicalDetail : "").not.toContain("Release fix");
+
+    const offChatToast = buildOffChatNoticeToast({
+      context: { sessionId: "chat-1", chatTitle: "Secret chat", openTarget: { kind: "work", sessionId: "chat-1" } },
+      title: "Compact failed",
+      message: "Backend rejected on Mac Studio",
+    });
+    expect(offChatToast.replayMask).toEqual({ message: true });
+    expect(offChatToast.actions?.map((a) => a.label)).toEqual(["Open chat"]);
   });
 });

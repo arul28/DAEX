@@ -226,6 +226,7 @@ import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
+import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
@@ -1758,7 +1759,7 @@ function browserMockBotRows(): BotRegistryRowInput[] {
     add("bot", id, { v: 1, id, kind, name, look, createdAt: at(createdMinutesAgo), createdBy: { kind: "person" } });
   const status = (id: string, homeDeviceId: string, patch: Partial<BotStatus>) =>
     add("status", id, {
-      v: 1, homeDeviceId, sessionId: browserMockScoutSessionId(id), lastReplySeq: 4, lastReplyAt: at(12), needsYou: false,
+      v: 1, homeDeviceId, sessionId: browserMockScoutSessionId(id), texts: true, lastReplySeq: 4, lastReplyAt: at(12), needsYou: false,
       needsYouSince: null, working: false, activity: null, updatedAt: at(1), ...patch,
     });
   const { cto, release, inbox, research } = BROWSER_MOCK_BOT_IDS;
@@ -1876,6 +1877,12 @@ function applyBrowserMockRestingScoutChat(ade: any): void {
       },
     };
   }
+  installBrowserMockScoutTexts(ade, {
+    scoutId: BROWSER_MOCK_BOT_IDS.release,
+    otherScoutId: BROWSER_MOCK_BOT_IDS.research,
+    sessionIdOf: browserMockScoutSessionId,
+    emit: (sessionId, event) => emitBrowserMockChatEvent(sessionId, event, true),
+  });
   // Only where the preview has a cloud bridge (`?mockCloud=`): a bare one stalls the app's start.
   const cloud = ade?.cloud;
   if (!cloud) return;

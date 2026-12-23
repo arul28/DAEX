@@ -1349,7 +1349,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           parsed.userMessageBotAuthor = bot
         }
         parsed.userMessageProvenance = WorkChatProvenance(metadata: metadata)
-        parsed.userMessageSentThroughMcp = metadata["remoteMcp"] is [String: Any]
+        parsed.userMessageCarriesSenderNote = metadata["remoteMcp"] is [String: Any] || metadata["phoneText"] is [String: Any]
         if let author = metadata["author"] as? [String: Any], (author["kind"] as? String) == "guest" {
           parsed.userMessageGuestAuthorName = ((author["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }

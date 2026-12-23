@@ -71,9 +71,6 @@
     "apps/desktop/src/main/services/adeCloud/cloudLaneVerbs.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/adeCloud/cloudMachineCreator.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/adeCloud/cloudPendingCreates.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },

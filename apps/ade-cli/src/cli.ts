@@ -6054,7 +6054,7 @@ ${ASC_HELP}`,
                                                     A new computer for a lane whose computer was deleted, on its branch
     $ daex cloud lanes keep <lane>                Stop the idle cleanup's delete (no wake, no credits)
     $ daex cloud lanes git <lane> --text          Its Git summary as the computer saved it
-    $ daex cloud chats [read|delete <chat id>]    The account's saved chats (readable with the computer asleep or deleted)
+    $ daex cloud chats [read|delete <chat id>]    The account's saved chats: read or delete one with its computer asleep or deleted
     $ daex cloud sessions [read|delete <id>]      Saved CLI and shell copies
     $ daex cloud backups [forget <lane id>]       Unpushed work that ${BRAND.NAME} saved for each lane
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
@@ -13426,7 +13426,7 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
           method: "ade/actions/call",
           params: (values) => ({
             name: "run_ade_action",
-            arguments: { domain: "pty", action: "create", args: { ...input, laneId: primaryLaneId(values.lanes) } },
+            arguments: { domain: "pty", action: "create", args: { ...input, laneId: defaultShellLaneId(values.lanes) } },
           }),
           unwrapToolResult: true,
         },
@@ -13498,8 +13498,10 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
   };
 }
 
-/** The primary lane (the project's main checkout) in a `list_lanes` answer. */
-function primaryLaneId(value: unknown): string {
+/** The lane a shell starts in when none is named: a cloud computer's own lane, else the project's main checkout. */
+function defaultShellLaneId(value: unknown): string {
+  const named = isRecord(value) ? asString(value.defaultLaneId) : null;
+  if (named) return named;
   const unwrapped = isRecord(value) && Array.isArray(value.lanes) ? value.lanes : value;
   const lanes = Array.isArray(unwrapped) ? unwrapped.filter(isRecord) : [];
   const primary = lanes.find((lane) => lane.laneType === "primary");
@@ -36904,13 +36906,14 @@ async function runServe(
           // Flush any cross-scope / cross-machine child or scout completions
           // queued before sleep without waiting for the 30 s pump tick.
           void crossScopeChatsForPower?.pump();
+          // A chat deleted while it slept goes first, so its timers never fire.
           // Ready projects only: one still opening arms its timers from the wall clock when it starts.
-          void rearmMachineTimersAfterWake({
+          void (cloudRest?.applySavedChanges() ?? Promise.resolve()).then(() => rearmMachineTimersAfterWake({
             projectRegistry,
             scopeRegistry: readyProjectScopes,
             personalChatScope,
             botsScope: botsScopeForTimers,
-          });
+          }));
         },
         // Idle and behind its channel's checked image: update now (it restarts), not sleep.
         updateIfBehind: async (stillIdle) => await cloudComputerReports?.updateIfBehind(stillIdle) ?? false,
@@ -37884,7 +37887,7 @@ async function runServe(
     bridge: (() => Promise<import("./services/account/agentMachineBridge").AgentMachineBridge>) | null;
   } = { crossScopeChats: null, bridge: null };
   const scouts = embedded ? null : await (async () => {
-    const [{ createBotRegistryStore }, { BotsScope, BOTS_SCOPE_PROJECT_ID }, { createBotHostRouter }, { createAboutYouStore }, { createSkillShelf }, { readMachineIdFile }, { resolveBotsStateRoot }] = await Promise.all([
+    const [{ createBotRegistryStore }, { BotsScope, BOTS_SCOPE_PROJECT_ID }, { createBotHostRouter }, { createAboutYouStore }, { createSkillShelf }, { readMachineIdFile }, { resolveBotsStateRoot }, { resolveWebhookRelayBaseUrl }] = await Promise.all([
       import("./services/bots/botRegistryStore"),
       import("./services/bots/botScope"),
       import("./services/bots/botHostRouter"),
@@ -37892,6 +37895,7 @@ async function runServe(
       import("../../desktop/src/main/services/cto/skillShelf"),
       import("./services/sync/machineIdFile"),
       import("./services/projects/machineLayout"),
+      import("../../desktop/src/main/services/automations/customWebhookService"),
     ]);
     let devAccountStores: ReturnType<typeof getMachineAccountStores> | null = null;
     const accountStores = () => (syncEnabled
@@ -38007,6 +38011,14 @@ async function runServe(
       // A dev brain's own account stores (sync off) stand in for the account.
       signedIn: () => (syncEnabled ? machineAccountStoresForRecords().accountUserId() !== null : Boolean(devAccountStoresDir)),
       sendPush: sendScoutPush,
+      texts: {
+        readAccountToken: async () => (brainAccountAuthService.getStatus().signedIn
+          ? await brainAccountAuthService.getAccessToken().catch(() => null)
+          : null),
+        relayBaseUrl: () => resolveWebhookRelayBaseUrl({ getJson: () => null }),
+        fetchImpl: (input, init) => fetch(input, init),
+        logger: headlessProjectLogger,
+      },
       stateDir,
       logger: headlessProjectLogger,
     });
@@ -38069,7 +38081,7 @@ async function runServe(
             throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
           }
           const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
-          const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null);
+          const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null, undefined, scouts?.router.textsHookId());
           if (registration.rulesReadFailed || registration.waitsUncovered) {
             throw new Error("This Cloud computer cannot register another event wake. Check integrations or cancel unused waits first.");
           }
@@ -39388,7 +39400,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -39458,6 +39470,7 @@ async function runServe(
       },
       flushChats: (timeoutMs) => uploadPendingCloudChats(timeoutMs),
       accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
+      textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
       savedChats: savedCloudChats,
       onPrWakesSynced: (serverWatched) => {
@@ -39555,7 +39568,7 @@ async function runServe(
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
-    cloudRest.attach({ save: restSave, queue: chatQueue });
+    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: applySavedCloudChanges });
     // Wakes an earlier rest handed to the account's queue: asked about at start
     // and hourly while awake, as each rest asks, so a computer that woke and
     // stays up past the ask window still learns of a report that never arrived.

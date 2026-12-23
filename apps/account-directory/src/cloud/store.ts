@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -44,6 +44,18 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   CLOUD_ENVIRONMENT?: string;
   /** Secret. The provider's status webhook signing secret (`whsec_…`, `computerStatus.ts`). Unset: the webhook answers 503. */
   AGENT37_WEBHOOK_SECRET?: string;
+  /** Texting a scout from Messages (`scoutTexts.ts`): `all`, `off` (unset), or comma-separated user ids. */
+  SCOUT_TEXTS?: string;
+  /** How many people may text at once; unset: 25, Photon's free plan. */
+  SCOUT_TEXTS_SEATS?: string;
+  /** Secret. Photon's project key (`pho_sk_…`, `photon.ts`). Unset: texting is hidden. */
+  PHOTON_API_KEY?: string;
+  /** Photon's project (`pho_prj_…`). */
+  PHOTON_PROJECT_ID?: string;
+  /** Secret. Signs Photon's events (`whsec_…`). Unset: its webhook answers 503. */
+  PHOTON_WEBHOOK_SECRET?: string;
+  /** The webhook relay, which carries a person's texts to their scout's home computer. */
+  WEBHOOK_RELAY?: { fetch: typeof fetch };
   /** `1`: ADE Cloud makes no new computers or launches (the owner's kill switch); existing computers keep working. */
   CLOUD_CREATES_PAUSED?: string;
   /** `1`: disables automatic per-repo snapshot building and snapshot-born creates (`repoSnapshots.ts`). */
@@ -490,6 +502,8 @@ const REQUESTS_PER_HOUR = {
   sponsored_consent: 20,
   /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
   survey_reward: 6,
+  /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
+  scout_texts_setup: 10,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */
@@ -498,6 +512,9 @@ const REQUESTS_PER_DAY = {
   bot_queue_asks: CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY,
   /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery of a type its filters name; past it, listeners with filters stay asleep. */
   event_filter_checks: CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY,
+  /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
+  scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
+  scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;
@@ -813,7 +830,7 @@ export async function countInSettings(env: CloudDb, key: string, now: number, st
 }
 
 /** Takes `key` for `everyMs`: true for one caller, across isolates, false until that long after it. */
-async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
+export async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
   const claim = await env.DB.prepare(`
     insert into cloud_settings (key, value, updated_at) values (?1, ?2, ?3)
     on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at where cloud_settings.updated_at <= ?4
@@ -851,6 +868,11 @@ export async function withBotLink<T extends Pick<ComputerRow, "instance_id"> & P
 ): Promise<T | null> {
   if (row) await withBotLinks(env, [row]);
   return row;
+}
+
+/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
+export function namesFeature(list: string | null | undefined, feature: string): boolean {
+  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
 }
 
 export async function ownedComputer(env: CloudEnv, userId: string, instanceId: string): Promise<ComputerRow | null> {

@@ -62,8 +62,8 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   use, agent limits.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
-  `cloudLaunchFileCopies.ts`, `registerCloudLaneLaunchIpc.ts` - a new lane on its
-  own computer.
+  `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
+  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
@@ -95,7 +95,7 @@ Brain (`apps/ade-cli/src/services/`):
 - `cloudChats/` - `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
   (details in [remote runtime > On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
-- `account/cloudBootLaunch.ts`, `cloudLaunchSignInWait.ts`,
+- `account/cloudBootLaunch.ts`, `cloudBootJoin.ts`, `cloudLaunchSignInWait.ts`,
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`.
 - `github/cloudGitIdentity.ts`, `github/cliGitTokenClient.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
@@ -495,6 +495,25 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   settle with its next saved row, so the choice is not lost or overwritten. A
   saved copy older than the settle column is treated as untouched on that first
   boot, so a local choice made before the update is never cleared.
+- **Delete, rename, pin and snooze with no computer** (`sessionEdits.ts`,
+  `POST /cloud/chats/:machine/edits`; CLI and shell copies settle here too).
+  The account keeps what was asked (`cloud_session_edits`, migration `0142`)
+  and shows it in every list at once, with no wake. The brain reads its waiting
+  edits at boot and at wake, before queued messages and timers, does each to its
+  own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
+  `/edits/applied`; an edit made meanwhile stays for the next read. A delete
+  there is a normal delete: the chat and its subagents go to that computer's
+  Recently deleted for 30 days. An undo works until the computer has read the
+  delete (`taken_at`). Until the computer answers, the edit has the last word over the
+  rows that computer saves. A computer on a DAEX without `session_edits`
+  (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
+  once the chat is used there again. With the computer deleted, the saved copy itself
+  is changed, or deleted for good: the client asks first and sends `permanent`,
+  and a delete without it gets `409 computer_gone`. `cron.ts` finishes edits
+  whose computer is gone for a day. A chat that moves to a new computer takes
+  its waiting edits along (`movePendingEditsStatement`). Fix this server forward
+  rather than rolling it back past `0142`: an older one lists the chats that are
+  waiting to be deleted again.
 
 ### Send to an asleep or deleted computer (the message queue)
 
@@ -2359,9 +2378,18 @@ and cloud automations send it with no computer. Routes:
   access (`git_credential_missing`, `github_app_not_installed`).
 - **Join**: the computer's env carries `ADE_LAUNCH_ID` and a one-time
   `ADE_LAUNCH_JOIN` code (HMAC under `CLOUD_LAUNCH_JOIN_KEY`, valid 30 minutes);
-  `cloudBootLaunch.ts` calls `POST /cloud/launches/:id/join` and completes the
-  returned Clerk ticket with no browser (`approveSignInLinkDirectly`), headless
-  Chromium as fallback, else `needs_approval` with one Approve tap. The join
+  `cloudBootLaunch.ts` / `cloudBootJoin.ts` call `POST /cloud/launches/:id/join`
+  and complete the returned Clerk ticket with no browser
+  (`approveSignInLinkDirectly`, retrying transient 5xx/429/408/network errors on
+  each step), headless Chromium as fallback, and automatic rejoin retries on
+  transient failure (collecting a late-approved session on `409 join_used`)
+  before ever reporting `needs_approval`. When `needs_approval` does occur on a
+  desktop launch, `cloudLaneComputerStages.ts` / `cloudLaunchDesktopApproval.ts`
+  approve the code silently through `/device/approve` and the hidden ticket
+  window (`openCloudApprovalWindow`), bound to the launch's owning account and
+  probing `GET /device/approve` before retrying ambiguous transport failures,
+  falling back to an inline confirmation banner only when the ticket path is
+  unavailable. The join
   first notes the address it came from, so Clerk's new-device email is not sent
   for the computer's own sign-in (`apps/account-directory/src/newDeviceEmail.ts`:
   the account server sends that email itself).
@@ -2795,6 +2823,14 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
+- **The right-click menu at rest** (desktop, web and the phone's long-press)
+  is the full menu, headed by what the computer is doing. Settle, Delete lane,
+  Copy and Open in web happen at once; Delete, Rename, Pin and Snooze go through
+  the account's session edits; Restart and Hand off wake the computer first.
+  Desktop: `useCloudLaneMenu.ts`, `sessionLifecycleActions.ts`,
+  `state/cloudSavedSessionEdits.ts`. Phone: `editSavedCloudSession` and
+  `cloudSessionRest` in `SyncService+Cloud.swift`. A chat deleted at rest stays
+  hidden for the first minute its computer is back, while it does the delete.
 - **Deleting a resting cloud lane** checks the account's resting backups first
   without waking. If a resting Linux computer has no saved backup record,
   `cloudLaneLife.workState` returns `canWakeToCheck: true` instead of

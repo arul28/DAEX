@@ -23,6 +23,7 @@ import {
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import type { OpenInTarget } from "../../../shared/editorTargets";
 import { buildDeeplink } from "../../../shared/deeplinks";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { buildWebClientUrl } from "../../../shared/webClientUrl";
 import { openExternalUrl } from "../../lib/openExternal";
 import { linkOwnershipFor } from "../../lib/linkOwnership";
@@ -40,6 +41,7 @@ import { promptDialog } from "../ui/dialog";
 import { branchNameProblem } from "../../../shared/laneBranchName";
 import { captureLaneSetupAnalytics } from "../../lib/laneSetupAnalytics";
 import type { LaneMenuShareArgs } from "../laneShare/useLaneShareMenu";
+import type { CloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 import { requirePin } from "../../state/repositoryScope";
 import { machineErrorText } from "../../lib/machineErrorText";
 import { BRAND } from "../../../shared/brand";
@@ -77,6 +79,8 @@ export type LaneMenuAction = {
   icon?: Icon;
   /** Shown dimmed and inert: a short reason on the right, the full one on hover. */
   disabledReason?: { short: string; detail: string };
+  /** Deletes something: drawn in the danger color. */
+  danger?: boolean;
 };
 
 /** A group entry that is not a row — today only the colour swatch grid. */
@@ -136,7 +140,24 @@ export type LaneMenuArgs = {
   omitTabActions?: boolean;
   /** Lane sharing entries (`useLaneShareMenu`), already addressed to the lane's machine. */
   share?: LaneMenuShareArgs | null;
+  /** The lane's DAEX Cloud computer (`useCloudLaneMenu`). While it rests, the menu holds only what works without it. */
+  cloud?: CloudLaneMenu | null;
+  /** Opens the lane in the Lanes tab, where the menu is not already there. */
+  onOpenInLanes?: () => void;
 };
+
+/** What a lane offers while its DAEX Cloud computer is asleep or deleted. */
+export function restingCloudLaneEntries(cloud: CloudLaneMenu, args: {
+  onManage: () => void;
+  onOpenInLanes?: () => void;
+}): LaneMenuAction[] {
+  return [
+    ...(cloud.wake ? [cloud.wake] : []),
+    ...(cloud.canManage ? [{ kind: "action", key: "manage", label: "Manage lane", icon: Gear, onSelect: args.onManage } as const] : []),
+    ...(args.onOpenInLanes ? [{ kind: "action", key: "open-in-lanes", label: "Open in Lanes", icon: GitBranch, onSelect: args.onOpenInLanes } as const] : []),
+    ...cloud.life,
+  ];
+}
 
 /**
  * Deliberately narrower than `prs/shared/laneBranchTargets`: the deep links
@@ -186,6 +207,8 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     openIn,
     runtimePin = null,
     omitTabActions = false,
+    cloud = null,
+    onOpenInLanes,
   } = args;
 
   const isInSplit = visibleLaneIds.includes(laneId);
@@ -198,6 +221,19 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
   const branch = branchNameFromRef(lane?.branchRef);
 
   const groups: LaneMenuGroup[] = [];
+  // Its DAEX Cloud computer rests: its own block, then the web and copy rows,
+  // read from what this window has. Nothing here asks (and so wakes) the computer.
+  const resting = Boolean(cloud?.rest);
+  const awakePin = resting ? null : runtimePin;
+  if (cloud?.rest) {
+    groups.push({
+      key: "cloud-rest",
+      entries: restingCloudLaneEntries(cloud, {
+        onManage: () => { onClose(); onManage(laneId); },
+        ...(onOpenInLanes ? { onOpenInLanes: () => { onClose(); onOpenInLanes(); } } : {}),
+      }),
+    });
+  }
 
   // ── Top group: the two things you do TO the lane, unlabelled because they
   //    are the first rows under the cursor and need no signpost.
@@ -223,11 +259,11 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       onSelect: () => { onClose(); onToggleWorkPin(pinId); },
     });
   }
-  if (top.length) groups.push({ key: "lane", entries: top });
+  if (top.length && !resting) groups.push({ key: "lane", entries: top });
 
   // ── Go to: surfaces outside this menu that show the same lane.
   const goTo: LaneMenuEntry[] = [];
-  if (lane && onOpenHistory) {
+  if (lane && onOpenHistory && !resting) {
     goTo.push({
       kind: "action",
       key: "commit-history",
@@ -236,7 +272,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       onSelect: () => { onClose(); onOpenHistory(laneId); },
     });
   }
-  if (lane?.worktreePath && !isRemoteProject) {
+  if (lane?.worktreePath && !isRemoteProject && !resting) {
     goTo.push({
       kind: "action",
       key: "reveal",
@@ -279,8 +315,8 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       onSelect: () => {
         onClose();
         void (async () => {
-          const repo = await fetchRepoForCopy(runtimePin);
-          const pr = runtimePin ? await window.ade.prs.getForLane(lane.id, runtimePin).catch(() => null) : null;
+          const repo = await fetchRepoForCopy(awakePin);
+          const pr = awakePin ? await window.ade.prs.getForLane(lane.id, awakePin).catch(() => null) : null;
           const ownership = await linkOwnershipFor(runtimePin);
           const url = buildDeeplink(
             {
@@ -306,7 +342,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
         })();
       },
     });
-    if (branch) {
+    if (branch && !resting) {
       copy.push({
         kind: "action",
         key: "copy-branch-link",
@@ -361,6 +397,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     });
   }
   if (copy.length) groups.push({ key: "copy", label: "Copy", entries: copy, submenu: true, icon: Copy });
+  if (resting) return groups;
 
   if (lane && openIn) {
     groups.push({
@@ -477,6 +514,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       // Lanes tab (split-open). Manage must stay on the surface that opened it.
       onSelect: () => { onClose(); onManage(laneId); },
     });
+    if (cloud) manage.push(...cloud.life);
   }
   if (deletableVisibleIds.length > 1) {
     manage.push({
@@ -534,7 +572,7 @@ async function renameLaneBranch(
     const current = check.branchRef;
     const next = (await promptDialog({
       title: "Rename branch",
-      message: <>The lane <b>{lane.name}</b> keeps its name. Only its branch changes.</>,
+      message: <>The lane <b>{laneDisplayName(lane)}</b> keeps its name. Only its branch changes.</>,
       defaultValue: current,
       confirmLabel: "Rename",
       validate: (value) => (value.trim() === current ? null : branchNameProblem(value)),
