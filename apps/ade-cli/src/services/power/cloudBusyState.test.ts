@@ -191,8 +191,8 @@ describe("cloud busy-state freshness & live RPC", () => {
       await keepAwake.tick();
     };
     try {
-      await check(0, ["lane_launch", "first_clone"]);
-      await check(5, ["lane_launch", "provider_sign_in"]);
+      await check(0, ["lane_launch", "project_opening", "first_clone"]);
+      await check(5, ["provider_sign_in"]);
       expect(reports).toEqual([true, true]);
       // A person's action: told at the next check, and never taken back.
       await keepAwake.noteUse();

@@ -36532,7 +36532,7 @@ async function runServe(
         // one goes to the account server, which wakes the machine for it.
         return {
           busy: busy || opening,
-          reasons: opening ? [...reasons, "unknown"] : reasons,
+          reasons: opening ? [...reasons, cloudKeepAwakeModule.CLOUD_PROJECT_OPENING_BUSY_REASON] : reasons,
           nextWakeAt,
           waitingOnPerson,
           laneSetups: facts.laneSetups ?? 0,

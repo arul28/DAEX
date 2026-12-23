@@ -190,8 +190,12 @@ export const CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS = 15 * 60_000;
 /** A busy Mac's use report goes this often (the server runs a command at most every 10 minutes; NoMac waits an hour). */
 export const CLOUD_MAC_BUSY_REPORT_MS = 5 * 60_000;
 
-/** What a new computer's launch does by itself: its clone, its lane's setup, and the wait for the provider's sign-in. */
-const LAUNCH_WORK_REASONS: ReadonlySet<string> = new Set([CLOUD_LAUNCH_HOLD, "first_clone", "setup", "lane_setup", "provider_sign_in"]);
+/** A project still boots here. It runs no agent work yet; the next check reads it. */
+export const CLOUD_PROJECT_OPENING_BUSY_REASON = "project_opening";
+/** What only a new computer's launch does. The wait for the provider's sign-in can outlast the launch's own hold. */
+const LAUNCH_HOLDS = [CLOUD_LAUNCH_HOLD, "provider_sign_in"];
+/** Those, and what runs beside them as the launch's part: its project's opening, its clone and its lane's setup. */
+const LAUNCH_WORK_REASONS: ReadonlySet<string> = new Set([...LAUNCH_HOLDS, CLOUD_PROJECT_OPENING_BUSY_REASON, "first_clone", "setup", "lane_setup"]);
 
 /** What the busy list reads, per runtime on this brain. */
 export type CloudBusyTerminal = {
@@ -398,7 +402,7 @@ export function decideCloudBusy(
 
 export type CloudKeepAwakeBusy = {
   busy: boolean;
-  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "setup", "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "unknown" (a read that failed, or a project still opening at the brain's start). */
+  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "setup", "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "project_opening" (a project still boots at the brain's start), "unknown" (a read that failed). */
   reasons: string[];
   /** When the machine's next timer is due (a scheduled wake-up, an automation), or null. */
   nextWakeAt?: number | null;
@@ -1335,7 +1339,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         lastPingAt = now();
       }
       if (state.busy && !usedBesidesLaunch
-        && !(state.reasons.includes(CLOUD_LAUNCH_HOLD) && state.reasons.every((reason) => LAUNCH_WORK_REASONS.has(reason)))) {
+        && !(LAUNCH_HOLDS.some((hold) => state.reasons.includes(hold)) && state.reasons.every((reason) => LAUNCH_WORK_REASONS.has(reason)))) {
         usedBesidesLaunch = true;
         // The server hears it at once.
         lastBusyReportAt = null;
