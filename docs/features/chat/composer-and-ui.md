@@ -373,7 +373,9 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
   a retry never writes twice. The brain writes the id on the message
   (`user_message.clientSendId`); a pane that sees it treats the send as
   delivered. A steer's first row carries it too (`chat.steer` takes
-  `clientSendId`); its later rows name only the steer.
+  `clientSendId`); its later rows name only the steer. A send through the
+  account's queue does the same: its retry goes under the same id, which the
+  account takes once, until the queue or the chat shows what became of it.
 - **A message to a busy chat** shows at Enter (`outgoingMessages.ts`), marked
   "Sending…", where it will stay: in the conversation, or in the queue above the
   box. It gives way to its row by send id or steer id. Several go out one after

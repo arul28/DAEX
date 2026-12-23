@@ -244,6 +244,11 @@ export function adeCloudQueueHoldsMessage(messageId: string): boolean {
   return false;
 }
 
+/** True when the account's queue shows this send as failed: sent again, it is a new message. */
+export function adeCloudQueueGaveUpOn(messageId: string): boolean {
+  return [...states.values()].some((state) => state.failed.some((message) => message.messageId === messageId));
+}
+
 /**
  * A send the queue took (`state: "sent"`): the row shows it at once, then
  * reads the server's copy once.
@@ -295,10 +300,12 @@ export async function cancelAdeCloudQueuedMessage(machineKey: string, chatId: st
   publish(key, { ...current, messages: current.messages.filter((message) => message.messageId !== messageId) });
 }
 
-/** Takes back a message the queue holds, by its id alone. False: it stays there, or the computer has it by now. */
+/** Takes back a message the queue holds, by its id alone. False: the queue doesn't hold it. Throws as `cancelAdeCloudQueuedMessage` does. */
 export async function takeBackAdeCloudQueuedMessage(messageId: string): Promise<boolean> {
   const held = [...states.values()].flatMap((state) => state.messages).find((message) => message.messageId === messageId);
-  return held ? cancelAdeCloudQueuedMessage(held.machineKey, held.chatId, messageId).then(() => true, () => false) : false;
+  if (!held) return false;
+  await cancelAdeCloudQueuedMessage(held.machineKey, held.chatId, messageId);
+  return true;
 }
 
 /**

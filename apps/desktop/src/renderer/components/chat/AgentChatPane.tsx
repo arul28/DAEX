@@ -707,7 +707,7 @@ import { carriedMachineFiles, draftContentFor, isSameMachine, type ComposerDraft
 import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
-import { adeCloudQueueHoldsMessage, cancelAdeCloudQueuedMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, refreshAdeCloudChatQueue, takeBackAdeCloudQueuedMessage, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
+import { adeCloudQueueGaveUpOn, adeCloudQueueHoldsMessage, cancelAdeCloudQueuedMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, refreshAdeCloudChatQueue, takeBackAdeCloudQueuedMessage, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
 import { cloudQueueWaitExpiresAtMs, cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { CloudComputerChangeStrip, useCloudComputerChange } from "./CloudComputerChangeStrip";
@@ -15802,19 +15802,25 @@ function AgentChatPaneContent({
     else toastForOtherChat(sessionId, titleElsewhere, notice.message);
   }, [toastForOtherChat]);
 
-  /** Takes a queued message back. False: that failed, so it stays in the queue and the agent still gets it. That is said. */
-  const cancelQueuedSteer = useCallback((
-    sessionId: string,
-    steerId: string,
-    pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current),
-  ): Promise<boolean> => withChatPin(pin, (chatPin) => agentChatApiRef.current.cancelSteer({ sessionId, steerId }, chatPin))
-    .then(() => true, (error: unknown) => {
+  /** Whether a queued message came off its queue. When that failed, it stays and the agent still gets it: that is said. */
+  const cameOffQueue = useCallback((sessionId: string, removal: Promise<unknown>): Promise<boolean> => (
+    removal.then((removed) => removed !== false, (error: unknown) => {
       noteForChat(sessionId, {
         message: `Couldn't remove the queued message: ${plainErrorText(error, CHAT_NO_ANSWER)}`,
         kind: "failure",
       }, "A message is still in the queue");
       return false;
-    }), [noteForChat]);
+    })
+  ), [noteForChat]);
+
+  /** Takes a queued message back (`cameOffQueue`). */
+  const cancelQueuedSteer = useCallback((
+    sessionId: string,
+    steerId: string,
+    pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current),
+  ): Promise<boolean> => cameOffQueue(sessionId, withChatPin(pin, async (chatPin) => {
+    await agentChatApiRef.current.cancelSteer({ sessionId, steerId }, chatPin);
+  })), [cameOffQueue]);
   useShownOutgoingMessages(renderedSessionId === selectedSessionId ? renderedSessionId : null, outgoing.shown, selectedEvents, cancelQueuedSteer);
 
   // Resend the most recent user message after a recoverable provider failure.
@@ -16745,12 +16751,14 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (!composerSessionId) return;
     for (const [identityKey, send] of unconfirmedSendsFor(composerSessionId)) {
-      if (!sendArrived(send)) continue;
-      markSendDelivered(send);
+      // The account's queue knows too: it shows the message as its own row, waiting or failed.
+      if (sendArrived(send) || adeCloudQueueHoldsMessage(send.clientSendId)) markSendDelivered(send);
+      else if (!adeCloudQueueGaveUpOn(send.clientSendId)) continue;
+      setError({ clearIf: (notice) => notice.unsent?.clientSendId === send.clientSendId });
       forgetUnconfirmedSend(identityKey, send.clientSendId);
     }
     clearDeliveredSendContent(composerSessionId);
-  }, [clearDeliveredSendContent, composerDraftStorageKeyValue, composerSessionId, deliveredReconcileEvents, sendArrived]);
+  }, [clearDeliveredSendContent, cloudQueue.failed, cloudQueue.messages, composerDraftStorageKeyValue, composerSessionId, deliveredReconcileEvents, sendArrived]);
   // The same words written into an empty composer at once (a restore of the
   // saved draft for this same chat, a put-back event) after the send was seen.
   useEffect(() => {
@@ -20915,7 +20923,10 @@ function AgentChatPaneContent({
       setError({ message: "This chat is still loading. Send again in a moment.", kind: "hint" });
       return "refused";
     }
-    const messageId = newClientSendId();
+    // These words went out before and nobody knows yet if they arrived: they go again under the same id, which the
+    // account takes once. The same key as any other send, so a retry that goes to the computer itself is one too.
+    const identityKey = `${chat.chatId}\u0000${JSON.stringify([text, [], [], null])}`;
+    const messageId = unconfirmedSend(identityKey)?.clientSendId ?? newClientSendId();
     // The box's agent: a model picked on another agent moves the chat to it, so the message shows as that
     // agent's and a gone computer's launch starts on it.
     const provider = sessionProvider ?? selectedSession?.provider ?? null;
@@ -20942,19 +20953,23 @@ function AgentChatPaneContent({
       contextAttachments: [], turnId: null, state: "sending", steerId: null, takenBackBy: null,
     });
     noteCloudQueuedSendBubble(messageId, sentAt);
+    const alreadyThere = countSentMessages(chat.chatId, [text], sentAt, { withoutClientSendId: true });
     takeSentTextFromDraft(draftStorageKeyAtSend, chat.chatId, sentDraft);
+    lastUserDraftTextRef.current = "";
     const takenBackBy = () => outgoingMessagesOf(chat.chatId).find((message) => message.clientSendId === messageId)?.takenBackBy ?? null;
+    // Taken back while the call was out, by its X or by Stop: it leaves the queue.
+    const staysInQueue = async () => !takenBackBy()
+      || !await cameOffQueue(chat.chatId, cancelAdeCloudQueuedMessage(chat.machineKey, chat.chatId, messageId));
     let inQueue = false;
     try {
       const answer = await send({ ...chat, messageId, text, provider, modelId: modelId || null, ...(settings ? { settings } : {}), ...(sizeId ? { sizeId } : {}) });
+      forgetUnconfirmedSend(identityKey, messageId);
       if (answer.state === "unsupported") return "unsupported";
       if (answer.state === "refused") {
         noteForChat(chat.chatId, { message: answer.message, kind: "status" });
         return "refused";
       }
-      // Taken back while the call was out, by its X or by Stop.
-      inQueue = !takenBackBy()
-        || !await cancelAdeCloudQueuedMessage(chat.machineKey, chat.chatId, messageId).then(() => true, () => false);
+      inQueue = await staysInQueue();
       if (!inQueue) return "refused";
       // Queued: the chat shows it as its own queued row (`adeCloudChatQueue.ts`),
       // and the chat stays selected with the launch's card.
@@ -20969,9 +20984,18 @@ function AgentChatPaneContent({
     } catch (sendError) {
       // The account may have it all the same. Then the chat shows it, and the words stay out of the box.
       await refreshAdeCloudChatQueue(chat.machineKey, chat.chatId);
-      inQueue = adeCloudQueueHoldsMessage(messageId);
-      if (inQueue) return "sent";
-      noteForChat(chat.chatId, { message: errorMessage(sendError), kind: "status" });
+      const inDoubt: UnconfirmedSend = {
+        clientSendId: messageId, sessionId: chat.chatId, texts: [text], submittedAt: sentAt, alreadyThere, draftText: sentDraft,
+      };
+      if (sendArrived(inDoubt) || adeCloudQueueHoldsMessage(messageId)) {
+        forgetUnconfirmedSend(identityKey, messageId);
+        inQueue = await staysInQueue();
+        return inQueue ? "sent" : "refused";
+      }
+      if (!adeCloudQueueGaveUpOn(messageId)) rememberUnconfirmedSend(identityKey, inDoubt);
+      noteForChat(chat.chatId, {
+        message: errorMessage(sendError), kind: "status", unsent: { clientSendId: messageId, texts: [text], submittedAt: sentAt, alreadyThere },
+      });
       return "refused";
     } finally {
       const dropped = takenBackBy() === "cancel";
@@ -20981,11 +21005,11 @@ function AgentChatPaneContent({
         putUnsentSendInSavedDraft(draftStorageKeyAtSend, {
           text: sentDraft, attachments: [], attachmentDraftIds: [], contextAttachments: [],
           iosContextItems: [], appControlContextItems: [], builtInBrowserContextItems: [],
-        }, null, true);
+        }, messageId, true);
       }
       setChatSending(chat.chatId, false);
     }
-  }, [attachments.length, buildDeferredSessionUpdate, chatForeignPin, contextAttachments.length, draftStore, flushPendingComposerDraftWrite, modelId, noteCloudQueuedSendBubble, noteForChat, putUnsentSendInSavedDraft, selectedSession?.provider, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
+  }, [attachments.length, buildDeferredSessionUpdate, cameOffQueue, chatForeignPin, contextAttachments.length, countSentMessages, draftStore, flushPendingComposerDraftWrite, modelId, noteCloudQueuedSendBubble, noteForChat, putUnsentSendInSavedDraft, selectedSession?.provider, sendArrived, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
 
   // Apply the pick on a limited chat after its model and controls render.
   const latestComposerPick = useRef(0);
@@ -22768,7 +22792,7 @@ function AgentChatPaneContent({
         const { steerId, queued } = steerResult ?? { steerId: null, queued: false };
         if (heldElsewhere) {
           // In the account's queue. A draft a shared lane keeps for its owner stays there.
-          if (await takeBackAdeCloudQueuedMessage(sendId)) {
+          if (await cameOffQueue(sessionId, takeBackAdeCloudQueuedMessage(sendId))) {
             putBackInDraft();
             return null;
           }
@@ -23131,6 +23155,7 @@ function AgentChatPaneContent({
     noteCloudQueuedSendBubble,
     putUnsentSendInSavedDraft,
     flushPendingComposerDraftWrite,
+    cameOffQueue,
     cancelQueuedSteer,
     takeSentTextFromDraft,
     noteForChat,
@@ -29197,6 +29222,7 @@ function AgentChatPaneContent({
             failed={cloudQueue.failed.filter((message) => !message.launchId || message.launchId !== followedCloudLaunchId)}
             style={RUNTIME_BANNER_STYLE}
             onPutBack={(message) => {
+              forgetDeliveredSend(message.messageId);
               setDraft((current) => draftWithPutBack(current, message.text));
               cloudQueue.dismiss(message.messageId);
             }}
