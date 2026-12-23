@@ -138,6 +138,8 @@ it("isolates project credentials, freezes writes and keeps the original project 
   await open;
   await web("machines/old-key", "DELETE");
   expect(await (await removal).json()).toEqual({ cursor: before.cursor + 2 });
+  // A removal ends every sign-in from an earlier second: the one of `call` too, on a slow computer.
+  exec("delete from revoked_machines");
   // Past the limit on open waits (Cloudflare's own is 32,768), the web app can read a 503: a 200 makes it ask again at once.
   for (let i = 0; i < 32_768; i++) sockets.add({});
   const refused = await web("projects/changes?since=" + (before.cursor + 2));
