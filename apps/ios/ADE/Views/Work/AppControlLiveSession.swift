@@ -397,7 +397,7 @@ struct AppControlViewerPreview {
   /// Draws the controlling bar and menus (`-adePreviewScreen app-control-viewer-control`).
   var controlling = false
   /// Nil draws an older host: plain keys only, no right-click or drag.
-  var capabilities: AppControlControlCapabilities? = .preview
+  var capabilities: AppControlControlCapabilities? = .live
   var windows: [AppControlSyncWindow] = [
     AppControlSyncWindow(id: "page-1", title: "Ghost", active: true),
     AppControlSyncWindow(id: "page-2", title: "Settings", active: false),
