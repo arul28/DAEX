@@ -19,9 +19,10 @@ export type AgentChatApi = Window["ade"]["agentChat"];
 
 /**
  * The personal chat adapter. It is bound to one machine when it is made, so
- * its event feed needs no pin (a pin passed to it is ignored).
+ * its event feed and its sends need no pin (a pin passed to it is ignored).
  */
 export type MachineBoundAgentChatApi = AgentChatApi & {
+  send(args: Parameters<AgentChatApi["send"]>[0]): ReturnType<AgentChatApi["send"]>;
   onEvent(listener: (event: Parameters<Parameters<AgentChatApi["onEvent"]>[0]>[0]) => void): () => void;
   slashCommands(args: Parameters<AgentChatApi["slashCommands"]>[0]): ReturnType<AgentChatApi["slashCommands"]>;
   getImageDataUrl(path: string): Promise<{ dataUrl: string }>;

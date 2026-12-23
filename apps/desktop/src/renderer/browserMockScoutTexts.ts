@@ -3,7 +3,7 @@ import { BRAND } from "../shared/brand";
 import { SCOUT_TEXTING_ASK, SCOUT_TEXTING_QUESTION_ID, SCOUT_TEXTING_REQUEST_METADATA_KEY } from "../shared/scoutTexting";
 
 /**
- * `?mockScoutTexts=<off|flow|pending|problem|on|other>`: texting a scout
+ * `?mockScoutTexts=<off|flow|pending|problem|expired|on|other|hidden>`: texting a scout
  * (`adeCloud.accountCall({ call: "scoutTexts" })`). Set up, switch and turn off
  * work, and asking the scout raises its setup card in the chat. `flow` is `off`
  * whose first text comes in 5 s after a number is given.
@@ -24,7 +24,8 @@ export function installBrowserMockScoutTexts(ade: any, { scoutId, otherScoutId, 
       : mode === "on" ? on(scoutId)
         : mode === "other" ? on(otherScoutId)
           : mode === "hidden" ? { state: "hidden" }
-            : { state: "off" };
+            : mode === "expired" ? { state: "off", problem: { kind: "expired", at: Date.now() } }
+              : { state: "off" };
   let givenAt = 0;
 
   const chatSend = ade.agentChat?.send;

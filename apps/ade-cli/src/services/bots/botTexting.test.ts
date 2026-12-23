@@ -38,9 +38,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       hasMore: false,
     });
   }) as typeof fetch;
-  let row: { botId: BotId; at: string } | null = { botId: SCOUT, at: "1" };
+  type Row = { botId: BotId; at: string } | null;
+  let row: Row = { botId: SCOUT, at: "1" };
   /** What the account says, before this computer has heard it. */
-  let news: typeof row = null;
+  let news: Row = null;
   const start = () => {
     const texting = createBotTexting({
       texting: () => row,
