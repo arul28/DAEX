@@ -2346,6 +2346,13 @@ export class RemoteConnectionService {
     return decodeRemoteRuntimeHandoffStoragePreflightResult(value);
   }
 
+  async validateProjectDestination(targetId: string, input: CreateProjectInput) {
+    const result = await this.callMachine(this.requireTarget(targetId), "projects.validateDestination", asRecord(input));
+    const rootPath = asRecord(result).rootPath;
+    if (typeof rootPath !== "string" || !rootPath) throw new Error("Could not verify the destination folder.");
+    return { rootPath };
+  }
+
   async createProject(
     targetId: string,
     input: CreateProjectInput,

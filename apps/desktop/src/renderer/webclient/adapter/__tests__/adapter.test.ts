@@ -10,6 +10,7 @@ import type {
   SyncTerminalDataPayload,
   SyncTerminalSnapshotPayload,
 } from "../../../../shared/types/sync";
+import { createWebGithubDirectNamespace } from "../../github/directAdapter";
 import { createAdeWebAdapter } from "../index";
 import {
   SESSION_LIFECYCLE_DISCONNECTED_MESSAGE,
@@ -70,6 +71,40 @@ describe("createAdeWebAdapter", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("initializes a manually created repository only after checking installation access and both ref lists", async () => {
+    const { namespace } = createWebGithubDirectNamespace({
+      getAccessToken: async () => "fixture", captureSessionLease: () => ({ userId: "account" }),
+      getDirectoryBaseUrl: () => "https://directory.example",
+    });
+    const repo = { id: 23, owner: { login: "octo" }, name: "project", private: true, permissions: { push: true } };
+    let installed = false;
+    let tags = ["v1"];
+    const writes: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+      const { hostname, pathname } = new URL(url);
+      if (hostname === "directory.example") return Response.json({ accessToken: "fixture", useForSec: 3600 });
+      if (options.method === "PUT" || options.method === "POST") {
+        writes.push(pathname);
+        return Response.json({}, { status: 201 });
+      }
+      if (pathname === "/user/installations") return Response.json({ installations: [{
+        id: 5, account: { login: "octo" }, permissions: { contents: "write" },
+      }] });
+      if (pathname.endsWith("/repositories")) return Response.json({ repositories: installed ? [repo] : [] });
+      if (pathname.endsWith("/branches")) return Response.json([]);
+      if (pathname.endsWith("/tags")) return Response.json(tags);
+      return Response.json(repo);
+    });
+    const input = { personalLogin: "octo", name: "project", isPrivate: true, existingEmptyRepo: true };
+    await expect(namespace.createProjectRepository(input)).rejects.toMatchObject({ code: "github_app_repo_create_needs_approval" });
+    installed = true;
+    await expect(namespace.createProjectRepository(input)).rejects.toThrow(/empty/);
+    expect(writes).toEqual([]);
+    tags = [];
+    expect(await namespace.createProjectRepository(input)).toMatchObject({ owner: "octo", name: "project", isPrivate: true });
+    expect(writes).toEqual(["/repos/octo/project/contents/README.md"]);
   });
 
   it("settles a pinned call with its issuing bearer when a different adapter observes sign-out first", async () => {

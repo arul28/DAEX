@@ -58,6 +58,7 @@ export const EVENTS = Object.freeze({
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
+  ARTIFACTS: "ade_artifacts",
   FREE_MODELS_REFUSED: "ade_free_models_refused",
   FREE_MODELS_BAR: "ade_free_models_bar",
   JEV_BONUS: "ade_jev_bonus",
@@ -205,6 +206,20 @@ export const PROPERTIES = Object.freeze({
   REASON: "reason",
   SAMPLE_WEIGHT: "sample_weight",
   PLAN: "plan",
+  // Zero-GitHub onboarding, Focus Home, Publish to GitHub, Artifacts health, and $50/day backstop.
+  HAS_PROJECTS: "has_projects",
+  PROJECT_COUNT_BUCKET: "project_count_bucket",
+  FREE_GITHUB_GATE_MODE: "free_github_gate_mode",
+  DESTINATION: "destination",
+  CHECKOUT_MODE: "checkout_mode",
+  WAIT_MS: "wait_ms",
+  STORAGE_KIND: "storage_kind",
+  CREDENTIAL_SOURCE: "credential_source",
+  FAILURE_KIND: "failure_kind",
+  SPEND_MICROS: "spend_micros",
+  ACTIVE_ACCOUNT_COUNT: "active_account_count",
+  OPERATION: "operation",
+  HTTP_STATUS: "http_status",
 });
 
 /**
@@ -407,6 +422,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
+  EVENTS.ARTIFACTS,
   EVENTS.GITHUB_APP_CONNECT,
   EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
 ]);
@@ -1939,7 +1955,245 @@ export const dashboardSpec = Object.freeze({
           "The newest answers, first question shown. Every question's answer is in PostHog's Surveys page for the survey.",
           eventsTable({
             event: EVENTS.SURVEY_SENT,
-            select: ["timestamp", "properties.$survey_name", "properties.$survey_response", "properties.app_version"],
+            select: ["timestamp", "properties.$survey_name", "properties.$survey_response", "properties.surface", "properties.app_version"],
+          }),
+        ),
+      ],
+    },
+    {
+      key: "zero-github-onboarding-artifacts",
+      name: "ADE - Zero-GitHub onboarding & Artifacts health",
+      description: "Focus Home zero-GitHub instant starts, first-turn conversion, post-reply tour outcomes, Publish to GitHub conversion, Artifacts proxy and auto-save limits, on-demand copy outcomes, $50/day unverified backstop safety, and Web vs Desktop surveys.",
+      pinned: true,
+      insights: [
+        insight(
+          "zero-github-home-to-first-turn-funnel",
+          "Focus Home to first completed turn funnel",
+          "Accounts landing on Focus Home -> attempting a prompt -> sending a prompt -> completing a work session within 7 days. Real users only.",
+          funnel({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Saw Focus Home", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "home_landing_seen"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Attempted prompt", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "home_prompt_attempted"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Sent prompt", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "home_prompt_sent"),
+                ],
+              }),
+              eventNode(EVENTS.WORK_SESSION_COMPLETED, "Completed first turn", {
+                properties: [PERSON_ACTIVITY],
+              }),
+            ],
+            dateFrom: "-30d",
+            windowInterval: 7,
+          }),
+        ),
+        insight(
+          "focus-home-prompts-by-destination",
+          "Focus Home prompts by destination and checkout mode",
+          "Prompts sent from Focus Home over the last 30 days split by destination (new_hosted, existing_github, existing_daex, existing_local) and checkout_mode (primary vs new_lane).",
+          trends({
+            series: [eventNode(EVENTS.FEATURE_USED, "Prompts sent", {
+              properties: [
+                eventProperty(PROPERTIES.FEATURE, "home"),
+                eventProperty(PROPERTIES.ACTION, "home_prompt_sent"),
+              ],
+            })],
+            breakdowns: [PROPERTIES.DESTINATION, PROPERTIES.CHECKOUT_MODE],
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "instant-zero-github-project-outcomes",
+          "Instant zero-GitHub hosted projects and auto-open chat",
+          "Daily instant hosted project creations (completed vs failed) alongside auto-open cloud chat outcomes (opened, deferred_hidden, timed_out, connect_failed).",
+          trends({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Instant project created", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "instant_project_created"),
+                  eventProperty(PROPERTIES.OUTCOME, "completed"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Instant project failed", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "instant_project_created"),
+                  eventProperty(PROPERTIES.OUTCOME, "failed"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Cloud chat auto-opened", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "cloud_chat_auto_opened"),
+                  eventProperty(PROPERTIES.OUTCOME, "opened"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Cloud chat auto-open failed/timeout", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "home"),
+                  eventProperty(PROPERTIES.ACTION, "cloud_chat_auto_opened"),
+                  eventProperty(PROPERTIES.OUTCOME, ["timed_out", "connect_failed"]),
+                ],
+              }),
+            ],
+            dateFrom: "-30d",
+            interval: "day",
+          }),
+        ),
+        insight(
+          "tour-funnel-by-trigger-and-surface",
+          "Onboarding tour started, completed, and skipped by trigger",
+          "Tour lifecycle on Desktop and Web split by trigger (post_first_reply vs manual) and surface over the last 30 days.",
+          trends({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Tour started", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "onboarding"),
+                  eventProperty(PROPERTIES.ACTION, "onboarding_tour_started"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Tour completed", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "onboarding"),
+                  eventProperty(PROPERTIES.ACTION, "onboarding_tour_completed"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Tour skipped", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "onboarding"),
+                  eventProperty(PROPERTIES.ACTION, "onboarding_tour_skipped"),
+                ],
+              }),
+            ],
+            breakdowns: [PROPERTIES.TRIGGER, PROPERTIES.SURFACE],
+            dateFrom: "-30d",
+            interval: "week",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "publish-to-github-funnel",
+          "Publish to GitHub conversion and failure breakdown",
+          "Publish starts, completions, and failures over the last 30 days split by storage_kind (daex vs local), credential_source, trigger, and failure_kind.",
+          trends({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Publish started", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "projects"),
+                  eventProperty(PROPERTIES.ACTION, "publish_started"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Publish completed", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "projects"),
+                  eventProperty(PROPERTIES.ACTION, "publish_completed"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Publish failed", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "projects"),
+                  eventProperty(PROPERTIES.ACTION, "publish_failed"),
+                ],
+              }),
+            ],
+            breakdowns: [PROPERTIES.STORAGE_KIND, PROPERTIES.FAILURE_KIND],
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "artifacts-server-and-autosave-health",
+          "Artifacts proxy, storage caps, and auto-save health",
+          "Server-side ade_artifacts events (5xx, 413 push limits, quota/daily limits, 80%/100% storage thresholds, publish moves) over the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.ARTIFACTS, "Artifacts events")],
+            breakdowns: [PROPERTIES.ACTION, PROPERTIES.HTTP_STATUS],
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "project-copy-and-autosave-client-health",
+          "On-demand copy outcomes and client auto-save skips",
+          "On-demand project copy engine outcomes (registered, found, clone, failed) and client-side auto-save skipped-file / cap-hit events over the last 30 days.",
+          trends({
+            series: [
+              eventNode(EVENTS.FEATURE_USED, "Project copy", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "projects"),
+                  eventProperty(PROPERTIES.ACTION, "project_copy"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Auto-save skipped file", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "artifacts"),
+                  eventProperty(PROPERTIES.ACTION, "auto_save_skipped_file"),
+                ],
+              }),
+              eventNode(EVENTS.FEATURE_USED, "Auto-save cap hit", {
+                properties: [
+                  eventProperty(PROPERTIES.FEATURE, "artifacts"),
+                  eventProperty(PROPERTIES.ACTION, "auto_save_cap_hit"),
+                ],
+              }),
+            ],
+            breakdown: PROPERTIES.OUTCOME,
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "unverified-backstop-and-gate-safety",
+          "Unverified $50/day backstop and free GitHub gate safety",
+          "Free GitHub gate admissions, IP rate-limit fallback refusals, and $25 warning / $50 backstop trips (ade_cloud_safety) over the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.CLOUD_SAFETY, "Safety events", {
+              properties: [
+                eventProperty(PROPERTIES.STEP, [
+                  "free_github_gate_admitted",
+                  "unverified_ip_rate_limited",
+                  "unverified_backstop_warn",
+                  "unverified_backstop_tripped",
+                ]),
+              ],
+            })],
+            breakdown: PROPERTIES.STEP,
+            dateFrom: "-30d",
+            interval: "day",
+            display: "ActionsBarValue",
+          }),
+        ),
+        insight(
+          "surveys-by-surface",
+          "In-app surveys shown, sent, and dismissed by surface",
+          "Survey funnel across Desktop and hosted Web (survey shown, survey sent, survey dismissed) split by surface over the last 30 days.",
+          trends({
+            series: [
+              eventNode(EVENTS.SURVEY_SHOWN, "Shown"),
+              eventNode(EVENTS.SURVEY_SENT, "Sent"),
+              eventNode(EVENTS.SURVEY_DISMISSED, "Dismissed"),
+            ],
+            breakdown: PROPERTIES.SURFACE,
+            dateFrom: "-30d",
+            interval: "week",
+            display: "ActionsBarValue",
           }),
         ),
       ],

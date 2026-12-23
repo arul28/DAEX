@@ -1,4 +1,8 @@
-import { sameRepositoryNow } from "../../state/accountProjectListStore";
+import { readHostedProject } from "../../../shared/adeCloud/accountReader";
+import { copyOperations } from "../../../shared/projectCopyPlan";
+import { webSurveys } from "./surveys";
+import { readAccountProjectList, sameRepositoryNow, subscribeAccountProjectList } from "../../state/accountProjectListStore";
+import { canonicalAccountProjectOrigin, publishedOriginOf } from "../../state/publishedOrigin";
 import type {
   AdeAccountMachine,
   AdeAccountMachinePairResult,
@@ -15,6 +19,7 @@ import type {
   SyncRemoteCommandAction,
   UpdateImpact,
   CloneProjectInput,
+  WebCreateGithubRepoInput,
 } from "../../../shared/types";
 import { markExpected } from "../../../shared/expectedError";
 import { parseRuntimeUpdateImpact, UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
@@ -35,9 +40,9 @@ import { resolveMachinePresence } from "../../../shared/types/power";
 import { wakeWebCloudMachine } from "../workspace/webCloudMachines";
 import { adeCloudLaneIndexKnown, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { accountProjectOrigins } from "../../../shared/accountProject";
+import { accountProjectOrigins, type AccountProjectMetadata } from "../../../shared/accountProject";
 import { ADE_CLOUD_NAME, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
-import { createAdeCloudAccountReader } from "../../../shared/adeCloud/accountReader";
+import { createAdeCloudAccountReader, type AdeCloudReadScope } from "../../../shared/adeCloud/accountReader";
 import { SAVED_CHATS_MACHINE_PREFIX, savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { runAdeCloudAccountCall, type AdeCloudAccountCallFn } from "../../../shared/adeCloud/accountCalls";
 import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
@@ -253,6 +258,8 @@ export function createFederatedWebAdapter({
     adapter: AdeWebAdapter;
     /** The account answers this binding (`isAccountAnsweredPin`): no machine client to follow. */
     accountAnswered?: boolean;
+    /** What the account reader reads for this binding. Its origin follows a publish to GitHub. */
+    readScope?: AdeCloudReadScope;
   }>();
   const adapters = new Set<AdeWebAdapter>([fallbackAdapter]);
   let currentAdapter = fallbackAdapter;
@@ -497,10 +504,45 @@ export function createFederatedWebAdapter({
   // resting cloud computer, reads with no computer awake. Its GitHub reads use
   // the fallback adapter's GitHub client, which follows the account's grant.
   const adeCloudReader = createAdeCloudAccountReader({
+    hosted: async (input) => readHostedProject(input, await accountClient.readAccountProjects(),
+      accountClient.getDirectoryBaseUrl(), await accountClient.getAccessToken()),
     cloud: () => webAccountCloudApi(accountClient),
     github: () => fallbackAdapter.ade.githubDirect?.request ?? null,
     accountCall: () => ((call) => runAdeCloudAccountCall(webAccountCloudApi(accountClient), call)) as AdeCloudAccountCallFn,
   });
+
+  /** A binding's origin, or the GitHub one when its project was published since the binding was made. */
+  const currentOriginOf = (binding: RemoteBinding): string | null => {
+    const list = readAccountProjectList();
+    return (list.state === "ready" ? publishedOriginOf(binding, list.projects) : null) ?? binding.gitOriginUrl ?? null;
+  };
+
+  /**
+   * Publish to GitHub (here or on another device) changed a project's origin:
+   * the open tabs and their readers leave the DAEX repository. The adapters
+   * stay, so chats and subscriptions go on.
+   */
+  const followPublishedOrigins = (): void => {
+    const list = readAccountProjectList();
+    if (list.state !== "ready") return;
+    for (const { readScope } of adaptersByBinding.values()) {
+      const origin = readScope ? publishedOriginOf({ gitOriginUrl: readScope.origin }, list.projects) : null;
+      if (readScope && origin) readScope.origin = origin;
+    }
+    const moved = (binding: RemoteBinding): RemoteBinding => {
+      const origin = isAdeCloudBinding(binding) ? publishedOriginOf(binding, list.projects) : null;
+      if (!origin) return binding;
+      const readScope = adaptersByBinding.get(binding.key)?.readScope;
+      if (readScope) readScope.origin = origin;
+      return { ...binding, gitOriginUrl: origin };
+    };
+    const openBindings = workspace.openBindings.map(moved);
+    if (activeBinding) activeBinding = moved(activeBinding);
+    if (openBindings.every((entry, index) => entry === workspace.openBindings[index])) return;
+    workspace = { ...workspace, openBindings };
+    persist();
+  };
+  const stopFollowingPublishedOrigins = subscribeAccountProjectList(followPublishedOrigins);
 
   /** One adapter per binding the account answers, over a stand-in client that never dials. */
   const accountAnsweredAdapterFor = (
@@ -508,21 +550,22 @@ export function createFederatedWebAdapter({
     options?: { inheritActiveOrigin?: boolean },
   ): AdeWebAdapter => {
     const existing = adaptersByBinding.get(binding.key);
-    if (existing?.accountAnswered) return existing.adapter;
+    if (existing?.accountAnswered) {
+      // The project moved to GitHub, or its address is known now: read there from here.
+      if (existing.readScope && binding.gitOriginUrl) existing.readScope.origin = currentOriginOf(binding);
+      return existing.adapter;
+    }
     const inheritActiveOrigin = options?.inheritActiveOrigin !== false;
-    const client = createAdeCloudSyncClient({
-      binding,
-      reader: adeCloudReader,
-      scope: {
-        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
-        // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
-        origin: binding.gitOriginUrl ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
-        machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
-      },
-    });
+    const readScope: AdeCloudReadScope = {
+      // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
+      // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
+      origin: currentOriginOf(binding) ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
+      machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
+    };
+    const client = createAdeCloudSyncClient({ binding, reader: adeCloudReader, scope: readScope });
     const adapter = createAdeWebAdapter(client, [], accountClient);
     adapter.bindProject(projectInfo(binding), binding.projectId);
-    adaptersByBinding.set(binding.key, { kind: "project", targetId: binding.targetId, client, adapter, accountAnswered: true });
+    adaptersByBinding.set(binding.key, { kind: "project", targetId: binding.targetId, client, adapter, accountAnswered: true, readScope });
     adapters.add(adapter);
     return adapter;
   };
@@ -709,13 +752,18 @@ export function createFederatedWebAdapter({
     if (!origin) return null;
     const open = workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && sameRepositoryNow(normalizeGitRemoteIdentity(entry.gitOriginUrl ?? null), origin));
     if (open) return open;
-    let accountProjectId = `repo:${origin}`;
+    const accountProjectId = `repo:${origin}`;
     try {
       const list = await accountClient.readAccountProjects();
       const project = list.state === "ready"
         ? list.projects.find((entry) => accountProjectOrigins(entry).includes(origin))
         : undefined;
-      if (project) accountProjectId = project.id;
+      if (project) return adeCloudBinding({
+        accountProjectId: project.id,
+        displayName: project.displayName ?? project.name,
+        gitOriginUrl: copy?.gitOriginUrl ?? null,
+        iconDataUrl: project.iconSource ? project.iconDataUrl ?? null : copy?.iconDataUrl ?? null,
+      });
     } catch (error) {
       // The repository's address names the tab until the account answers.
       console.warn("[ade-web] account projects read failed; the ADE Cloud tab is named by the repository address", error);
@@ -745,11 +793,12 @@ export function createFederatedWebAdapter({
    */
   const openAdeCloudProject = (projectId: string, given: OpenProjectBinding | null | undefined): RemoteBinding => {
     const known = isAdeCloudBinding(given) ? given : workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && entry.projectId === projectId);
+    const row = readAccountProjectList().projects.find((entry) => entry.id === projectId);
     const binding = adeCloudBinding({
       accountProjectId: projectId,
-      displayName: known?.displayName ?? projectId,
-      gitOriginUrl: known?.gitOriginUrl ?? null,
-      iconDataUrl: known?.iconDataUrl ?? null,
+      displayName: row?.displayName ?? row?.name ?? known?.displayName ?? projectId,
+      gitOriginUrl: (known ? currentOriginOf(known) : null) ?? (row ? canonicalAccountProjectOrigin(row) : null),
+      iconDataUrl: row?.iconSource ? row.iconDataUrl ?? null : known?.iconDataUrl ?? null,
     });
     return commitRestingBinding(binding);
   };
@@ -964,12 +1013,15 @@ export function createFederatedWebAdapter({
     // Add project on the web puts a GitHub repository on the account, with
     // this browser's own account token: no computer needed (S13).
     // The caller records the added row (`noteAccountProjectChange`).
+    accountMetadata: (id: string, patch: AccountProjectMetadata) => accountClient.updateProjectMetadata(id, patch),
     async accountAdd(origin: string) {
       return await accountClient.addAccountProject(origin);
     },
     // A connected machine read a changed list from the account: read it too.
     onAccountListChanged(cb: () => void) {
-      return manager.subscribeAccountProjectsChanged(cb);
+      const stopHost = manager.subscribeAccountProjectsChanged(cb);
+      const stopDirectory = accountClient.watchProjects?.(cb);
+      return () => { stopHost(); stopDirectory?.(); };
     },
     async setRecentPinned() {
       return await listRecent();
@@ -1619,7 +1671,7 @@ export function createFederatedWebAdapter({
         const result = await machinesOverrides.connect(machineKey);
         if (!result.ok) throw markExpected(new Error(result.message), "network");
       },
-      callRemote: async (targetId, params) => {
+      callRemote: async (targetId, params, options) => {
         // A saved machine this tab has not dialed yet: a background dial, never
         // undoing the person's Disconnect. One that does not answer is off.
         if (manager.getClient(targetId)?.getStatus().state !== "connected") {
@@ -1631,17 +1683,23 @@ export function createFederatedWebAdapter({
           const name = getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.target.name?.trim() || "that computer";
           throw new AdeExpectedError(`${BRAND.NAME} on ${name} is too old for ${BRAND.BOTS_NAME}. Update it, then try again.`, "environment");
         }
-        return await client.sendCommand("bots.call", params, { projectId: null });
+        return await client.sendCommand("bots.call", params, {
+          projectId: null,
+          ...(typeof options?.timeoutMs === "number" ? { timeoutMs: options.timeoutMs } : {}),
+        });
       },
       // `bots.adoptChat`: only a machine this tab already reaches (the chat is on it); an older one says so.
-      callRemoteMethod: async (targetId, method, params) => {
+      callRemoteMethod: async (targetId, method, params, options) => {
         const client = manager.getClient(targetId);
         if (!client || client.getStatus().state !== "connected") throw markExpected(new Error("The machine is not connected."), "network");
         if (method !== "bots.adoptChat" || !clientSupportsAction(client, method)) {
           const name = getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.target.name?.trim() || "that computer";
           throw new AdeExpectedError(`${BRAND.NAME} on ${name} is too old to make a chat a ${BRAND.BOT_NOUN}. Update it, then try again.`, "environment");
         }
-        return await client.sendCommand(method, params, { projectId: null });
+        return await client.sendCommand(method, params, {
+          projectId: null,
+          ...(typeof options?.timeoutMs === "number" ? { timeoutMs: options.timeoutMs } : {}),
+        });
       },
       pairMachineKey: async (machineKey) => {
         const result = await machinesOverrides.connect(machineKey);
@@ -1673,6 +1731,25 @@ export function createFederatedWebAdapter({
     machines: machinesOverrides,
     app: appOverrides,
     personalChats: personalChatsOverrides,
+    analytics: { surveys: webSurveys(accountClient) },
+    githubDirect: {
+      createProjectRepository: (input: WebCreateGithubRepoInput) => {
+        const direct = fallbackAdapter.ade.githubDirect;
+        if (typeof direct?.createProjectRepository !== "function") {
+          return Promise.reject(new Error("Creating a GitHub repository requires updating DAEX."));
+        }
+        return direct.createProjectRepository(input);
+      },
+    },
+    accountProjects: { list: () => accountClient.readAccountProjects() },
+    projects: {
+      ...copyOperations(async <T>(method: string, args: object, id?: string | null) => {
+        const target = id || activeBinding?.targetId;
+        const client = target && manager.getClient(target);
+        if (!client) throw new Error("Connect to this computer and try again.");
+        return await client.sendCommand(method, { ...args }, { projectId: null }) as T;
+      }),
+    },
     project: projectOverrides,
     remoteRuntime: remoteRuntimeOverrides,
   };
@@ -2017,6 +2094,7 @@ export function createFederatedWebAdapter({
       return () => activeAdapterListeners.delete(listener);
     },
     dispose() {
+      stopFollowingPublishedOrigins();
       webBots.dispose();
       invalidationDispose();
       managerDispose();

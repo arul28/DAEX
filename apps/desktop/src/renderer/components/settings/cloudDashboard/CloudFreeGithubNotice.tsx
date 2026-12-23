@@ -65,6 +65,9 @@ export function freePlanGithubHold(account: CloudAccountState | null | undefined
   if (plan.state === "refused") return null;
   const github = plan.github;
   if (!github || github.state === "ok") return null;
+  // When the zero-GitHub gate is open on the server, never hold on `no_github`.
+  const gateOpen = (account as CloudAccountState & { freeGithubGate?: "on" | "open" }).freeGithubGate === "open";
+  if (gateOpen && github.state === "no_github") return null;
   return {
     reason: github.state,
     oldEnoughAt: github.oldEnoughAt,
@@ -90,7 +93,11 @@ export function cloudFreeGithubHoldTitle(hold: CloudFreeGithubHoldFacts, purpose
   const who = hold.githubLogin ? `Your GitHub account ${hold.githubLogin}` : "Your GitHub account";
   switch (hold.reason) {
     case "no_github":
-      return purpose === "credits" ? CLOUD_CONNECT_GITHUB_TITLE : `Connect GitHub to unlock ${BRAND.NAME} Free Models`;
+      return purpose === "credits"
+        ? CLOUD_CONNECT_GITHUB_TITLE
+        : hold.canUnlockWithCard
+          ? `${BRAND.NAME} Free Models: add GitHub or a card`
+          : `Connect GitHub to unlock ${BRAND.NAME} Free Models`;
     case "too_new":
       return `${who} is new`;
     case "used":

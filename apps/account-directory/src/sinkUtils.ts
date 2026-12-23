@@ -5,6 +5,10 @@
  * belongs to, and how a limit var is read.
  */
 
+export function discardBody(response: Pick<Response, "body">) {
+  if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
+}
+
 export const DAY_MS = 86_400_000;
 
 /**
@@ -135,11 +139,12 @@ export function dailyLimitVar(raw: string | undefined, fallback: number): number
  * decides what that means for its answer and its log line.
  */
 export async function readBoundedBytes(
-  request: Request,
+  request: Pick<Request, "headers" | "body">,
   maxBytes: number,
 ): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; reason: "too_large" }> {
   const declared = Number(request.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
+    discardBody(request);
     return { ok: false, reason: "too_large" };
   }
   const body = request.body;

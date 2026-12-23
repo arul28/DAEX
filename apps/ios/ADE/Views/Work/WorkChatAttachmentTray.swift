@@ -417,6 +417,7 @@ func workChatInputCanSend(
 ) -> Bool {
   let readyAttachments = workChatInputReadyAttachments(attachments)
   return baseEnabled
+    && readyAttachments.count <= workChatInputAttachmentLimit
     && !workChatInputHasLoadingAttachments(attachments)
     && !workChatInputHasFailedAttachments(attachments)
     && (
@@ -451,12 +452,36 @@ func workChatInputAttachment(from image: UIImage, filename: String? = nil, id: U
   )
 }
 
+/// A list over the per-message limit (a failed message joined with files added
+/// meanwhile) with the tile that says how many to remove. A list within the
+/// limit has no such tile.
+func workChatInputMarkingLimit(_ attachments: [WorkChatInputAttachment]) -> [WorkChatInputAttachment] {
+  let files = attachments.filter { !workChatInputAttachmentIsLimitNotice($0) }
+  let extra = files.count - workChatInputAttachmentLimit
+  guard extra > 0 else { return files }
+  return files + [WorkChatInputAttachment(
+    filename: "attachment-limit",
+    state: .failed("A message takes up to \(workChatInputAttachmentLimit) attachments. Remove \(extra) to send it.")
+  )]
+}
+
+/// What the tile above says, for the composer's own error line.
+func workChatInputLimitMessage(_ attachments: [WorkChatInputAttachment]) -> String? {
+  attachments.first(where: workChatInputAttachmentIsLimitNotice)?.errorMessage
+}
+
+/// `reserved`: the files of a message that is being sent and is not accepted
+/// yet. It comes back here if its start fails, so its files hold their slots.
 @MainActor
-func workChatInputPasteImages(_ images: [UIImage], into attachments: Binding<[WorkChatInputAttachment]>) {
+func workChatInputPasteImages(
+  _ images: [UIImage],
+  into attachments: Binding<[WorkChatInputAttachment]>,
+  reserved: Int = 0
+) {
   guard !images.isEmpty else { return }
   var next = attachments.wrappedValue
   next.removeAll { $0.filename == "attachment-limit" }
-  let availableSlots = max(0, workChatInputAttachmentLimit - next.count)
+  let availableSlots = max(0, workChatInputAttachmentLimit - next.count - reserved)
   for image in images.prefix(availableSlots) {
     let id = UUID()
     if let attachment = workChatInputAttachment(from: image, filename: "pasted-\(id.uuidString.prefix(8)).jpg", id: id) {
@@ -472,7 +497,9 @@ func workChatInputPasteImages(_ images: [UIImage], into attachments: Binding<[Wo
   if images.count > availableSlots {
     next.append(WorkChatInputAttachment(
       filename: "attachment-limit",
-      state: .failed("You can attach up to \(workChatInputAttachmentLimit) images at a time.")
+      state: .failed(reserved > 0
+        ? "Wait until your last message starts, then add more images."
+        : "You can attach up to \(workChatInputAttachmentLimit) images at a time.")
     ))
   }
   attachments.wrappedValue = next
@@ -980,8 +1007,12 @@ struct WorkChatInputAttachmentTray: View {
       // An upload that failed while this chat was not on screen posted a
       // notification nobody heard, and the draft kept the tile `.ready`. The
       // tracker still holds that failure, so a restored tile shows it with Retry.
-      .onChange(of: attachments.map(\.id), initial: true) { _, _ in
+      .onChange(of: attachments.map(\.id), initial: true) { old, new in
         markStoredUploadFailures()
+        // A removed file can bring the message back within its limit.
+        if new.count < old.count, attachments.contains(where: workChatInputAttachmentIsLimitNotice) {
+          attachments = workChatInputMarkingLimit(attachments)
+        }
       }
       .onChange(of: openRequest?.wrappedValue) { _, requested in
         guard let requested else { return }

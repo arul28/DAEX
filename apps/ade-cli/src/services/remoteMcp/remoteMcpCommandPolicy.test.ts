@@ -12,6 +12,10 @@ describe("checkRemoteAdeCommand", () => {
   it.each([
     ["write", "a socket path in place of the command word", ["/Users/u/.ade/sock/ade.sock", "mcp", "token", "create"]],
     ["write", "a leading global flag", ["--headless", "lanes", "create"]],
+    ["write", "publishing source", ["projects", "publish-github"]],
+    ["write", "publishing through the short verb", ["projects", "publish"]],
+    ["write", "publishing through the singular command", ["project", "publish-github"]],
+    ["write", "publishing through both aliases", ["project", "publish"]],
     ["write", "managing ADE MCP", ["mcp", "token", "create"]],
     ["write", "account tokens behind a flag or --", ["account", "--", "token", "create"]],
     ["write", "an account token through actions, split spelling", ["actions", "run", "account", "createToken"]],

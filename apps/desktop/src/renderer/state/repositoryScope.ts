@@ -24,15 +24,18 @@ import {
 import type { OpenProjectBinding } from "../../shared/types";
 import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
+import { sameMachineKey } from "../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
+import { arePathsEqual } from "../lib/pathUtils";
 import { originUrlForBinding, subscribeProjectOriginMemory } from "../components/lanes/laneMachines";
 import { useStableBinding } from "./laneMachineRouting";
-import { useRemoteTargetState, withMachineTimeout } from "./projectMachines";
+import { useRemoteTargetMachineKey, useRemoteTargetState, withMachineTimeout } from "./projectMachines";
 import {
   useAccountProjectList,
   useRepositoryCopies,
   useRepositoryReader,
   useStartOn,
+  useThisMachineKey,
   type AccountProjectListState,
   type StartOnState,
 } from "./useRepositoryCopies";
@@ -50,6 +53,8 @@ function repositoryTabForBinding(
   binding: OpenProjectBinding | null,
   list: AccountProjectListState,
   originUrl: string | null = binding?.gitOriginUrl ?? null,
+  /** The account machine key of the binding's own computer; null while it is not known. */
+  machineKey: string | null = null,
 ): RepositoryTab | null {
   if (!binding) return null;
   const repoKey = accountRepoScopeKey(originUrl);
@@ -71,6 +76,15 @@ function repositoryTabForBinding(
       repoKeys: [repoKey],
     };
   }
+  if (list.state === "ready") {
+    // Two computers can hold unrelated projects at one path, so a copy counts
+    // only on the binding's own computer. DAEX Cloud binds the account id.
+    const matched = list.projects.find((row) => (binding.kind === "remote" && row.id === binding.projectId)
+      || row.copies.some((copy) => sameMachineKey(copy.machineKey, machineKey)
+        && ((binding.kind === "remote" && copy.checkoutId === binding.projectId)
+          || (Boolean(binding.rootPath) && arePathsEqual(copy.rootPath, binding.rootPath)))));
+    if (matched) return repositoryTabFromAccountProject(matched, { iconDataUrl });
+  }
   return thisComputerOnlyTab({ rootPath: binding.rootPath, displayName: binding.displayName, iconDataUrl });
 }
 
@@ -79,6 +93,13 @@ function tabIdentity(tab: RepositoryTab | null): string {
   return tab.kind === "account"
     ? `${tab.id}\n${tab.displayName}\n${tab.iconDataUrl ?? ""}\n${tab.repoKeys.join(",")}`
     : `${tab.id}\n${tab.displayName}\n${tab.iconDataUrl ?? ""}`;
+}
+
+/** The account machine key of a binding's computer: this computer's for a local one, else its target's. */
+function useBindingMachineKey(binding: OpenProjectBinding | null): string | null {
+  const thisMachineKey = useThisMachineKey(binding?.kind === "local");
+  const targetKey = useRemoteTargetMachineKey(binding?.kind === "remote" ? binding.targetId : null);
+  return binding?.kind === "local" ? thisMachineKey : targetKey;
 }
 
 /** The repository the window shows, held by identity so effects keyed on it do not restart. */
@@ -90,9 +111,10 @@ export function useActiveRepositoryTab(): RepositoryTab | null {
   // change to this binding's origin renders the caller again.
   const readOrigin = useCallback(() => originUrlForBinding(binding), [binding]);
   const originUrl = useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
+  const machineKey = useBindingMachineKey(binding);
   const tab = useMemo(
-    () => repositoryTabForBinding(binding, list, originUrl),
-    [binding, list, originUrl],
+    () => repositoryTabForBinding(binding, list, originUrl, machineKey),
+    [binding, list, machineKey, originUrl],
   );
   const held = useRef(tab);
   if (tabIdentity(held.current) !== tabIdentity(tab)) held.current = tab;
@@ -266,15 +288,15 @@ export function useCopyPick(scope: string, active = true): CopyPick {
     setReadSlot(slot);
     setPicked(slot ? readCopyPick(slot) : null);
   }
-  const pin = useStableBinding(pins.find((candidate) => candidate.key === picked) ?? pins[0] ?? null);
+  const pickedPin = useStableBinding(pins.find((candidate) => candidate.key === picked) ?? pins[0] ?? null);
   return useMemo(() => ({
     pins,
-    pin,
+    pin: pickedPin,
     pick: (key: string | null) => {
       setPicked(key);
       if (slot) writeCopyPick(slot, key);
     },
-  }), [pin, pins, slot]);
+  }), [pickedPin, pins, slot]);
 }
 
 // ── One subscription for each machine ───────────────────────────────────────

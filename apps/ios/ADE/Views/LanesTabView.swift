@@ -533,6 +533,7 @@ struct LanesTabView: View, Equatable {
     return LaneStartOnContext(
       accountProjectId: project.id,
       projectName: project.name,
+      accountProject: project,
       candidates: resolveStartOn(candidates, lastMachineKey: StartOnMemory.lastMachine(for: project.id)),
       focusedKey: focusedKey,
       connect: { candidate in
@@ -550,6 +551,9 @@ struct LanesTabView: View, Equatable {
         case .success(let copy):
           return await awaitStartOnLanes(machineKey: copy.phoneKey, name: candidate.name)
         }
+      },
+      onCopied: { candidate, phoneKey in
+        await awaitStartOnLanes(machineKey: phoneKey, name: candidate.name)
       }
     )
   }

@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as runner from "./remoteMcpRunner";
 import { buildCliPlan } from "../../cli";
 import type { RemoteMcpConnectionSummary, RemoteMcpScope } from "../../../../desktop/src/shared/types/remoteMcp";
 import type { RemoteMcpEvents } from "./remoteMcpEvents";
@@ -38,6 +39,57 @@ function everyInput(tool: TypedTool): Record<string, unknown> {
 // The typed tools hand their argv to `ade`, on this computer or another one,
 // so every flag they emit has to be one the CLI still accepts.
 describe("ADE MCP typed tools", () => {
+  it("copies a missing hosted project once before running the requested tool in that checkout", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-copy-"));
+    const gitOriginUrl = "https://git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+    const project = { rootPath, gitOriginUrl, displayName: "Private", projectId: "local-copy", lastOpenedAt: 1 };
+    const projects: typeof project[] = [];
+    const commands: string[] = [];
+    const child = vi.spyOn(runner, "runAdeForRemote").mockImplementation(async ({ cwd, argv }) => {
+      commands.push(argv[0]!);
+      if (argv[0] === "projects") {
+        expect(argv).toContain("--path=" + path.dirname(rootPath));
+        projects.push(project);
+      } else {
+        expect(cwd).toBe(rootPath);
+      }
+      return { exitCode: 0, stdout: JSON.stringify(argv[0] === "projects" ? project : []),
+        stderr: "", timedOut: false, truncated: false, durationMs: 1 };
+    });
+    try {
+      const protocol = createRemoteMcpProtocol({
+        machineName: () => "Box", listProjects: () => projects, record: () => {},
+        machines: {
+          thisMachine: () => ({ key: "box", name: "Box" }), roster: async () => [],
+          resolve: async () => ({ kind: "error", message: "" }), unavailableReason: () => null,
+          forward: async () => ({ content: [] }),
+        },
+        events: {} as RemoteMcpEvents,
+      });
+      const call = (scope: RemoteMcpScope) => protocol.handleRpc({ id: scope, label: scope, scope } as RemoteMcpConnectionSummary, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+          name: "lanes_list", arguments: { project: gitOriginUrl, clone: true, cloneDir: path.dirname(rootPath) },
+        },
+      });
+      expect((await call("read"))?.result).toMatchObject({ isError: true });
+      expect(commands).toEqual([]);
+      for (let i = 0; i < 2; i++) {
+        expect((await call("write"))?.result).toMatchObject({ structuredContent: { project: { path: rootPath } } });
+      }
+      expect(commands).toEqual(["projects", "lanes", "lanes"]);
+      const raw = await protocol.handleRpc({ id: "write", label: "write", scope: "write" } as RemoteMcpConnectionSummary, {
+        jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+          name: "daex", arguments: { args: ["projects", "clone", gitOriginUrl, "--json"], cloneDir: path.dirname(rootPath) },
+        },
+      });
+      expect(raw?.result).not.toHaveProperty("isError", true);
+      expect(commands.at(-1)).toBe("projects");
+    } finally {
+      child.mockRestore();
+      fs.rmSync(rootPath, { recursive: true, force: true });
+    }
+  });
+
   it.each(TYPED_TOOLS.map((tool) => [tool.name, tool] as const))("%s builds argv the CLI accepts", (_name, tool) => {
     const built = tool.build(everyInput(tool));
     if (!("argv" in built)) throw new Error(`${tool.name} did not build: ${built.error}`);

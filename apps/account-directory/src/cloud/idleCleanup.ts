@@ -66,7 +66,7 @@ import {
  *
  * The computer is deleted without a wake, and only when it rested with every
  * lane's work saved (`saveBeforeDelete`, `laneBackups.ts`): before each rest
- * its own ADE saves a backup of each lane's work that is not on GitHub
+ * its own ADE saves a backup of each lane's unpushed work
  * (commits and uncommitted files; ignored files stay out). Nothing is
  * committed to a branch or pushed. A computer whose lanes are not all saved
  * is kept: the person is told why (in-app and by email,
@@ -365,7 +365,7 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
   return {
     subject: `${label} was deleted after ${daysText(idleMs)} unused`,
     text: [
-      `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use. DAEX saved its work that wasn't on GitHub first (nothing was pushed)${branch ? `; the lane's branch is ${branch}` : ""}. A new computer for the lane gets that work back, and you can download it in DAEX.`,
+      `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use. DAEX saved its work first (nothing was pushed).${branch ? ` The lane uses branch ${branch}.` : ""} A new computer for the lane gets that work back, and you can download it in DAEX.`,
       laneKept ? "The lane and its chats stay. Your next message to the lane makes a new computer from the branch." : "",
     ].filter(Boolean).join("\n"),
   };

@@ -627,6 +627,17 @@ describe("ADE MCP across the account's computers", () => {
     }, key);
     expect(hoisted.body?.result.isError).not.toBe(true);
     expect(forwarded).toEqual([{ name: "ade", arguments: { args: ["chat", "models", "--text"] } }]);
+
+    const copy = { method: "tools/call", params: { name: "daex", arguments: {
+      args: ["lanes", "list", "--machine", SECOND.name, "--project", "example/app", "--clone", "--clone-dir", "~/Code"],
+    } } };
+    const readOnly = studio.createToken({ label: "Reader", scope: "read" });
+    expect((await mcp(Object.assign(studio, { vault, settings }), readOnly.token, copy, key)).body?.result.isError).toBe(true);
+    expect(forwarded).toHaveLength(1);
+    await mcp(Object.assign(studio, { vault, settings }), token, copy, key);
+    expect(forwarded[1]).toEqual({ name: "ade", arguments: {
+      args: ["lanes", "list"], project: "https://github.com/example/app.git", clone: true, cloneDir: "~/Code",
+    } });
   });
 
   it("saves and clears an owner-configured bearer push webhook without exposing the secret", async () => {

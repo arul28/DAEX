@@ -616,6 +616,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
   let catalog: Catalog?
   let earnedHours: EarnedHours?
   let freePlan: FreePlan?
+  let freeGithubGate: String?
   let planCleanup: PlanCleanup?
   let planCleanupDone: PlanCleanupDone?
   let timedWakesCancelled: TimedWakesCancelled?
@@ -647,7 +648,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey {
     case plan, rules, planId, hours, extraHours, disk, computers, recentUse, billing, catalog
-    case earnedHours, freePlan, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
+    case earnedHours, freePlan, freeGithubGate, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
   }
 
   init(from decoder: Decoder) throws {
@@ -664,6 +665,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     catalog = c.lenient(Catalog.self, forKey: .catalog)
     earnedHours = c.lenient(EarnedHours.self, forKey: .earnedHours)
     freePlan = c.lenient(FreePlan.self, forKey: .freePlan)
+    freeGithubGate = c.lenient(String.self, forKey: .freeGithubGate)
     planCleanup = c.lenient(PlanCleanup.self, forKey: .planCleanup)
     planCleanupDone = c.lenient(PlanCleanupDone.self, forKey: .planCleanupDone)
     timedWakesCancelled = c.lenient(TimedWakesCancelled.self, forKey: .timedWakesCancelled)

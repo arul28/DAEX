@@ -225,26 +225,17 @@ export function SignInSheetDialog({
 export function SignInAccountNote({ providerLabel, expectedAccount }: { providerLabel: string; expectedAccount: string | null | undefined }) {
   const account = expectedAccount?.trim() || null;
   return (
-    <div role="note">
-      <Banner
-        layout="inline"
-        // A note to read, not news: no live region.
-        announce={false}
-        model={account
-          ? {
-            id: "sign-in-account-note",
-            tone: "warning",
-            icon: <UserFocus size={14} weight="bold" />,
-            title: `Sign in as ${account}.`,
-            detail: `Your browser can be on another account. Check the name on ${providerLabel}'s page before you approve.`,
-          }
-          : {
-            id: "sign-in-account-note",
-            tone: "warning",
-            icon: <UserFocus size={14} weight="bold" />,
-            title: `Check the account on ${providerLabel}'s page before you approve.`,
-          }}
-      />
+    // A quiet line to read, not a box and not news: no frame, no live region.
+    <div role="note" className="flex items-start gap-2 text-[12px] leading-[18px] text-muted-fg">
+      <UserFocus size={14} aria-hidden className="mt-[2px] shrink-0" />
+      <span className="min-w-0 [overflow-wrap:anywhere] [text-wrap:pretty]">
+        {account ? (
+          <>
+            <span className="font-semibold text-fg">Sign in as {account}.</span>
+            {` Your browser can be on another account. Check the name on ${providerLabel}'s page before you approve.`}
+          </>
+        ) : `Check the account on ${providerLabel}'s page before you approve.`}
+      </span>
     </div>
   );
 }
@@ -579,29 +570,75 @@ export function SignInSuccess({
 }
 
 /**
+ * What went wrong, as plain lines with no frame: for the chat card, which is
+ * a frame already and holds the actions in its footer.
+ */
+function SignInPlainProblem({
+  title,
+  detail,
+  tone = "crit",
+  live = true,
+  children,
+}: {
+  title: string;
+  detail?: string | null;
+  tone?: "crit" | "neutral";
+  live?: boolean;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div role={live ? (tone === "crit" ? "alert" : "status") : undefined} className="flex items-start gap-2 text-[12px] leading-[18px]">
+      <WarningCircle size={15} weight="fill" aria-hidden className={`mt-[1.5px] shrink-0 ${tone === "crit" ? "text-error" : "text-muted-fg"}`} />
+      <div className="flex min-w-0 flex-col items-start gap-[2px] [overflow-wrap:anywhere] [text-wrap:pretty]">
+        <span className="text-[13px] font-semibold text-fg">{title}</span>
+        {detail ? <span className="text-muted-fg">{detail}</span> : null}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** "Copy details for support" as a quiet line, not a full-width button. */
+function CopyReportLine({ report }: { report: string }) {
+  const { copy, copied } = useCopyToClipboard();
+  return (
+    <button
+      type="button"
+      className="mt-[4px] inline-flex items-center gap-[5px] rounded-[4px] text-muted-fg underline-offset-2 hover:text-fg hover:underline"
+      onClick={() => void copy(report)}
+    >
+      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
+      {copied ? "Copied" : "Copy details for support"}
+    </button>
+  );
+}
+
+/**
  * The sign-in finished on another account than the one ADE expected: "This
  * is B, not A", then Keep B or Try again. The new login is already saved;
- * Keep accepts it, Try again runs the sign-in once more.
+ * Keep accepts it, Try again runs the sign-in once more. `plain`: the words
+ * alone, for the chat card, whose footer has the two buttons.
  */
 export function SignInMismatch({
   expected,
   actual,
-  onKeep,
-  onTryAgain,
+  ...rest
 }: {
   expected: string;
   actual: string;
-  onKeep: () => void;
-  onTryAgain: () => void;
-}) {
+} & ({ plain: true } | { plain?: false; onKeep: () => void; onTryAgain: () => void })) {
+  const title = `This is ${actual}, not ${expected}.`;
+  const detail = `The browser approved another account. Keep it, or sign in again with ${expected}.`;
+  if (rest.plain) return <SignInPlainProblem title={title} detail={detail} />;
+  const { onKeep, onTryAgain } = rest;
   return (
     <Banner
       layout="inline"
       model={{
         id: "sign-in-mismatch",
         tone: "error",
-        title: `This is ${actual}, not ${expected}.`,
-        detail: `The browser approved another account. Keep it, or sign in again with ${expected}.`,
+        title,
+        detail,
         actions: [
           { label: "Try again", onClick: onTryAgain, variant: "primary" },
           { label: `Keep ${actual}`, onClick: onKeep, variant: "secondary" },
@@ -625,6 +662,7 @@ export function SignInFailure({
   report,
   tone = "crit",
   live = true,
+  plain = false,
   children,
 }: {
   title: string;
@@ -634,9 +672,19 @@ export function SignInFailure({
   tone?: "crit" | "neutral";
   /** False when the caller already wraps it in a live region. */
   live?: boolean;
+  /** No frame: for the chat card, which is a frame already. */
+  plain?: boolean;
   /** Extra lines under the cause (the account it had before). */
   children?: React.ReactNode;
 }) {
+  if (plain) {
+    return (
+      <SignInPlainProblem title={title} detail={detail} tone={tone} live={live}>
+        {children}
+        {report ? <CopyReportLine report={report} /> : null}
+      </SignInPlainProblem>
+    );
+  }
   const extra = children || report ? (
     <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
       {children}

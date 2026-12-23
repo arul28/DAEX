@@ -100,6 +100,8 @@ type LaneServiceLike = {
     },
     options?: LaneCreateRuntimeOptions,
   ) => Promise<LaneSummary>;
+  /** Lists lanes in the project (used when launching into the primary checkout). */
+  list?: (args?: { includeArchived?: boolean; includeStatus?: boolean }) => Promise<LaneSummary[]>;
   /** The project's new-lane defaults, plus its default and primary branches. */
   getNewLaneDefaults?: () => NewLaneDefaultsSnapshot;
   /** Catches the main checkout's branch up with HEAD (`laneService.syncPrimaryLaneBranch`). */
@@ -873,7 +875,15 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     let lane: LaneSummary;
     let branchNote: string | null = null;
     let mainNotes: Promise<string[]> = Promise.resolve([]);
-    if (config?.mode === "existing") {
+    if (config?.mode === "primary") {
+      record.hotSpare = "off";
+      if (!deps.laneService.list) throw new Error("This runtime cannot resolve the primary checkout lane.");
+      const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
+      const primaryLane = lanes.find((entry) => entry.laneType === "primary");
+      if (!primaryLane) throw new Error("Primary checkout lane was not found for this project.");
+      record.snapshot.laneId = primaryLane.id;
+      lane = primaryLane;
+    } else if (config?.mode === "existing") {
       record.hotSpare = "off";
       if (!config.branchRef) throw new Error("Importing a branch needs a branch ref.");
       if (!deps.laneService.importBranch) throw new Error("This runtime cannot import an existing branch.");

@@ -7,11 +7,14 @@ import type { CloudDb } from "./store";
  *
  * A switch with a deploy variable is held under it: the variable is the
  * highest the switch may go (`off` there is a hard off whatever the row
- * says). A switch with no row reads its first value, which is always off;
+ * says). A switch with no row reads its first value, the default;
  * for the numbers (`ad_discount_pct`, `ad_window_minutes`, the `*_minutes`
  * ones) it is the starting value.
  */
 export const CLOUD_SETTINGS = {
+  free_github_gate: ["on", "open"],
+  unverified_daily_warn_usd: ["25", "10", "50", "100"],
+  unverified_daily_cap_usd: ["50", "25", "100", "200"],
   /** Sponsored cards and the Index (`gravity.ts`); held under `GRAVITY_ADS`. */
   gravity_ads: ["off", "testers", "all"],
   /** Real ads and real Index picks instead of Gravity's test ads; held under `GRAVITY_LIVE` (`1`). */
@@ -119,7 +122,7 @@ export function isCloudSettingValue<K extends CloudSettingKey>(key: K, value: un
   return typeof value === "string" && (CLOUD_SETTINGS[key] as readonly string[]).includes(value);
 }
 
-/** Every switch as stored, each missing or unknown one at its first value (off). One read. */
+/** Every switch as stored, each missing or unknown one at its first value. One read. */
 export async function readCloudSettings(env: CloudDb): Promise<CloudSettings> {
   const rows = await env.DB.prepare("select key, value from cloud_settings where key in (select value from json_each(?))")
     .bind(JSON.stringify(Object.keys(CLOUD_SETTINGS))).all<{ key: string; value: string }>();
@@ -145,13 +148,16 @@ export function heldUnder<K extends CloudSettingKey>(key: K, value: CloudSetting
 }
 
 /** Writes one switch and its change log row in one batch. */
-export async function writeCloudSetting<K extends CloudSettingKey>(env: CloudDb, key: K, value: CloudSettingValue<K>, note: string | null, now: number): Promise<void> {
+export async function writeCloudSetting<K extends CloudSettingKey>(env: CloudDb, key: K, value: CloudSettingValue<K>, note: string | null, now: number, trip = false): Promise<void> {
   await env.DB.batch([
     // `updated_at` is when the value last changed (a re-ask keys on it): writing the same value again keeps it.
     env.DB.prepare(`
       insert into cloud_settings (key, value, updated_at) values (?, ?, ?)
       on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at where cloud_settings.value <> excluded.value
     `).bind(key, value, now),
+    ...(trip ? [env.DB.prepare(`insert into cloud_settings (key,value,updated_at)
+      select 'unverified_backstop_tripped_at', ?, ? where changes() = 1
+      on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at`).bind(String(now), now)] : []),
     ownerLogStatement(env, now, "setting", null, { key, value, note }),
   ]);
 }

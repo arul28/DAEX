@@ -6,6 +6,7 @@
  * `ade_request_id`, which is the launch id.
  */
 
+import { GIT_ORIGIN } from "../../../account-directory/src/artifacts/contract";
 import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   cloudCatalogOf,
@@ -52,7 +53,7 @@ export type { CloudLaneWithoutComputer } from "../../../account-directory/src/cl
  * the machine list show the new name.
  */
 export function cloudLaneConfig(config: ChatLaunchLaneConfig | null | undefined): ChatLaunchLaneConfig {
-  if (config?.mode === "existing") return config;
+  if (config?.mode === "existing" || config?.mode === "primary") return config;
   const autoName = !config || config.autoName === true;
   const { autoName: _autoName, ...base }: ChatLaunchLaneConfig = config ?? { mode: "new" };
   return { ...base, mode: "new", start: { ...(base.start ?? DEFAULT_LANE_START), on: "remote" }, ...(autoName ? { autoName: true } : {}) };
@@ -71,7 +72,7 @@ export function cloudLaunchLaneFields(
   return {
     name,
     ...(lane.mode === "existing" && lane.branchRef ? { existingBranch: lane.branchRef } : {}),
-    ...(lane.mode !== "existing" && lane.start?.from === "branch" && lane.start.branch ? { from: lane.start.branch } : {}),
+    ...(lane.mode === "new" && lane.start?.from === "branch" && lane.start.branch ? { from: lane.start.branch } : {}),
     ...(lane.mode !== "existing" && lane.autoName ? { autoName: true as const } : {}),
     ...(color ? { color } : {}),
   };
@@ -455,9 +456,11 @@ export function githubRepoOf(originUrl: string | null | undefined): { identity: 
   return identity && match ? { identity, owner: match[1]!, repo: match[2]! } : null;
 }
 
-/** True for a GitHub origin: ADE Cloud sets up GitHub repositories only. */
-function isGithubOrigin(originUrl: string | null | undefined): boolean {
-  return githubRepoOf(originUrl) != null;
+/** Match the same canonical hosted origins accepted by the launch Worker. */
+export function daexCloudClone(originUrl: string | null | undefined) {
+  const identity = originUrl?.trim().replace(/^https:\/\//, "").replace(/\.git$/, "") ?? "";
+  const match = GIT_ORIGIN.exec(identity);
+  return match ? { identity, cloneUrl: `https://${identity}.git`, repoName: match[1]! } : null;
 }
 
 /** A start refusal: the sentence, and a short form for a narrow prompt box. */
@@ -474,11 +477,11 @@ export function cloudLaneLaunchStartRefusal(input: { args: ChatLaunchArgs; origi
     return { message: "A chat launch needs its first message.", short: "Add a message first." };
   }
   if (!args.cloud?.sizeId) return { message: `Pick a size for the ${BRAND.CLOUD_NAME} computer.`, short: "Pick a size first." };
-  if (!isGithubOrigin(input.originUrl)) {
-    const message = `${BRAND.CLOUD_NAME} needs this project on GitHub.`;
+  if (!daexCloudClone(input.originUrl) && !githubRepoOf(input.originUrl)) {
+    const message = `${BRAND.CLOUD_NAME} needs a project synced with DAEX or GitHub.`;
     // Another host's origin: Publish can't add a second one, so no way through here.
-    if (input.originUrl?.trim()) return { message, short: "Needs GitHub." };
-    return { message, short: "Needs GitHub.", code: "no_github" };
+    if (input.originUrl?.trim()) return { message, short: "Needs a synced project." };
+    return { message, short: "Needs a synced project.", code: "no_github" };
   }
   if (args.laneConfig?.start?.on === "uncommitted") {
     return {

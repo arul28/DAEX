@@ -1,5 +1,6 @@
+import { canonicalCloneUrl, parseCodeHostRemote } from "../../../../desktop/src/shared/codeHost";
 import {
-  githubRepoIdentityFromOrigin,
+  accountProjectOriginUrl,
   githubRepoKey,
   type AccountProjectView,
 } from "../../../../desktop/src/shared/accountProject";
@@ -88,12 +89,45 @@ export function resolveAccountProject(
   return { kind: "found", project, ids, repoKeys, name };
 }
 
+/** Whether `value` is an address (`https://...`, `ssh://...`, `git@host:...`), not a name, an id or a path. */
+export function isProjectUrl(value: string): boolean {
+  return /^(?:[a-z][a-z0-9+.-]+:\/\/|[^\s/\\@:]+@[^\s/\\:]+:)/i.test(value.trim());
+}
+
+/**
+ * The address to clone, for a GitHub or DAEX project address; null for any
+ * other host. It is built again from its parts, so a user name, a password or
+ * a token in the typed address is never sent to another computer or logged.
+ */
+export function projectCloneUrl(value: string): string | null {
+  const ref = isProjectUrl(value) ? parseCodeHostRemote(value) : null;
+  return ref && (ref.kind === "daex" || ref.kind === "github") ? canonicalCloneUrl(ref) : null;
+}
+
+/** A unique, live account project, or a GitHub owner/name even before sync.
+ * Never guess among duplicate display names or use a removed project. */
+export function remoteProjectOrigin(selector: string, projects: readonly AccountProjectView[]): string | null {
+  if (isProjectUrl(selector)) return projectCloneUrl(selector);
+  const parsed = parseAccountProjectSelector(selector);
+  if (parsed) {
+    const resolved = resolveAccountProject(parsed, Object.fromEntries(projects.map((p) => [p.id, p])));
+    if (resolved.kind !== "found") return null;
+    if (resolved.project) return accountProjectOriginUrl(resolved.project) || null;
+    return parsed.kind === "repo" ? "https://" + parsed.repoKey.slice("repo:".length) : null;
+  }
+  const lower = selector.trim().toLowerCase();
+  const named = projects.filter((p) => p.removedAt === null && !p.mergedInto
+    && (p.name.toLowerCase() === lower || p.displayName?.toLowerCase() === lower));
+  if (named.length > 1) throw new Error("More than one account project has this name. Pass its account project id.");
+  return named.length === 1 ? accountProjectOriginUrl(named[0]!) || null : null;
+}
+
 /** Whether a registry row is a copy of the resolved project: by its account link, else by its origin. */
 export function recordMatchesAccountProject(
   record: { accountProjectId?: string | null; gitOriginUrl?: string | null },
   resolved: Extract<ResolvedAccountProject, { kind: "found" }>,
 ): boolean {
   if (record.accountProjectId && resolved.ids.has(record.accountProjectId)) return true;
-  const identity = githubRepoIdentityFromOrigin(record.gitOriginUrl ?? null);
+  const identity = parseCodeHostRemote(record.gitOriginUrl);
   return identity !== null && resolved.repoKeys.has(identity.repoKey.toLowerCase());
 }

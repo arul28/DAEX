@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { materializePrimaryPaths } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -616,16 +618,28 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     ...overrides,
   });
 
-  it("waits to report state=done until background environment setup finishes cleanly, then refreshes a drifted snapshot", async () => {
+  it("restores a lean primary before chat, reports its resolved lane and refreshes after background setup", async () => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir });
+    git("init", "-q", "-b", "main");
+    git("config", "daex.leanPrimary", "true");
+    fs.mkdirSync(path.join(dir, "src"));
+    const file = path.join(dir, "src/app.ts");
+    fs.writeFileSync(file, "export {}");
+    git("add", "src/app.ts");
+    git("update-index", "--skip-worktree", "src/app.ts");
+    fs.unlinkSync(file);
+    const laneId = crypto.randomUUID();
+    let partial: boolean | undefined;
+    let ready = false;
     const reports: CloudLaunchStagesUpdate[] = [];
     const refreshes: Array<Record<string, unknown>> = [];
     const listeners = new Set<(event: ChatLaunchEvent) => void>();
     let onRunningReported!: () => void;
     const runningReported = new Promise<void>((resolve) => { onRunningReported = resolve; });
-    const runningSnap = baseSnapshot({ phase: "running" });
+    const runningSnap = baseSnapshot({ phase: "running", laneId: null });
 
     const api = {
-      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request: makeRequest(), stages: [] }),
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request: { ...makeRequest(), checkoutMode: "primary" }, stages: [] }),
       reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
         reports.push(update);
         if (update.state === "running") onRunningReported();
@@ -641,6 +655,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       launchId: LAUNCH,
       joinCode: null,
       instanceId: "bgclean12345",
+      preparePrimary: async (_id, root, paths) => { await materializePrimaryPaths(root, paths ?? [], logger); },
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
@@ -650,21 +665,24 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         pollDeviceLogin: async () => { throw new Error("already signed in"); },
       },
       approveHeadless: null,
-      setUpProject: async () => ({
-        projectId: "project-1",
-        rootPath: dir,
-        snapshotSync: {
-          ok: true,
-          defaultBranch: "main",
-          commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          lockfileFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          commitsBehind: 2,
-          lockfileChanged: true,
-          leanPrimary: true,
-        },
-      }),
+      setUpProject: async (_url, options) => {
+        partial = options.partialClone;
+        return {
+          projectId: "project-1",
+          rootPath: dir,
+          snapshotSync: {
+            ok: true,
+            defaultBranch: "main",
+            commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            lockfileFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            commitsBehind: 2,
+            lockfileChanged: true,
+            leanPrimary: true,
+          },
+        };
+      },
       launches: async () => ({
-        start: async () => runningSnap as never,
+        start: async () => { ready = fs.readFileSync(file, "utf8") === "export {}"; return runningSnap as never; },
         get: async () => runningSnap as never,
         subscribe: (cb) => {
           listeners.add(cb);
@@ -675,13 +693,19 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     } satisfies CloudBootLaunchDeps);
 
     await runningReported;
+    expect(ready).toBe(true);
+    expect(partial).toBe(false);
     expect(reports.map((r) => r.state)).toEqual(["joined", "running"]);
     expect(refreshes).toHaveLength(0);
 
+    for (const listener of listeners) {
+      listener({ type: "launch-updated", launch: { ...runningSnap, laneId } } as unknown as ChatLaunchEvent);
+    }
     // Background setup finishes cleanly -> launch transitions to completed -> reports state=done and refreshes snapshot.
     const completedEvent = {
       type: "launch-updated",
       launch: baseSnapshot({
+        laneId,
         phase: "completed",
         stages: [
           { id: "checkout", status: "done", detail: null, error: null },
@@ -693,7 +717,8 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     for (const listener of listeners) listener(completedEvent);
 
     await runPromise;
-    expect(reports.map((r) => r.state)).toEqual(["joined", "running", "done"]);
+    expect(reports.map((r) => r.state)).toEqual(["joined", "running", "running", "done"]);
+    expect(reports.map((r) => r.laneId)).toEqual([undefined, undefined, laneId, laneId]);
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("done");
     expect(refreshes).toHaveLength(1);
     expect(refreshes[0]).toMatchObject({ instanceId: "bgclean12345", repoOrigin: "github.com/acme/app", lockfileChanged: true });

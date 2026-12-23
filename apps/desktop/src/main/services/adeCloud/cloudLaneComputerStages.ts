@@ -256,6 +256,7 @@ export function createCloudLaneComputerStages(
     }
     return {
       launchId: snapshot.launchId,
+      ...(launch.checkoutMode ? { checkoutMode: launch.checkoutMode } : {}),
       // A CLI launch goes as the lane (`cli` stays in `launch.kind`): a server or computer before it runs the lane alone.
       kind: kind === "cli" ? "lane" : kind,
       sizeId: snapshot.cloud.sizeId as CloudServerLaunchRequest["sizeId"],

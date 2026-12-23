@@ -658,8 +658,7 @@ export function createLaneEnvironmentService({
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
-        logger.warn("lane_env_init.env_file_missing", { source: file.source });
-        continue;
+        throw new Error("Needs you - " + path.basename(file.source) + " is missing. Add the file in the project folder and check again.");
       }
 
       let content = fs.readFileSync(sourcePath, "utf-8");
@@ -954,8 +953,7 @@ export function createLaneEnvironmentService({
       }
 
       if (!fs.existsSync(sourcePath)) {
-        logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
-        continue;
+        throw new Error("Needs you - " + path.basename(cp.source) + " is missing. Restore it in the project folder and check again.");
       }
 
       await secureCopyPath(

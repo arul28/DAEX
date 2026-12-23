@@ -49,7 +49,19 @@ import {
 } from "../../shared/gravityAttribution";
 import { GITHUB_CONNECT_FUNNEL_VALUES } from "../../shared/githubConnectFunnel";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
-import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import {
+  HOME_CHECKOUT_MODES,
+  HOME_LANDING_GATE_MODES,
+  HOME_PROMPT_DESTINATIONS,
+  normalizeReplaySessionId,
+  PUBLISH_CREDENTIAL_SOURCES,
+  PUBLISH_FAILURE_KINDS,
+  PUBLISH_STORAGE_KINDS,
+  PUBLISH_TRIGGERS,
+  TOUR_TRIGGERS,
+  type ProductAnalyticsCapture,
+  type ProductAnalyticsReplayConfig,
+} from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
 
 const OPT_OUT_KEY = "ade:web-product-analytics-enabled";
@@ -274,7 +286,7 @@ type PendingCapture = {
   event: "ade_app_opened" | "ade_feature_used";
   key: string;
   dedupeMs: number;
-  properties: Record<string, string | boolean>;
+  properties: Record<string, string | number | boolean>;
   userId: string | null;
   nowMs: number;
 };
@@ -552,7 +564,7 @@ async function enqueue(
   event: "ade_app_opened" | "ade_feature_used",
   key: string,
   dedupeMs: number,
-  properties: Record<string, string | boolean>,
+  properties: Record<string, string | number | boolean>,
   userId: string | null,
 ): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return;
@@ -786,6 +798,88 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
     if (GITHUB_CONNECT_FUNNEL_VALUES[key]?.includes(value)) out[key] = value;
   }
   return out;
+}
+
+const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts"]);
+const WEB_DIRECT_ACTIONS = new Set([
+  "home_landing_seen",
+  "home_prompt_attempted",
+  "home_prompt_blocked",
+  "home_prompt_sent",
+  "prompt_sent",
+  "instant_project_created",
+  "cloud_chat_auto_opened",
+  "onboarding_tour_started",
+  "onboarding_tour_completed",
+  "onboarding_tour_skipped",
+  "publish_started",
+  "publish_completed",
+  "publish_failed",
+  "auto_save_approaching_limit",
+]);
+const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
+  outcome: new Set([
+    "opened", "started", "completed", "cancelled", "failed", "blocked",
+    "deferred_hidden", "timed_out", "connect_failed",
+    "dest_local", "dest_remote", "dest_cloud", "dest_personal",
+  ]),
+  project_count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
+  count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
+  free_github_gate_mode: new Set(HOME_LANDING_GATE_MODES),
+  destination: new Set(HOME_PROMPT_DESTINATIONS),
+  checkout_mode: new Set(HOME_CHECKOUT_MODES),
+  model_family: new Set([
+    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku",
+    "cursor", "gemini", "grok", "muse", "local", "other",
+  ]),
+  trigger: new Set([...TOUR_TRIGGERS, ...PUBLISH_TRIGGERS]),
+  storage_kind: new Set(PUBLISH_STORAGE_KINDS),
+  credential_source: new Set(PUBLISH_CREDENTIAL_SOURCES),
+  failure_kind: new Set(PUBLISH_FAILURE_KINDS),
+  reason: new Set([
+    "cancelled", "timeout", "expired", "denied", "refused", "network", "auth",
+    "permission", "rate_limited", "unavailable", "unsupported", "signed_out",
+    "out_of_hours", "github_missing", "github_too_new", "github_used",
+    "github_checking", "computer_limit", "tier_limit", "owner_limit",
+    "over_plan_limits", "creates_paused", "free_cap", "missing_origin",
+    "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
+    "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+    "push_too_large", "file_too_large", "storage_quota", "other",
+  ]),
+};
+
+/**
+ * Fallback direct-to-PostHog capture for zero-GitHub / zero-machine hosted web
+ * sessions when no computer is connected yet. Strictly validates against closed
+ * feature, action, and property allowlists so no free text can leave the browser.
+ */
+export function tryCaptureWebDirectFeature(input: Omit<ProductAnalyticsCapture, "surface">): boolean {
+  if (input.event !== "ade_feature_used" || !input.properties) return false;
+  const feature = typeof input.properties.feature === "string" ? input.properties.feature : "";
+  const action = typeof input.properties.action === "string" ? input.properties.action : "";
+  if (!WEB_DIRECT_FEATURES.has(feature) || !WEB_DIRECT_ACTIONS.has(action)) return false;
+  const sanitized: Record<string, string | number | boolean> = {
+    feature,
+    action,
+    source: "web_pre_connect",
+  };
+  for (const [key, value] of Object.entries(input.properties)) {
+    if (key === "feature" || key === "action" || key === "source") continue;
+    if (typeof value === "string") {
+      const allowedSet = WEB_DIRECT_STRING_ALLOWLIST[key];
+      if (allowedSet?.has(value)) sanitized[key] = value;
+    } else if (typeof value === "boolean" && key === "has_projects") {
+      sanitized[key] = value;
+    } else if (typeof value === "number" && Number.isFinite(value) && (key === "duration_ms" || key === "wait_ms")) {
+      sanitized[key] = Math.max(0, Math.min(1_000_000_000, Math.round(value)));
+    }
+  }
+  const dedupeKey = input.dedupeKey ?? `web_direct:${feature}:${action}:${String(sanitized.outcome ?? "")}`;
+  const dedupeMs = typeof input.minimumIntervalMs === "number" && Number.isFinite(input.minimumIntervalMs)
+    ? Math.max(1_000, input.minimumIntervalMs)
+    : 60_000;
+  void enqueue("ade_feature_used", dedupeKey, dedupeMs, sanitized, currentUserId).catch(() => undefined);
+  return true;
 }
 
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;

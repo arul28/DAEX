@@ -283,13 +283,13 @@ export function writeFileAtomic(
   }
 }
 
-async function renameRetryingOnWindowsAsync(
+export async function renameRetryingOnWindowsAsync(
   tempPath: string,
   filePath: string,
-  shouldCommit?: () => boolean,
+  shouldCommit?: () => boolean | Promise<boolean>,
 ): Promise<boolean> {
   for (let attempt = 0; ; attempt += 1) {
-    if (shouldCommit && !shouldCommit()) return false;
+    if (shouldCommit && !await shouldCommit()) return false;
     try {
       await fs.promises.rename(tempPath, filePath);
       return true;

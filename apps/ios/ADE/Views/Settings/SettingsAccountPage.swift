@@ -461,7 +461,7 @@ struct SettingsAccountPage: View {
       )
     default:
       githubConnectRow(
-        title: "Connect GitHub for Cloud, repos, and pull requests",
+        title: "GitHub repositories and pull requests",
         hint: nil,
         symbol: "link",
         tint: .slate

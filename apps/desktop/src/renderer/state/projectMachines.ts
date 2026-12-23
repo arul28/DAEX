@@ -23,6 +23,7 @@ import { isPersonFixConnectionFailure, type RemoteRuntimeConnectionStatus } from
 import { connectionPhaseKind, type RemoteConnectionPhase } from "../../shared/remoteConnectionPhase";
 import { connectionLinkSlow, machineReadTimeoutForConnection, type RemoteReadTier } from "./machineReadTimeout";
 import { FAR_RTT_ON_MS } from "../../shared/slowLinkMode";
+import { readWebAccountMachineKeys, subscribeWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { isStructurallyEqual } from "../lib/stableIdentity";
 import { readLocalSyncStatus } from "../lib/localSyncStatusReader";
@@ -239,6 +240,36 @@ export function useRemoteTargetState(targetId: string | null): "online" | "offli
     () => (targetId ? remoteTargetState(sharedSnapshot, targetId) : "unknown"),
     () => "unknown",
   );
+}
+
+/**
+ * The account machine key of a remote target, from the same shared feed (ADE
+ * Web: from the keys its workspace publishes). Null while it is not known.
+ */
+export function useRemoteTargetMachineKey(targetId: string | null): string | null {
+  const subscribe = useMemo(
+    () => (targetId
+      ? (listener: () => void) => {
+          const stopSnapshot = subscribeSharedSnapshot(listener);
+          const stopKeys = subscribeWebAccountMachineKeys(listener);
+          return () => {
+            stopSnapshot();
+            stopKeys();
+          };
+        }
+      : () => () => undefined),
+    [targetId],
+  );
+  return useSyncExternalStore(subscribe, () => remoteTargetMachineKeyNow(targetId), () => null);
+}
+
+/** `useRemoteTargetMachineKey` read once, outside render. */
+export function remoteTargetMachineKeyNow(targetId: string | null): string | null {
+  if (!targetId) return null;
+  const connection = sharedSnapshot?.connections.find((entry) => entry.target.id === targetId);
+  return connection?.target.pairedMachine?.machineKey?.trim()
+    || readWebAccountMachineKeys().get(targetId)?.trim()
+    || null;
 }
 
 export type ReadRetryOnReconnect = {

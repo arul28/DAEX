@@ -33,6 +33,7 @@ import { cssZoomOf } from "../../../lib/webZoom";
 import { BotsCluster } from "../../bots/BotsCluster";
 import { BotsTabBadge } from "../../bots/BotsTabBadge";
 import { BRAND } from "../../../../shared/brand";
+import { useGithubProjectRemote } from "../../../lib/useGithubProjectRemote";
 
 export { projectSidebarTabForPath };
 
@@ -92,6 +93,8 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   // Select scalars only: the sidebar sits beside every tab page, and a wide
   // selector here would re-render it on every unrelated store write.
   const projectRoot = useAppStore((s) => (s.projectBinding?.kind === "remote" ? s.projectBinding.rootPath : s.project?.rootPath ?? null));
+  const { hasGitHubRemote } = useGithubProjectRemote(projectRoot);
+  const hidePrs = hasGitHubRemote === false;
   const bindingKey = useAppStore((s) => s.projectBinding?.key ?? null);
   const workIndicator = useAppStore((s) => s.terminalAttention.indicator);
   const needsYouCount = useAppStore((s) => s.terminalAttention.needsAttentionCount);
@@ -244,7 +247,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
       data-testid="project-sidebar"
     >
       <nav className="ade-project-sidebar-tabs shrink-0" aria-label="Project tabs" data-ph-unmask="">
-        {visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS).map((tab) => {
+        {visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS, { hidePrs }).map((tab) => {
           const active = shownTab === tab.to;
           const attention =
             tab.to !== "/work"

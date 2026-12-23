@@ -1,4 +1,5 @@
-import type { AccountProjectView } from "./accountProject";
+import { accountProjectStableId, type AccountProjectView, type AccountProjectViewWithStorage } from "./accountProject";
+import { isDaexHostedRemote } from "./codeHost";
 
 /**
  * One repository under several addresses: a repository renamed or moved on
@@ -25,9 +26,15 @@ function addressOf(value: string | null | undefined): string | null {
   return text.startsWith("repo:") ? text.slice("repo:".length) : text;
 }
 
-/** A project that can join addresses: on the account (not removed, not merged away), with a repository id. */
-function joins(project: AccountProjectView): boolean {
-  return project.mergedInto === null && project.removedAt === null && project.repoId != null;
+/** A project that can join addresses: on the account (not removed, not merged away), with a stable id or repo id. */
+function joins(project: AccountProjectViewWithStorage): boolean {
+  if (project.mergedInto !== null || project.removedAt !== null) return false;
+  return project.repoId != null || accountProjectStableId(project) !== null;
+}
+
+/** DAEX-hosted addresses (`repo:git.ade-app.dev/p/<24-char-slug>`) are server-owned and never reassigned to another repo. */
+function isServerProvedDaexAlias(key: string): boolean {
+  return key.startsWith("repo:") && isDaexHostedRemote(key);
 }
 
 const addressIndexes = new WeakMap<readonly AccountProjectView[], Map<string, AccountProjectView[]>>();
@@ -139,20 +146,33 @@ export function repositoryKeys(
   const alone = (aliasesKnown: boolean, unproven: readonly string[] = []): RepositoryKeys =>
     ({ own, write: own, read: [own], unproven, aliasesKnown });
   if (!own.startsWith("repo:")) return alone(true);
-  if (!projects || !facts) return alone(false);
-  const ownLookup = facts.lookups.get(own);
-  if (!ownLookup) return alone(false);
-  const project = projects.find((row) => joins(row) && row.repoId === ownLookup.repoId && row.aliases.includes(own));
+  if (!projects) return alone(false);
+
+  const ownIsDaex = isServerProvedDaexAlias(own);
+  const ownLookup = facts?.lookups.get(own);
+  if (!ownIsDaex && (!facts || !ownLookup)) return alone(false);
+
+  const project = projects.find((row) => {
+    if (!joins(row) || !row.aliases.includes(own)) return false;
+    if (ownIsDaex) return true;
+    return ownLookup != null && row.repoId === ownLookup.repoId;
+  });
   if (!project) return alone(true);
+
   const fresh = (lookup: RepositoryLookupFact): boolean =>
-    lookup.foundAt !== null && lookup.foundAt <= facts.now && lookup.foundAt > facts.now - facts.freshProofMs;
+    facts !== null && lookup.foundAt !== null && lookup.foundAt <= facts.now && lookup.foundAt > facts.now - facts.freshProofMs;
   const others = project.aliases.filter((alias) => alias !== own);
-  // An old address whose answer is not recent proves nothing yet: the brain
-  // asks GitHub again (`accountProjectSync`); until then, the own key only.
-  if (own !== project.repoKey && !fresh(ownLookup)) return alone(false, others);
+  // An old GitHub address whose answer is not recent proves nothing yet: the
+  // brain asks GitHub again (`accountProjectSync`); until then, the own key only.
+  // A DAEX address is server-proved (opaque, never reassigned to another repo).
+  if (!ownIsDaex && own !== project.repoKey && (!ownLookup || !fresh(ownLookup))) return alone(false, others);
+
   const proved = (key: string): boolean => {
+    if (!key.startsWith("repo:")) return false;
+    if (isServerProvedDaexAlias(key)) return project.aliases.includes(key);
+    if (!facts) return false;
     const lookup = facts.lookups.get(key);
-    if (!key.startsWith("repo:") || !lookup || lookup.repoId !== project.repoId) return false;
+    if (!lookup || project.repoId == null || lookup.repoId !== project.repoId) return false;
     return key === project.repoKey || fresh(lookup);
   };
   const write = project.aliases.includes(project.repoKey) && (project.repoKey === own || proved(project.repoKey)) ? project.repoKey : own;

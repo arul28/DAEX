@@ -622,8 +622,10 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
   with `daex files push|pull --machine`, never as base64 inside shell commands.
 
 - The project there defaults to this repository's checkout; pick another with
-  `--project <name|path|id>`, add `--clone` to set a missing GitHub repo up,
-  or use `--personal` for projectless chats. Your own lane is never sent: get a
+  `--project <name|path|id>`. For a missing GitHub or DAEX private project,
+  confirm with `--clone`. DAEX reuses a checkout or copies into that machine's
+  default Projects folder (normally `~/Projects`). Add `--clone-dir <path>`
+  to choose a parent there. Use `--personal` for projectless chats. Your own lane is never sent: get a
   lane id with `daex lanes list --machine …`.
 - A subagent there reports back to you when it finishes, like a local one,
   with "· on <machine>" and the `daex chat read … --machine` command.
