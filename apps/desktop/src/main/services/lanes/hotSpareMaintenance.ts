@@ -74,7 +74,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     evictedSpares: 0,
   };
 
-  if (!fs.existsSync(poolRoot) || !isHotSparePoolInPlace(poolRoot)) return result;
+  if (!fs.existsSync(poolRoot) || !isHotSparePoolInPlace(projectRoot, poolRoot)) return result;
 
   const slotDirPath = (slotId: string) => path.join(slotsDir, slotId);
   const slotMetaPath = (slotId: string) => path.join(slotsDir, `${slotId}.meta.json`);

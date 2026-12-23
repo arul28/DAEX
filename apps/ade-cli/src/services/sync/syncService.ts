@@ -1561,14 +1561,18 @@ export function createSyncService(args: SyncServiceArgs) {
       isLocalDevice: brain.deviceId === deviceRegistryService.getLocalDeviceId(),
     })[0]?.host ?? null;
 
+  // A machine this computer saved a connection to: this project's own, or another
+  // project's that names the machine of this project's cluster record.
+  const savedConnectionCounts = (saved: unknown): boolean =>
+    savedDraftAppliesToProject(saved) || draftNamesClusterBrain(saved);
+
   const resolveViewerDraftFromRegistry =
     (): SyncDesktopConnectionDraft | null => {
       if (forceHostRole) return null;
-      // Only a machine this computer saved a connection to: this project's own, or
-      // another project's that names the same machine. That one gives the address too.
       const saved = readSavedDraftFile();
+      if (!savedConnectionCounts(saved)) return null;
+      // Another project's connection gives the address too.
       const ownDraft = savedDraftAppliesToProject(saved);
-      if (!ownDraft && !draftNamesClusterBrain(saved)) return null;
       const cluster = deviceRegistryService.getClusterState();
       const token = readToken();
       if (!cluster || !token) return null;
@@ -1593,11 +1597,19 @@ export function createSyncService(args: SyncServiceArgs) {
       };
     };
 
-  const isStaleNonLocalBrainCluster = (
+  /**
+   * Whether this computer takes the host role over from the machine that the
+   * cluster record names. The record is in the project's database and goes
+   * along with it, so without a saved connection it has no effect here. With
+   * one, it counts until that machine is gone for a while. The role refresh and
+   * the host blocker both ask this.
+   */
+  const takesOverCluster = (
     cluster: NonNullable<ReturnType<typeof deviceRegistryService.getClusterState>>,
     localDeviceId: string,
   ): boolean => {
     if (cluster.brainDeviceId === localDeviceId) return false;
+    if (!syncPeerService.isConnected() && !savedConnectionCounts(readSavedDraftFile())) return true;
     const brain = deviceRegistryService.getDevice(cluster.brainDeviceId);
     if (!brain) return true;
     const lastSeenRaw = brain.lastSeenAt ?? brain.updatedAt;
@@ -1658,9 +1670,9 @@ export function createSyncService(args: SyncServiceArgs) {
         port: savedDraft.port,
       };
     }
-    // No record: the refresh bootstraps this machine as the brain. A stale
-    // record naming another machine: the refresh reclaims it.
-    if (!cluster || isStaleNonLocalBrainCluster(cluster, localDevice.deviceId)) return null;
+    // No record: the refresh bootstraps this machine as the brain. A record
+    // that names another machine and does not count here: the refresh takes over.
+    if (!cluster || takesOverCluster(cluster, localDevice.deviceId)) return null;
     const brain = deviceRegistryService.getDevice(cluster.brainDeviceId);
     return {
       reason: "cluster_record",
@@ -1700,7 +1712,7 @@ export function createSyncService(args: SyncServiceArgs) {
             // that never serves sync.
             if (!cluster) {
               cluster = deviceRegistryService.bootstrapLocalBrainIfNeeded();
-            } else if (isStaleNonLocalBrainCluster(cluster, localDevice.deviceId)) {
+            } else if (takesOverCluster(cluster, localDevice.deviceId)) {
               deviceRegistryService.touchLocalDevice({
                 lastSeenAt: nowIso(),
                 lastHost: localDevice.lastHost,

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -283,11 +284,17 @@ export function readSpareSlotMeta(slotsDir: string, slotId: string): SpareSlotMe
 }
 
 /**
- * Whether the pool is a real folder with real folders in it. A link leads to a
- * folder that is not the pool's, and the pool deletes what its folders hold.
+ * Whether the pool is a real folder with real folders in it, in the project's
+ * own `worktrees`. A link leads to a folder that is not the pool's, and the
+ * pool deletes what its folders hold.
  */
-export function isHotSparePoolInPlace(poolRoot: string): boolean {
+export function isHotSparePoolInPlace(projectRoot: string, poolRoot: string): boolean {
+  const worktreesDir = path.dirname(poolRoot);
   try {
+    // Before the first lane there is no `worktrees` yet: then the folder that gets it decides.
+    const parent = [worktreesDir, path.dirname(worktreesDir)]
+      .find((dir) => fs.lstatSync(dir, { throwIfNoEntry: false }));
+    if (parent && !isAtOwnPlace(projectRoot, parent)) return false;
     if (fs.lstatSync(poolRoot).isSymbolicLink()) return false;
     return !fs.readdirSync(poolRoot, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
   } catch (error) {

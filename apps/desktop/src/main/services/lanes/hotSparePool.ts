@@ -329,7 +329,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const effectiveConfig = (): Required<HotSparePoolConfig> => {
     const cfg = getConfig?.();
     const envDisabled = isHotSpareEnvDisabled();
-    const enabled = !envDisabled && cfg?.enabled !== false && isHotSparePoolInPlace(poolRoot);
+    const enabled = !envDisabled && cfg?.enabled !== false && isHotSparePoolInPlace(projectRoot, poolRoot);
     const rawTarget = cfg?.targetCount ?? DEFAULT_HOT_SPARE_TARGET_COUNT;
     const targetCount = enabled ? Math.max(0, Math.min(4, Math.floor(rawTarget))) : 0;
     const maxIdleMs = Math.max(60_000, cfg?.maxIdleMs ?? DEFAULT_HOT_SPARE_MAX_IDLE_MS);

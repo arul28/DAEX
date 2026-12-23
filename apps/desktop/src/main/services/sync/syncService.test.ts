@@ -793,6 +793,10 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       "local-bootstrap-token\n",
       "utf8",
     );
+    const db = await openKvDb(
+      path.join(projectRoot, ".ade", "ade.db"),
+      createLogger() as any,
+    );
     fs.writeFileSync(
       draftPath,
       `${JSON.stringify({
@@ -800,12 +804,9 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
         port: 8789,
         authKind: "bootstrap",
         lastRemoteDbVersion: 0,
+        projectSiteId: db.sync.getSiteId(),
       }, null, 2)}\n`,
       "utf8",
-    );
-    const db = await openKvDb(
-      path.join(projectRoot, ".ade", "ade.db"),
-      createLogger() as any,
     );
 
     const service = createSyncService({
@@ -862,8 +863,8 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       ["default", "fresh-remote-brain", 41, freshAt, "fresh-remote-brain"],
     );
 
-    // The untagged draft dials this machine, not the brain the cluster record names,
-    // so it is quarantined and the project follows the cluster's brain instead.
+    // This project's own draft dials this machine, not the brain the cluster record
+    // names, so the project follows the cluster's brain instead.
     expect(service.getHostBlocker()).toEqual({
       reason: "cluster_record",
       host: "10.0.0.9",
@@ -1547,7 +1548,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
   }, windowsScaledTimeout(30_000));
 
   describe("cooperative brain election", () => {
-    it("leaves a fresh remote brain cluster row untouched and dials only a brain this computer joined", async () => {
+    it("hosts a project whose cluster row names a fresh remote brain that this computer never joined", async () => {
       const projectRoot = makeProjectRoot("ade-sync-service-fresh-remote-cluster-");
       const db = await openKvDb(
         path.join(projectRoot, ".ade", "ade.db"),
@@ -1603,12 +1604,13 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
         db.close();
       });
 
+      expect(service.getHostBlocker()).toBeNull();
       await service.initialize();
       const status = await service.getStatus();
-      expect(status.role).toBe("viewer");
-      expect(status.clusterState?.brainDeviceId).toBe("remote-brain");
-      expect(status.clusterState?.brainEpoch).toBe(5);
-      expect(createSyncHostServiceMock).not.toHaveBeenCalled();
+      expect(status.role).toBe("brain");
+      expect(status.clusterState?.brainDeviceId).toBe(status.localDevice.deviceId);
+      expect(status.clusterState?.brainEpoch).toBe(6);
+      expect(createSyncHostServiceMock).toHaveBeenCalledOnce();
       // This computer saved no connection to that brain, so nothing dials it.
       expect(logger.warn).not.toHaveBeenCalledWith("sync.role.viewer_connect_failed", expect.anything());
     }, windowsScaledTimeout(30_000));

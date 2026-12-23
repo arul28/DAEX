@@ -1027,9 +1027,10 @@ export type SyncRoleSnapshot = {
   /**
    * Why a viewer is a viewer. `saved_connection`: the user connected this
    * runtime to another host on purpose, which is intended and never goes
-   * stale. `cluster_record`: the project database still names another,
-   * recently seen device as host; once that device counts as gone, this
-   * runtime takes hosting back. Absent on a host and on older runtimes.
+   * stale. `cluster_record`: the project database names another, recently seen
+   * device as host, and this computer has a saved connection to it; once that
+   * device counts as gone, this runtime takes hosting back. Absent on a host
+   * and on older runtimes.
    */
   viewerReason?: "saved_connection" | "cluster_record";
   runtimeMode?: SyncRuntimeMode;

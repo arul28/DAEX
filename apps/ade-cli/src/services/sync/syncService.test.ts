@@ -197,7 +197,8 @@ describe("createSyncService", () => {
           deviceId: "brain-b", deviceName: "brain-b", platform: "macOS", deviceType: "desktop", siteId: "brain-b-site", dbVersion: 1,
         } as any, { lastSeenAt: new Date(Date.now() - 2 * 60_000).toISOString(), lastHost: "192.0.2.30", lastPort: 45872 });
         following.registry.setClusterState({ brainDeviceId: "brain-b", brainEpoch: 1 });
-        expect(following.service.getHostBlocker()).toEqual({ reason: "cluster_record", host: "192.0.2.30", port: 45872 });
+        // The draft names neither project's machine, so this computer hosts both.
+        expect(following.service.getHostBlocker()).toBeNull();
         expect(unjoined.service.getHostBlocker()).toBeNull();
       } finally {
         await following.service.dispose();
