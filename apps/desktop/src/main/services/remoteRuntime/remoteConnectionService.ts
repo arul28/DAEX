@@ -1811,6 +1811,19 @@ export class RemoteConnectionService {
     }
   }
 
+  /**
+   * A person's Connect is on its way. It alone says how the machine is and
+   * owns the dial: a call or a redial from before the click that fails now
+   * must not turn it into an error, or rest a computer that is waking.
+   */
+  private isPersonConnecting(targetId: string): boolean {
+    const inFlight = this.connectsInFlightById.get(targetId);
+    return inFlight != null
+      && inFlight.explicit
+      && !inFlight.background
+      && this.isDisconnectGenerationCurrent(targetId, inFlight.generation);
+  }
+
   private async connectOnce(
     targetId: string,
     options: RemoteConnectionConnectOptions,
@@ -2013,7 +2026,11 @@ export class RemoteConnectionService {
       return connectedResult;
     } catch (error) {
       if (connectingDeadline) clearTimeout(connectingDeadline);
-      if (!this.isDisconnectGenerationCurrent(target.id, disconnectGeneration)) {
+      // A newer attempt (the person's Connect) owns the status now.
+      if (
+        !this.isDisconnectGenerationCurrent(target.id, disconnectGeneration)
+        || this.latestConnectAttemptById.get(target.id) !== attempt
+      ) {
         throw error;
       }
       if (error instanceof PairedRuntimeSshTrustRequiredError) {
@@ -3684,6 +3701,8 @@ export class RemoteConnectionService {
 
   /** A redial failed. Returns the delay before the next one, or null to stop. */
   private hostReturnAttemptFailed(targetId: string, error: unknown, attempts: number): number | null {
+    // The next redial joins that connect; its success ends the watch.
+    if (this.isPersonConnecting(targetId)) return FAST_REDIAL_INTERVAL_MS;
     if (!this.hostReturnCanContinue(targetId, error)) {
       // The person has to fix something; the status already says what.
       // Returning null stops the watch.
@@ -3911,6 +3930,7 @@ export class RemoteConnectionService {
    * backoff state; everything else is left to rethrow to the caller untouched.
    */
   private markCallFailure(targetId: string, error: unknown): void {
+    if (this.isPersonConnecting(targetId)) return;
     const asleep = this.asleepAfterFailure(targetId, error);
     if (!asleep) {
       this.recordCallFailure(targetId, error);

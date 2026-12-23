@@ -138,9 +138,9 @@ export async function readWebCloudMachines(args: {
 
 /**
  * Wake one cloud machine through a connected machine, else through the
- * account server (`wakeThroughServer`: a person with no computer of their own
- * connected wakes their ADE Cloud computer from the browser). Throws the
- * cloud's own refusal.
+ * account server (`wakeThroughServer`): no computer of the person's own is
+ * connected, or each one that is failed to ask (its own link just died, it is
+ * going to sleep itself). Throws the cloud's own refusal.
  */
 export async function wakeWebCloudMachine(args: {
   snapshot: WebMachineWorkspaceSnapshot;
@@ -149,13 +149,8 @@ export async function wakeWebCloudMachine(args: {
   /** False when the account server has no ADE Cloud computer with this key. */
   wakeThroughServer?: (machineKey: string) => Promise<boolean>;
 }): Promise<void> {
-  const capable = cloudCapableClients(args.snapshot, args.getClient, WRITE_ACTION);
-  if (capable.length === 0) {
-    if (args.wakeThroughServer && await args.wakeThroughServer(args.machineKey)) return;
-    throw new Error("Connect to one of your machines first: it wakes the cloud machine for you.");
-  }
-  let lastError: unknown = null;
-  for (const { client } of capable) {
+  let lastError: unknown = new Error("Connect to one of your machines first: it wakes the cloud machine for you.");
+  for (const { client } of cloudCapableClients(args.snapshot, args.getClient, WRITE_ACTION)) {
     try {
       await client.sendCommand(WRITE_ACTION, { action: "wake", args: { machine: args.machineKey } }, { timeoutMs: 90_000 });
       return;
@@ -163,6 +158,7 @@ export async function wakeWebCloudMachine(args: {
       lastError = error;
     }
   }
+  if (args.wakeThroughServer && await args.wakeThroughServer(args.machineKey)) return;
   throw lastError instanceof Error ? lastError : new Error("The cloud machine could not be woken.");
 }
 
