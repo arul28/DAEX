@@ -5,6 +5,7 @@ import { cloudCatalogOf } from "../../../shared/adeCloud";
 import {
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
   cloudLaunchComputerWords,
+  cloudLaunchFailedOnComputer,
   cloudLaunchFailureSentence,
   cloudLaunchOnSignIn,
   cloudLaunchRefusalOf,
@@ -465,10 +466,8 @@ export function createCloudLaneComputerStages(
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
         desktopApproval.sync(server, ownerAccountId);
         showServerRecord(record, server, desktopApproval);
-        if (server.state === "failed" && record.snapshot.cloud.instanceId && server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending")) {
-          // The computer's own launch failed after its agent began: that launch
-          // is the one to hold, so Retry reaches the computer's retry instead
-          // of a server that leaves a started launch as it is.
+        if (record.snapshot.cloud.instanceId && cloudLaunchFailedOnComputer(server)) {
+          // The computer's own launch is the one to hold.
           if (bind) await bind.done;
           let snapshot: ChatLaunchSnapshot | null = null;
           try {

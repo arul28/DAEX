@@ -2,18 +2,15 @@ import type { AgentChatFileRef, OpenProjectBinding } from "../../../shared/types
 import type { CloudLaunchAttachment } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
+import type { CloudLaunchFiles, LaunchFilesFrom } from "../../../shared/cloudChatLaunchHost";
 import {
   CLOUD_LAUNCH_CONTENT_TYPES,
   HELD_ATTACHMENT_PATH_PREFIX,
   heldAttachmentGoneMessage,
-  type CloudLaneLaunchAttachmentSource,
 } from "../../../shared/cloudLaneLaunch";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { base64ToBytes } from "../../lib/base64";
 
-/** Where the files of a message are: in this window, or on the machine they were attached on. */
-export type AttachmentSources = Record<string, CloudLaneLaunchAttachmentSource> | null | undefined;
-type FilesFrom = { sources: AttachmentSources; /** The project the person attached them in. */ pin: OpenProjectBinding | null };
 type FileBytes = { bytes: Uint8Array<ArrayBuffer>; filename: string; contentType: string };
 
 function contentTypeOf(file: AgentChatFileRef, filename: string, given?: string | null): string {
@@ -29,9 +26,9 @@ export function createLaunchFiles(deps: {
   /** Saves a file on the machine of `pin`; the path it has there. */
   stageFile: (file: FileBytes, pin: OpenProjectBinding) => Promise<{ path: string }>;
   cloud: () => CloudApiClient;
-}) {
+}): CloudLaunchFiles {
   /** A file's bytes: the ones this window kept, else (an image) read back from the machine that has it. */
-  const read = async (file: AgentChatFileRef, from: FilesFrom): Promise<FileBytes> => {
+  const read = async (file: AgentChatFileRef, from: LaunchFilesFrom): Promise<FileBytes> => {
     const source = from.sources && Object.hasOwn(from.sources, file.path) ? from.sources[file.path]! : null;
     if (source?.kind === "bytes") {
       return { bytes: base64ToBytes(source.data), filename: source.filename, contentType: contentTypeOf(file, source.filename, source.mimeType) };
@@ -53,8 +50,7 @@ export function createLaunchFiles(deps: {
   };
 
   return {
-    /** The first message's files, each sent once: `sent` has the ones an earlier try gave the server, by path. */
-    upload: async (launchId: string, files: readonly AgentChatFileRef[], from: FilesFrom & { sent: Map<string, CloudLaunchAttachment> }): Promise<CloudLaunchAttachment[]> => {
+    upload: async (launchId, files, from) => {
       const out: CloudLaunchAttachment[] = [];
       for (const [index, file] of files.filter((entry) => entry.type !== "image-url").entries()) {
         let sent = from.sent.get(file.path);
@@ -74,8 +70,7 @@ export function createLaunchFiles(deps: {
       return out;
     },
 
-    /** Puts a later message's files on the launch's computer; the same files, by their paths there. */
-    stage: (files: readonly AgentChatFileRef[], from: FilesFrom, binding: OpenProjectBinding): Promise<AgentChatFileRef[]> =>
+    stage: (files, from, binding) =>
       Promise.all(files.map(async (file) => (
         file.type === "image-url" ? file : { ...file, path: (await deps.stageFile(await read(file, from), binding)).path }
       ))),

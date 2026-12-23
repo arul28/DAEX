@@ -172,6 +172,21 @@ export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {
   return server.state !== "joined" || server.stages.some((stage) => stage.id === "clone" && stage.status === "done");
 }
 
+/** The lane is there and its setup failed on the computer: the chat can start without it. */
+export function cloudLaunchSetupFailed(server: CloudLaunchRecord): boolean {
+  return server.state === "failed" && server.stages.some((stage) => stage.id === "environment" && stage.status === "failed");
+}
+
+/**
+ * It failed after its agent began, or in its setup. The launch on the computer
+ * is then the one to hold: Retry reaches the computer's own retry (the server
+ * leaves a started launch as it is), and Start anyway can skip the setup.
+ */
+export function cloudLaunchFailedOnComputer(server: CloudLaunchRecord): boolean {
+  return cloudLaunchSetupFailed(server)
+    || (server.state === "failed" && server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending"));
+}
+
 /** The launch waits in (or ended in) its provider sign-in step, which has no row of its own on the card. */
 export function cloudLaunchOnSignIn(snapshot: CloudChatLaunchSnapshot, server: CloudLaunchRecord): boolean {
   return snapshot.cloud.signIn != null

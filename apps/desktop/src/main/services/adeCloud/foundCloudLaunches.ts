@@ -1,0 +1,206 @@
+import fs from "node:fs/promises";
+import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
+import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
+import { createCloudChatLaunchHost, type CloudChatLaunchBridge, type CloudChatLaunchHostDeps } from "../../../shared/cloudChatLaunchHost";
+import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import type {
+  ChatLaunchCancelArgs,
+  ChatLaunchCompleteClientArgs,
+  ChatLaunchEvent,
+  ChatLaunchIdArgs,
+  ChatLaunchQueueMessageArgs,
+  ChatLaunchSnapshot,
+  OpenProjectBinding,
+} from "../../../shared/types";
+import { createBackoffPoller } from "../../../renderer/lib/backoffPoller";
+import { getErrorMessage } from "../shared/utils";
+import type { CloudLaneLaunchDeps, RemoteBinding } from "./cloudLaneLaunchSteps";
+import { launchFileName } from "./cloudLaunchFileCopies";
+
+type FoundCloudLaunchDeps =
+  & Pick<CloudLaneLaunchDeps, "creator" | "logger" | "emit" | "pairMachine" | "connect" | "listProjects" | "resolveBinding" | "callChatAction" | "subscribeChatLaunchEvents" | "forgetMachineConnections">
+  & Required<Pick<CloudLaneLaunchDeps, "uploadAttachment">>
+  & {
+    /** `cloudLaneLaunchService.ts` has it: a launch sent from this app. */
+    isOwn: (launchId: string) => boolean;
+  };
+
+/** A dropped event stream is opened again this often in a row; the host's own reads go on beside it. */
+const RESUBSCRIBE_ATTEMPTS = 5;
+const RESUBSCRIBE_MS = 5_000;
+
+/** The project itself, for calls that ask by repository and by no copy of it. */
+const projectPin = (projectOrigin: string): OpenProjectBinding =>
+  ({ kind: "local", key: `origin:${projectOrigin}`, rootPath: "", displayName: "", gitOriginUrl: projectOrigin }) as OpenProjectBinding;
+
+/**
+ * The account's DAEX Cloud launches that this app did not send: from the web,
+ * a phone, an agent or another computer. It follows them with the code of a
+ * browser tab (`shared/cloudChatLaunchHost.ts`), so both show one launch the
+ * same way. Its calls have the shape of `cloudLaneLaunchService.ts`'s, which
+ * keeps every launch sent from this app.
+ */
+export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
+  const { creator, logger } = deps;
+  let account: CloudAccountState | null = null;
+  let accountRead: Promise<void> | null = null;
+  /** The projects a window asked for since the app started. */
+  const projects = new Set<string>();
+
+  const remoteOf = (pin: OpenProjectBinding | null | undefined): RemoteBinding => {
+    if (pin?.kind !== "remote") throw new Error("This launch isn't on a computer yet.");
+    return pin;
+  };
+  const onComputer = async <T>(action: Parameters<CloudLaneLaunchDeps["callChatAction"]>[1], args: object, pin: OpenProjectBinding): Promise<T> =>
+    await deps.callChatAction(remoteOf(pin), action, { args: { ...args } }) as T;
+
+  const follow = (listener: (event: ChatLaunchEvent) => void, binding: RemoteBinding, onResync?: () => void): (() => void) => {
+    let stopped = false;
+    let attempts = 0;
+    let unsubscribe: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const again = (): void => {
+      unsubscribe = null;
+      if (stopped || timer || attempts >= RESUBSCRIBE_ATTEMPTS) return;
+      attempts += 1;
+      timer = setTimeout(() => {
+        timer = null;
+        open();
+      }, RESUBSCRIBE_MS);
+    };
+    const open = (): void => {
+      void deps.subscribeChatLaunchEvents(binding, listener, again).then((stop) => {
+        if (stopped) return stop();
+        unsubscribe = stop;
+        attempts = 0;
+        // A change between the last read and this stream never comes as an event.
+        onResync?.();
+      }).catch((error: unknown) => {
+        logger.info("cloud_found_launch.follow_failed", { error: getErrorMessage(error) });
+        again();
+      });
+    };
+    open();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      unsubscribe?.();
+    };
+  };
+
+  const brain: CloudChatLaunchBridge = {
+    // A launch from this app is never this host's.
+    start: () => Promise.reject(new Error("This launch isn't one that was found on the account.")),
+    list: async () => [],
+    get: (args, pin) => onComputer("getLaunch", args, pin),
+    cancel: (args, pin) => onComputer("cancelLaunch", args, pin),
+    retry: (args, pin) => onComputer("retryLaunch", args, pin),
+    startNow: (args, pin) => onComputer("startLaunchNow", args, pin),
+    queueMessage: (args, pin) => onComputer("queueLaunchMessage", args, pin),
+    completeClient: (args, pin) => onComputer("completeLaunchClient", args, pin),
+    onEvent: (listener, pin, onResync) => follow(listener, remoteOf(pin), onResync),
+  };
+
+  const files: ReturnType<CloudChatLaunchHostDeps["files"]> = {
+    // The server has the first message's files since the launch began.
+    upload: async () => [],
+    stage: async (list, { sources }, binding) => {
+      const copies: string[] = [];
+      const staged = await Promise.all(list.map(async (file) => {
+        if (file.type === "image-url") return file;
+        const source = sources && Object.hasOwn(sources, file.path) ? sources[file.path] : null;
+        const sourcePath = source?.kind === "local" ? source.sourcePath : file.path;
+        if (source?.kind === "local") copies.push(sourcePath);
+        const { path } = await deps.uploadAttachment(remoteOf(binding), { sourcePath, filename: launchFileName(file.path, sourcePath) });
+        return { ...file, path };
+      }));
+      // Only this app's copies, and only once all are there. One left behind goes at the next start (`loadAll`).
+      await Promise.all(copies.map((copy) => fs.rm(copy, { force: true }).catch(() => undefined)));
+      return staged;
+    },
+  };
+
+  const host = createCloudChatLaunchHost({
+    files: () => files,
+    cloud: () => {
+      const baseUrl = creator.directoryBaseUrl();
+      return baseUrl ? createCloudApiClient({ baseUrl, accessToken: creator.getAccountToken, ...(creator.fetch ? { fetch: creator.fetch } : {}) }) : null;
+    },
+    computers: async () => await (await creator.client()).listInstances().catch(() => null),
+    connect: async (machineKey, options) => {
+      const { targetId } = await deps.pairMachine(machineKey);
+      return await deps.connect(targetId, options) ? targetId : null;
+    },
+    projectOn: async (targetId, projectOrigin) => {
+      const project = (await deps.listProjects(targetId)).find((entry) =>
+        entry.exists !== false && sameRepositoryHere(normalizeGitRemoteIdentity(entry.gitOriginUrl), projectOrigin));
+      return project ? await deps.resolveBinding(targetId, project.projectId, project.rootPath) : null;
+    },
+    brain,
+    sameRepository: sameRepositoryHere,
+    samePin: (a, b) => a.key === b.key,
+    catalog: () => {
+      // The words of the first read come from the sizes this build knows.
+      if (!account) {
+        accountRead ??= creator.client()
+          .then(async (client) => { account = await client.getAccount(); })
+          .catch((error: unknown) => logger.info("cloud_found_launch.sizes_read_failed", { error: getErrorMessage(error) }))
+          .finally(() => { accountRead = null; });
+      }
+      return cloudCatalogOf(account);
+    },
+    createPoller: createBackoffPoller,
+    noteFailure: (step, error) => logger.info("cloud_found_launch.step_failed", {
+      step,
+      code: error instanceof CloudApiError ? error.code : null,
+      error: getErrorMessage(error),
+    }),
+    isElsewhere: deps.isOwn,
+    onEvent: deps.emit,
+    onComputerDeleted: (computer) => {
+      try {
+        deps.forgetMachineConnections?.(computer);
+      } catch (error) {
+        logger.warn("cloud_found_launch.connection_left", { error: getErrorMessage(error) });
+      }
+    },
+  });
+
+  const look = async (projectOrigin: string): Promise<void> => {
+    if (await creator.getAccountToken().catch(() => null)) await host.find(projectPin(projectOrigin));
+  };
+
+  const { chatLaunch } = host;
+  /** Known launches are asked for by their id alone. */
+  const noPin = projectPin("");
+  return {
+    owns: host.owns,
+    /** This project's launches that are known now. A look on the account runs beside it: what it finds comes as events. */
+    list: (projectOrigin: string): ChatLaunchSnapshot[] => {
+      projects.add(projectOrigin);
+      void look(projectOrigin);
+      return host.held(projectPin(projectOrigin));
+    },
+    /** The person came back to the app: another device can have started one meanwhile. */
+    lookAgain: (): void => {
+      for (const projectOrigin of projects) void look(projectOrigin);
+    },
+    get: (args: ChatLaunchIdArgs) => chatLaunch.get(args, noPin),
+    cancel: (args: ChatLaunchCancelArgs) => chatLaunch.cancel(args, noPin),
+    retry: (args: ChatLaunchIdArgs) => chatLaunch.retry(args, noPin),
+    startNow: (args: ChatLaunchIdArgs) => chatLaunch.startNow(args, noPin),
+    queueMessage: (args: ChatLaunchQueueMessageArgs, localCopies: Record<string, string>) => chatLaunch.queueMessage(
+      args,
+      noPin,
+      Object.fromEntries(Object.entries(localCopies).map(([file, sourcePath]) => [file, { kind: "local" as const, sourcePath }])),
+    ),
+    completeClient: (args: ChatLaunchCompleteClientArgs) => chatLaunch.completeClient(args, noPin),
+    /** Another account signed in, or this one signed out: nothing of it stays. */
+    reset: (): void => {
+      account = null;
+      host.reset();
+    },
+    dispose: host.dispose,
+  };
+}

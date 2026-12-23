@@ -1,14 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { COMPUTER_DELETED_SENTENCE } from "../../../shared/cloudLaunchCard";
 import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
+import { createFoundCloudLaunches } from "./foundCloudLaunches";
 import { CloudProviderError } from "./cloudProvider";
 import HANDED_OFF_RECORD from "./__fixtures__/handedOffCloudLaunch.json";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
+import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../../../shared/types";
 
 const LAUNCH_ID = HANDED_OFF_RECORD.snapshot.launchId;
 const INSTANCE_ID = HANDED_OFF_RECORD.snapshot.cloud.instanceId;
@@ -1012,5 +1014,94 @@ describe("desktop auto-approval for needs_approval cloud launches", () => {
     } finally {
       fs.rmSync(recordsDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("launches other devices sent (foundCloudLaunches.ts)", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const ORIGIN = "github.com/acme/app";
+  const PHONE = "11111111-1111-4111-8111-111111111111";
+  const OWN = "22222222-2222-4222-8222-222222222222";
+  const BINDING = { kind: "remote", key: "remote:box:p1", targetId: "box", projectId: "p1", rootPath: "/work/app", displayName: "app", runtimeName: "box" };
+
+  /** What the account server answers for a launch another device sent. */
+  function launchOnServer(launchId: string, over: Partial<CloudLaunchRecord> = {}): CloudLaunchRecord {
+    return {
+      launchId, kind: "chat", state: "running", laneId: launchId, laneName: "Fix it", sessionId: null, instanceId: "box-1", projectOrigin: ORIGIN,
+      sizeId: "small", error: null, createdAt: 1, updatedAt: 1,
+      request: { sizeId: "small", lane: { id: launchId, name: "Fix it" }, chat: { prompt: "Fix the login", provider: "claude", modelId: "claude-sonnet-5-6" } },
+      stages: [["computer", "done"], ["join", "done"], ["clone", "done"], ["lane", "done"], ["environment", "running"], ["agent", "pending"]].map(([id, status]) => ({ id, status })),
+      ...over,
+    } as unknown as CloudLaunchRecord;
+  }
+
+  it("shows a start another device sent, says at once that its setup failed, and starts the chat without it", async () => {
+    let server = launchOnServer(PHONE);
+    let reachable = false;
+    const events: ChatLaunchEvent[] = [];
+    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
+    const callChatAction = vi.fn(async (_binding: unknown, action: string) => ({
+      ...last()!, cloud: undefined, sequence: action === "startLaunchNow" ? 9 : 8, laneCreated: true, phase: action === "startLaunchNow" ? "running" : "failed",
+    }) as unknown as ChatLaunchSnapshot);
+    const connect = vi.fn(async () => {
+      if (!reachable) throw new Error("asleep");
+      return true;
+    });
+    const found = createFoundCloudLaunches({
+      creator: {
+        directoryBaseUrl: () => "https://account.example",
+        getAccountToken: async () => "token",
+        client: async () => ({ listInstances: async () => [{ id: "box-1", metadata: { ade_machine_key: "k1" } }], getAccount: async () => null }),
+        fetch: async (url: string) => {
+          const { pathname } = new URL(url);
+          const body = pathname.endsWith("/messages") ? { messages: [] }
+            : pathname.endsWith(PHONE) ? server
+              : { launches: [server, launchOnServer(OWN), launchOnServer("33333333-3333-4333-8333-333333333333", { projectOrigin: "github.com/acme/other" })] };
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      } as never,
+      logger: { info: () => undefined, warn: () => undefined },
+      emit: (event) => events.push(event),
+      isOwn: (launchId) => launchId === OWN,
+      pairMachine: async () => ({ targetId: "box" }),
+      connect,
+      listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
+      resolveBinding: async () => BINDING as never,
+      callChatAction,
+      subscribeChatLaunchEvents: async () => () => undefined,
+      uploadAttachment: vi.fn(),
+    });
+
+    // The list never waits for the account server: the launch comes as an event. This app's own launch and another project's don't.
+    expect(found.list(ORIGIN)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(found.list(ORIGIN)).toMatchObject([{ launchId: PHONE, phase: "running", prompt: { text: "Fix the login" } }]);
+    expect(new Set(events.map((event) => (event.type === "launch-updated" ? event.launch.launchId : event.launchId)))).toEqual(new Set([PHONE]));
+    // Nobody pressed anything: a sleeping computer is not woken for it.
+    expect(connect).toHaveBeenLastCalledWith("box", { background: true });
+
+    server = launchOnServer(PHONE, {
+      state: "failed", updatedAt: 2, error: "npm ci failed",
+      stages: server.stages.map((stage) => (stage.id === "environment" ? { ...stage, status: "failed", error: "npm ci failed" } : stage)),
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(last()).toMatchObject({ phase: "failed", laneCreated: false });
+
+    // The person comes back to the app, and the computer answers now.
+    reachable = true;
+    found.lookAgain();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(last()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { handedOff: true } });
+    await found.startNow({ launchId: PHONE });
+    expect(callChatAction).toHaveBeenLastCalledWith(BINDING, "startLaunchNow", { args: { launchId: PHONE } });
+    expect(last()).toMatchObject({ phase: "running" });
+
+    // Another account: nothing of the one before stays.
+    found.reset();
+    expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
+    expect(found.owns(PHONE)).toBe(false);
+    found.dispose();
   });
 });

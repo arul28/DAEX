@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudLaunchRecord } from "../../../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../shared/cloudApiClient";
 import type { ChatLaunchEvent, ChatLaunchSnapshot, OpenProjectBinding } from "../../../../shared/types";
-import { createCloudChatLaunches, type CloudChatLaunchHostDeps } from "../cloudChatLaunches";
+import { createCloudChatLaunches, type CloudChatLaunchDeps } from "../cloudChatLaunches";
 
 const ORIGIN = "https://github.com/acme/app";
 const LAUNCH_ID = "11111111-1111-4111-8111-111111111111";
@@ -34,7 +34,7 @@ function host(cloud: Partial<CloudApiClient>, brainGet: () => ChatLaunchSnapshot
     brain,
     readImage: vi.fn(),
     stageFile: vi.fn(),
-  } as unknown as CloudChatLaunchHostDeps);
+  } as unknown as CloudChatLaunchDeps);
 }
 
 const START = {

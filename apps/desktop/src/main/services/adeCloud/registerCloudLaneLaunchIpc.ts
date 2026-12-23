@@ -26,8 +26,10 @@ import type { CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { cloudLaunchFilesDir } from "./cloudLaneLaunchRecords";
 import { copyLaunchFilesFromSource } from "./cloudLaunchFileCopies";
-import { requireLaunchId } from "./cloudLaneLaunchSteps";
+import { requireLaunchId, type CloudLaneLaunchDeps } from "./cloudLaneLaunchSteps";
 import { createCtoCloudHomeService } from "./ctoCloudHomeService";
+import { createFoundCloudLaunches } from "./foundCloudLaunches";
+import { onCloudAccountChanged } from "./registerCloudIpc";
 import type { CtoCloudHomeCallRequest } from "../../../shared/ctoCloudHome";
 import { cloudLaneLaunchOutcomes, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
@@ -77,16 +79,13 @@ export function registerCloudLaneLaunchIpc(args: {
   const { pendingCreates: _pendingCreates, ...creator } = args.machineCreatorDeps;
   const countOutcome = cloudLaneLaunchOutcomes(args.analytics, "desktop");
   const recordsDir = path.join(app.getPath("userData"), "cloud-lane-launches");
-  const service = createCloudLaneLaunchService({
-    recordsDir,
-    logger,
-    emit: (event: ChatLaunchEvent) => {
-      sendToAllWindows(IPC.cloudLaneLaunchEvent, event.type === "launch-updated" ? { ...event, launch: atCurrentAddress(event.launch) } : event);
-      countOutcome(event);
-    },
+  const show = (event: ChatLaunchEvent): void => {
+    sendToAllWindows(IPC.cloudLaneLaunchEvent, event.type === "launch-updated" ? { ...event, launch: atCurrentAddress(event.launch) } : event);
+  };
+  const transport: Pick<CloudLaneLaunchDeps, "creator" | "logger" | "forgetMachineConnections" | "pairMachine" | "connect" | "listProjects" | "resolveBinding" | "callChatAction" | "subscribeChatLaunchEvents">
+    & Required<Pick<CloudLaneLaunchDeps, "uploadAttachment">> = {
     creator,
-    ...(args.updateChannel ? { updateChannel: args.updateChannel } : {}),
-    removeAccountMachine: args.removeAccountMachine,
+    logger,
     forgetMachineConnections: args.forgetMachineConnections,
     uploadAttachment: (binding, input) => remote.uploadAttachment(binding, input),
     pairMachine: args.pairMachine,
@@ -95,7 +94,6 @@ export function registerCloudLaneLaunchIpc(args: {
       return true;
     },
     listProjects: (targetId) => remote.projects(targetId),
-    ...(args.gitPreflight ? { gitPreflight: args.gitPreflight } : {}),
     resolveBinding: (targetId, projectId, rootPath) => remote.resolveBinding(targetId, projectId, rootPath),
     callChatAction: (binding, action, request) => remote.callAction(binding, { domain: "chat", action, ...request }),
     subscribeChatLaunchEvents: (binding, onEvent, onEnded) => remote.subscribeEvents(
@@ -107,6 +105,17 @@ export function registerCloudLaneLaunchIpc(args: {
       },
       onEnded,
     ),
+  };
+  const service = createCloudLaneLaunchService({
+    ...transport,
+    recordsDir,
+    emit: (event: ChatLaunchEvent) => {
+      show(event);
+      countOutcome(event);
+    },
+    ...(args.updateChannel ? { updateChannel: args.updateChannel } : {}),
+    removeAccountMachine: args.removeAccountMachine,
+    ...(args.gitPreflight ? { gitPreflight: args.gitPreflight } : {}),
   });
 
   // One origin read for `start` and `list`. The project is the repository:
@@ -178,6 +187,13 @@ export function registerCloudLaneLaunchIpc(args: {
 
   /** Starts not yet held by the service (their files still copying), by launch id. */
   const starting = new Map<string, Promise<CloudLaneLaunchCallResult>>();
+  // The account's other launches. Not counted: the app that sent one counts how it ends.
+  const found = createFoundCloudLaunches({ ...transport, emit: show, isOwn: (launchId) => service.owns(launchId) || starting.has(launchId) });
+  const stopAccountWatch = onCloudAccountChanged(() => {
+    found.reset();
+    found.lookAgain();
+  });
+  app.on("browser-window-focus", found.lookAgain);
   const startLaunch = async (
     request: Partial<CloudLaneLaunchCallRequest>,
     launchArgs: ChatLaunchArgs,
@@ -234,7 +250,11 @@ export function registerCloudLaneLaunchIpc(args: {
       case "list": {
         const projectIdentity = currentRepositoryAddressHere(normalizeGitRemoteIdentity(await readOrigin(request)));
         // No project, or one with no origin: it has no cloud launches.
-        return { owned: true, result: projectIdentity ? service.list({ originUrl: projectIdentity }).map(atCurrentAddress) : [], projectIdentity };
+        return {
+          owned: true,
+          result: projectIdentity ? [...service.list({ originUrl: projectIdentity }), ...found.list(projectIdentity)].map(atCurrentAddress) : [],
+          projectIdentity,
+        };
       }
       case "get":
       case "cancel":
@@ -246,23 +266,24 @@ export function registerCloudLaneLaunchIpc(args: {
         // A start still copying its files: a Cancel pressed meanwhile waits for it, then cancels the launch it made.
         const pending = launchId && !service.owns(launchId) ? starting.get(launchId.trim().toLowerCase()) : undefined;
         if (pending) await pending.catch(() => undefined);
-        if (!launchId || !service.owns(launchId)) return { owned: false };
+        const host = !launchId ? null : service.owns(launchId) ? service : found.owns(launchId) ? found : null;
+        if (!launchId || !host) return { owned: false };
         const idArgs = request.args as ChatLaunchIdArgs;
         switch (request.method) {
           case "get":
-            return { owned: true, result: await service.get(idArgs) };
+            return { owned: true, result: await host.get(idArgs) };
           case "cancel":
-            return { owned: true, result: await service.cancel(request.args as ChatLaunchCancelArgs) };
+            return { owned: true, result: await host.cancel(request.args as ChatLaunchCancelArgs) };
           case "retry":
-            return { owned: true, result: await service.retry(idArgs) };
+            return { owned: true, result: await host.retry(idArgs) };
           case "startNow":
-            return { owned: true, result: await service.startNow(idArgs) };
+            return { owned: true, result: await host.startNow(idArgs) };
           case "queueMessage": {
             const queued = request.args as ChatLaunchQueueMessageArgs;
             const normalizedLaunchId = requireLaunchId(launchId);
             const localCopies = await copyFilesFromSource(request, normalizedLaunchId, queued.attachments);
             try {
-              return { owned: true, result: await service.queueMessage(queued, localCopies) };
+              return { owned: true, result: await host.queueMessage(queued, localCopies) };
             } catch (error) {
               await Promise.all(Object.values(localCopies).map((copyPath) =>
                 fs.rm(copyPath, { force: true }).catch((rmError: unknown) => {
@@ -276,7 +297,7 @@ export function registerCloudLaneLaunchIpc(args: {
             }
           }
           case "completeClient":
-            return { owned: true, result: await service.completeClient(request.args as ChatLaunchCompleteClientArgs) };
+            return { owned: true, result: await host.completeClient(request.args as ChatLaunchCompleteClientArgs) };
         }
         return { owned: false };
       }
@@ -331,6 +352,9 @@ export function registerCloudLaneLaunchIpc(args: {
 
   app.once("will-quit", () => {
     service.dispose();
+    stopAccountWatch();
+    app.removeListener("browser-window-focus", found.lookAgain);
+    found.dispose();
     ctoCloudHome.dispose();
   });
   return service;

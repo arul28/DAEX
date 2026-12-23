@@ -74,7 +74,8 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
   `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
-  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer.
+  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer;
+  `foundCloudLaunches.ts` - the ones other devices sent.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
@@ -2417,10 +2418,24 @@ chat and as a push to the person's phones.
 ### The setup card is one code on the desktop and the web
 
 Both open the thread at once with `LaneSetupCard`, fed by `chatLaunchStore`
-through `window.ade.chatLaunch`. Only the host behind it differs: the desktop's
-main process (`cloudLaneLaunchService.ts`), or the browser tab
-(`renderer/webclient/adapter/cloudChatLaunches.ts`). The words, the rows and the
-hand-off to the computer's brain are shared (`shared/cloudLaunchCard.ts`).
+through `window.ade.chatLaunch`. Only the host behind it differs:
+
+| Launch | Host |
+| --- | --- |
+| Sent from the desktop app | Its main process, `cloudLaneLaunchService.ts` |
+| Sent from a browser tab, or found by one | The tab, `shared/cloudChatLaunchHost.ts` (its browser parts: `renderer/webclient/adapter/cloudChatLaunches.ts`) |
+| Found by the desktop app: sent on the web, a phone, by an agent or on another computer | Its main process, `foundCloudLaunches.ts`, with the same `shared/cloudChatLaunchHost.ts` |
+
+The words, the rows and the hand-off to the computer's brain are shared
+(`shared/cloudLaunchCard.ts`).
+
+- **The desktop looks for other devices' launches** when a window lists a
+  project's launches and when the app gets the focus again, at most every 10 s.
+  The list itself never waits for the account server: what is found comes as
+  events. A found launch connects in the background, so it wakes no computer.
+- **A failed setup can be skipped from every host.** A launch that failed in its
+  environment step is still taken over from the computer
+  (`cloudLaunchFailedOnComputer`), and then the card has **Start anyway**.
 
 - **`running` is not "over".** The server's record says it from the moment the
   computer starts the lane, some time before it names the chat (`sessionId`).
