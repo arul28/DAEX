@@ -60,6 +60,8 @@ export type StorageSendHold = {
 export function createStorageSendHold(options: {
   /** A message starts to wait, or none waits any more: called before the first one is sent. */
   onHeldChange?: (sessionId: string, held: boolean) => void;
+  /** What the chat must finish before a message once the drive answers; null when nothing. */
+  before?: (sessionId: string) => Promise<void> | null;
   limitMs?: number;
 } = {}): StorageSendHold {
   const limitMs = options.limitMs ?? HELD_SEND_LIMIT_MS;
@@ -90,13 +92,19 @@ export function createStorageSendHold(options: {
       void before.then(() => finish(null));
     });
 
-  const waitForDrive = async (roots: readonly string[], deadline: number, signal: AbortSignal): Promise<UnsentReason | null> => {
+  const waitForDrive = async (sessionId: string, roots: readonly string[], deadline: number, signal: AbortSignal): Promise<UnsentReason | null> => {
     for (;;) {
       if (signal.aborted) return "stopped";
       // Also when the drive answers: past the limit the client may have sent it again.
       if (Date.now() >= deadline) return "timeout";
       const marked = roots.find((root) => unansweringRootOf(root) !== null);
-      if (marked === undefined) return null;
+      if (marked === undefined) {
+        const first = options.before?.(sessionId);
+        if (!first) return null;
+        const reason = await waitForTurn(first, deadline, signal);
+        if (reason) return reason;
+        continue;
+      }
       const outcome = await whenStorageAnswers(marked, { timeoutMs: deadline - Date.now(), signal });
       if (outcome === "timeout") return "timeout";
     }
@@ -117,7 +125,7 @@ export function createStorageSendHold(options: {
       const scope = scopes.getStore();
       if (scope?.active && scope.sessionId === sessionId) return send(false);
       let line = lines.get(sessionId);
-      if (!line && roots.every((root) => unansweringRootOf(root) === null)) return send(false);
+      if (!line && roots.every((root) => unansweringRootOf(root) === null) && !options.before?.(sessionId)) return send(false);
       const id = typeof clientSendId === "string" && clientSendId.trim() ? clientSendId.trim() : null;
       const first = id ? line?.byId.get(id) : undefined;
       if (first) return first as ReturnType<typeof send>;
@@ -134,7 +142,7 @@ export function createStorageSendHold(options: {
       const result = scopes.run(own, async () => {
         try {
           const reason = await waitForTurn(before, deadline, held.stop.signal)
-            ?? await waitForDrive(roots, deadline, held.stop.signal);
+            ?? await waitForDrive(sessionId, roots, deadline, held.stop.signal);
           endAnnounce(sessionId, held);
           return await (reason ? unsent(reason) : send(true));
         } finally {
@@ -233,6 +241,8 @@ export function watchStorageDuring(roots: () => readonly string[]): {
 export function presentStorageFailure(
   event: Extract<AgentChatEvent, { type: "error" }>,
   session: { provider: string; model: string },
+  /** Events of this turn were dropped. In the title, because the body can sit behind Details. */
+  partMissing = false,
 ): Extract<AgentChatEvent, { type: "error" }> {
   if (!isStorageNotAnsweringFailure(event.message)) return event;
   const words = unansweringCause() === "computer"
@@ -244,6 +254,7 @@ export function presentStorageFailure(
       title: "The drive didn't answer",
       body: `${BRAND.NAME} couldn't read this project's drive, so this turn stopped. Retry when the drive answers.`,
     };
+  if (partMissing) words.title = `${words.title}. Part of this turn is missing.`;
   const { detail, ...rest } = event;
   return {
     ...rest,
