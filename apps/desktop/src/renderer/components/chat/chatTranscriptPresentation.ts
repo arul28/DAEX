@@ -3,6 +3,7 @@ import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/typ
 import { agentChatLiveAppendOf, foldedOverAppends } from "../../../shared/chatHistoryMerge";
 import type { ChatTranscriptGroupedEnvelope, ChatWorkLogEntry } from "./chatTranscriptRows";
 import { dedupeChatToolActivityEntries } from "./ChatWorkLogBlock";
+import { isTailOnlyTextGroupedPatch } from "./chatTranscriptTailPatch";
 import { AGENT_DOWNLOAD_NOTICE_STATUS, userMessageStartsTurn } from "../../../shared/chatTranscript";
 import {
   classifyProviderRetryCause,
@@ -393,12 +394,25 @@ export function useTranscriptPresentation({
   turnStartedAtMs: Map<string, number>;
 } {
   const previousToolActivityRef = useRef<TranscriptToolActivity | null>(null);
+  const previousRowsRef = useRef<readonly ChatTranscriptGroupedEnvelope[] | null>(null);
   const livePresentation = showStreamingIndicator && !sessionEnded;
   const transcriptToolActivity = useMemo(() => {
-    const next = deriveTranscriptToolActivity(rows);
     const previous = previousToolActivityRef.current;
+    // A streamed delta hands down a fresh `rows` array whose only change is the
+    // tail `text` row, which matches none of the branches below — so the
+    // derivation would walk every turn's work log just to rebuild the same
+    // value `stabilizeTranscriptToolActivity` then throws away. Both paths must
+    // write `previousRowsRef` or the chain breaks after the first skip. Like
+    // the row-list tail patch itself, this assumes grouped rows (and their
+    // `event.entries` arrays) are never mutated in place.
+    if (previous && previousRowsRef.current && isTailOnlyTextGroupedPatch(previousRowsRef.current, rows)) {
+      previousRowsRef.current = rows;
+      return previous;
+    }
+    const next = deriveTranscriptToolActivity(rows);
     const stabilized = previous ? stabilizeTranscriptToolActivity(previous, next) : next;
     previousToolActivityRef.current = stabilized;
+    previousRowsRef.current = rows;
     return stabilized;
   }, [rows]);
   const activeTurnId = useMemo(

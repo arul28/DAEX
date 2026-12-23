@@ -9077,18 +9077,57 @@ function AgentChatMessageListMain({
   }, [rowEntranceGate, rowEntranceOpeningRows]);
   const backgroundJobGroupKeyByMemberKey = backgroundJobGroupKeyByMemberKeyRef.current;
   const answerKeyByDuplicateKey = answerKeyByDuplicateKeyRef.current;
-  const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedRows, [
-    effectiveSubagentGridKeyByMemberKey,
-    backgroundJobGroupKeyByMemberKey,
-    answerKeyByDuplicateKey,
-    thoughtRunKeyByMember,
-    foldIdByHiddenRowKey,
-  ]), [
+  const drawnRowKeyIndexCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    subagentGrid: ReadonlyMap<string, string>;
+    backgroundJobGroup: ReadonlyMap<string, string>;
+    answerKeyByDuplicate: ReadonlyMap<string, string>;
+    thoughtRun: ReadonlyMap<string, string>;
+    foldIdByHidden: ReadonlyMap<string, string>;
+    value: Map<string, number>;
+  } | null>(null);
+  const drawnRowKeyIndex = useMemo(() => {
+    const prev = drawnRowKeyIndexCacheRef.current;
+    // Every alias identity is compared, not just `isTailPatched`: an alias map
+    // that moves while the rows are only tail-patched would otherwise be served
+    // the previous index.
+    if (
+      groupedStage.isTailPatched
+      && prev
+      && prev.inputRows === groupedStage.prevRows
+      && prev.subagentGrid === effectiveSubagentGridKeyByMemberKey
+      && prev.backgroundJobGroup === backgroundJobGroupKeyByMemberKey
+      && prev.answerKeyByDuplicate === answerKeyByDuplicateKey
+      && prev.thoughtRun === thoughtRunKeyByMember
+      && prev.foldIdByHidden === foldIdByHiddenRowKey
+    ) {
+      drawnRowKeyIndexCacheRef.current = { ...prev, inputRows: groupedRows };
+      return prev.value;
+    }
+    const value = buildDrawnRowKeyIndex(groupedRows, [
+      effectiveSubagentGridKeyByMemberKey,
+      backgroundJobGroupKeyByMemberKey,
+      answerKeyByDuplicateKey,
+      thoughtRunKeyByMember,
+      foldIdByHiddenRowKey,
+    ]);
+    drawnRowKeyIndexCacheRef.current = {
+      inputRows: groupedRows,
+      subagentGrid: effectiveSubagentGridKeyByMemberKey,
+      backgroundJobGroup: backgroundJobGroupKeyByMemberKey,
+      answerKeyByDuplicate: answerKeyByDuplicateKey,
+      thoughtRun: thoughtRunKeyByMember,
+      foldIdByHidden: foldIdByHiddenRowKey,
+      value,
+    };
+    return value;
+  }, [
     answerKeyByDuplicateKey,
     backgroundJobGroupKeyByMemberKey,
     effectiveSubagentGridKeyByMemberKey,
     foldIdByHiddenRowKey,
     groupedRows,
+    groupedStage,
     thoughtRunKeyByMember,
   ]);
   const drawnRowKeyIndexRef = useRef(drawnRowKeyIndex);
@@ -11137,7 +11176,20 @@ function AgentChatMessageListMain({
     [groupedRowKeys, presentedRowKeys, turnFolds, detachAnchorRowKey],
   );
 
-  const groupedRowIndexByKey = useMemo(() => buildDrawnRowKeyIndex(groupedRows), [groupedRows]);
+  const groupedRowIndexCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, number>;
+  } | null>(null);
+  const groupedRowIndexByKey = useMemo(() => {
+    const prev = groupedRowIndexCacheRef.current;
+    if (groupedStage.isTailPatched && prev && prev.inputRows === groupedStage.prevRows) {
+      groupedRowIndexCacheRef.current = { inputRows: groupedRows, value: prev.value };
+      return prev.value;
+    }
+    const value = buildDrawnRowKeyIndex(groupedRows);
+    groupedRowIndexCacheRef.current = { inputRows: groupedRows, value };
+    return value;
+  }, [groupedRows, groupedStage]);
   // Collected on the unfolded rows so a closed fold never drops an item (or a
   // reply preview) from the rail, then placed on the drawn rows: an item hidden
   // in a closed fold sits on the fold row and its jump opens the fold.
