@@ -501,18 +501,15 @@ export function createProjectScaffoldService({
         if (options.reuseExistingCheckout) {
           if (await isCompleteCheckoutOf(target.rootPath, target, logger)) {
             if (options.snapshotSync && isAdeCloudComputer()) {
-              // The sync below runs once only, so a computer that isn't registered yet is told apart before it.
-              if (target.codeHostRef.kind === "daex") await daexReadCredential(target.codeHostRef);
+              // A saved copy has no sign-in in it, as a clone gets one: a plain `git push` there needs it too.
+              const launcher = cloudAdeLauncherPath(resolveMachineAdeDir());
+              if (target.codeHostRef.kind === "daex") {
+                await daexReadCredential(target.codeHostRef);
+                await recordDaexCredentialHelper(target.rootPath, daexGitHostFromRef(target.codeHostRef) ?? "git.ade-app.dev", launcher);
+              } else {
+                await recordCloudCredentialHelper(target.rootPath, launcher);
+              }
               const delta = await syncSnapshotCheckout(target.rootPath, {
-                expectedOrigin: target.url,
-                prepareCredentials: async () => {
-                  const launcher = cloudAdeLauncherPath(resolveMachineAdeDir());
-                  if (target.codeHostRef.kind === "daex") {
-                    await recordDaexCredentialHelper(target.rootPath, daexGitHostFromRef(target.codeHostRef) ?? "git.ade-app.dev", launcher);
-                  } else {
-                    await recordCloudCredentialHelper(target.rootPath, launcher);
-                  }
-                },
                 snapshotCommit: options.snapshotSync.commitSha ?? null,
                 snapshotLockfileHash: options.snapshotSync.lockfileFingerprint ?? null,
                 logger,
@@ -521,10 +518,9 @@ export function createProjectScaffoldService({
                 await primeTrackedDataFiles(target.rootPath);
                 initializeOrRepairAdeProject(target.rootPath, { logger, mode: "auto" });
                 await warmLocalDatabase(target.rootPath, "project_scaffold.snapshot_local_db_warm_failed");
-                options.onSnapshotSync?.(delta);
-                return { rootPath: target.rootPath };
               }
-              throw new Error("Snapshot preserved at " + target.rootPath + ". " + delta.error + ". Choose another folder for a clean clone.");
+              // Not up to date: the caller says so. The folder stays as it is.
+              options.onSnapshotSync?.(delta);
             }
             return { rootPath: target.rootPath };
           } else if (options.snapshotSync && isAdeCloudComputer() && fs.existsSync(target.rootPath)) {

@@ -122,7 +122,7 @@ export type CloudBootLaunchDeps = {
    * lane on an existing branch (a partial clone has its default branch only).
    * Best effort; a branch the remote lacks comes from the lane's backup.
    */
-  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<boolean | void>;
+  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<"fetched" | "missing" | "failed" | void>;
   /**
    * Before the lane: puts back on disk, in the project's main folder, the
    * tracked files its lane setup reads from there (a partial clone checks out
@@ -469,6 +469,11 @@ export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.Proc
 
 const doneStage = (id: string, detail: string | null = null): CloudLaunchStage => ({ id, status: "done", detail });
 
+/** The copy step's end. `old`: the folder came from a saved copy, and the newest code could not be put in it. */
+const clonedStage = (repository: string, old: boolean): CloudLaunchStage => old
+  ? { id: "clone", status: "warning", detail: repository, error: `${BRAND.NAME} couldn't get the newest code for this copy of the repository. It may be missing recent changes.` }
+  : doneStage("clone", repository);
+
 /** The brain's stage rows as the server keeps them. */
 function stagesOf(snapshot: ChatLaunchSnapshot): CloudLaunchStage[] {
   return snapshot.stages.map((stage) => ({ id: stage.id, status: stage.status, detail: stage.detail, error: stage.error }));
@@ -606,7 +611,7 @@ function launchPayloadOf(
     ...chatPayload,
     // Never a target again: this computer is the launch's.
     cloud: null,
-    priorStages: priorStages.map((stage) => ({ id: stage.id, status: "done", endedAt, detail: stage.detail ?? null })),
+    priorStages: priorStages.map((stage) => ({ id: stage.id, status: stage.status, endedAt, detail: stage.detail ?? null, error: stage.error ?? null })),
     // The clone just fetched the default branch a new lane starts from: no second fetch. Always
     // written, so an app's own args never carry one in.
     startFetched: options.startFetched === true && facts.mode === "new" && facts.start?.from === "default" ? true : undefined,
@@ -703,7 +708,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         try {
           const cloned = await setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
           if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
-          stages.push({ id: "clone", status: "done", detail: repoLabel });
+          stages.push(clonedStage(repoLabel, cloned.snapshotSync?.ok === false));
         } catch (error) {
           // Best effort: the local chat can still push its work copy even if
           // GitHub warm-clone failed (e.g. a local-only or non-GitHub repo).
@@ -760,7 +765,6 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       writeState(deps.stateFile, { launchId, phase: "ended", ...(landed ? {} : { unsent: update }) });
       return;
     }
-    const cloneStage = doneStage("clone", repository);
     setUpRoot = project.rootPath;
     snapshotDelta = project.snapshotSync ?? null;
     launchRepoOrigin = request.project.origin;
@@ -773,16 +777,23 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       launchId,
       ms: Date.now() - cloneStartedAt,
       freshClone: project.freshClone === true,
-      snapshotUsed: snapshotDelta?.ok === true,
-      ...(snapshotDelta?.ok ? { snapshotCommitsBehind: snapshotDelta.commitsBehind, snapshotLockfileChanged: snapshotDelta.lockfileChanged } : {}),
+      // The folder came from a saved copy; `snapshotUpdated` false: its newest code didn't come (`project_scaffold.snapshot_delta_failed`).
+      snapshotUsed: snapshotDelta !== null,
+      ...(snapshotDelta ? { snapshotUpdated: snapshotDelta.ok, snapshotCommitsBehind: snapshotDelta.commitsBehind, snapshotLockfileChanged: snapshotDelta.lockfileChanged } : {}),
     });
     const setupStartedAt = Date.now();
     // Inside the clone's time: a lane on a branch the clone didn't bring, and the main folder's files its setup reads.
+    let branchFetch: "fetched" | "missing" | "failed" | void = undefined;
     if (request.lane.existingBranch && deps.fetchLaneBranch) {
-      await deps.fetchLaneBranch(project.rootPath, request.lane.existingBranch).catch((error: unknown) => {
+      branchFetch = await deps.fetchLaneBranch(project.rootPath, request.lane.existingBranch).catch((error: unknown) => {
         logger.warn("cloud_boot_launch.branch_fetch_failed", { launchId, error: errorText(error) });
+        return "failed" as const;
       });
     }
+    // A new lane fetches its own start (the Fetch step) and says there when it can't. The main folder and a
+    // branch that a saved copy brought have no such step.
+    const cloneStage = clonedStage(repository, snapshotDelta !== null
+      && (primary ? !snapshotDelta.ok : branchFetch === "failed"));
     // Past the clone, anything that stops the hand-off is the launch's failure, reported as one.
     let pendingContinue: PendingContinue | null = null;
     // A lane that comes back (its branch is kept, or a chat of it continues) brings its other chats.
@@ -910,7 +921,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     if (
       followed.phase === "completed"
       && followed.environmentClean
-      && snapshotDelta?.ok
+      && snapshotDelta
       && launchRepoOrigin
       && (snapshotDelta.lockfileChanged || snapshotDelta.commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT)
     ) {
@@ -1405,9 +1416,6 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       }),
       setUpProject: async (originUrl, { partialClone }) => {
         const snapshotSync = readCloudSnapshotEnv();
-        if (snapshotSync && !/^[0-9a-f]{40}$/.test(snapshotSync.commitSha ?? "")) {
-          throw new Error("Missing snapshot revision. Start a fresh computer to preserve the existing checkout.");
-        }
         return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
           partialClone,
           ...(snapshotSync ? { snapshotSync } : {}),

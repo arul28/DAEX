@@ -2222,6 +2222,8 @@ async function cloneRepositoryForRemoteAgent(
   cloneIntoFolder: (input: CloneProjectInput, beforeClone?: () => Promise<void>) => Promise<CloneProjectResult>,
   cloneDir?: string,
   name?: string,
+  /** Also runs `cloneIntoFolder` on a folder that is here already (a saved copy, `setUpRepositoryOnThisMachine`). */
+  refreshFound = false,
 ): Promise<ProjectRecord> {
   const identity = peerGitRemoteIdentity(originUrl);
   if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
@@ -2232,6 +2234,7 @@ async function cloneRepositoryForRemoteAgent(
       const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
       if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
     }),
+    ...(refreshFound ? { refresh: cloneIntoFolder } : {}),
   });
   const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
@@ -2295,6 +2298,9 @@ export async function setUpRepositoryOnThisMachine(
       snapshotSync: options.snapshotSync ?? null,
       onSnapshotSync: (delta) => { snapshotSyncResult = delta; },
     }),
+    undefined,
+    undefined,
+    Boolean(options.snapshotSync),
   );
   return { ...record, freshClone, ...(snapshotSyncResult ? { snapshotSync: snapshotSyncResult } : {}) };
 }

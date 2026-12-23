@@ -3304,13 +3304,25 @@ migration `0106_cloud_repo_snapshots.sql`):
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.
-- **Fast delta catch-up:** Snapshot-born computers detect `ADE_REPO_SNAPSHOT=1`,
-  re-record the cloud git credential helper, fast-forward onto `origin/<default>`
-  for both lean primary (`daex.leanPrimary=true`) and full checkouts while keeping
-  `node_modules/` intact, seed `node_modules` into the lane worktree, skip redundant
-  JS installs when the lockfile SHA-256 matches, fall back to a clean clone on any
-  inconsistency, and request a background refresh (`POST /cloud/snapshots/refresh`)
-  when lockfiles change or the snapshot is >=20 commits behind.
+- **Newest code before the start:** a computer made from a snapshot
+  (`ADE_REPO_SNAPSHOT=1`) brings its main folder to the newest `origin/<default>`
+  before the folder is registered, so before anything starts in it
+  (`setUpRepositoryOnThisMachine` -> `projectCopyService` `refresh` ->
+  `syncSnapshotCheckout`). It holds for a new lane, the main folder and a runner,
+  for lean (`daex.leanPrimary=true`) and full checkouts. It records the cloud git
+  credential helper (a snapshot has none), keeps `node_modules/`, and can run again
+  after a restart. Files somebody changed, commits and other branches are never
+  written over: then the folder stays as it is.
+- **An old copy says so:** when the update fails (no network, no Git sign-in,
+  somebody's work in the folder), the launch goes on. A new lane asks the origin again
+  in its own Fetch step and warns there. For the main folder, a lane on an existing
+  branch and a runner, the copy step ends with a warning. The log line
+  `cloud_boot_launch.clone_done` has `snapshotUsed` (the folder came from a
+  snapshot) and `snapshotUpdated` (it got the newest code).
+- **Warm installs and refresh:** the lane worktree gets the snapshot's
+  `node_modules` and skips redundant JS installs when the lockfile SHA-256 matches.
+  The computer asks for a new snapshot (`POST /cloud/snapshots/refresh`) when lockfiles
+  changed or the snapshot is >=20 commits behind.
 - **First-launch notice & CLI:** Cold eligible first launches surface
   `CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` across desktop, web, and iOS (never shown on
   warm snapshot-born launches). Users can list or delete their own snapshots with

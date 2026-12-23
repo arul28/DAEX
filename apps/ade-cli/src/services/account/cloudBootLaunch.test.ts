@@ -3,11 +3,13 @@ import fs from "node:fs";
 import { materializePrimaryPaths } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../../desktop/src/shared/codedError";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
+import { resolveMachineAdeLayout } from "../projects/machineLayout";
+import { ProjectRegistry } from "../projects/projectRegistry";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { waitForSignIn } from "./cloudLaunchSignInWait";
 
@@ -768,7 +770,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     ...overrides,
   });
 
-  it("restores a lean primary before chat, reports its resolved lane and refreshes after background setup", async () => {
+  it("restores a lean primary before chat, says that a saved copy stayed old, reports its resolved lane and refreshes after background setup", async () => {
     const git = (...args: string[]) => execFileSync("git", args, { cwd: dir });
     git("init", "-q", "-b", "main");
     git("config", "daex.leanPrimary", "true");
@@ -781,6 +783,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     const laneId = crypto.randomUUID();
     let partial: boolean | undefined;
     let ready = false;
+    let prior: unknown;
     const reports: CloudLaunchStagesUpdate[] = [];
     const refreshes: Array<Record<string, unknown>> = [];
     const listeners = new Set<(event: ChatLaunchEvent) => void>();
@@ -821,18 +824,18 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
           projectId: "project-1",
           rootPath: dir,
           snapshotSync: {
-            ok: true,
-            defaultBranch: "main",
-            commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            lockfileFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            commitsBehind: 2,
-            lockfileChanged: true,
-            leanPrimary: true,
+            ok: false,
+            defaultBranch: null,
+            commitSha: null,
+            lockfileFingerprint: null,
+            commitsBehind: 25,
+            lockfileChanged: false,
+            leanPrimary: false,
           },
         };
       },
       launches: async () => ({
-        start: async () => { ready = fs.readFileSync(file, "utf8") === "export {}"; return runningSnap as never; },
+        start: async (args) => { prior = args.priorStages; ready = fs.readFileSync(file, "utf8") === "export {}"; return runningSnap as never; },
         get: async () => runningSnap as never,
         subscribe: (cb) => {
           listeners.add(cb);
@@ -845,6 +848,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     await runningReported;
     expect(ready).toBe(true);
     expect(partial).toBe(false);
+    expect(prior).toContainEqual(expect.objectContaining({ id: "clone", status: "warning", error: expect.stringMatching(/newest code/) }));
     expect(reports.map((r) => r.state)).toEqual(["joined", "running"]);
     expect(refreshes).toHaveLength(0);
 
@@ -871,7 +875,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.map((r) => r.laneId)).toEqual([undefined, undefined, laneId, laneId]);
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("done");
     expect(refreshes).toHaveLength(1);
-    expect(refreshes[0]).toMatchObject({ instanceId: "bgclean12345", repoOrigin: "github.com/acme/app", lockfileChanged: true });
+    expect(refreshes[0]).toMatchObject({ instanceId: "bgclean12345", repoOrigin: "github.com/acme/app", commitsBehind: 25 });
   });
 
   it("skips refreshRepoSnapshot when background/Start-now environment setup ends with a warning", async () => {
@@ -1005,3 +1009,63 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(shown).toHaveLength(1);
   });
 });
+
+// file:// paths and a POSIX layout: DAEX Cloud computers with saved copies run Linux.
+it.skipIf(process.platform === "win32")("a start from a saved copy gets the newest code, and says so when it can't", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-saved-copy-")));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const origin = path.join(root, "origin");
+  const push = (text: string): string => {
+    fs.writeFileSync(path.join(origin, "app.txt"), text);
+    git(origin, "add", "-A");
+    git(origin, "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-qm", text);
+    return git(origin, "rev-parse", "HEAD");
+  };
+  const url = "https://github.com/acme/demo.git";
+  const projects = path.join(root, "Projects");
+  const folder = path.join(projects, "demo");
+  const home = path.join(root, "home");
+  for (const [key, value] of Object.entries({
+    ADE_HOME: home,
+    ADE_DISABLE_GH_AUTH_FALLBACK: "1",
+    ADE_CLOUD_INSTANCE_ID: "savedcopy1",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `url.file://${origin}.insteadOf`,
+    GIT_CONFIG_VALUE_0: url,
+    GIT_CONFIG_KEY_1: "protocol.file.allow",
+    GIT_CONFIG_VALUE_1: "always",
+  })) vi.stubEnv(key, value);
+  try {
+    // Loaded here: the whole project server, which the other tests do not need.
+    const { setUpRepositoryOnThisMachine } = await import("../../multiProjectRpcServer");
+    fs.mkdirSync(origin);
+    git(origin, "init", "-q", "-b", "main");
+    const saved = push("saved");
+    fs.mkdirSync(projects);
+    git(projects, "clone", "-q", url, folder);
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, "default-projects-folder.json"), JSON.stringify({ dir: projects }));
+    const registry = new ProjectRegistry(resolveMachineAdeLayout());
+    const start = () => setUpRepositoryOnThisMachine(registry, url, null, { snapshotSync: { commitSha: saved, lockfileFingerprint: null } });
+    const code = () => fs.readFileSync(path.join(folder, "app.txt"), "utf8");
+
+    const newest = push("newest");
+    expect(await start()).toMatchObject({ rootPath: folder, freshClone: false, snapshotSync: { ok: true, commitSha: newest, commitsBehind: 1 } });
+    expect(code()).toBe("newest");
+
+    // A second start on a folder where somebody worked meanwhile: their file stays, and the answer says that the code is old.
+    fs.writeFileSync(path.join(folder, "app.txt"), "my own work");
+    push("newer still");
+    expect((await start()).snapshotSync).toMatchObject({ ok: false });
+    expect(code()).toBe("my own work");
+
+    // No way to the origin.
+    git(folder, "checkout", "-q", "app.txt");
+    fs.rmSync(origin, { recursive: true });
+    expect((await start()).snapshotSync).toMatchObject({ ok: false });
+    expect(code()).toBe("newest");
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
