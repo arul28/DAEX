@@ -883,6 +883,16 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? `raw:${hash}` : null;
   };
 
+  function getStatus(args: { laneId?: string | null; known: true }): Promise<AndroidKnownStatus>;
+  function getStatus(args?: { laneId?: string | null }): Promise<AndroidEmulatorStatus>;
+  async function getStatus(args?: { laneId?: string | null; known?: boolean }): Promise<AndroidEmulatorStatus | AndroidKnownStatus> {
+    const laneId = args?.laneId?.trim() || null;
+    const lane = laneId ? await laneStatus(laneId) : null;
+    if (args?.known === true) return { platformSupported, unsupportedReason, lane };
+    const sdk = await readSdk();
+    return { platformSupported, unsupportedReason, sdk, lane, capabilities: await agent.capabilities(sdk) };
+  }
+
   const service: AndroidEmulatorService = {
     async inputFrameHash(laneId) {
       // Reuse (or warm) the persistent scrcpy stream with status-bar masking
@@ -1045,13 +1055,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     installSystemImage: systemImages.installSystemImage,
     removeSystemImage: systemImages.removeSystemImage,
 
-    getStatus: (async (args?: { laneId?: string | null; known?: boolean }): Promise<AndroidEmulatorStatus | AndroidKnownStatus> => {
-      const laneId = args?.laneId?.trim() || null;
-      const lane = laneId ? await laneStatus(laneId) : null;
-      if (args?.known === true) return { platformSupported, unsupportedReason, lane };
-      const sdk = await readSdk();
-      return { platformSupported, unsupportedReason, sdk, lane, capabilities: await agent.capabilities(sdk) };
-    }) as AndroidEmulatorHostServiceApi["getStatus"],
+    getStatus,
 
     ...inventory.api,
 

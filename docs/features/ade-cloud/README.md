@@ -737,13 +737,19 @@ a private index) is saved as a `git bundle` (exact restore) and a binary patch
 for the current branch tips.
 
 - **What counts as work.** Everything git would show, in `.ade` and `.daex`
-  too: only DAEX's live files there (databases, sockets, chats) are left out.
+  too: only DAEX's live files there (databases, sockets, secrets, chats) are left
+  out. An edit to a file the repository tracks in a live folder is saved
+  (`readHandoffWorkingTreeSha`).
   DAEX itself never edits a file there that the repository tracks when it opens
   a project (`trackedDataFiles.ts`), so a change there is a person's. The lean
   main folder is read with its hidden files revealed (`revealLeanPrimaryWork`),
   and a lane whose folder is gone is saved from its branch.
-- **A failed step is tried once more after 2 s**, except a refusal. A lane that
-  still fails keeps the computer, with its reason, and the next rest saves again.
+- **A failed call is tried once more after 2 s**, except a refusal: the backup
+  list, the look at GitHub, an upload, a prune and the report. A lane that still
+  fails keeps the computer, with its reason, and the next rest saves again.
+- **A lane whose folder is gone keeps a saved copy that holds uncommitted
+  files.** Newer commits on its branch don't replace that copy: the lane is
+  refused until the branch is pushed.
 
 - After each save, `POST /cloud/backups/report` names every lane; it is `current`
   only when every lane is clean or saved. The sleep request names the report,

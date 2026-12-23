@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "./git";
 import { isWithinDir } from "../shared/utils";
-import { adeScaffoldFileContents } from "../../../shared/adeLayout";
+import { adeScaffoldFileContents, withoutAdeRootIgnoreRules } from "../../../shared/adeLayout";
 import { markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME_PATTERN, ADE_DIR_NAMES, LEGACY_ADE_DIR_NAME, lstatOrNull } from "../../../shared/adeDirNames";
@@ -69,20 +69,36 @@ export async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout
   }
 }
 
-/** A tracked file older builds deleted when they opened a project: the retired `ade.yaml`, and a deleted CTO's folder. */
-const OLD_BUILD_DELETE_LINE = new RegExp(String.raw`^ D "?${ADE_DIR_NAME_PATTERN}/(?:ade\.yaml|cto/.+?)"?$`);
+/** A tracked file older builds deleted when they opened a project: the retired `ade.yaml` and `README.txt`, Finder's file, and a deleted CTO's folder. */
+const OLD_BUILD_DELETE_LINE = new RegExp(String.raw`^ D "?(${ADE_DIR_NAME_PATTERN})/(?:ade\.yaml|README\.txt|\.DS_Store|(cto)/.+?)"?$`);
 /** The tracked `.gitignore` older builds rewrote at that same open. */
 const OLD_BUILD_REWRITE_LINE = new RegExp(String.raw`^ M (${ADE_DIR_NAME_PATTERN}/\.gitignore)$`);
+/** The root `.gitignore`, which they took the data folder's rules out of. */
+const ROOT_GITIGNORE_LINE = " M .gitignore";
 
 /**
  * Whether a status line is a change an older build made to a tracked file
  * just by opening the project. Nothing is lost with it: the last commit has
  * the deleted file, and the new text is DAEX's own. A staged change is the
- * person's, and so is any other text.
+ * person's, and so are any other text, a delete in a checkout DAEX has not
+ * opened as a project (it keeps no database there), and one that left part of
+ * the CTO's folder in place (DAEX took all of it).
  */
 async function isOldBuildOpenChange(checkoutPath: string, line: string): Promise<boolean> {
+  if (line === ROOT_GITIGNORE_LINE) {
+    const [committed, onDisk] = await Promise.all([
+      runGit(["show", "HEAD:.gitignore"], { cwd: checkoutPath, timeoutMs: 8_000 }),
+      fs.promises.readFile(path.join(checkoutPath, ".gitignore"), "utf8").catch(() => null),
+    ]);
+    return committed.exitCode === 0 && onDisk?.replace(/\r\n/g, "\n") === withoutAdeRootIgnoreRules(committed.stdout);
+  }
   const rewritten = OLD_BUILD_REWRITE_LINE.exec(line)?.[1];
-  return rewritten ? await isAdeScaffoldFile(checkoutPath, rewritten) : OLD_BUILD_DELETE_LINE.test(line);
+  if (rewritten) return await isAdeScaffoldFile(checkoutPath, rewritten);
+  const [, folder, cto] = OLD_BUILD_DELETE_LINE.exec(line) ?? [];
+  if (!folder || !ADE_DIR_NAMES.some((name) => fs.existsSync(path.join(checkoutPath, name, "ade.db")))) return false;
+  if (!cto) return true;
+  const tracked = await runGit(["ls-files", "-z", "--", `${folder}/${cto}`], { cwd: checkoutPath, timeoutMs: 8_000 });
+  return tracked.exitCode === 0 && tracked.stdout.split("\0").every((file) => !file || !fs.existsSync(path.join(checkoutPath, file)));
 }
 
 /**

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { BootedDevice } from "./androidDeviceShell";
-import type { AndroidEnv } from "./androidSdk";
+import { isFile, type AndroidEnv } from "./androidSdk";
 import { parseAndroidCliLayout, type ParsedUiTree } from "./androidUiTree";
 
 /*
@@ -33,10 +33,6 @@ export function androidCliDownloadUrl(platform: NodeJS.Platform, machine: string
 /** Every CLI call starts with these: never send usage data. */
 export function androidCliArgs(sdkRoot: string | null, args: readonly string[]): string[] {
   return ["--no-metrics", ...(sdkRoot ? [`--sdk=${sdkRoot}`] : []), ...args];
-}
-
-function isExecutableFile(target: string): Promise<boolean> {
-  return fs.promises.stat(target).then((stat) => stat.isFile(), () => false);
 }
 
 function pathCandidates(env: AndroidEnv, platform: NodeJS.Platform): string[] {
@@ -141,12 +137,12 @@ export async function locateAndroidCli(options: {
     wait ? readAndroidCliVersion(binary) : peekAndroidCliVersion(binary);
   if (options.sdkRoot) {
     const own = androidCliInstallPath(options.sdkRoot, platform);
-    if (await isExecutableFile(own)) {
+    if (await isFile(own)) {
       return { path: own, source: "ade", version: options.forLayout ? null : (await versionOf(own)) ?? null };
     }
   }
   for (const candidate of pathCandidates(env, platform)) {
-    if (!await isExecutableFile(candidate)) continue;
+    if (!await isFile(candidate)) continue;
     // The old SDK `tools/android` lives in `<sdk>/tools`; skip it without running it.
     if (path.basename(path.dirname(candidate)) === "tools") continue;
     const version = await versionOf(candidate);

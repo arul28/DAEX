@@ -17,7 +17,9 @@ import {
   ADE_TRACKED_PLACEHOLDER_PATHS,
   buildAdeGitignore,
   forgetResolvedAdeLayouts,
+  isDataFolderIgnoreRule,
   resolveAdeLayout,
+  withoutAdeRootIgnoreRules,
   type AdeLayoutPaths,
 } from "../../../shared/adeLayout";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -28,7 +30,7 @@ import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
 import { gitWouldShow, repositoryTracks } from "./trackedDataFiles";
-import { gitCommonDirOf } from "../../../../../ade-cli/src/services/projects/projectRoots";
+import { gitCommonDirOf } from "./worktreeParent";
 
 type RepairOptions = {
   logger?: Logger | null;
@@ -92,24 +94,6 @@ const SHARED_SCAFFOLD_DIRS = [
   path.join("workflows", "linear"),
   "project-icons",
 ];
-
-/** Whether `line` is an ignore rule for the data folder named `name` (`.daex` or `.ade`). */
-function isDataFolderIgnoreRule(line: string, name: string): boolean {
-  const trimmed = line.trim();
-  return trimmed === name
-    || trimmed === `${name}/`
-    || trimmed === `${name}/*`
-    || trimmed === `${name}/**`
-    || trimmed === `/${name}`
-    || trimmed === `/${name}/`
-    || trimmed === `/${name}/*`
-    || trimmed === `/${name}/**`;
-}
-
-/** An ignore rule for either data folder name (DAEX-TRACKED-ADE: a project that keeps `.ade` has `.ade` rules). */
-function isAdeRootIgnoreRule(line: string): boolean {
-  return isDataFolderIgnoreRule(line, ADE_DIR_NAME) || isDataFolderIgnoreRule(line, LEGACY_ADE_DIR_NAME);
-}
 
 /**
  * DAEX-WINDOW: the local exclude line that hides the `.ade` link to `.daex`
@@ -209,13 +193,7 @@ function scrubAdeExcludeRule(projectRoot: string): AdeSyncAction | null {
   if (!excludePath) return null;
   if (!fs.existsSync(excludePath)) return null;
   const raw = fs.readFileSync(excludePath, "utf8");
-  const nextLines = raw
-    .split(/\r?\n/)
-    .filter((line) => !isAdeRootIgnoreRule(line));
-  while (nextLines.length > 0 && nextLines[nextLines.length - 1]?.trim() === "") {
-    nextLines.pop();
-  }
-  const next = `${nextLines.join("\n")}\n`;
+  const next = withoutAdeRootIgnoreRules(raw);
   if (next === raw) return null;
   fs.writeFileSync(excludePath, next, "utf8");
   return { kind: "scrub_exclude", relativePath: ".git/info/exclude", detail: `Removed stale ${ADE_DIR_NAME} ignore rule.` };
@@ -280,6 +258,8 @@ function ensureDataFolderExcludeRules(projectRoot: string, adeDir: string): AdeS
     .filter((line) => line && !line.startsWith("#"))
     .map((line) => (line === "*" ? `${folder}**` : `!${folder}${line.slice(1)}`));
   // The common git dir: git reads no exclude file from a linked worktree's own.
+  // Only these rules go there: a plain `.daex/` rule would also hide new shared
+  // files in the main checkout, where the folder's `.gitignore` can't undo it.
   const commonDir = gitCommonDirOf(projectRoot);
   const added = appendExcludeLines(
     projectRoot,
@@ -296,13 +276,7 @@ function scrubAdeRootGitignoreRule(projectRoot: string, sharing: boolean): AdeSy
   const gitignorePath = path.join(projectRoot, ".gitignore");
   if (!fs.existsSync(gitignorePath)) return null;
   const raw = fs.readFileSync(gitignorePath, "utf8");
-  const nextLines = raw
-    .split(/\r?\n/)
-    .filter((line) => !isAdeRootIgnoreRule(line));
-  while (nextLines.length > 0 && nextLines[nextLines.length - 1]?.trim() === "") {
-    nextLines.pop();
-  }
-  const next = `${nextLines.join("\n")}\n`;
+  const next = withoutAdeRootIgnoreRules(raw);
   if (next === raw || (!sharing && repositoryTracks(projectRoot, gitignorePath))) return null;
   fs.writeFileSync(gitignorePath, next, "utf8");
   return { kind: "rewrite", relativePath: ".gitignore", detail: `Removed stale root ${ADE_DIR_NAME} ignore rule.` };
@@ -323,20 +297,6 @@ function ensureDir(dirPath: string, relativePath: string, actions: AdeSyncAction
   }
 }
 
-function ensureFile(filePath: string, body: string, relativePath: string, actions: AdeSyncAction[]): void {
-  if (!fs.existsSync(filePath)) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, body, "utf8");
-    actions.push({ kind: "create_file", relativePath });
-    return;
-  }
-  const existing = fs.readFileSync(filePath, "utf8");
-  if (existing !== body) {
-    fs.writeFileSync(filePath, body, "utf8");
-    actions.push({ kind: "rewrite", relativePath });
-  }
-}
-
 function ensureFileIfMissing(filePath: string, body: string, relativePath: string, actions: AdeSyncAction[]): void {
   if (fs.existsSync(filePath)) return;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -344,35 +304,29 @@ function ensureFileIfMissing(filePath: string, body: string, relativePath: strin
   actions.push({ kind: "create_file", relativePath });
 }
 
-function moveUntracked(sourcePath: string, destinationPath: string, relativePath: string, actions: AdeSyncAction[]): void {
-  if (sourcePath === destinationPath) return;
-  fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-  fs.rmSync(destinationPath, { recursive: true, force: true });
-  fs.renameSync(sourcePath, destinationPath);
-  actions.push({ kind: "move", relativePath, detail: `${path.basename(sourcePath)} -> ${path.relative(path.dirname(destinationPath), destinationPath)}` });
-}
-
-function deleteUntracked(targetPath: string, relativePath: string, actions: AdeSyncAction[]): void {
-  fs.rmSync(targetPath, { recursive: true, force: true });
-  actions.push({ kind: "delete", relativePath });
-}
-
+/** Moves DAEX's data to its current folders. A path the repository tracks stays where it is. */
 function repairLegacyPaths(paths: AdeLayoutPaths, actions: AdeSyncAction[]): void {
   const tracked = (target: string): boolean => repositoryTracks(paths.projectRoot, target);
-  const moveIfExists: typeof moveUntracked = (source, destination, relativePath, into) => {
-    if (fs.existsSync(source) && !tracked(source) && !tracked(destination)) moveUntracked(source, destination, relativePath, into);
+  const moveIfExists = (sourcePath: string, destinationPath: string, relativePath: string): void => {
+    if (sourcePath === destinationPath || !fs.existsSync(sourcePath) || tracked(sourcePath) || tracked(destinationPath)) return;
+    fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+    fs.rmSync(destinationPath, { recursive: true, force: true });
+    fs.renameSync(sourcePath, destinationPath);
+    actions.push({ kind: "move", relativePath, detail: `${path.basename(sourcePath)} -> ${path.relative(path.dirname(destinationPath), destinationPath)}` });
   };
-  const deleteIfExists: typeof deleteUntracked = (target, relativePath, into) => {
-    if (fs.existsSync(target) && !tracked(target)) deleteUntracked(target, relativePath, into);
+  const deleteIfExists = (targetPath: string, relativePath: string): void => {
+    if (!fs.existsSync(targetPath) || tracked(targetPath)) return;
+    fs.rmSync(targetPath, { recursive: true, force: true });
+    actions.push({ kind: "delete", relativePath });
   };
-  moveIfExists(path.join(paths.adeDir, "logs"), paths.logsDir, "transcripts/logs", actions);
-  moveIfExists(path.join(paths.adeDir, "chat-transcripts"), paths.chatTranscriptsDir, "transcripts/chat", actions);
-  moveIfExists(path.join(paths.adeDir, "chat-sessions"), paths.chatSessionsDir, "cache/chat-sessions", actions);
-  moveIfExists(path.join(paths.adeDir, "orchestrator"), paths.orchestratorCacheDir, "cache/orchestrator", actions);
-  moveIfExists(path.join(paths.adeDir, "packs"), paths.packsDir, "artifacts/packs", actions);
-  moveIfExists(path.join(paths.adeDir, "log-bundles"), paths.logBundlesDir, "artifacts/log-bundles", actions);
-  moveIfExists(path.join(paths.adeDir, "github"), paths.githubSecretsDir, "secrets/github", actions);
-  moveIfExists(path.join(paths.adeDir, "api-keys.json"), path.join(paths.secretsDir, "api-keys.json"), "secrets/api-keys.json", actions);
+  moveIfExists(path.join(paths.adeDir, "logs"), paths.logsDir, "transcripts/logs");
+  moveIfExists(path.join(paths.adeDir, "chat-transcripts"), paths.chatTranscriptsDir, "transcripts/chat");
+  moveIfExists(path.join(paths.adeDir, "chat-sessions"), paths.chatSessionsDir, "cache/chat-sessions");
+  moveIfExists(path.join(paths.adeDir, "orchestrator"), paths.orchestratorCacheDir, "cache/orchestrator");
+  moveIfExists(path.join(paths.adeDir, "packs"), paths.packsDir, "artifacts/packs");
+  moveIfExists(path.join(paths.adeDir, "log-bundles"), paths.logBundlesDir, "artifacts/log-bundles");
+  moveIfExists(path.join(paths.adeDir, "github"), paths.githubSecretsDir, "secrets/github");
+  moveIfExists(path.join(paths.adeDir, "api-keys.json"), path.join(paths.secretsDir, "api-keys.json"), "secrets/api-keys.json");
 
   const legacyFiles = fs.existsSync(paths.adeDir) ? fs.readdirSync(paths.adeDir) : [];
   for (const fileName of legacyFiles) {
@@ -381,16 +335,15 @@ function repairLegacyPaths(paths: AdeLayoutPaths, actions: AdeSyncAction[]): voi
         path.join(paths.adeDir, fileName),
         path.join(paths.orchestratorCacheDir, fileName),
         path.join("cache/orchestrator", fileName),
-        actions
       );
     }
   }
 
-  deleteIfExists(path.join(paths.adeDir, "README.txt"), "README.txt", actions);
-  deleteIfExists(path.join(paths.adeDir, ".DS_Store"), ".DS_Store", actions);
-  deleteIfExists(path.join(paths.historyDir, ".DS_Store"), "history/.DS_Store", actions);
-  deleteIfExists(path.join(paths.logsDir, ".DS_Store"), "transcripts/logs/.DS_Store", actions);
-  deleteIfExists(path.join(paths.packsDir, ".DS_Store"), "artifacts/packs/.DS_Store", actions);
+  deleteIfExists(path.join(paths.adeDir, "README.txt"), "README.txt");
+  deleteIfExists(path.join(paths.adeDir, ".DS_Store"), ".DS_Store");
+  deleteIfExists(path.join(paths.historyDir, ".DS_Store"), "history/.DS_Store");
+  deleteIfExists(path.join(paths.logsDir, ".DS_Store"), "transcripts/logs/.DS_Store");
+  deleteIfExists(path.join(paths.packsDir, ".DS_Store"), "artifacts/packs/.DS_Store");
 }
 
 /** Error codes of a folder the OS does not let this user write to. */
@@ -508,7 +461,8 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
         const excludeAction = ensureDataFolderExcludeRules(projectRoot, paths.adeDir);
         if (excludeAction) actions.push(excludeAction);
       } else {
-        ensureFile(gitignorePath, buildAdeGitignore(), ".gitignore", actions);
+        fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
+        actions.push({ kind: existing === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
       }
     }
   }
@@ -517,7 +471,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     // carries any legacy file over into local config once and never reads it
     // again.
     const identityPath = path.join(paths.ctoDir, "identity.yaml");
-    if (!fs.existsSync(identityPath) && !gitWouldShow(projectRoot, identityPath)) {
+    if (!gitWouldShow(projectRoot, identityPath)) {
       ensureFileIfMissing(identityPath, defaultCtoIdentityYaml(), "cto/identity.yaml", actions);
     }
     for (const relativePath of TRACKED_PLACEHOLDER_PATHS) {

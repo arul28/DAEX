@@ -72,8 +72,8 @@ export function createAppleDeviceNamespace(
 
   return {
     getStatus: (async (...callArgs: unknown[]) => {
-      // The desktop signature is `(pin)`; the lane rides the pin on that side
-      // and the args record on this one, so accept either shape.
+      // The desktop signature is `(pin, { known })`; the lane rides the pin on
+      // that side and the args record on this one, so accept either shape.
       const args = (callArgs[0] ?? {}) as { laneId?: unknown };
       const known = (callArgs[1] as { known?: unknown } | undefined)?.known === true ? { known: true } : {};
       const laneId = laneOf(args);

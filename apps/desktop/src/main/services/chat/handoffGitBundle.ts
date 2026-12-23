@@ -6,13 +6,14 @@ import type {
   AgentChatCrossMachineGitBundle,
   AgentChatCrossMachineHandoffCapsule,
 } from "../../../shared/types/chat";
-import { runGit, runGitOrThrow } from "../git/git";
+import { gitStdoutOrThrow, runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath, volatileAdeRuntimePaths } from "../../../shared/adeLayout";
 import { isAdeScaffoldFile } from "../git/worktreeState";
+import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -38,6 +39,7 @@ export const HANDOFF_GIT_BUNDLE_TOO_LARGE_MESSAGE =
 const UNTRACKED_PRECHECK_MAX_BYTES = 4 * HANDOFF_GIT_BUNDLE_MAX_BYTES;
 
 const GIT_TIMEOUT_MS = 120_000;
+const GIT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
 const GITLINK_MODE = "160000";
@@ -68,7 +70,12 @@ function removeTempDir(dir: string): void {
 }
 
 async function gitOut(cwd: string, args: string[], env?: NodeJS.ProcessEnv, stdin?: string): Promise<string> {
-  return (await runGitOrThrow(args, { cwd, timeoutMs: GIT_TIMEOUT_MS, ...(env ? { env } : {}), ...(stdin !== undefined ? { stdin } : {}) })).trim();
+  const opts = { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: GIT_MAX_OUTPUT_BYTES, ...(env ? { env } : {}), ...(stdin !== undefined ? { stdin } : {}) };
+  const result = await runGit(args, opts);
+  const stdout = gitStdoutOrThrow(result, args, opts);
+  // A list cut short would read as files that did not change.
+  if (result.stdoutTruncated) throw new Error(`git ${args[0]} listed more than ${BRAND.NAME} can read.`);
+  return stdout.trim();
 }
 
 /**
@@ -213,14 +220,24 @@ async function isAncestor(cwd: string, ancestor: string, descendant: string): Pr
 }
 
 const DATA_FOLDER_PATHSPECS = ADE_DIR_NAMES.map((name) => `:(icase)${name}`);
-const LIVE_DATA_PATHSPECS = (() => {
-  const { dirs, files } = volatileAdeRuntimePaths("watcher");
-  return [...dirs, ...files.map((file) => `${file}*`)].map((entry) => `:(icase)${entry}`);
-})();
+const LIVE_DATA = volatileAdeRuntimePaths("live");
+const LIVE_DATA_PATHSPECS = [...LIVE_DATA.dirs, ...LIVE_DATA.files.map((file) => `${file}*`)].map((entry) => `:(icase)${entry}`);
+/** The live folders a repository can keep files of its own in (`.ade/runtime/`, say). Never the lanes or the secrets. */
+const SHARED_LIVE_DIR_PATHSPECS = LIVE_DATA.dirs.filter((dir) => !/\/(?:secrets|worktrees)$/.test(dir)).map((dir) => `:(icase)${dir}`);
 
 /** DAEX's live state (databases, sockets, secrets, caches, lanes): never the person's work, and never safe to write over on another computer. */
-const isLiveDataPath = (file: string): boolean =>
-  isVolatileAdeRuntimePath(file.toLowerCase(), "files") || isVolatileAdeRuntimePath(file.toLowerCase(), "watcher");
+const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(file.toLowerCase(), "live");
+
+/** Files to take out of a private index, and files to record in it as they are on disk. */
+type IndexChanges = { gone: string[]; there: string[] };
+
+/** The files under `pathspecs` that are not as the private index has them. */
+async function changedSinceIndex(topLevel: string, env: NodeJS.ProcessEnv, pathspecs: string[]): Promise<IndexChanges> {
+  const fields = (await gitOut(topLevel, ["diff", "--name-status", "--no-renames", "-z", "--", ...pathspecs], env)).split("\0");
+  const changes: IndexChanges = { gone: [], there: [] };
+  for (let index = 0; index + 1 < fields.length; index += 2) (fields[index] === "D" ? changes.gone : changes.there).push(fields[index + 1]!);
+  return changes;
+}
 
 /**
  * The person's changes under `.daex/` and `.ade/` that are not staged: every
@@ -228,17 +245,28 @@ const isLiveDataPath = (file: string): boolean =>
  * not ignore (a shared skill, say). Left out: DAEX's live state, and the files
  * DAEX itself wrote there when it opened the project.
  */
-async function unstagedDataFolderChanges(topLevel: string): Promise<string[]> {
-  const list = async (args: string[]): Promise<string[]> =>
-    (await gitOut(topLevel, [...args, "-z", "--", ...DATA_FOLDER_PATHSPECS])).split("\0").filter(Boolean);
-  const [changed, untracked] = await Promise.all([
-    list(["diff", "--name-only", "--no-renames"]),
-    list(["ls-files", "--others", "--exclude-standard"]),
+async function unstagedDataFolderChanges(topLevel: string, env: NodeJS.ProcessEnv): Promise<IndexChanges> {
+  const [changed, listed] = await Promise.all([
+    changedSinceIndex(topLevel, env, DATA_FOLDER_PATHSPECS),
+    gitOut(topLevel, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...DATA_FOLDER_PATHSPECS], env),
   ]);
+  // A nested repository is listed as a folder (`name/`). Recorded by its name
+  // it reads as a submodule, which the pack refuses by a plain sentence.
+  const untracked = listed.split("\0").filter(Boolean).map((file) => file.replace(/\/$/, ""));
   const own = await Promise.all(untracked.map((file) => isAdeScaffoldFile(topLevel, file)));
-  // A nested repository is listed as a folder (`name/`); git add leaves its files out too.
-  const added = untracked.filter((file, index) => !own[index] && !file.endsWith("/"));
-  return [...new Set([...changed, ...added])].filter((file) => !isLiveDataPath(file));
+  const notLive = (file: string): boolean => !isLiveDataPath(file);
+  return {
+    gone: changed.gone.filter(notLive),
+    there: [...changed.there, ...untracked.filter((_, index) => !own[index])].filter(notLive),
+  };
+}
+
+async function recordInIndex(topLevel: string, env: NodeJS.ProcessEnv, changes: IndexChanges): Promise<void> {
+  const update = (flags: string[], files: string[]) =>
+    gitOut(topLevel, ["-c", "core.safecrlf=false", "update-index", ...flags, "-z", "--stdin"], env, `${files.join("\0")}\0`);
+  // By force, and first: git won't look for a file whose folder is a link now, and that link needs the folder's place.
+  if (changes.gone.length) await update(["--force-remove"], changes.gone);
+  if (changes.there.length) await update(["--add", "--remove", "--replace"], changes.there);
 }
 
 /**
@@ -249,6 +277,8 @@ async function unstagedDataFolderChanges(topLevel: string): Promise<string[]> {
  */
 export async function readHandoffWorkingTreeSha(args: { worktreePath: string }): Promise<string> {
   const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
+  // A lean main folder hides most files from git; work put there would read as unchanged.
+  await revealLeanPrimaryWork(topLevel);
   const realIndex = path.resolve(topLevel, await gitOut(topLevel, ["rev-parse", "--git-path", "index"]));
   const tempDir = makeTempDir();
   try {
@@ -274,12 +304,10 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
       ],
       env,
     );
-    const changes = await unstagedDataFolderChanges(topLevel);
-    if (changes.length) {
-      // `--remove` takes a file that is gone out of the tree.
-      await gitOut(topLevel, ["-c", "core.safecrlf=false", "update-index", "--add", "--remove", "-z", "--stdin"], env, `${changes.join("\0")}\0`);
-    }
+    await recordInIndex(topLevel, env, await unstagedDataFolderChanges(topLevel, env));
     await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
+    // The index has HEAD's live folders now, so what differs is the person's edit to a file the repository keeps there.
+    await recordInIndex(topLevel, env, await changedSinceIndex(topLevel, env, SHARED_LIVE_DIR_PATHSPECS));
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);
@@ -345,14 +373,8 @@ export async function refuseUnportablePaths(cwd: string, tip: string, snapshot: 
   // The commits the bundle carries: past origin's refs here, or past the
   // commits GitHub holds (`githubShas`, a lane backup) when the caller has them.
   const carried = githubShas
-    ? await runGitOrThrow(
-        ["log", "--raw", "-z", "--no-renames", "--format=", "--stdin"],
-        { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: 64 * 1024 * 1024, stdin: `${[tip, ...githubShas.map((sha) => `^${sha}`)].join("\n")}\n` },
-      )
-    : await runGitOrThrow(
-        ["log", "--raw", "-z", "--no-renames", "--format=", tip, "--not", "--remotes=origin"],
-        { cwd, timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: 64 * 1024 * 1024 },
-      );
+    ? await gitOut(cwd, ["log", "--raw", "-z", "--no-renames", "--format=", "--stdin"], undefined, `${[tip, ...githubShas.map((sha) => `^${sha}`)].join("\n")}\n`)
+    : await gitOut(cwd, ["log", "--raw", "-z", "--no-renames", "--format=", tip, "--not", "--remotes=origin"]);
   const commitPaths = rawChangedPaths(carried);
   const checked = [...new Set([...snapshotPaths, ...commitPaths])];
   if (checked.length) {

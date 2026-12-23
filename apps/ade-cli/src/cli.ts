@@ -38076,6 +38076,7 @@ async function runServe(
   const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
     ? await import("./services/cloudChats/cloudRestSave")
     : null;
+  const everyProjectRuntime = () => projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime);
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -38113,6 +38114,12 @@ async function runServe(
     // An embedded guest can't reach other machines, so it owns no moves (and
     // its chat services never sweep any).
     ...(embedded ? {} : { crossMachineHandoffTransport: () => crossMachineHandoffTransport }),
+    ...(embedded ? {} : {
+      readComputerWork: async () => {
+        const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
+        return await pushCloudComputerWork({ check: true, projects: everyProjectRuntime(), logger: headlessProjectLogger });
+      },
+    }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),
     ...(embedded ? {} : { releaseRemoteWorkOfEndedChat: (event: RemoteWorkChatEnded) => releaseRemoteWorkOfEndedChat?.(event) }),
     syncRuntime: {
@@ -39917,7 +39924,7 @@ async function runServe(
                 check,
                 message,
                 ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
+                projects: everyProjectRuntime(),
                 logger: headlessProjectLogger,
               }),
               { noteUse: !check },

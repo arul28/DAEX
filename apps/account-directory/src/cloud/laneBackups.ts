@@ -7,7 +7,6 @@ import {
   CLOUD_BACKUP_NOT_SAVED_SENTENCE,
   CLOUD_BACKUP_TOO_LARGE_SENTENCE,
   CLOUD_PATHS,
-  idleHeldKindOf,
   type CloudBackupKind,
   type CloudBackupLaneReport,
   type CloudBackupLaneState,
@@ -545,10 +544,8 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
   for (const lane of lanes) {
     if (lane.state === "clean") continue;
     if ((lane.state === "saved" || lane.state === "unchanged") && lane.fingerprint && saved.get(lane.laneId) === lane.fingerprint) continue;
-    // Both caps report `too_large`; the account's is told apart by its sentence.
-    const reason = lane.state === "too_large"
-      ? lane.reason && idleHeldKindOf(lane.reason) === "account_full" ? CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE : CLOUD_BACKUP_TOO_LARGE_SENTENCE
-      : lane.reason ?? CLOUD_BACKUP_NOT_SAVED_SENTENCE;
+    // Both caps report `too_large`, each with its own sentence.
+    const reason = lane.reason ?? (lane.state === "too_large" ? CLOUD_BACKUP_TOO_LARGE_SENTENCE : CLOUD_BACKUP_NOT_SAVED_SENTENCE);
     problems.push({ laneId: lane.laneId, laneName: lane.laneName ?? null, reason });
   }
   const state = body.complete && problems.length === 0 ? "current" : "failed";

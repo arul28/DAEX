@@ -49,6 +49,7 @@ import {
   saveDeletedLaneSnapshot,
 } from "./deletedLaneSnapshots";
 import { runGitPushOrThrow } from "../git/gitPushFailure";
+import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
@@ -85,7 +86,7 @@ import { forgetLaneMcpFiles } from "../mcp/laneMcpConfigFile";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { detectConflictKind } from "../git/gitConflictState";
 import { invalidateProjectPathInspectionCache } from "../projects/projectPathInspector";
-import { branchNameFromLaneRef } from "../../../shared/laneBaseResolution";
+import { branchNameFromLaneRef, localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
 import { readLaneCompareBase } from "./laneCompareBase";
 import { PRIMARY_LANE_COLOR, allocateLaneColor, laneColorFromId } from "../../../shared/laneColorPalette";
 import { linearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -10480,6 +10481,8 @@ export function createLaneService({
       if (hasFolder && !(await isExpectedGitWorktreeRoot(row.worktree_path))) {
         throw new Error(`The lane's folder is not the git worktree ${BRAND.NAME} expects.`);
       }
+      // A lean main folder hides work put there from git until this.
+      if (hasFolder) await revealLeanPrimaryWork(row.worktree_path, logger);
       const notOnRemotes = async (ref: string, cwd: string): Promise<number> => {
         const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
         if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
@@ -10517,10 +10520,10 @@ export function createLaneService({
         const count = await notOnRemotes(ref, cwd);
         return count > 0 && (await changesAlreadyInBase(ref, cwd)) ? 0 : count;
       };
-      const branch = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
       const [dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
         hasFolder ? readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false,
-        branch ? unsavedCommits(`refs/heads/${branch}`, projectRoot) : 0,
+        Promise.all(localBranchNamesOfLaneRef(row.branch_ref).map((branch) => unsavedCommits(`refs/heads/${branch}`, projectRoot)))
+          .then((counts) => Math.max(0, ...counts)),
         hasFolder ? unsavedCommits("HEAD", row.worktree_path) : 0,
       ]);
       // The commit reads can take a while on a cold disk; a file changed

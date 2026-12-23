@@ -405,6 +405,8 @@ describe("lane backups", () => {
   it.skipIf(!symlinksSupported)("a lane whose folder is gone is saved from its branch, and the backup it has stays while the branch has nothing newer", async () => {
     const { source } = seedOrigin();
     makeUnpushedWork(source);
+    const withFiles = fakeServer();
+    expect(await save(withFiles, source)).toMatchObject({ state: "current", saved: 1 });
     git(source, "checkout", "-q", "-f", "main");
     const goneFolder = path.join(root, "reclaimed");
     const lister = createBackupLaneLister({
@@ -424,6 +426,14 @@ describe("lane backups", () => {
     expect(await round(server)).toMatchObject({ state: "current", saved: 1 });
     const [row] = [...server.rows.values()];
     expect(row).toMatchObject({ headSha: git(source, "rev-parse", BRANCH), snapshotSha: null, branchRef: BRANCH });
+    // A saved copy with files that were never committed is not replaced by the branch's newer commits alone.
+    git(source, "checkout", "-q", "-f", BRANCH);
+    git(source, "commit", "-q", "--allow-empty", "-m", "newer");
+    git(source, "checkout", "-q", "-f", "main");
+    const [kept] = [...withFiles.rows.values()];
+    expect(kept!.snapshotSha).not.toBeNull();
+    expect(await round(withFiles)).toMatchObject({ state: "failed", failed: 1 });
+    expect([...withFiles.rows.values()]).toEqual([kept]);
     // Its branch is deleted too: nothing of the lane is left here but the backup, which stays.
     git(source, "branch", "-q", "-D", BRANCH);
     expect(await round(server)).toMatchObject({ state: "current", unchanged: 1 });
@@ -457,7 +467,10 @@ describe("lane backups", () => {
     write(source, ".ade/cto/identity.yaml", "name: CTO\n");
     write(source, ".ade/skills/review/SKILL.md", "v1\n");
     write(source, ".ade/skills/old/SKILL.md", "old\n");
+    write(source, ".ade/skills/linked/SKILL.md", "a folder\n");
+    write(source, ".ade/runtime/shared.txt", "v1\n");
     git(source, "add", "-A");
+    git(source, "add", "-f", ".ade/runtime/shared.txt");
     git(source, "commit", "-q", "-m", "share .ade");
     git(source, "push", "-q", "origin", BRANCH);
     const target = path.join(root, "target");
@@ -468,18 +481,24 @@ describe("lane backups", () => {
     fs.rmSync(path.join(source, ".ade/cto"), { recursive: true });
     const server = fakeServer();
     expect(await save(server, source)).toMatchObject({ state: "current", saved: 1, failed: 0 });
-    // The person's own: an edit, a delete, a new shared skill and a file staged past the ignore rules.
+    // The person's own: an edit, a delete, a new shared skill, a file staged past the ignore rules,
+    // an edit in a folder DAEX also keeps live state in, and a folder turned into a link.
     write(source, ".ade/skills/review/SKILL.md", "v2, mine\n");
     fs.rmSync(path.join(source, ".ade/skills/old"), { recursive: true });
     write(source, ".ade/skills/new/SKILL.md", "new\n");
     write(source, ".ade/context/notes.md", "kept on purpose\n");
     git(source, "add", "-f", ".ade/context/notes.md");
+    write(source, ".ade/runtime/shared.txt", "v2, mine\n");
+    fs.rmSync(path.join(source, ".ade/skills/linked"), { recursive: true });
+    if (process.platform !== "win32") fs.symlinkSync("review", path.join(source, ".ade/skills/linked"));
     const expected = treeOf(source);
     // Live state, one file of it staged by a careless `git add -f`.
     write(source, ".ade/ade.db", "live database\n");
+    write(source, ".ade/runtime/state.json", "{}\n");
+    write(source, ".ade/cto/archive.db-wal", "live notes\n");
     write(source, ".ade/secrets/key.bin", "secret\n");
     write(source, ".ade/worktrees/lane-1/file.txt", "another lane\n");
-    git(source, "add", "-f", ".ade/ade.db");
+    git(source, "add", "-f", ".ade/ade.db", ".ade/cto/archive.db-wal");
 
     expect(await save(server, source)).toMatchObject({ state: "current", saved: 1, failed: 0 });
     // The new computer's build opens the project before the lane's work is put back.
@@ -491,6 +510,13 @@ describe("lane backups", () => {
     expect(outcome).toBe("applied");
     expect(Object.keys(opened).filter((file) => file.includes("ade.db"))).toEqual([]);
     expect(treeOf(target)).toEqual(expected);
+
+    // A repository inside the shared folder is not in the saved files, so the lane is refused, never called clean.
+    git(source, "init", "-q", ".ade/skills/nested");
+    write(source, ".ade/skills/nested/SKILL.md", "only here\n");
+    git(path.join(source, ".ade/skills/nested"), "add", "-A");
+    git(path.join(source, ".ade/skills/nested"), "commit", "-q", "-m", "nested");
+    expect(await save(server, source)).toMatchObject({ state: "failed", failed: 1 });
   }, TEST_TIMEOUT_MS);
 
   it("a lane too large to save keeps the report from being current without hashing oversized untracked files", async () => {

@@ -37,11 +37,8 @@ const AVD_NAME_PATTERN = /^[A-Za-z0-9._-]+$/u;
 /** AVD names compare without case: the AVD folders live on case-insensitive disks (Windows, macOS). */
 export const sameAvdName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
-function avdFolder(avdHome: string, name: string, ini: Map<string, string> | null): string {
-  const declared = ini?.get("path");
-  if (declared && fs.existsSync(declared)) return path.resolve(declared);
-  return path.join(avdHome, `${name}.avd`);
-}
+const avdFolder = (avdHome: string, name: string, declared: string | undefined, exists: boolean): string =>
+  declared && exists ? path.resolve(declared) : path.join(avdHome, `${name}.avd`);
 
 function apiLevelOf(ini: Map<string, string> | null, config: Map<string, string>): number | null {
   const target = ini?.get("target") ?? config.get("target") ?? config.get("image.sysdir.1") ?? "";
@@ -106,7 +103,8 @@ export function readAndroidAvd(
 ): AndroidAvd | null {
   const ini = readAndroidIniFile(path.join(avdHome, `${name}.ini`));
   if (!ini) return null;
-  const folder = avdFolder(avdHome, name, ini);
+  const declared = ini.get("path");
+  const folder = avdFolder(avdHome, name, declared, Boolean(declared) && fs.existsSync(declared!));
   const config = readAndroidIniFile(path.join(folder, "config.ini"));
   return config ? avdOf(name, folder, ini, config, options.running) : null;
 }
@@ -116,9 +114,7 @@ export async function loadAndroidAvd(avdHome: string, name: string): Promise<And
   const ini = await loadAndroidIniFile(path.join(avdHome, `${name}.ini`));
   if (!ini) return null;
   const declared = ini.get("path");
-  const folder = declared && await fs.promises.access(declared).then(() => true, () => false)
-    ? path.resolve(declared)
-    : path.join(avdHome, `${name}.avd`);
+  const folder = avdFolder(avdHome, name, declared, Boolean(declared) && await fs.promises.access(declared!).then(() => true, () => false));
   const config = await loadAndroidIniFile(path.join(folder, "config.ini"));
   return config ? avdOf(name, folder, ini, config) : null;
 }

@@ -7709,7 +7709,7 @@ function AgentChatPaneContent({
     if (!api?.getStatus) return;
     if (!effectiveIosSimulatorOpen || !isTileActive) return;
     let cancelled = false;
-    void api.getStatus(chatRuntimePinRef.current)
+    void api.getStatus(chatRuntimePinRef.current, { known: true })
       .then((status) => {
         if (cancelled) return;
         setIosSimulatorAvailable(status.platform === "darwin");

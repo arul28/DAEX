@@ -242,14 +242,16 @@ export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessE
  * Work done in a lean main folder on a path it keeps off disk (a file put
  * there by hand, a terminal or an agent) is invisible to git while its entry
  * is skip-worktree: no status, no commit, and a computer's delete would not
- * warn. So before DAEX reads a cloud computer's unsaved work
- * (`readUnsavedWork` for its dashboard and its delete), every such entry
- * whose file is on disk goes back to an ordinary one, and git sees it.
- * Anywhere else (no lean mark) it is one config read. Throws when it can't
- * tell (a busy index, tried twice): its callers then count the folder as
- * unsaved, never as clean. Answers how many entries came back.
+ * warn. So `readUnsavedWork` (a computer's dashboard, its delete) and the
+ * backup call this first: every such entry whose file is on disk goes back to
+ * an ordinary one, and git sees it. A linked worktree (a lane) is never lean,
+ * so nothing is read there; a main folder without the lean mark costs one
+ * config read. Throws when it can't tell (a busy index, tried twice): its
+ * callers then count the folder as unsaved, never as clean. Answers how many
+ * entries came back.
  */
 export async function revealLeanPrimaryWork(rootPath: string, logger?: Pick<Logger, "info" | "warn">): Promise<number> {
+  if (!(await fs.promises.stat(path.join(rootPath, ".git"))).isDirectory()) return 0;
   const git = leanGitIn(rootPath);
   if (!await isLeanPrimary(git)) return 0;
   let failure = "";

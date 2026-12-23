@@ -378,7 +378,7 @@ Renderer components are under `renderer/components/`.
   fact is machine scope; everything else is account scope. `SettingScope` is
   the four combinations.
 - **No trust gate, no committed config.** `.ade/ade.yaml` is carried into
-  `local.yaml` once and deleted
+  `local.yaml` once, and deleted unless the repository tracks it
   ([configuration-schema.md](./configuration-schema.md#no-trust-gate)). Use
   `getEffective`.
 - **New `ai.*` fields need both `coerceAiConfig` and `mergeAiConfig`**

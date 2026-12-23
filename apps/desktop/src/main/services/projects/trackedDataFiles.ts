@@ -11,7 +11,8 @@
  *
  * The answer is kept until the repository's index changes. A project's open
  * reads it off the main thread first (`primeTrackedDataFiles`), so the
- * synchronous callers find it ready.
+ * synchronous callers find it ready. A failed read is kept for a minute, so a
+ * git that hangs holds the main thread once and not at every question.
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -29,9 +30,11 @@ const LIST_ARGS = [
   ...ADE_DIR_NAMES.map((name) => `:(icase)${name}`),
 ];
 const LIST_TIMEOUT_MS = 5_000;
+const LIST_MAX_BYTES = 16 * 1024 * 1024;
 
 const NONE: ReadonlySet<string> = new Set();
-const known = new Map<string, { index: string; files: ReadonlySet<string> }>();
+const FAILED_READ_KEPT_MS = 60_000;
+const known = new Map<string, { index: string; files: ReadonlySet<string> | null; at: number }>();
 
 /** The index file's identity; null when there is no repository or no index yet, so nothing is tracked. */
 function indexIdentity(projectRoot: string): string | null {
@@ -52,9 +55,16 @@ const parseList = (stdout: string): ReadonlySet<string> =>
 /** Reads the answer off the main thread, so the synchronous callers of this open start no process. */
 export async function primeTrackedDataFiles(projectRoot: string): Promise<void> {
   const index = indexIdentity(projectRoot);
-  if (index === null || known.get(pathKey(projectRoot))?.index === index) return;
-  const listed = await runGit(LIST_ARGS, { cwd: projectRoot, timeoutMs: LIST_TIMEOUT_MS }).catch(() => null);
-  if (listed?.exitCode === 0 && !listed.timedOut) known.set(pathKey(projectRoot), { index, files: parseList(listed.stdout) });
+  const cached = known.get(pathKey(projectRoot));
+  if (index === null || (cached?.index === index && cached.files)) return;
+  const listed = await runGit(LIST_ARGS, {
+    cwd: projectRoot,
+    env: { ...GIT_PROJECT_ENV, ...GIT_READ_ENV },
+    maxOutputBytes: LIST_MAX_BYTES,
+    timeoutMs: LIST_TIMEOUT_MS,
+  }).catch(() => null);
+  const complete = listed?.exitCode === 0 && !listed.timedOut && !listed.stdoutTruncated;
+  known.set(pathKey(projectRoot), { index, files: complete ? parseList(listed.stdout) : null, at: Date.now() });
 }
 
 /** The tracked files, relative to the project; null when git could not say. */
@@ -62,18 +72,17 @@ function trackedDataFiles(projectRoot: string): ReadonlySet<string> | null {
   const index = indexIdentity(projectRoot);
   if (index === null) return NONE;
   const cached = known.get(pathKey(projectRoot));
-  if (cached?.index === index) return cached.files;
+  if (cached?.index === index && (cached.files || Date.now() - cached.at < FAILED_READ_KEPT_MS)) return cached.files;
   const listed = spawnSync("git", LIST_ARGS, {
     cwd: projectRoot,
     encoding: "utf8",
     env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV },
-    maxBuffer: 16 * 1024 * 1024,
+    maxBuffer: LIST_MAX_BYTES,
     timeout: LIST_TIMEOUT_MS,
     windowsHide: true,
   });
-  if (listed.error || listed.status !== 0) return null;
-  const files = parseList(listed.stdout);
-  known.set(pathKey(projectRoot), { index, files });
+  const files = listed.error || listed.status !== 0 ? null : parseList(listed.stdout);
+  known.set(pathKey(projectRoot), { index, files, at: Date.now() });
   return files;
 }
 
@@ -95,7 +104,8 @@ export function repositoryTracks(projectRoot: string, target: string): boolean {
 /**
  * Whether git would show `target` when DAEX writes it: the repository tracks
  * it, or the data folder's own `.gitignore` takes it back in by name (older
- * builds wrote `!cto/identity.yaml` there).
+ * builds wrote `!cto/` with `!cto/identity.yaml` there; the first alone shows
+ * nothing, as the `*` above it still matches the files inside).
  */
 export function gitWouldShow(projectRoot: string, target: string): boolean {
   if (repositoryTracks(projectRoot, target)) return true;

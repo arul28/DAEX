@@ -30,8 +30,8 @@
  * Changes to files the repository tracks under `.ade/` and `.daex/`, and new
  * shared files there, are the person's work and go in like any other; only
  * DAEX's live state (`isVolatileAdeRuntimePath`) stays out. Ignored files
- * (`.env` when it is ignored, build folders, local databases) stay out, as a push leaves them out; `cloudIgnoredFiles.ts` warns about the
- * precious ones. Untracked files that git does not ignore are the person's
+ * (`.env` when it is ignored, build folders, local databases) stay out, as a
+ * push leaves them out; `cloudIgnoredFiles.ts` warns about the precious ones. Untracked files that git does not ignore are the person's
  * work, so they go in, sealed with the account's key on the server. Git LFS
  * files and submodule changes can't travel in a bundle: such a lane fails its
  * backup, so the computer is kept.
@@ -70,8 +70,8 @@ import {
   readHandoffWorkingTreeSha,
   refuseUnportablePaths,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
-import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { branchNameFromLaneRef, localBranchNamesOfLaneRef } from "../../../../desktop/src/shared/laneBaseResolution";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -97,7 +97,7 @@ export type BackupLane = {
   laneName: string | null;
   /** The lane's folder; with `branchOnly`, the project's main folder. */
   worktreePath: string;
-  /** The lane's folder is gone (Archive & Reclaim keeps the branch): the commits on this branch are all that is left to save. */
+  /** The lane's folder is gone (Archive & Reclaim keeps the branch): the commits on this branch (the lane's stored ref) are all that is left to save. */
   branchOnly?: string;
   /** The repository (`github.com/acme/web`), for the person's download. */
   projectKey: string | null;
@@ -203,6 +203,12 @@ async function refuseWorkOutsideTheFiles(cwd: string, workingTree: string, tipTr
 /** `head` and the exclusions, for `rev-list --stdin`. */
 const revsNotOnGithub = (head: string, base: GithubBase): string => `${[head, ...base.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
 
+async function countNotOnGithub(cwd: string, tip: string, base: GithubBase): Promise<number> {
+  const ahead = Number.parseInt(await git(cwd, ["rev-list", "--count", "--stdin"], undefined, undefined, revsNotOnGithub(tip, base)), 10);
+  if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
+  return ahead;
+}
+
 async function precheckBackupUntrackedSize(cwd: string): Promise<void> {
   try {
     await precheckUntrackedSize(cwd);
@@ -223,21 +229,17 @@ async function precheckBackupUntrackedSize(cwd: string): Promise<void> {
  */
 export async function readLaneWork(worktreePath: string, base?: GithubBase): Promise<LaneWorkRead> {
   const cwd = await git(worktreePath, ["rev-parse", "--show-toplevel"]);
-  // A lean main folder hides most files from git; work put there would read as clean and go with the computer.
-  if ((await fs.promises.stat(path.join(cwd, ".git"))).isDirectory()) await revealLeanPrimaryWork(cwd);
   const githubBase = base ?? await readGithubBase(cwd);
   const tip = await resolveCommit(cwd, "HEAD");
   if (!tip) throw new LaneBackupRefused(CLOUD_BACKUP_NO_COMMIT_SENTENCE, "failed");
-  const [branchRead, tipTree, aheadText] = await Promise.all([
+  const [branchRead, tipTree, ahead] = await Promise.all([
     runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV }),
     git(cwd, ["rev-parse", `${tip}^{tree}`]),
-    git(cwd, ["rev-list", "--count", "--stdin"], undefined, undefined, revsNotOnGithub(tip, githubBase)),
+    countNotOnGithub(cwd, tip, githubBase),
     precheckBackupUntrackedSize(cwd),
   ]);
   const branch = branchRead.exitCode === 0 ? branchRead.stdout.trim() || null : null;
   const workingTree = await readHandoffWorkingTreeSha({ worktreePath: cwd });
-  const ahead = Number.parseInt(aheadText, 10);
-  if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
   await refuseWorkOutsideTheFiles(cwd, workingTree, tipTree);
   return { fingerprint: fingerprintOf(tip, workingTree, branch, githubBase), clean: ahead === 0 && workingTree === tipTree, cwd, tip, workingTree, tipTree, branch, ahead, base: githubBase };
 }
@@ -250,19 +252,21 @@ const fingerprintOf = (tip: string, workingTree: string, branch: string | null, 
  * the project's main folder. Null when the branch is gone too: the computer
  * holds nothing of the lane then (`readUnsavedWork` counts it the same way).
  */
-async function readBranchWork(cwd: string, branch: string, base: GithubBase): Promise<LaneWorkRead | null> {
-  const tip = await resolveCommit(cwd, `refs/heads/${branch}`);
-  if (!tip) {
-    const known = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd, timeoutMs: 15_000, env: READ_ENV });
-    if (known.exitCode === 1) return null;
-    throw new Error(`${BRAND.NAME} couldn't read this lane's branch.`);
+async function readBranchWork(cwd: string, laneRef: string, base: GithubBase): Promise<LaneWorkRead | null> {
+  let branch = "";
+  let tip: string | null = null;
+  for (const name of localBranchNamesOfLaneRef(laneRef)) {
+    tip = await resolveCommit(cwd, `refs/heads/${name}`);
+    branch = name;
+    if (tip) break;
+    const known = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${name}`], { cwd, timeoutMs: 15_000, env: READ_ENV });
+    if (known.exitCode !== 1) throw new Error(`${BRAND.NAME} couldn't read this lane's branch.`);
   }
-  const [tipTree, aheadText] = await Promise.all([
+  if (!tip) return null;
+  const [tipTree, ahead] = await Promise.all([
     git(cwd, ["rev-parse", `${tip}^{tree}`]),
-    git(cwd, ["rev-list", "--count", "--stdin"], undefined, undefined, revsNotOnGithub(tip, base)),
+    countNotOnGithub(cwd, tip, base),
   ]);
-  const ahead = Number.parseInt(aheadText, 10);
-  if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
   return { fingerprint: fingerprintOf(tip, tipTree, branch, base), clean: ahead === 0, cwd, tip, workingTree: tipTree, tipTree, branch, ahead, base };
 }
 
@@ -385,6 +389,8 @@ function capRefusal(error: unknown): CloudBackupLaneReport["state"] | null {
   return error instanceof CloudApiError && error.status === 413 ? "too_large" : null;
 }
 
+const FOLDER_GONE_FILES_SAVED_SENTENCE = `This lane's folder is gone, and its saved copy holds files that were never committed. Push the lane's branch to keep both. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`;
+
 /** Between the two tries of a call that failed for the moment. */
 const RETRY_PAUSE_MS = 2_000;
 
@@ -470,25 +476,40 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       const base = await baseOf(lane.worktreePath);
       const read = lane.branchOnly ? await readBranchWork(lane.worktreePath, lane.branchOnly, base) : await readLaneWork(lane.worktreePath, base);
       const backup = own.get(lane.laneId);
-      // The backup of a lane whose folder is gone may be the only copy of its files: it stays while the branch has no newer work.
-      const keepsBackup = backup != null && (read == null || (lane.branchOnly != null && (read.clean || read.tip === backup.headSha)));
-      if (backup && (keepsBackup || (base.verified && backup.fingerprint === read?.fingerprint))) {
+      const keep = (held: CloudLaneBackup): void => {
         report.state = "unchanged";
-        report.fingerprint = backup.fingerprint;
+        report.fingerprint = held.fingerprint;
         summary.unchanged += 1;
+      };
+      const nothingToSave = (): void => {
+        report.state = "clean";
+        summary.clean += 1;
+      };
+      // The backup of a lane whose folder is gone may be the only copy of its files: it stays while the branch has no newer work.
+      if (lane.branchOnly && backup && (!read || read.clean || read.tip === backup.headSha)) {
+        keep(backup);
+        continue;
+      }
+      if (!read) {
+        nothingToSave();
         continue;
       }
       // GitHub didn't answer: nothing here can say what it holds, so every backup stays and the lane is not saved.
-      if (read && !base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
-      if (!read || read.clean) {
+      if (!base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
+      if (backup?.fingerprint === read.fingerprint) {
+        keep(backup);
+        continue;
+      }
+      // A save of the branch alone would replace the only copy of files that were never committed.
+      if (lane.branchOnly && backup?.snapshotSha) throw new LaneBackupRefused(FOLDER_GONE_FILES_SAVED_SENTENCE, "failed");
+      if (read.clean) {
         // All on GitHub: its backup, and any backup of the lane it restored, go. One that stays is only old: the next save tries again.
-        if (read && !lane.branchOnly && (backup || restoredHere.has(lane.laneId))) {
-          await api.deleteLaneBackup(machineKey, lane.laneId, instanceId).catch((error: unknown) => {
+        if (!lane.branchOnly && (backup || restoredHere.has(lane.laneId))) {
+          await twice(() => api.deleteLaneBackup(machineKey, lane.laneId, instanceId)).catch((error: unknown) => {
             logger.warn("cloud.lane_backup_prune_failed", { laneId: lane.laneId, error: errorText(error) });
           });
         }
-        report.state = "clean";
-        summary.clean += 1;
+        nothingToSave();
         continue;
       }
       const pack = await packLaneBackup(lane, read);
@@ -524,7 +545,7 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     const here = new Set([...listed.lanes.map((lane) => lane.laneId), ...(listed.missing ?? [])]);
     for (const laneId of own.keys()) {
       if (here.has(laneId)) continue;
-      await api.deleteLaneBackup(machineKey, laneId, instanceId).catch((error: unknown) => {
+      await twice(() => api.deleteLaneBackup(machineKey, laneId, instanceId)).catch((error: unknown) => {
         logger.warn("cloud.lane_backup_prune_failed", { laneId, error: errorText(error) });
       });
     }
@@ -712,7 +733,7 @@ export function createBackupLaneLister(deps: {
         } else {
           runtime ??= await project.open();
           rows = (await runtime.laneService.list({ includeArchived: true, includeStatus: false }))
-            .map((lane) => ({ laneId: lane.id, laneName: lane.name ?? null, worktreePath: lane.worktreePath, branch: lane.branchRef?.replace(/^refs\/heads\//, "").replace(/^(?:refs\/remotes\/)?origin\//, "") || null }));
+            .map((lane) => ({ laneId: lane.id, laneName: lane.name ?? null, worktreePath: lane.worktreePath, branch: lane.branchRef || null }));
         }
         next.projects[project.projectId] = rows;
         const key = runtime ? deps.projectKey(runtime.projectRoot) : null;
@@ -755,7 +776,7 @@ export async function prepareLaneBranchFromBackup(args: {
   projectRoot: string;
   logger: Logger;
 }): Promise<{ created: boolean; branch?: string; note?: string }> {
-  const branch = args.branchRef.replace(/^refs\/heads\//, "").replace(/^origin\//, "");
+  const branch = branchNameFromLaneRef(args.branchRef);
   const cwd = args.projectRoot;
   if (await resolveCommit(cwd, `refs/remotes/origin/${branch}`)) return { created: false };
   // The launch fetched origin already; one more look at GitHub itself, so a branch pushed meanwhile wins.

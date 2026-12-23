@@ -34,7 +34,6 @@ import { writeFileAtomic } from "../state/durableFile";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
 import { packHandoffGitBundle, readHandoffWorkingTreeSha, validateHandoffGitBundle } from "./handoffGitBundle";
-import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import {
   crossMachineBatchMoveApproval,
   isCrossMachineBatchSettled,
@@ -572,6 +571,12 @@ export type CrossMachineBatchChatState = {
   cliToolType?: string | null;
 };
 
+/** The whole-computer read a delete asks for (`pushCloudComputerWork`, check only): `failed` counts lanes and projects it couldn't read. */
+export type CrossMachineComputerWorkRead = () => Promise<{
+  failed: number;
+  lanes: ReadonlyArray<{ laneId: string; laneName: string; state: "clean" | "pushed" | "failed" | "unpushed" }>;
+}>;
+
 /**
  * The source side of a batch move: its records, the chats and lanes it can
  * select, and each lane's import payload, packed and later re-checked
@@ -583,8 +588,9 @@ export function createCrossMachineBatchSource(deps: {
   laneService: {
     getSummary(laneId: string, options: { includeStatus?: boolean }): Promise<LaneSummary | null>;
     list(options: { includeArchived?: boolean; includeStatus?: boolean }): Promise<LaneSummary[]>;
-    readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number }>;
   };
+  /** Every lane of every project on this computer, and whether GitHub has its work. */
+  readComputerWork?: CrossMachineComputerWorkRead;
   listChatSessions: () => CrossMachineBatchChatState[];
   /** Where a lane that arrived here came from (the destination's lane origin record). */
   readLaneOrigin: (laneId: string) => { sourceMachineKey: string; sourceLaneId: string } | null;
@@ -713,8 +719,8 @@ export function createCrossMachineBatchSource(deps: {
    * new commit, or a file edit (untracked files count, ignored files don't,
    * the same way the bundle reads them). Read just before the source's ADE
    * Cloud computer is deleted, and everything on it goes: so work off GitHub
-   * in its main folder or in a lane the batch left there counts too. Throws
-   * when it can't tell.
+   * in its main folder, in a lane the batch left there or in another project
+   * counts too. Throws when it can't tell.
    */
   const batchSourceChanged = async (batchId: string): Promise<AgentChatCrossMachineBatchSourceChangedResult> => {
     const batch = store.readBatch(batchId);
@@ -742,15 +748,17 @@ export function createCrossMachineBatchSource(deps: {
       }
     }
     const moved = new Set(batch.items.flatMap((item) => (item.kind === "lane" ? [item.sourceLaneId] : [])));
-    for (const lane of await laneService.list({ includeArchived: true, includeStatus: false })) {
-      if (moved.has(lane.id)) continue;
-      // A lean main folder hides work put there from git until this.
-      if (lane.laneType === "primary" && lane.worktreePath) await revealLeanPrimaryWork(lane.worktreePath);
-      const work = await laneService.readUnsavedWork(lane.id);
-      if (work.dirty || work.unpushedCommits > 0) {
-        return { changed: true, elsewhere: true, reason: `Lane '${laneDisplayName(lane)}' has work that isn't on GitHub.` };
-      }
+    if (!deps.readComputerWork) throw new Error(`This ${BRAND.NAME} can't check the whole computer.`);
+    const work = await deps.readComputerWork();
+    // The moved lanes travelled, and were compared with what arrived above.
+    const others = work.lanes.filter((lane) => !moved.has(lane.laneId));
+    const unsaved = others.find((lane) => lane.state === "unpushed");
+    if (unsaved) {
+      return { changed: true, elsewhere: true, reason: `Lane '${unsaved.laneName}' has work that isn't on GitHub.` };
     }
+    // A failure with no lane of its own is a project that didn't open.
+    const movedFailures = work.lanes.filter((lane) => moved.has(lane.laneId) && lane.state === "failed").length;
+    if (work.failed > movedFailures) throw new Error(`${BRAND.NAME} couldn't read all the work on this computer.`);
     return { changed: false };
   };
 

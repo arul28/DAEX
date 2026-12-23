@@ -1138,19 +1138,18 @@ describe("handoff git bundle", () => {
       changed: true,
     },
     // The delete takes the whole computer, so work the move never carried keeps it too.
-    { label: "work off GitHub in the main folder", change: () => {}, mainFolderCommits: 1, changed: true },
-  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, mainFolderCommits = 0 }) => {
+    { label: "work off GitHub in another project", change: () => {}, elsewhere: "unpushed" as const, changed: true },
+  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, elsewhere }) => {
     const { source } = makeRepos();
     // The work the move carries: an edit and an untracked file.
     fs.writeFileSync(path.join(source, "edit.txt"), "carried\n");
     fs.writeFileSync(path.join(source, "new.txt"), "new\n");
     const summary = { id: "lane-1", name: "feature", laneType: "worktree", branchRef: "feature", worktreePath: source } as LaneSummary;
-    const main = { id: "lane-main", name: "main", laneType: "primary", branchRef: "main", worktreePath: source } as LaneSummary;
-    const laneService = {
-      getSummary: async () => summary,
-      list: async () => [summary, main],
-      // The moved lane's own work travels with it: only the other lanes are asked.
-      readUnsavedWork: async (laneId: string) => ({ dirty: false, unpushedCommits: laneId === main.id ? mainFolderCommits : 1 }),
+    const laneService = { getSummary: async () => summary, list: async () => [summary] };
+    // The moved lane's own work travels with it: only the other lanes count.
+    const others: { failed: number; lanes: Array<{ laneId: string; laneName: string; state: "clean" | "unpushed" }> } = {
+      failed: 0,
+      lanes: [{ laneId: "lane-1", laneName: "feature", state: "unpushed" }, { laneId: "lane-other", laneName: "other", state: elsewhere ?? "clean" }],
     };
     const kv = new Map<string, unknown>();
     const store = createCrossMachineHandoffSource({
@@ -1168,6 +1167,7 @@ describe("handoff git bundle", () => {
       store,
       runGit,
       laneService,
+      readComputerWork: async () => others,
       listChatSessions: () => [],
       readLaneOrigin: () => null,
       localMachineKey: () => "source-machine",
@@ -1207,6 +1207,9 @@ describe("handoff git bundle", () => {
 
     change(source);
     expect((await batchSource.batchSourceChanged("batch-1")).changed).toBe(changed);
+    // A project that would not open may hold work: no answer, so the computer stays.
+    others.failed = 1;
+    if (!changed) await expect(batchSource.batchSourceChanged("batch-1")).rejects.toThrow(/couldn't read all the work/);
   });
 
   it("offers bringing changes along for an unpublished branch only when something can travel", async () => {

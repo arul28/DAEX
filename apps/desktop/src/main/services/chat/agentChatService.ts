@@ -1370,6 +1370,7 @@ import {
 import type { CrossMachineBatchMoveCaller } from "./crossMachineBatchMove";
 import {
   createCrossMachineBatchSource,
+  type CrossMachineComputerWorkRead,
   createCrossMachineHandoffSource,
   isPersonAuthoredUserMessage,
   localMachineName,
@@ -15156,6 +15157,8 @@ export function createAgentChatService(args: {
    * move is refused with "This ADE runtime can't reach other machines."
    */
   crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+  /** Reads every project's lanes on this computer before a move deletes it. Only the brain wires it; without it the computer is kept. */
+  readComputerWork?: CrossMachineComputerWorkRead;
   /**
    * Runs a lane's environment setup (the default lane template, else the
    * project's lane env config) for a lane a batch move imported here. Absent
@@ -15483,6 +15486,7 @@ export function createAgentChatService(args: {
     getBuiltInBrowserService,
     getCtoCrossMachine,
     crossMachineHandoffTransport,
+    readComputerWork,
     runCrossMachineLaneSetup,
     notifyCrossMachineHandoff,
     getGitService,
@@ -69563,6 +69567,7 @@ export function createAgentChatService(args: {
     store: crossMachineSource,
     runGit,
     laneService,
+    readComputerWork,
     listChatSessions: (): CrossMachineBatchChatState[] => (sessionService
       .list({ limit: null, toolTypes: CHAT_SESSION_TOOL_TYPES }) as TerminalSessionSummary[])
       .filter((row) => isChatToolType(row.toolType))

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AndroidEnv } from "./androidSdk";
+import { isFile, type AndroidEnv } from "./androidSdk";
 import { BRAND } from "../../../shared/brand";
 
 /*
@@ -44,7 +44,7 @@ export type AndroidJdkLocateOptions = {
 
 const MIN_MAJOR = 17;
 const CACHE_TTL_MS = 60_000;
-const cache = new Map<string, { at: number; value: AndroidJdkLookup }>();
+const cache = new Map<string, { at: number; value: Promise<AndroidJdkLookup> }>();
 
 /** Reads an env var; on Windows the name has no case (`Path`, `PATH`). */
 function readEnv(env: AndroidEnv, name: string, platform: NodeJS.Platform): string | undefined {
@@ -54,10 +54,6 @@ function readEnv(env: AndroidEnv, name: string, platform: NodeJS.Platform): stri
     if (key.toLowerCase() === lower && value) return value;
   }
   return undefined;
-}
-
-function isFile(target: string): Promise<boolean> {
-  return fs.promises.stat(target).then((stat) => stat.isFile(), () => false);
 }
 
 async function readReleaseVersion(home: string, p: path.PlatformPath): Promise<string | null> {
@@ -190,8 +186,9 @@ export async function locateAndroidJdk(options: AndroidJdkLocateOptions): Promis
   const key = [platform, homeDir, readEnv(options.env, "JAVA_HOME", platform) ?? "", readEnv(options.env, "PATH", platform) ?? ""].join("\0");
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value;
-  const value = await locateUncached(options.env, platform, homeDir);
+  const value = locateUncached(options.env, platform, homeDir);
   cache.set(key, { at: Date.now(), value });
+  value.catch(() => cache.delete(key));
   return value;
 }
 

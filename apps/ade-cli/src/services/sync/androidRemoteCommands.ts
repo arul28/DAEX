@@ -57,7 +57,6 @@ export type AndroidStatusPayload = {
   laneId: string;
   unavailable: string | null;
   /** Null when the SDK was not looked at. */
-  sdkFound: boolean | null;
   canSetupSdkRemotely: boolean;
   device: {
     avdName: string;
@@ -112,7 +111,6 @@ function requireFiniteNumber(value: unknown, field: string): number {
 /** `AndroidEmulatorStatus` reduced to what a viewer draws: no SDK paths, no tool list. */
 export function buildAndroidStatusPayload(laneId: string, status: unknown, liveView = false): AndroidStatusPayload {
   const source = isRecord(status) ? status : {};
-  const sdk = isRecord(source.sdk) ? source.sdk : null;
   const lane = isRecord(source.lane) ? source.lane : null;
   const device = lane && isRecord(lane.device) ? lane.device : null;
   const avd = lane && isRecord(lane.avd) ? lane.avd : null;
@@ -126,7 +124,6 @@ export function buildAndroidStatusPayload(laneId: string, status: unknown, liveV
     unavailable: source.platformSupported === false
       ? asString(source.unsupportedReason) ?? "This machine cannot run the Android emulator."
       : null,
-    sdkFound: sdk ? sdk.found === true : null,
     canSetupSdkRemotely: isAdeCloudComputer(),
     device: avdName
       ? {
@@ -155,7 +152,7 @@ async function readAndroidActivity(
   resolveChatTitle: ((chatSessionId: string) => Promise<string | null>) | undefined,
 ): Promise<Pick<AndroidStatusPayload, "recording" | "owner">> {
   const [records, lease] = await Promise.all([
-    service.recordList({ laneId }).catch(() => null),
+    service.recordList({ laneId, activeOnly: true }).catch(() => null),
     service.deviceLeaseStatus({ laneId }).catch(() => null),
   ]);
   const active = records?.recordings.find((recording) => recording.active) ?? null;

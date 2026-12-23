@@ -16,9 +16,11 @@ import type { AndroidLaneDeviceRepo } from "./androidLaneRelease";
  * the service and the running emulator say, the last failure, and its extra
  * devices. Split out of `androidEmulatorService.ts`.
  *
- * Every chat and Work page on screen reads it, so it never scans the SDK and
- * never blocks: a lane with no device reads no file at all, and adb is looked
- * for only while the lane's emulator really runs.
+ * Every chat and Work page on screen reads it, so it never scans the SDK: a
+ * lane with no device reads no file at all, and adb is looked for only while
+ * the lane's emulator really runs. Then two of DAEX's own small files (the
+ * settings, the emulators it started) are checked for a change with one stat
+ * each; every other file is read off the event loop.
  *
  * Node built-ins and relative imports only, so it runs under `tsx`.
  */
@@ -36,7 +38,7 @@ export function createAndroidLaneStatus(ctx: {
     latest: (laneId: string) => AndroidAppCrash | null;
   };
   /** The pin and the idle limit (`androidEmulatorUse.ts`). */
-  laneStatusFields: (avdName: string, startedByAde: boolean | null) => Pick<AndroidLaneDeviceStatus, "keepRunning" | "idleStopMinutes">;
+  laneStatusFields: (avdName: string, startedByAde: boolean | null) => Promise<Pick<AndroidLaneDeviceStatus, "keepRunning" | "idleStopMinutes">>;
   poweredOffRecord: (laneId: string) => AndroidPowerOffRecord | null;
   extraStatuses: (laneId: string) => Promise<AndroidLaneExtraStatus[]>;
 }) {
@@ -71,7 +73,7 @@ export function createAndroidLaneStatus(ctx: {
       state: derived,
       error: derived === "crashed" || derived === "off" ? error : null,
       appCrash: derived === "booted" ? ctx.crashWatch.latest(laneId) : null,
-      ...ctx.laneStatusFields(device.avdName, running?.startedByAde ?? null),
+      ...await ctx.laneStatusFields(device.avdName, running?.startedByAde ?? null),
       // Parity: "ADE powered it off after 21 min idle", until the next start.
       poweredOff: derived === "off" ? ctx.poweredOffRecord(laneId) : null,
       ...(hasExtras ? { extras: await ctx.extraStatuses(laneId) } : {}),

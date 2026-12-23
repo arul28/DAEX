@@ -3413,9 +3413,10 @@ export function createProjectConfigService({
     let legacy: ProjectConfigFile;
     let local: ProjectConfigFile;
     try {
-      contentHash = hashContent(fs.readFileSync(sharedPath, "utf8"));
+      const shared = readConfigFile(sharedPath);
+      contentHash = hashContent(shared.raw);
       if (readLocalTextFromDisk(importedMarkPath).trim() === contentHash) return;
-      legacy = readConfigFile(sharedPath).config;
+      legacy = shared.config;
       local = readConfigFile(localPath).config;
     } catch (error) {
       // Unreadable or malformed: leave the file alone and carry on with an
@@ -3456,34 +3457,35 @@ export function createProjectConfigService({
       writeFileAtomicSync(localPath, toCanonicalYaml(merged));
     }
 
-    const kept = repositoryTracks(projectRoot, sharedPath);
     let removed = false;
-    let removeError: unknown;
-    for (let attempt = 0; !kept && attempt < 3; attempt += 1) {
-      try {
-        fs.rmSync(sharedPath, { force: true });
-        removed = true;
-        break;
-      } catch (error) {
-        removeError = error;
-        const code = error && typeof error === "object" && "code" in error
-          ? (error as NodeJS.ErrnoException).code
-          : undefined;
-        if (code !== "EBUSY" && code !== "EPERM") break;
-      }
-    }
-    if (kept) {
+    if (repositoryTracks(projectRoot, sharedPath)) {
       try {
         writeFileAtomicSync(importedMarkPath, `${contentHash}\n`);
       } catch (error) {
         // The next read imports again; local config still wins.
         logger.warn("projectConfig.carryOver.markFailed", { importedMarkPath, error: error instanceof Error ? error.message : String(error) });
       }
-    } else if (!removed) {
-      logger.warn("projectConfig.carryOver.removeFailed", {
-        sharedPath,
-        error: removeError instanceof Error ? removeError.message : String(removeError ?? ""),
-      });
+    } else {
+      let removeError: unknown;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          fs.rmSync(sharedPath, { force: true });
+          removed = true;
+          break;
+        } catch (error) {
+          removeError = error;
+          const code = error && typeof error === "object" && "code" in error
+            ? (error as NodeJS.ErrnoException).code
+            : undefined;
+          if (code !== "EBUSY" && code !== "EPERM") break;
+        }
+      }
+      if (!removed) {
+        logger.warn("projectConfig.carryOver.removeFailed", {
+          sharedPath,
+          error: removeError instanceof Error ? removeError.message : String(removeError ?? ""),
+        });
+      }
     }
 
     logger.info("projectConfig.carryOver", {

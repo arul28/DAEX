@@ -245,20 +245,20 @@ function isMissingSourceCheck(error: unknown): boolean {
     || /unsupported remote command|no handler registered|not callable|not exposed/i.test(message);
 }
 
-/** What the lane's files on the source are since the batch carried them. */
+/** The lane's files on the source since the batch carried them. */
 type SourceFiles = "same" | "changed" | "elsewhere" | "unknown";
 
 /**
  * Whether the lane's Git work on the source changed after the batch carried
- * it (a new commit or an edited file). `elsewhere`: another lane or the main
- * folder on that computer has work that isn't on GitHub. `unknown`: the source's ADE is older
- * and has no such check, which keeps the computer too. Throws when the
- * source can't be read, which keeps the computer.
+ * it (a new commit or an edited file). `elsewhere`: another lane, the main
+ * folder or another project on that computer has work that isn't on GitHub.
+ * `unknown`: the source's ADE is older and has no such check, which keeps the
+ * computer too. Throws when the source can't be read, which keeps the computer.
  */
 async function filesOnSource(run: Extract<LaneMoveRun, { kind: "live" }>): Promise<SourceFiles> {
   try {
     const result = await window.ade.agentChat.crossMachineBatchSourceChanged({ batchId: run.id }, run.pin);
-    if (result.changed) console.warn("[laneMove] the source lane changed after the move", { batchId: run.id, reason: result.reason ?? null });
+    if (result.changed) console.warn("[laneMove] the source has work the move did not carry", { batchId: run.id, reason: result.reason ?? null });
     if (result.changed !== true) return "same";
     return result.elsewhere === true ? "elsewhere" : "changed";
   } catch (error) {

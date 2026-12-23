@@ -149,7 +149,7 @@ struct LaneMoveSourceChange: Decodable, Equatable {
   let changed: Bool
   /// What changed, for logs.
   let reason: String?
-  /// The work is outside the moved lane: another lane, or the computer's main folder.
+  /// The work is outside the moved lane: another lane, the main folder or another project.
   let elsewhere: Bool?
 }
 

@@ -25,6 +25,7 @@ import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/c
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
+import type { CrossMachineComputerWorkRead } from "../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -1190,6 +1191,8 @@ export async function createAdeRuntime(args: {
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
   crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+  /** The brain's read of every project's lanes, before a move deletes this computer. */
+  readComputerWork?: CrossMachineComputerWorkRead;
   /** The brain's way to let go of what a chat holds on other machines when its turn ends. */
   releaseRemoteWorkDevices?: (event: RemoteWorkTurnRelease) => void;
   /** The brain's way to remove what an archived or deleted chat added on other machines. */
@@ -4273,6 +4276,7 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.crossMachineHandoffTransport
           ? { crossMachineHandoffTransport: args.crossMachineHandoffTransport }
           : {}),
+        ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
         runCrossMachineLaneSetup: async (laneId) => {

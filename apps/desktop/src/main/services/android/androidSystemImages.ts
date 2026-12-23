@@ -22,7 +22,7 @@ import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
 import { measureAndroidAvdBytes, pickAndroidSystemImage } from "./androidAvds";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
-import { listAndroidSystemImages, readAndroidIniFile } from "./androidSdk";
+import { listAndroidSystemImages, loadAndroidIniFile, readAndroidIniFile } from "./androidSdk";
 import {
   androidFreeBytesAt,
   androidSdkFolderWritable,
@@ -307,7 +307,7 @@ export function createAndroidSystemImages(deps: AndroidSystemImagesDeps) {
         const parts = idParts(image.packageId);
         const offer = offers.get(image.packageId.toLowerCase()) ?? null;
         const available = offer ? offerOf(offer) : null;
-        const installedRevision = readAndroidIniFile(path.join(image.path, "source.properties"))?.get("Pkg.Revision") ?? null;
+        const installedRevision = (await loadAndroidIniFile(path.join(image.path, "source.properties")))?.get("Pkg.Revision") ?? null;
         const have = parseRevision(installedRevision);
         return {
           id: image.packageId,
@@ -399,7 +399,7 @@ export function createAndroidSystemImages(deps: AndroidSystemImagesDeps) {
       const name = imageName(parts.platform, parts.tag, parts.abi);
       const installed = await listAndroidSystemImages(root);
       const current = installed.find((image) => sameId(image.packageId, id)) ?? null;
-      const installedRevision = current ? readAndroidIniFile(path.join(current.path, "source.properties"))?.get("Pkg.Revision") ?? null : null;
+      const installedRevision = current ? (await loadAndroidIniFile(path.join(current.path, "source.properties")))?.get("Pkg.Revision") ?? null : null;
       const have = parseRevision(installedRevision);
       const upToDate = Boolean(have && compareRevisions(have, pkg.revisionParts) >= 0);
       if (!upToDate) {

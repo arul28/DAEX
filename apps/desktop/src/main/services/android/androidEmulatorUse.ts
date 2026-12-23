@@ -249,10 +249,10 @@ export function createAndroidEmulatorUse(deps: AndroidEmulatorUseDeps) {
     },
 
     /** The status's pin and idle limit; only an emulator ADE started is ever stopped by ADE, so only it has a pin. */
-    laneStatusFields(avdName: string, startedByAde: boolean | null): { keepRunning?: boolean | null; idleStopMinutes?: number | null } {
+    async laneStatusFields(avdName: string, startedByAde: boolean | null): Promise<{ keepRunning?: boolean | null; idleStopMinutes?: number | null }> {
       if (!lifecycle) return {};
       return {
-        keepRunning: startedByAde ? lifecycle.recordFor(avdName)?.pinned ?? false : null,
+        keepRunning: startedByAde ? (await lifecycle.loadRecordFor(avdName))?.pinned ?? false : null,
         idleStopMinutes: lifecycle.idleMs > 0 ? Math.round(lifecycle.idleMs / 60_000) : null,
       };
     },

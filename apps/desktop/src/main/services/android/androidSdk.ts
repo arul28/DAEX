@@ -73,7 +73,7 @@ function isDirectory(target: string): Promise<boolean> {
   return fs.promises.stat(target).then((stat) => stat.isDirectory(), () => false);
 }
 
-function isFile(target: string): Promise<boolean> {
+export function isFile(target: string): Promise<boolean> {
   return fs.promises.stat(target).then((stat) => stat.isFile(), () => false);
 }
 

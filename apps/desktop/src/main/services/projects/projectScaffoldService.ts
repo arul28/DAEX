@@ -498,7 +498,7 @@ export function createProjectScaffoldService({
                 logger,
               });
               if (delta.ok) {
-                initializeOrRepairAdeProject(target.rootPath, { logger, mode: "shared" });
+                initializeOrRepairAdeProject(target.rootPath, { logger, mode: "auto" });
                 await warmLocalDatabase(target.rootPath, "project_scaffold.snapshot_local_db_warm_failed");
                 options.onSnapshotSync?.(delta);
                 return { rootPath: target.rootPath };
