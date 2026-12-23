@@ -2,7 +2,7 @@ import CoreGraphics
 import SwiftUI
 
 /// Minimal SVG path-data → `Path` converter, sufficient for the Linear logo
-/// glyph (commands M/m L/l H/h V/v C/c A/a Z/z). Arcs are emitted as cubic
+/// glyph and `toolLogos.json` (commands M/m L/l H/h V/v C/c Q/q A/a Z/z). Arcs are emitted as cubic
 /// bezier segments via the SVG endpoint→center parameterization; the Linear
 /// glyph's arcs are axis-aligned (x-rotation 0), which this handles exactly.
 ///
@@ -45,6 +45,13 @@ func parseSVGPath(_ data: String) -> Path {
       let c2 = isRelative ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
       let end = isRelative ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
       path.addCurve(to: end, control1: c1, control2: c2)
+      current = end
+    case "q":
+      guard let x1 = scanner.nextNumber(), let y1 = scanner.nextNumber(),
+            let x = scanner.nextNumber(), let y = scanner.nextNumber() else { return path }
+      let control = isRelative ? CGPoint(x: current.x + x1, y: current.y + y1) : CGPoint(x: x1, y: y1)
+      let end = isRelative ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+      path.addQuadCurve(to: end, control: control)
       current = end
     case "a":
       guard let rx = scanner.nextNumber(), let ry = scanner.nextNumber(),

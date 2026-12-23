@@ -69,8 +69,6 @@
   background-size: auto max(318px, 100%);
   border-radius: 12px;
 }
-.ade-pc[data-agent] .ade-pc-window { background-color: var(--agent-dark); background-blend-mode: luminosity; }
-.ade-pc[data-agent] .ade-pc-window::before { content: ""; position: absolute; inset: 0; background: linear-gradient(color-mix(in srgb, var(--agent-dark) 62%, transparent), color-mix(in srgb, var(--agent-dark) 26%, transparent)); }
 .ade-pc-window::after {
   content: "";
   position: absolute;
@@ -87,15 +85,6 @@
 .ade-pc-lift { filter: drop-shadow(0 9px 10px rgba(12, 8, 50, 0.45)); }
 .ade-pc-lift-near { filter: drop-shadow(0 5px 6px rgba(12, 8, 50, 0.5)); }
 .ade-pc-app-tile { display: grid; place-items: center; }
-
-/* An agent asking: its icon, and what it says. */
-.ade-pc-agent { position: absolute; left: 6px; bottom: 0; display: grid; place-items: center; overflow: hidden; width: 62px; height: 62px; border-radius: 17px; background: #fff; box-shadow: 0 10px 16px -4px rgba(12, 8, 50, 0.55); transform: rotate(-4deg); }
-/* A logo that brings its own disc fills the icon. */
-.ade-pc-agent > [style*="background"] { width: 100% !important; height: 100% !important; border-radius: 0 !important; }
-.ade-pc-agent:has(> img.rounded-full) { background: #020202; }
-.ade-pc-says { position: absolute; right: 2px; top: 0; display: grid; place-items: center; min-width: 34px; height: 34px; border-radius: 17px 17px 17px 5px; background: #fff; box-shadow: 0 6px 10px -3px rgba(12, 8, 50, 0.5); color: #1b1512; font-size: 19px; font-weight: 700; transform-origin: 0 100%; animation: ade-pc-says 320ms cubic-bezier(0.2, 1.5, 0.4, 1) 160ms both; }
-.ade-pc-says[data-answered] { background: #2fb768; color: #fff; animation-delay: 0ms; }
-@keyframes ade-pc-says { from { transform: scale(0.3); opacity: 0; } }
 
 /* Two pointers on one tool: the agent's, and the person's as it comes in. */
 .ade-pc-turn { position: absolute; left: 0; top: 0; display: block; transition: transform 520ms cubic-bezier(0.3, 0.9, 0.3, 1); }
@@ -114,6 +103,39 @@
 /* A card in the transcript: it stays where it is, so it neither floats nor enters again on every scroll. */
 .ade-pc-inline { box-shadow: none; animation: none; border-radius: 16px; }
 .ade-pc-inline .ade-pc-thing { animation: none; }
+
+/* ── The sky that carries the question ── */
+.ade-pc-banner {
+  --pc-ink: #fff;
+  --pc-dim: rgba(255, 255, 255, 0.88);
+  --pc-sec: rgba(255, 255, 255, 0.16);
+  --pc-sec-hover: rgba(255, 255, 255, 0.26);
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 13px;
+  margin: 6px 6px 0;
+  padding: 9px 9px 12px 13px;
+  overflow: hidden;
+  border-radius: 13px;
+  background: var(--agent-sky, #27357a);
+  color: var(--pc-ink);
+}
+.ade-pc-banner-sky { position: absolute; inset: 0; z-index: -1; background-color: var(--agent-sky, #27357a); background-size: max(100%, 620px) auto; }
+.ade-pc[data-agent] .ade-pc-banner-sky { background-blend-mode: luminosity; }
+/* Strong where the words are, open at the far end. */
+.ade-pc-banner-sky::after { content: ""; position: absolute; inset: 0; background: linear-gradient(96deg, color-mix(in srgb, var(--agent-sky, #27357a) 94%, transparent) 30%, color-mix(in srgb, var(--agent-sky, #27357a) 58%, transparent)); }
+.ade-pc-banner-face { display: grid; place-items: center; filter: drop-shadow(0 5px 7px rgba(12, 8, 50, 0.38)); }
+.ade-pc-agent { display: grid; place-items: center; overflow: hidden; width: 40px; height: 40px; border-radius: 12px; background: #fff; color: #1b1b1f; }
+/* A logo that brings its own disc fills the icon. */
+.ade-pc-agent > [style*="background"] { width: 100% !important; height: 100% !important; border-radius: 0 !important; }
+.ade-pc-agent:has(> img.rounded-full) { background: #020202; }
+.ade-pc-banner .ade-pc-question { margin-top: 2px; }
+.ade-pc-banner .ade-pc-icon:focus-visible { outline-color: #fff; }
+.ade-pc-banner [data-stop-shell] { border-color: rgba(255, 255, 255, 0.24); background: rgba(24, 8, 12, 0.42); color: #fff; }
+.ade-pc-banner [data-stop-shell] button { border-color: rgba(255, 255, 255, 0.24); color: #fff; }
 
 /* ── The words ── */
 .ade-pc-body { min-width: 0; padding: 12px 14px 13px 15px; }
@@ -404,6 +426,6 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   .ade-pc-option-text > span { margin-left: 0; }
 }
 
-@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing, .ade-pc-says { animation: none; } .ade-pc-turn { transition: none; } }
-html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing, .ade-pc-says) { animation: none; }
+@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing { animation: none; } .ade-pc-turn { transition: none; } }
+html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing) { animation: none; }
 html[data-motion="reduced"] .ade-pc-turn { transition: none; }

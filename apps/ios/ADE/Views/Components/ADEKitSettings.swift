@@ -817,6 +817,7 @@ struct ADEBrand: Equatable {
     case "antigravity": return make([0x4285F4, 0x9B72CB], "ProviderAntigravity", ink: 0xFFFFFF)
     case "anthropic": return make([0xC9653F, 0xD97757, 0xE0896A], "ProviderAnthropic", ink: 0xFFF4EA)
     case "openai": return make([0x2A2A2F, 0x0B0B0D], "ProviderOpenAI", ink: 0xFFFFFF)
+    case "google": return make([0xFFFFFF, 0xE8F0FE], "ProviderGemini", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))
     case "deepseek": return make([0xFFFFFF, 0xE9EDFF], "ProviderDeepSeek", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
     case "zai": return make([0x2A2A2F, 0x0B0B0D], "ProviderZai", ink: 0xFFFFFF)
     default:

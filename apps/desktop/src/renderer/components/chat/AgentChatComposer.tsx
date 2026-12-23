@@ -2288,6 +2288,7 @@ function ActiveTurnStopButton({
       <SmartTooltip forceEnabled content={{ label: "Stop active turn", description: "Interrupt only the current model turn for this chat.", shortcut: `${modifierKeyLabel}+.` }}>
         <button
           type="button"
+          data-stop-shell=""
           className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/[0.08] text-red-400/80 transition-all hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400"
           aria-label="Stop active turn"
           onClick={onStop}
@@ -2300,7 +2301,7 @@ function ActiveTurnStopButton({
 
   return (
     <div className="relative inline-flex items-center">
-      <div className="inline-flex items-center overflow-hidden rounded-lg border border-red-500/25 bg-red-500/[0.08]">
+      <div data-stop-shell="" className="inline-flex items-center overflow-hidden rounded-lg border border-red-500/25 bg-red-500/[0.08]">
         <SmartTooltip forceEnabled content={{ label: selectedCopy.label, description: selectedCopy.description, shortcut: `${modifierKeyLabel}+.` }}>
           <button
             type="button"

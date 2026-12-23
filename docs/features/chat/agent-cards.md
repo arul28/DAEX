@@ -133,9 +133,11 @@ type AgentCardBody =
     then the question. An agent's card wears its own color, from
     `shared/providerColors.ts` (`agentCardColors`; iPhone
     `WorkAgentCardColor`): the sky, the picks and the main button. A scout's
-    keeps DAEX's. Several questions are named tabs (numbers past five on desktop)
-    with **Back** and **Next**;
-    Next never needs an answer, and the last page asks for the skipped ones.
+    keeps DAEX's. The question is on the sky, and the answers under it show
+    what they are about; see [Answers](composer-and-ui.md#what-an-answer-shows).
+    Several questions are named tabs (numbers past five) with **Back** and
+    **Next**; Next never needs an answer, and the last page asks for the
+    skipped ones.
     A headline that only says who asks is not shown. Every ACP agent's question arrives here: an
     `elicitation/create` form (Devin, Antigravity), or Grok's own
     `_x.ai/ask_user_question`, which the host turns into the same form

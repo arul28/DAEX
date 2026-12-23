@@ -1057,6 +1057,32 @@ list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
 paste and attachments work); secret answers use a masked input. Responses go
 through `ade.agentChat.respondToInput`.
 
+### What an answer shows
+
+Providers differ in what they can say about a choice, so the card reads it from
+what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
+`WorkQuestionOptions.swift`, which bundles the same `toolLogos.json`). The
+`value` sent back is never changed.
+
+- **Layout** (`answerLayout`): a choice with a `preview` is its picture with its
+  words under it; a choice with a description is a tile; short words alone are
+  reply bubbles, on one row with the field.
+- **Picture** (`readOptionPicture`): HTML (named by `previewFormat`, or sniffed,
+  since Claude names none) is a still page, scaled to its place; a fenced block
+  is code in its colors; box lines and `+--` are a sketch with its columns kept;
+  the rest is Markdown. A button opens it up close.
+- **A page is inert:** no script, no network (a policy ahead of the agent's own
+  markup), no link to follow. Desktop: a sandboxed frame without
+  `allow-scripts`. iPhone: a web view with page scripts off that refuses every
+  navigation after its own first load.
+- **The real thing it names:** a color code becomes a swatch, a model or its
+  maker that provider's logo, a known tool its own logo. Nothing is guessed.
+- **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
+  `recommended` and shown as "Claude's pick".
+
+An older iPhone shows an HTML `preview` as its source, behind the arrow that
+opens it.
+
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
 `mcpServer/elicitation/request`, Copilot `onElicitationRequest`, Cursor
@@ -1135,12 +1161,12 @@ drafts and question picks (never `isSecret` answers) in App Group defaults.
 
 | Runtime | Fields filled |
 |---|---|
-| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). |
-| Codex | Full (`requestUserInput`); `isBlocking: false` is non-blocking. |
+| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). DAEX asks for HTML previews (`toolConfig.askUserQuestion.previewFormat`). |
+| Codex | `requestUserInput`: header, description, freeform, secret. Its live question (`isBlocking: false`, non-blocking) has a title and plain string choices only, never a picture. |
 | Cursor | Full via `normalizeCursorControlQuestions`. |
-| OpenCode | header, multiSelect, freeform, description. |
+| OpenCode | header, multiSelect, freeform, description, placeholder. |
 | Copilot | Questions and elicitation via the question card. |
-| Pi | DAEX `ask_user` (question, header, choices). |
+| Pi | DAEX `ask_user` (question, header, choices with description, preview, recommended). |
 | Droid | header and string options only. |
 
 ## Presentation profiles

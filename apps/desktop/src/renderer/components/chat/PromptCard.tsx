@@ -7,7 +7,9 @@
  * (`ChatComposerShell`) the box itself becomes the card, so there is never a
  * box in a box; anywhere else it draws its own edge.
  *
- * A card people see all day (a command, a plan) passes no `art`.
+ * A card people see all day (a command, a plan) passes no `art`. One whose
+ * answers need the room (a question) puts who asks and the question on the sky
+ * itself (`banner`), so no picture stands beside them.
  */
 import { createContext, useContext, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { GearSix, Robot, X } from "@phosphor-icons/react";
@@ -64,11 +66,22 @@ function filled(color: string): { fill: string; ink: string } {
   return { fill: toHex(fill), ink: toHex(WHITE) };
 }
 
+/** The sky's clouds lighten it, so the color under them leaves white words more room than they need. */
+const SKY_CONTRAST = 6.4;
+
 /** Dresses a card in the asking agent's own color: its buttons, its keys and its sky. */
 export function agentCardColors(family: string): CSSProperties {
   const dark = filled(providerColor(family, "dark"));
   const light = filled(providerColor(family, "light"));
-  return { "--agent-dark": dark.fill, "--agent-dark-ink": dark.ink, "--agent-light": light.fill, "--agent-light-ink": light.ink } as CSSProperties;
+  let sky = parseColor(providerColor(family, "light"))!;
+  while (contrastRatio(WHITE, sky) < SKY_CONTRAST) sky = mixColors(sky, BLACK, 0.98);
+  return {
+    "--agent-dark": dark.fill,
+    "--agent-dark-ink": dark.ink,
+    "--agent-light": light.fill,
+    "--agent-light-ink": light.ink,
+    "--agent-sky": toHex(sky),
+  } as CSSProperties;
 }
 
 /** A short fact beside who asks: a state, a limit, where it came from. A long name is cut, so the close button keeps its place. */
@@ -83,6 +96,7 @@ export function PromptCard({
   verb = "asks",
   question,
   art,
+  banner,
   sky = "30% 40%",
   lead,
   chips,
@@ -112,6 +126,8 @@ export function PromptCard({
   question: ReactNode;
   /** The thing the card is about, in its window. Absent: no window. */
   art?: ReactNode;
+  /** The asker's face, large, on a sky that carries the question too. Instead of `art`. */
+  banner?: ReactNode;
   /** Which part of the sky the window shows, so two cards in a row differ. */
   sky?: string;
   /** Right after who asks: what it asks through, the questions it has. */
@@ -135,6 +151,36 @@ export function PromptCard({
   onDrop?: (event: DragEvent) => void;
   children?: ReactNode;
 }) {
+  const skyStyle = { backgroundImage: `url("${publicAssetUrl("scenes/thumbs/twilight-sky.webp")}")`, backgroundPosition: sky };
+  const words = (
+    <>
+      <div className="ade-pc-who">
+        {asker ? (
+          <span className="ade-pc-asker">
+            {banner ? null : <span className="ade-pc-face" aria-hidden>{asker.face}</span>}
+            <span className="ade-pc-asker-name">{asker.name} {verb}</span>
+          </span>
+        ) : null}
+        {lead ? <span className="ade-pc-lead">{lead}</span> : null}
+        <span className="ade-pc-tools">
+          {chips}
+          <PromptCardStop />
+          {buttons}
+          {onOpenSettings ? (
+            <button type="button" className="ade-pc-icon" title={settingsLabel} aria-label={settingsLabel} data-testid={settingsTestId} onClick={onOpenSettings}>
+              <GearSix size={15} weight="bold" aria-hidden />
+            </button>
+          ) : null}
+          {onClose ? (
+            <button type="button" className="ade-pc-icon" disabled={closeDisabled} title={closeLabel} aria-label={closeLabel} data-testid={closeTestId} onClick={onClose}>
+              <X size={14} weight="bold" aria-hidden />
+            </button>
+          ) : null}
+        </span>
+      </div>
+      <h3 className="ade-pc-question">{question}</h3>
+    </>
+  );
   return (
     <div
       {...rootProps}
@@ -150,42 +196,17 @@ export function PromptCard({
       onDrop={onDrop}
       tabIndex={-1}
     >
+      {banner ? (
+        <div className="ade-pc-banner">
+          <span className="ade-pc-banner-sky" style={skyStyle} aria-hidden />
+          <span className="ade-pc-banner-face" aria-hidden>{banner}</span>
+          <div className="ade-pc-banner-words">{words}</div>
+        </div>
+      ) : null}
       <div className="ade-pc-grid">
-        {art ? (
-          <span
-            className="ade-pc-window"
-            style={{ backgroundImage: `url("${publicAssetUrl("scenes/thumbs/twilight-sky.webp")}")`, backgroundPosition: sky }}
-            aria-hidden
-          >
-            {art}
-          </span>
-        ) : null}
+        {art ? <span className="ade-pc-window" style={skyStyle} aria-hidden>{art}</span> : null}
         <div className="ade-pc-body">
-          <div className="ade-pc-who">
-            {asker ? (
-              <span className="ade-pc-asker">
-                <span className="ade-pc-face" aria-hidden>{asker.face}</span>
-                <span className="ade-pc-asker-name">{asker.name} {verb}</span>
-              </span>
-            ) : null}
-            {lead ? <span className="ade-pc-lead">{lead}</span> : null}
-            <span className="ade-pc-tools">
-              {chips}
-              <PromptCardStop />
-              {buttons}
-              {onOpenSettings ? (
-                <button type="button" className="ade-pc-icon" title={settingsLabel} aria-label={settingsLabel} data-testid={settingsTestId} onClick={onOpenSettings}>
-                  <GearSix size={15} weight="bold" aria-hidden />
-                </button>
-              ) : null}
-              {onClose ? (
-                <button type="button" className="ade-pc-icon" disabled={closeDisabled} title={closeLabel} aria-label={closeLabel} data-testid={closeTestId} onClick={onClose}>
-                  <X size={14} weight="bold" aria-hidden />
-                </button>
-              ) : null}
-            </span>
-          </div>
-          <h3 className="ade-pc-question">{question}</h3>
+          {banner ? null : words}
           {children}
         </div>
       </div>

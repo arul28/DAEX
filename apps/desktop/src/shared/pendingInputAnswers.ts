@@ -1,4 +1,5 @@
 import type { PendingInputKind, PendingInputOption, PendingInputQuestion } from "./types/chat";
+import { ownHeader, withPickMarksRead } from "./questionOptions";
 import { isUserOnlyConsentCard } from "./types/macDesktop";
 
 /**
@@ -172,14 +173,17 @@ export function isSteeringPendingRequest(
  * is the legacy single-question shape, and a later question must carry its own.
  * One rule, one place, because getting it wrong silently shows question 2 the
  * options belonging to question 1.
+ *
+ * A label's own "(Recommended)" becomes the flag here, so no surface says it
+ * twice. The value the agent gets back keeps the agent's words.
  */
 export function optionsForQuestion(
   request: { options?: readonly PendingInputOption[] | null } | null | undefined,
   question: PendingInputQuestion | null | undefined,
   questionIndex: number,
 ): readonly PendingInputOption[] {
-  if (question?.options?.length) return question.options;
-  return questionIndex === 0 ? request?.options ?? [] : [];
+  if (question?.options?.length) return withPickMarksRead(question.options);
+  return questionIndex === 0 ? withPickMarksRead(request?.options ?? []) : [];
 }
 
 /** Read a provider-keyed record without inheriting Object prototype members. */
@@ -530,13 +534,15 @@ export function normalizePendingInputAnswers(
 export function notePlaceholder(args: {
   hasOptions: boolean;
   picks: readonly string[];
-  multi: boolean;
+  /** The agent's own example of an answer. */
+  example?: string | null;
 }): string {
-  const { hasOptions, picks, multi } = args;
+  const { hasOptions, picks, example } = args;
+  if (picks.length === 0 && example?.trim()) return example.trim();
   if (!hasOptions) return "Your answer";
-  if (picks.length === 0) return "Or send your own response instead";
-  if (multi && picks.length > 1) return `Add a note (sent with your ${picks.length} picks)`;
-  return "Add a note (sent with your pick)";
+  if (picks.length === 0) return "Or type an answer";
+  // The Send label says the note goes along with the pick.
+  return "Add a note";
 }
 
 /**
@@ -548,7 +554,7 @@ export function foldedSummary(
   question: PendingInputQuestion | null | undefined,
   page: number,
 ): { label: string; text: string } {
-  const label = question?.header?.trim() || `Question ${page + 1}`;
+  const label = ownHeader(question) ?? `Question ${page + 1}`;
   return { label, text: question?.question ?? "" };
 }
 

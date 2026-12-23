@@ -61,14 +61,12 @@ struct WorkAgentCardColor: Equatable {
 
   /// White or near-black words, whichever reads better on it.
   func ink(_ scheme: ColorScheme) -> Color {
-    let hex = scheme == .dark ? dark : light
-    let parts = [16, 8, 0].map { shift -> Double in
-      let part = Double((hex >> UInt32(shift)) & 0xFF) / 255
-      return part <= 0.03928 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
-    }
-    let light = 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
-    return 1.05 / (light + 0.05) >= 4.5 ? .white : settingsProviderHexColor(0x1B1512)
+    WorkCardContrast.ratio(0xFFFFFF, scheme == .dark ? dark : light) >= 4.5 ? .white : settingsProviderHexColor(0x1B1512)
   }
+
+  /// The sky the question is written on. The clouds lighten it, so the color
+  /// under them leaves white words more room than they need, as on desktop.
+  var sky: Color { settingsProviderHexColor(WorkCardContrast.deepened(light, whiteAt: 6.4)) }
 }
 
 extension EnvironmentValues {
@@ -95,16 +93,12 @@ struct WorkPromptAsker: View {
   let line: String
   let provider: String?
   var onSky = false
-  /// False where the picture already is the asker's face or logo.
-  var showsMark = true
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
 
   var body: some View {
     HStack(spacing: 6) {
-      if !showsMark {
-        EmptyView()
-      } else if let scoutAvatar {
+      if let scoutAvatar {
         BotAvatarView(look: scoutAvatar.look, size: 22, state: .still)
       } else {
         WorkProviderBareLogo(
@@ -132,7 +126,6 @@ struct WorkPromptAsker: View {
 struct WorkPromptScene<Art: View>: View {
   let asker: String
   let provider: String?
-  var showsMark = true
   /// Closes the card without an answer ("Not now"); absent, no button.
   var closeLabel = "Not now"
   var busy = false
@@ -150,7 +143,7 @@ struct WorkPromptScene<Art: View>: View {
           .accessibilityHidden(true)
       }
       .overlay(alignment: .bottomLeading) {
-        WorkPromptAsker(line: asker, provider: provider, onSky: true, showsMark: showsMark)
+        WorkPromptAsker(line: asker, provider: provider, onSky: true)
           .padding(.leading, 12)
           .padding(.bottom, 10)
           .padding(.trailing, onClose == nil ? 144 : 170)
@@ -378,45 +371,6 @@ struct WorkCloudComputerArt: View {
   }
 }
 
-/// Whoever asks: the scout looking up over the card, else the provider's logo
-/// as an app icon.
-struct WorkAskerArt: View {
-  let provider: String?
-  /// The question on screen has its answer.
-  var answered = false
-  @Environment(\.ctoBotAvatar) private var scoutAvatar
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    if let scoutAvatar {
-      BotAvatarView(look: scoutAvatar.look, size: 104, state: answered ? .done : .idle, offline: scoutAvatar.homeOffline)
-        .offset(y: 14)
-    } else {
-      ADEBrandTile(brand: .provider(provider ?? ""), size: 60)
-        .rotationEffect(.degrees(-4))
-        .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
-        .overlay(alignment: .topTrailing) { says.offset(x: 19, y: -15) }
-        .offset(x: -6, y: 6)
-    }
-  }
-
-  /// What it says: a question, then a check once it has its answer.
-  private var says: some View {
-    UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 5, bottomTrailingRadius: 16, topTrailingRadius: 16, style: .continuous)
-      .fill(answered ? ink(0x2FB768) : .white)
-      .frame(width: 32, height: 32)
-      .overlay {
-        Group {
-          if answered { Image(systemName: "checkmark") } else { Text(verbatim: "?") }
-        }
-        .font(.system(size: answered ? 14 : 18, weight: .bold))
-        .foregroundStyle(answered ? .white : ink(0x1B1512))
-      }
-      .shadow(color: ink(0x0C0832).opacity(0.4), radius: 4, y: 3)
-      .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.35), value: answered)
-  }
-}
-
 /// The person's iPhone coming up over the card, with what goes on it: Apple's
 /// logo, or the TestFlight icon for a build on its way there.
 struct WorkIphoneArt: View {
@@ -582,7 +536,7 @@ private struct WorkPointerShape: Shape {
 
 #if DEBUG
 /// `-adePreviewScreen duo-cloud-cards-<cloud|ask|multi|agent>`: the cards on
-/// one page, in a scout's chat (`agent`, `agent-multi`: another agent's). `cloud-short` and
+/// one page, in a scout's chat (`agent-…`, as `agent-mockups`: another agent's). `cloud-short` and
 /// `cloud-tiny`: with a keyboard up, and on a phone on its side. Names are made up.
 struct WorkPromptCardsFixture: View {
   let set: String
@@ -603,11 +557,68 @@ struct WorkPromptCardsFixture: View {
     )
   }
 
-  private func option(_ label: String, _ description: String? = nil, value: String? = nil, recommended: Bool = false) -> WorkPendingQuestionOption {
-    WorkPendingQuestionOption(label: label, value: value ?? label, description: description, recommended: recommended)
+  private func option(_ label: String, _ description: String? = nil, value: String? = nil, recommended: Bool = false, preview: String? = nil) -> WorkPendingQuestionOption {
+    WorkPendingQuestionOption(label: label, value: value ?? label, description: description, recommended: recommended, preview: preview).readingPickMark()
+  }
+
+  /// What each agent really sends: Claude a page, a sketch or code for a
+  /// choice, Codex a line of text.
+  private var agentCards: [WorkPendingQuestionModel]? {
+    func ask(_ id: String, _ source: String, blocking: Bool = true, _ questions: [WorkPendingQuestion]) -> WorkPendingQuestionModel {
+      WorkPendingQuestionModel(id: "fixture-\(set)-\(id)", questions: questions, source: source, blocking: blocking, dismissible: !blocking)
+    }
+    func question(_ id: String, _ header: String?, _ words: String, multi: Bool = false, _ options: [WorkPendingQuestionOption] = []) -> WorkPendingQuestion {
+      WorkPendingQuestion(questionId: id, question: words, options: options, allowsFreeform: true, header: header, multiSelect: multi)
+    }
+    let layout = "Which layout should the billing settings page use?"
+    switch set {
+    case "agent-mockups":
+      return [ask("a", "claude", [question("q", "Layout", layout, [
+        option("Stacked cards (Recommended)", "One scrolling column with plan, payment method, and invoices as separate cards.", preview: Self.mockups[0]),
+        option("Sidebar sections", "Left navigation switches between billing sections.", preview: Self.mockups[1]),
+      ])]), ask("b", "claude", [question("q", "Layout", layout, [
+        option("Stacked cards (Recommended)", "One scrolling column.", preview: Self.mockups[0]),
+        option("Sidebar sections", "Left navigation switches between billing sections.", preview: Self.mockups[1]),
+        option("Summary + history", "Everything at a glance.", preview: Self.mockups[2]),
+      ])])]
+    case "agent-sketch":
+      return [ask("a", "claude", [question("q", "Layout", layout, [
+        option("Stacked cards (Recommended)", "One scrolling column.", preview: Self.sketches[0]),
+        option("Tabbed sections", "Tabs for Plan, Payment and Invoices.", preview: Self.sketches[1]),
+      ])]), ask("b", "claude", [question("q", "Retry helper", "How should the retry helper be written?", [
+        option("Async loop (Recommended)", "A plain function. Simple to read and debug.", preview: Self.code[0]),
+        option("Wrapper", "Wraps a function once and returns a retrying version.", preview: Self.code[1]),
+        option("A library", "Less code here, one more dependency."),
+      ])])]
+    case "agent-tools", "tools":
+      return [ask("a", "claude", [question("q", "Database", "Where should the saved searches live?", [
+        option("Postgres (Recommended)", "Already in the project. One new table and a small migration."),
+        option("Redis", "Fast to read, but it needs its own server and a backup plan."),
+        option("SQLite in the app", "Works offline. Searches stay on that one computer."),
+      ])]), ask("b", "claude", [question("q", "Model", "Which model should answer the search box?", [
+        option("Claude Haiku 5.5"), option("GPT-6 Luna"), option("Gemini 4 Flash"),
+      ])]), ask("c", "claude", [question("q", "Tests", "The checkout test is flaky. Fix it in this pull request?", [option("Yes, fix it here"), option("No, leave it")])])]
+    case "agent-codex":
+      return ["codex", "opencode"].map { ask($0, $0, blocking: false, [
+        question("a", "Question", "Which accent color should the dashboard use?", [option("Indigo #4F46E5"), option("Teal #0D9488"), option("Amber #D97706")]),
+        question("b", "Question", "Should the sidebar start open?", [option("Yes"), option("No")]),
+        question("c", "Question", "What should the empty state say?"),
+      ]) } + [ask("open", "gemini", [question("q", nil, "What should the empty state say?")])]
+    case "agent-many":
+      let names = ["Release order", "Fixes", "Notes", "Audience", "Pricing", "Docs", "Tests", "Rollout"]
+      return [ask("a", "claude", names.map { question($0, $0, "Is this one right: \($0.lowercased())?", [option("Yes"), option("No")]) }),
+              ask("b", "claude", [question("q", "Checks", "Which checks should I run before I merge?", multi: true, [
+                option("Unit tests"), option("Browser tests", "About 6 minutes."), option("Type check"),
+              ])]),
+              ask("c", "claude", [question("q", "Storage", "The saved searches have to live somewhere people can reach from every device they own, and the choice is hard to change once the first release is out. Where should they live?", [
+                option("In the browser"), option("In the account"),
+              ])])]
+    default: return nil
+    }
   }
 
   private var cards: [WorkPendingQuestionModel] {
+    if let agentCards { return agentCards }
     switch set {
     case "cloud", "cloud-short", "cloud-tiny":
       return [
@@ -656,6 +667,90 @@ struct WorkPromptCardsFixture: View {
       ]
     }
   }
+
+  private static let mockups = [
+          #"""
+          <div style="font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222"><div style="font-weight:bold;margin-bottom:10px">Billing</div><div style="background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px"><b>Pro plan</b><br>$20 / month <span style="float:right;color:#2563eb">Change plan</span></div><div style="background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px"><b>Payment method</b><br>Visa •••• 4242 <span style="float:right;color:#2563eb">Update</span></div><div style="background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px"><b>Invoices</b><br>Dec 2026 · $20 · Paid<br>Nov 2026 · $20 · Paid</div></div>
+          """#,
+          #"""
+          <div style="font-family:sans-serif;width:360px;display:flex;border:1px solid #ddd;background:#fff;color:#222"><div style="width:110px;background:#f4f5f7;padding:10px;line-height:2"><b>Billing</b><br><span style="color:#2563eb;font-weight:bold">Plan</span><br>Payment<br>Invoices<br>Tax info</div><div style="flex:1;padding:12px"><b>Your plan</b><p>Pro, $20 / month<br>Renews Jan 1, 2027</p><div style="display:inline-block;background:#2563eb;color:#fff;border-radius:4px;padding:5px 10px">Change plan</div></div></div>
+          """#,
+          #"""
+          <div style="font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222"><div style="font-weight:bold;margin-bottom:10px">Billing</div><div style="display:flex;gap:8px;margin-bottom:8px"><div style="flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px"><b>Pro</b><br>$20 / month<br><span style="color:#2563eb">Change</span></div><div style="flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px"><b>Card</b><br>Visa •••• 4242<br><span style="color:#2563eb">Update</span></div></div><table style="width:100%;background:#fff;border:1px solid #ddd;border-collapse:collapse;text-align:left"><tr style="border-bottom:1px solid #ddd"><th style="padding:6px">Date</th><th>Amount</th><th>Status</th></tr><tr><td style="padding:6px">Dec 2026</td><td>$20</td><td>Paid</td></tr><tr><td style="padding:6px">Nov 2026</td><td>$20</td><td>Paid</td></tr></table></div>
+          """#,
+  ]
+
+  private static let sketches = [
+          #"""
+          ```
+          +------------------------------------+
+          | Billing                            |
+          +------------------------------------+
+          | +--------------------------------+ |
+          | | Plan: Pro   $20/mo    [Change] | |
+          | +--------------------------------+ |
+          | +--------------------------------+ |
+          | | Visa •••• 4242        [Update] | |
+          | +--------------------------------+ |
+          | +--------------------------------+ |
+          | | Invoices                       | |
+          | | Dec 2026     $20.00      [PDF] | |
+          | | Nov 2026     $20.00      [PDF] | |
+          | +--------------------------------+ |
+          +------------------------------------+
+          ```
+          """#,
+          #"""
+          ```
+          +------------------------------------+
+          | Billing                            |
+          +------------------------------------+
+          | [Plan]   Payment    Invoices       |
+          | ------                             |
+          |                                    |
+          |  Current plan: Pro                 |
+          |  $20 per month                     |
+          |  Renews Jan 1, 2027                |
+          |                                    |
+          |  [Change plan]   [Cancel]          |
+          |                                    |
+          +------------------------------------+
+          ```
+          """#,
+  ]
+
+  private static let code = [
+          #"""
+          ```ts
+          export async function retry<T>(
+            fn: () => Promise<T>,
+            attempts = 3,
+          ): Promise<T> {
+            for (let i = 1; ; i++) {
+              try {
+                return await fn();
+              } catch (err) {
+                if (i >= attempts) throw err;
+                await sleep(200 * 2 ** (i - 1));
+              }
+            }
+          }
+          ```
+          """#,
+          #"""
+          ```ts
+          export const withRetry =
+            <A extends unknown[], T>(
+              fn: (...args: A) => Promise<T>,
+              attempts = 3,
+            ) =>
+            (...args: A) =>
+              retry(() => fn(...args), attempts);
+
+          const getUser = withRetry(fetchUser);
+          ```
+          """#,
+  ]
 
   var body: some View {
     ScrollView {

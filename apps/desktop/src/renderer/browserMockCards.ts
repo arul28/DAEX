@@ -84,6 +84,47 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
       { id: "notes", header: "Release notes", question: "Anything you want in the release notes?" },
     ],
   },
+  // What each agent really sends: Claude a page or a sketch for a choice, Codex a line of text.
+  "question-mockups": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "layout", header: "Layout", question: "Which layout should the billing settings page use?", options: [
+      option("Stacked cards (Recommended)", "cards", { description: "One scrolling column with plan, payment method, and invoices as separate cards. Simple and works well on mobile.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222\"><div style=\"font-weight:bold;margin-bottom:10px\">Billing</div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px\"><b>Pro plan</b><br>$20 / month <span style=\"float:right;color:#2563eb\">Change plan</span></div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px\"><b>Payment method</b><br>Visa •••• 4242 <span style=\"float:right;color:#2563eb\">Update</span></div><div style=\"background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Invoices</b><br>Dec 2026 · $20 · Paid<br>Nov 2026 · $20 · Paid</div></div>", previewFormat: "html" }),
+      option("Sidebar sections", "sidebar", { description: "Left navigation switches between billing sections. Leaves room to add more settings later.", preview: "<div style=\"font-family:sans-serif;width:360px;display:flex;border:1px solid #ddd;background:#fff;color:#222\"><div style=\"width:110px;background:#f4f5f7;padding:10px;line-height:2\"><b>Billing</b><br><span style=\"color:#2563eb;font-weight:bold\">Plan</span><br>Payment<br>Invoices<br>Tax info</div><div style=\"flex:1;padding:12px\"><b>Your plan</b><p>Pro, $20 / month<br>Renews Jan 1, 2027</p><div style=\"display:inline-block;background:#2563eb;color:#fff;border-radius:4px;padding:5px 10px\">Change plan</div></div></div>", previewFormat: "html" }),
+      option("Summary + history", "summary", { description: "Plan and payment sit side by side on top, with a full-width invoice table below. Shows everything at a glance.", preview: "<div style=\"font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222\"><div style=\"font-weight:bold;margin-bottom:10px\">Billing</div><div style=\"display:flex;gap:8px;margin-bottom:8px\"><div style=\"flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Pro</b><br>$20 / month<br><span style=\"color:#2563eb\">Change</span></div><div style=\"flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px\"><b>Card</b><br>Visa •••• 4242<br><span style=\"color:#2563eb\">Update</span></div></div><table style=\"width:100%;background:#fff;border:1px solid #ddd;border-collapse:collapse;text-align:left\"><tr style=\"border-bottom:1px solid #ddd\"><th style=\"padding:6px\">Date</th><th>Amount</th><th>Status</th></tr><tr><td style=\"padding:6px\">Dec 2026</td><td>$20</td><td>Paid</td></tr><tr><td style=\"padding:6px\">Nov 2026</td><td>$20</td><td>Paid</td></tr></table></div>", previewFormat: "html" }),
+    ] },
+  ] },
+  "question-sketch": { request: { source: "claude" }, questions: [
+    { id: "layout", header: "Layout", question: "Which layout should the billing settings page use?", options: [
+      option("Stacked cards (Recommended)", "cards", { description: "One scrolling column with plan, payment method and invoices as separate cards. Simple and works well on mobile.", preview: "```\n+------------------------------------+\n| Billing                            |\n+------------------------------------+\n| +--------------------------------+ |\n| | Plan: Pro   $20/mo    [Change] | |\n| +--------------------------------+ |\n| +--------------------------------+ |\n| | Visa •••• 4242        [Update] | |\n| +--------------------------------+ |\n| +--------------------------------+ |\n| | Invoices                       | |\n| | Dec 2026     $20.00      [PDF] | |\n| | Nov 2026     $20.00      [PDF] | |\n| +--------------------------------+ |\n+------------------------------------+\n```" }),
+      option("Tabbed sections", "tabs", { description: "Tabs for Plan, Payment and Invoices. Keeps each view focused, but only one section is visible at a time.", preview: "```\n+------------------------------------+\n| Billing                            |\n+------------------------------------+\n| [Plan]   Payment    Invoices       |\n| ------                             |\n|                                    |\n|  Current plan: Pro                 |\n|  $20 per month                     |\n|  Renews Jan 1, 2027                |\n|                                    |\n|  [Change plan]   [Cancel]          |\n|                                    |\n+------------------------------------+\n```" }),
+      option("Two columns", "columns", { description: "Invoice history in the main column, plan and payment in a sidebar. Shows everything at once on wide screens.", preview: "```\n+------------------------------------------+\n| Billing                                  |\n+---------------------------+--------------+\n| Invoices                  | Plan: Pro    |\n|                           | $20/mo       |\n| Dec 2026  $20.00   [PDF]  | [Change]     |\n| Nov 2026  $20.00   [PDF]  +--------------+\n| Oct 2026  $20.00   [PDF]  | Visa         |\n| Sep 2026  $20.00   [PDF]  | •••• 4242    |\n|                           | [Update]     |\n+---------------------------+--------------+\n```" }),
+    ] },
+  ] },
+  "question-code": { request: { source: "claude" }, questions: [
+    { id: "retry", header: "Retry helper", question: "How should the retry helper be written?", options: [
+      option("Async loop (Recommended)", "loop", { description: "A plain function. Simple to read and debug.", preview: "```ts\nexport async function retry<T>(\n  fn: () => Promise<T>,\n  attempts = 3,\n): Promise<T> {\n  for (let i = 1; ; i++) {\n    try {\n      return await fn();\n    } catch (err) {\n      if (i >= attempts) throw err;\n      await sleep(200 * 2 ** (i - 1));\n    }\n  }\n}\n```" }),
+      option("Wrapper", "wrapper", { description: "Wraps a function once and returns a retrying version.", preview: "```ts\nexport const withRetry =\n  <A extends unknown[], T>(\n    fn: (...args: A) => Promise<T>,\n    attempts = 3,\n  ) =>\n  (...args: A) =>\n    retry(() => fn(...args), attempts);\n\nconst getUser = withRetry(fetchUser);\n```" }),
+    ] },
+  ] },
+  "question-tools": { request: { source: "claude" }, questions: [
+    { id: "store", header: "Database", question: "Where should the saved searches live?", options: [
+      option("Postgres (Recommended)", "Postgres (Recommended)", { description: "Already in the project. One new table and a small migration." }),
+      option("Redis", "Redis", { description: "Fast to read, but it needs its own server and a backup plan." }),
+      option("SQLite in the app", "SQLite in the app", { description: "Works offline. Searches stay on that one computer." }),
+    ] },
+    { id: "model", header: "Model", question: "Which model should answer the search box?", options: [
+      option("Claude Haiku 5.5", "haiku"), option("GPT-6 Luna", "luna"), option("Gemini 4 Flash", "flash"),
+    ] },
+  ] },
+  "question-codex": { request: { source: "codex", blocking: false }, metadata: { dismissible: true }, questions: [
+    { id: "q0", header: "Question", question: "Which accent color should the dashboard use?", options: [
+      option("Indigo #4F46E5", "Indigo #4F46E5"), option("Teal #0D9488", "Teal #0D9488"), option("Amber #D97706", "Amber #D97706"),
+    ] },
+    { id: "q1", header: "Question", question: "Should the sidebar start open?", options: [option("Yes", "Yes"), option("No", "No")] },
+    { id: "q2", header: "Question", question: "What should the empty state say?" },
+  ] },
+  "question-yesno": { request: { source: "claude" }, questions: [
+    { id: "fix", header: "Tests", question: "The checkout test is flaky. Fix it in this pull request?", options: [option("Yes, fix it here", "yes"), option("No, leave it", "no")] },
+  ] },
   "question-long": { request: { source: "claude", title: "Question from Claude" }, questions: [
     { id: "store", header: "Storage", question: "Where should the saved searches live?", options: [
       option("In the browser", "browser", { description: "Fastest to build. They don't follow a person to another device.", preview: "localStorage.setItem('searches', JSON.stringify(list))" }),
@@ -100,6 +141,9 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
       { id: "second", header: "Notes", question: "Anything to say in the release notes?" },
     ],
   },
+  "question-many": { questions: ["Release order", "Code fixes", "Release notes", "Payment tests", "Price rules", "Dark mode", "Launch time", "Who to tell", "Rollback plan", "Screenshots", "Store listing", "Follow-ups"].map((header, index) => ({
+    id: `q${index}`, header, question: `Is this one right: ${header.toLowerCase()}?`, options: [option("Yes", "yes"), option("No", "no")],
+  })) },
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },

@@ -1219,6 +1219,7 @@ import {
 } from "../../../shared/types/chat";
 
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
+import { isHtmlPicture } from "../../../shared/questionOptions";
 import { attachAgentStderrTail, processStderrErrorFields, readAgentStderrTail } from "./agentProcessStderr";
 import {
   classifyProviderRetryCause,
@@ -19080,7 +19081,7 @@ export function createAgentChatService(args: {
             const previewFormat: "markdown" | "html" =
               optionRecord.previewFormat === "html" || optionRecord.previewFormat === "markdown"
                 ? optionRecord.previewFormat
-                : "markdown";
+                : isHtmlPicture(preview) ? "html" : "markdown";
             return {
               label,
               value: label,
@@ -19099,12 +19100,6 @@ export function createAgentChatService(args: {
         ...(options.length ? { options } : {}),
         ...(isMultiSelect ? { multiSelect: true } : {}),
         allowsFreeform: true,
-        ...(isMultiSelect
-          ? {
-              impact:
-                "This question allows multiple selections. If you want more than one option, type them as a comma-separated answer.",
-            }
-          : {}),
       });
     }
 
@@ -55973,9 +55968,6 @@ export function createAgentChatService(args: {
       })),
       allowsFreeform: true,
       multiSelect: entry.multiSelect,
-      ...(entry.multiSelect
-        ? { impact: "This question allows multiple selections. Pick more than one, or type them comma-separated." }
-        : {}),
     }));
     const itemId = `acp-question:${event.itemId}`;
     return {
@@ -61123,8 +61115,10 @@ export function createAgentChatService(args: {
       }
     } else if (!lightweight) {
       opts.toolConfig = {
+        // Claude draws a choice's mockup as a small self-contained page (or
+        // code), where "markdown" gives an ASCII sketch in a code fence.
         askUserQuestion: {
-          previewFormat: "markdown",
+          previewFormat: "html",
         },
       };
       const { injectionPlan, renderedSkills, slashCommandsSection } = buildClaudeSdkSlashCommandsSection(

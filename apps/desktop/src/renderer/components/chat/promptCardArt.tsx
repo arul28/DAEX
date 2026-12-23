@@ -5,7 +5,6 @@
  * never redrawn; with none, the object stays plain.
  */
 import { useId, type CSSProperties, type ReactNode } from "react";
-import { Check } from "@phosphor-icons/react";
 import { COMPOSIO_CURATED_APPS } from "../../../shared/composioConnections";
 import { MCP_CATALOGUE, type McpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import tuxArt from "../../assets/os-marks/tux.webp";
@@ -379,23 +378,6 @@ export function HandOffArt({ kind, held, face }: { kind: "browser" | "screen" | 
       <span className="ade-pc-turn" data-who="you" data-held={held || undefined}>
         <Pointer fill="#ffb93e" />
         <span className="ade-pc-turn-tag">You</span>
-      </span>
-    </Thing>
-  );
-}
-
-/** Whoever asks, looking out of the window. */
-export function FaceArt({ children }: { children: ReactNode }) {
-  return <Thing width={104} height={104}><span className="ade-pc-lift">{children}</span></Thing>;
-}
-
-/** An agent asking, by its app icon. Its question mark turns into a check once there is an answer to send. */
-export function AgentArt({ family, answered }: { family: string; answered: boolean }) {
-  return (
-    <Thing width={92} height={84}>
-      <span className="ade-pc-agent"><ProviderLogo family={family} size={62} /></span>
-      <span key={String(answered)} className="ade-pc-says" data-answered={answered || undefined}>
-        {answered ? <Check size={16} weight="bold" /> : "?"}
       </span>
     </Thing>
   );

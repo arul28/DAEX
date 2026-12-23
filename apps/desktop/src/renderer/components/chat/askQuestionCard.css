@@ -1,202 +1,227 @@
 /* The question card's own parts (`AskQuestionComposer.tsx`), inside `PromptCard`. */
 .ade-pq {
-  --pq-tile: color-mix(in srgb, var(--color-fg) 9%, var(--color-card));
-  --pq-tile-hover: color-mix(in srgb, var(--color-fg) 14%, var(--color-card));
-  --pq-tile-on: color-mix(in srgb, var(--pc-accent) 22%, var(--color-card));
-  --pq-line: color-mix(in srgb, var(--color-fg) 13%, var(--color-card));
-  --pq-key: color-mix(in srgb, var(--pc-accent) 20%, var(--color-card));
-  --pq-key-line: color-mix(in srgb, var(--pc-accent) 48%, var(--color-card));
-  --pq-key-ink: color-mix(in srgb, var(--pc-accent) 62%, var(--color-fg));
-  --pq-tint-text: color-mix(in srgb, var(--pc-accent) 72%, var(--color-fg));
+  --pq-tile: color-mix(in srgb, var(--pc-accent) 13%, var(--color-card));
+  --pq-tile-hover: color-mix(in srgb, var(--pc-accent) 21%, var(--color-card));
+  --pq-line: color-mix(in srgb, var(--pc-accent) 30%, var(--color-card));
+  --pq-key-line: color-mix(in srgb, var(--pc-accent) 46%, var(--color-card));
+  --pq-tint-text: color-mix(in srgb, var(--pc-accent) 70%, var(--color-fg));
+  --pq-about: color-mix(in srgb, var(--color-fg) 76%, var(--color-card));
   --pc-field: color-mix(in srgb, var(--color-fg) 4%, var(--color-card));
 }
-/* Grey reads as switched off on a light card: the choices take a breath of the agent's color instead. */
 [data-theme="light"] .ade-pq {
-  --pq-tile: color-mix(in srgb, var(--pc-accent) 6%, var(--color-card));
-  --pq-tile-hover: color-mix(in srgb, var(--pc-accent) 12%, var(--color-card));
-  --pq-tile-on: color-mix(in srgb, var(--pc-accent) 18%, var(--color-card));
-  --pq-line: color-mix(in srgb, var(--pc-accent) 26%, var(--color-card));
+  --pq-tile: color-mix(in srgb, var(--pc-accent) 8%, var(--color-card));
+  --pq-tile-hover: color-mix(in srgb, var(--pc-accent) 15%, var(--color-card));
+  --pq-tint-text: color-mix(in srgb, var(--pc-accent) 78%, var(--color-fg));
 }
+.ade-pc.ade-pq .ade-pc-body { padding: 10px 11px 11px; }
+.ade-pq .ade-pc-body > .ade-pc-fact { margin: 0 3px 6px; }
 
-.ade-pq-viewport { display: flex; flex-direction: column; margin-top: 12px; overflow: hidden; }
-
-/* The choices side by side where they fit. A preview opens under its own row of choices, so `dense` fills the row before it. */
-.ade-pq-options { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-flow: row dense; flex: 0 1 auto; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-@container (min-width: 640px) {
-  .ade-pq-options:not([data-count="0"], [data-count="1"], [data-count="3"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@container (min-width: 900px) {
-  .ade-pq-options:is([data-count="3"], [data-count="5"], [data-count="6"], [data-count="many"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-@container (min-width: 1240px) {
-  .ade-pq-options[data-count="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-}
+/* ── The answers ── */
+.ade-pq-viewport { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.ade-pq-options { display: grid; grid-template-columns: minmax(0, 1fr); flex: 0 1 auto; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .ade-pq-option {
+  position: relative;
   display: flex;
-  flex-direction: column;
+  min-width: 0;
   border-radius: 12px;
   background: var(--pq-tile);
   box-shadow: inset 0 0 0 1px var(--pq-line);
   transition: background 120ms ease, box-shadow 120ms ease;
 }
 .ade-pq-option:hover { background: var(--pq-tile-hover); }
-.ade-pq-option[data-checked] { background: var(--pq-tile-on); box-shadow: inset 0 0 0 2px var(--pc-accent); }
+.ade-pq-option[data-checked] { background: var(--pc-accent); box-shadow: inset 0 0 0 1px var(--pc-accent); color: var(--pc-accent-ink); }
 .ade-pq-option-main {
   display: flex;
   align-items: flex-start;
   flex: 1 1 auto;
-  gap: 11px;
-  width: 100%;
-  min-height: 46px;
-  padding: 12px 13px 12px 12px;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 11px 12px 13px;
   border: 0;
-  border-radius: 12px;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
 }
+/* The whole tile picks it, its picture too. */
+.ade-pq-option-main::after { content: ""; position: absolute; inset: 0; border-radius: inherit; border-radius: 12px; }
 .ade-pq-option-main:disabled { cursor: default; opacity: 0.55; }
-.ade-pq-option-main:active:not(:disabled) .ade-pq-key { transform: translateY(1.5px); box-shadow: inset 0 0 0 1px var(--pq-key-line); }
-.ade-pq-option-main:focus-visible,
-.ade-pq-tabs > button:focus-visible,
-.ade-pq-preview-toggle:focus-visible,
+.ade-pq-option-main:focus-visible { outline: none; }
+.ade-pq-option-main:focus-visible::after { outline: 2px solid var(--pc-accent); outline-offset: 2px; }
+.ade-pq-options:has(:focus-visible) { overflow: visible; }
+.ade-pq-tabs > button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
 .ade-pq-more:focus-visible,
 .ade-pq-folded:focus-visible { outline: 2px solid var(--pc-accent); outline-offset: -2px; }
 
-/* The key that picks it. */
-.ade-pq-key {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  margin-top: -1px;
-  border-radius: 6px;
-  background: var(--pq-key);
-  box-shadow: inset 0 0 0 1px var(--pq-key-line), 0 1.5px 0 var(--pq-key-line);
-  color: var(--pq-key-ink);
-  font-size: 12px;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  transition: transform 90ms ease;
-}
-.ade-pq-option[data-checked] .ade-pq-key { background: var(--pc-accent); box-shadow: none; color: var(--pc-accent-ink); animation: ade-pq-pop 240ms cubic-bezier(0.2, 1.6, 0.4, 1); }
-@keyframes ade-pq-pop { from { transform: scale(0.6); } }
-.ade-pq-words { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.ade-pq-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
+.ade-pq-words { position: relative; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.ade-pq-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; padding-right: 25px; }
 .ade-pq-label > b { min-width: 0; font-size: 1.05em; font-weight: 600; }
+.ade-pq-code { color: var(--pq-about); font-size: 12px; font-variant-numeric: tabular-nums; }
 .ade-pq-best { color: var(--pq-tint-text); font-size: 12px; font-weight: 600; }
-.ade-pq-about { display: block; margin-top: 2px; color: var(--pc-dim); }
-.ade-pq-preview-toggle {
-  display: inline-flex;
-  align-items: center;
-  align-self: flex-start;
-  gap: 5px;
-  height: 24px;
-  margin: -5px 0 8px 38px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--pc-dim);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
+.ade-pq-about { display: block; margin-top: 2px; color: var(--pq-about); }
+.ade-pq-option[data-checked] :is(.ade-pq-code, .ade-pq-best, .ade-pq-about) { color: inherit; }
+
+/* The key that picks it, then the check that it is picked. */
+.ade-pq-key { position: absolute; top: 0; right: 0; display: grid; place-items: center; flex: none; width: 19px; height: 19px; border-radius: 6px; box-shadow: inset 0 0 0 1px var(--pq-key-line); color: var(--pq-tint-text); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ade-pq-key:empty { display: none; }
+.ade-pq-option[data-checked] .ade-pq-key { box-shadow: none; color: inherit; animation: ade-pq-pop 240ms cubic-bezier(0.2, 1.6, 0.4, 1); }
+@keyframes ade-pq-pop { from { transform: scale(0.4); } }
+@media (hover: none) { .ade-pq-option:not([data-checked]) .ade-pq-key { visibility: hidden; } }
+
+/* The real thing it names: a tool's logo on its own color, or the color itself. */
+.ade-pq-glyph { display: grid; place-items: center; flex: none; overflow: hidden; width: 30px; height: 30px; border-radius: 9px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.12); }
+.ade-pq-glyph[data-plain] { background: #fff; color: #1b1b1f; }
+.ade-pq-swatch { display: flex; place-items: stretch; width: auto; min-width: 30px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-fg) 24%, transparent); }
+.ade-pq-swatch > span { flex: 1 0 15px; }
+.ade-pq-option[data-checked] .ade-pq-swatch { box-shadow: 0 0 0 1.5px var(--pc-accent-ink); }
+
+/* Short words are replies: as wide as what they say, on one line with the field. */
+.ade-pq-options[data-layout="bubbles"] { display: flex; flex-wrap: wrap; }
+[data-layout="bubbles"] > .ade-pq-option { border-radius: 19px 19px 19px 6px; }
+[data-layout="bubbles"] .ade-pq-option-main { align-items: center; gap: 9px; min-height: 38px; padding: 5px 9px 5px 15px; }
+[data-layout="bubbles"] .ade-pq-option-main::after { border-radius: 19px 19px 19px 6px; }
+[data-layout="bubbles"] .ade-pq-glyph { width: 22px; height: 22px; margin-left: -6px; border-radius: 7px; }
+[data-layout="bubbles"] .ade-pq-swatch { width: auto; min-width: 22px; }
+[data-layout="bubbles"] .ade-pq-swatch > span { flex-basis: 11px; }
+:is([data-layout="bubbles"], [data-layout="rows"]) .ade-pq-words { display: flex; align-items: center; gap: 10px; }
+[data-layout="bubbles"] .ade-pq-key { position: static; border-radius: 10px; }
+:is([data-layout="bubbles"], [data-layout="rows"]) .ade-pq-label { padding-right: 0; }
+[data-layout="rows"] .ade-pq-option-main { align-items: center; padding-block: 9px; }
+[data-layout="rows"] .ade-pq-key { position: static; margin-left: auto; }
+
+/* Choices with a line about them, side by side where they fit, and no hole at the end of a row. */
+@container (min-width: 520px) {
+  .ade-pq-options:is([data-layout="tiles"], [data-layout="pictures"]):is([data-count="2"], [data-count="4"], [data-count="5"], [data-count="6"], [data-count="many"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ade-pq-options[data-layout="tiles"][data-count="5"] > :last-child { grid-column: 1 / -1; }
 }
-.ade-pq-preview-toggle:hover:not(:disabled) { background: var(--pc-sec-hover); color: var(--pc-ink); }
-.ade-pq-preview-toggle > svg { transition: transform 140ms ease; }
-.ade-pq-preview-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
-.ade-pq-preview { grid-column: 1 / -1; max-height: 220px; padding: 11px 13px; overflow: auto; border-radius: 12px; background: var(--pc-bg); box-shadow: inset 0 0 0 1px var(--pq-line); }
-.ade-pq-compare { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.ade-pq-compare > div { min-width: 0; padding: 11px 13px; border-radius: 12px; background: var(--pc-bg); box-shadow: inset 0 0 0 1px var(--pq-line); }
-.ade-pq-compare b { display: block; overflow: hidden; margin-bottom: 6px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.ade-pq-compare > div > div { max-height: 140px; overflow: auto; }
-.ade-pq-more {
-  display: flex;
-  align-items: center;
-  flex: none;
-  gap: 6px;
-  height: 28px;
-  padding: 0 11px;
-  border: 0;
-  background: transparent;
-  color: var(--pc-dim);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
+@container (min-width: 660px) {
+  .ade-pq-options:is([data-layout="tiles"], [data-layout="pictures"]):is([data-count="3"], [data-count="6"], [data-count="many"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ade-pq-options[data-layout="tiles"][data-count="5"] { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .ade-pq-options[data-layout="tiles"][data-count="5"] > * { grid-column: span 2; }
+  .ade-pq-options[data-layout="tiles"][data-count="5"] > :nth-child(n + 4) { grid-column: span 3; }
 }
+@container (min-width: 1000px) {
+  .ade-pq-options:is([data-layout="tiles"], [data-layout="pictures"])[data-count="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* A tile's words sit close when it is narrow, so three of them still read. */
+@container (min-width: 660px) and (max-width: 900px) {
+  .ade-pq-options[data-layout="tiles"][data-count="3"] .ade-pq-option-main { padding-left: 11px; }
+}
+
+/* Choices with a picture: the picture, then its words. One row of pictures shares one height. */
+[data-layout="pictures"] > .ade-pq-option { display: grid; grid-template-columns: minmax(112px, 38%) minmax(0, 1fr); }
+[data-layout="pictures"] > .ade-pq-option:not([data-pictured]) { grid-template-columns: minmax(0, 1fr); }
+[data-layout="pictures"] > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { align-items: center; }
+/* Lines of code or a sketch need the width: they go over their words, not beside them. */
+@container (max-width: 659px) {
+  [data-layout="pictures"] > .ade-pq-option:has(.ade-qp:not([data-kind="html"])) { grid-template-columns: minmax(0, 1fr); }
+  [data-layout="pictures"] > .ade-pq-option:has(.ade-qp:not([data-kind="html"])) > .ade-pq-picture { margin: 5px 5px 0; }
+  .ade-pq .ade-qp:not([data-kind="html"]) { --qp-cap: 118px; }
+}
+.ade-pq-picture { position: relative; display: grid; min-width: 0; margin: 5px 0 5px 5px; }
+@container (min-width: 520px) {
+  [data-layout="pictures"]:not([data-count="1"], [data-count="3"]) > .ade-pq-option { grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 2; row-gap: 0; }
+  [data-layout="pictures"]:not([data-count="1"], [data-count="3"]) > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { grid-row: span 2; }
+  [data-layout="pictures"]:not([data-count="1"], [data-count="3"]) .ade-pq-picture { margin: 5px 5px 0; }
+}
+@container (min-width: 660px) {
+  [data-layout="pictures"][data-count="3"] > .ade-pq-option { grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 2; row-gap: 0; }
+  [data-layout="pictures"][data-count="3"] > .ade-pq-option:not([data-pictured]) > .ade-pq-option-main { grid-row: span 2; }
+  [data-layout="pictures"][data-count="3"] .ade-pq-picture { margin: 5px 5px 0; }
+}
+.ade-pq-closer { position: absolute; right: 6px; bottom: 6px; z-index: 1; display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 8px; background: rgba(22, 22, 28, 0.66); color: #fff; cursor: zoom-in; opacity: 0.86; transition: opacity 120ms ease, background 120ms ease; }
+.ade-pq-closer:hover { background: rgba(22, 22, 28, 0.92); opacity: 1; }
+.ade-pq-closer:focus-visible { outline: 2px solid #fff; outline-offset: -3px; opacity: 1; }
+
+.ade-pq-more { display: flex; align-items: center; flex: none; gap: 6px; height: 28px; padding: 0 11px; border: 0; background: transparent; color: var(--pc-dim); font: inherit; font-size: 12px; cursor: pointer; }
 .ade-pq-more:hover { color: var(--pc-ink); }
 
-/* The answer in your own words, and the buttons, on one row. */
-.ade-pq-foot { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.ade-pq-field {
-  display: flex;
-  align-items: flex-start;
-  flex: 1 1 260px;
-  gap: 6px;
-  min-width: 0;
-  min-height: 38px;
-  padding: 0 6px 0 12px;
-  border-radius: 12px;
-  background: var(--pc-field);
-  box-shadow: inset 0 0 0 1px var(--pq-line);
+/* ── A choice's picture (`questionOptionPicture.tsx`), here and in the closer look ── */
+.ade-qp { --qp-cap: 180px; --qp-cap-n: 180; position: relative; display: grid; min-width: 0; overflow: hidden; container-type: inline-size; border-radius: 8px; background: var(--color-bg, var(--color-card)); color: var(--color-fg); box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-fg) 12%, transparent); user-select: none; pointer-events: none; }
+.ade-qp-page {
+  --qp-fit: tan(atan2(100cqi, var(--qp-w, 480) * 1px));
+  /* As wide as its place, and up to a fifth smaller when that shows all of a tall one. */
+  --qp-scale: clamp(var(--qp-min, 0.3), min(var(--qp-fit), max(var(--qp-fit) * 0.8, var(--qp-cap-n) / var(--qp-h, 240))), var(--qp-max, 1));
+  --qp-tall: calc(var(--qp-h, 240) * var(--qp-scale) * 1px);
+  position: relative;
+  min-height: min(var(--qp-cap), var(--qp-tall));
+  overflow: hidden;
+  background: #fff;
 }
-.ade-pq-buttons { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
+/* Words in code this small are only texture, so code is cropped instead. */
+.ade-qp-page[data-code] { --qp-min: 0.72; }
+.ade-qp-page:not([data-measured]) { min-height: 120px; }
+.ade-qp-page:not([data-measured]) > iframe { visibility: hidden; }
+.ade-qp-page > iframe { position: absolute; left: max(0px, calc(50% - var(--qp-w, 480) * var(--qp-scale) * 0.5px)); top: max(0px, calc(50% - var(--qp-tall) / 2)); display: block; border: 0; background: transparent; transform: scale(var(--qp-scale)); transform-origin: 0 0; color-scheme: light; }
+.ade-qp-drawing { align-self: center; max-height: var(--qp-cap); margin: 0; padding: 9px 10px; overflow: hidden; font-family: var(--font-mono, ui-monospace, monospace); font-size: clamp(6.5px, calc((100cqi - 20px) / (var(--qp-columns) * 0.602)), var(--qp-font, 11.5px)); line-height: 1.32; white-space: pre; tab-size: 2; justify-self: center; }
+.ade-qp[data-kind="code"] > * { height: 100%; max-height: var(--qp-cap); margin: 0; overflow: hidden; border: 0; border-radius: 0; }
+.ade-qp[data-kind="code"] button { display: none; }
+.ade-qp[data-kind="code"]:not([data-large]) :is(pre, code, span) { font-size: 10px !important; line-height: 1.5 !important; }
+.ade-qp[data-kind="code"]:not([data-large]) :is(div, pre, code) { white-space: pre !important; }
+.ade-qp[data-kind="code"]:not([data-large]) > * > div { padding: 9px 11px; }
+.ade-qp-markdown { max-height: var(--qp-cap); padding: 9px 11px; overflow: hidden; font-size: 12px; line-height: 1.45; }
+.ade-qp-markdown :is(p, ul, ol, pre) { margin: 0 0 6px; }
+.ade-qp-markdown img { display: block; width: 100%; max-height: var(--qp-cap); object-fit: cover; border-radius: 6px; }
+
+.ade-qp[data-large] { --qp-cap: none; --qp-cap-n: 1e6; --qp-font: 14px; border-radius: 12px; }
+.ade-qp[data-large] .ade-qp-page { --qp-max: 1.7; min-height: var(--qp-tall); }
+.ade-qp[data-large] .ade-qp-markdown { font-size: 14px; }
+.ade-qp-about { margin: 12px 2px 0; color: color-mix(in srgb, var(--color-fg) 76%, var(--color-card)); }
+.ade-qp-tabs { --qp-accent: var(--color-accent); --qp-accent-ink: var(--color-accent-fg); display: flex; flex-wrap: wrap; gap: 6px; }
+.ade-qp-tabs[data-agent] { --qp-accent: var(--agent-dark); --qp-accent-ink: var(--agent-dark-ink); }
+[data-theme="light"] .ade-qp-tabs[data-agent] { --qp-accent: var(--agent-light); --qp-accent-ink: var(--agent-light-ink); }
+.ade-qp-tabs > button { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border: 0; border-radius: 10px; background: color-mix(in srgb, var(--color-fg) 8%, transparent); color: var(--color-fg); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.ade-qp-tabs > button:hover { background: color-mix(in srgb, var(--color-fg) 14%, transparent); }
+.ade-qp-tabs > button[aria-selected="true"] { background: var(--qp-accent); color: var(--qp-accent-ink); font-weight: 600; }
+.ade-qp-tabs > button:focus-visible { outline: 2px solid var(--qp-accent); outline-offset: 2px; }
+
+/* ── The answer in your own words, and the buttons, on one row ── */
+.ade-pq-foot { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.ade-pq-viewport + .ade-pq-foot,
+[data-testid="ask-question-error"] + .ade-pq-foot { margin-top: 9px; }
+.ade-pq-foot > .ade-pq-viewport { flex: 0 1 auto; max-width: 100%; }
+/* The field and the buttons keep one line; beside short replies, or under them. */
+.ade-pq-reply { display: flex; align-items: flex-end; flex: 1 1 390px; gap: 8px; min-width: 0; }
+.ade-pq-reply[data-paged] { flex-basis: 480px; }
+.ade-pq-foot:not(:has(> .ade-pq-viewport)) > .ade-pq-reply { flex-basis: 100%; }
+.ade-pq-field { display: flex; align-items: flex-start; flex: 1 1 0; gap: 6px; min-width: 0; min-height: 38px; padding: 0 6px 0 12px; border-radius: 12px; background: var(--pc-field); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 15%, var(--color-card)); }
+/* Nothing to pick: the field is the answer, so it gets the card. */
+.ade-pq-foot[data-open] .ade-pq-reply { flex-wrap: wrap; }
+.ade-pq-foot[data-open] .ade-pq-field { flex-basis: 100%; min-height: 62px; padding-top: 3px; }
+.ade-pq-buttons { display: flex; align-items: center; flex: none; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .ade-pq-buttons > .ade-pc-btn { height: 38px; border-radius: 12px; }
 .ade-pq-buttons kbd { font: inherit; font-size: 12px; font-weight: 500; opacity: 0.66; }
 /* Nothing to send yet: the button waits in grey, and takes its color with the first answer. */
-.ade-pc.ade-pq .ade-pc-btn[data-kind="primary"]:disabled { background: var(--pq-tile); color: var(--pc-dim); opacity: 1; }
+.ade-pc.ade-pq .ade-pc-btn[data-kind="primary"]:disabled { background: color-mix(in srgb, var(--color-fg) 9%, var(--color-card)); color: var(--pc-dim); opacity: 1; }
 @media (hover: none) { .ade-pq-buttons kbd { display: none; } }
+@container (max-width: 560px) {
+  .ade-pq-buttons { gap: 6px; }
+  .ade-pq-buttons kbd,
+  .ade-pq-back > span { display: none; }
+  .ade-pq-back { width: 38px; padding: 0; }
+  .ade-pq-reply:has(.ade-pq-buttons > :nth-child(4)) { flex-wrap: wrap; }
+  .ade-pq-reply:has(.ade-pq-buttons > :nth-child(4)) > .ade-pq-field { flex-basis: 100%; }
+}
 .ade-pq-field:focus-within { box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
 .ade-pq-field > .ade-pc-icon { margin-top: 6px; }
 .ade-pq-editor { flex: 1 1 auto; min-width: 0; padding: 2px 0; }
 .ade-pq-field > :is(textarea, input),
-.ade-pq-field > :is(textarea, input):is(:focus, :focus-visible) {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 8px 0;
-  border: 0 !important;
-  background: transparent;
-  box-shadow: none !important;
-  color: var(--pc-ink);
-  font: inherit;
-  line-height: 20px;
-  outline: none;
-  resize: none;
-}
-.ade-pq-field > :is(textarea, input)::placeholder { color: color-mix(in srgb, var(--color-fg) 56%, var(--color-card)); }
+.ade-pq-field > :is(textarea, input):is(:focus, :focus-visible) { flex: 1 1 auto; min-width: 0; padding: 8px 0; border: 0 !important; background: transparent; box-shadow: none !important; color: var(--pc-ink); font: inherit; line-height: 20px; outline: none; resize: none; }
+.ade-pq-field > :is(textarea, input)::placeholder { color: color-mix(in srgb, var(--color-fg) 58%, var(--color-card)); }
 
 .ade-pq-impact { white-space: pre-line; }
 /* One tab a question, with a check when it has its answer. More than fit scroll sideways. */
-.ade-pq-tabs { display: inline-flex; flex: 0 1 auto; gap: 3px; min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.ade-pq-tabs { display: inline-flex; flex: 0 1 auto; gap: 2px; min-width: 0; max-width: 100%; padding: 2px; overflow-x: auto; border-radius: 10px; background: rgba(10, 8, 30, 0.24); scrollbar-width: none; }
 .ade-pq-tabs::-webkit-scrollbar { display: none; }
 /* Its buttons keep their size, so the tabs never run under Stop. What it asks through gives way before a tab does. */
 .ade-pq .ade-pc-tools { flex: none; }
 .ade-pc.ade-pq .ade-pc-lead > .ade-pc-chip { flex-shrink: 1000; }
-.ade-pq-tabs > button {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 1 auto;
-  gap: 5px;
-  min-width: 26px;
-  height: 26px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--pc-dim);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.ade-pq-tabs > button:hover { background: var(--pc-sec); color: var(--pc-ink); }
-.ade-pq-tabs > button[aria-selected="true"] { flex-shrink: 0; background: var(--pq-tile-on); color: var(--pc-ink); font-weight: 600; }
-.ade-pq-tabs > button > svg { flex: none; color: var(--color-success); }
-.ade-pq-tab-name { min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pq-tabs > button { display: inline-flex; align-items: center; flex: 0 1 auto; gap: 5px; min-width: 24px; height: 23px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; color: var(--pc-dim); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
+.ade-pq-tabs > button:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.ade-pq-tabs > button[aria-selected="true"] { flex-shrink: 0; background: #fff; color: #1b1b1f; font-weight: 600; }
+.ade-pq-tabs > button > svg { flex: none; }
+.ade-pq-tab-name { min-width: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-pq-tab-number { display: none; }
 @container (max-width: 640px) {
   .ade-pq-tabs > button:not([aria-selected="true"]) { justify-content: center; padding: 0; }
@@ -206,8 +231,11 @@
 }
 /* In a narrow pane the questions take a row of their own, by name. */
 @container (max-width: 480px) {
+  .ade-pc-banner { align-items: start; gap: 10px; padding: 8px 8px 11px 10px; }
+  .ade-pc-banner .ade-pc-agent { width: 32px; height: 32px; border-radius: 10px; }
+  .ade-pc-banner .ade-pc-agent > svg { transform: scale(0.8); }
   .ade-pq .ade-pc-who { flex-wrap: wrap; }
-  .ade-pq .ade-pc-lead { order: 1; flex: 1 0 100%; }
+  .ade-pq .ade-pc-lead:has(.ade-pq-tabs) { order: 1; flex: 1 0 100%; }
   .ade-pq-tabs > button:not([aria-selected="true"]) { padding: 0 8px; }
   .ade-pq-tabs > button:not([aria-selected="true"]) > .ade-pq-tab-name { display: inline; }
   .ade-pq-tab-number { display: none; }
@@ -218,22 +246,10 @@
 .ade-pq-tabs[data-many] .ade-pq-tab-number { display: inline; }
 @container (min-width: 481px) and (max-width: 860px) { .ade-pc-who:has(.ade-pq-tabs[data-many]) .ade-pc-asker-name { display: none; } }
 
+/* ── Minimized ── */
 .ade-pq-fold { display: flex; align-items: center; }
 .ade-pq-fold > :not(.ade-pq-folded) { margin-right: 10px; }
-.ade-pq-folded {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-height: 46px;
-  padding: 6px 12px;
-  border: 0;
-  background: transparent;
-  color: var(--pc-dim);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
+.ade-pq-folded { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 46px; padding: 6px 12px; border: 0; background: transparent; color: var(--pc-dim); font: inherit; text-align: left; cursor: pointer; }
 .ade-pq-folded-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-pq-folded-text > b { margin-right: 4px; color: var(--pc-ink); font-weight: 500; }
 
