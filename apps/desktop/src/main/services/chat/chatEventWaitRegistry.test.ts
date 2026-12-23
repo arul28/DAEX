@@ -56,7 +56,8 @@ describe("one-shot chat event delivery", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(registry.list()[0].status).toBe("ready");
     registry.signal(merge(3608));
-    await vi.advanceTimersByTimeAsync(120_000);
+    registry.onTurnFinished(input.sessionId);
+    await vi.advanceTimersByTimeAsync(0);
     expect(deliver).toHaveBeenCalledTimes(2);
     expect(registry.list()).toEqual([]);
     expect(registry.list({ includeHistory: true })[0].status).toBe("delivered");
@@ -77,6 +78,35 @@ describe("one-shot chat event delivery", () => {
     await vi.advanceTimersByTimeAsync(240_000);
     expect(deliver).toHaveBeenNthCalledWith(3, expect.objectContaining({ sessionId: input.sessionId }), true);
     expect(registry.list()).toEqual([]);
+  });
+
+  it("keeps a Linear match during setup and checks the event deadline across a restart", async () => {
+    const event = "linear.comment_created";
+    const at = new Date().toISOString();
+    registry.bindLinear({
+      prepare: async () => {},
+      activate: () => {},
+      resolveIssue: async () => {
+        registry.signal({ event, at, issue: "different" });
+        registry.signal({ event, at, issue: "resolved" });
+        return "resolved";
+      },
+    });
+    const armed = await registry.arm({ sessionId: "chat", event, issue: "ENG-123" }, {});
+    expect(armed.status).toBe("ready");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const wait = await registry.arm({ sessionId: "chat", event, timeoutSeconds: 10 }, {});
+    registry.dispose();
+    await vi.advanceTimersByTimeAsync(60_000);
+    start();
+    const brief = await registry.arm({ sessionId: "another", event, timeoutSeconds: 1 }, {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(registry.list({ sessionId: brief.sessionId })).toEqual([]);
+    expect(registry.signal({ event, at: wait.expiresAt })).toBe(false);
+    expect(registry.signal({ event, at })).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deliver).toHaveBeenCalledTimes(2);
   });
 
   it("counts a merge racing the initial state read only once", async () => {

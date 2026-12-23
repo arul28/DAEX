@@ -34296,6 +34296,7 @@ export function createAgentChatService(args: {
 
     if (normalizedEvent.type === "done") {
       autoResume.noteTurnFinished(managed.session.id);
+      getAutomationService?.()?.eventWaits?.onTurnFinished(managed.session.id);
       if (normalizedEvent.turnId && scheduledWorkScheduler) {
         runScheduledWorkMutation(
           "record_turn_finished",
@@ -84261,7 +84262,8 @@ export function createAgentChatService(args: {
       if (options?.releasingHeldSteer || (args.metadata?.agentRelay && args.metadata.plainPrompt)) throw new Error(reason);
       // A card's hidden answer: its caller keeps the card open with the answer.
       if (args.metadata?.pendingInputAnswer) throw new Error(reason);
-      if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report") {
+      if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report"
+        || args.metadata?.hostContinuation?.reason === "event_wait") {
         if (retryable) throw new ScheduledWakeRetryableRefusalError(reason);
         throw new Error(reason);
       }
@@ -92252,6 +92254,18 @@ export function createAgentChatService(args: {
     },
   };
 
+  const hostDefersWake = () => Boolean(turnStartRefusal?.())
+    || diskPressureMonitor?.canPerform("chat_turn").allowed === false;
+
+  const deferEventWait = (sessionId: string) => {
+    const managed = managedSessions.get(sessionId);
+    return serviceDisposed || hostDefersWake() || chatMoveSending(sessionId) || chatOwnedByAnotherBrain(sessionId)
+      || scheduledWorkScheduler?.isSessionPaused(sessionId)
+      || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true
+      || (managed && (managed.session.status === "active" || managed.turnAcceptedAt || childNoteBlocked(managed)))
+      || hasTurnStartInFlight(sessionId) || scoutWakeChain.paused(sessionId);
+  };
+
   const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled"> => {
     const { sessionId } = wait;
     const row = sessionService.get(sessionId);
@@ -92281,18 +92295,15 @@ export function createAgentChatService(args: {
         }
       }
     }
-    const managed = managedSessions.get(sessionId);
-    if (serviceDisposed || chatMoveSending(sessionId) || chatOwnedByAnotherBrain(sessionId)
-      || scheduledWorkScheduler?.isSessionPaused(sessionId)
-      || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true
-      || diskPressureMonitor?.canPerform("chat_turn").allowed === false
-      || (managed && (managed.session.status === "active" || managed.turnAcceptedAt || childNoteBlocked(managed)))
-      || hasTurnStartInFlight(sessionId) || scoutWakeChain.paused(sessionId)) return "deferred";
+    if (deferEventWait(sessionId)) return "deferred";
     if (getCrossMachineMoveLock(sessionId, "chat_wait")) throw new Error("Chat moved. Recreate this event wait on its new machine.");
     if (!cli && ensureTurnSignIn) {
-      const session = managed?.session ?? readPersistedState(sessionId);
-      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null);
-      if (serviceDisposed || scheduledWorkScheduler?.isSessionPaused(sessionId) || chatMoveSending(sessionId)) return "deferred";
+      const session = managedSessions.get(sessionId)?.session ?? readPersistedState(sessionId);
+      // As with scheduled work, a failed credential refresh can leave a usable
+      // local login. The normal send path still enforces sign-in and limits.
+      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null)
+        .catch((error: unknown) => logger.warn("agent_chat.wait_sign_in_check_failed", { sessionId, error: getErrorMessage(error) }));
+      if (deferEventWait(sessionId)) return "deferred";
       if (sessionService.get(sessionId)?.archivedAt) return "cancelled";
     }
     const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
@@ -92303,6 +92314,7 @@ export function createAgentChatService(args: {
         metadata: { hostContinuation: { reason: "event_wait", eventWaitId: wait.id } },
       });
     } catch (error) {
+      if (error instanceof ScheduledWakeRetryableRefusalError) return "deferred";
       if (error instanceof ChatWakeDeferredError || error instanceof ChatRuntimeOwnedElsewhereError
         || error instanceof ScoutWakeChainPausedError || isHeldForChatMove(error)) return "deferred";
       throw error;
@@ -107892,9 +107904,7 @@ export function createAgentChatService(args: {
       if (!chatAutoAdoptable(schedule.sessionId, undefined, { quiet: true })) return true;
       // Low disk refuses every turn until it clears. Wait quietly here: firing
       // would post the refusal into the chat on every retry.
-      if (diskPressureMonitor?.canPerform("chat_turn").allowed === false) return true;
-      // A computer that the server deletes now refuses every turn: wait quietly, the same way.
-      if (turnStartRefusal?.()) return true;
+      if (hostDefersWake()) return true;
       const liveManaged = managedSessions.get(schedule.sessionId);
       // A mirrored Droid loop is still Droid's own while this chat's Droid
       // process lives: its daemon sends the prompt itself. DAEX sends it only

@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RelayEnv } from "../src/cloud/accountVault";
-import { CLOUD_EVENT_WAKE_HEADER } from "../src/cloud/contract";
+import { CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_HEADER } from "../src/cloud/contract";
 import { normalizeRoutineEventFilters, ROUTINE_EVENT_FILTERS_PER_TOPIC } from "../../desktop/src/shared/routineEventFilter";
-import { handleInternalEventWake, routeEventWakeSubscription, type EventWakeEnv } from "../src/cloud/eventWakes";
+import { handleInternalEventWake, routeEventWakeSubscription, type EventWakeEnv, type EventWakeOutcome } from "../src/cloud/eventWakes";
 import type { GithubAppEnv } from "../src/githubApp/grants";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -10,6 +10,8 @@ const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
 const OWNER = "user_owner";
 const INSTANCE = "abcde12345";
 const SECRET = "test-event-wake-secret";
+
+afterEach(() => { vi.useRealTimers(); });
 
 function setupGithubRepoWake(filters: unknown, waits?: unknown) {
   const db = sqliteD1();
@@ -32,7 +34,10 @@ function setupGithubRepoWake(filters: unknown, waits?: unknown) {
       ...(waits === undefined ? {} : { waitFilters: { [topic]: waits } }),
     }),
   }), env, OWNER, INSTANCE, NOW);
+  /** Every try, and what the next ones answer: `woken` once this runs out. */
   const wokenIds: string[] = [];
+  const outcomes: EventWakeOutcome[] = [];
+  const held: Promise<unknown>[] = [];
   const deliver = async (facts: unknown, now = NOW) => {
     const response = await handleInternalEventWake(new Request("https://directory.test/cloud/internal/event-wake", {
       method: "POST",
@@ -40,12 +45,84 @@ function setupGithubRepoWake(filters: unknown, waits?: unknown) {
       body: JSON.stringify({ topic, facts }),
     }), env, async (computer) => {
       wokenIds.push(computer.instance_id);
-      return "woken";
-    }, now);
+      return outcomes.shift() ?? "woken";
+    }, now, (promise) => { held.push(promise); });
     return await response.json();
   };
-  return { db, put, deliver, wokenIds };
+  return { db, put, deliver, wokenIds, outcomes, held };
 }
+
+describe("a wake that fails", () => {
+  const WAIT = [{ type: "github.pr_merged", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" }];
+  const MERGED = { type: "github.pr_merged", number: 42, targetBranch: "main" };
+
+  it("is tried again for a chat's wait, one start at a time and a fixed number of times", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake(undefined, WAIT);
+    await put();
+    outcomes.push("failed", "failed", "failed");
+    expect(await deliver(MERGED)).toEqual({ subscribed: true, woken: 0 });
+    // The same event again while a retry is due starts nothing beside it.
+    await deliver(MERGED, NOW + 1_000);
+    expect(wokenIds).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await Promise.all(held);
+    expect(wokenIds).toHaveLength(3);
+    // Given up: the next matching event doesn't wait out the cooldown, and a success ends it.
+    outcomes.push("failed");
+    await deliver(MERGED, NOW + 10_000);
+    expect(wokenIds).toHaveLength(3);
+    await deliver(MERGED, NOW + 60_000);
+    expect(wokenIds).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await Promise.all(held);
+    expect(wokenIds).toHaveLength(5);
+    await deliver(MERGED, NOW + 90_000);
+    expect(wokenIds).toHaveLength(5);
+  });
+
+  it.each<[string, string, number]>([
+    ["came up", "update cloud_computers set status = 'running'", 2],
+    ["came up and slept again", `update cloud_computers set status_changed_at = ${NOW + 1_000}`, 2],
+    ["no longer waits for it", "delete from cloud_event_wakes", 1],
+  ])("is not tried again for a computer that %s, and only a waited event wakes its next sleep", async (_label, change, triesInAll) => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { db, put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake(undefined, WAIT);
+    await put();
+    outcomes.push("failed");
+    await deliver(MERGED);
+    db.exec(change);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await Promise.all(held);
+    expect(wokenIds).toHaveLength(1);
+    db.exec("update cloud_computers set status = 'sleeping', status_changed_at = ? where instance_id = ?", NOW + 60_000, INSTANCE);
+    await deliver(MERGED, NOW + 61_000);
+    expect(wokenIds).toHaveLength(triesInAll);
+  });
+
+  it("keeps a saved rule's five minute cooldown and is never tried again for one", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { put, deliver, wokenIds, outcomes, held } = setupGithubRepoWake([{ type: "github.pr_merged", targetBranch: "main" }]);
+    await put();
+    outcomes.push("failed");
+    await deliver(MERGED);
+    expect(held).toEqual([]);
+    await deliver(MERGED, NOW + 4 * 60_000);
+    expect(wokenIds).toHaveLength(1);
+    await deliver(MERGED, NOW + 5 * 60_000);
+    expect(wokenIds).toHaveLength(2);
+  });
+});
+
+it("events of a type no filter names leave the account's daily checks to the one a chat waits for", async () => {
+  const { db, put, deliver } = setupGithubRepoWake(undefined, [{ type: "github.pr_merged", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" }]);
+  await put();
+  db.exec("insert into cloud_request_windows (user_id, bucket, window_start, count) values (?, 'event_filter_checks', ?, ?)",
+    OWNER, Math.floor(NOW / 86_400_000) * 86_400_000, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY - 1);
+  await deliver({ type: "github-webhook", eventName: "check_run" });
+  await deliver([{ type: "github-webhook", eventName: "issues" }, { type: "github.issue_opened", number: 42 }]);
+  expect(await deliver({ type: "github.pr_merged", number: 42 })).toEqual({ subscribed: true, woken: 1 });
+});
 
 describe("account-directory event wakes number/targetBranch filtering", () => {
   it("respects cooldown within one sleep, then wakes for a second PR after a new sleep", async () => {

@@ -6168,7 +6168,7 @@ describe("ADE Cloud account data and event wakes", () => {
     ["facts of the wrong shape", wantsLabel, { type: "webhook", webhook: { hookId: HOOK, body: { action: "refunded" }, headers: "x" } }, 1],
     ["a filter list with one entry the server can't read", [...wantsLabel, { type: "time.cron" }], { type: "github.issue_opened" }, 1],
     ["no filters", undefined, { type: "github.issue_opened" }, 1],
-    ["an account past its day's filter checks (fails closed when filtered)", "past-bound", { type: "github.issue_opened" }, 0],
+    ["an account past its day's filter checks (fails closed when filtered)", "past-bound", { type: "github.issue_labeled", labels: ["bug"] }, 0],
   ])("an event wake with %s", async (_label, filters, facts, woken) => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { status: "sleeping", awake_since: null });

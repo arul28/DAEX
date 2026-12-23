@@ -2178,15 +2178,18 @@ started). A brain that started before the computer woke kept its memory
 (**resumed**); one that started after booted **cold** (5 s clock slack). It
 exits 0 and is allowed on read-only DAEX MCP connections. `daex doctor
 --machine <name>` is the same read for any machine, cloud or paired (no
-provider part for a paired one), and exits 1 when the brain doesn't answer.
+provider part for a paired one), and exits 1 when the computer is not ready for work.
 `machine.bootIdentity` carries no path or project, so the agent allowlists
 (`agentRemoteRpc.ts`, `agentMachineBridge.ts`) pass it.
 
 `daex cloud wake <machine> --wait [--timeout 5m]` asks for the wake (which may
-wait for the person's card), then reads every 3 s until the brain answers;
-the timeout (default 5 min, at most 30) starts after the wake. It prints short
+wait for the person's card), then checks every 3 s until the computer is running and the
+brain accepts work. The identity read includes the same sleep or deletion
+refusal that protects new work. It cannot lift that freeze. Older brains
+without this field can only report that they answer. The
+timeout (default 5 min, at most 30) starts after the wake. It prints short
 phase lines on stderr, reports the brain before and after, maps a refused wake
-into the report, and exits 1 when the brain doesn't answer in time. Without
+into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
 
 ### A new lane

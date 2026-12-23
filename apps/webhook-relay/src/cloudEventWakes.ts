@@ -27,13 +27,19 @@ import { buildLinearAutomationDispatches, linearWaitFacts } from "../../desktop/
  * in far more often than the others, so the quiet-topic memory below is what
  * keeps a repository nobody listens to from costing a call per delivery.
  *
- * Runs after the response (`runAfterResponse`); a failure only logs.
+ * Runs after the response (`runAfterResponse`). A failed call only logs,
+ * except for an event a chat can wait for: that delivery may be the only one,
+ * so a directory that failed to answer is asked twice more within seconds.
  */
 
 /** The account directory's header and route (`CLOUD_EVENT_WAKE_HEADER`, `CLOUD_EDGE_PATHS.internalEventWake`). */
 const EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
 const EVENT_WAKE_URL = "https://account-directory.internal/cloud/internal/event-wake";
 const EVENT_WAKE_TIMEOUT_MS = 10_000;
+/** Pauses before each new try of a failed call. */
+const EVENT_WAKE_RETRY_DELAYS_MS = [2_000, 6_000] as const;
+/** The longest one call and its retries run: `waitUntil` keeps this Worker about 30 s past its response. */
+const EVENT_WAKE_WINDOW_MS = 25_000;
 /**
  * Coalesce lookups for busy raw topics (push, checks, workflows). A typed
  * event could be the only delivery for a wait registered since the last
@@ -90,20 +96,25 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
       if (!binding) continue;
       const key = `${name}\n${topic}`;
       if (isQuiet(`unavailable:${key}`, now) || (!canMatchWait && isQuiet(key, now))) continue;
-      calls.push((async () => {
+      /** Asks once. True when it failed in a way a later try can pass. */
+      const ask = async (timeoutMs: number): Promise<boolean> => {
+        const signal = AbortSignal.timeout(timeoutMs);
         try {
           const response = await binding.fetch(EVENT_WAKE_URL, {
             method: "POST",
             headers: { "content-type": "application/json", [EVENT_WAKE_HEADER]: secret },
             body: JSON.stringify(facts ? { topic, facts } : { topic }),
-            signal: AbortSignal.timeout(EVENT_WAKE_TIMEOUT_MS),
+            signal,
           });
           if (!response.ok) {
             await response.body?.cancel().catch(() => {});
+            // A 503 with `retry-after` is the directory's database failing for a moment (`transientUnavailableResponse`).
+            const passing = response.status === 503 ? response.headers.has("retry-after") : response.status >= 500;
             // A directory without the route or the secret: quiet too, so it is not asked every delivery.
-            if (response.status === 404 || response.status === 503) markQuiet(`unavailable:${key}`, now);
+            // One that fails for a moment is quiet only for events no chat waits for.
+            if (response.status === 404 || response.status === 503) markQuiet(passing ? key : `unavailable:${key}`, now);
             console.warn(JSON.stringify({ kind: "cloud_event_wake_refused", directory: name, status: response.status }));
-            return;
+            return passing;
           }
           const body = await response.json().catch(() => null) as { subscribed?: unknown; woken?: unknown } | null;
           if (body?.subscribed === true) quietTopics.delete(key);
@@ -111,8 +122,19 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
           if (body?.subscribed === true && typeof body.woken === "number" && body.woken > 0) {
             console.log(JSON.stringify({ kind: "cloud_event_wake_sent", directory: name, topicKind: topic.slice(0, topic.indexOf(":")), woken: body.woken }));
           }
+          return false;
         } catch (error) {
           console.warn(JSON.stringify({ kind: "cloud_event_wake_failed", directory: name, error: error instanceof Error ? error.name : "unknown" }));
+          // Past the timeout the directory has the call and finishes it on its own.
+          return !signal.aborted;
+        }
+      };
+      calls.push((async () => {
+        const deadline = Date.now() + EVENT_WAKE_WINDOW_MS;
+        for (const delay of [...(canMatchWait ? EVENT_WAKE_RETRY_DELAYS_MS : []), null]) {
+          const failed = await ask(Math.max(1, Math.min(EVENT_WAKE_TIMEOUT_MS, deadline - Date.now())));
+          if (!failed || delay === null || Date.now() + delay >= deadline) return;
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
       })());
     }

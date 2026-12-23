@@ -4,6 +4,7 @@ import { useWindowInFront } from "../../hooks/useWindowInFront";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { showToast } from "../app/toast/toastStore";
+import { confirmCancelEventWait } from "./confirmCancelEventWait";
 
 type WaitSource = {
   key: string;
@@ -22,7 +23,12 @@ export function useActiveWaitSnapshot(source: WaitSource | null) {
   sourceRef.current = source && key ? { ...source, key } : null;
   const [snapshot, setSnapshot] = useState<{ key: string; rows: ChatEventWait[]; failed: boolean }>();
   const generation = useRef(0);
-  const invalidate = useCallback(() => { generation.current += 1; }, []);
+  const confirming = useRef<AbortController | null>(null);
+  const invalidate = useCallback(() => {
+    generation.current += 1;
+    // An open "Cancel this wait?" was about the list being left.
+    confirming.current?.abort();
+  }, []);
   const refresh = useCallback(async () => {
     const target = sourceRef.current;
     if (!target) return;
@@ -61,6 +67,9 @@ export function useActiveWaitSnapshot(source: WaitSource | null) {
 
   const cancel = async (wait: ChatEventWait) => {
     if (!source) return;
+    const question = new AbortController();
+    confirming.current = question;
+    if (!(await confirmCancelEventWait(wait, question.signal))) return;
     try {
       await source.cancel(wait);
       if (sourceRef.current?.key !== key) return;

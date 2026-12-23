@@ -4848,9 +4848,9 @@ export const CLOUD_EVENT_WAKE_TOPIC_KINDS = ["linear-org", "linear-account", "ho
 export type CloudEventWakeTopicKind = (typeof CLOUD_EVENT_WAKE_TOPIC_KINDS)[number];
 /**
  * Event filter checks the server runs for one account in a day
- * (`routineEventFiltersMatch` per listening computer per delivery). Past it,
- * that account's listeners wake on every event of their topics, as with no
- * filter: the bound caps the server's work, never a routine.
+ * (`routineEventFiltersMatch` per listening computer per delivery of an event
+ * type one of its filters names). Past it, that account's listeners with
+ * filters stay asleep until the next UTC day.
  */
 export const CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY = 20_000;
 /** One event wake per computer in this long, however many deliveries arrive. */

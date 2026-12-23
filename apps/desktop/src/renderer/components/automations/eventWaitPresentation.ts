@@ -9,6 +9,11 @@ import { compactRelativeTime } from "./shared";
 import { eventLabel } from "./triggerCatalog";
 import type { SurfaceTone } from "./webhookSurface";
 
+/** The chat a wait wakes, by its title when the wait was set up. */
+export function eventWaitOwner(wait: ChatEventWait): string {
+  return wait.sessionTitle?.trim() || "Untitled chat";
+}
+
 /** Which conditions an event takes. The wait registry refuses the others. */
 export function eventWaitConditions(event: string): {
   /** The PRs or issues to wait for. A PR or issue that isn't open yet has no number to name. */

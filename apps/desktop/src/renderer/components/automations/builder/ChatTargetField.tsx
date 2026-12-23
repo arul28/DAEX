@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ChatCircleText, ChatsCircle } from "@phosphor-icons/react";
 import type { AgentChatSessionSummary, OpenProjectBinding } from "../../../../shared/types";
 import { cn } from "../../ui/cn";
@@ -7,15 +7,18 @@ import { choiceCls, eyebrowCls, toneTextCls } from "../webhookSurface";
 
 /**
  * The latest chats on the machine `runtimePin` names, newest first, for a chat
- * picker. Null until they arrive. Read once per machine, and only while `enabled`.
+ * picker. Null until they arrive. Read once per machine, and only while `enabled`;
+ * `retry` reads them again after a failure.
  */
 export function useRecentChats(
   runtimePin: OpenProjectBinding | null,
   enabled = true,
   includeIdentity = false,
-): { chats: AgentChatSessionSummary[] | null; failed: boolean } {
+): { chats: AgentChatSessionSummary[] | null; failed: boolean; retry: () => void } {
   const [chats, setChats] = useState<AgentChatSessionSummary[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((current) => current + 1), []);
   useEffect(() => {
     if (!enabled) return;
     setFailed(false);
@@ -45,8 +48,8 @@ export function useRecentChats(
     };
     // Keyed on the pin's key, not the object.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, includeIdentity, runtimePin?.key]);
-  return { chats, failed };
+  }, [attempt, enabled, includeIdentity, runtimePin?.key]);
+  return { chats, failed, retry };
 }
 
 /**

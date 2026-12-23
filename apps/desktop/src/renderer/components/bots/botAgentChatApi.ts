@@ -15,6 +15,7 @@ import type {
   AgentChatSessionSummary,
   PendingInputRequest,
 } from "../../../shared/types";
+import type { ChatEventWait } from "../../../shared/chatEventWait";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -949,9 +950,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     delete: boundChatRefusal(`Deleting a ${BRAND.BOT_NOUN}'s chat (delete the ${BRAND.BOT_NOUN} in its settings)`, where()),
     listEventWaits: () => home.resting
       ? Promise.resolve([])
-      : call<import("../../../shared/chatEventWait").ChatEventWait[]>("listEventWaits", {}),
+      : call<ChatEventWait[]>("listEventWaits", {}),
     cancelEventWait: ({ id }: { id: string }) =>
-      call<import("../../../shared/chatEventWait").ChatEventWait>("cancelEventWait", { id }),
+      call<ChatEventWait>("cancelEventWait", { id }),
     listScheduledWork: (args?: AgentChatListScheduledWorkArgs) => (home.resting
       ? Promise.resolve<AgentChatScheduledWorkItem[]>([])
       : call<AgentChatScheduledWorkItem[]>("listScheduledWork", { includeTerminal: args?.includeTerminal === true })),

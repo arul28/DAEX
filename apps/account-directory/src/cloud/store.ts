@@ -495,7 +495,7 @@ const REQUESTS_PER_HOUR = {
 const REQUESTS_PER_DAY = {
   /** Bot asks queued for a cloud bot (`origin: "bot"`, `chatMessages.ts`), every bot of the account together. */
   bot_queue_asks: CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY,
-  /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery; past it, listeners wake unfiltered. */
+  /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery of a type its filters name; past it, listeners with filters stay asleep. */
   event_filter_checks: CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY,
 } as const;
 

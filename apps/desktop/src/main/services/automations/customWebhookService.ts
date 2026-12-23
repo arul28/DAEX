@@ -834,9 +834,9 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     }
 
     if (!match) {
-      // This computer's clock, not the relay's: the URL is newer than the
-      // wait, so a clock difference must not make the callback look older.
-      if (!isTest && !options.skipDedupe && deps.receiveWait?.(hookId, nowIso())) {
+      // The registry checks the relay arrival against the event deadline,
+      // even when a sleeping computer drains this callback later.
+      if (!isTest && !options.skipDedupe && deps.receiveWait?.(hookId, receivedAt)) {
         // Only the fact of arrival reaches the waiting chat. Do not retain a
         // copy of an arbitrary callback body on behalf of a transient wait.
         return { status: 202, outcome: "ran", deliveryId: null };

@@ -39,10 +39,7 @@ export function ProductionAutomationsComingSoon() {
   );
 }
 
-/**
- * The web client cannot build or run automations (they run on the user's
- * computer), but it can show what each webhook URL is doing.
- */
+/** The active waits of every chat on the tab's computer. No push reaches here, so it has a Refresh. */
 function WebActiveWaits() {
   const pin = useTabCopyPin();
   const { snapshot, refresh, cancel } = useActiveWaitSnapshot(pin ? {
@@ -65,6 +62,10 @@ function WebActiveWaits() {
   );
 }
 
+/**
+ * The web client cannot build or run automations (they run on the user's
+ * computer), but it can show what each webhook URL is doing.
+ */
 export function WebAutomationsOverview() {
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-bg text-fg">

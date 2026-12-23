@@ -823,11 +823,12 @@ export type AgentChatHostContinuationMetadata = {
     | "cto_reaction_action"
     /** Silent background wake triggered after the person reacts to a scout message. */
     | "cto_reaction_wake"
+    /** One of this chat's one-time event waits ended (`eventWaitId`). */
+    | "event_wait"
     /**
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
      */
-    | "event_wait"
     | "automation_message";
   eventWaitId?: string;
   /**
@@ -3164,8 +3165,9 @@ export type AgentChatEvent =
        * older generation must drop it.
        */
       historyGeneration?: number;
-      /** A PR watch on this chat started or stopped, so its row must re-read. Not chat activity. */
+      /** One of this chat's event waits changed, so its list must re-read. Not chat activity. */
       eventWaitsChanged?: true;
+      /** A PR watch on this chat started or stopped, so its row must re-read. Not chat activity. */
       prWatchChanged?: true;
       /**
        * The chat's model, preset or effort changed (a person, an agent, the

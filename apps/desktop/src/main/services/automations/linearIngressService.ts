@@ -517,6 +517,7 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
         const detail = isRecord(rawPayload) ? readString(rawPayload, "error") : null;
         throw new Error(detail ?? `Linear relay poll failed (HTTP ${response.status}).`);
       }
+      if (stopped) return;
       const payload = parseRelayEventsResponse(rawPayload);
       if (payload.cursorExpired) {
         // A reset page may include a new comment. Replay only into the
@@ -540,6 +541,7 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
       );
       let newestEventAt: string | null = null;
       for (const event of ordered) {
+        if (stopped) return;
         const record = mapRelayEventToRecord(event);
         // A replay (at-least-once relay, cursor reset) must not re-trigger
         // automations: dispatch only deliveries persisted for the first time.
@@ -549,6 +551,7 @@ export function createLinearIngressService(deps: LinearIngressServiceDeps) {
           newestEventAt = record.createdAt;
         }
       }
+      if (stopped) return;
       if (payload.nextCursor) {
         deps.cursorStore.set({ source: "linear-relay", cursor: payload.nextCursor });
       }

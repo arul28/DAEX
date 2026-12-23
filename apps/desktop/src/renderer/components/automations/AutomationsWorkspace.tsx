@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor } from "../../../shared/modelRegistry";
 import type {
   AiSettingsStatus,
@@ -35,9 +36,10 @@ import { TemplateGallery } from "./templates/TemplateGallery";
 import { RuleMachineField } from "./builder/RuleMachineField";
 import { machineRuleKey, ruleListKey, useAutomationMachines, type MachineRule } from "./useAutomationMachines";
 import { followsAccount, ruleElsewhereReason, ruleSyncLine } from "./ruleSync";
+import { confirmCancelEventWait } from "./confirmCancelEventWait";
 import { EventWaitDetail, EventWaitEmptyDetail } from "./EventWaitDetail";
 import { blankEventWaitDraft, EventWaitForm, type EventWaitDraft } from "./EventWaitForm";
-import { EventWaitList, eventWaitOwner } from "./EventWaitList";
+import { EventWaitList } from "./EventWaitList";
 import { isActiveEventWait } from "./eventWaitPresentation";
 import { useEventWaits, type EventWaitEntry } from "./useEventWaits";
 import { plainErrorText } from "../../lib/plainError";
@@ -1177,14 +1179,7 @@ export function AutomationsWorkspace({
   const selectedWait = eventWaits.entries.find((entry) => entry.key === selectedWaitKey) ?? visibleWaits[0] ?? null;
   const openWaitForm = () => setWaitForm((current) => ({ draft: current?.draft ?? blankEventWaitDraft(machines), open: true }));
   const cancelWait = async (entry: EventWaitEntry) => {
-    const ok = await confirmDialog({
-      title: `Cancel "${entry.wait.title}"?`,
-      message: `${eventWaitOwner(entry)} won't be woken when it happens.`,
-      confirmLabel: "Cancel wait",
-      cancelLabel: "Keep waiting",
-      destructive: true,
-    });
-    if (!ok) return;
+    if (!(await confirmCancelEventWait(entry.wait))) return;
     setCancellingWaitKey(entry.key);
     try {
       await cancelEventWait(entry);
@@ -1706,7 +1701,7 @@ function ManualRunModal({
           {deletes ? <option value="">Choose a lane</option> : null}
           {choices.map((lane) => (
             <option key={lane.id} value={lane.id}>
-              {lane.name}
+              {laneDisplayName(lane)}
             </option>
           ))}
         </select>

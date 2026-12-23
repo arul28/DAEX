@@ -12,15 +12,18 @@ import {
   clipRoutineEventFacts,
   normalizeRoutineEventFilters,
   routineEventFiltersMatch,
+  routineEventType,
   type RoutineEventFacts,
   type RoutineEventFilter,
 } from "../../../desktop/src/shared/routineEventFilter";
 import { githubAppRepoAccess, type RelayEnv } from "./accountVault";
 import type { GithubAppEnv } from "../githubApp/grants";
+import type { CloudWaitUntil } from "./analytics";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { linearOrganizationOf } from "./integrations";
 import { connectionScopesOf } from "./repositoryAddresses";
 import { isMeteredStatus } from "./plans";
+import { CloudProviderError } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure, takeRequest, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -48,7 +51,12 @@ import { logCloud, ownedComputer, reportCloudFailure, takeRequest, type CloudEnv
  * and a computer is woken only when one of its filters matches one of them
  * (`routineEventFiltersMatch`), before its cooldown slot is taken. The server
  * requires readable facts and filters and room in the account's daily
- * check budget for any filtered wake.
+ * check budget for any filtered wake. Only an event of a type one of the
+ * computer's filters names counts as a check.
+ *
+ * A chat's wait gets one event, so a wake for one that fails is tried again
+ * twice within seconds (`retryFailedWakes`), and the next matching event may
+ * try again without waiting out the cooldown. A saved rule keeps the cooldown.
  * A subscription is not use. A wake from an event is: its time bills hours
  * and it restarts the idle cleanup's clock, the same as a person's wake.
  */
@@ -72,6 +80,16 @@ const isTopic = (topic: string): boolean => TOPIC_PATTERN.test(topic) || GITHUB_
 const MAX_WAKES_PER_TOPIC = 20;
 /** Listeners one delivery reads: room for filters to pass some by, still bounded per delivery. */
 const MAX_LISTENERS_PER_DELIVERY = 100;
+/** Pauses before each new try of a chat wait's failed wake. Together with the tries they fit the ~30 s `waitUntil` keeps a Worker. */
+const FAILED_WAKE_RETRY_DELAYS_MS = [2_000, 6_000] as const;
+/** After a failed wake, the next event a chat waits for may try again this long after the failed one began. */
+const FAILED_WAKE_RECLAIM_MS = 60_000;
+/**
+ * A `waking` this old was cut off before it wrote its outcome. Past the
+ * longest a request can run: the relay hangs up at 10 s, and `waitUntil`
+ * holds it about 30 s more.
+ */
+const LOST_WAKE_RECLAIM_MS = 60_000;
 /** How long a repository the account's GitHub App reads counts without asking GitHub again; a no counts an hour. */
 const GITHUB_REPO_CHECK_TTL_MS = 24 * 60 * 60_000;
 const GITHUB_REPO_REFUSED_TTL_MS = 60 * 60_000;
@@ -395,17 +413,99 @@ function wantsDelivery(filters: RoutineEventFilter[], facts: RoutineEventFacts[]
   }
 }
 
+/** Whether a chat's one-time wait (not a saved rule) wants the delivery. */
+const waitWantsDelivery = (filters: RoutineEventFilter[] | null | undefined, facts: RoutineEventFacts[] | null): boolean => {
+  const waits = filters?.filter((filter) => filter.waitUntil);
+  return Boolean(waits?.length && facts && wantsDelivery(waits, facts));
+};
+
 type ListenerRow = ComputerRow & { wake_filter_json: string | null };
+
+/** An idle cleanup is saving this computer to delete it. */
+const isIdleClaimed = (computer: ComputerRow, now: number): boolean =>
+  computer.idle_claimed_at != null && computer.idle_claimed_at >= now - IDLE_CLAIM_HOLD_MS;
+
+/**
+ * One try at a claimed wake. A provider refusal (4xx but 429) is
+ * `refused:<code>`, as `wakeRestingComputer` answers it: trying again can't
+ * help. Any other throw is `failed`.
+ */
+async function tryWake(wake: EventWakeComputer, computer: ComputerRow, now: number): Promise<EventWakeOutcome> {
+  try {
+    return await wake(computer, now);
+  } catch (error) {
+    reportCloudFailure("cloud.event_wake_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.name : "unknown" });
+    if (error instanceof CloudProviderError && error.status >= 400 && error.status < 500 && error.status !== 429) return `refused:${error.code}`;
+    return "failed";
+  }
+}
+
+type ClaimedWake = { computer: ComputerRow; claimAt: number };
+
+/** Writes a claimed wake's outcome, unless a later delivery has taken the slot since. */
+async function settleWake(env: EventWakeEnv, { computer, claimAt }: ClaimedWake, topicKind: string, outcome: EventWakeOutcome): Promise<void> {
+  await env.DB.prepare("update cloud_event_wake_state set last_status = ? where instance_id = ? and last_woken_at = ?")
+    .bind(outcome, computer.instance_id, claimAt).run();
+  logCloud("cloud.event_wake", { userId: computer.user_id, instanceId: computer.instance_id, topicKind, outcome });
+}
+
+/**
+ * Tries a chat wait's failed wakes again, a fixed number of times. Each keeps
+ * its `waking` slot meanwhile, so no other delivery starts the same computer,
+ * and each is read fresh first: one that is up or gone, that slept again since
+ * (it read the stored event while up), or whose chat no longer waits for this
+ * event is left alone.
+ */
+async function retryFailedWakes(
+  env: EventWakeEnv,
+  wake: EventWakeComputer,
+  failed: ClaimedWake[],
+  delivery: { topic: string; topicKind: string; facts: RoutineEventFacts[] | null },
+  clock: () => number,
+): Promise<void> {
+  const { topic, topicKind, facts } = delivery;
+  const stillWaits = async (computer: ComputerRow): Promise<boolean> => {
+    const row = await env.DB.prepare("select filter_json from cloud_event_wakes where instance_id = ? and topic = ? and user_id = ?")
+      .bind(computer.instance_id, topic, computer.user_id).first<{ filter_json: string | null }>();
+    return waitWantsDelivery(storedFiltersOf(row?.filter_json), facts);
+  };
+  let left = failed;
+  for (const [index, delay] of FAILED_WAKE_RETRY_DELAYS_MS.entries()) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    const again: ClaimedWake[] = [];
+    for (const claimed of left) {
+      const { user_id: userId, instance_id: instanceId, status_changed_at: sleptAt } = claimed.computer;
+      try {
+        const computer = await ownedComputer(env, userId, instanceId);
+        const sameRest = computer && (computer.status === "sleeping" || computer.status === "stopped") && computer.status_changed_at === sleptAt;
+        const outcome = !sameRest || !await stillWaits(computer) ? "awake"
+          : isIdleClaimed(computer, clock()) ? "refused:computer_deleting"
+            : await tryWake(wake, computer, clock());
+        if (outcome === "failed" && index < FAILED_WAKE_RETRY_DELAYS_MS.length - 1) again.push(claimed);
+        else await settleWake(env, claimed, topicKind, outcome);
+      } catch (error) {
+        // The database failed, not the wake: the next try reads the computer again.
+        reportCloudFailure("cloud.event_wake_retry_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" });
+        again.push(claimed);
+      }
+    }
+    if (!again.length) return;
+    left = again;
+  }
+}
 
 /**
  * `POST /cloud/internal/event-wake {topic, facts?}` from the webhook relay.
  * No account token: the shared secret is the proof, and the topic names whose
  * computers. Unset secret: refused, never open. `subscribed` is true while any
  * computer listens, even when its filters let this delivery pass by, so the
- * relay never stops naming a topic someone listens to.
+ * relay never stops naming a topic someone listens to. A chat wait's failed
+ * wakes are tried again under `waitUntil`, after the answer; without one
+ * nothing holds a retry, so there is none.
  */
-export async function handleInternalEventWake(request: Request, env: EventWakeEnv, wake: EventWakeComputer, now: number): Promise<Response> {
+export async function handleInternalEventWake(request: Request, env: EventWakeEnv, wake: EventWakeComputer, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const startedAt = Date.now();
+  const clock = () => now + Math.max(0, Date.now() - startedAt);
   const proven = presentsEventWakeSecret(request, env);
   if (proven === null) return fail("unavailable", "Event wakes are not set up on this server.", 503);
   if (request.method !== "POST" || !proven) return fail("not_found", "DAEX Cloud has no such route.", 404);
@@ -413,6 +513,7 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
   const topic = typeof body?.topic === "string" ? body.topic : "";
   if (!isTopic(topic)) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   const facts = deliveryFactsOf(body?.facts);
+  const topicKind = topic.slice(0, topic.indexOf(":"));
 
   // Each account's newest listener first, then each one's next: an account's many rows can't crowd out another's.
   // Ranked on the keys, then joined to the rows: D1 refuses a result past 100 columns, and `cloud_computers`
@@ -429,21 +530,24 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     order by l.listener_rank, l.listened_at desc
     limit ?
   `).bind(topic, facts ? MAX_LISTENERS_PER_DELIVERY : MAX_WAKES_PER_TOPIC).all<ListenerRow>()).results ?? [];
-  const resting = rows.filter((computer) => !isMeteredStatus(computer.status)
-    && !(computer.idle_claimed_at != null && computer.idle_claimed_at >= now - IDLE_CLAIM_HOLD_MS));
+  const resting = rows.filter((computer) => !isMeteredStatus(computer.status) && !isIdleClaimed(computer, now));
   // Count checks per account in one upsert each. Past the daily bound,
-  // filtered listeners stay asleep.
+  // filtered listeners stay asleep. A listener with no filter of any of these
+  // event types can't match, so it costs no check: a busy repository's pushes
+  // and check runs must not use up the day of a chat waiting for a merge.
+  const factTypes = new Set((facts ?? []).map((entry) => routineEventType(entry.type)));
   const filtersOf = new Map<string, RoutineEventFilter[] | null>();
   const checksPerAccount = new Map<string, number>();
   for (const computer of resting) {
     const filters = facts ? storedFiltersOf(computer.wake_filter_json) : null;
     filtersOf.set(computer.instance_id, filters);
-    if (filters) checksPerAccount.set(computer.user_id, (checksPerAccount.get(computer.user_id) ?? 0) + 1);
+    if (filters?.some((filter) => factTypes.has(routineEventType(filter.type)))) checksPerAccount.set(computer.user_id, (checksPerAccount.get(computer.user_id) ?? 0) + 1);
   }
   const unfilteredAccounts = new Set<string>();
   for (const [userId, checks] of checksPerAccount) {
     if (!await takeRequest(env, userId, "event_filter_checks", now, checks)) unfilteredAccounts.add(userId);
   }
+  const failedWaits: ClaimedWake[] = [];
   let woken = 0;
   let tried = 0;
   let passedBy = 0;
@@ -462,33 +566,37 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     tried += 1;
     // One wake per computer per cooldown, even when two deliveries race: the
     // row's own `where` takes the slot.
-    // A *new* sleep after a successful wake is a fresh delivery opportunity
-    // for a pending one-shot wait. Keep cooldown for failures and replays
-    // during the same sleep, including concurrent delivery claims.
-    const newSleep = computer.status === "sleeping" && filters?.some(filter => filter.waitUntil
-      && facts?.some(fact => routineEventFiltersMatch([filter], fact))) ? computer.status_changed_at : 0;
+    // A *new* sleep after a wake (or after a retry found it up) is a fresh delivery opportunity
+    // for a pending one-shot wait, and so is a wake that failed or was cut
+    // off. Keep the cooldown for replays during the same sleep, including
+    // concurrent delivery claims, and for every saved rule (bound 0: never).
+    const waitMatched = waitWantsDelivery(filters, facts);
+    const newSleep = waitMatched && computer.status === "sleeping" ? computer.status_changed_at : 0;
     // The listener may have entered this sleep during our asynchronous reads.
     // Never record a successful claim earlier than the sleep it consumed.
-    const claimAt = Math.max(now + Math.max(0, Date.now() - startedAt), computer.status_changed_at);
+    const claimAt = Math.max(clock(), computer.status_changed_at);
     const claimed = await env.DB.prepare(`
       insert into cloud_event_wake_state (instance_id, user_id, last_woken_at, last_status) values (?, ?, ?, 'waking')
       on conflict (instance_id) do update set last_woken_at = excluded.last_woken_at, last_status = 'waking'
       where cloud_event_wake_state.last_woken_at <= ?
-         or (cloud_event_wake_state.last_status = 'woken' and cloud_event_wake_state.last_woken_at < ?)
-    `).bind(computer.instance_id, computer.user_id, claimAt, claimAt - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep).run();
+         or (cloud_event_wake_state.last_status in ('woken', 'awake') and cloud_event_wake_state.last_woken_at < ?)
+         or (cloud_event_wake_state.last_status in ('failed', 'refused:too_many_awake') and cloud_event_wake_state.last_woken_at <= ?)
+         or (cloud_event_wake_state.last_status = 'waking' and cloud_event_wake_state.last_woken_at <= ?)
+    `).bind(
+      computer.instance_id, computer.user_id, claimAt, claimAt - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep,
+      waitMatched ? claimAt - FAILED_WAKE_RECLAIM_MS : 0,
+      waitMatched ? claimAt - LOST_WAKE_RECLAIM_MS : 0,
+    ).run();
     if ((claimed.meta?.changes ?? 0) === 0) continue;
-    let outcome: EventWakeOutcome;
-    try {
-      outcome = await wake(computer, claimAt);
-    } catch (error) {
-      reportCloudFailure("cloud.event_wake_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.name : "unknown" });
-      outcome = "failed";
+    const outcome = await tryWake(wake, computer, claimAt);
+    if (outcome === "failed" && waitMatched && waitUntil) {
+      failedWaits.push({ computer, claimAt });
+      continue;
     }
-    await env.DB.prepare("update cloud_event_wake_state set last_status = ? where instance_id = ? and last_woken_at = ?")
-      .bind(outcome, computer.instance_id, claimAt).run();
-    logCloud("cloud.event_wake", { userId: computer.user_id, instanceId: computer.instance_id, topicKind: topic.slice(0, topic.indexOf(":")), outcome });
+    await settleWake(env, { computer, claimAt }, topicKind, outcome);
     if (outcome === "woken") woken += 1;
   }
-  if (passedBy) logCloud("cloud.event_wake_filtered", { topicKind: topic.slice(0, topic.indexOf(":")), passedBy, listeners: rows.length });
+  if (failedWaits.length) waitUntil?.(retryFailedWakes(env, wake, failedWaits, { topic, topicKind, facts }, clock));
+  if (passedBy) logCloud("cloud.event_wake_filtered", { topicKind, passedBy, listeners: rows.length });
   return json({ subscribed: rows.length > 0, woken } satisfies CloudEventWakeInternalResult);
 }

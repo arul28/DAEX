@@ -42,6 +42,7 @@ import {
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
+import { createEventWaitSchema } from "../../chat/eventWaitInput";
 import { CHAT_WAIT_EVENTS, type EventWaitApi } from "../../../../shared/chatEventWait";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z, type ZodType } from "zod";
@@ -274,8 +275,8 @@ export interface CtoOperatorToolDeps {
   followChats?: CtoFollowChatsDeps | null;
   listChats: (laneId?: string, options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeArchived?: boolean }) => Promise<AgentChatSessionSummary[]>;
   getChatStatus: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
-  /** Durable wait: wake this thread when other chats reach a state. */
   eventWaitService?: EventWaitApi;
+  /** Durable wait: wake this thread when other chats reach a state. */
   armChatWait?: (args: ArmChatWaitArgs) => Promise<ChatWaiter>;
   getChatTranscript: (args: {
     sessionId: string;
@@ -2402,16 +2403,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
       + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. Returns immediately. "
       + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
-    inputSchema: z.object({
+    inputSchema: createEventWaitSchema.omit({ sessionId: true }).extend({
       event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),
-      numbers: z.array(z.number().int().positive()).min(1).max(10).optional().describe("GitHub PR or issue numbers in this project."),
-      match: z.enum(["any", "all"]).optional().describe("Default all."),
-      issue: z.string().optional().describe("Linear issue ID or identifier."),
-      state: z.string().optional().describe("New Linear status."),
-      targetBranch: z.string().optional(),
-      title: z.string().optional(),
-      prompt: z.string().optional().describe("What to do on waking."),
-      timeoutSeconds: z.number().int().min(1).max(604800).optional(),
+      numbers: createEventWaitSchema.shape.numbers.describe("GitHub PR or issue numbers in this project."),
+      issue: createEventWaitSchema.shape.issue.describe("Linear issue ID or identifier."),
+      state: createEventWaitSchema.shape.state.describe("New Linear status."),
+      prompt: createEventWaitSchema.shape.prompt.describe("What to do on waking."),
     }),
     execute: async (args) => deps.eventWaitService
       ? attempt(() => deps.eventWaitService!.createEventWait({ ...args, sessionId: deps.currentSessionId }))

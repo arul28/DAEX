@@ -14,9 +14,8 @@ import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { cardCls } from "./designTokens";
 import { Section } from "./builder/RuleBuilder";
-import { eventWaitOwner } from "./EventWaitList";
 import { EventWaitFacts, EventWaitGlyph } from "./EventWaitRows";
-import { canCancelEventWait, eventWaitSentence, eventWaitStatus, eventWaitTime, isActiveEventWait } from "./eventWaitPresentation";
+import { canCancelEventWait, eventWaitOwner, eventWaitSentence, eventWaitStatus, eventWaitTime, isActiveEventWait } from "./eventWaitPresentation";
 import { sourceDef, sourceForTriggerType } from "./triggerCatalog";
 import type { EventWaitEntry } from "./useEventWaits";
 import { panelCls, toneTextCls } from "./webhookSurface";
@@ -87,7 +86,7 @@ export function EventWaitDetail({
   const time = eventWaitTime(wait, nowMs);
   const blocked = machineBlockedReason(machine);
   const source = sourceDef(sourceForTriggerType(wait.event));
-  const chat = `${eventWaitOwner(entry)}${machine.isThisMachine ? "" : ` on ${machine.machineName}`}`;
+  const chat = `${eventWaitOwner(entry.wait)}${machine.isThisMachine ? "" : ` on ${machine.machineName}`}`;
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="event-wait-detail">
       <div className="shrink-0 border-b border-fg/[0.06] bg-fg/[0.02] px-5 py-3">

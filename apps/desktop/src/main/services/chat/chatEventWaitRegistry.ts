@@ -67,6 +67,10 @@ export function createChatEventWaitRegistry(deps: {
   let retryMs = 0;
   let failures = 0;
   let repair: { repo: string; cursor: string | null; attempts: number; pending: Set<number> } | undefined;
+  // A Linear delivery can cross the async organization/issue lookup. Keep
+  // only normalized facts for setups in flight and fail visibly on overflow.
+  const armingLinear = new Map<string, { event: string; facts: WaitSignal[] }>();
+  const deferredSessions = new Set<string>();
   const reservations = new Map<string, string>();
   const pending = new Map<string, Promise<ChatEventWait & { webhookUrl?: string }>>();
   const read = (id: string) => {
@@ -115,6 +119,14 @@ export function createChatEventWaitRegistry(deps: {
     return true;
   };
 
+  // Give a restarted or resumed computer a bounded chance to drain events
+  // that arrived before expiry. Never extend the matching or Cloud wake window.
+  let catchUpSince = 0;
+  let catchUpUntil = 0;
+  const beginCatchUp = () => {
+    catchUpSince = Date.now();
+    catchUpUntil = catchUpSince + 120_000;
+  };
   let urgent = false;
   const schedule = (immediate = false) => {
     if (stopped) return;
@@ -122,19 +134,28 @@ export function createChatEventWaitRegistry(deps: {
     immediate ||= urgent;
     urgent = false;
     clearTimeout(timer);
+    // A new short wait can expire before the catch-up window ends.
     const wake = db.get<{ expiry: string | null; ready: number; recovery: number | null }>(
-      `select min(expires_at) expiry, max(status='ready') ready,
+      `select min(case when status='waiting' and expires_at<=? then ? else expires_at end) expiry,
+        max(status='ready') ready,
         min(case when status='delivering' then updated_at end) recovery
-        from chat_event_waits where project_id=? and status in ${active}`, [projectId],
+        from chat_event_waits where project_id=? and status in ${active}`,
+      [new Date(catchUpSince).toISOString(), new Date(catchUpUntil).toISOString(), projectId],
     );
     if (!wake?.expiry) return;
-    const delay = Math.min(Date.parse(wake.expiry) - Date.now(),
+    const expiry = Date.parse(wake.expiry);
+    const delay = Math.min(expiry - Date.now(),
       wake.ready ? (immediate ? 0 : retryMs) : Infinity,
       wake.recovery == null ? Infinity : wake.recovery + 120_000 - Date.now());
     const backoff = failures ? Math.min(300_000, 5000 * 2 ** failures) : 0;
-    timer = setTimeout(() => void drain().catch((error) => {
-      deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) });
-    }), Math.max(backoff, Number.isFinite(delay) ? delay : 300_000));
+    const timeout = Math.max(backoff, Number.isFinite(delay) ? delay : 300_000);
+    const expected = Date.now() + timeout;
+    timer = setTimeout(() => {
+      if (Date.now() > expected + 5_000) beginCatchUp();
+      void drain().catch((error) => {
+        deps.logger.warn("chat.event_wait_drain_failed", { error: String(error) });
+      });
+    }, timeout);
     timer.unref?.();
   };
 
@@ -146,15 +167,21 @@ export function createChatEventWaitRegistry(deps: {
       const batch = db.all<Row>(`select payload from chat_event_waits where project_id=? and status in ${active}
         and (status='ready' or expires_at<=? or (status='delivering' and updated_at<=?)) order by updated_at`,
         [projectId, new Date(now).toISOString(), now - 120_000]).map(decode);
+      deferredSessions.clear();
       const busy = new Set<string>();
       let retry = false;
       for (const wait of batch) {
         if (stopped) return;
+        if (wait.status === "waiting" && now < catchUpUntil && Date.parse(wait.expiresAt) <= catchUpSince) continue;
         if (Date.parse(deadline(wait)) <= Date.now()) {
           change(wait, { ...wait, status: "expired" });
           continue;
         }
-        if (busy.has(wait.sessionId)) { retry = true; continue; }
+        if (busy.has(wait.sessionId)) {
+          deferredSessions.add(wait.sessionId);
+          retry = true;
+          continue;
+        }
         busy.add(wait.sessionId);
         // Normal chats and tracked CLIs need a fuse too. A turn can re-arm
         // itself with a different title or slightly different PR set.
@@ -174,7 +201,10 @@ export function createChatEventWaitRegistry(deps: {
           // A fresh owner must still verify the previous delivery against the
           // transcript. Keep the claim and use the normal recovery delay.
           if (wait.status === "delivering" && result === "deferred") continue;
-          retry ||= result === "deferred";
+          if (result === "deferred") {
+            deferredSessions.add(wait.sessionId);
+            retry = true;
+          }
           change(claimed, { ...wait, status: result === "deferred" ? "ready" : result });
         } catch (error) {
           if (stopped) return;
@@ -193,9 +223,13 @@ export function createChatEventWaitRegistry(deps: {
   };
 
   function apply(wait: ChatEventWait, signal: WaitSignal, retryCoverage = true): boolean {
+    // A private URL cannot predate its wait. A numbered merge is
+    // permanent and would also satisfy the initial repository read.
+    const stateful = wait.event === "github.pr_merged" && wait.numbers?.length;
+    const occurred = Date.parse(signal.at);
     if (wait.status !== "waiting" || wait.event !== signal.event
-      || Date.parse(signal.at) < Date.parse(wait.createdAt)
-      || Date.parse(wait.expiresAt) <= Date.now()
+      || (!wait.hookId && !stateful && occurred < Date.parse(wait.createdAt))
+      || occurred >= Date.parse(wait.expiresAt)
       || (wait.repo && !same(wait.repo, signal.repo))
       || (wait.targetBranch && wait.targetBranch !== signal.targetBranch)
       || (wait.linearIssueId
@@ -222,6 +256,11 @@ export function createChatEventWaitRegistry(deps: {
     // request. Throw instead on shutdown so the relay holds it for a retry.
     if (stopped && event.event === "webhook") throw new Error("This project is closing.");
     if (stopped || !Number.isFinite(Date.parse(event.at))) return false;
+    if (event.event.startsWith("linear.")) {
+      for (const setup of armingLinear.values()) {
+        if (setup.event === event.event && setup.facts.length <= 256) setup.facts.push(event);
+      }
+    }
     let changed = false;
     try {
       for (const wait of rows("status='waiting' and event=?", [event.event])) {
@@ -285,9 +324,15 @@ export function createChatEventWaitRegistry(deps: {
       const commentKey = args.event === "linear.comment_created" && args.issue && /^[a-z][a-z0-9_]*-\d+$/i.test(args.issue) ? args.issue : null;
       const isLinear = args.event.startsWith("linear.");
       if (webhook || isLinear) reservations.set(key, args.sessionId);
-      if (isLinear) await linear?.prepare();
+      const facts: WaitSignal[] = [];
+      if (isLinear) {
+        armingLinear.set(key, { event: args.event, facts });
+        await linear?.prepare();
+      }
       const linearIssueId = commentKey ? await linear?.resolveIssue(commentKey) : undefined;
       const endpoint = webhook ? await endpoints!.createEndpoint({ label: title }) : undefined;
+      armingLinear.delete(key);
+      if (facts.length > 256) throw new Error("Too many Linear events during setup. Check recent activity and try again.");
       reservations.delete(key);
       if (stopped && !endpoint) throw new Error("This project is closing.");
       if (endpoint && (stopped || !endpoint.url || endpoint.route === "local")) {
@@ -317,9 +362,11 @@ export function createChatEventWaitRegistry(deps: {
         change(wait, { ...wait, status: "failed", error: String(error) });
         throw error;
       }
-      if (activateLinear) linear?.activate();
+      // Linear waits have one condition. The first match consumes the wait.
+      const matchedDuringSetup = facts.some(fact => apply(wait, fact));
+      if (activateLinear && !matchedDuringSetup) linear?.activate();
       deps.changed(wait.sessionId);
-      schedule();
+      schedule(matchedDuringSetup);
       if (numbers && owner.readPr && (args.event === "github.pr_merged" || args.event === "github.pr_closed")) {
         // Subscribe before the read. A merge during it is harmless; apply
         // reloads the durable row and cannot count a number twice.
@@ -357,7 +404,7 @@ export function createChatEventWaitRegistry(deps: {
     };
     const task = create();
     pending.set(key, task);
-    try { return await task; } finally { pending.delete(key); reservations.delete(key); }
+    try { return await task; } finally { pending.delete(key); reservations.delete(key); armingLinear.delete(key); }
   };
 
   const cancel = ({ sessionId, id }: { sessionId: string; id: string }) => {
@@ -372,6 +419,11 @@ export function createChatEventWaitRegistry(deps: {
 
   return {
     arm, cancel, signal, list, filters, has,
+    onTurnFinished(sessionId: string) {
+      // A busy turn can outlast the retry delay and leave a Cloud computer
+      // idle. No database read on ordinary turn completions.
+      if (deferredSessions.delete(sessionId)) schedule(true);
+    },
     bindLinear(ingress: NonNullable<typeof linear>) { linear = ingress; },
     setAdmissionCheck(check: () => void) { checkAdmission = check; },
     setCloudCoverageProblem(error: string | null) {
@@ -435,6 +487,7 @@ export function createChatEventWaitRegistry(deps: {
     },
     start(service: EndpointService | null) {
       endpoints = service;
+      beginCatchUp();
       schedule();
     },
     cancelSession(sessionId: string) {

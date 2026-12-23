@@ -7,17 +7,12 @@ import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { inputCls } from "./designTokens";
 import { EventWaitRow } from "./EventWaitRows";
-import { eventWaitSentence, isActiveEventWait } from "./eventWaitPresentation";
+import { eventWaitOwner, eventWaitSentence, isActiveEventWait } from "./eventWaitPresentation";
 import { TOOLBAR_ICON_BUTTON_CLASS } from "./list/RuleList";
 import type { EventWaitEntry } from "./useEventWaits";
 
-/** The chat a wait wakes, by its title when the wait was set up. */
-export function eventWaitOwner(entry: EventWaitEntry): string {
-  return entry.wait.sessionTitle?.trim() || "Untitled chat";
-}
-
 function matchesSearch(entry: EventWaitEntry, query: string): boolean {
-  return [entry.wait.title, eventWaitSentence(entry.wait), eventWaitOwner(entry)]
+  return [entry.wait.title, eventWaitSentence(entry.wait), eventWaitOwner(entry.wait)]
     .some((text) => text.toLowerCase().includes(query));
 }
 
@@ -106,7 +101,7 @@ export function EventWaitList({
                     wait={entry.wait}
                     nowMs={nowMs}
                     selected={selected}
-                    owner={eventWaitOwner(entry)}
+                    owner={eventWaitOwner(entry.wait)}
                     chip={chip ? <MachineChip machine={chip} subject="This wait" className="max-w-full" /> : null}
                     cancelBlockedReason={offline}
                     onPress={() => onSelect(entry.key)}

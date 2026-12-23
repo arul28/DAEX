@@ -63,7 +63,9 @@ export function RuleHistory({
     } finally {
       setLoading(false);
     }
-  }, [automationId, isActiveBinding, machineName, offlineMessage, pin]);
+    // Keyed on the pin's key, not the object.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [automationId, isActiveBinding, machineName, offlineMessage, pin?.key]);
 
   const loadDetail = useCallback(async (runId: string) => {
     const requestId = detailRequestId.current + 1;
@@ -85,7 +87,9 @@ export function RuleHistory({
     } finally {
       if (detailRequestId.current === requestId) setDetailLoading(false);
     }
-  }, [isActiveBinding, machineName, pin]);
+    // Keyed on the pin's key, not the object.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveBinding, machineName, pin?.key]);
 
   useEffect(() => {
     detailRequestId.current += 1;
@@ -106,7 +110,9 @@ export function RuleHistory({
       if (selectedRunId) void loadDetail(selectedRunId);
     }, pin);
     return () => unsubscribe();
-  }, [isActiveBinding, load, loadDetail, pin, selectedRunId]);
+    // Keyed on the pin's key, not the object.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveBinding, load, loadDetail, pin?.key, selectedRunId]);
 
   useEffect(() => {
     if (selectedRunId && !detail) void loadDetail(selectedRunId);

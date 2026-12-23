@@ -124,7 +124,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["prs stacks", new Set(["list"])],
   ["chat", new Set([
     "list", "inbox", "pending", "read", "show", "status", "launches", "launch-status", "waits", "subagents", "models",
-    "linear-issues", "actions", "wait", "events",
+    "linear-issues", "actions", "wait", "events", "events-list", "event-waits",
   ])],
   // `ade chat deleted list` reads Recently deleted; `reopen` creates a chat.
   ["chat deleted", new Set(["list", "ls"])],
@@ -682,7 +682,7 @@ function asksForHelp(args: readonly string[]): boolean {
   return args.slice(0, -1).every((word) => COMMAND_WORD.test(word));
 }
 
-/** `chat wait` flags that arm, hold or cancel a wait instead of only watching. */
+/** `chat wait` and `chat event-waits` flags that arm, hold or cancel a wait instead of only reading. */
 const CHAT_WAIT_WRITE_FLAGS = /^--(?:async|background|cancel|cancel-wait)(?:=|$)/;
 
 const ENV_FILE = /^\.env(?:\.(?!example$|sample$|template$)[\w.-]+)?$/i;
@@ -748,7 +748,7 @@ function checkReadOnly(args: string[], words: readonly string[]): RemoteCommandV
     return refuse();
   }
   if (command === "search" && args.some((word) => SEARCH_WRITE_FLAGS.has(word))) return refuse();
-  const isChatWait = command === "chat" && args[1] === "wait";
+  const isChatWait = command === "chat" && (args[1] === "wait" || args[1] === "event-waits");
   if (isChatWait && args.some((word) => CHAT_WAIT_WRITE_FLAGS.test(word))) return refuse();
   const allowed = READ_ONLY_COMMANDS.get(command);
   if (allowed === true) return { ok: true, args };

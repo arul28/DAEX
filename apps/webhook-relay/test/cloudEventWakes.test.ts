@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RelayEnv } from "../src/shared";
 import { customHookFacts, githubEventFacts, linearEventFacts, wakeCloudComputersForTopics } from "../src/cloudEventWakes";
 import {
@@ -50,6 +50,40 @@ it("a new wait can wake during a quiet burst of raw GitHub activity", async () =
   await wakeCloudComputersForTopics(env, [raw], 2000);
   await wakeCloudComputersForTopics(env, [{ topic, facts: { type: "github.pr_merged", number: 12 } }], 3000);
   expect(checks).toEqual(["github-webhook", "github.pr_merged"]);
+});
+
+afterEach(() => { vi.useRealTimers(); });
+
+it.each<[string, string, () => Response, number]>([
+  ["fails throughout", "github.pr_merged", () => new Response("{}", { status: 500 }), 3],
+  ["has a database that fails for a moment", "github.pr_merged", () => new Response("{}", { status: 503, headers: { "retry-after": "5" } }), 3],
+  ["has no wake secret", "github.pr_merged", () => new Response("{}", { status: 503 }), 1],
+  ["fails on an event no chat can wait for", "github-webhook", () => new Response("{}", { status: 500 }), 1],
+])("asks a directory again a fixed number of times when it %s", async (label, type, answer, asked) => {
+  vi.useFakeTimers();
+  let calls = 0;
+  const env = {
+    CLOUD_EVENT_WAKE_SECRET: "test",
+    ACCOUNT_DIRECTORY: { fetch: async () => { calls += 1; return answer(); } },
+  } as unknown as RelayEnv;
+  const done = wakeCloudComputersForTopics(env, [{ topic: `github-repo:acme/${label.replaceAll(" ", "-")}`, facts: { type, number: 12 } }]);
+  await vi.advanceTimersByTimeAsync(60_000);
+  await done;
+  expect(calls).toBe(asked);
+});
+
+it("stops asking once the directory answers", async () => {
+  vi.useFakeTimers();
+  const answers = [() => { throw new TypeError("network"); }, () => Response.json({ subscribed: true, woken: 1 })];
+  let calls = 0;
+  const env = {
+    CLOUD_EVENT_WAKE_SECRET: "test",
+    ACCOUNT_DIRECTORY: { fetch: async () => answers[calls++]!() },
+  } as unknown as RelayEnv;
+  const done = wakeCloudComputersForTopics(env, [{ topic: "github-repo:acme/recovers", facts: { type: "github.pr_merged", number: 12 } }]);
+  await vi.advanceTimersByTimeAsync(60_000);
+  await done;
+  expect(calls).toBe(2);
 });
 
 it("routes only the owning callback after clipping oversized webhook metadata", () => {

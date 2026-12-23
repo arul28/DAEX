@@ -3208,7 +3208,10 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isDeletedAccountsListRequest(path)) return handleDeletedAccountsList(request, env);
   // The webhook relay's event wake: its shared secret is the proof, no account token.
   if (isInternalEventWakeRequest(path)) {
-    return providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now()));
+    const answered = providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now(), waitUntil));
+    // The relay hangs up after 10 s and a computer can take longer to start: held, so a wake it began still finishes.
+    waitUntil?.(answered.catch(() => undefined));
+    return answered;
   }
   const caller = await authenticate(request, env);
   if (!caller.ok) {

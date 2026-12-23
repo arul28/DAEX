@@ -6069,7 +6069,7 @@ ${ASC_HELP}`,
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
     $ daex cloud wake <machine> --wait [--timeout 5m]
-                                                    Wake, then wait until its brain answers over sync; says
+                                                    Wake and wait until the computer accepts work. Shows
                                                     resumed memory or cold boot. Exit 1 if it doesn't in time
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
@@ -25846,7 +25846,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
     case "start": {
-      // `--wait`: wake, then read until its brain answers over sync (`cliCloudHealth.ts`).
+      // `--wait`: wake, then read until the computer accepts work (`cliCloudHealth.ts`).
       const waitRaw = readValue(args, ["--timeout"]);
       const wait = readFlag(args, ["--wait"]);
       if (waitRaw != null && !wait) throw new CliUsageError("daex cloud wake <machine> --wait --timeout 5m (--timeout goes with --wait).");
@@ -51769,7 +51769,7 @@ async function runParsedCli(
         });
         return {
           output: parsed.options.text ? `${formatMachineHealth(report)}\n` : formatOutput(report, parsed.options, undefined),
-          // A read answers 0 whatever it found; a wait or a doctor check fails when the brain doesn't answer.
+          // A read answers 0 whatever it found; a wait or doctor check requires readiness.
           exitCode: plan.source === "cloud-health" || report.ready ? 0 : 1,
         };
       } finally {

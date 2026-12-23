@@ -133,7 +133,7 @@ export function EventWaitForm({
   const machine = machines.find((candidate) => candidate.machineId === draft.machineId)
     ?? (machines.length === 1 ? machines[0]! : null);
   const machineBlocked = machine ? machineBlockedReason(machine) : null;
-  const { chats, failed: chatsFailed } = useRecentChats(machine?.pin ?? null, !machineBlocked, true);
+  const { chats, failed: chatsFailed, retry: retryChats } = useRecentChats(machine?.pin ?? null, !machineBlocked, true);
   const chat = chats?.find((candidate) => candidate.sessionId === draft.sessionId) ?? null;
   const conditions = eventWaitConditions(draft.event);
   const source = sourceForTriggerType(draft.event);
@@ -350,13 +350,23 @@ export function EventWaitForm({
                   </select>
                 </Field>
               ) : null}
+              {chatsFailed ? (
+                <Banner
+                  layout="inline"
+                  model={{
+                    id: "event-wait-chats",
+                    tone: "error",
+                    title: `${BRAND.NAME} couldn't read the chats${machine ? ` on ${machine.machineName}` : ""}.`,
+                    // A blocked computer is read again by itself once it is back.
+                    actions: machineBlocked ? undefined : [{ label: "Try again", onClick: retryChats }],
+                  }}
+                />
+              ) : null}
               <Field
                 label="Chat"
-                hint={chatsFailed
-                  ? `${BRAND.NAME} couldn't read the chats${machine ? ` on ${machine.machineName}` : ""}. Discard this wait and try again.`
-                  : chats?.length === 0 && machine && !machineBlocked
-                    ? "There are no chats here yet. Start one in Work first."
-                    : undefined}
+                hint={!chatsFailed && chats?.length === 0 && machine && !machineBlocked
+                  ? "There are no chats here yet. Start one in Work first."
+                  : undefined}
               >
                 <select
                   className={selectCls}
@@ -376,7 +386,7 @@ export function EventWaitForm({
                   value={draft.prompt}
                   maxLength={4000}
                   onChange={(event) => patch({ prompt: event.target.value })}
-                  placeholder="Both are in. Rebase this lane on main and run the tests."
+                  placeholder="What should the chat do when this happens?"
                 />
               </Field>
               <Field label="Name">
