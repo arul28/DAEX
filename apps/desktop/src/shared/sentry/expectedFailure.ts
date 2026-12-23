@@ -16,6 +16,7 @@ import {
   isUnsupportedAdeActionError,
   parseCodedErrorMessage,
   PROJECT_FOLDER_TOO_SLOW_CODE,
+  PROJECT_PRIVATE_FILES_CODE,
 } from "../codedError";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/errorCodes";
 import { PRODUCT_NAME_PATTERN } from "../brandNames";
@@ -370,6 +371,8 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   "db_busy",
   // A project whose folder is too slow to open; the brain reports the refusal once.
   PROJECT_FOLDER_TOO_SLOW_CODE,
+  // A project whose repository has files that DAEX keeps private; the message says what to do.
+  PROJECT_PRIVATE_FILES_CODE,
   // A chat refusing a send or restart while its turn runs; the caller waits or stops it.
   "turn_in_flight",
   // An ADE Cloud computer a move holds refusing a chat send; the sender queues it on the account.

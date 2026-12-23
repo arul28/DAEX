@@ -150,10 +150,14 @@ function registryProjectsAsRecent(
         continue;
       }
       if (!fs.existsSync(path.join(project.rootPath, ".git"))) continue;
-      registry.add(project.rootPath, {
-        catalogVisibility: "recent",
-        registrationSource: "desktop",
-      });
+      try {
+        registry.add(project.rootPath, {
+          catalogVisibility: "recent",
+          registrationSource: "desktop",
+        });
+      } catch {
+        // One project that is refused leaves the others in the list.
+      }
     }
     return registry.listRecent().map((project) => ({
       rootPath: project.rootPath,

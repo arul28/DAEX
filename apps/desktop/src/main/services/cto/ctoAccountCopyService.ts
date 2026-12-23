@@ -138,6 +138,8 @@ export type CtoHomeGate =
 
 export type CtoAccountCopyServiceArgs = {
   adeDir: string;
+  /** Throws when a pull may have put files of the repository's in the folder: those are not saved to the account. */
+  checkFolder?: () => Promise<void>;
   /** Where the home and the copy are written: the repository's current address (`RepositoryKeys.write`), or null with no origin to share. */
   repoScope: () => string | null;
   /**
@@ -645,6 +647,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (!scope || !args.vault || !self || disposed) return;
     const home = readHome();
     if (!homeIsHere(home)) return;
+    await args.checkFolder?.();
     const existing = readCopyRow();
     if (existing.unreadable) {
       hold("unreadable");

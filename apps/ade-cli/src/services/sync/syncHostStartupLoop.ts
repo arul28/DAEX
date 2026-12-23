@@ -4,7 +4,7 @@ import {
   SyncHostSingletonConflictError,
 } from "./syncHostSingleton";
 import { createFailureLogDeduper } from "../runtime/failureLogDeduper";
-import { isCodedError, PROJECT_FOLDER_TOO_SLOW_CODE } from "../../../../desktop/src/shared/codedError";
+import { isCodedError, PROJECT_FOLDER_TOO_SLOW_CODE, PROJECT_PRIVATE_FILES_CODE } from "../../../../desktop/src/shared/codedError";
 import {
   terminatePidGracefullyAsync,
   type PidStopOutcome,
@@ -483,6 +483,8 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
       let message = error instanceof Error ? error.message : String(error);
       if (isCodedError(error, PROJECT_FOLDER_TOO_SLOW_CODE)) {
         message = `${PROJECT_FOLDER_TOO_SLOW_CODE}: the sync host's project is refused as too slow to open`;
+      } else if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE)) {
+        message = `${PROJECT_PRIVATE_FILES_CODE}: the sync host's project is refused for private files in its repository`;
       }
       // A storage fault is permanent until the provider (or the disk, or the
       // mount) comes back, so it gets the classified sentence in the log, a

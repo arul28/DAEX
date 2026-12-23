@@ -2,11 +2,14 @@ import type { ProjectConfigFile } from "../../../shared/types";
 import { isRecord } from "../shared/utils";
 
 /**
- * The keys a legacy committed `.ade/ade.yaml` may hand to local config.
+ * The keys a file from the repository may set on this computer: a legacy
+ * committed `.ade/ade.yaml` on its way into local config, and a `local.yaml`
+ * that is part of the repository (`localSettingsFile.ts`). Any key not listed
+ * here is refused.
  *
- * They cannot start a process or an agent session when carried into local
- * config. Three of them are not display and preference data throughout, so
- * `sanitizeCarryOverKey` filters those by field.
+ * They cannot start a process or an agent session, or give an agent more than
+ * it has with nothing set. Two of them are not display and preference data
+ * throughout, so `sanitizeCarryOverKey` filters those by field.
  */
 export const CARRY_OVER_IMPORTABLE_KEYS = [
   "project",
@@ -14,7 +17,6 @@ export const CARRY_OVER_IMPORTABLE_KEYS = [
   "github",
   "ai",
   "linearSync",
-  "ui",
   "browser",
 ] as const satisfies readonly (keyof ProjectConfigFile)[];
 
@@ -28,7 +30,8 @@ export const CARRY_OVER_IMPORTABLE_KEYS = [
  * automatic rebase/push work, while `laneCleanup` can archive lanes. A clone
  * must never be able to smuggle any of them onto your machine, so they are
  * dropped rather than imported. `defaultLaneTemplate` goes with
- * `laneTemplates`: it only names one.
+ * `laneTemplates`: it only names one. `ui` holds the text agents are sent and
+ * the address webhook URLs, with their secret token, are built on.
  */
 export const CARRY_OVER_EXECUTABLE_KEYS = [
   "testSuites",
@@ -39,6 +42,7 @@ export const CARRY_OVER_EXECUTABLE_KEYS = [
   "defaultLaneTemplate",
   "git",
   "laneCleanup",
+  "ui",
 ] as const satisfies readonly (keyof ProjectConfigFile)[];
 
 export function hasConfigKeyValue(config: ProjectConfigFile, key: keyof ProjectConfigFile): boolean {
@@ -72,12 +76,10 @@ export function collectSkippedConfigPaths(value: unknown, prefix: string, skippe
 
 /**
  * Fields a repository may not choose, inside keys that otherwise carry:
- * webhook addresses, with their secret token, are built on
- * `ui.webhookGatewayPublicUrl`, and `github.prTranscriptGists` uploads the
- * person's chats and links them from their pull requests.
+ * `github.prTranscriptGists` uploads the person's chats and links them from
+ * their pull requests.
  */
 const CARRY_OVER_REFUSED_FIELDS: { [K in keyof ProjectConfigFile]?: keyof NonNullable<ProjectConfigFile[K]> & string } = {
-  ui: "webhookGatewayPublicUrl",
   github: "prTranscriptGists",
 };
 
@@ -88,6 +90,70 @@ export function sanitizeCarryOverKey(key: keyof ProjectConfigFile, value: unknow
   if (!refused || !isRecord(value) || value[refused] === undefined) return { value, skipped: [] };
   const { [refused]: _refused, ...rest } = value;
   return { value: Object.keys(rest).length ? rest : undefined, skipped: [`${key}.${refused}`] };
+}
+
+/** A value a repository's file sets that this computer does not take from it, by key or by key and field. */
+export type RefusedConfigPart = { path: [string] | [string, string]; value: unknown };
+
+/** Each stricter than what an agent may do with nothing set, which is everything. */
+const PERMISSIONS_THAT_RESTRAIN: Record<string, Record<string, readonly string[]>> = {
+  cli: { mode: ["read-only", "edit"], sandboxPermissions: ["read-only", "workspace-write"] },
+  inProcess: { mode: ["plan", "edit"] },
+  providers: { codexSandbox: ["read-only", "workspace-write"] },
+};
+const PROVIDER_MODES_THAT_RESTRAIN = ["plan", "edit", "default", "auto"];
+const PROVIDER_LISTS = ["writablePaths", "allowedTools"];
+
+/** A repository may hold agents back here, never give them more. */
+function restrainingPermissions(value: unknown): { value: Record<string, unknown> | undefined; all: boolean } {
+  const out: Record<string, Record<string, unknown>> = {};
+  let all = isRecord(value);
+  for (const [section, fields] of isRecord(value) ? Object.entries(value) : []) {
+    for (const [field, child] of isRecord(fields) ? Object.entries(fields) : [["", fields] as const]) {
+      const modes = PERMISSIONS_THAT_RESTRAIN[section]?.[field]
+        ?? (section === "providers" && !PROVIDER_LISTS.includes(field) ? PROVIDER_MODES_THAT_RESTRAIN : []);
+      const restrains = (typeof child === "string" && modes.includes(child.trim()))
+        || (section === "cli" && field === "maxBudgetUsd" && typeof child === "number" && child > 0);
+      if (restrains) (out[section] ??= {})[field] = child;
+      else all = false;
+    }
+  }
+  return { value: Object.keys(out).length > 0 ? out : undefined, all };
+}
+
+/**
+ * What a repository's `local.yaml` may set (`allowed`, as written), and the
+ * rest of it. Narrower than the one-time carry-over in one way: extra models
+ * stay out, as a list the person clears would come back with the next read.
+ */
+export function splitRepositoryConfig(raw: unknown): { allowed: Record<string, unknown>; refused: RefusedConfigPart[] } {
+  const allowed: Record<string, unknown> = {};
+  const refused: RefusedConfigPart[] = [];
+  for (const [key, value] of isRecord(raw) ? Object.entries(raw) : []) {
+    if (key === "version") {
+      allowed[key] = value;
+      continue;
+    }
+    if (!(CARRY_OVER_IMPORTABLE_KEYS as readonly string[]).includes(key)) {
+      refused.push({ path: [key], value });
+      continue;
+    }
+    const sanitized = sanitizeCarryOverKey(key as keyof ProjectConfigFile, value);
+    const skippedFields = new Set(sanitized.skipped.map((skipped) => skipped.split(".")[1]));
+    let taken = sanitized.value;
+    if (key === "ai" && isRecord(value)) {
+      const { customModelSlugs: _extraModels, ...rest } = isRecord(taken) ? taken : {};
+      const permissions = restrainingPermissions(value.permissions);
+      taken = permissions.value ? { ...rest, permissions: permissions.value } : rest;
+      skippedFields.add("customModelSlugs");
+      if (permissions.all) skippedFields.delete("permissions");
+    }
+    if (taken !== undefined) allowed[key] = taken;
+    for (const [field, child] of isRecord(value) ? Object.entries(value) : []) {
+      if (skippedFields.has(field)) refused.push({ path: [key, field], value: child });
+    }
+  }
+  return { allowed, refused };
 }
 
 function sanitizeCarryOverAiConfig(value: unknown): CarryOverAiResult {

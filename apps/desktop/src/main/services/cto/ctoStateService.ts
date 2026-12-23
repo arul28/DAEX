@@ -50,6 +50,7 @@ import { buildCtoCapabilityManifest } from "./ctoPromptContent";
 import { BRAND } from "../../../shared/brand";
 import { isKnownTimeZone } from "../../../shared/timeZones";
 import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
+import { isRepositorysFile } from "../config/dataFolderCheck";
 import type { CtoMemoryService, CtoMemorySectionId } from "./ctoMemoryService";
 import { CTO_UNDONE_SECTION_TITLE } from "./ctoLearningService";
 import type { CtoOperatorToolDeps } from "../ai/tools/ctoOperatorTools";
@@ -1173,8 +1174,11 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
 
   fs.mkdirSync(ctoDir, { recursive: true });
 
+  /** A file that is part of the repository says nothing about this person's CTO, and is left as it is. */
+  const isRepositorysIdentity = (): boolean => isRepositorysFile(args.adeDir, "cto/identity.yaml");
+
   const readIdentityFromFile = (): CtoIdentity | null => {
-    if (!fs.existsSync(identityPath)) return null;
+    if (isRepositorysIdentity() || !fs.existsSync(identityPath)) return null;
     return normalizeIdentity(safeYamlParse<unknown>(fs.readFileSync(identityPath, "utf8")));
   };
 
@@ -1194,6 +1198,7 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
   // The record never carries the sidecar keys (see `CtoPreferencesDoc`), so
   // every writer can hand over the full overlaid identity.
   const writeIdentityToFile = (identity: CtoIdentity): void => {
+    if (isRepositorysIdentity()) return;
     const payload = stripPreferenceKeys(identity);
     const text = YAML.stringify(payload, { indent: 2 });
     try {
@@ -1234,7 +1239,7 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
    */
   let lastReportedDriftText: string | null = null;
   const reportFileDrift = (record: CtoIdentity): void => {
-    if (!args.onIdentityFileDrift) return;
+    if (!args.onIdentityFileDrift || isRepositorysIdentity()) return;
     let text: string;
     try {
       text = fs.readFileSync(identityPath, "utf8");

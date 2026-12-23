@@ -231,6 +231,7 @@ import {
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
 import { sanitizeAgentFailureText } from "../../desktop/src/shared/chatErrorPresentation";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { repositorySettingsNotice } from "../../desktop/src/shared/repositorySettings";
 import { browserSignInAsk } from "../../desktop/src/shared/types/builtInBrowser";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
 import { blockingSetupDone } from "../../desktop/src/shared/laneSetupBackground";
@@ -903,6 +904,7 @@ import {
   EncryptedFileCredentialStore,
   inspectCredentialStoreHealth,
 } from "./services/credentials/credentialStore";
+import { localSettingsPath } from "../../desktop/src/main/services/config/localSettingsFile";
 import type { AccountMachinePublisherService } from "./services/account/accountMachinePublisherService";
 import { readMachineInventorySummary } from "./services/account/accountMachinePublisherService";
 import { providerLoginGeneration } from "../../desktop/src/main/services/ai/providerLoginChanged";
@@ -968,7 +970,7 @@ import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./s
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
-import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
+import { encodeCodedErrorMessage, extractCodeFromMessage, PROJECT_PRIVATE_FILES_CODE, withoutRefusalCode } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
@@ -1769,6 +1771,13 @@ class CliExecutionError extends Error {
     super(message);
     this.details = details;
   }
+}
+
+/** A project that is not opened because of what its repository brought: the reason says all there is to do. */
+function throwIfProjectRefused(error: unknown): void {
+  if (error instanceof CliExecutionError && error.details.code === PROJECT_PRIVATE_FILES_CODE) throw error;
+  if (extractCodeFromMessage(error) !== PROJECT_PRIVATE_FILES_CODE) return;
+  throw new CliExecutionError(withoutRefusalCode(error instanceof Error ? error.message : String(error)), { code: PROJECT_PRIVATE_FILES_CODE });
 }
 
 type ReadinessCheck = {
@@ -8990,6 +8999,7 @@ async function runLaneSetupCommand(
   try {
     connection = await createConnection(options, { autoRegisterProject: true });
   } catch (error) {
+    throwIfProjectRefused(error);
     throw new CliExecutionError(`Failed to initialize ${BRAND.NAME} CLI connection for lane setup.`, {
       cause: error instanceof Error ? error.message : String(error),
       nextAction: `Verify --project-root points at a ${BRAND.NAME} project and run daex doctor --json.`,
@@ -9218,6 +9228,13 @@ function formatLaneCreateResultText(value: unknown): string {
   const warning = asString(result.warning);
   if (warning) lines.push(`Warning: ${warning}`);
   const setup = isRecord(result.setup) ? result.setup : null;
+  const notUsed = isRecord(result.repositorySettings) ? result.repositorySettings : {};
+  const [notUsedFile, savedAt] = [asString(notUsed.file), asString(notUsed.savedAt)];
+  // With a template the person has their own lane setup, so nothing is missing.
+  if (notUsedFile && savedAt && Array.isArray(notUsed.ignored) && !asString(setup?.templateId)) {
+    const ignored = notUsed.ignored.filter((key): key is string => typeof key === "string");
+    lines.push(`Note: ${repositorySettingsNotice({ file: notUsedFile, ignored, savedAt }).detail}`);
+  }
   if (!setup) {
     lines.push("Setup: skipped. The lane is a plain git worktree.");
     return lines.join("\n");
@@ -14432,6 +14449,7 @@ async function runChatLaunchCommand(
     const launchOptions = options.machine?.trim() && !options.machineNoWake ? { ...options, machineCommandWakes: true } : options;
     connection = await createConnection(launchOptions, { autoRegisterProject: true });
   } catch (error) {
+    throwIfProjectRefused(error);
     throw new CliExecutionError(
       `Failed to initialize ${BRAND.NAME} CLI connection for chat launch.`,
       {
@@ -30572,7 +30590,7 @@ function buildReadinessSnapshot(args: {
   const projectConfig = values.projectConfig;
   const adeDir = resolveProjectAdeDir(connection.projectRoot);
   const sharedConfigPath = path.join(adeDir, "ade.yaml");
-  const localConfigPath = path.join(adeDir, "local.yaml");
+  const localConfigPath = localSettingsPath(adeDir);
   const attachedSocketAvailable =
     connection.mode === "runtime-socket" ||
     connection.mode === "desktop-socket";
@@ -32674,6 +32692,7 @@ async function resolveDesktopSocketProjectId(
     if (isProjectNotRegisteredError(error)) {
       throw new CliProjectNotRegisteredError(projectNotRegisteredMessage({ projectRoot, endpoint: connection.socketPath ?? null, inheritedRoot: false }));
     }
+    throwIfProjectRefused(error);
     // A genuinely legacy desktop socket has no `projects.add` at all, and
     // staying a pass-through is correct there. Anything else — a permission
     // refusal, a stale registry, a disk error — means `activeProjectId` is
@@ -50521,6 +50540,7 @@ async function executePlan(
     });
   } catch (error) {
     if (error instanceof CliToolError || error instanceof CliProjectNotRegisteredError) throw error;
+    throwIfProjectRefused(error);
     const roots = resolveRoots(options);
     let socketPath = path.join(resolveProjectAdeDir(roots.projectRoot), "ade.sock");
     try {
@@ -50685,6 +50705,7 @@ async function executePlan(
       error instanceof CliExecutionError
     )
       throw error;
+    throwIfProjectRefused(error);
     const cause = error instanceof Error ? error.message : String(error);
     throw new CliExecutionError(`Failed while running ${plan.label}.`, {
       cause,

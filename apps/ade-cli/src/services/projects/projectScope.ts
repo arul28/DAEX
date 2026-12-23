@@ -10,6 +10,7 @@ import type { BrainKeepAwakeService } from "../power/brainKeepAwakeService";
 import type { RuntimeDisposeReason } from "../runtime/startupTeardown";
 import type { ProjectId, ProjectRecord, ProjectRegistry } from "./projectRegistry";
 import { captureProblem, sendSentryLog } from "../../../../desktop/src/shared/sentry/capture";
+import { isCodedError, PROJECT_PRIVATE_FILES_CODE } from "../../../../desktop/src/shared/codedError";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { DIAGNOSTIC_ATTACH_TAG } from "../../../../desktop/src/shared/sentry/diagnostics";
 import { createReportOnce, PROJECT_REGISTRY_ATTACH, wasRemovedFromRegistry } from "./projectRegistryJournal";
@@ -357,14 +358,24 @@ export class ProjectScopeRegistry {
    * owner lookup, search).
    */
   isOpenBlocked(projectId: ProjectId): boolean {
-    return Boolean(this.options.openStrikes?.blocked(projectId));
+    return Boolean(this.options.openStrikes?.blocked(projectId))
+      || isCodedError(this.failedScopes.get(projectId)?.error, PROJECT_PRIVATE_FILES_CODE);
+  }
+
+  /** The repository of an open project brought files that are private to a machine: it closes, and says why to whoever asks for it. */
+  private async closeRefused(projectId: ProjectId, error: Error): Promise<void> {
+    this.options.logger?.warn("project_scope.closed_private_files", { projectId });
+    await this.dispose(projectId, "close");
+    if (!this.scopes.has(projectId)) this.recordFailure(this.failedScopes, projectId, error);
   }
 
   private nowMs(): number {
     return (this.options.now ?? Date.now)();
   }
 
-  private failedScopeBackoffMs(attempts: number): number {
+  private failedScopeBackoffMs({ attempts, error }: FailedAttempt): number {
+    // Refused before anything opens, which costs next to nothing to ask again; the person may have fixed it.
+    if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE)) return FAILED_SCOPE_BACKOFF_BASE_MS;
     return Math.min(
       FAILED_SCOPE_BACKOFF_MAX_MS,
       FAILED_SCOPE_BACKOFF_BASE_MS * 2 ** attempts,
@@ -378,7 +389,7 @@ export class ProjectScopeRegistry {
    */
   private heldBackoff(failed: FailedAttempt | undefined): FailedAttempt | null {
     if (!failed) return null;
-    return this.nowMs() - failed.atMs < this.failedScopeBackoffMs(failed.attempts)
+    return this.nowMs() - failed.atMs < this.failedScopeBackoffMs(failed)
       ? failed
       : null;
   }
@@ -659,7 +670,8 @@ export class ProjectScopeRegistry {
       const priorDisposal = prior ? (prior.upgrade ?? prior.done) : undefined;
       if (priorDisposal) await priorDisposal.catch(() => undefined);
       if (options.touch ?? true) {
-        this.projectRegistry.touch(projectId, { recordDatabase: "background" });
+        // Its database is recorded once it opened: the check in there compares with the one from last time.
+        this.projectRegistry.touch(projectId, { recordDatabase: "skip" });
       }
       const syncRuntime = this.buildSyncRuntimeOptions(
         projectId,
@@ -691,6 +703,7 @@ export class ProjectScopeRegistry {
           ? { cloudBootLaunchId: this.options.cloudBootLaunchId }
           : {}),
         ...(this.options.scouts ? { scouts: { link: this.options.scouts, registryProjectId: projectId } } : {}),
+        onDataFolderRefused: (error) => void this.closeRefused(projectId, error),
         openClock,
       });
       openClock.enter("identity");

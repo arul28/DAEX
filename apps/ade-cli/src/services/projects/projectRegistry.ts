@@ -20,6 +20,7 @@ import { codedError } from "../../../../desktop/src/shared/codedError";
 import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
+import { assertDataFolderIsOwnNow, saveDataFolderCheck } from "../../../../desktop/src/main/services/config/dataFolderCheck";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
@@ -150,6 +151,8 @@ function carriedAccountLinks(existing: ProjectRecord | null | undefined): Projec
 
 /** A database file's device and inode, as decimal strings. A move keeps both. */
 export type ProjectDatabaseIdentity = { dev: string; ino: string };
+/** File times can be this coarse (FAT keeps every second one). */
+const FILE_TIME_GRAIN_MS = 2_000;
 
 type ProjectRegistryFile = {
   version: 2;
@@ -636,14 +639,17 @@ export class ProjectRegistry {
       throw new AdeExpectedError(`Project root is not a directory: ${normalized}`, "user");
     }
 
-    assertProjectNotMovedAway(normalized);
     const projectId = deriveProjectId(normalized);
+    // Before anything in the data folder is read or its database is recorded as this machine's.
+    assertDataFolderIsOwnNow(normalized, () => this.holdsKnownDatabase(projectId, normalized));
+    assertProjectNotMovedAway(normalized);
     const matches = (record: ProjectRecord) =>
       record.projectId === projectId || record.rootPath === normalized;
     // Checked before `.ade` is created below, which would hide missing data.
     const known = this.read().projects.find(matches) ?? null;
     this.assertProjectDataAvailable(known);
     ensureProjectAdeDir(normalized);
+    saveDataFolderCheck(normalized);
     this.recordDatabaseIfPresent(projectId, normalized);
     // Outside the lock: it can start git, which can take seconds. The folder's
     // origin replaces the saved one, so the file follows a changed origin.
@@ -962,6 +968,24 @@ export class ProjectRegistry {
       return this.parseAndCacheDatabaseIdentity(projectId, raw);
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Whether the project's database is the one this machine opened. The inode
+   * alone does not say so: the next new file can get a deleted one's. But a
+   * replacement was created after this one was recorded.
+   */
+  holdsKnownDatabase(projectId: ProjectId, rootPath: string): boolean {
+    const known = this.readDatabaseIdentity(projectId);
+    if (!known) return false;
+    try {
+      const stat = fs.statSync(path.join(resolveProjectAdeDir(rootPath), "ade.db"), { bigint: true });
+      return known.dev === stat.dev.toString()
+        && known.ino === stat.ino.toString()
+        && Number(stat.birthtimeMs) <= fs.statSync(this.databaseIdentityPath(projectId)).mtimeMs + FILE_TIME_GRAIN_MS;
+    } catch {
+      return false;
     }
   }
 
@@ -1461,6 +1485,11 @@ export function isLocalProjectDataMissing(projectRoot: string): boolean {
 
 export function readLocalProjectDatabaseIdentity(projectRoot: string): ProjectDatabaseIdentity | null {
   return new ProjectRegistry().readDatabaseIdentity(deriveProjectId(normalizeRoot(projectRoot)));
+}
+
+/** Whether this machine opened the database that is in the project's data folder now. */
+export function holdsKnownLocalDatabase(projectRoot: string): boolean {
+  return new ProjectRegistry().holdsKnownDatabase(deriveProjectId(normalizeRoot(projectRoot)), projectRoot);
 }
 
 /** Let the next open of this project create new ADE data. */

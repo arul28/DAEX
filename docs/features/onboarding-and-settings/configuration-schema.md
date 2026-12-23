@@ -14,7 +14,11 @@ read at runtime. Some keys follow the DAEX account per repository.
   them.
 - `apps/desktop/src/main/services/config/projectConfigService.ts`: read, coerce,
   merge, validate, save, reload listeners (the largest service in the app).
-- `projectConfigCarryOver.ts`: the one-time `.ade/ade.yaml` carry-over.
+- `projectConfigCarryOver.ts`: the one-time `.ade/ade.yaml` carry-over, and the
+  list of keys a file from the repository may set.
+- `dataFolderCheck.ts`: what a repository may bring into the data folder
+  (`gitAsk.ts` runs its questions to git). `localSettingsFile.ts`: reads and
+  saves `local.yaml` by whose it is.
 - `localYamlApiKeys.ts`: moves plaintext `ai.apiKeys` out of the file into the
   machine key store.
 - `projectConfigAccountLayer.ts`, `projectConfigAccountKeys.ts`: keys that
@@ -31,8 +35,8 @@ read at runtime. Some keys follow the DAEX account per repository.
   optional), then defaults, merges and validates on every read. The parsed file
   is cached by file identity; validation still runs each read.
 - `projectConfigService.get()` returns a `ProjectConfigSnapshot` (`shared`,
-  `local`, `effective`, validation, hashes). `shared` stays for compatibility
-  and is always empty; `save` discards it.
+  `local`, `effective`, validation, hashes). `shared` is empty unless the
+  repository has its own `local.yaml` (below); `save` discards it.
 - **Edits made outside DAEX are never overwritten.** A save with
   `baseLocalHash` (the snapshot's `trust.localHash`) is refused with
   `project_config_changed_on_disk` when the file no longer hashes to it.
@@ -50,20 +54,73 @@ read at runtime. Some keys follow the DAEX account per repository.
 
 DAEX does not read repository-committed `.ade/ade.yaml`. If one is in the
 working tree, the first read carries only non-executable keys (`project`,
-`environments`, `github`, `ai`, `linearSync`, `ui`, `browser`) into
+`environments`, `github`, `ai`, `linearSync`, `browser`) into
 `local.yaml`, local values winning, then deletes the legacy file. Executable
 keys (`testSuites`, `laneOverlayPolicies`, `automations`, `laneEnvInit`,
-`laneTemplates`, `defaultLaneTemplate`, `git`, `laneCleanup`) and the top-level
-`providers` bag are dropped. The carried `ai` value is allowlisted: model ids
-and toggles carry; permissions, keys, endpoints, hooks and commands do not.
-`ui.webhookGatewayPublicUrl` (the host webhook addresses are built on) and
-`github.prTranscriptGists` (uploads chats to pull requests) are dropped too. It
-logs `projectConfig.carryOver` with counts; an unreadable file is left in place
+`laneTemplates`, `defaultLaneTemplate`, `git`, `laneCleanup`, `ui`) and the
+top-level `providers` bag are dropped. The carried `ai` value is allowlisted:
+model ids and toggles carry; permissions, keys, endpoints, hooks and commands do
+not. `github.prTranscriptGists` (uploads chats to pull requests) is dropped too.
+It logs `projectConfig.carryOver` with counts; an unreadable file is left in place
 (`projectConfig.carryOver.unreadable`) and the project still opens.
 
 `ProjectConfigTrust` is only compatibility metadata for the change-detection
 hashes. There is no approval verdict and no `getExecutableConfig`; use
 `getEffective`.
+
+## What a repository can bring
+
+The data folder lies inside the checkout, so a repository can have files for it.
+`dataFolderCheck.ts` covers the whole folder with one rule: what is not on its
+list of shared names is private to a computer.
+
+- **Shared:** `skills/`, `templates/`, `workflows/` (links too),
+  `project-icons/`, `.gitignore` and `ade.yaml`. Names where DAEX acts on
+  nothing it finds are let through as well: a team's own `scripts/`, `docs/` and top-level
+  `.md` and `.txt` files, and what old versions left to be committed. DAEX must
+  not use such a name for anything (`UNUSED_FOLDERS`, `UNUSED_FILES`). A new
+  shared file has to be added to the list; a new private one needs nothing.
+- **Private, named by the repository:** the project does not open. The error
+  (`project_private_files`) names the files and the git commands to take them
+  out. An open project closes when a pull or a checkout brings such a file. The
+  same goes for a link or a submodule in place of a private folder, and for
+  private files that a stopped pull left on disk.
+- **The person's own files in the repository** are fine. A project this computer
+  used before the check existed keeps every name its repository has. After that
+  a name is the person's when its file was on disk before git put anything new
+  in the folder. `secrets/data-folder-check.json` holds these names, git's state
+  and the time of the last look; it moves with the folder.
+- **`local.yaml` and `cto/identity.yaml`** do not stop a project. The scout does
+  not read or write a repository's `cto/identity.yaml`. For `local.yaml` see
+  below.
+
+The check runs before DAEX makes, moves or reads anything in the folder: when a
+project is added, cloned and opened, and before a reader looks into a project
+that is not open. `watchDataFolder` keeps looking while it is open. With git's
+state unchanged it reads a few file times and does not start git. While git is
+at work, or gives no answer, a project that this computer did not use before
+does not open yet.
+
+### A `local.yaml` that is part of the repository
+
+- It sets only the keys the carry-over list allows. They show as the snapshot's
+  `shared` layer, and the person's settings win over them.
+- `ai.permissions` from the repository can only hold agents back (plan, edit,
+  default and auto modes for a provider, read-only and edit for the CLI, a
+  read-only or workspace sandbox, a budget), and only while the person has not
+  set `ai.permissions` or `ai.chat`. `ai.customModelSlugs` is refused.
+- A key of the repository's that is not valid is left out by itself and named
+  with the refused ones.
+- DAEX never writes it. The person's settings are in `secrets/local.yaml` in the
+  data folder. A person who commits their own `local.yaml`, or whose file a pull
+  replaces while the project is open, keeps their settings: they go to that copy.
+  Once the copy exists it is the person's settings for this project, also after
+  the repository drops its file.
+- `snapshot.repositorySettings` names what is not used. Settings > Project >
+  Lanes shows it in a banner the person can close, and `daex lanes create` in
+  one line.
+- While git is writing the file, `get()` answers with the settings from before
+  (`waitsForGit()` says so) and a save is refused with "Try again in a moment".
 
 ## Settings that follow the DAEX account
 
@@ -176,7 +233,8 @@ writes its row; a file's value is never moved up.
 
 ## Merge and validation
 
-- `local` is the only real input (`shared` is empty). Arrays of `testSuites`,
+- `local` is the person's settings; `shared` is empty except as described in
+  [What a repository can bring](#what-a-repository-can-bring). Arrays of `testSuites`,
   `laneTemplates`, `automations` and `laneOverlayPolicies` merge by `id`.
 - `EffectiveProjectConfig` always has full defaults for `git`, `version` and
   required arrays. Build the git block with `defaultEffectiveGitConfig()`, in

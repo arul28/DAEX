@@ -377,9 +377,10 @@ Renderer components are under `renderer/components/`.
   (everything or one repository). A value holding a path, a port or a hardware
   fact is machine scope; everything else is account scope. `SettingScope` is
   the four combinations.
-- **No trust gate, no committed config.** `.ade/ade.yaml` is carried into
-  `local.yaml` once and deleted
-  ([configuration-schema.md](./configuration-schema.md#no-trust-gate)). Use
+- **No trust gate.** `.ade/ade.yaml` is carried into `local.yaml` once and
+  deleted ([configuration-schema.md](./configuration-schema.md#no-trust-gate)),
+  and a `local.yaml` that is part of the repository sets only a short list of
+  keys ([there](./configuration-schema.md#what-a-repository-can-bring)). Use
   `getEffective`.
 - **New `ai.*` fields need both `coerceAiConfig` and `mergeAiConfig`**
   (`projectConfigService.ts`), or they fail to load or to survive the merge.

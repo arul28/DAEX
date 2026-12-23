@@ -13,6 +13,7 @@ export {
   clearProjectIconOverride,
   decodeProjectIconUpload,
   importProjectIconBytes,
+  projectIconSettingsFiles,
   removeProjectIconOverride,
   resolveProjectIconOverridePath,
   resolveProjectIconPath,

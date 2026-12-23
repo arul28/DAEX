@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDataFolderOwnNow } from "../../../../desktop/src/main/services/config/dataFolderCheck";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { expectedErrorKind, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { createProjectSecretService } from "../../../../desktop/src/main/services/secrets/projectSecretService";
@@ -17,6 +18,7 @@ import {
 } from "../../../../desktop/src/shared/accountDirectory";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
+import { holdsKnownLocalDatabase } from "../projects/projectRegistry";
 import { createSyncCloudRelayStore } from "../sync/syncCloudRelayStore";
 import {
   createAccountAuthService,
@@ -171,6 +173,10 @@ function readProjectSecret(projectRoot: string, name: string): string | null {
     );
   }
   let value: string | null;
+  // Not the settings of a project that is not opened because of what its repository brought.
+  if (!isDataFolderOwnNow(projectRoot, () => holdsKnownLocalDatabase(projectRoot))) {
+    return (gate && REMEMBERED_ACCOUNT_SETTING_NAMES.has(name) && accountConfigMemo(gate).get(projectRoot)?.[name]) || null;
+  }
   try {
     value = projectSecretServiceFor(projectRoot).getSignInConfig({ name }).value.trim() || null;
   } catch (error) {

@@ -9,10 +9,11 @@ import {
   PROJECT_ICON_TYPE_ERROR,
   REMOTE_PROJECT_ICON_UPLOAD_MAX_BYTES,
 } from "../../../shared/projectIcons";
-import type { ProjectIcon } from "../../../shared/types";
+import type { ProjectConfigFile, ProjectIcon } from "../../../shared/types";
 import type { RemoteRuntimeProjectIconUpload } from "../../../shared/types/remoteRuntime";
-import { isWithinDir, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
-import { writeFileAtomic } from "../state/durableFile";
+import { isRecord, isWithinDir, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
+import { LOCAL_SETTINGS_FILE, SETTINGS_COPY } from "../config/dataFolderCheck";
+import { localSettingsTarget, readLocalSettings, writeLocalSettings } from "../config/localSettingsFile";
 import { ensureSharedAdeProjectScaffold } from "./adeProjectService";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
@@ -213,26 +214,31 @@ function toProjectRelative(projectRoot: string, filePath: string): string {
 }
 
 function readProjectIconOverride(scan: ProjectTreeScan): ProjectIconOverride {
-  let filePath: string;
-  try {
-    filePath = resolveWithinScan(scan, `${path.basename(resolveProjectAdeDir(scan.root))}/local.yaml`);
-  } catch {
-    return undefined;
-  }
-  try {
-    const parsed = YAML.parse(fs.readFileSync(filePath, "utf8"));
-    const project = parsed?.project;
-    if (!project || typeof project !== "object" || !Object.prototype.hasOwnProperty.call(project, "iconPath")) {
-      return undefined;
+  const folder = path.basename(resolveProjectAdeDir(scan.root));
+  // The person's own copy of their settings comes first, where there is one.
+  for (const name of [SETTINGS_COPY, LOCAL_SETTINGS_FILE]) {
+    let filePath: string;
+    try {
+      filePath = resolveWithinScan(scan, `${folder}/${name}`);
+    } catch {
+      continue;
     }
-    const iconPath = project.iconPath;
-    if (iconPath === null) return null;
-    return typeof iconPath === "string" && iconPath.trim().length > 0 ? iconPath.trim() : null;
-  } catch {
-    // Project config validation surfaces malformed YAML. Icon lookup should
-    // quietly degrade to automatic detection.
-    return undefined;
+    try {
+      const setting = iconPathSetting(YAML.parse(fs.readFileSync(filePath, "utf8")));
+      if (setting !== undefined) return setting;
+    } catch {
+      // Project config validation surfaces malformed YAML. Icon lookup should
+      // quietly degrade to automatic detection.
+    }
   }
+  return undefined;
+}
+
+function iconPathSetting(config: unknown): ProjectIconOverride {
+  const project = isRecord(config) ? config.project : undefined;
+  if (!isRecord(project) || !Object.prototype.hasOwnProperty.call(project, "iconPath")) return undefined;
+  const { iconPath } = project;
+  return typeof iconPath === "string" && iconPath.trim().length > 0 ? iconPath.trim() : null;
 }
 
 function resolveConfiguredProjectIconPath(projectRoot: string, configured: ProjectIconOverride): string | null {
@@ -423,7 +429,7 @@ type ProjectIconResultCacheEntry = {
   rootMtimeMs: number;
   appsMtimeMs: number;
   packagesMtimeMs: number;
-  configMtimeMs: number;
+  configStamp: string;
   sourcePath: string | null;
   sourceMtimeMs: number;
   sourceSize: number;
@@ -437,7 +443,7 @@ type ProjectIconPathCacheEntry = {
   rootMtimeMs: number;
   appsMtimeMs: number;
   packagesMtimeMs: number;
-  configMtimeMs: number;
+  configStamp: string;
   sourceMtimeMs: number;
   sourceSize: number;
   expiresAtMs: number;
@@ -454,6 +460,14 @@ function dirMtimeMs(absPath: string): number {
     return -1;
   }
 }
+
+/** The files an icon choice can be in: the project's settings, and the person's own copy of them. */
+export function projectIconSettingsFiles(projectRoot: string): string[] {
+  const adeDir = resolveProjectAdeDir(projectRoot);
+  return [LOCAL_SETTINGS_FILE, SETTINGS_COPY].map((name) => path.join(adeDir, name));
+}
+
+const iconSettingsStamp = (projectRoot: string): string => projectIconSettingsFiles(projectRoot).map(dirMtimeMs).join(":");
 
 function fileSignature(absPath: string | null): { mtimeMs: number; size: number } {
   if (!absPath) return { mtimeMs: -1, size: -1 };
@@ -789,7 +803,7 @@ export function resolveProjectIconPath(
   const rootMtimeMs = dirMtimeMs(root);
   const appsMtimeMs = dirMtimeMs(path.join(root, "apps"));
   const packagesMtimeMs = dirMtimeMs(path.join(root, "packages"));
-  const configMtimeMs = dirMtimeMs(path.join(resolveProjectAdeDir(root), "local.yaml"));
+  const configStamp = iconSettingsStamp(root);
   const cached = projectIconPathCache.get(cacheKey);
   if (
     cached
@@ -797,7 +811,7 @@ export function resolveProjectIconPath(
     && cached.rootMtimeMs === rootMtimeMs
     && cached.appsMtimeMs === appsMtimeMs
     && cached.packagesMtimeMs === packagesMtimeMs
-    && cached.configMtimeMs === configMtimeMs
+    && cached.configStamp === configStamp
   ) {
     const sourceSignature = fileSignature(cached.value);
     if (
@@ -815,7 +829,7 @@ export function resolveProjectIconPath(
       rootMtimeMs,
       appsMtimeMs,
       packagesMtimeMs,
-      configMtimeMs,
+      configStamp,
       sourceMtimeMs: sourceSignature.mtimeMs,
       sourceSize: sourceSignature.size,
       expiresAtMs: Date.now() + PROJECT_ICON_RESULT_CACHE_TTL_MS,
@@ -883,22 +897,15 @@ function mimeTypeForIconPath(filePath: string): string | null {
   }
 }
 
+/** As written, so a key this version does not know stays in the file. */
+const settingsAsWritten = (raw: unknown): ProjectConfigFile => (isRecord(raw) ? { ...raw } : {}) as ProjectConfigFile;
+
 /** `undefined` deletes the setting, so the project's icon is detected again. */
 function writeProjectIconPathOverride(projectRoot: string, iconPath: string | null | undefined): void {
   ensureSharedAdeProjectScaffold(projectRoot);
-  const localConfigPath = path.join(resolveProjectAdeDir(projectRoot), "local.yaml");
-  let config: Record<string, unknown> = {};
-  try {
-    const parsed = YAML.parse(fs.readFileSync(localConfigPath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      config = parsed as Record<string, unknown>;
-    }
-  } catch (error) {
-    const code = error && typeof error === "object" && "code" in error
-      ? (error as NodeJS.ErrnoException).code
-      : undefined;
-    if (code !== "ENOENT") throw error;
-  }
+  const adeDir = resolveProjectAdeDir(projectRoot);
+  const localConfigPath = localSettingsTarget(adeDir);
+  const config = readLocalSettings(adeDir, settingsAsWritten).config as Record<string, unknown>;
 
   const project = config.project && typeof config.project === "object" && !Array.isArray(config.project)
     ? { ...(config.project as Record<string, unknown>) }
@@ -909,7 +916,7 @@ function writeProjectIconPathOverride(projectRoot: string, iconPath: string | nu
   config.project = project;
   config.version = typeof config.version === "number" ? config.version : 1;
 
-  writeFileAtomic(localConfigPath, YAML.stringify(config, { indent: 2 }), { mode: 0o600 });
+  writeLocalSettings(localConfigPath, YAML.stringify(config, { indent: 2 }));
   removeReplacedImportedIcon(projectRoot, previousIconPath, iconPath ?? null);
 }
 
@@ -1112,6 +1119,8 @@ export function resolveProjectIconOverridePath(projectRoot: string): string | nu
 export function clearProjectIconOverride(projectRoot: string): boolean {
   const root = canonicalProjectRoot(projectRoot);
   if (readProjectIconOverride(createProjectTreeScan(root)) === undefined) return false;
+  // One that the repository's file sets is not the person's to take out.
+  if (iconPathSetting(readLocalSettings(resolveProjectAdeDir(root), settingsAsWritten).config) === undefined) return false;
   writeProjectIconPathOverride(root, undefined);
   clearProjectIconResultCache(root);
   return true;
@@ -1133,7 +1142,7 @@ export function resolveProjectIcon(
   const rootMtimeMs = dirMtimeMs(root);
   const appsMtimeMs = dirMtimeMs(path.join(root, "apps"));
   const packagesMtimeMs = dirMtimeMs(path.join(root, "packages"));
-  const configMtimeMs = dirMtimeMs(path.join(resolveProjectAdeDir(root), "local.yaml"));
+  const configStamp = iconSettingsStamp(root);
   const cached = projectIconResultCache.get(cacheKey);
   if (
     cached
@@ -1141,7 +1150,7 @@ export function resolveProjectIcon(
     && cached.rootMtimeMs === rootMtimeMs
     && cached.appsMtimeMs === appsMtimeMs
     && cached.packagesMtimeMs === packagesMtimeMs
-    && cached.configMtimeMs === configMtimeMs
+    && cached.configStamp === configStamp
   ) {
     const sourceSignature = fileSignature(cached.sourcePath);
     if (sourceSignature.mtimeMs === cached.sourceMtimeMs && sourceSignature.size === cached.sourceSize) {
@@ -1156,7 +1165,7 @@ export function resolveProjectIcon(
       rootMtimeMs,
       appsMtimeMs,
       packagesMtimeMs,
-      configMtimeMs,
+      configStamp,
       sourcePath,
       sourceMtimeMs,
       sourceSize,

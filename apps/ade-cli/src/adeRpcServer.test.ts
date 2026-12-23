@@ -240,7 +240,7 @@ function createRuntime() {
       finish: operationFinish,
       list: vi.fn(() => [{ id: "op-1", kind: "git_push", status: "running" }]),
     },
-    projectConfigService: {} as any,
+    projectConfigService: { get: () => ({ effective: {} }) } as any,
     aiIntegrationService: {
       getStatus: vi.fn(async () => ({
         mode: "subscription",

@@ -5,6 +5,7 @@ import { YAML, isYamlMap as isMap, isYamlScalar as isScalar } from "../shared/la
 import type { PlaintextApiKeyOutcome } from "../ai/apiKeyStore";
 import { writeFileAtomic } from "../state/durableFile";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { isRepositorysFile, LOCAL_SETTINGS_FILE, mayBeInRepository, SETTINGS_COPY } from "./dataFolderCheck";
 
 /**
  * Provider API keys out of `.ade/local.yaml` (slice Y1 of the account
@@ -22,6 +23,9 @@ import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
  *   which key the project spends;
  * - the store cannot be written or read back;
  * - the file is read-only, or cannot be replaced.
+ *
+ * A file that is part of the repository is left alone: its keys are not the
+ * person's, and DAEX does not write it.
  *
  * Nothing here logs or returns a key value.
  */
@@ -157,6 +161,8 @@ export function moveLocalYamlApiKeys(args: {
   adopt: PlaintextApiKeyAdopter;
   isKnownProvider: KnownProviderCheck;
   logger?: Logger;
+  /** Asked only about a file that holds a key, as git may have to answer. */
+  isRepositorys?: () => boolean;
 }): LocalYamlApiKeyMove {
   const move = emptyMove();
   const text = readText(args.localPath);
@@ -172,6 +178,10 @@ export function moveLocalYamlApiKeys(args: {
       args.logger?.info("projectConfig.providers_block_found", { localPath: args.localPath, providers: move.found.providers });
     }
     return move;
+  }
+  if (args.isRepositorys?.()) {
+    args.logger?.info("projectConfig.api_keys_move_skipped", { localPath: args.localPath, reason: "repository_file" });
+    return emptyMove();
   }
 
   const removable: Candidate[] = [];
@@ -225,9 +235,10 @@ export function moveLocalYamlApiKeys(args: {
 }
 
 /**
- * The project's own file, then the copy in each lane worktree (a lane created
- * with `.ade/local.yaml` in its copy paths, or a worktree opened as a project,
- * has one). Paths are compared after resolving, so the project root's own file
+ * The project's own file, the person's copy of it where the repository has one
+ * by that name, then the copy in each lane worktree (a lane created with
+ * `.ade/local.yaml` in its copy paths, or a worktree opened as a project, has
+ * one). Paths are compared after resolving, so the project root's own file
  * is moved once.
  */
 export function moveLocalYamlApiKeysForProject(args: {
@@ -238,14 +249,21 @@ export function moveLocalYamlApiKeysForProject(args: {
   logger?: Logger;
 }): void {
   const seen = new Set<string>();
-  for (const root of [args.projectRoot, ...args.worktreePaths]) {
-    if (!root) continue;
-    const localPath = path.resolve(resolveProjectAdeDir(root), "local.yaml");
+  const projectDir = resolveProjectAdeDir(args.projectRoot);
+  const files = [
+    { localPath: path.resolve(projectDir, LOCAL_SETTINGS_FILE), isRepositorys: () => isRepositorysFile(projectDir, LOCAL_SETTINGS_FILE) },
+    { localPath: path.resolve(projectDir, SETTINGS_COPY), isRepositorys: undefined },
+    ...args.worktreePaths.filter(Boolean).map((root) => {
+      const adeDir = resolveProjectAdeDir(root);
+      return { localPath: path.resolve(adeDir, LOCAL_SETTINGS_FILE), isRepositorys: () => mayBeInRepository(adeDir, LOCAL_SETTINGS_FILE) };
+    }),
+  ];
+  for (const { localPath, isRepositorys } of files) {
     const key = process.platform === "win32" ? localPath.toLowerCase() : localPath;
     if (seen.has(key)) continue;
     seen.add(key);
     try {
-      moveLocalYamlApiKeys({ localPath, adopt: args.adopt, isKnownProvider: args.isKnownProvider, logger: args.logger });
+      moveLocalYamlApiKeys({ localPath, adopt: args.adopt, isKnownProvider: args.isKnownProvider, logger: args.logger, isRepositorys });
     } catch (error) {
       args.logger?.warn("projectConfig.api_keys_move_failed", {
         localPath,

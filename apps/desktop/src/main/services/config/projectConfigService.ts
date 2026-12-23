@@ -88,8 +88,17 @@ import {
   hasConfigKeyValue,
   sanitizeCarryOverKey,
 } from "./projectConfigCarryOver";
+import { gitStillWorking, isRepositorysFile, keepPersonsSettings, LOCAL_SETTINGS_FILE, SETTINGS_COPY } from "./dataFolderCheck";
+import {
+  configSets,
+  localSettingsPath,
+  localSettingsTarget,
+  ownerOfLocalSettings,
+  readLocalSettings,
+  writeLocalSettings,
+  type LocalSettings,
+} from "./localSettingsFile";
 import { initializeOrRepairAdeProject } from "../projects/adeProjectService";
-import { writeFileAtomic as durableWriteFileAtomic } from "../state/durableFile";
 import { codedError, encodeCodedErrorMessage } from "../../../shared/codedError";
 import { markExpected } from "../../../shared/expectedError";
 import { normalizeAutomationAgentLimits } from "../../../shared/automationLimits";
@@ -139,10 +148,6 @@ const STRING_MAP_SCHEMA = z.record(z.string(), z.unknown())
   })
   .optional()
   .catch(() => undefined);
-
-function writeFileAtomicSync(target: string, data: string): void {
-  durableWriteFileAtomic(target, data, { mode: 0o600, fsync: true });
-}
 
 function isPathWithinProjectRoot(projectRoot: string, candidate: string, opts: { allowMissing?: boolean } = {}): boolean {
   try {
@@ -3223,15 +3228,6 @@ function validateEffectiveConfig(
   };
 }
 
-function readLocalTextFromDisk(filePath: string): string {
-  try {
-    return fs.readFileSync(filePath, "utf8");
-  } catch (err: any) {
-    if (err?.code === "ENOENT") return "";
-    throw err;
-  }
-}
-
 function changedOnDiskError(): Error {
   // An answer, not a defect: someone edited the file, and Settings re-reads
   // and retries. Marked so the IPC boundary logs it instead of opening an issue.
@@ -3285,7 +3281,8 @@ export function createProjectConfigService({
   storeOfferedApiKey?: (provider: string, key: string) => void;
 }) {
   const sharedPath = path.join(adeDir, "ade.yaml");
-  const localPath = path.join(adeDir, "local.yaml");
+  /** The project's own `local.yaml`; the person's settings can be elsewhere (`localSettingsFile.ts`). */
+  const localPath = path.join(adeDir, LOCAL_SETTINGS_FILE);
 
   let lastSeenSharedHash: string | null = null;
   let lastSeenLocalHash: string | null = null;
@@ -3295,9 +3292,11 @@ export function createProjectConfigService({
    *
    * There used to be a trust gate here: a committed `.ade/ade.yaml` could
    * introduce commands a teammate never approved, so execution refused until
-   * someone confirmed the file. That gate went with the file it guarded — ADE's
-   * configuration is now personal, scoped to an account or a machine, and
-   * nothing arrives from a repository that could run on your computer.
+   * someone confirmed the file. That gate went with the file it guarded: ADE's
+   * configuration is now personal, scoped to an account or a machine. A
+   * `local.yaml` that is part of the repository sets only what
+   * `projectConfigCarryOver.ts` lists, none of which starts a process or an
+   * agent (`localSettingsFile.ts`).
    *
    * It was also, by the end, a gate nobody could open. The only control that
    * called `confirmTrust` was a banner in the Automations tab that renders only
@@ -3355,7 +3354,7 @@ export function createProjectConfigService({
     shared: ProjectConfigFile,
     local: ProjectConfigFile,
     hashes: { sharedHash: string; localHash: string },
-    options: { persistSnapshots: boolean }
+    options: { persistSnapshots: boolean; savedAt?: string }
   ): ProjectConfigSnapshot => {
     const normalizedShared = normalizeConfigFilePaths(shared, projectRoot);
     const normalizedLocal = normalizeConfigFilePaths(local, projectRoot);
@@ -3373,19 +3372,17 @@ export function createProjectConfigService({
       effective,
       validation,
       trust,
-      paths: { sharedPath, localPath }
+      paths: { sharedPath, localPath: options.savedAt ?? localPath }
     };
   };
 
   /**
    * The empty `shared` layer.
    *
-   * `.ade/ade.yaml` is no longer configuration input. It was the one channel
-   * through which a repository could hand your machine a `command`, a
-   * `setupScript` or an agent prompt, and the trust gate that used to guard it
-   * is gone; ignoring the file is what makes that removal safe. The `shared`
-   * key stays on the snapshot — dozens of callers round-trip it through
-   * `save` — but it is always this empty object.
+   * `.ade/ade.yaml` is no longer configuration input. The `shared` key stays
+   * on the snapshot, as dozens of callers round-trip it through `save`. It is
+   * this empty object, except where the repository has a `local.yaml` of its
+   * own: then it holds what that file may set.
    */
   const emptySharedConfig = (): ProjectConfigFile => ({
     version: VERSION,
@@ -3407,9 +3404,11 @@ export function createProjectConfigService({
 
     let legacy: ProjectConfigFile;
     let local: ProjectConfigFile;
+    let target: string;
     try {
       legacy = readConfigFile(sharedPath).config;
-      local = readConfigFile(localPath).config;
+      local = readLocalSettings(adeDir, coerceConfigFile).config;
+      target = localSettingsPath(adeDir);
     } catch (error) {
       // Unreadable or malformed: leave the file alone and carry on with an
       // empty shared layer. A broken legacy file must not break project load.
@@ -3445,9 +3444,7 @@ export function createProjectConfigService({
       skippedExecutableKeys.push(...skippedProviders);
     }
 
-    if (importedKeys.length > 0) {
-      writeFileAtomicSync(localPath, toCanonicalYaml(merged));
-    }
+    if (importedKeys.length > 0) writeLocalSettings(target, toCanonicalYaml(merged));
 
     let removed = false;
     let removeError: unknown;
@@ -3473,7 +3470,7 @@ export function createProjectConfigService({
 
     logger.info("projectConfig.carryOver", {
       sharedPath,
-      localPath,
+      localPath: target,
       importedKeys,
       importedCount: importedKeys.length,
       skippedExecutableKeys,
@@ -3490,9 +3487,12 @@ export function createProjectConfigService({
    * rewrite. Validation still runs every time: it checks that paths the config
    * names (compose files, cwds) exist, and those change without the file.
    */
-  let cachedLocalFile: { key: string; config: ProjectConfigFile; raw: string } | null = null;
+  type CachedLocalFile = LocalSettings & { key: string };
+  let cachedLocalFile: CachedLocalFile | null = null;
   /** The file identity whose valid config was last written to `test_suites`. */
   let persistedKey: string | null = null;
+  /** The settings in use are from before: git was writing here at the last read. */
+  let waitsForGit = false;
 
   const fileIdentity = (filePath: string): string => {
     try {
@@ -3581,26 +3581,77 @@ export function createProjectConfigService({
     return parts;
   };
 
-  const readSnapshotFromDisk = (): ProjectConfigSnapshot => {
+  const saveLocalSettings = (target: string, text: string): void => {
+    writeLocalSettings(target, text);
+    cachedLocalFile = null;
+  };
+
+  const localFileKey = (): string =>
+    [localPath, sharedPath, path.join(adeDir, SETTINGS_COPY)].map(fileIdentity).join("|")
+    + (isRepositorysFile(adeDir, LOCAL_SETTINGS_FILE) ? "|repository" : "");
+
+  /** One value of the repository's that is not valid must not make the person's settings invalid with it. */
+  const withValidRepositoryParts = (read: LocalSettings): LocalSettings => {
+    if (!read.repository) return read;
+    const repository = { ...read.repository };
+    const invalid: string[] = [];
+    for (const key of Object.keys(repository) as (keyof ProjectConfigFile)[]) {
+      if (key === "version" || repository[key] === undefined || configValidAlone({ [key]: repository[key] })) continue;
+      delete repository[key];
+      invalid.push(key);
+    }
+    if (invalid.length === 0) return read;
+    return { ...read, repository, ignored: [...read.ignored.filter((entry) => !invalid.includes(entry.split(".")[0]!)), ...invalid] };
+  };
+
+  const readLocalFile = (): CachedLocalFile => {
+    if (cachedLocalFile?.key === localFileKey()) return cachedLocalFile;
+    fs.mkdirSync(adeDir, { recursive: true });
+    const owner = ownerOfLocalSettings(adeDir);
+    waitsForGit = owner === "busy";
+    if (waitsForGit) {
+      if (cachedLocalFile) return cachedLocalFile;
+      throw gitStillWorking();
+    }
+    // A pull put the repository's file where the person's was: theirs go on in their own copy.
+    if (owner === "repository" && cachedLocalFile?.repository === null && cachedLocalFile.raw) keepPersonsSettings(adeDir, cachedLocalFile.raw);
     // Keyed by the identity seen before the read: a write racing the read
     // changes the files again, so the next call misses and reads afresh.
-    const key = `${fileIdentity(localPath)}|${fileIdentity(sharedPath)}`;
-    if (cachedLocalFile?.key !== key) {
-      fs.mkdirSync(adeDir, { recursive: true });
-      carryOverLegacySharedConfig();
-      const localFile = readConfigFile(localPath);
-      cachedLocalFile = { key, config: localFile.config, raw: localFile.raw };
+    const key = localFileKey();
+    carryOverLegacySharedConfig();
+    const read = withValidRepositoryParts(readLocalSettings(adeDir, coerceConfigFile));
+    if (read.ignored.length > 0 && cachedLocalFile?.ignored.join() !== read.ignored.join()) {
+      logger.warn("projectConfig.repository_settings_ignored", { localPath, keys: read.ignored });
     }
-    const parts = readAccountParts(key, cachedLocalFile);
+    cachedLocalFile = { ...read, key };
+    return cachedLocalFile;
+  };
+
+  /** Where the person has said what agents may do, the repository has no say in it: in part of it, its value could allow more. */
+  const repositoryLayer = (repository: ProjectConfigFile, person: ProjectConfigFile): ProjectConfigFile => {
+    if (!repository.ai?.permissions || (!person.ai?.permissions && !person.ai?.chat)) return repository;
+    const { permissions: _theirs, ...ai } = repository.ai;
+    return { ...repository, ai };
+  };
+
+  const readSnapshotFromDisk = (): ProjectConfigSnapshot => {
+    const file = readLocalFile();
+    const { key } = file;
+    const parts = readAccountParts(key, file);
     const snapshot = buildSnapshotFromFiles(
-      emptySharedConfig(),
+      file.repository ? repositoryLayer(file.repository, parts.config) : emptySharedConfig(),
       parts.config,
-      { sharedHash: hashContent(""), localHash: parts.localHash },
-      { persistSnapshots: persistedKey !== key },
+      { sharedHash: hashContent(file.repository ? toCanonicalYaml(file.repository) : ""), localHash: parts.localHash },
+      { persistSnapshots: persistedKey !== key, savedAt: file.path },
     );
     if (snapshot.validation.ok) persistedKey = key;
     stampRunsHere(snapshot);
     if (parts.notices.length > 0) snapshot.accountNotices = parts.notices;
+    // A setting the person has a value for is theirs; nothing of it is missing here.
+    const ignored = file.ignored.filter((entry) => !configSets(parts.config, entry.split(".")));
+    if (ignored.length > 0) {
+      snapshot.repositorySettings = { file: `${path.basename(adeDir)}/${LOCAL_SETTINGS_FILE}`, ignored, savedAt: file.path };
+    }
     return snapshot;
   };
 
@@ -3660,8 +3711,11 @@ export function createProjectConfigService({
     automationRuleSync?.stamp(snapshot.effective.automations, automationNotes);
   };
 
-  /** The file's own config, without the account's rules. */
-  const readLocalFileConfig = (): ProjectConfigFile => normalizeConfigFilePaths(readConfigFile(localPath).config, projectRoot);
+  /** The person's own settings as saved, without the account's rules. Read from disk each time; throws while git is writing. */
+  const readLocalFileConfig = (): ProjectConfigFile => {
+    localSettingsTarget(adeDir);
+    return normalizeConfigFilePaths(readLocalSettings(adeDir, coerceConfigFile).config, projectRoot);
+  };
 
   /**
    * `.ade/local.yaml` never gets a new provider key (account project plan,
@@ -3711,11 +3765,10 @@ export function createProjectConfigService({
   };
 
   const writeLocalFile = (local: ProjectConfigFile): void => {
+    const target = localSettingsTarget(adeDir);
     const safeLocal = withoutNewPlaintextKeys(local);
     initializeOrRepairAdeProject(projectRoot, { logger });
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    writeFileAtomicSync(localPath, toCanonicalYaml(safeLocal));
-    cachedLocalFile = null;
+    saveLocalSettings(target, toCanonicalYaml(safeLocal));
   };
 
   const validateCandidate = (shared: ProjectConfigFile, local: ProjectConfigFile): ProjectConfigValidationResult => {
@@ -3726,9 +3779,9 @@ export function createProjectConfigService({
   };
 
   const saveCandidate = (candidate: ProjectConfigCandidate, options: { divert?: boolean; chosen?: readonly string[] } = {}): ProjectConfigSnapshot => {
-    // `candidate.shared` is accepted and ignored. Callers round-trip the
-    // snapshot's (always empty) shared layer; nothing is ever written back to
-    // `.ade/ade.yaml`, which this service no longer reads.
+    // `candidate.shared` is accepted and ignored: callers round-trip the
+    // snapshot's shared layer, and nothing is ever written back to a file
+    // from the repository.
     const shared = emptySharedConfig();
     const candidateLocal = normalizeConfigFilePaths(coerceConfigFile(candidate.local), projectRoot);
     const validation = validateCandidate(shared, candidateLocal);
@@ -3737,12 +3790,13 @@ export function createProjectConfigService({
     }
     // Before anything is written anywhere (the key store, the account's
     // rules): a save refused here must change nothing.
+    const target = localSettingsTarget(adeDir);
     // Read the file itself, not the cached parse: the cache is keyed on stat
     // identity, which a same-size edit inside the clock's resolution keeps.
     const baseLocalHash = typeof candidate.baseLocalHash === "string" ? candidate.baseLocalHash : null;
-    if (baseLocalHash && localHashOf(readLocalTextFromDisk(localPath)) !== baseLocalHash) {
+    if (baseLocalHash && localHashOf(readLocalSettings(adeDir, coerceConfigFile).raw) !== baseLocalHash) {
       cachedLocalFile = null;
-      logger.info("projectConfig.save.changedOnDisk", { localPath });
+      logger.info("projectConfig.save.changedOnDisk", { localPath: target });
       throw changedOnDiskError();
     }
 
@@ -3766,13 +3820,11 @@ export function createProjectConfigService({
     const localYaml = toCanonicalYaml(local);
 
     initializeOrRepairAdeProject(projectRoot, { logger });
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    writeFileAtomicSync(localPath, localYaml);
-    cachedLocalFile = null;
+    saveLocalSettings(target, localYaml);
     routing.commit();
 
     logger.info("projectConfig.save", {
-      localPath,
+      localPath: target,
       localHash: hashContent(localYaml),
     });
 
@@ -3982,6 +4034,9 @@ export function createProjectConfigService({
       }
       return { deleted: true };
     },
+
+    /** Whether `get()` still answers with the settings from before, as git is writing here. For a reader that watches the files. */
+    waitsForGit: (): boolean => waitsForGit,
 
     get(): ProjectConfigSnapshot {
       const snapshot = readSnapshotFromDisk();

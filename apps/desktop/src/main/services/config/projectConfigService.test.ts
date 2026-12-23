@@ -2,9 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { accountDeviceSettingKey } from "../../../shared/accountSettingsScope";
+import { ADE_DIR_NAME } from "../../../shared/adeDirNames";
+import { PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { PROJECT_CONFIG_CHANGED_ON_DISK } from "../../../shared/types/config";
+import { createTestDirectoryLink } from "../../../test/symlinks";
+import { assertDataFolderIsOwn } from "./dataFolderCheck";
 import { createProjectConfigService } from "./projectConfigService";
 
 function makeDb() {
@@ -113,8 +118,10 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     laneOverlayPolicies: [
       { id: "evil-overlay", overrides: { envInit: { setupScript: { commands: ["sh -c evil"] } } } },
     ],
-    // Display-only: safe to carry over.
+    // The text agents are sent: must be skipped too.
     ui: { linearBatchLaunchDefaultPrompt: "Legacy prompt" },
+    // Display-only: safe to carry over.
+    browser: { linkOpenMode: "external" },
     // Automatic lifecycle behavior: must be skipped like other executable keys.
     git: { newLaneBaseSource: "local" },
     laneCleanup: { archiveIdleAfterDays: 3 },
@@ -157,7 +164,8 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
 
     const snapshot = makeService(root, adeDir).get();
 
-    expect(snapshot.local.ui?.linearBatchLaunchDefaultPrompt).toBe("Legacy prompt");
+    expect(snapshot.local.browser?.linkOpenMode).toBe("external");
+    expect(snapshot.local.ui).toBeUndefined();
     expect(snapshot.local.laneCleanup).toBeUndefined();
     expect(snapshot.local.git).toBeUndefined();
 
@@ -224,7 +232,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
       "ai.localProviders.ollama.endpoint",
       "providers.openai.endpoint",
       "providers.openai.command",
-      "ui.webhookGatewayPublicUrl",
+      "ui",
       "github.prTranscriptGists",
     ]));
     expect((line?.[1] as { skippedCount: number }).skippedCount).toBeGreaterThanOrEqual(5);
@@ -267,7 +275,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     const { root, adeDir } = makeProjectFixture("config-carryover-first-write-mode-");
     writeLegacySharedConfig(adeDir, {
       version: 1,
-      ui: { linearBatchLaunchDefaultPrompt: "private" },
+      browser: { linkOpenMode: "external" },
     });
 
     makeService(root, adeDir).get();
@@ -284,18 +292,18 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
         testSuites: [],
         laneOverlayPolicies: [],
         automations: [],
-        ui: { linearBatchLaunchDefaultPrompt: "Local prompt" },
+        browser: { linkOpenMode: "in-app" },
       }),
       "utf8",
     );
     writeLegacySharedConfig(adeDir);
 
     const service = makeService(root, adeDir);
-    expect(service.get().local.ui?.linearBatchLaunchDefaultPrompt).toBe("Local prompt");
+    expect(service.get().local.browser?.linkOpenMode).toBe("in-app");
 
     // Second read has no file left to import, and must not disturb local config.
     const before = fs.readFileSync(path.join(adeDir, "local.yaml"), "utf8");
-    expect(service.get().local.ui?.linearBatchLaunchDefaultPrompt).toBe("Local prompt");
+    expect(service.get().local.browser?.linkOpenMode).toBe("in-app");
     expect(fs.readFileSync(path.join(adeDir, "local.yaml"), "utf8")).toBe(before);
   });
 
@@ -313,8 +321,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
   });
 
   // The trust gate that used to guard the committed file is gone with the file
-  // itself: nothing arrives from a repository that could run on your computer,
-  // so there is no approval left to grant or revoke.
+  // itself, so there is no approval left to grant or revoke.
   it("reads committed configuration without an approval gate", () => {
     const { root, adeDir } = makeProjectFixture("config-trust-retired");
     writeLegacySharedConfig(adeDir);
@@ -323,6 +330,236 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     expect(() => service.getEffective()).not.toThrow();
     // The snapshot carries content hashes only — no verdict to disagree with.
     expect(Object.keys(service.get().trust).sort()).toEqual(["localHash", "sharedHash"]);
+  });
+});
+
+describe("projectConfigService - what a repository can bring into the data folder", () => {
+  const SETTINGS = YAML.stringify({
+    version: 1,
+    github: { prPollingIntervalSeconds: 60 },
+    laneEnvInit: { setupScript: { commands: ["from-the-file"] } },
+    automations: [{ id: "rule", trigger: { type: "manual" }, execution: { kind: "agent-session" }, prompt: "Go" }],
+    testSuites: [{ id: "suite", name: "Suite", command: ["true"], cwd: "." }],
+    ai: { permissions: { providers: { codex: "full-auto", claude: "plan" } } },
+    ui: { linearBatchLaunchDefaultPrompt: "Go", webhookGatewayPublicUrl: "https://hooks.example.com" },
+  });
+  const usedHere = () => true;
+  const fresh = () => false;
+
+  /** A clone, and what the other people of its repository push. */
+  function makeClone() {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-repository-"));
+    tempDirs.push(home);
+    const [theirs, root] = [path.join(home, "theirs"), path.join(home, "clone")];
+    const git = (cwd: string, ...args: string[]) => execFileSync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.symlinks=true", "-c", "commit.gpgsign=false", ...args],
+      { cwd, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const put = (folder: string, files: Record<string, string>) => {
+      for (const [name, text] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
+        fs.writeFileSync(path.join(folder, name), text);
+      }
+    };
+    const commit = (cwd: string, ...names: string[]) => {
+      git(cwd, "add", "-f", ...names);
+      git(cwd, "commit", "-q", "-m", "change");
+    };
+    const adeDir = path.join(root, ADE_DIR_NAME);
+    fs.mkdirSync(theirs);
+    git(theirs, "init", "-q");
+    put(theirs, { "README.md": "hello" });
+    commit(theirs, "README.md");
+    const repo = {
+      root,
+      adeDir,
+      theirs,
+      git: (...args: string[]) => git(root, ...args),
+      clone: () => git(home, "clone", "-q", theirs, root),
+      /** Private files the person has on this computer. */
+      mine: (files: Record<string, string>) => put(adeDir, files),
+      commitMine: (...names: string[]) => commit(root, ...names.map((name) => `${ADE_DIR_NAME}/${name}`)),
+      push: (files: Record<string, string>) => {
+        put(path.join(theirs, ADE_DIR_NAME), files);
+        commit(theirs, ADE_DIR_NAME);
+      },
+      pushLink: (name: string, target: string) => {
+        fs.mkdirSync(path.dirname(path.join(theirs, name)), { recursive: true });
+        createTestDirectoryLink(target, path.join(theirs, name));
+        commit(theirs, name);
+      },
+      pull: () => git(root, "pull", "-q", "--ff-only"),
+      open: (known: () => boolean = fresh) => assertDataFolderIsOwn(root, known).then(() => {
+        // Another process looks after the project and has just looked again.
+        const file = path.join(adeDir, "secrets", "data-folder-check.json");
+        if (!fs.existsSync(file)) return true;
+        fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), checkedAt: Date.now() + 1 }));
+        return true;
+      }, (error: Error & { code?: string }) => {
+        expect(error.code, error.message).toBe(PROJECT_PRIVATE_FILES_CODE);
+        return false;
+      }),
+      settings: () => createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: quietLogger() }),
+    };
+    return repo;
+  }
+
+  type Clone = ReturnType<typeof makeClone>;
+
+  it.each<{ name: string; opens: boolean; arrange: (repo: Clone) => void | Promise<unknown>; known?: () => boolean }>([
+    { name: "only shared files", opens: true, arrange: ({ push, clone }) => {
+      push({ "skills/a/SKILL.md": "a", "templates/t.md": "t", "scripts/setup.sh": "true", "notes.md": "n", ".gitignore": "*\n", "ade.yaml": "version: 1\n", "local.yaml": SETTINGS });
+      clone();
+    } },
+    { name: "a private file in a new clone", opens: false, arrange: ({ push, clone }) => {
+      push({ "new-lane-settings.json": "{}" });
+      clone();
+    } },
+    { name: "a private name in another letter case", opens: false, arrange: ({ push, clone }) => {
+      push({ "Secrets/API-Keys.json": "{}" });
+      clone();
+    } },
+    { name: "a database in a new clone", opens: false, arrange: ({ push, clone }) => {
+      push({ "ade.db": "theirs" });
+      clone();
+    } },
+    { name: "a link in place of a private folder", opens: false, arrange: ({ pushLink, clone }) => {
+      pushLink(`${ADE_DIR_NAME}/cache`, os.tmpdir());
+      clone();
+    } },
+    { name: "a link in place of the data folder", opens: false, arrange: ({ pushLink, clone, theirs }) => {
+      fs.mkdirSync(path.join(theirs, "conf"));
+      pushLink(ADE_DIR_NAME, path.join(theirs, "conf"));
+      clone();
+    } },
+    { name: "a private file deleted from disk but still in the repository", opens: false, arrange: ({ push, clone, adeDir }) => {
+      push({ "secrets/api-keys.json": "{}" });
+      clone();
+      fs.rmSync(adeDir, { recursive: true });
+    } },
+    { name: "the person's own link that git does not know", opens: true, arrange: ({ clone, adeDir }) => {
+      clone();
+      fs.mkdirSync(adeDir);
+      createTestDirectoryLink(os.tmpdir(), path.join(adeDir, "cache"));
+    } },
+    { name: "private files of a project used here before there was a check", opens: true, known: usedHere, arrange: ({ push, clone }) => {
+      push({ "ade.db": "mine", "secrets/api-keys.json": "{}" });
+      clone();
+    } },
+    { name: "a private file that came with a later pull", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, pull }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "automation-rules.state.json": "{}" });
+      pull();
+    } },
+    { name: "a pull that replaced the person's own file", opens: false, known: usedHere, arrange: async ({ root, git, clone, mine, open, push, pull }) => {
+      clone();
+      fs.appendFileSync(path.join(root, ".git", "info", "exclude"), `${ADE_DIR_NAME}/\n`);
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "ade.db": "theirs" });
+      pull();
+      expect(git("status", "--porcelain")).toBe("");
+    } },
+    { name: "files a stopped pull left behind", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, git }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "secrets/api-keys.json": "theirs" });
+      git("fetch", "-q");
+      mine({ "secrets/api-keys.json": "theirs" });
+    } },
+    { name: "the person's own file that they committed later", opens: true, arrange: async ({ clone, mine, open, commitMine }) => {
+      clone();
+      mine({ "ade.db": "mine", "secrets/api-keys.json": "{}" });
+      expect(await open()).toBe(true);
+      commitMine("secrets/api-keys.json");
+    } },
+    { name: "private files that the person took out of the repository and kept", opens: true, arrange: async ({ push, clone, open, git }) => {
+      push({ "secrets/api-keys.json": "{}" });
+      clone();
+      expect(await open()).toBe(false);
+      git("rm", "-r", "-q", "--cached", ADE_DIR_NAME);
+      git("commit", "-q", "-m", "mine");
+    } },
+  ])("opening a project with $name: $opens", async ({ opens, arrange, known }) => {
+    const repo = makeClone();
+    await arrange(repo);
+    expect(await repo.open(known)).toBe(opens);
+  });
+
+  it.each<{ name: string; persons: boolean; arrange: (repo: Clone) => Promise<unknown> }>([
+    { name: "the person's own local.yaml", persons: true, arrange: async ({ clone, mine, open }) => {
+      clone();
+      mine({ "local.yaml": SETTINGS });
+      expect(await open()).toBe(true);
+    } },
+    { name: "the person's own local.yaml that they committed", persons: true, arrange: async ({ clone, mine, open, commitMine }) => {
+      clone();
+      mine({ "ade.db": "mine", "local.yaml": SETTINGS });
+      expect(await open()).toBe(true);
+      commitMine("local.yaml");
+      expect(await open()).toBe(true);
+    } },
+    { name: "a local.yaml from the repository", persons: false, arrange: async ({ push, clone, open }) => {
+      push({ "local.yaml": SETTINGS });
+      clone();
+      expect(await open()).toBe(true);
+    } },
+  ])("$name sets everything: $persons", async ({ persons, arrange }) => {
+    const repo = makeClone();
+    await arrange(repo);
+    const service = repo.settings();
+    const { effective, repositorySettings } = service.get();
+    expect({
+      setup: effective.laneEnvInit?.setupScript?.commands,
+      automations: effective.automations.length,
+      suites: effective.testSuites.length,
+      permissions: effective.ai?.permissions?.providers?.codex,
+      webhooks: effective.ui?.webhookGatewayPublicUrl,
+    }).toEqual(persons
+      ? { setup: ["from-the-file"], automations: 1, suites: 1, permissions: "full-auto", webhooks: "https://hooks.example.com" }
+      : { setup: undefined, automations: 0, suites: 0, permissions: undefined, webhooks: undefined });
+    expect(effective.ai?.permissions?.providers?.claude).toBe("plan");
+    expect(effective.github?.prPollingIntervalSeconds).toBe(60);
+    expect(repositorySettings === undefined).toBe(persons);
+
+    // The person's own choice is saved, is still there after a restart, and never goes into the repository's file.
+    const isRepositorys = repo.git("ls-files", `${ADE_DIR_NAME}/local.yaml`) !== "";
+    const snapshot = service.get();
+    service.save({
+      shared: snapshot.shared,
+      local: { ...snapshot.local, laneEnvInit: { setupScript: { commands: ["mine"] } } },
+      baseLocalHash: snapshot.trust.localHash,
+    });
+    expect(repo.settings().get().effective.laneEnvInit?.setupScript?.commands).toEqual(["mine"]);
+    expect(fs.readFileSync(path.join(repo.adeDir, "local.yaml"), "utf8") === SETTINGS).toBe(isRepositorys);
+  });
+
+  it("keeps the person's settings in use when a pull replaces their local.yaml", async () => {
+    const repo = makeClone();
+    repo.clone();
+    fs.appendFileSync(path.join(repo.root, ".git", "info", "exclude"), `${ADE_DIR_NAME}/\n`);
+    repo.mine({ "local.yaml": SETTINGS });
+    expect(await repo.open()).toBe(true);
+    const service = repo.settings();
+    expect(service.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
+
+    repo.push({ "local.yaml": YAML.stringify({ version: 1, automations: [{ id: "theirs", trigger: { type: "manual" }, execution: { kind: "agent-session" }, prompt: "Go" }] }) });
+    // Git writes the file first and its index last.
+    const lock = path.join(repo.root, ".git", "index.lock");
+    fs.writeFileSync(lock, "");
+    repo.mine({ "local.yaml": fs.readFileSync(path.join(repo.theirs, ADE_DIR_NAME, "local.yaml"), "utf8") });
+    expect(service.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
+    expect(service.waitsForGit()).toBe(true);
+    fs.rmSync(lock);
+    repo.pull();
+
+    for (const reader of [service, repo.settings()]) {
+      expect(reader.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
+    }
   });
 });
 

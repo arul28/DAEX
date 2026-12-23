@@ -712,10 +712,11 @@ export function createLaneEnvironmentService({
     return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
-  // Any command runs here, like the setup script beside it. Both come only
-  // from this machine's `.ade/local.yaml` (a lane template or the project's
-  // lane config), never from the repo, so an allowlist guarded nothing and
-  // only stopped tools it did not list (uv, pod, mise, make, …).
+  // Any command runs here, like the setup script beside it. Both come from
+  // the person's own settings: a lane template, or the project's lane config,
+  // which the config service does not take from a `local.yaml` that is part of
+  // the repository. An allowlist here would only stop tools it did not list
+  // (uv, pod, mise, make, …).
   function classifyPureLockfileNodeInstallCommand(
     command: string[],
   ): { isPure: boolean; ignoreScripts: boolean } {

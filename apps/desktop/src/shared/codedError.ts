@@ -28,6 +28,10 @@ export const GIT_UNTRUSTED_FOLDER_CODE = "git_untrusted_folder";
  * message names the project and the wait; Try again clears the refusal.
  */
 export const PROJECT_FOLDER_TOO_SLOW_CODE = "project_folder_too_slow";
+/** A project's repository has files that DAEX keeps private on a computer (`dataFolderCheck.ts`). */
+export const PROJECT_PRIVATE_FILES_CODE = "project_private_files";
+/** A project the brain does not open; the message says why and what to do. */
+export const PROJECT_REFUSED_CODES: ReadonlySet<string | undefined> = new Set([PROJECT_FOLDER_TOO_SLOW_CODE, PROJECT_PRIVATE_FILES_CODE]);
 
 export function codedError<TCode extends string>(message: string, code: TCode): Error & { code: TCode } {
   return Object.assign(new Error(message), { code });
@@ -133,7 +137,7 @@ export const MACHINE_NEEDS_UPDATE_CODE = "machine_needs_update";
  * wire as a `code: message` prefix (`encodeCodedErrorMessage`) so the sender
  * can act on it, and is not for reading.
  */
-const SENTENCE_REFUSAL_CODES: ReadonlySet<string> = new Set([CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_SLEEPING_CODE, MACHINE_NEEDS_UPDATE_CODE]);
+const SENTENCE_REFUSAL_CODES: ReadonlySet<string> = new Set([CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_SLEEPING_CODE, MACHINE_NEEDS_UPDATE_CODE, PROJECT_PRIVATE_FILES_CODE]);
 
 /**
  * Error text as a person reads it: a refusal written for the person

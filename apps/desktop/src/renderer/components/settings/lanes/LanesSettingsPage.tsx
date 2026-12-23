@@ -12,6 +12,7 @@ import { ProjectSection } from "../ProjectSection";
 import { NewLaneSettingsSection } from "../NewLaneSettingsSection";
 import { LaneTemplatesSection } from "../LaneTemplatesSection";
 import { PrChatTranscriptsSection } from "../PrChatTranscriptsSection";
+import { RepositorySettingsNotice } from "../RepositorySettingsNotice";
 import { HEALTH_DETAIL_ANCHORS, HealthSpace } from "../health/HealthSpace";
 import { HealthCleanupHistory, HealthCleanupRules } from "../health/HealthCleanups";
 import { ProjectIssueList, useProjectFix } from "../health/ProjectIssues";
@@ -231,6 +232,7 @@ function ProjectViewsPage({ allViews, label }: { allViews: readonly View[]; labe
       case "new-lanes":
         return (
           <div className="ade-nl-flow">
+            <RepositorySettingsNotice pin={pin} />
             <NewLaneSettingsSection />
             <LaneTemplatesSection />
             <PrChatTranscriptsSection />

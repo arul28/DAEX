@@ -1,3 +1,5 @@
+import path from "node:path";
+import { SETTINGS_COPY } from "../config/dataFolderCheck";
 import type { Logger } from "../logging/logger";
 import type { AdeProjectEvent, AdeProjectSnapshot } from "../../../shared/types";
 import { watchFileSet, type FileSetWatcher } from "../shared/fileSetWatcher";
@@ -11,6 +13,7 @@ type ConfigReloadServiceArgs = {
   };
   projectConfigService: {
     get: () => unknown;
+    waitsForGit?: () => boolean;
   };
   adeProjectService: {
     getSnapshot: () => AdeProjectSnapshot;
@@ -24,6 +27,8 @@ type ConfigReloadServiceArgs = {
   logger?: Logger | null;
   onEvent?: (event: AdeProjectEvent) => void;
 };
+
+const WAIT_FOR_GIT_MS = 1_000;
 
 export function createConfigReloadService(args: ConfigReloadServiceArgs) {
   let watcher: FileSetWatcher | null = null;
@@ -41,10 +46,10 @@ export function createConfigReloadService(args: ConfigReloadServiceArgs) {
     }
   };
 
-  const scheduleChange = (filePath: string): void => {
+  const scheduleChange = (filePath: string, delayMs = 300): void => {
     pendingPaths.add(filePath);
     if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(flushChanges, 300);
+    debounceTimer = setTimeout(flushChanges, delayMs);
   };
 
   const handleChange = (filePath: string): void => {
@@ -56,6 +61,8 @@ export function createConfigReloadService(args: ConfigReloadServiceArgs) {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    // Nothing is reloaded yet: git is still writing in the project.
+    if (args.projectConfigService.waitsForGit?.()) return scheduleChange(filePath, WAIT_FOR_GIT_MS);
 
     if (filePath === args.paths.secretPath) {
       try {
@@ -107,10 +114,10 @@ export function createConfigReloadService(args: ConfigReloadServiceArgs) {
         // A native watch on each file, with a slow poll only for a file that
         // is missing or refused a watch (`fileSetWatcher.ts`). The debounce
         // below waits for a write to go quiet before the reload reads it.
-        const next = await watchFileSet(
-          [args.paths.sharedPath, args.paths.localPath, args.paths.secretPath],
-          scheduleChange,
-        );
+        const { sharedPath, localPath, secretPath } = args.paths;
+        // The person's settings are in this one when the repository has its own `local.yaml`.
+        const copy = path.join(path.dirname(localPath), SETTINGS_COPY);
+        const next = await watchFileSet([sharedPath, localPath, secretPath, copy], (file) => scheduleChange(file === copy ? localPath : file));
         if (disposed) {
           next.close();
           return;

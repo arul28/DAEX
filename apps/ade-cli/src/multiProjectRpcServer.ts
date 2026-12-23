@@ -24,6 +24,7 @@ import { COPY_ACTIONS, projectSyncOptions } from "../../desktop/src/shared/proje
 import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
+import { isDataFolderOwn } from "../../desktop/src/main/services/config/dataFolderCheck";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
 import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
 import { conditionalActionResult } from "./conditionalActionResult";
@@ -99,6 +100,7 @@ import {
   clearProjectIconOverride,
   decodeProjectIconUpload,
   importProjectIconBytes,
+  projectIconSettingsFiles,
   REMOTE_ICON_MAX_DATA_URL_BYTES,
   removeProjectIconOverride,
   resolveRemoteProjectIcon,
@@ -114,6 +116,7 @@ import {
   type ProjectRecordNamedValue,
 } from "../../desktop/src/shared/projectRecord";
 import {
+  holdsKnownLocalDatabase,
   ProjectRegistry,
   SYSTEM_PROJECT_REGISTRATION,
   type ProjectId,
@@ -250,7 +253,6 @@ import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
-import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
@@ -1681,7 +1683,7 @@ async function projectIconSignature(rootPath: string, sourcePath: string | null)
     rootPath,
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
-    path.join(resolveProjectAdeDir(rootPath), "local.yaml"),
+    ...projectIconSettingsFiles(rootPath),
     ...(sourcePath ? [sourcePath] : []),
   ];
   return (await Promise.all(watched.map(statStamp))).join("|");
@@ -3042,6 +3044,11 @@ export function createMultiProjectRpcRequestHandler(
         if (cold) {
           if (source === "live") return null;
           await yieldToEventLoop();
+          if (!scopeRegistry.isOpenBlocked(record.projectId)
+              && !await isDataFolderOwn(record.rootPath, () => holdsKnownLocalDatabase(record.rootPath))) {
+            unavailableProjects.push(`${record.displayName} (${BRAND.NAME} does not open it now; open this project to see why)`);
+            return null;
+          }
           const unloaded = searchUnloadedProjectIndex(record, {
             query,
             kinds: globalSearch ? kinds : ["chat"],

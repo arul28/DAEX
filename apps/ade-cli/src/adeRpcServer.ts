@@ -213,7 +213,7 @@ import {
   CTO_TIDY_STALE_DAYS,
 } from "../../desktop/src/shared/types";
 import type { PrCheck, PrChecksStatus, PrComment, PrReviewThread } from "../../desktop/src/shared/types/prs";
-import type { LaneEnvInitProgress } from "../../desktop/src/shared/types/config";
+import type { LaneEnvInitProgress, ProjectConfigSnapshot } from "../../desktop/src/shared/types/config";
 import type { CtoLinearQuickView } from "../../desktop/src/shared/types/cto";
 import type { LinearConnectionStatus } from "../../desktop/src/shared/types/linearSync";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
@@ -2068,6 +2068,17 @@ async function runNewLaneSetup(
     const message = error instanceof Error ? error.message : String(error);
     runtime.logger.warn("ade_rpc.new_lane_setup_failed", { laneId, templateId, error: message });
     return { templateId, progress: null, error: message };
+  }
+}
+
+/** The repository's own settings this computer does not use, for the lane's result; nothing in most projects. */
+function repositorySettingsOf(runtime: AdeRuntime): Pick<ProjectConfigSnapshot, "repositorySettings"> {
+  try {
+    const repositorySettings = runtime.projectConfigService?.get().repositorySettings;
+    return repositorySettings ? { repositorySettings } : {};
+  } catch {
+    // Settings that can't be read are reported by the lane's setup.
+    return {};
   }
 }
 
@@ -10084,6 +10095,7 @@ async function runTool(args: {
     return {
       lane: mapLaneSummary(lane as unknown as Record<string, unknown>),
       ...(setup ? { setup } : {}),
+      ...repositorySettingsOf(runtime),
     };
   }
 
@@ -10109,6 +10121,7 @@ async function runTool(args: {
     return {
       lane: mapLaneSummary(imported as unknown as Record<string, unknown>),
       ...(setup ? { setup } : {}),
+      ...repositorySettingsOf(runtime),
     };
   }
 

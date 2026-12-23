@@ -36,7 +36,7 @@ import {
   normalizeAndroidDevicePreferences,
   type AndroidDevicePreferences,
 } from "../../shared/androidDevicePresentation";
-import { GIT_UNTRUSTED_FOLDER_CODE, parseCodedErrorMessage, PROJECT_FOLDER_TOO_SLOW_CODE } from "../lib/codedError";
+import { GIT_UNTRUSTED_FOLDER_CODE, parseCodedErrorMessage, PROJECT_FOLDER_TOO_SLOW_CODE, PROJECT_REFUSED_CODES } from "../lib/codedError";
 import { RECOVERY_COPY, toAdeRecoveryErrorCode, type AdeRecoveryErrorCode, type ProjectDataProblem } from "../../shared/types/recovery";
 import { defaultLaneId, pickRestoredLaneId } from "../lib/laneSelection";
 import { isWebClientMode } from "../lib/webClientMode";
@@ -4070,10 +4070,11 @@ const createAppState: StateCreator<AppState> = (set, get) => {
           const projectKey = normalizeProjectKey(selectActiveProjectStateKey(get()));
           const newestForThisProject = activeLaneRefreshToken === laneRefreshVersion && projectKey === activeLaneRefreshProjectKey;
           // The project open in this window was refused after it opened (the
-          // brain froze on its folder and restarted): the lane read is the one
+          // brain froze on its folder and restarted, or its repository brought
+          // files that are private to a machine): the lane read is the one
           // project call every reconnect makes, so it raises the same banner an
           // open would, once, without replacing another notice.
-          if (newestForThisProject && projectKey && parseCodedErrorMessage(error).code === PROJECT_FOLDER_TOO_SLOW_CODE) {
+          if (newestForThisProject && projectKey && PROJECT_REFUSED_CODES.has(parseCodedErrorMessage(error).code)) {
             const state = get();
             if (!state.projectTransition && !state.projectTransitionError) {
               const localRoot = state.projectBinding?.kind === "remote" ? null : state.project?.rootPath ?? null;

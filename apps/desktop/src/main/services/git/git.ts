@@ -23,6 +23,7 @@ import { terminateProcessTree } from "../shared/processExecution";
 import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import {
+  resolveExecutableCandidatesFromKnownLocations,
   resolveExecutableCandidatesFromKnownLocationsAsync,
   type ResolvedExecutable,
 } from "../ai/cliExecutableResolver";
@@ -172,6 +173,20 @@ function bareGitName(): string {
 }
 
 /**
+ * The git a short synchronous read can start: the one already resolved, else
+ * the first in the known places. Never the bare name: started in a project's
+ * folder, Windows would run a `git.exe` that lies in it. Null when there is none.
+ */
+export function knownGitExecutable(): string | null {
+  if (cachedGitExecutable) return cachedGitExecutable;
+  const chosen = process.env.DAEX_GIT_EXECUTABLE?.trim() || process.env.ADE_GIT_EXECUTABLE?.trim() || "";
+  if (chosen && fs.existsSync(chosen)) return chosen;
+  return selectGitExecutable(
+    resolveExecutableCandidatesFromKnownLocations(bareGitName()).filter((candidate) => path.isAbsolute(candidate.path)),
+  );
+}
+
+/**
  * `/usr/bin/git` on macOS is Apple's xcrun shim: every run looks up the
  * developer directory before it starts the real git, which doubled a
  * `git rev-parse HEAD` here (12.5 ms through the shim, 6.2 ms direct). Ask
@@ -222,6 +237,9 @@ function gitExecutableNotFoundMessage(executable: string): string {
   }
   return `${GIT_EXECUTABLE_NOT_FOUND} (tried ${executable}). Install git or set DAEX_GIT_EXECUTABLE to git's absolute path.`;
 }
+
+/** For a caller that found no git to start (`knownGitExecutable`). */
+export const gitNotFoundMessage = (): string => gitExecutableNotFoundMessage(bareGitName());
 
 function gitSpawnErrorMessage(error: NodeJS.ErrnoException, opts: GitRunOptions, executable: string): string {
   if (error.code !== "ENOENT") return error.message;

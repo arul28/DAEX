@@ -10,6 +10,7 @@ import { registerProviderLoginRuntime } from "../../desktop/src/main/services/pr
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import {
   assertLocalProjectDataAvailable,
+  holdsKnownLocalDatabase,
   listMachineProjectsForReaders,
   recordLocalProjectDatabaseIdentity,
 } from "./services/projects/projectRegistry";
@@ -82,6 +83,13 @@ import {
   STALE_RUNNING_SESSION_RESCAN_DELAY_MS,
 } from "../../desktop/src/main/services/sessions/sessionService";
 import { createLateBoundSettle, createSettleWiring } from "../../desktop/src/main/services/sessions/settleWiring";
+import {
+  assertDataFolderIsOwn,
+  isRepositorysFile,
+  LOCAL_SETTINGS_FILE,
+  SETTINGS_COPY,
+  watchDataFolder,
+} from "../../desktop/src/main/services/config/dataFolderCheck";
 import { createProjectConfigService } from "../../desktop/src/main/services/config/projectConfigService";
 import { createConflictService } from "../../desktop/src/main/services/conflicts/conflictService";
 import { createGitOperationsService } from "../../desktop/src/main/services/git/gitOperationsService";
@@ -1206,6 +1214,8 @@ export async function createAdeRuntime(args: {
    * times and logs its own.
    */
   openClock?: PhaseClock<string>;
+  /** The project's repository brought files that are private to a machine while it was open: whoever opened it closes it. */
+  onDataFolderRefused?: (error: Error) => void;
   /**
    * DAEX Scouts (`services/bots/`). `link` is the brain's registry, scouts host
    * and shared stores (late-bound; null until the brain built them). A
@@ -1275,6 +1285,9 @@ export async function createAdeRuntime(args: {
     }
     throw error;
   }
+  // Before anything below moves, reads or writes in the data folder. Personal
+  // chats and scouts live in folders of DAEX's own, which no repository fills.
+  if (!chatOnlyRuntime) await assertDataFolderIsOwn(projectRoot, () => holdsKnownLocalDatabase(projectRoot));
   enterBootPhase("base_ref");
   // DAEX-WINDOW: `.ade` becomes `.daex` here, before anything below opens a
   // file in it, unless a brain on another home has the project open. An
@@ -1482,6 +1495,7 @@ export async function createAdeRuntime(args: {
   // failure instead of a frozen brain.
   watchProjectRoot(projectRoot);
   teardown.push(() => unwatchProjectRoot(projectRoot));
+  if (resolvedArgs.onDataFolderRefused) teardown.push(watchDataFolder(projectRoot, resolvedArgs.onDataFolderRefused));
   // Reads the `let` at drain time, so it clears whatever timer the reconcile
   // scheduler last armed. Both shutdown paths drain this stack, so the timer
   // cannot be forgotten on one of them.
@@ -1996,12 +2010,15 @@ export async function createAdeRuntime(args: {
     // chats read and Settings writes, while the desktop's own store (Electron
     // safeStorage) is one this runtime cannot read. The project's file first,
     // now; then the copies in its lane worktrees, once the lane list is read.
-    moveLocalYamlApiKeys({
-      localPath: path.join(paths.adeDir, "local.yaml"),
-      adopt: adoptPlaintextApiKey,
-      isKnownProvider: isKnownApiKeyProvider,
-      logger,
-    });
+    for (const name of [LOCAL_SETTINGS_FILE, SETTINGS_COPY]) {
+      moveLocalYamlApiKeys({
+        localPath: path.join(paths.adeDir, name),
+        adopt: adoptPlaintextApiKey,
+        isKnownProvider: isKnownApiKeyProvider,
+        logger,
+        isRepositorys: () => isRepositorysFile(paths.adeDir, name),
+      });
+    }
     void laneService
       .list({ includeArchived: true, includeStatus: false })
       .then((lanes) => moveLocalYamlApiKeysForProject({
@@ -4613,6 +4630,7 @@ export async function createAdeRuntime(args: {
     const ctoAccountCopy: CtoAccountCopyService | null = chatServiceForCtoCopy && accountVaultStore && !botsScopeArgs
       ? createCtoAccountCopyService({
           adeDir: paths.adeDir,
+          checkFolder: () => assertDataFolderIsOwn(projectRoot, () => holdsKnownLocalDatabase(projectRoot)),
           repoScope: ctoRepoScope,
           readScopes: () => ctoRepoKeys()?.read ?? [],
           vault: accountVaultStore,

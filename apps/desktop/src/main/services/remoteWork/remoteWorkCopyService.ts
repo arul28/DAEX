@@ -30,6 +30,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDataFolderOwn } from "../config/dataFolderCheck";
 import { runGit, type GitRunResult } from "../git/git";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
@@ -1468,6 +1469,7 @@ export async function sweepMachineRemoteWork(sweepOptions: {
   let released = 0;
   for (const entry of readMachineIndex(sweepOptions.adeHome ?? defaultAdeHome(), sweepOptions.logger).projects) {
     try {
+      if (!await isDataFolderOwn(entry.projectRoot, () => false)) continue;
       released += await createRemoteWorkCopyService({ projectRoot: entry.projectRoot, adeHome: sweepOptions.adeHome, logger: sweepOptions.logger })
         .sweep({ ownerGone: sweepOptions.ownerGone });
     } catch (error) {
@@ -1477,12 +1479,17 @@ export async function sweepMachineRemoteWork(sweepOptions: {
   return released;
 }
 
+const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
 function isCopy(value: unknown): value is RemoteWorkCopy {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   return typeof record.owner === "string"
     && typeof record.path === "string"
     && typeof record.head === "string"
+    // Both become arguments of a git command.
+    && GIT_OBJECT_ID.test(record.head)
+    && (record.syncedTree == null || (typeof record.syncedTree === "string" && GIT_OBJECT_ID.test(record.syncedTree)))
     && typeof record.createdAt === "string"
     && typeof record.lastUsedAt === "string";
 }

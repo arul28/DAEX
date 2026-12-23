@@ -42,6 +42,7 @@ import { pathKey } from "../shared/pathCompare";
 import { readGitConfigOriginUrl } from "./recentProjectSummary";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
 import { initializeOrRepairAdeProject } from "./adeProjectService";
+import { assertDataFolderIsOwn } from "../config/dataFolderCheck";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
@@ -498,6 +499,7 @@ export function createProjectScaffoldService({
                 logger,
               });
               if (delta.ok) {
+                await assertDataFolderIsOwn(target.rootPath);
                 initializeOrRepairAdeProject(target.rootPath, { logger, mode: "shared" });
                 await warmLocalDatabase(target.rootPath, "project_scaffold.snapshot_local_db_warm_failed");
                 options.onSnapshotSync?.(delta);
@@ -743,6 +745,7 @@ export function createProjectScaffoldService({
       }
     };
 
+    let keepClone = false;
     try {
       await runClone(cloneArgs);
 
@@ -770,6 +773,10 @@ export function createProjectScaffoldService({
         }
       }
 
+      // A refused clone stays: the reason says what to do in its folder.
+      keepClone = true;
+      await assertDataFolderIsOwn(rootPath);
+      keepClone = false;
       initializeOrRepairAdeProject(rootPath, { logger, mode: "auto" });
       await warmLocalDatabase(rootPath, "project_scaffold.clone_local_db_warm_failed");
 
@@ -778,7 +785,7 @@ export function createProjectScaffoldService({
       if (!isDaexTarget && borrowedHeader && !await hasOwnGithubSignIn(githubHttpsRemoteOwner(url))) return { rootPath, githubSignInMissing: true };
       return { rootPath };
     } catch (err) {
-      if (!preexistedRoot) {
+      if (!preexistedRoot && !keepClone) {
         try {
           fs.rmSync(rootPath, ROLLBACK_REMOVE);
         } catch (cleanupErr) {

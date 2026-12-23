@@ -2784,7 +2784,15 @@ export type ProjectConfigSnapshot = {
   };
   /** Settings that follow the account and need the person (a different value here, or a value kept here). Absent from older brains. */
   accountNotices?: ProjectConfigAccountNotice[];
+  /** Settings in the repository's own `local.yaml` that are not used here (`shared/repositorySettings.ts`). Absent when there are none. */
+  repositorySettings?: RepositorySettingsIgnored;
 };
+
+/**
+ * `file`: from the project root (`.daex/local.yaml`). `ignored`: dotted keys
+ * (`laneEnvInit`, `ai.permissions`). `savedAt`: the file with the person's own.
+ */
+export type RepositorySettingsIgnored = { file: string; ignored: string[]; savedAt: string };
 
 export type ProjectConfigDiff = {
   sharedChanged: boolean;

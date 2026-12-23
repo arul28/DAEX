@@ -45,6 +45,7 @@ type AdeProjectServiceArgs = {
         sharedHash: string;
         localHash: string;
       };
+      paths?: { localPath: string };
     };
   };
   ctoStateService?: { getSnapshot?: () => unknown } | null;
@@ -146,7 +147,8 @@ function walkFiles(rootPath: string): string[] {
   if (!stat.isDirectory()) return [];
   const out: string[] = [];
   for (const entry of fs.readdirSync(rootPath, { withFileTypes: true })) {
-    out.push(...walkFiles(path.join(rootPath, entry.name)));
+    // A link can lead back here, and what it leads to is not a file of this folder.
+    if (!entry.isSymbolicLink()) out.push(...walkFiles(path.join(rootPath, entry.name)));
   }
   return out;
 }
@@ -157,7 +159,7 @@ function hasAnyFile(rootPath: string): boolean {
   if (stat.isFile()) return true;
   if (!stat.isDirectory()) return false;
   for (const entry of fs.readdirSync(rootPath, { withFileTypes: true })) {
-    if (hasAnyFile(path.join(rootPath, entry.name))) return true;
+    if (entry.isSymbolicLink() || hasAnyFile(path.join(rootPath, entry.name))) return true;
   }
   return false;
 }
@@ -676,8 +678,10 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
         relativePath: issue.path,
       });
     }
+    // The person's settings are elsewhere when the repository has its own `local.yaml`.
+    const localPath = configSnapshot.paths?.localPath ?? repair.paths.localConfigPath;
     if (!fs.existsSync(repair.paths.secretConfigPath)) {
-      const configBodies = [repair.paths.sharedConfigPath, repair.paths.localConfigPath]
+      const configBodies = [repair.paths.sharedConfigPath, localPath]
         .filter((candidate) => fs.existsSync(candidate))
         .map((candidate) => fs.readFileSync(candidate, "utf8"));
       if (configBodies.some((body) => body.includes("secretRef:"))) {
@@ -700,7 +704,7 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
       cleanup: repair.cleanup,
       config: {
         sharedPath: repair.paths.sharedConfigPath,
-        localPath: repair.paths.localConfigPath,
+        localPath,
         secretPath: repair.paths.secretConfigPath,
         trust: {
           sharedHash: configSnapshot.trust?.sharedHash ?? "",

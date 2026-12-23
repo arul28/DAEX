@@ -10,6 +10,7 @@ import {
 } from "./projectMove/moveDatabase";
 import { foldsCase } from "../../../../desktop/src/shared/pathCase";
 import { pathKey } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { isRepositorysFile, LOCAL_SETTINGS_FILE } from "../../../../desktop/src/main/services/config/dataFolderCheck";
 import {
   applyAgentHistoryRenames,
   carryClaudeProjectSettings,
@@ -290,7 +291,7 @@ export function carryAgentHistory(pairs: RepointPair[], movedPaths: string[]): {
  * keeps its formatting. Whether the file changed.
  */
 function repointLocalIconPath(dataDir: string): boolean {
-  const file = path.join(dataDir, "local.yaml");
+  const file = path.join(dataDir, LOCAL_SETTINGS_FILE);
   let text: string;
   try {
     text = fs.readFileSync(file, "utf8");
@@ -298,7 +299,8 @@ function repointLocalIconPath(dataDir: string): boolean {
     return false;
   }
   const next = text.replace(/^(\s*iconPath:\s*["']?)\.ade[\\/]project-icons[\\/]/mu, `$1${ADE_DIR_NAME}/project-icons/`);
-  if (next === text) return false;
+  // A file that is part of the repository is not DAEX's to edit.
+  if (next === text || isRepositorysFile(dataDir, LOCAL_SETTINGS_FILE)) return false;
   const temp = `${file}.daex-repoint-${process.pid}`;
   fs.writeFileSync(temp, next, { mode: 0o600 });
   fs.renameSync(temp, file);

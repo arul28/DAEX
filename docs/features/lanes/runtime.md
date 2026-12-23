@@ -175,9 +175,11 @@ a lane runs one setup script.
   start with a shebang. On Windows, an extension it cannot launch fails early
   with `unsupportedWindowsScriptPathError`, naming `windowsScriptPath` /
   `windowsCommands`.
-- **No trust gate.** Setup scripts come only from the machine-local config
-  (`.ade/local.yaml`) or a local template, never from the repo. A malformed
-  `local.yaml` fails the step.
+- **No trust gate.** Setup scripts come from the person's own settings: their
+  `.ade/local.yaml` or a local template. Lane setup in a `local.yaml` that is
+  part of the repository is not used (see
+  [configuration-schema.md](../onboarding-and-settings/configuration-schema.md#what-a-repository-can-bring)).
+  A malformed `local.yaml` fails the step.
 - **Order:** commands, then the script file (resolved against the project root
   with the symlink-aware check). **Cwd:** the worktree root.
 - **Structured steps.** `setupScript.steps: [{ id?, label?, commands?,

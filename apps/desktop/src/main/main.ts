@@ -209,6 +209,7 @@ import {
 } from "./windowAppearance";
 import type { openKvDb } from "./services/state/kvDb";
 import { ensureAdeDirs } from "./services/state/projectState";
+import { assertDataFolderIsOwn } from "./services/config/dataFolderCheck";
 import {
   persistableRemoteProjectIconDataUrl,
   persistableRemoteProjectBinding,
@@ -323,6 +324,7 @@ import {
 import { pathKey, pathsEqual } from "./services/shared/pathCompare";
 import {
   assertLocalProjectDataAvailable,
+  holdsKnownLocalDatabase,
   deriveProjectId,
   ProjectRegistry,
   recordLocalProjectDatabaseIdentity,
@@ -9253,6 +9255,7 @@ app.whenReady().then(async () => {
     // person gets the brain's message and Try again instead of a window that
     // freezes on the same drive.
     if (!refusalChecked) await localRuntimePool.assertProjectOpenable(projectRoot);
+    await assertDataFolderIsOwn(projectRoot, () => holdsKnownLocalDatabase(projectRoot));
     assertLocalProjectDataAvailable(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
