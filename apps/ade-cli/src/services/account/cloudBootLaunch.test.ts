@@ -635,7 +635,7 @@ describe("runCloudBootLaunch: a join that needs a person's approval", () => {
         if (join.userCode === "CODE-1") {
           return { url: "https://accounts.example/sign-in?__clerk_ticket=t-1", joinExpiresAt: Date.now() + 30 * 60_000 };
         }
-        throw new CloudApiError(409, "join_used", "This computer's join code was already used.");
+        throw new CloudApiError("This computer's join code was already used.", "join_used", 409);
       },
       launchStatus: async () => ({ launchId: LAUNCH, kind: "machine", state: "joined", request: null, stages: [] }),
       reportLaunchStages: async () => ({}),

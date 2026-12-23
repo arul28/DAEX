@@ -61,6 +61,7 @@ import { LaneNamingLabel } from "../../terminals/LaneNamingLabel";
 import { STANDARD_EASE } from "../../../lib/motion";
 import { openUrlInAdeBrowser } from "../../../lib/openExternal";
 import { getChatLaunchEntry, useChatLaunchHostReady } from "../../../state/chatLaunchStore";
+import { useChatRuntimeScope } from "../ChatRuntimeScope";
 import { showToast } from "../../app/toast/toastStore";
 import {
   cancelChatLaunch,
