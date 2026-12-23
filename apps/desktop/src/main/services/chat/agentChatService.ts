@@ -6332,12 +6332,19 @@ function runtimeBackgroundWorkCount(runtime: ChatRuntime | null): number {
         + [...runtime.subagents.values()].filter((child) => !child.settled).length;
     case "cursor":
       return runtime.cloudRuns.size;
-    case "muse":
-      return runtime.runningBackgroundItems.size;
+    case "muse": {
+      // `runningBackgroundItems` has no foreground subagent: those end with the turn.
+      const working = new Set(runtime.runningBackgroundItems.keys());
+      if (runtime.busy || runtime.activeTurnId) {
+        for (const [itemId, item] of runtime.subagentItems) if (item.running && !item.paused) working.add(itemId);
+      }
+      return working.size;
+    }
     case "acp":
       // Background subagents live in the agent's process (Antigravity).
       return runtime.backgroundWork?.hasOpenWork() === true ? 1 : 0;
-    // Droid, Pi and Copilot run nothing beside their turn. No default: a new harness must say.
+    // These runtimes track no children, and their cards don't say which one asked,
+    // so a working subagent can't be told from one that waits. No default: a new harness must say.
     case "droid":
     case "pi":
     case "copilot":

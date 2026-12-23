@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
-import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../shared/cloudSavedChats";
+import type { CloudSavedChatRow } from "../../shared/cloudSavedChats";
 import { accountProjectListUserId, onAccountProjectListAccountChange } from "./accountProjectListClient";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
@@ -42,7 +42,7 @@ function read(projectKey: string): void {
   next.reading = list({ projectKey: projectKey === WHOLE_ACCOUNT ? null : projectKey, limit: 50 }).then(
     (answer) => {
       // No answer (nothing to ask yet): keep the rows, and let the next look read again.
-      if (answer) next.rows = answer.chats.filter((row) => !isNativeSubagentCopy(row));
+      if (answer) next.rows = answer.chats;
       else next.at = 0;
     },
     () => {

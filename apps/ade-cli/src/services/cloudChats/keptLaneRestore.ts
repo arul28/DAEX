@@ -15,7 +15,8 @@
  * 2. **Chats.** Each saved chat and CLI of the lane whose copy is on a
  *    deleted computer comes back with its own id (`restoreCloudChat`): a
  *    chat's saved copy moves to this machine's key BEFORE it restores, so it
- *    never lists twice; a CLI's copy moves once it runs here.
+ *    never lists twice; a CLI's copy moves once it runs here. The saved
+ *    transcripts of a chat's subagents move with it and never become chats.
  * 3. **Cleanup.** Only when 1 and 2 worked for every chat, the kept-lane
  *    record is forgotten (`POST …/without-computer/:lane/moved`), which keeps
  *    everything that moved to this machine's key.
@@ -68,6 +69,7 @@ import type {
 } from "../../../../desktop/src/shared/cloudKeptLaneRestore";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
+import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
 import { restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
 import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded } from "./cloudLaneBackup";
@@ -169,18 +171,22 @@ type LaneRow = {
   elsewhere: boolean;
 };
 
-/** The lane's saved chats and CLIs to bring back, newest first. */
+/** The saved transcript of one of the chats' subagents, not under this machine's key yet. */
+type SubagentCopy = Pick<LaneRow, "chatId" | "fromMachineKey">;
+
+/** The lane's saved chats and CLIs to bring back, newest first, and the transcripts their subagents left. */
 async function laneRows(
   api: CloudApiClient,
   machineKey: string,
   kept: CloudLaneWithoutComputer,
   hasSession: (sessionId: string) => Promise<boolean>,
   logger: Logger,
-): Promise<{ rows: LaneRow[]; complete: boolean }> {
+): Promise<{ rows: LaneRow[]; subagentCopies: SubagentCopy[]; complete: boolean }> {
   // The kept lane's own computer: gone, or (a preview of a release) asleep and about to go.
   const formerKey = kept.formerMachineKey?.toLowerCase() ?? null;
   const fromSource = (key: string, deleted: boolean) => deleted || key.toLowerCase() === formerKey;
   const chats = new Map<string, CloudChatRow>();
+  const subagents = new Map<string, CloudChatRow>();
   // False when a list ran past its page limit or the restore's cap: the rest come back on the next run.
   let complete = true;
   // Two lists of this lane: what is not on this machine yet, and what moved here already (here once its
@@ -193,10 +199,11 @@ async function laneRows(
     for (let page = 0; page < LIST_PAGES; page += 1) {
       const listed = await api.savedChats({ ...scope, laneId: kept.laneId, limit: 500, cursor });
       for (const row of listed.chats) {
-        // A subagent's transcript comes back inside its chat, never as a chat.
-        if (row.laneId !== kept.laneId || isNativeSubagentCopy(row)) continue;
-        const current = chats.get(row.chatId);
-        if (!current || row.updatedAt > current.updatedAt) chats.set(row.chatId, row);
+        if (row.laneId !== kept.laneId) continue;
+        // A subagent's transcript goes with its chat, never as a chat of its own.
+        const found = isNativeSubagentCopy(row) ? subagents : chats;
+        const current = found.get(row.chatId);
+        if (!current || row.updatedAt > current.updatedAt) found.set(row.chatId, row);
       }
       cursor = listed.nextCursor;
       if (!cursor) break;
@@ -279,7 +286,11 @@ async function laneRows(
     }
     out.push(row);
   }
-  return { rows: out, complete };
+  const subagentCopies = [...subagents.values()]
+    // One whose chat is gone has nowhere to show: it goes with the lane's cleanup.
+    .filter((row) => row.parentChatId && chats.has(row.parentChatId) && !sameKey(row.machineKey, machineKey))
+    .map((row): SubagentCopy => ({ chatId: row.chatId, fromMachineKey: row.machineKey }));
+  return { rows: out, subagentCopies, complete };
 }
 
 const historyOf = (restoredWith: CloudChatRestoreResult["restoredWith"]): CloudKeptLaneRestoreHistory | null =>
@@ -450,7 +461,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       record.step = "chats";
       touch();
       // 2. Each chat. One that fails doesn't stop the others; any failure keeps the kept lane.
-      const { rows, complete } = await laneRows(api, machineKey, kept, project.hasSession, logger);
+      const { rows, subagentCopies, complete } = await laneRows(api, machineKey, kept, project.hasSession, logger);
       record.chats = rows.map((row) => ({ chatId: row.chatId, title: row.title, state: row.here ? "restored" : "pending", history: null, error: null }));
       touch();
       for (const [index, row] of rows.entries()) {
@@ -510,6 +521,18 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         logger.warn("cloud.kept_lane_rows_left", { restoreId: record.restoreId, chats: record.chats.length });
         return;
       }
+      // The chats' subagents' transcripts, before the forget deletes what stayed under an old key: an older
+      // server leaves them there, a newer one moved them with their chat and answers "moved already".
+      await runWithConcurrency(subagentCopies, 4, async (sub) => {
+        try {
+          await api.moveSavedChat(sub.fromMachineKey, sub.chatId, { toMachineKey: machineKey });
+        } catch (error) {
+          logger.warn("cloud.kept_lane_subagent_move_failed", { restoreId: record.restoreId, error: errorText(error) });
+          // Refused: it is gone, saved here already, or on a computer that still has it. A retry would hear the same.
+          if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) return;
+          throw new Error(`${BRAND.NAME} couldn't move a subagent's saved transcript to this computer. The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on.`);
+        }
+      });
       // 3. Everything is here: the kept lane goes, and what moved to this key stays.
       record.step = "cleanup";
       touch();

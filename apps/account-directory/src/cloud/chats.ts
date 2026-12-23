@@ -1,4 +1,5 @@
 import {
+  CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_CHAT_MAX_ACCOUNT_BYTES,
   CLOUD_CHAT_MAX_PAGE_PARTS,
   CLOUD_CHAT_MAX_PART_BYTES,
@@ -947,11 +948,21 @@ async function deleteObjectsUnder(bucket: R2Bucket, prefix: string): Promise<num
   }
 }
 
+/** Deletes the transcripts a chat's subagents saved beside it: rows of their own that no list shows (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`). */
+async function deleteSubagentCopies(env: CloudEnv, userId: string, machineKeys: string[], parentChatId: string): Promise<void> {
+  const rows = await env.DB.prepare(`
+    select machine_key, chat_id from cloud_chat_copies
+    where user_id = ? and machine_key in (?, ?) and parent_chat_id = ? and spawn_kind = ?
+  `).bind(userId, machineKeys[0], machineKeys[1], parentChatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND).all<{ machine_key: string; chat_id: string }>();
+  for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false });
+}
+
 /**
  * Deletes one saved chat. A chat the account doesn't have is already deleted.
  * A client that still names the old machine key of a moved chat deletes it
- * where it is now, as its read does (`handleGetChat`); a lane's cleanup
- * (`followMove: false`) deletes only the row under the key it listed.
+ * where it is now, as its read does (`handleGetChat`), and its subagents'
+ * transcripts with it; a lane's cleanup (`followMove: false`) deletes only the
+ * row under the key it listed.
  */
 export async function deleteSavedChat(
   env: CloudEnv,
@@ -966,6 +977,8 @@ export async function deleteSavedChat(
     ?? (options.followMove === false ? null : await movedRow(env, userId, namedMachineKey, chatId));
   if (!row) return false;
   const machineKey = row.machine_key;
+  // First, while the chat itself is still listed: a failure here leaves it to delete again. One can sit under the key the chat moved from.
+  if (options.followMove !== false) await deleteSubagentCopies(env, userId, [machineKey, row.forked_from_machine_key ?? machineKey], chatId);
   // The exact row's delete is the claim, before its parts go: a move that took the row since
   // keeps it under its new key, and its parts with it (a move leaves the parts where they are).
   // The same write records its prefix to sweep, so a sweep that fails is finished by the tick.
@@ -999,9 +1012,10 @@ export async function deleteSavedChat(
  * re-keys the saved chat to the new computer's machine key with its full
  * history. The parts stay where they are, sealed under the first key
  * (`aad_machine_key`), so nothing is uploaded again and the chat lists once.
- * Its queued messages follow it (`moveQueuedMessagesStatement`); its
- * capsule, now used, goes, unless the caller keeps it (`keepCapsule`) and
- * deletes it after its restore. The same move again answers the moved row.
+ * Its queued messages (`moveQueuedMessagesStatement`) and its subagents'
+ * transcripts follow it; its capsule, now used, goes, unless the caller keeps
+ * it (`keepCapsule`) and deletes it after its restore. The same move again
+ * answers the moved row.
  *
  * With no `instanceId`, the person's own signed-in machine takes the chat
  * (a kept lane moved to it): only from a deleted computer's key, only to one
@@ -1054,6 +1068,18 @@ async function handleMove(request: Request, env: CloudEnv, userId: string, machi
         aad_machine_key = coalesce(aad_machine_key, machine_key), updated_at = ?
       where user_id = ? and machine_key = ? and chat_id = ?
     `).bind(toMachineKey, targetInstanceId, machineKey, chatId, now, userId, machineKey, chatId),
+    // Its subagents' transcripts go with it, only when it moved: they are read under the chat's key, and a
+    // lane's cleanup deletes what stays under the old one. A transcript saved under the new key already wins.
+    env.DB.prepare(`
+      update cloud_chat_copies set machine_key = ?, instance_id = ?, forked_from_machine_key = ?, forked_from_chat_id = chat_id,
+        aad_machine_key = coalesce(aad_machine_key, machine_key), updated_at = ?
+      where user_id = ? and machine_key = ? and parent_chat_id = ? and spawn_kind = ?
+        and exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ? and forked_from_machine_key = ?)
+        and chat_id not in (select chat_id from cloud_chat_copies where user_id = ? and machine_key = ?)
+    `).bind(
+      toMachineKey, targetInstanceId, machineKey, now, userId, machineKey, chatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
+      userId, toMachineKey, chatId, machineKey, userId, toMachineKey,
+    ),
     moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId, instanceId: targetInstanceId, now }),
   ]);
   if ((moved[0]?.meta?.changes ?? 0) !== 1) return notFound();
