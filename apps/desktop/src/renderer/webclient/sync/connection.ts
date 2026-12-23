@@ -2268,6 +2268,10 @@ export class SyncConnection {
   private handleReturn(quietMs: number): void {
     if (!visible(this.documentRef)) return;
     this.networkChangedWhileHidden = false;
+    // A look at another tab for a moment changes no wait. Otherwise the waits so far were for a computer nobody could
+    // reach from here: start over, also for the wait after an attempt that runs now, or a link that drops now.
+    const brief = Date.now() - this.hiddenAtMs < quietMs;
+    if (!brief) this.backoffMs = BACKOFF_MIN_MS;
     if (this.isConnected()) {
       if (this.closeIfInboundStale(true)) return;
       this.testQuietLink(quietMs);
@@ -2278,10 +2282,6 @@ export class SyncConnection {
       return;
     }
     if (!this.environment || !this.shouldReconnect) return;
-    // A look at another tab for a moment changes no wait. Otherwise the waits so far were for a computer nobody could
-    // reach from here: start over, also for the wait after an attempt that runs now and fails.
-    const brief = Date.now() - this.hiddenAtMs < quietMs;
-    if (!brief) this.backoffMs = BACKOFF_MIN_MS;
     if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
     // No timer: the wait ended while the page was hidden, so the dial is due.
     if (brief && this.reconnectTimer) return;

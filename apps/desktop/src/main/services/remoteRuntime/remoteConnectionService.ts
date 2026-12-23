@@ -856,6 +856,8 @@ export class RemoteConnectionService {
       this.dialTelemetry.noteConnected(targetId, result.route);
       // The machine is back, whoever dialed it.
       this.hostReturnWatches.stop(targetId);
+      // A sleep question from before this link is out of date: its answer must not close the link.
+      if (!result.hostGoingAway) this.asleepChecks.noteAlive(targetId);
       // A connect() in flight ends the hold when it writes "connected";
       // ending it here showed its "connecting" for a moment first.
       if (this.statusById.get(targetId)?.state !== "connecting") this.endDropRecovery(targetId);

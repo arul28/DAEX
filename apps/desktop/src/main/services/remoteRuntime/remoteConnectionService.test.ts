@@ -1956,22 +1956,29 @@ describe("RemoteConnectionService", () => {
     }
   });
 
-  it("drops a stale startup asleepForUse reply when an explicit connect succeeds while the check is in flight", async () => {
+  it("drops a stale asleepForUse reply when the machine connects while the check is in flight", async () => {
     const computer = target("cloud-startup-race", 1_700_000_000);
     const registry = {
       list: () => [computer],
       get: (id: string) => (id === computer.id ? computer : null),
       markConnected: vi.fn(),
     } as unknown as RemoteTargetRegistry;
+    let entryConnected!: (targetId: string, result: RemoteRuntimeConnectResult) => void;
+    let link = "old";
     const pool = {
       connect: vi.fn(async (target: RemoteRuntimeTarget) => connectResult(target)),
       disconnect: vi.fn(),
       onHostStorageWait: vi.fn(() => () => {}),
       onHostUpdatingChange: vi.fn(() => () => {}),
-      onEntryConnected: vi.fn(() => () => {}),
+      onEntryConnected: vi.fn((listener: typeof entryConnected) => {
+        entryConnected = listener;
+        return () => {};
+      }),
       onDialFailed: vi.fn(() => () => {}),
       onEntryEvicted: vi.fn(() => () => {}),
       ...poolConnectStateStubs(),
+      pingOpenLink: async () => { throw pingTimeout(); },
+      shareLinkCheck: (_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true, current: () => link === "old" }),
     } as unknown as RemoteConnectionPool;
     let resolveAsleep!: (value: boolean | null) => void;
     const asleepForUse = vi.fn(() => new Promise<boolean | null>((resolve) => { resolveAsleep = resolve; }));
@@ -1986,6 +1993,16 @@ describe("RemoteConnectionService", () => {
       resolveAsleep(true);
       await Promise.resolve();
       await Promise.resolve();
+      expect(service.snapshot().connections[0]?.state).toBe("connected");
+      expect(pool.disconnect).not.toHaveBeenCalled();
+
+      // A check of a silent link asks again; meanwhile a waiting read opens a new link by itself.
+      service.probeSavedConnections();
+      await vi.waitFor(() => expect(asleepForUse).toHaveBeenCalledTimes(2));
+      link = "new";
+      entryConnected(computer.id, connectResult(computer));
+      resolveAsleep(true);
+      await new Promise((resolve) => setImmediate(resolve));
       expect(service.snapshot().connections[0]?.state).toBe("connected");
       expect(pool.disconnect).not.toHaveBeenCalled();
     } finally {

@@ -166,8 +166,6 @@ type ChatSubscription = {
   payload: SyncChatSubscribePayload;
   handlers: ChatHandlers;
   sinceSeq: number | null;
-  /** Where the history the caller holds ends, sent until a live row or a full snapshot gives a newer position. */
-  heldHistory: Pick<SyncChatSubscribePayload, "sinceSequence" | "generation"> | null;
   bindsActiveProject: boolean;
 };
 
@@ -1057,18 +1055,21 @@ export class AdeSyncClient {
     return await promise;
   }
 
-  subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> = {}, handlers: ChatHandlers = {}): () => void {
+  /**
+   * `firstMaxBytes`: the size of the snapshot this call asks for, when a history read right after it brings the rows.
+   * A subscribe that goes out later (after a reconnect) has no such read, so it asks for `maxBytes`.
+   */
+  subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> & { firstMaxBytes?: number } = {}, handlers: ChatHandlers = {}): () => void {
     const existing = this.chatSubscriptions.get(sessionId);
-    const { sinceSequence, generation, ...payload } = opts;
+    const { firstMaxBytes, ...payload } = opts;
     const subscription: ChatSubscription = {
       payload: { ...payload, sessionId },
       handlers,
       sinceSeq: existing?.sinceSeq ?? null,
-      heldHistory: sinceSequence != null ? { sinceSequence, generation } : null,
       bindsActiveProject: opts.projectId == null && opts.chatScope !== "personal" && opts.chatScope !== "bot",
     };
     this.chatSubscriptions.set(sessionId, subscription);
-    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription);
+    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription, false, firstMaxBytes);
     return () => this.unsubscribeChat(sessionId);
   }
 
@@ -1812,10 +1813,7 @@ export class AdeSyncClient {
   private handleChatSnapshot(payload: SyncChatSubscribeSnapshotPayload): void {
     const subscription = this.chatSubscriptions.get(payload.sessionId);
     if (!subscription) return;
-    if (!payload.resumed) {
-      subscription.sinceSeq = null;
-      subscription.heldHistory = null;
-    }
+    if (!payload.resumed) subscription.sinceSeq = null;
     for (const event of payload.events) {
       const seq = (event as SyncChatEventPayload).seq;
       if (typeof seq === "number") subscription.sinceSeq = Math.max(subscription.sinceSeq ?? 0, seq);
@@ -2011,7 +2009,7 @@ export class AdeSyncClient {
     else pending.reject(new AdeSyncError(payload.message ?? "Project switch failed.", "project_switch_failed", payload));
   }
 
-  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false): void {
+  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false, maxBytes = subscription.payload.maxBytes): void {
     if (!this.connection.isConnected()) return;
     try {
       this.connection.send({
@@ -2021,7 +2019,8 @@ export class AdeSyncClient {
           : subscription.payload.projectId ?? null,
         payload: {
           ...subscription.payload,
-          ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : subscription.heldHistory),
+          ...(maxBytes != null ? { maxBytes } : {}),
+          ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : {}),
         },
       });
     } catch (error) {
