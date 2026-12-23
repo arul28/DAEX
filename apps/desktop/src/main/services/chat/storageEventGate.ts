@@ -18,7 +18,8 @@ import {
  * runs once; one that throws is reported and never run again.
  *
  * The line ends at a time limit or a size limit: it is dropped whole, and
- * `onLimit` stops the turn. An agent that sends nothing is never stopped here.
+ * `onLimit` stops the turn. An agent that sends nothing, or that is at rest, is
+ * never stopped by the time limit.
  */
 
 /** About ten times what a fast agent streams in the time limit. */
@@ -58,6 +59,8 @@ export function createStorageEventGate(options: {
   /** The line was dropped. `lostEvents`: how many events were in it. */
   onLimit: (error: StorageNotAnsweringError, info: { lostEvents: number; reason: "time" | "size" }) => void;
   onStepError: (error: unknown) => void;
+  /** Whether the time limit has a turn to stop. An agent at rest waits on, up to the size limit. */
+  turnRunning: () => boolean;
   limitMs?: number;
   maxSteps?: number;
   maxBytes?: number;
@@ -114,8 +117,12 @@ export function createStorageEventGate(options: {
         const outcome = await whenStorageAnswers(root, { timeoutMs: deadline - Date.now(), signal: own.signal });
         if (own.signal.aborted) return;
         if (outcome === "timeout") {
-          giveUp("time");
-          return;
+          if (options.turnRunning()) {
+            giveUp("time");
+            return;
+          }
+          deadline = Date.now() + limitMs;
+          continue;
         }
       }
       await new Promise<void>((resolve) => setImmediate(resolve));

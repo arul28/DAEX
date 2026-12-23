@@ -18813,6 +18813,7 @@ export function createAgentChatService(args: {
       const sessionId = managed.session.id;
       gate = createStorageEventGate({
         roots: () => storageRootsOf(sessionId),
+        turnRunning: () => stopsBehindHeldEvents.has(sessionId) || runtimeMidTurn(managed) || managed.session.status === "active",
         onLimit: (error, { lostEvents, reason }) => {
           const runtime = managed.runtime;
           const stopped = stopsBehindHeldEvents.has(sessionId);
@@ -90260,6 +90261,7 @@ export function createAgentChatService(args: {
     assertExpectedTurn(managed, args.expectedTurnId);
     const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
     const answer: AgentChatInterruptResult = { mode, cancelledQueuedCount: 0 };
+    heldSends.stop(sessionId);
     if (stopsBehindHeldEvents.has(sessionId)) return answer;
     const turnId = runtime.activeTurnId;
     logger.info("agent_chat.stop_behind_held_events", { sessionId, provider: managed.session.provider, turnId });
@@ -90391,8 +90393,9 @@ export function createAgentChatService(args: {
         || totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0;
       try {
         child.stoppedByParentStopAt = Date.now();
-        const childResult = await interruptTree(
-          { sessionId: child.session.id, mode },
+        const childArgs = { sessionId: child.session.id, mode };
+        const childResult = (internalOptions.cancelAutoResume ? stopBehindHeldEvents(childArgs, {}) : null) ?? await interruptTree(
+          childArgs,
           internalOptions.cancelAutoResume ? { cancelAutoResume: true } : {},
           visited,
         );

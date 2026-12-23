@@ -6,7 +6,7 @@ import { isStorageNotAnsweringFailure, setUnansweringRoots, STORAGE_ANSWER_LIMIT
 const DRIVE = path.resolve("/drive/project");
 
 /** A chat's gate, what its steps did in order, and what the limit reported. */
-function gateWith(options: { maxSteps?: number; maxBytes?: number } = {}) {
+function gateWith(options: { maxSteps?: number; maxBytes?: number; turnRunning?: () => boolean } = {}) {
   const ran: string[] = [];
   const limits: Array<{ lostEvents: number; reason: string }> = [];
   const gate = createStorageEventGate({
@@ -17,6 +17,7 @@ function gateWith(options: { maxSteps?: number; maxBytes?: number } = {}) {
       ran.push("limit");
     },
     onStepError: () => ran.push("error reported"),
+    turnRunning: () => true,
     ...options,
   });
   const event = (name: string) => gate.run(() => ran.push(name), { event: true });
@@ -110,6 +111,16 @@ describe("the events of a running agent while its drive does not answer", () => 
     expect(ran).toEqual(["limit"]);
     event("next turn");
     expect(ran).toEqual(["limit", "next turn"]);
+  });
+
+  it("keeps what an agent at rest sent, past the time limit", async () => {
+    const { ran, limits, event } = gateWith({ turnRunning: () => false });
+    setUnansweringRoots([DRIVE]);
+    event("a");
+    await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS * 3);
+    setUnansweringRoots([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect([ran, limits]).toEqual([["a"], []]);
   });
 
   it("lets a reader go on, and runs nothing else, when its agent is gone", async () => {

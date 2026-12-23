@@ -879,7 +879,7 @@ fails at once (see
   once. The turn's end shows behind the held events.
 - **The line ends** after 2 minutes, or at 100,000 events or 64 MB. Its events
   are dropped, the agent stops, and the card's title says that a part of the turn
-  is missing. An agent that sends nothing is not stopped.
+  is missing. An agent that sends nothing, or that is at rest, is not stopped.
 - **Every other provider** can still fail a turn that is running when the drive
   stops, with one card.
 
