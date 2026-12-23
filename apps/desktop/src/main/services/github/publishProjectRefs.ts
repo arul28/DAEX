@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { codedError } from "../../../shared/codedError";
 import { checkGitHistory } from "../git/gitHistorySafety";
 import type { CodeHostRef } from "../../../shared/codeHost";
@@ -27,8 +27,7 @@ type PublishOptions = {
 
 async function callAccountPublishEndpoint(options: PublishOptions,
   step: "start" | "freeze" | "switch" | "abort" | "confirm-computer", body: Record<string, unknown>) {
-  const configured = options.getAccountDirectoryBaseUrl?.()?.trim();
-  const base = configured && resolveTrustedAccountDirectoryBaseUrl(configured);
+  const base = parseTrustedAccountDirectoryBaseUrl(options.getAccountDirectoryBaseUrl?.());
   const bearer = (await options.getAccountAccessToken?.())?.trim();
   const id = options.accountProjectId;
   if (!id || !base || !bearer) throw new Error("Sign in to your DAEX account before publishing.");

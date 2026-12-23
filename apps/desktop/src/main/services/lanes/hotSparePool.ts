@@ -34,11 +34,13 @@ import {
   gitPathSlash,
   HOT_SPARE_POOL_DIR_NAME,
   isAlreadyExistsBranchError,
+  isHotSparePoolInPlace,
   isLockFileStale,
   isPathInsideHotSparePool,
   lockfileHashesMatch,
   quarantineAndRemoveDir,
   readJsonFileSafe,
+  readSpareSlotMeta,
   removeGitAdminDirSafe,
   renameWithWindowsRetry,
   safeRealpathSync,
@@ -327,7 +329,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const effectiveConfig = (): Required<HotSparePoolConfig> => {
     const cfg = getConfig?.();
     const envDisabled = isHotSpareEnvDisabled();
-    const enabled = !envDisabled && cfg?.enabled !== false;
+    const enabled = !envDisabled && cfg?.enabled !== false && isHotSparePoolInPlace(poolRoot);
     const rawTarget = cfg?.targetCount ?? DEFAULT_HOT_SPARE_TARGET_COUNT;
     const targetCount = enabled ? Math.max(0, Math.min(4, Math.floor(rawTarget))) : 0;
     const maxIdleMs = Math.max(60_000, cfg?.maxIdleMs ?? DEFAULT_HOT_SPARE_MAX_IDLE_MS);
@@ -366,10 +368,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     const metas: SpareSlotMeta[] = [];
     for (const name of names) {
       if (!name.endsWith(".meta.json")) continue;
-      const meta = readJsonFileSafe<SpareSlotMeta>(path.join(slotsDir, name));
-      if (meta && meta.version === 1 && typeof meta.slotId === "string") {
-        metas.push(meta);
-      }
+      const meta = readSpareSlotMeta(slotsDir, name.slice(0, -".meta.json".length));
+      if (meta) metas.push(meta);
     }
     return metas;
   };
@@ -787,7 +787,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       const dir = slotDirPath(slotId);
       const metaFile = slotMetaPath(slotId);
-      const freshMeta = readJsonFileSafe<SpareSlotMeta>(metaFile);
+      const freshMeta = readSpareSlotMeta(slotsDir, slotId);
       const oldAdminDir = freshMeta
         ? path.join(eligibility.commonGitDir, "worktrees", freshMeta.gitWorktreeId)
         : null;

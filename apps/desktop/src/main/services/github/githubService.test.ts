@@ -3338,7 +3338,7 @@ describe("githubService.getAppInstallationStatus", () => {
       credentialStore,
       getAccountAccessToken: async () => "clerk-account-token",
       getAccountUserId: () => "user_1",
-      getAccountDirectoryBaseUrl: () => null,
+      getAccountDirectoryBaseUrl: () => "https://directory.example",
     });
     const relayBearers = () => mockFetch.mock.calls
       .filter(([input]) => String(input).endsWith("/status"))
@@ -3358,6 +3358,7 @@ describe("githubService.getAppInstallationStatus", () => {
 
   it("keeps supporting legacy project-token relay installation checks", async () => {
     process.env.ADE_GITHUB_TOKEN = "ghp_user_token";
+    process.env.ADE_GITHUB_RELAY_API_BASE_URL = "https://relay.example.com/";
     mockFetch.mockResolvedValueOnce(jsonResponse(200, {
       installed: true,
       state: "configured",
@@ -3368,7 +3369,8 @@ describe("githubService.getAppInstallationStatus", () => {
     }));
     const service = makeService({
       githubRelaySecretReader: (ref) => {
-        if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
+        // Only the environment names the relay.
+        if (ref === "automations.githubRelay.apiBaseUrl") return "https://project.example/";
         if (ref === "automations.githubRelay.accessToken") return "relay-token";
         if (ref === "automations.githubRelay.remoteProjectId") return "project-1";
         return null;
@@ -3398,6 +3400,7 @@ describe("githubService.getAppInstallationStatus", () => {
   });
 
   it("asks the legacy relay for a live GitHub App status refresh when forced", async () => {
+    process.env.ADE_GITHUB_RELAY_API_BASE_URL = "https://relay.example.com/";
     mockFetch.mockResolvedValueOnce(jsonResponse(200, {
       installed: false,
       state: "not_installed",
@@ -3405,7 +3408,6 @@ describe("githubService.getAppInstallationStatus", () => {
     }));
     const service = makeService({
       githubRelaySecretReader: (ref) => {
-        if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
         if (ref === "automations.githubRelay.accessToken") return "relay-token";
         if (ref === "automations.githubRelay.remoteProjectId") return "project-1";
         return null;

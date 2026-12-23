@@ -695,7 +695,7 @@ function normalizeOAuthConfig(config: AccountOAuthConfig): AccountOAuthConfig {
   const clientId = config.clientId.trim();
   if (!issuer || !clientId) {
     throw new Error(
-      `${BRAND.NAME} account login is not configured. Set CLERK_ISSUER and CLERK_OAUTH_CLIENT_ID in ${BRAND.NAME} project secrets or the daemon environment.`,
+      `${BRAND.NAME} account login is not configured. Set CLERK_ISSUER and CLERK_OAUTH_CLIENT_ID in the environment of the ${BRAND.NAME} process.`,
     );
   }
   let parsed: URL;
@@ -751,7 +751,7 @@ function normalizeDeviceBridgeUrl(rawUrl: string): string {
   const normalized = rawUrl.trim().replace(/\/+$/, "");
   if (!normalized) {
     throw new Error(
-      `${BRAND.NAME} account device login is not configured. Set ADE_ACCOUNT_DIRECTORY_URL in ${BRAND.NAME} project secrets or the daemon environment.`,
+      `${BRAND.NAME} account device login is not configured. Set ADE_ACCOUNT_DIRECTORY_URL to an https address in the environment of the ${BRAND.NAME} process.`,
     );
   }
   let parsed: URL;

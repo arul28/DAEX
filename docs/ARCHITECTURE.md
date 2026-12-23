@@ -1368,7 +1368,7 @@ settings, the vault) does not use this path; clients read it from the Workers.
 Connect races LAN, Tailscale and Relay; only `hello_ok` wins. Chat events carry
 a per-session `seq` used as a resume cursor (unique only within one runtime
 life). Writes go through `command` / `command_ack` / `command_result`. Pairing
-uses a 6-digit PIN once (`.ade/secrets/sync-pin.json`), then a per-device
+uses a 6-digit PIN once (`~/.ade/secrets/sync-pin.json`), then a per-device
 secret; the QR is a v3 URL. Details:
 [ios-companion](./features/sync-and-multi-device/ios-companion.md).
 

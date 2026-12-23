@@ -161,10 +161,9 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-export function resolveWebhookRelayBaseUrl(db: Pick<AdeDb, "getJson">): string {
-  const stored = db.getJson<unknown>("automations.webhookRelay.apiBaseUrl");
-  const configured = typeof stored === "string" && stored.trim() ? stored.trim() : null;
-  return (configured || process.env[WEBHOOK_RELAY_API_BASE_ENV_KEY]?.trim() || DEFAULT_GITHUB_RELAY_API_BASE_URL).replace(/\/+$/, "");
+/** From this computer's environment, else DAEX's own; the same for every project. */
+export function resolveWebhookRelayBaseUrl(): string {
+  return (process.env[WEBHOOK_RELAY_API_BASE_ENV_KEY]?.trim() || DEFAULT_GITHUB_RELAY_API_BASE_URL).replace(/\/+$/, "");
 }
 
 /** Outcomes that started no agent on purpose: what the "0 tokens" count adds up. */
@@ -183,7 +182,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const rateWindows = new Map<string, { windowStart: number; count: number; loggedThisWindow: boolean }>();
 
-  const relayBaseUrl = () => resolveWebhookRelayBaseUrl(deps.db);
+  const relayBaseUrl = resolveWebhookRelayBaseUrl;
 
   // -------------------------------------------------------------------------
   // Hooks (URL tokens). Machine-local: the token never syncs, so only the

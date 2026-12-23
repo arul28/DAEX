@@ -5,6 +5,8 @@ import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
+import { normalizeDepRootRelPath } from "./depTreeManifest";
+import type { SpareSlotMeta } from "./hotSparePool";
 import { removeLaneTrashInBackground } from "./laneFolderRemoval";
 
 /**
@@ -249,6 +251,47 @@ export function readJsonFileSafe<T>(filePath: string): T | null {
     return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
   } catch {
     return null;
+  }
+}
+
+/** The name of a slot: the pool gives one to each spare. */
+export function isSpareSlotId(slotId: string): boolean {
+  return /^spare-[0-9a-f]{8}$/.test(slotId);
+}
+
+/**
+ * The slot file of `slotId`, or null when it does not describe a slot of this
+ * pool. The pool moves and deletes the folders that a slot file names, so each
+ * name must be one that the pool gives: the slot is the one the file is named
+ * after, the git record belongs to that slot, and each dependency folder is a
+ * path below the slot.
+ */
+export function readSpareSlotMeta(slotsDir: string, slotId: string): SpareSlotMeta | null {
+  if (!isSpareSlotId(slotId)) return null;
+  const meta = readJsonFileSafe<Partial<SpareSlotMeta>>(path.join(slotsDir, `${slotId}.meta.json`));
+  if (!meta || meta.version !== 1 || meta.slotId !== slotId) return null;
+  if (typeof meta.state !== "string" || typeof meta.baseSha !== "string") return null;
+  if (typeof meta.createdAt !== "string" || typeof meta.lastUsedAt !== "string") return null;
+  // `git worktree add` names its record after the folder and adds a number when the name is taken.
+  if (typeof meta.gitWorktreeId !== "string") return null;
+  if (!new RegExp(`^(?:ade-)?${slotId}\\d*$`).test(meta.gitWorktreeId)) return null;
+  if (!Array.isArray(meta.depRoots)) return null;
+  if (!meta.depRoots.every((root) => typeof root === "string" && normalizeDepRootRelPath(root) === root)) return null;
+  if (!meta.lockfileHashes || typeof meta.lockfileHashes !== "object") return null;
+  if (meta.depManifestFile !== undefined && meta.depManifestFile !== `${slotId}.dep-manifest.json`) return null;
+  return meta as SpareSlotMeta;
+}
+
+/**
+ * Whether the pool is a real folder with real folders in it. A link leads to a
+ * folder that is not the pool's, and the pool deletes what its folders hold.
+ */
+export function isHotSparePoolInPlace(poolRoot: string): boolean {
+  try {
+    if (fs.lstatSync(poolRoot).isSymbolicLink()) return false;
+    return !fs.readdirSync(poolRoot, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
   }
 }
 

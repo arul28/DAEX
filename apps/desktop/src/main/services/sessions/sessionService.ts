@@ -3040,7 +3040,7 @@ export function createSessionService({
       reopenRow(sessionId, "any-non-running");
     },
 
-    reattach(args: { sessionId: string; ptyId: string | null; startedAt: string; ownerPid?: number | null; ownerProcessStartedAt?: string | null }): TerminalSessionSummary | null {
+    reattach(args: { sessionId: string; ptyId: string | null; startedAt: string; ownerPid?: number | null; ownerProcessStartedAt?: string | null; transcriptPath?: string }): TerminalSessionSummary | null {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       if (!sessionId) return null;
       const ownerPid = normalizeOwnerPid(args.ownerPid);
@@ -3048,6 +3048,9 @@ export function createSessionService({
       const ownerSql = args.ownerPid !== undefined || args.ownerProcessStartedAt !== undefined
         ? ",\n              owner_pid = ?,\n              owner_process_started_at = ?"
         : "";
+      if (args.transcriptPath) {
+        db.run("update terminal_sessions set transcript_path = ? where id = ?", [args.transcriptPath, sessionId]);
+      }
       db.run(
         `
           update terminal_sessions

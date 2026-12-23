@@ -13502,7 +13502,6 @@ export function registerIpc({
   // service in main and only ever exposes the token-free surface to the
   // renderer — getToken is deliberately never wired here.
   const accountBridge = createAccountBridge({
-    getProjectRoot: () => getCtx().project.rootPath ?? null,
     reconcileAccountOwnership: (currentOwnerUserId, reconcileOptions) => {
       const signedOut = !currentOwnerUserId && reconcileOptions?.signedOut === true;
       try {

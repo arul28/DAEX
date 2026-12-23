@@ -185,13 +185,14 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
     const projectRootA = makeProjectRoot("ade-sync-service-app-state-a-");
     const projectRootB = makeProjectRoot("ade-sync-service-app-state-b-");
     const appPairingDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-service-app-state-"));
-    fs.mkdirSync(path.join(projectRootA, ".ade", "secrets"), { recursive: true });
-    fs.writeFileSync(path.join(projectRootA, ".ade", "secrets", "sync-bootstrap-token"), "legacy-token\n", "utf8");
-    fs.writeFileSync(path.join(projectRootA, ".ade", "secrets", "sync-pin.json"), JSON.stringify({
-      pin: "123456",
-      updatedAt: "2026-04-24T00:00:00.000Z",
-    }), "utf8");
-    fs.writeFileSync(path.join(projectRootA, ".ade", "secrets", "sync-paired-devices.json"), "{}\n", "utf8");
+    const writePairingState = (dir: string, token: string, pin: string, deviceId: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "sync-bootstrap-token"), `${token}\n`, "utf8");
+      fs.writeFileSync(path.join(dir, "sync-pin.json"), JSON.stringify({ pin, updatedAt: "2026-04-24T00:00:00.000Z" }), "utf8");
+      fs.writeFileSync(path.join(dir, "sync-paired-devices.json"), JSON.stringify({ [deviceId]: { secretHash: "h" } }), "utf8");
+    };
+    writePairingState(appPairingDir, "app-token", "123456", "app-phone");
+    writePairingState(path.join(projectRootA, ".ade", "secrets"), "project-token", "654321", "project-phone");
 
     const dbA = await openKvDb(path.join(projectRootA, ".ade", "ade.db"), createLogger() as any);
     const dbB = await openKvDb(path.join(projectRootB, ".ade", "ade.db"), createLogger() as any);
@@ -227,11 +228,12 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       dbB.close();
     });
 
-    expect(fs.readFileSync(path.join(appPairingDir, "sync-bootstrap-token"), "utf8").trim()).toBe("legacy-token");
-    expect(fs.existsSync(path.join(appPairingDir, "sync-paired-devices.json"))).toBe(true);
-    expect((await serviceA.getStatus()).bootstrapToken).toBe("legacy-token");
+    // Only this computer's own folder counts, and a project's files never join it.
+    expect(fs.readFileSync(path.join(appPairingDir, "sync-bootstrap-token"), "utf8").trim()).toBe("app-token");
+    expect(fs.readFileSync(path.join(appPairingDir, "sync-paired-devices.json"), "utf8")).not.toContain("project-phone");
+    expect((await serviceA.getStatus()).bootstrapToken).toBe("app-token");
     expect((await serviceA.getStatus()).pairingPinConfigured).toBe(true);
-    expect((await serviceB.getStatus()).bootstrapToken).toBe("legacy-token");
+    expect((await serviceB.getStatus()).bootstrapToken).toBe("app-token");
     expect((await serviceB.getStatus()).pairingPinConfigured).toBe(true);
     expect(serviceA.getPin()).toBe("123456");
     // serviceB sees the same on-disk pin file but only the host that performed
@@ -255,6 +257,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -402,6 +405,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -969,6 +973,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -1090,6 +1095,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -1127,6 +1133,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -1223,59 +1230,6 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
     expect(enabledStatus.pairingConnectInfo).toBeTruthy();
   }, windowsScaledTimeout(30_000));
 
-  it("does not overwrite an existing app-level pairing file when a legacy file is also present", async () => {
-    const projectRoot = makeProjectRoot("ade-sync-service-no-overwrite-");
-    const appPairingDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sync-service-no-overwrite-app-"));
-
-    fs.mkdirSync(path.join(projectRoot, ".ade", "secrets"), { recursive: true });
-    fs.writeFileSync(
-      path.join(projectRoot, ".ade", "secrets", "sync-bootstrap-token"),
-      "legacy-token\n",
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(appPairingDir, "sync-bootstrap-token"),
-      "app-token\n",
-      "utf8",
-    );
-
-    const db = await openKvDb(
-      path.join(projectRoot, ".ade", "ade.db"),
-      createLogger() as any,
-    );
-
-    const service = createSyncService({
-      db,
-      logger: createLogger() as any,
-      projectRoot,
-      phonePairingStateDir: appPairingDir,
-      fileService: { dispose: () => {} } as any,
-      laneService: { list: async () => [] } as any,
-      prService: {} as any,
-      sessionService: { list: () => [] } as any,
-      ptyService: {} as any,
-      computerUseArtifactBrokerService: {} as any,
-      agentChatService: { listSessions: async () => [] } as any,
-      hostStartupEnabled: true,
-    } as any);
-
-    activeDisposers.push(async () => {
-      await service.dispose();
-      db.close();
-    });
-
-    expect(
-      fs.readFileSync(path.join(appPairingDir, "sync-bootstrap-token"), "utf8").trim(),
-    ).toBe("app-token");
-    expect(
-      fs.readFileSync(
-        path.join(projectRoot, ".ade", "secrets", "sync-bootstrap-token"),
-        "utf8",
-      ).trim(),
-    ).toBe("legacy-token");
-    expect((await service.getStatus()).bootstrapToken).toBe("app-token");
-  }, windowsScaledTimeout(30_000));
-
   it("rejects PIN changes when CRDT sync is unavailable", async () => {
     const projectRoot = makeProjectRoot("ade-sync-service-crdt-disabled-");
     const db = await openKvDb(
@@ -1288,6 +1242,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -1397,6 +1352,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       fileService: { dispose: () => {} } as any,
       laneService: {
         list: async () => [],
@@ -1481,6 +1437,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       localDeviceIdPath,
       fileService: { dispose: () => {} } as any,
       laneService: {
@@ -1560,6 +1517,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       db,
       logger: createLogger() as any,
       projectRoot,
+      phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
       localDeviceIdPath,
       fileService: { dispose: () => {} } as any,
       laneService: {
@@ -1589,7 +1547,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
   }, windowsScaledTimeout(30_000));
 
   describe("cooperative brain election", () => {
-    it("leaves a fresh remote brain cluster row untouched", async () => {
+    it("leaves a fresh remote brain cluster row untouched and dials only a brain this computer joined", async () => {
       const projectRoot = makeProjectRoot("ade-sync-service-fresh-remote-cluster-");
       const db = await openKvDb(
         path.join(projectRoot, ".ade", "ade.db"),
@@ -1609,10 +1567,10 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
           now,
           now,
           now,
-          "10.0.0.9",
+          "brain.invalid",
           8787,
           null,
-          JSON.stringify(["10.0.0.9"]),
+          JSON.stringify([]),
           JSON.stringify({}),
         ],
       );
@@ -1622,10 +1580,15 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
         ["default", "remote-brain", 5, now, "remote-brain"],
       );
 
+      const logger = { ...createLogger(), warn: vi.fn() };
+      const phonePairingStateDir = path.join(projectRoot, ".ade", "secrets");
+      fs.mkdirSync(phonePairingStateDir, { recursive: true });
+      fs.writeFileSync(path.join(phonePairingStateDir, "sync-bootstrap-token"), "local-bootstrap-token\n", "utf8");
       const service = createSyncService({
         db,
-        logger: createLogger() as any,
+        logger: logger as any,
         projectRoot,
+        phonePairingStateDir,
         fileService: { dispose: () => {} } as any,
         laneService: { list: async () => [] } as any,
         prService: {} as any,
@@ -1646,6 +1609,8 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
       expect(status.clusterState?.brainDeviceId).toBe("remote-brain");
       expect(status.clusterState?.brainEpoch).toBe(5);
       expect(createSyncHostServiceMock).not.toHaveBeenCalled();
+      // This computer saved no connection to that brain, so nothing dials it.
+      expect(logger.warn).not.toHaveBeenCalledWith("sync.role.viewer_connect_failed", expect.anything());
     }, windowsScaledTimeout(30_000));
 
     it("reassigns a stale remote brain cluster row to the local device", async () => {
@@ -1687,6 +1652,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
         db,
         logger: createLogger() as any,
         projectRoot,
+        phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
         fileService: { dispose: () => {} } as any,
         laneService: { list: async () => [] } as any,
         prService: {} as any,
@@ -1765,6 +1731,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
         db,
         logger: createLogger() as any,
         projectRoot,
+        phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
         fileService: { dispose: () => {} } as any,
         laneService: { list: async () => [] } as any,
         prService: {} as any,
@@ -1800,6 +1767,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncService", () => {
         db,
         logger: createLogger() as any,
         projectRoot,
+        phonePairingStateDir: path.join(projectRoot, ".ade", "secrets"),
         fileService: { dispose: () => {} } as any,
         laneService: { list: async () => [] } as any,
         prService: {} as any,

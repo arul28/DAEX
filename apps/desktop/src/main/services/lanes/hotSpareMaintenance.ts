@@ -4,10 +4,12 @@ import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import {
   acquireExclusiveLockFile,
+  isHotSparePoolInPlace,
   isLockFileStale,
   isPathInsideHotSparePool,
+  isSpareSlotId,
   quarantineAndRemoveDir,
-  readJsonFileSafe,
+  readSpareSlotMeta,
   removeGitAdminDirSafe,
   STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
@@ -72,7 +74,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     evictedSpares: 0,
   };
 
-  if (!fs.existsSync(poolRoot)) return result;
+  if (!fs.existsSync(poolRoot) || !isHotSparePoolInPlace(poolRoot)) return result;
 
   const slotDirPath = (slotId: string) => path.join(slotsDir, slotId);
   const slotMetaPath = (slotId: string) => path.join(slotsDir, `${slotId}.meta.json`);
@@ -133,7 +135,11 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         continue;
       }
       const metaPath = path.join(slotsDir, entry.name);
-      const meta = readJsonFileSafe<SpareSlotMeta>(metaPath);
+      if (!isSpareSlotId(slotId)) {
+        fs.rmSync(metaPath, { force: true });
+        continue;
+      }
+      const meta = readSpareSlotMeta(slotsDir, slotId);
       const dir = slotDirPath(slotId);
       const adminExists = Boolean(
         meta && commonGitDir && fs.existsSync(path.join(commonGitDir, "worktrees", meta.gitWorktreeId)),

@@ -25,7 +25,7 @@ import type { Logger } from "../logging/logger";
 import { resolvePathWithinRoot } from "../shared/utils";
 import { createLogIntegrityService, type LogIntegrityService } from "./logIntegrityService";
 import { BRAND } from "../../../shared/brand";
-import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs, lstatOrNull } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
 
 type RepairOptions = {
@@ -288,7 +288,13 @@ function ensureDir(dirPath: string, relativePath: string, actions: AdeSyncAction
   }
 }
 
+/** A file DAEX makes is a file of its own: a link that has its name makes way. */
+function removeLinkAt(filePath: string): void {
+  if (lstatOrNull(filePath)?.isSymbolicLink()) fs.unlinkSync(filePath);
+}
+
 function ensureFile(filePath: string, body: string, relativePath: string, actions: AdeSyncAction[]): void {
+  removeLinkAt(filePath);
   if (!fs.existsSync(filePath)) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, body, "utf8");
@@ -304,17 +310,10 @@ function ensureFile(filePath: string, body: string, relativePath: string, action
 
 function ensureFileIfMissing(filePath: string, body: string, relativePath: string, actions: AdeSyncAction[]): void {
   if (fs.existsSync(filePath)) return;
+  removeLinkAt(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, body, "utf8");
   actions.push({ kind: "create_file", relativePath });
-}
-
-function moveIfExists(sourcePath: string, destinationPath: string, relativePath: string, actions: AdeSyncAction[]): void {
-  if (!fs.existsSync(sourcePath) || sourcePath === destinationPath) return;
-  fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-  fs.rmSync(destinationPath, { recursive: true, force: true });
-  fs.renameSync(sourcePath, destinationPath);
-  actions.push({ kind: "move", relativePath, detail: `${path.basename(sourcePath)} -> ${path.relative(path.dirname(destinationPath), destinationPath)}` });
 }
 
 function deleteIfExists(targetPath: string, relativePath: string, actions: AdeSyncAction[]): void {
@@ -323,29 +322,7 @@ function deleteIfExists(targetPath: string, relativePath: string, actions: AdeSy
   actions.push({ kind: "delete", relativePath });
 }
 
-function repairLegacyPaths(paths: AdeLayoutPaths, actions: AdeSyncAction[]): void {
-  moveIfExists(path.join(paths.adeDir, "logs"), paths.logsDir, "transcripts/logs", actions);
-  moveIfExists(path.join(paths.adeDir, "chat-transcripts"), paths.chatTranscriptsDir, "transcripts/chat", actions);
-  moveIfExists(path.join(paths.adeDir, "chat-sessions"), paths.chatSessionsDir, "cache/chat-sessions", actions);
-  moveIfExists(path.join(paths.adeDir, "orchestrator"), paths.orchestratorCacheDir, "cache/orchestrator", actions);
-  moveIfExists(path.join(paths.adeDir, "packs"), paths.packsDir, "artifacts/packs", actions);
-  moveIfExists(path.join(paths.adeDir, "log-bundles"), paths.logBundlesDir, "artifacts/log-bundles", actions);
-  moveIfExists(path.join(paths.adeDir, "github"), paths.githubSecretsDir, "secrets/github", actions);
-  moveIfExists(path.join(paths.adeDir, "api-keys.json"), path.join(paths.secretsDir, "api-keys.json"), "secrets/api-keys.json", actions);
-
-  const legacyFiles = fs.existsSync(paths.adeDir) ? fs.readdirSync(paths.adeDir) : [];
-  for (const fileName of legacyFiles) {
-    if (fileName.startsWith("coordinator-checkpoint-") && fileName.endsWith(".json")) {
-      moveIfExists(
-        path.join(paths.adeDir, fileName),
-        path.join(paths.orchestratorCacheDir, fileName),
-        path.join("cache/orchestrator", fileName),
-        actions
-      );
-    }
-  }
-
-  deleteIfExists(path.join(paths.adeDir, "README.txt"), "README.txt", actions);
+function removeStrayFiles(paths: AdeLayoutPaths, actions: AdeSyncAction[]): void {
   deleteIfExists(path.join(paths.adeDir, ".DS_Store"), ".DS_Store", actions);
   deleteIfExists(path.join(paths.historyDir, ".DS_Store"), "history/.DS_Store", actions);
   deleteIfExists(path.join(paths.logsDir, ".DS_Store"), "transcripts/logs/.DS_Store", actions);
@@ -468,7 +445,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     }
   }
 
-  repairLegacyPaths(paths, actions);
+  removeStrayFiles(paths, actions);
 
   ensureDir(paths.logsDir, "transcripts/logs", actions);
   ensureDir(paths.testLogsDir, "transcripts/logs/tests", actions);

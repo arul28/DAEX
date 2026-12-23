@@ -809,9 +809,7 @@ export function registerRuntimeBridge({
   const handle = createTrustedIpcHandle(getMachineMainLogger());
   const remoteTargetRegistry = new RemoteTargetRegistry();
   const pairedMachineStore = new DesktopPairedMachineStore();
-  const accountAuthService = getSharedAccountAuthService({
-    projectRoots: () => [],
-  });
+  const accountAuthService = getSharedAccountAuthService();
   const getAccountRelayProof = async (): Promise<{
     userId: string;
     token: string;

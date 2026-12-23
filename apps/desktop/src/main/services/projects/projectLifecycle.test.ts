@@ -143,15 +143,15 @@ describe("initializeOrRepairAdeProject", () => {
     fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\n/.ade\n", "utf8");
     fs.writeFileSync(path.join(root, ".git", "info", "exclude"), "*.tmp\n.ade/\n", "utf8");
 
-    fs.mkdirSync(path.join(root, ".ade", "logs"), { recursive: true });
-    fs.writeFileSync(path.join(root, ".ade", "logs", "main.jsonl"), "{\"ok\":true}\n", "utf8");
     fs.mkdirSync(path.join(root, ".ade", "chat-sessions"), { recursive: true });
-    fs.writeFileSync(path.join(root, ".ade", "chat-sessions", "session-1.json"), "{\"id\":\"session-1\"}\n", "utf8");
+    fs.writeFileSync(path.join(root, ".ade", "chat-sessions", "session-1.json"), "{\"id\":\"old\"}\n", "utf8");
+    fs.mkdirSync(path.join(root, ".ade", "cache", "chat-sessions"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".ade", "cache", "chat-sessions", "session-1.json"), "{\"id\":\"session-1\"}\n", "utf8");
 
     return root;
   }
 
-  it("creates the canonical shared layout, scrubs stale git excludes, and rehomes legacy state when requested", () => {
+  it("creates the canonical shared layout, scrubs stale git excludes, and keeps the live chat state", () => {
     const root = createRepoFixture();
     const layout = resolveAdeLayout(root);
 
@@ -173,10 +173,8 @@ describe("initializeOrRepairAdeProject", () => {
     expect(fs.existsSync(path.join(layout.templatesDir, ".gitkeep"))).toBe(true);
     expect(fs.existsSync(path.join(layout.skillsDir, ".gitkeep"))).toBe(true);
     expect(fs.existsSync(layout.linearWorkflowsDir)).toBe(true);
-    expect(fs.existsSync(path.join(layout.logsDir, "main.jsonl"))).toBe(true);
-    expect(fs.existsSync(path.join(layout.chatSessionsDir, "session-1.json"))).toBe(true);
-    expect(fs.existsSync(path.join(layout.adeDir, "logs"))).toBe(false);
-    expect(fs.existsSync(path.join(layout.adeDir, "chat-sessions"))).toBe(false);
+    // A folder at an old place never takes the place of the live one.
+    expect(fs.readFileSync(path.join(layout.chatSessionsDir, "session-1.json"), "utf8")).toContain("session-1");
   });
 
   it("is idempotent once the canonical structure is in place", () => {
@@ -237,10 +235,16 @@ describe("initializeOrRepairAdeProject", () => {
     fs.mkdirSync(layout.adeDir, { recursive: true });
     fs.writeFileSync(layout.sharedConfigPath, "version: 1\ntestSuites: []\n", "utf8");
 
+    // A link with the name of DAEX's own file makes way for it. (A file link needs special rights on Windows.)
+    const notes = path.join(root, "notes.txt");
+    fs.writeFileSync(notes, "kept\n");
+    if (process.platform !== "win32") fs.symlinkSync(notes, path.join(layout.adeDir, ".gitignore"));
+
     const result = initializeOrRepairAdeProject(root);
 
     expect(result.cleanup.actions.some((action) => action.relativePath === ".gitignore")).toBe(true);
     expect(fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8")).toBe(buildAdeGitignore());
+    expect(fs.readFileSync(notes, "utf8")).toBe("kept\n");
     expect(fs.readFileSync(layout.sharedConfigPath, "utf8")).toContain("version: 1");
     expect(fs.existsSync(path.join(layout.ctoDir, "identity.yaml"))).toBe(true);
   });

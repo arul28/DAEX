@@ -1,5 +1,5 @@
 import { DAEX_SLUG_PATTERN, daexSlugFromRemote } from "../../../shared/codeHost";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 
 /**
  * In-memory client and cache for short-lived (1-hour) `daex_git_v1_` Git proxy
@@ -67,7 +67,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     const sentIn = { signIn, cacheAge };
     let baseUrl: string | null = null;
     try {
-      baseUrl = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+      baseUrl = parseTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl());
     } catch {
       deps.logger?.warn?.("daex_git_token.base_unavailable");
       baseUrl = null;
@@ -179,7 +179,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     if (!DAEX_SLUG_PATTERN.test(slug)) return null;
     const cached = await deps.resolveProjectIdBySlug(slug);
     if (cached) return cached;
-    const base = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+    const base = parseTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl());
     const bearer = await deps.getAccountAccessToken();
     if (!base || !bearer) return null;
     const response = await fetchImpl(new URL("/account/projects?hosted=1", base), {

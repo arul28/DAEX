@@ -140,20 +140,19 @@ again. The text frame `ping` gets `pong` without waking the Durable Object.
 
 ### Self-hosted and legacy project tokens
 
-A self-hosted relay can use project tokens. Put the settings in the project's
-local secret config, not in source:
+A self-hosted relay can use project tokens. Set its address in the environment
+of the computer, as `ADE_GITHUB_RELAY_API_BASE_URL`. Put the other settings in
+the project's local secret config, not in source:
 
 ```yaml
 automations:
   githubRelay:
-    apiBaseUrl: https://ade-github-webhook-relay.<your-subdomain>.workers.dev
     remoteProjectId: <stable-project-id>
     accessToken: ${env:ADE_GITHUB_RELAY_TOKEN}
 ```
 
-The env vars `ADE_GITHUB_RELAY_API_BASE_URL`,
-`ADE_GITHUB_RELAY_REMOTE_PROJECT_ID` and `ADE_GITHUB_RELAY_ACCESS_TOKEN` do the
-same. ADE derives a project token `ade_proj_...` from the relay's
+The env vars `ADE_GITHUB_RELAY_REMOTE_PROJECT_ID` and
+`ADE_GITHUB_RELAY_ACCESS_TOKEN` do the same. ADE derives a project token `ade_proj_...` from the relay's
 `RELAY_ACCESS_TOKEN` and `remoteProjectId`, or sends a derived token as it is.
 
 ## Linear

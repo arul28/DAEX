@@ -781,6 +781,42 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     expect(fs.existsSync(path.join(pool.slotsDir, "spare-dead.claim.lock"))).toBe(false);
   });
 
+  it("recovery drops a slot file that is not about its own slot, and leaves a linked pool folder alone", async () => {
+    const { repoRoot, worktreesDir } = initTestRepo("daex-slotfile-");
+    const pool = createLaneHotSparePool({
+      projectRoot: repoRoot,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger: createLogger(),
+      defaultRacyWaitMs: 0,
+    });
+    const neighbour = path.join(worktreesDir, "neighbour");
+    fs.mkdirSync(path.join(neighbour, "docs"), { recursive: true });
+    fs.mkdirSync(path.join(pool.slotsDir, "spare-0a1b2c3d"), { recursive: true });
+    const slotFile = path.join(pool.slotsDir, "spare-0a1b2c3d.meta.json");
+    fs.writeFileSync(slotFile, JSON.stringify({
+      version: 1,
+      slotId: path.relative(pool.slotsDir, neighbour),
+      state: "ready",
+      baseSha: "0".repeat(40),
+      createdAt: new Date(0).toISOString(),
+      lastUsedAt: new Date(0).toISOString(),
+      gitWorktreeId: "..",
+      depRoots: [],
+      lockfileHashes: {},
+    }));
+
+    await pool.recoverAndMaintain();
+    expect(fs.existsSync(slotFile)).toBe(false);
+    expect(fs.existsSync(path.join(neighbour, "docs"))).toBe(true);
+
+    fs.rmSync(pool.slotsDir, { recursive: true, force: true });
+    // A junction on Windows: it needs no right to make links.
+    fs.symlinkSync(neighbour, pool.slotsDir, "junction");
+    await pool.recoverAndMaintain();
+    expect(fs.existsSync(path.join(neighbour, "docs"))).toBe(true);
+  });
+
   it("advances spare across commits with renames, deletes, chmod +x, and new/retargeted symlinks with 0 mismatches vs fresh worktree add", async () => {
     const { repoRoot, worktreesDir, headSha: baseSha } = initTestRepo("daex-advance-");
     const logger = createLogger();
