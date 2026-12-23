@@ -208,6 +208,10 @@ buffer.
 
 ## Remote viewing and control
 
+Viewers play live video first (see [Live video and input](#live-video-and-input)).
+Older hosts and clients use the JPEG subscription below, and every viewer still
+reads the app's name, windows and drawings from it.
+
 `appControlSyncStream.ts` forwards screencast frames over sync (no encoding):
 `appControl.status`, `appControl.streamSubscribe` (pushes
 `appControl.streamFrame`), `appControl.streamUnsubscribe`, `appControl.streamEnded`.
@@ -229,8 +233,37 @@ to the page and survives closing the viewer. Switching app windows or ending
 the app session clears it. On supported connections, `appControl.streamAck`
 limits how many outstanding frames the host sends while the link is slow.
 
-An agent can still interact with the same app during control. The hosted web
-viewer remains watch-only for App Control.
+An agent can still interact with the same app during control.
+
+### Live video and input
+
+App Control apps and browser tabs share one live view
+(`apps/ade-cli/src/services/surfaceStream/`). It reuses the simulator's stream
+relay: single-use tickets, ACK pacing, bitrate steps on a slow link, late
+joiners and the tunnel route.
+
+| Step | App Control | Browser tab |
+| --- | --- | --- |
+| Watch (a viewer may) | `appControl.streamTicket` | `workTools.browserStreamTicket` |
+| Drive (a controller only) | `appControl.controlGrant` | `workTools.browserControlGrant` |
+| On this computer's desktop app | `work_tools.surfaceStreamTicket`, `surfaceControlGrant` (person only) | the same |
+
+- **Pictures.** The desktop app encodes H.264 in a hidden window
+  (`services/liveVideo/`): a tab from its own capture, an app from its CDP
+  screencast. With no desktop app or no encoder, App Control sends the
+  screencast's JPEGs as binary records at up to 15 fps. A viewer reads the
+  codec from the config record, never from the ticket. An app that reloads or
+  opens another window keeps its viewers: `surfaceFeed.ts` starts the next
+  capture on the same socket and the last picture stays up.
+- **Input.** A socket alone never drives anything. A grant names one viewer,
+  lasts 30 s and is renewed while control is on. `surfaceLiveInput.ts` checks
+  it, the asking device and the app session for every message. One viewer
+  drives at a time; the newest grant wins and the other viewer is told.
+  A held button lifts when the viewer hides or disconnects, or when the grant
+  ends or the app changes. Movement is folded while the page is busy.
+- **Fallback.** A client that gets `SURFACE_STREAM_UNAVAILABLE`, or an older
+  host without the actions, goes back to the JPEG subscription and
+  `appControl.input` on its own.
 
 ## Chat-owned terminal
 
