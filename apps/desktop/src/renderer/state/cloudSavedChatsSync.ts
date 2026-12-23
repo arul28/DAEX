@@ -9,7 +9,6 @@ import { findMachineProject, remoteProjectBindingKey } from "../../shared/projec
 import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
 import type { CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../shared/types/core";
-import type { TerminalSessionSummary } from "../../shared/types";
 import type { LaneSummary } from "../../shared/types/lanes";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
@@ -34,6 +33,7 @@ import {
   isCloudPin,
   isSavedChatsMachineId,
   isSavedChatsPin,
+  patchSavedChatLocations,
   rememberCloudConnectionTarget,
   replaceCloudConnectionTargets,
   registerSavedChatLocation,
@@ -153,6 +153,16 @@ export function noteCloudSavedChatsDeleted(deleted: { laneIds?: readonly string[
     if (deletedChats.has(entry.row.chatId) || (entry.row.laneId && deletedLanes.has(entry.row.laneId))) {
       hydratedSavedChatRows.delete(key);
     }
+  }
+}
+
+/** The account took a change to these saved chats: every row this window holds of them shows it. */
+export function patchCloudSavedChatRows(chatIds: ReadonlySet<string>, patch: Partial<CloudSavedChatRow>): void {
+  patchSavedChatLocations(chatIds, patch);
+  for (const entry of hydratedSavedChatRows.values()) {
+    if (!chatIds.has(entry.row.chatId)) continue;
+    entry.row = { ...entry.row, ...patch };
+    entry.location = { ...entry.location, row: { ...entry.location.row, ...patch } };
   }
 }
 

@@ -469,11 +469,13 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
   `/edits/applied`; an edit made meanwhile stays for the next read. A delete
   there is a normal delete: the chat and its subagents go to that computer's
-  Recently deleted for 30 days. Until then the edit has the last word over the
+  Recently deleted for 30 days. An undo works until the computer has read the
+  delete (`taken_at`). Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
   once the chat is used there again. With the computer deleted, the saved copy itself
-  is changed, or deleted for good (clients ask first). `cron.ts` finishes edits
+  is changed, or deleted for good: the client asks first and sends `permanent`,
+  and a delete without it gets `409 computer_gone`. `cron.ts` finishes edits
   whose computer is gone for a day.
 
 ### Send to an asleep or deleted computer (the message queue)

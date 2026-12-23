@@ -710,6 +710,7 @@ function mockSavedChats(now: number, lanes: LaneSpec[]) {
     projectId: "browser-preview",
     projectRoot: "/home/ade/work/browser-preview",
     lastActivityAt: new Date(now - spec.agoMs).toISOString(),
+    settledAt: null as string | null,
     machineKey: spec.machineKey,
     chatId: spec.chatId,
     instanceId: `inst-${spec.laneId}`,
@@ -728,17 +729,19 @@ function mockSavedChats(now: number, lanes: LaneSpec[]) {
       ["tests", "Price rounding tests"],
     ].map(([id, title]) => chat({ chatId: `saved-${spec.id}-${id}`, machineKey: `mock-${spec.id}`, laneId: mockLaneIdOf(spec), laneName: spec.lane!, title: title!, agoMs: spec.lastActiveAgoMs ?? DAY }))),
   ];
+  /** Deleted while its computer rests: out of the list until an undo. */
+  const deleted = new Set<string>();
   const transcript = (row: (typeof chats)[number]) => [
     { sessionId: row.chatId, timestamp: new Date(row.updatedAt - 60_000).toISOString(), event: { type: "user_message", text: `Tidy up the ${row.laneName} text.` } },
     { sessionId: row.chatId, timestamp: new Date(row.updatedAt).toISOString(), event: { type: "text", text: "Done. I shortened the headings and fixed two typos." } },
   ].map((line) => JSON.stringify(line)).join("\n") + "\n";
   return {
     list: async (args: { projectKey?: string | null }) => ({
-      chats: chats.filter((row) => !args.projectKey || row.projectKey === args.projectKey),
+      chats: chats.filter((row) => !deleted.has(row.chatId) && (!args.projectKey || row.projectKey === args.projectKey)),
       nextCursor: null,
     }),
     read: async (args: { machineKey: string; chatId: string }) => {
-      const row = chats.find((entry) => entry.chatId === args.chatId && entry.machineKey === args.machineKey);
+      const row = chats.find((entry) => !deleted.has(entry.chatId) && entry.chatId === args.chatId && entry.machineKey === args.machineKey);
       return row ? { chat: row, parts: [{ seq: 1, text: transcript(row) }], hasMore: false, nextBefore: null } : null;
     },
     delete: async (args: unknown) => {
@@ -750,14 +753,22 @@ function mockSavedChats(now: number, lanes: LaneSpec[]) {
     },
     settle: async (args: { machineKey: string; chatIds: string[]; settled: boolean }) => {
       console.info("[browser mock] cloud.savedChats.settle", args);
-      return { ok: true as const, chatIds: args.chatIds, settledAt: args.settled ? new Date().toISOString() : null };
+      const settledAt = args.settled ? new Date().toISOString() : null;
+      chats = chats.map((row) => (args.chatIds.includes(row.chatId) ? { ...row, settledAt } : row));
+      return { ok: true as const, chatIds: args.chatIds, settledAt };
     },
     edit: async (args: { machineKey: string; sessionIds: string[]; edit: Record<string, unknown> }) => {
       console.info(`[browser mock] cloud.savedChats.edit ${JSON.stringify(args)}`);
-      const named = (row: (typeof chats)[number]) => row.machineKey === args.machineKey && args.sessionIds.includes(row.chatId);
-      if (args.edit.deleted) chats = chats.filter((row) => !named(row));
-      else chats = chats.map((row) => (named(row) ? { ...row, ...args.edit } : row));
-      return { ok: true as const, sessionIds: args.sessionIds };
+      const wasDeleted = args.edit.deleted === false;
+      const ids = chats
+        .filter((row) => row.machineKey === args.machineKey && args.sessionIds.includes(row.chatId) && deleted.has(row.chatId) === wasDeleted)
+        .map((row) => row.chatId);
+      for (const id of ids) {
+        if (args.edit.deleted) deleted.add(id);
+        else deleted.delete(id);
+      }
+      if (args.edit.deleted === undefined) chats = chats.map((row) => (ids.includes(row.chatId) ? { ...row, ...args.edit } : row));
+      return { ok: true as const, sessionIds: ids };
     },
   };
 }

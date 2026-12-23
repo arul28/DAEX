@@ -3813,6 +3813,12 @@ export async function createAdeRuntime(args: {
     let agentChatService = headlessLinearServices.agentChatService as unknown as ReturnType<typeof createAgentChatService> | null;
     /** The chat service below runs: what a client did to a sleeping computer's chats can be done to them now. */
     let savedEditsReady = false;
+    /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */
+    const settleFromAccount = async (sessionId: string, settledAt: string): Promise<boolean> => {
+      const { settled, abortedBy } = await sessionService.settleSessionReportingAbort(sessionId, { settledAt, source: "user" });
+      if (abortedBy) throw new Error(`settle_${abortedBy}`);
+      return settled;
+    };
     // Saved chats: a cloud computer only. Fed by the chat service's events below.
     const cloudChatUploader = isAdeCloudComputer() && resolvedArgs.chatRuntime === "agent"
       ? createCloudChatUploader({
@@ -3891,7 +3897,7 @@ export async function createAdeRuntime(args: {
             if (!row) return false;
             if (settledAt) {
               if (row.settledAt) return false;
-              return await sessionService.settleSession(sessionId, { settledAt, source: "user" });
+              return await settleFromAccount(sessionId, settledAt);
             }
             if (!row.settledAt && !row.settleOverride) return false;
             return sessionService.unsettleSession(sessionId);
@@ -3917,7 +3923,7 @@ export async function createAdeRuntime(args: {
             } else if (edit.snoozedUntil === null) {
               sessionService.wakeSession(sessionId, "manual");
             }
-            if (edit.settledAt) await sessionService.settleSession(sessionId, { settledAt: edit.settledAt, source: "user" });
+            if (edit.settledAt) await settleFromAccount(sessionId, edit.settledAt);
             else if (edit.settledAt === null) sessionService.unsettleSession(sessionId);
             return true;
           },
@@ -4094,7 +4100,7 @@ export async function createAdeRuntime(args: {
         // The CTO's getBudgetStatus tool reads the same caps and spend.
         getBudgetService: () => spendCapServiceRef,
         // An ADE Cloud computer that the server deletes now takes no new turn (`cloudDeleteFreeze.ts`).
-        ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal() } : {}),
+        ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal(), timedWorkHold: () => cloudChatUploader?.savedChangesHold() ?? null } : {}),
         // A scheduled wake on an ADE Cloud computer that just started: when the chat's provider isn't
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
         // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail
@@ -4449,14 +4455,7 @@ export async function createAdeRuntime(args: {
       }
     }
     agentChatServiceHolder.current = agentChatService;
-    // What a client did to this project's chats while the computer rested, before
-    // their own rows could go up over it. A wake does the same (`cloudComputerRest.ts`).
     savedEditsReady = true;
-    void cloudChatUploader?.applySavedChanges().then((applied) => {
-      if (applied > 0) logger.info("cloud.saved_changes_applied", { applied });
-    }).catch((error: unknown) => {
-      logger.warn("cloud.saved_changes_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
-    });
     if (agentChatService) {
       // The headless chat service (no agent runtime) has neither: it runs no
       // chat, so nothing shares a process and no header waits on a push.
@@ -5662,6 +5661,14 @@ export async function createAdeRuntime(args: {
       "sync-cloud-relay.json",
     );
     const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
+    // What a client did to this project's chats while the computer rested, before
+    // their own rows could go up over it. A wake does the same (`cloudComputerRest.ts`).
+    // Not earlier: the account keeps it under this computer's key, read from the store above.
+    void cloudChatUploader?.applySavedChanges().then((applied) => {
+      if (applied > 0) logger.info("cloud.saved_changes_applied", { applied });
+    }).catch((error: unknown) => {
+      logger.warn("cloud.saved_changes_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
+    });
     const pushPublisherService = getSharedPushPublisherService(pushRelayFilePath, () => {
       const store = createPushRegistrationStore({ filePath: pushRelayFilePath, logger });
       return {

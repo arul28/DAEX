@@ -871,6 +871,8 @@ final class CloudAtRestStore: ObservableObject {
   /// Lane Git summaries by `machineKey|laneId`.
   @Published private(set) var summaries: [String: Read<CloudGitSummary>] = [:]
   private var overviewReadAt: [String: Date] = [:]
+  /// Bumped when a change made here shows: a read that began before it is old.
+  private var sessionEdits = 0
   private var summaryReadAt: [String: Date] = [:]
   /// Saved `@` menus by `machineKey|projectKey|laneId`, and when each was last asked.
   private var mentionMenus: [String: (snapshot: CloudMentionSnapshot?, checkedAt: Date)] = [:]
@@ -959,6 +961,7 @@ final class CloudAtRestStore: ObservableObject {
   /// Shows a change to one saved copy now, before the next read; `change` returns nil for a delete.
   func updateSession(machineKey: String, sessionId: String, _ change: (CloudSessionRow) -> CloudSessionRow?) {
     let key = machineKey.lowercased()
+    sessionEdits += 1
     for (origin, overview) in overviews {
       guard let index = overview.sessions.firstIndex(where: { $0.sessionId == sessionId && $0.machineKey.lowercased() == key }) else { continue }
       var next = overview
@@ -996,8 +999,18 @@ final class CloudAtRestStore: ObservableObject {
     overviewReadAt[origin] = Date()
     let started = generation
     do {
-      let overview = try await client.projectOverview(origin: origin)
+      var edits = sessionEdits
+      var overview = try await client.projectOverview(origin: origin)
+      // A change made while it was read isn't in the answer: read once more.
+      if edits != sessionEdits, started == generation {
+        edits = sessionEdits
+        overview = try await client.projectOverview(origin: origin)
+      }
       guard started == generation else { return }
+      guard edits == sessionEdits else {
+        overviewReadAt.removeValue(forKey: origin)
+        return
+      }
       overviews[origin] = overview
       overviewFailures.removeValue(forKey: origin)
     } catch CloudServerClient.Failure.noAccess {

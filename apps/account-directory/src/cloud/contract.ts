@@ -2309,8 +2309,14 @@ export type CloudSessionEdit = {
   snoozedUntil?: string | null;
   /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
   settled?: boolean;
-  /** True deletes it, its subagents too; false undoes a delete the computer has not done yet. */
+  /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
   deleted?: boolean;
+  /**
+   * With `deleted`: the person was told it can't be undone. A delete whose
+   * computer is gone needs it (else 409 `computer_gone`): only the saved copy
+   * is left. With a computer it changes nothing.
+   */
+  permanent?: boolean;
 };
 
 /** `POST /cloud/chats/:machine/edits` request: one edit for up to `CLOUD_SESSION_EDIT_MAX_IDS` sessions. */
@@ -2320,7 +2326,7 @@ export const CLOUD_SESSION_EDIT_MAX_IDS = 200;
 
 /**
  * Its answer: the sessions that changed. An undo (`deleted: false`) names only
- * the deletes it took back; one left out was done by the computer already, so
+ * the deletes it took back; one left out was read by the computer already, so
  * it comes back from that computer's Recently deleted.
  */
 export type CloudSessionEditResponse = { ok: true; sessionIds: string[] };

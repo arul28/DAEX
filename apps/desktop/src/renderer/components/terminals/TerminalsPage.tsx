@@ -1353,9 +1353,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setSessionActionError("Nothing to delete: stop the selected running sessions first, or use Stop & delete.");
       return;
     }
+    const lost = deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).length;
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
+      message: lost
+        ? `${lost === deletable.length ? "This can't be undone" : `${lost} of them can't come back`}: ${lost === 1 ? "its" : "their"} computer was deleted. Any subagents are deleted too.`
+        : "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -1407,7 +1410,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       .finally(() => {
         setDeletingSessionId((current) => (current === "bulk" ? null : current));
       });
-  }, [deleteSelectedSession, selectedSessions, setSessionActionError, work]);
+  }, [deleteSelectedSession, resolveSessionRuntimePin, selectedSessions, setSessionActionError, work]);
 
   const handleRefreshOrphanSessions = useCallback(() => {
     setSessionActionError(null);

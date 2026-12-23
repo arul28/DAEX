@@ -1411,8 +1411,9 @@ async function buildRosterProject(
   // On a DAEX Cloud computer that holds one lane, a chat in the main checkout is
   // listed in that lane, as in every session list there (`filedInCloudLane`).
   const mainCheckout = isAdeCloudComputer() ? visibleLanes.find((lane) => (lane.lane_type ?? "").trim() === "primary") : undefined;
-  const ownLanes = mainCheckout ? visibleLanes.filter((lane) => lane !== mainCheckout) : [];
-  const listedLaneId = (laneId: string) => (ownLanes.length === 1 && laneId === mainCheckout?.id ? ownLanes[0]!.id : laneId);
+  // Counted before the missing folders go, as the computer itself counts (`getCloudComputerLane`).
+  const ownLanes = mainCheckout ? disk.lanes.filter((lane) => (lane.lane_type ?? "").trim() !== "primary") : [];
+  const listedLaneId = (laneId: string) => (ownLanes.length === 1 && visibleLaneIds.has(ownLanes[0]!.id) && laneId === mainCheckout?.id ? ownLanes[0]!.id : laneId);
 
   const chats: RosterChat[] = [];
   let runningCount = 0;

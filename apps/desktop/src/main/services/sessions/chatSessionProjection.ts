@@ -16,6 +16,8 @@ import { filedInCloudLane, laneIdsListedAs, type CloudComputerLaneReader } from 
 import type { SessionToolUseRecord } from "./sessionToolUseRecord";
 import {
   compareSettledRecencyAsc,
+  mergeSessionsByStartedAtDesc,
+  pageOfMergedSessions,
   resolveSessionPageLimits,
   settledRoomFor,
 } from "./sessionPagination";
@@ -668,9 +670,12 @@ export async function listInCloudLane(
   read: (args: ListSessionsArgs) => Promise<TerminalSessionSummary[]>,
 ): Promise<TerminalSessionSummary[]> {
   const laneIds = args.laneId ? laneIdsListedAs(laneService, args.laneId.trim()) : [];
-  const lists = laneIds.length > 1 ? await Promise.all(laneIds.map((laneId) => read({ ...args, laneId }))) : [await read(args)];
-  const rows = filedInCloudLane(laneService, lists.flat());
-  return lists.length > 1 ? rows.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)) : rows;
+  if (laneIds.length < 2) return filedInCloudLane(laneService, await read(args));
+  const [own, fromMainCheckout] = await Promise.all(laneIds.map((laneId) => read({ ...args, laneId })));
+  const rows = mergeSessionsByStartedAtDesc(own ?? [], fromMainCheckout ?? []);
+  // A parent kept for its subagents is extra to the page, as in each read.
+  const page = pageOfMergedSessions(rows.filter((row) => !row.rescuedSubagentParent), args);
+  return filedInCloudLane(laneService, [...page, ...rows.filter((row) => row.rescuedSubagentParent)]);
 }
 
 async function projectSessionList(

@@ -357,9 +357,15 @@ enum CloudSessionEdit: Encodable, Equatable {
   /// Nil wakes a snoozed one.
   case snoozedUntil(String?)
   case settled(Bool)
-  case deleted
+  /// `permanent`: its computer is deleted and the person was told this can't be undone.
+  case deleted(permanent: Bool)
 
-  private enum CodingKeys: String, CodingKey { case title, pinned, snoozedUntil, settled, deleted }
+  private enum CodingKeys: String, CodingKey { case title, pinned, snoozedUntil, settled, deleted, permanent }
+
+  var isDelete: Bool {
+    if case .deleted = self { return true }
+    return false
+  }
 
   func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
@@ -368,7 +374,9 @@ enum CloudSessionEdit: Encodable, Equatable {
     case .pinned(let pinned): try c.encode(pinned, forKey: .pinned)
     case .snoozedUntil(let until): try c.encode(until, forKey: .snoozedUntil)
     case .settled(let settled): try c.encode(settled, forKey: .settled)
-    case .deleted: try c.encode(true, forKey: .deleted)
+    case .deleted(let permanent):
+      try c.encode(true, forKey: .deleted)
+      if permanent { try c.encode(true, forKey: .permanent) }
     }
   }
 }

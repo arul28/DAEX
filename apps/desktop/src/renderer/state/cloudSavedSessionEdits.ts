@@ -13,7 +13,7 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
 import { cloudConnectionMachineKey, savedChatLocation } from "./cloudSavedChats";
-import { machineOnline, noteCloudSavedChatsDeleted } from "./cloudSavedChatsSync";
+import { machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows } from "./cloudSavedChatsSync";
 import { savedTerminalAddress } from "./cloudSavedTerminals";
 
 /** `/settle` and `/edits` under `/cloud/chats/:m` take at most 200 ids; a group of rows can be larger. */
@@ -25,7 +25,7 @@ const SAVED_SESSIONS_BATCH = 200;
  * moment before the computer does the delete. `seenAt` is when it first did;
  * past `DELETE_WAIT_MS` the delete went wrong there and the row shows again.
  */
-const deletesWaiting = new Map<string, { machineKey: string; seenAt: number | null }>();
+const deletesWaiting = new Map<string, { machineKey: string; seenAt: number | null; deletedWith: string | null }>();
 const DELETE_WAIT_MS = 60_000;
 
 registerAccountOwnedCache("cloud: saved session deletes", () => deletesWaiting.clear());
@@ -84,20 +84,23 @@ function patchSavedRows(machineKey: string, patch: (sessions: TerminalSessionSum
   }
 }
 
-/** Work rows by the saved copy each names (`savedAddress`), then sent in batches the server takes. */
+/** One saved copy of a Work row. A row can have two; `extra` is the one whose failure alone fails nothing. */
+type SavedAddress = { rowId: string; machineKey: string; sessionId: string; extra?: boolean };
+
+/** Sent in batches the server takes. Answers the rows that changed and the rows that did not reach it. */
 async function sendForSavedRows(
-  addresses: ReadonlyArray<{ rowId: string; machineKey: string; sessionId: string }>,
+  addresses: readonly SavedAddress[],
   send: (machineKey: string, sessionIds: string[]) => Promise<readonly string[]>,
 ): Promise<{ changed: Set<string>; failed: string[]; error: unknown }> {
-  const groups = new Map<string, { machineKey: string; rows: Array<{ rowId: string; sessionId: string }> }>();
-  for (const { rowId, machineKey, sessionId } of addresses) {
-    const groupKey = machineKey.toLowerCase();
-    const group = groups.get(groupKey) ?? { machineKey, rows: [] };
-    group.rows.push({ rowId, sessionId });
+  const groups = new Map<string, { machineKey: string; rows: SavedAddress[] }>();
+  for (const address of addresses) {
+    const groupKey = address.machineKey.toLowerCase();
+    const group = groups.get(groupKey) ?? { machineKey: address.machineKey, rows: [] };
+    group.rows.push(address);
     groups.set(groupKey, group);
   }
   const changed = new Set<string>();
-  const failed: string[] = [];
+  const failed = new Set<string>();
   let error: unknown = null;
   for (const group of groups.values()) {
     for (let start = 0; start < group.rows.length; start += SAVED_SESSIONS_BATCH) {
@@ -108,12 +111,13 @@ async function sendForSavedRows(
       } catch (failure) {
         // A later batch failing leaves the earlier ones changed on the
         // server: keep those rows changed (and in Undo), and report the rest.
-        failed.push(...batch.map((row) => row.rowId));
+        for (const row of batch) if (!row.extra) failed.add(row.rowId);
         error ??= failure;
       }
     }
   }
-  return { changed, failed: failed.filter((id) => !changed.has(id)), error };
+  for (const rowId of failed) changed.delete(rowId);
+  return { changed, failed: [...failed], error };
 }
 
 /**
@@ -122,7 +126,7 @@ async function sendForSavedRows(
  * and the computer does the same at its next wake; nothing wakes here. With
  * the computer deleted, the saved copies themselves are changed or deleted.
  * Answers the rows that changed: an undo (`deleted: false`) leaves out a
- * delete the computer has already done.
+ * delete the computer has already taken.
  */
 export async function editSavedCloudSessions(
   machineKey: string,
@@ -132,40 +136,60 @@ export async function editSavedCloudSessions(
 ): Promise<string[]> {
   const api = window.ade?.cloud?.savedChats?.edit;
   if (!isAdeAvailable(api)) throw new Error("Changing a chat while its computer is asleep isn't available right now.");
-  const addresses = [...new Set(rowIds.filter(Boolean))].flatMap((rowId) => {
+  const addresses = [...new Set(rowIds.filter(Boolean))].flatMap((rowId): SavedAddress[] => {
     const terminal = savedTerminalAddress(rowId);
     if (terminal) return [{ rowId, ...terminal }];
     const own = { rowId, machineKey, sessionId: rowId };
     // A chat whose lane moved to a new computer is still listed from the old
     // one's copy: that copy shows the change too. A delete hides every copy.
     const readKey = edit.deleted === undefined && pin ? savedChatLocation(pin, rowId, machineOnline)?.readMachineKey?.trim() : null;
-    return readKey && readKey.toLowerCase() !== machineKey.toLowerCase() ? [own, { ...own, machineKey: readKey }] : [own];
+    return readKey && readKey.toLowerCase() !== machineKey.toLowerCase() ? [own, { ...own, machineKey: readKey, extra: true }] : [own];
   });
   if (addresses.length === 0) return [];
   const { changed, failed, error } = await sendForSavedRows(addresses, async (key, sessionIds) => (
     (await api({ machineKey: key, sessionIds, edit })).sessionIds
   ));
   if (changed.size > 0) {
-    for (const row of addresses) {
-      if (edit.deleted === undefined || !changed.has(row.rowId)) continue;
-      if (edit.deleted) deletesWaiting.set(row.sessionId, { machineKey: row.machineKey.toLowerCase(), seenAt: null });
-      else deletesWaiting.delete(row.sessionId);
-    }
+    const roots = addresses.filter((address) => changed.has(address.rowId));
     if (edit.deleted) {
-      noteCloudSavedChatsDeleted({ chatIds: addresses.filter((row) => changed.has(row.rowId)).map((row) => row.sessionId) });
-      patchSavedRows(machineKey, (sessions) => withoutDeleted(sessions, changed));
-    } else if (edit.deleted === undefined) {
+      hideDeleted(machineKey, roots);
+    } else if (edit.deleted === false) {
+      const back = new Set(roots.map((root) => root.sessionId));
+      for (const [sessionId, waiting] of deletesWaiting) {
+        if (back.has(sessionId) || (waiting.deletedWith && back.has(waiting.deletedWith))) deletesWaiting.delete(sessionId);
+      }
+    } else {
       const settledAt = edit.settled === undefined ? undefined : edit.settled ? new Date().toISOString() : null;
-      patchSavedRows(machineKey, (sessions) => patchRows(sessions, changed, (session) => ({
-        ...session,
+      const patch = {
         ...(edit.title !== undefined ? { title: edit.title } : {}),
         ...(edit.pinned !== undefined ? { pinned: edit.pinned } : {}),
         ...(edit.snoozedUntil !== undefined ? { snoozedUntil: edit.snoozedUntil } : {}),
+      };
+      patchSavedRows(machineKey, (sessions) => patchRows(sessions, changed, (session) => ({
+        ...session,
+        ...patch,
         ...(settledAt !== undefined ? settledRow(session, settledAt) : {}),
       })));
+      patchCloudSavedChatRows(changed, { ...patch, ...(settledAt !== undefined ? { settledAt } : {}) });
     }
   }
   return changedOrThrow([...changed], failed, error);
+}
+
+/** Takes deleted rows out of this window with the subagents that go with each, and keeps a late list from bringing any back. */
+function hideDeleted(machineKey: string, roots: readonly SavedAddress[]): void {
+  const sessions = slicesOfCloudMachine(machineKey).flatMap((entry) => entry.sessions);
+  const gone = new Set<string>();
+  for (const root of roots) {
+    for (const rowId of withSubagents(sessions, new Set([root.rowId]))) {
+      const sessionId = savedTerminalAddress(rowId)?.sessionId ?? rowId;
+      gone.add(sessionId);
+      deletesWaiting.set(sessionId, { machineKey: root.machineKey.toLowerCase(), seenAt: null, deletedWith: rowId === root.rowId ? null : root.sessionId });
+    }
+  }
+  noteCloudSavedChatsDeleted({ chatIds: gone });
+  const rowIds = new Set(roots.map((root) => root.rowId));
+  patchSavedRows(machineKey, (rows) => withoutDeleted(rows, rowIds));
 }
 
 /** Nothing changed: the server's own sentence says why. Some did: the caller keeps those. */
@@ -189,16 +213,22 @@ const settledRow = (session: TerminalSessionSummary, settledAt: string | null) =
   ...(settledAt ? {} : { settleOverride: session.settleOverride === "settled" ? null : session.settleOverride }),
 });
 
-/** The rows left once these are deleted: a chat's subagents go with it, as on its computer. */
-function withoutDeleted(sessions: TerminalSessionSummary[], deleted: ReadonlySet<string>): TerminalSessionSummary[] {
-  const gone = new Set(deleted);
-  for (let size = 0; size !== gone.size;) {
-    size = gone.size;
+/** These rows and the subagents a delete takes with them, as on their computer. */
+function withSubagents(sessions: readonly TerminalSessionSummary[], ids: ReadonlySet<string>): Set<string> {
+  const family = new Set(ids);
+  for (let size = 0; size !== family.size;) {
+    size = family.size;
     for (const session of sessions) {
       const parent = session.orchestrationParentSessionId;
-      if (parent && gone.has(parent) && session.spawnKind === "subagent") gone.add(session.id);
+      if (parent && family.has(parent) && session.spawnKind === "subagent") family.add(session.id);
     }
   }
+  return family;
+}
+
+/** The rows left once these are deleted. */
+function withoutDeleted(sessions: TerminalSessionSummary[], deleted: ReadonlySet<string>): TerminalSessionSummary[] {
+  const gone = withSubagents(sessions, deleted);
   const kept = sessions.filter((session) => !gone.has(session.id));
   return kept.length === sessions.length ? sessions : kept;
 }
@@ -216,13 +246,18 @@ export async function settleSavedCloudChats(
   pin?: OpenProjectBinding | null,
 ): Promise<string[]> {
   const ids = [...new Set(rowIds.filter(Boolean))];
-  // A CLI's or shell's settle is an edit: `/settle` takes chats only.
-  const toolTypes = new Map(slicesOfCloudMachine(machineKey).flatMap((entry) => entry.sessions.map((session) => [session.id, session.toolType] as const)));
-  const terminals = ids.filter((id) => savedTerminalAddress(id) != null || (toolTypes.has(id) && !isChatToolType(toolTypes.get(id))));
-  const chats = ids.filter((id) => !terminals.includes(id));
-  if (terminals.length === 0) return settleSavedChatRows(machineKey, chats, settled, pin);
+  // `/settle` sets a chat's settled time and nothing else. A CLI or shell has
+  // no such column, and unsettling a chat with no settled time clears what its
+  // computer keeps (`settleOverride`): both are edits.
+  const rows = new Map(slicesOfCloudMachine(machineKey).flatMap((entry) => entry.sessions.map((session) => [session.id, session] as const)));
+  const asEdits = ids.filter((id) => {
+    const row = rows.get(id);
+    return savedTerminalAddress(id) != null || (row != null && (!isChatToolType(row.toolType) || (!settled && !row.settledAt)));
+  });
+  const chats = ids.filter((id) => !asEdits.includes(id));
+  if (asEdits.length === 0) return settleSavedChatRows(machineKey, chats, settled, pin);
   const parts = [
-    { asked: terminals, run: () => editSavedCloudSessions(machineKey, terminals, { settled }, pin) },
+    { asked: asEdits, run: () => editSavedCloudSessions(machineKey, asEdits, { settled }, pin) },
     { asked: chats, run: () => settleSavedChatRows(machineKey, chats, settled, pin) },
   ];
   const changed: string[] = [];

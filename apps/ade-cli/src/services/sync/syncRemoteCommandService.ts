@@ -13,7 +13,7 @@ import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
 import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
-import { cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
 import {
@@ -2355,7 +2355,8 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
   const musePermissionMode = asTrimmedString(value.musePermissionMode);
   const devinPermissionMode = asTrimmedString(value.devinPermissionMode);
   return {
-    laneId: requireString(value.laneId, "chat.launchCli requires laneId."),
+    // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
+    laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
     kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
     ...(model ? { model } : {}),
@@ -4966,7 +4967,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const session = await getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
       hydrateResumeTargets: context.readOnly !== true,
     });
-    return session ? filedInCloudLane(args.laneService, [session])[0] : null;
+    // A guest's rights are checked against the lane a session is stored in: it gets that one.
+    return session && context.readOnly !== true ? filedInCloudLane(args.laneService, [session])[0] : session;
   });
   register("work.deleteSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "Session id is required.");
@@ -4979,9 +4981,12 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.getSessionDelta", { viewerAllowed: true }, async (payload) =>
     args.sessionDeltaService?.getSessionDelta(parseSessionIdArgs(payload, "work.getSessionDelta").sessionId) ?? null);
-  register("work.listSessions", { viewerAllowed: true }, async (payload) => {
+  register("work.listSessions", { viewerAllowed: true }, async (payload, context) => {
     const filters = parseListSessionsArgs(payload);
-    const sessions = filters.openOnly
+    // A guest of the cloud lane gets no session of the main checkout: its rows keep their own lane.
+    const sessions = context.readOnly === true
+      ? await listRemoteWorkSessions(args, filters)
+      : filters.openOnly
       ? await listSessionsWithChatProjection(args, filters)
       : await listInCloudLane(args.laneService, filters, (own) => listRemoteWorkSessions(args, own));
     // `conditional: true` (newer phones) asks for `{ sessions, signature,
@@ -5271,11 +5276,12 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // the same chat's, or a run lands in one lane under another chat.
     const chat = await requireService(args.agentChatService, "Agent chat service not available.")
       .getSessionSummary(parsed.chatSessionId);
-    if (!chat || chat.laneId !== parsed.laneId) {
+    // A client names the lane it lists the chat in (`filedInCloudLane`); the block runs in the chat's own folder.
+    if (!chat || (chat.laneId !== parsed.laneId && cloudLaneOfMainCheckout(args.laneService, chat.laneId)?.id !== parsed.laneId)) {
       throw new Error("work.runShellBlock: the chat is not in that lane.");
     }
     return await args.ptyService.create({
-      laneId: parsed.laneId,
+      laneId: chat.laneId,
       chatSessionId: parsed.chatSessionId,
       title: parsed.title,
       command: parsed.command,

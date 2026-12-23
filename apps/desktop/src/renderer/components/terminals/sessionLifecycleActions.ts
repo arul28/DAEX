@@ -156,7 +156,7 @@ export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding): 
   const machineKey = cloudMachineKeyAtRest(pin);
   if (!machineKey) return null;
   const recoverable = !cloudComputerGone(pin);
-  await editSavedCloudSessions(machineKey, [sessionId], { deleted: true }, pin);
+  await editSavedCloudSessions(machineKey, [sessionId], { deleted: true, ...(recoverable ? {} : { permanent: true }) }, pin);
   requestCloudSavedChatsRead();
   return {
     recoverable,

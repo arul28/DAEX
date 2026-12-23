@@ -211,16 +211,6 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     onOpenInLanes,
   } = args;
 
-  if (cloud?.rest) {
-    return [{
-      key: "cloud-rest",
-      entries: restingCloudLaneEntries(cloud, {
-        onManage: () => { onClose(); onManage(laneId); },
-        ...(onOpenInLanes ? { onOpenInLanes: () => { onClose(); onOpenInLanes(); } } : {}),
-      }),
-    }];
-  }
-
   const isInSplit = visibleLaneIds.includes(laneId);
   const splitCount = visibleLaneIds.length;
   const isPrimary = lane?.laneType === "primary";
@@ -231,6 +221,19 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
   const branch = branchNameFromRef(lane?.branchRef);
 
   const groups: LaneMenuGroup[] = [];
+  // Its DAEX Cloud computer rests: its own block, then the web and copy rows,
+  // read from what this window has. Nothing here asks (and so wakes) the computer.
+  const resting = Boolean(cloud?.rest);
+  const awakePin = resting ? null : runtimePin;
+  if (cloud?.rest) {
+    groups.push({
+      key: "cloud-rest",
+      entries: restingCloudLaneEntries(cloud, {
+        onManage: () => { onClose(); onManage(laneId); },
+        ...(onOpenInLanes ? { onOpenInLanes: () => { onClose(); onOpenInLanes(); } } : {}),
+      }),
+    });
+  }
 
   // ── Top group: the two things you do TO the lane, unlabelled because they
   //    are the first rows under the cursor and need no signpost.
@@ -256,11 +259,11 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       onSelect: () => { onClose(); onToggleWorkPin(pinId); },
     });
   }
-  if (top.length) groups.push({ key: "lane", entries: top });
+  if (top.length && !resting) groups.push({ key: "lane", entries: top });
 
   // ── Go to: surfaces outside this menu that show the same lane.
   const goTo: LaneMenuEntry[] = [];
-  if (lane && onOpenHistory) {
+  if (lane && onOpenHistory && !resting) {
     goTo.push({
       kind: "action",
       key: "commit-history",
@@ -269,7 +272,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       onSelect: () => { onClose(); onOpenHistory(laneId); },
     });
   }
-  if (lane?.worktreePath && !isRemoteProject) {
+  if (lane?.worktreePath && !isRemoteProject && !resting) {
     goTo.push({
       kind: "action",
       key: "reveal",
@@ -312,8 +315,8 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       onSelect: () => {
         onClose();
         void (async () => {
-          const repo = await fetchRepoForCopy(runtimePin);
-          const pr = runtimePin ? await window.ade.prs.getForLane(lane.id, runtimePin).catch(() => null) : null;
+          const repo = await fetchRepoForCopy(awakePin);
+          const pr = awakePin ? await window.ade.prs.getForLane(lane.id, awakePin).catch(() => null) : null;
           const ownership = await linkOwnershipFor(runtimePin);
           const url = buildDeeplink(
             {
@@ -339,7 +342,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
         })();
       },
     });
-    if (branch) {
+    if (branch && !resting) {
       copy.push({
         kind: "action",
         key: "copy-branch-link",
@@ -394,6 +397,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     });
   }
   if (copy.length) groups.push({ key: "copy", label: "Copy", entries: copy, submenu: true, icon: Copy });
+  if (resting) return groups;
 
   if (lane && openIn) {
     groups.push({

@@ -36,10 +36,10 @@ import { deleteCapsule, deleteCapsulesForLane, deleteCapsulesForMachine } from "
 import { deleteGitSummariesForMachineStatement, deleteGitSummaryForLaneStatement } from "./gitSummaries";
 import { deleteMentionSnapshotsForMachineStatement, dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import { deleteAllAccountPrProof } from "./prProof";
-import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, readCappedJson } from "./sessionCopies";
+import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { inComputerLane, notDeletedSql, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { inComputerLane, laneRowsSql, notDeletedSql, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -635,20 +635,23 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
  * Writes a client's change into a saved chat's row, so every client reads it
  * while the computer rests. A row saved again meanwhile is read again, and
  * `patchOf` with it; the list's order stays, since the chat itself did not
- * move on. A chat's settle has its own column.
+ * move on. A chat's settle has its own column. False when the row does not
+ * show the change; one that can't be read is left as it is.
  */
-export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyRow, patchOf: () => Promise<SummaryPatch>): Promise<void> {
+export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyRow, patchOf: () => Promise<SummaryPatch>): Promise<boolean> {
   let current: CopyRow | null = row;
   for (let attempt = 0; attempt < 3 && current; attempt += 1) {
     const { settledAt: _ownColumn, ...patch } = await patchOf();
-    if (!Object.keys(patch).length) return;
-    const summary = await openSummary(keys, current) ?? {};
+    if (!Object.keys(patch).length) return true;
+    const summary = await openSummary(keys, current);
+    if (!summary && current.summary_sealed) return false;
     const sealed = await sealText(keys.aes, summaryAad(current.user_id, sealKeyOf(current), current.chat_id), encoder.encode(JSON.stringify({ ...summary, ...patch })));
     const written = await env.DB.prepare("update cloud_chat_copies set summary_sealed = ? where user_id = ? and machine_key = ? and chat_id = ? and summary_sealed is ?")
       .bind(sealed, current.user_id, current.machine_key, current.chat_id, current.summary_sealed).run();
-    if ((written.meta?.changes ?? 0) > 0) return;
+    if ((written.meta?.changes ?? 0) > 0) return true;
     current = await copyRow(env, row.user_id, row.machine_key, row.chat_id);
   }
+  return false;
 }
 
 /** The parsed value, or undefined when it isn't JSON. */
@@ -841,8 +844,9 @@ export async function listSavedChats(
     binds.push(filter.notMachine);
   }
   if (filter.lane) {
-    where.push("lane_id = ?");
-    binds.push(filter.lane);
+    const lane = laneRowsSql(userId, filter.lane);
+    where.push(lane.sql);
+    binds.push(...lane.binds);
   }
   if (filter.projectKeys?.length) {
     const project = inList("project_key", [...filter.projectKeys]);
@@ -866,7 +870,8 @@ export async function listSavedChats(
     Promise.all(page.map((row) => openSummary(keys, row))),
     savedChatComputers(env, userId, page, filter.preloaded),
   ]);
-  const chats = await inComputerLane<CloudChatRow>(env, userId, "cloud_chat_copies", page.map((row, index) => ({ ...rowToJson(row, summaries[index] ?? null), computer: computerOf(row) })));
+  const listed = await inComputerLane<CloudChatRow>(env, userId, "cloud_chat_copies", page.map((row, index) => ({ ...rowToJson(row, summaries[index] ?? null), computer: computerOf(row) })));
+  const chats = filter.lane ? listed.filter((chat) => chat.laneId === filter.lane) : listed;
   const last = page[page.length - 1];
   return { chats, nextCursor: results.length > filter.limit && last ? pageCursorOf(last.updated_at, last.chat_id, last.machine_key) : null };
 }
@@ -958,7 +963,7 @@ async function handleGetChat(url: URL, env: CloudEnv, userId: string, machineKey
   }
   const summary = await summaryPromise;
   return json({
-    chat: rowToJson(row, summary),
+    chat: (await inComputerLane(env, userId, "cloud_chat_copies", [rowToJson(row, summary)]))[0]!,
     parts,
     hasMore: seq >= 1,
     nextBefore: seq >= 1 ? seq + 1 : null,
@@ -1130,6 +1135,17 @@ async function handleMove(request: Request, env: CloudEnv, userId: string, machi
   return row ? answer(row, true) : notFound();
 }
 
+/** A list of the lane files what its computer saved from the main checkout under it (`inComputerLane`), so the lane's delete takes that too. */
+async function fileUnderLane(env: CloudEnv, userId: string, machineKey: string, laneId: string): Promise<void> {
+  const holds = await env.DB.prepare("select 1 from cloud_computers where user_id = ? and lower(machine_key) = lower(?) and lane_id = ? limit 1")
+    .bind(userId, machineKey, laneId).first();
+  const keys = holds ? await userKeys(env, userId, Date.now()) : null;
+  if (!keys) return;
+  const page = { machine: machineKey, lane: laneId, limit: 200 };
+  for (let cursor: string | null = null, first = true; first || cursor; first = false) cursor = (await listSavedChats(env, keys, userId, { ...page, cursor })).nextCursor;
+  for (let cursor: string | null = null, first = true; first || cursor; first = false) cursor = (await listSessionRows(env, keys, userId, { ...page, cursor })).nextCursor;
+}
+
 /** Deletes a lane's saved chats on one computer. A computer's chats survive the computer only when explicitly kept; a lane's don't survive the lane. */
 export async function deleteSavedChatsForLane(
   env: CloudEnv,
@@ -1138,6 +1154,7 @@ export async function deleteSavedChatsForLane(
   laneId: string,
   options: { allowMissingBucket?: boolean; includeMentionSnapshots?: boolean } = {},
 ): Promise<number> {
+  await fileUnderLane(env, userId, machineKey, laneId);
   const rows = await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ? and machine_key = ? and lane_id = ?")
     .bind(userId, machineKey, laneId).all<{ chat_id: string }>();
   let removed = 0;

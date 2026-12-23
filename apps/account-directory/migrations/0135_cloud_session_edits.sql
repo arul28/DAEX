@@ -5,7 +5,7 @@
 -- Empty columns mean "no change"; 0 in `snoozed_until` is a wake, and 0 in
 -- `settled_at` is an unsettle. `deleted_with` names the chat a subagent was
 -- deleted with, so undoing that chat brings the subagent back too.
--- `applied_at` is set once the computer has done it: no undo takes it back then.
+-- `taken_at` is set once the computer read it: no undo takes it back here then.
 create table if not exists cloud_session_edits (
   user_id text not null,
   machine_key text not null,
@@ -16,7 +16,7 @@ create table if not exists cloud_session_edits (
   settled_at integer,
   deleted_at integer,
   deleted_with text,
-  applied_at integer,
+  taken_at integer,
   updated_at integer not null,
   primary key (user_id, machine_key, session_id)
 );

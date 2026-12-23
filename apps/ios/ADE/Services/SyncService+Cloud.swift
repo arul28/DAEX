@@ -1310,17 +1310,23 @@ extension SyncService {
     }
     let changed = try await client.editSavedSessions(machineKey: saved.accountKey, sessionIds: [saved.sessionId], edit: edit)
     // A delete the server found nothing for is already done.
-    guard edit == .deleted || changed.contains(saved.sessionId) else {
+    guard edit.isDelete || changed.contains(saved.sessionId) else {
       throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
     }
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
     return true
   }
 
+  /// The delete form of `editSavedCloudSession`. Every screen asks first when
+  /// the session's computer is gone, since its saved copy is all there is.
+  func deleteSavedCloudSession(_ rowId: String) async throws -> Bool {
+    try await editSavedCloudSession(rowId, .deleted(permanent: cloudSessionRest(rowId) == .deleted))
+  }
+
   private func showSavedCloudSessionEdit(accountKey: String, sessionId: String, _ edit: CloudSessionEdit) {
     let machine = accountKey.lowercased()
     let settledAt = edit == .settled(true) ? Self.cloudRosterISOFormatter.string(from: Date()) : nil
-    if edit == .deleted {
+    if edit.isDelete {
       let gone = cloudSavedChatFamily(sessionId, chats: cloudSavedChats)
       for id in gone { cloudDeletesWaiting[id] = CloudDeleteWaiting(accountKey: accountKey) }
       for id in gone { CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: id) { _ in nil } }

@@ -19,7 +19,7 @@ export type EditRow = {
   settled_at: number | null;
   deleted_at: number | null;
   deleted_with: string | null;
-  applied_at: number | null;
+  taken_at: number | null;
   updated_at: number;
 };
 
@@ -77,10 +77,10 @@ export async function pendingValuesAtSave(
   return await editValues(keys, row);
 }
 
-/** Takes back a delete the computer has not done yet, the chat's subagents with it. False when there is none to take back. */
+/** Takes back a delete the computer has not read yet, the chat's subagents with it. False when there is none, or it is too late. */
 export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, root: string, now: number): Promise<boolean> {
   const [result] = await env.DB.batch([
-    env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and session_id = ? and deleted_at is not null and applied_at is null")
+    env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and session_id = ? and deleted_at is not null and taken_at is null")
       .bind(now, userId, machineKey, root),
     env.DB.prepare(`
       update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?)
@@ -107,6 +107,14 @@ export function notDeletedSql(table: "cloud_chat_copies" | "cloud_session_copies
 export async function sessionDeleted(env: Pick<CloudEnv, "DB">, userId: string, sessionId: string): Promise<boolean> {
   return await env.DB.prepare("select 1 from cloud_session_edits where user_id = ? and session_id = ? and deleted_at is not null limit 1")
     .bind(userId, sessionId).first() != null;
+}
+
+/** What the edit routes and the lists ask of a lane's rows: its own, and those of the computer that holds it, whose main checkout is filed under it. */
+export function laneRowsSql(userId: string, laneId: string): { sql: string; binds: string[] } {
+  return {
+    sql: "(lane_id = ? or lower(machine_key) in (select lower(machine_key) from cloud_computers where user_id = ? and lane_id = ?))",
+    binds: [laneId, userId, laneId],
+  };
 }
 
 /** The stored name of a computer's main checkout (`laneService.ensurePrimaryLane`). */

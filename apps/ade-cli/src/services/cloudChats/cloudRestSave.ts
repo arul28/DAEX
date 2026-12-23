@@ -832,6 +832,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           settledAt: row.settledAt || undefined,
           title: row.manuallyNamed ? row.title : undefined,
           laneId: shownLane?.id,
+          laneName: shownLane?.name,
         });
         const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.

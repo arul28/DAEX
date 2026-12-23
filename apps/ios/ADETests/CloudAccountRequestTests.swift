@@ -100,7 +100,7 @@ final class CloudAccountRequestTests: XCTestCase {
         name: "edit: a chat deleted while its computer sleeps",
         path: "/cloud/chats/mk-1/edits",
         answer: #"{"ok":true,"sessionIds":["chat-1"]}"#,
-        call: { _ = try await $0.editSavedSessions(machineKey: "mk-1", sessionIds: ["chat-1"], edit: .deleted) },
+        call: { _ = try await $0.editSavedSessions(machineKey: "mk-1", sessionIds: ["chat-1"], edit: .deleted(permanent: false)) },
         expected: ["sessionIds": ["chat-1"], "edit": ["deleted": true]],
         absent: []
       ),

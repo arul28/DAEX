@@ -1228,6 +1228,7 @@ struct WorkSessionDestinationContent: View {
   @State var prChatWatchUnknown = false
   /// "Restart agent session" was refused mid-turn; asks before stopping it.
   @State var restartStopTurnConfirmPresented = false
+  @State var savedCopyDeleteConfirmPresented = false
   @State var sessionActionRenamePresented = false
   @State var sessionActionRenameText = ""
   @State var sessionIdCopied = false
@@ -3288,6 +3289,14 @@ struct WorkSessionDestinationContent: View {
         }
       } message: {
         Text("The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.")
+      }
+      .alert("Delete this session?", isPresented: $savedCopyDeleteConfirmPresented) {
+        Button("Cancel", role: .cancel) {}
+        Button("Delete", role: .destructive) {
+          Task { await deleteCurrentChatSession(confirmed: true) }
+        }
+      } message: {
+        Text("Its computer was deleted, so this can't be undone.")
       }
       .alert("Rename session", isPresented: $sessionActionRenamePresented) {
         TextField("Title", text: $sessionActionRenameText)

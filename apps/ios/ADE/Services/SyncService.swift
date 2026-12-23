@@ -20025,7 +20025,7 @@ final class SyncService: ObservableObject {
   func deleteWorkSession(sessionId: String) async throws {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
-    if try await editSavedCloudSession(trimmed, .deleted) {
+    if try await deleteSavedCloudSession(trimmed) {
       evictWorkExtraRetainedSession(id: trimmed)
       return
     }
@@ -22177,8 +22177,8 @@ final class SyncService: ObservableObject {
 
   func stopChatTask(sessionId: String, taskId: String) async throws {
     let action = chatActionName("chat.stopTask", sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
     let scope = chatCommandScope(for: sessionId)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     _ = try await sendChatCommand(
       action: action,
       payload: AgentChatStopTaskRequest(sessionId: sessionId, taskId: taskId),
@@ -22196,8 +22196,8 @@ final class SyncService: ObservableObject {
     fastMode: Bool? = nil
   ) async throws {
     let action = chatActionName("chat.handoff", sessionId: sourceSessionId)
-    try requireInvokableRemoteAction(action)
     let scope = chatCommandScope(for: sourceSessionId)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     _ = try await sendChatCommand(
       action: action,
       payload: AgentChatHandoffRequest(
@@ -22220,7 +22220,7 @@ final class SyncService: ObservableObject {
     try await wakeCloudComputerForChat(sessionId: sessionId)
     let scope = chatCommandScope(for: sessionId)
     let action = chatActionName("chat.restartSession", sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     var args: [String: Any] = ["sessionId": sessionId]
     if stopFirst { args["stopFirst"] = true }
     let raw = try await sendCommand(
@@ -23386,7 +23386,7 @@ final class SyncService: ObservableObject {
   }
 
   func deleteChatSession(sessionId: String) async throws {
-    if try await editSavedCloudSession(sessionId, .deleted) {
+    if try await deleteSavedCloudSession(sessionId) {
       evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
       return
     }

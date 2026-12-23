@@ -1062,17 +1062,17 @@ function SessionContextMenuPanel({
             {cloud.wake.label}
           </button>
         ) : null}
-        {isDeclaredSettled ? (
+        {isSettled ? (
           <button type="button" className={MENU_ITEM_CLASS} onClick={() => { void unsettleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={ArrowCounterClockwise} />
             Unsettle
           </button>
-        ) : !isSettled ? (
+        ) : (
           <button type="button" className={MENU_ITEM_CLASS} onClick={() => { void settleSession(session, binding); onClose(); }}>
             <MenuRowIcon icon={CheckCircle} />
             Settle
           </button>
-        ) : null}
+        )}
         <MenuSubmenu
           label="Snooze"
           icon={<MenuRowIcon icon={ClockCountdown} />}

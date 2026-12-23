@@ -35,6 +35,36 @@ export function settledRoomFor(
     : Math.min(settledLimit, Math.max(0, effectiveLimit - unsettledCount));
 }
 
+/**
+ * One page out of several reads merged newest first, each already a page of
+ * its own: the page rule (`resolveSessionPageLimits`) applies again.
+ */
+export function pageOfMergedSessions<T extends SettledRecencyRow>(
+  rows: T[],
+  args: Pick<ListSessionsArgs, "limit" | "settledLimit" | "settledOnly">,
+): T[] {
+  const { effectiveLimit, effectiveSettledLimit } = resolveSessionPageLimits(args);
+  if (args.settledOnly) {
+    const sorted = [...rows].sort(compareSettledRecencyDesc);
+    const room = effectiveSettledLimit === null ? effectiveLimit : settledRoomFor(effectiveSettledLimit, effectiveLimit, 0);
+    return room === null ? sorted : sorted.slice(0, room);
+  }
+  if (effectiveSettledLimit === null) {
+    return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
+  }
+  const unsettled = rows.filter((row) => !row.settledAt);
+  // With settledAt null on both sides, this is the order of the last activity.
+  const keptUnsettled = effectiveLimit !== null && unsettled.length > effectiveLimit
+    ? unsettled.sort(compareSettledRecencyDesc).slice(0, effectiveLimit)
+    : unsettled;
+  const settled = rows
+    .filter((row) => row.settledAt)
+    .sort(compareSettledRecencyDesc)
+    .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
+  const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
+  return rows.filter((row) => keptIds.has(row.id));
+}
+
 export function normalizeSettledCursor(
   raw: unknown,
 ): SettledSessionCursor | null {

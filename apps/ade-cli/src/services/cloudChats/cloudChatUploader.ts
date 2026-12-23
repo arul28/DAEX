@@ -24,7 +24,7 @@ import {
   type CloudSavedChatList,
   type CloudSavedChatRowInput,
 } from "../../../../desktop/src/shared/cloudSavedChats";
-import { CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
+import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 
 /** A server that keeps listing edits it was told are done never holds a pass open. */
@@ -36,6 +36,10 @@ const PART_HARD_LIMIT_BYTES = 7 * 1024 * 1024;
 const MAX_STRING_CHARS = 256 * 1024;
 const MAX_LINE_DEPTH = 40;
 const REQUEST_TIMEOUT_MS = 30_000;
+/** The chats' timers and queued messages wait for these reads (`applySavedCloudChanges`): a slow account gives up sooner. */
+const SAVED_CHANGES_READ_TIMEOUT_MS = 10_000;
+/** How long the timers of a starting project wait for its first pass at most. */
+const FIRST_PASS_WAIT_MS = 60_000;
 const STATE_FILE = "saved-chats.json";
 const REDACTED = "[REDACTED]";
 /** Field names that hold a credential, the same list `redactSecrets` treats as a JSON key. */
@@ -140,6 +144,12 @@ export type CloudChatUploader = {
    * how many it did.
    */
   applySavedChanges(): Promise<number>;
+  /**
+   * Set from the project's start until its first pass of them ends, and during
+   * each later one: a chat's timer and a scheduled send wait for it, so a chat
+   * deleted while the computer rested never runs again.
+   */
+  savedChangesHold(): Promise<unknown> | null;
   /** Uploads everything pending now; resolves when done or after `timeoutMs`. */
   uploadPending(timeoutMs?: number): Promise<CloudChatUploadPendingResult>;
   /**
@@ -274,9 +284,10 @@ export async function uploadPendingCloudChats(timeoutMs = 45_000): Promise<Cloud
 /**
  * What people did to this computer's chats while it rested, done in every open
  * project: before its queued messages and timers go, so a deleted chat never
- * runs again. Resolves when done or after `timeoutMs`; what is left goes on.
+ * runs again. Resolves when done: an account that can't be read ends the pass
+ * within its read timeout, and `timeoutMs` bounds the deletes themselves.
  */
-export async function applySavedCloudChanges(timeoutMs = 10_000): Promise<number> {
+export async function applySavedCloudChanges(timeoutMs = 60_000): Promise<number> {
   let applied = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   await Promise.race([
@@ -519,6 +530,19 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
   let disposed = false;
   let deletesRunning: Promise<void> | null = null;
   let changesRunning: Promise<number> | null = null;
+  /** Until the first pass ends (`savedChangesHold`). */
+  let firstPass: Promise<unknown> | null = null;
+  let endFirstPass = (): void => {};
+  if (deps.applySavedEdit) {
+    firstPass = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, FIRST_PASS_WAIT_MS);
+      timer.unref?.();
+      endFirstPass = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    }).then(() => { firstPass = null; });
+  }
   const settlesDoneWithoutEntry = new Set<string>();
 
   function readState(): StateFile {
@@ -760,7 +784,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       if (cursor) url.searchParams.set("cursor", cursor);
       let body: CloudSavedChatList;
       try {
-        const response = await fetcher(url, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+        const response = await fetcher(url, { headers, signal: AbortSignal.timeout(SAVED_CHANGES_READ_TIMEOUT_MS) });
         if (!response.ok) throw new Error(`status_${response.status}`);
         body = await response.json() as CloudSavedChatList;
       } catch (error) {
@@ -827,11 +851,13 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     const apply = deps.applySavedEdit;
     const base = deps.directoryBaseUrl();
     const machineKey = deps.getMachineKey();
-    const headers = await authHeaders();
-    if (!apply || !base || !machineKey || !headers) return none;
+    const auth = await authHeaders();
+    if (!apply || !base || !machineKey || !auth || !instanceId) return none;
+    // The server hands a computer's edits to that computer only.
+    const headers = { ...auth, [CLOUD_INSTANCE_HEADER]: instanceId };
     let edits: CloudPendingSessionEdit[];
     try {
-      const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey), { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey), { headers, signal: AbortSignal.timeout(SAVED_CHANGES_READ_TIMEOUT_MS) });
       // A server from before edits has none.
       if (response.status === 404) return none;
       if (!response.ok) throw new Error(`status_${response.status}`);
@@ -1056,9 +1082,13 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
           applySavedEdits(),
         ]);
         return settles + edits;
-      })().finally(() => { changesRunning = null; });
+      })().finally(() => {
+        changesRunning = null;
+        endFirstPass();
+      });
       return changesRunning;
     },
+    savedChangesHold: () => changesRunning ?? firstPass,
     async uploadPending(timeoutMs = 45_000) {
       const started = Date.now();
       const deadline = started + timeoutMs;

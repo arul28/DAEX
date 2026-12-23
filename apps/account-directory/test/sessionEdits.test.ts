@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { routeSavedChats } from "../src/cloud/chats";
-import type { CloudPendingSessionEdits, CloudChatRow } from "../src/cloud/contract";
+import { CLOUD_INSTANCE_HEADER, type CloudPendingSessionEdits, type CloudChatRow } from "../src/cloud/contract";
 import { finishOrphanedSessionEdits, routeSessionEdits } from "../src/cloud/sessionEdits";
 import type { CloudEnv } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
@@ -33,14 +33,14 @@ async function sleepingComputer() {
   exec(
     `insert into cloud_computers (instance_id, user_id, machine_key, lane_id, lane_name, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    "inst-1", "user-1", "mk-1", "lane-cloud", "fix login", "Box", "container", 2, 4, 20, 1000, "sleeping", NOW, NOW,
+    "inst1", "user-1", "mk-1", "lane-cloud", "fix login", "Box", "container", 2, 4, 20, 1000, "sleeping", NOW, NOW,
   );
   const save = async (chatId: string, row: Partial<CloudChatRow>, part = 1) => {
     const url = new URL(`https://dir.test/cloud/chats/mk-1/${chatId}/parts/${part}`);
     const response = await routeSavedChats(new Request(url, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ instanceId: "inst-1", text: "{}\n", row: { title: chatId, laneId: "lane-cloud", laneName: "fix login", projectKey: "github.com/acme/repo", ...row } }),
+      body: JSON.stringify({ instanceId: "inst1", text: "{}\n", row: { title: chatId, laneId: "lane-cloud", laneName: "fix login", projectKey: "github.com/acme/repo", ...row } }),
     }), url, url.pathname, env, "user-1", NOW);
     expect(response.status).toBe(200);
   };
@@ -53,8 +53,10 @@ async function sleepingComputer() {
   const nudged: string[] = [];
   const call = async (method: string, tail: string, body?: unknown, userId = "user-1", now = NOW + 1000) => {
     const url = new URL(`https://dir.test/cloud/chats/mk-1/edits${tail}`);
+    // Only the computer itself reads its edits and answers for them.
+    const headers = method === "GET" || tail ? { [CLOUD_INSTANCE_HEADER]: "inst1" } : undefined;
     const response = await routeSessionEdits(
-      new Request(url, { method, ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) }),
+      new Request(url, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) }),
       url.pathname, env, userId, now, undefined, async (computer) => { nudged.push(computer.instance_id); },
     );
     return await response!.json() as Record<string, unknown>;
@@ -74,9 +76,6 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const box = await sleepingComputer();
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } })).toMatchObject({ sessionIds: ["main"] });
     expect(await box.ids()).toEqual(["peer", "stray"]);
-    // The computer is told only of the chat; it deletes that chat's subagents itself.
-    expect((await box.pending()).map((edit) => [edit.sessionId, edit.deleted])).toEqual([["main", true]]);
-
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: ["main"] });
     expect(await box.ids()).toEqual(["child", "grandchild", "main", "peer", "stray"]);
     expect(await box.pending()).toEqual([]);
@@ -92,11 +91,12 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
     // The computer answers for the rename it read before the delete: the delete still waits.
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: renamed!.updatedAt }] });
-    const [deleted] = await box.pending();
-    expect(deleted).toMatchObject({ sessionId: "main", deleted: true });
+    // It is told only of the chat; it deletes that chat's subagents itself.
+    const waiting = await box.pending();
+    expect(waiting).toMatchObject([{ sessionId: "main", deleted: true }]);
+    const [deleted] = waiting;
 
-    // Once the computer's answer is being taken, an undo is too late, and says so.
-    box.exec("update cloud_session_edits set applied_at = ? where session_id = 'main'", NOW + 3000);
+    // The computer has read the delete: an undo is too late, and says so.
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: deleted!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
@@ -145,7 +145,8 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
   it("is only the owner's to change", async () => {
     const box = await sleepingComputer();
-    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } }, "user-2")).toMatchObject({ sessionIds: [] });
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true, permanent: true } }, "user-2")).toMatchObject({ sessionIds: [] });
+    expect(await box.call("GET", "", undefined, "user-2")).toMatchObject({ error: { code: "not_found" } });
     expect(await box.ids()).toContain("main");
     expect(box.nudged).toEqual([]);
   });
@@ -153,21 +154,23 @@ describe("changes to a chat whose cloud computer is not awake", () => {
   it("deletes the saved copy itself when the computer is gone, and finishes a delete it never got to", async () => {
     const box = await sleepingComputer();
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
-    box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst-1'", NOW + 2000);
+    box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst1'", NOW + 2000);
     // A computer being replaced has its key back within the day: nothing is final before that.
     expect(await finishOrphanedSessionEdits(box.env, NOW + 3000)).toBe(0);
     expect(await finishOrphanedSessionEdits(box.env, NOW + 2 * DAY_MS)).toBe(1);
     expect(await box.ids()).toEqual(["peer", "stray"]);
 
-    expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true } })).toMatchObject({ sessionIds: ["peer"] });
-    expect(await box.pending()).toEqual([]);
+    // Nothing could bring this one back, so a client that didn't say so is refused.
+    expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
+    expect(await box.ids()).toEqual(["peer", "stray"]);
+    expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true, permanent: true } })).toMatchObject({ sessionIds: ["peer"] });
     expect(await box.ids()).toEqual(["stray"]);
     expect(box.r2.store.size).toBe(1);
   });
 
   it("lists a chat from the main checkout under the computer's one lane, for that lane's filter too", async () => {
     const box = await sleepingComputer();
-    expect((await box.list()).find((chat) => chat.chatId === "stray")).toMatchObject({ laneId: "lane-cloud", laneName: "fix login", laneColor: null });
     expect((await box.list("?lane=lane-cloud")).map((chat) => chat.chatId)).toContain("stray");
+    expect((await box.list()).find((chat) => chat.chatId === "stray")).toMatchObject({ laneId: "lane-cloud", laneName: "fix login", laneColor: null });
   });
 });

@@ -3477,6 +3477,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     const edited = await routeSessionEdits(request, path, env, caller.userId, now, waitUntil, async (computer) => {
       // Only a computer that is on: an edit never wakes one.
       if (!provider || computer.status !== "running" || computer.idle_claimed_at != null) return;
+      // The provider's word: a command wakes a computer that fell asleep since the row was written.
+      if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
       await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
     });
     if (edited) return edited;

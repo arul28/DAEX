@@ -164,6 +164,13 @@ export function registerSavedChatLocation(pinKey: string, location: SavedChatLoc
   locations.set(locationKey(pinKey, location.chatId), location);
 }
 
+/** A change made to saved copies here: a chat pane reads its title and settings from these rows (`savedChatSummary`). */
+export function patchSavedChatLocations(sessionIds: ReadonlySet<string>, patch: Partial<CloudSavedChatRow>): void {
+  for (const [key, location] of locations) {
+    if (sessionIds.has(location.chatId)) locations.set(key, { ...location, row: { ...location.row, ...patch } });
+  }
+}
+
 /** The saved copy for this chat on this pin, while its machine isn't connected. */
 export function savedChatLocation(
   pin: OpenProjectBinding | null | undefined,
