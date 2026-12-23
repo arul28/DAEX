@@ -1021,6 +1021,10 @@ struct LiveStageTouch {
     ADEHaptics.success()
     model.beginControl()
     if model.mode == .controlling {
+      // Whether anyone drives a simulator, an emulator or the Cloud iPhone from
+      // a phone at all. Nothing about the device, lane or machine crosses;
+      // repeats in one foreground are one.
+      ProductAnalytics.shared.captureFeature(.simulatorControl, outcome: .started)
       menuOpen = false
       flashHint("You have control. Tap the orange orb to stop.", haptic: nil)
     }

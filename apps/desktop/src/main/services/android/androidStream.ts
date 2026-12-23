@@ -590,9 +590,9 @@ export function createAndroidStreamHub() {
       // The server died with a finger down, and Android keeps it there. The
       // next server cannot lift it, because it did not put it there.
       device.liveFingers.clear();
-      const { adbPath, serial } = device.args;
-      void runAdb(adbPath, ["shell", "input", "motionevent", "CANCEL", "0", "0"], { serial, allowFailure: true, timeoutMs: 5_000 })
-        .catch(() => undefined);
+      const { adbPath, serial, logger } = device.args;
+      runAdb(adbPath, ["shell", "input", "motionevent", "CANCEL", "0", "0"], { serial, timeoutMs: 5_000 })
+        .catch((error) => logger?.warn("android.live_finger_left_down", { serial, error: getErrorMessage(error) }));
     }
     if (end.reason === "stopped" || device.stopped || devices.get(device.args.serial) !== device) return;
     const server = streamServer;
