@@ -290,7 +290,7 @@ async function adHocSignIfNeeded(binaryPath, identifier) {
 
 async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   if (!canExecuteTarget(target)) return;
-  const { stdout } = await execFileAsync(binaryPath, ["--version"], {
+  const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
     cwd: packageRoot,
     env: {
       ...process.env,
@@ -300,6 +300,11 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   const actual = stdout.trim().replace(/^(?:daex|ade)\s+/i, "");
   if (actual !== expectedVersion) {
     throw new Error(`Static ADE runtime version mismatch: expected ${expectedVersion}, got ${actual || "<empty>"}.`);
+  }
+  // Node says so when the blob's code cache does not fit this binary; every
+  // command would then start slowly and print the warning.
+  if (/code cache data rejected/i.test(stderr)) {
+    throw new Error(`Static ADE runtime for ${target} rejected its own code cache.`);
   }
 }
 
@@ -652,9 +657,8 @@ async function main() {
   const seaEntryPath = await writeSeaEntry(workDir, sentryDir);
   const sourceNodeBinary = process.env.ADE_STATIC_NODE_BINARY || process.execPath;
   await assertSeaCapableNodeBinary(sourceNodeBinary);
-  // The SEA Node writes its own blob below. The blob is portable across
-  // architectures (no code cache, no snapshot), but this step still has to run
-  // that Node here.
+  // The SEA Node writes its own blob below, so this step has to run that Node
+  // here. The code cache in it only fits the V8 build that wrote it.
   if (sourceNodeBinary !== process.execPath && !canExecuteTarget(args.target)) {
     throw new Error(
       `Cannot run the ${args.target} Node (${sourceNodeBinary}) on ${currentTarget()} to write the SEA blob.`
@@ -668,9 +672,11 @@ async function main() {
     main: seaEntryPath,
     output: blobPath,
     disableExperimentalSEAWarning: true,
-    // Both stay off: either one makes the blob specific to the architecture
-    // that wrote it, and the darwin-x64 runtime is built on Apple Silicon.
-    useCodeCache: false,
+    // The compiled code of the CLI, saved in the blob: a command starts in
+    // about a quarter of the time, with nothing written on the person's disk.
+    // Node checks it at start and compiles as before when it does not fit.
+    // Off for darwin-x64, which is built on Apple Silicon through Rosetta.
+    useCodeCache: args.target !== "darwin-x64",
     useSnapshot: false,
     // Node 24's V8 sizes the young generation by the machine's memory, which
     // left an idle brain ~55 MB larger than on Node 22. 16 MB is Node 22's

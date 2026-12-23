@@ -1235,8 +1235,8 @@ jobs:
       # package-native-deps.mjs adds the x64 platform package the archive
       # carries (the Cursor SDK's) from package-lock.json, and the Swift
       # helpers are universal. Rosetta 2 runs the x64 Node to write the SEA
-      # blob (portable: build-static.mjs turns off the code cache and the
-      # snapshot) and runs the binary for every check below that executes it.
+      # blob (without the code cache, see build-static.mjs) and runs the
+      # binary for every check below that executes it.
       # smoke-mac-x64 runs this runtime again on a real x64 Mac. Before npm ci:
       # Rosetta's first run of the x64 Node translates it (about 20 s), which
       # happens in the background while the dependencies install.
