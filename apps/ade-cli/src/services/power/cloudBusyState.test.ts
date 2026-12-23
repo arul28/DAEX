@@ -172,3 +172,79 @@ describe("cloud busy-state freshness & live RPC", () => {
     }
   });
 });
+
+describe("the steps before the idle sleep", () => {
+  const minute = 60_000;
+
+  /** A computer idle since its start, checked once a minute; notes each ping and each sleep it asks for. */
+  const idleComputer = (options: { save: (pass: (ms: number) => void) => void; answer?: () => Promise<void> }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-rest-steps-"));
+    const { dir, wakeUrl } = cloudKeepAwakePaths(home);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(wakeUrl, JSON.stringify({ instanceId: "thisbox001", url: "https://wake-abc.agent37.app" }));
+    const startedAt = 1_000_000;
+    let clock = startedAt;
+    const seen = { pings: [] as number[], saves: 0, asks: 0, wakes: 0 };
+    const keepAwake = createCloudKeepAwake({
+      env: { ADE_CLOUD_INSTANCE_ID: "thisbox001" },
+      adeHome: home,
+      intervalMs: minute,
+      now: () => clock,
+      fetch: async () => {
+        seen.pings.push((clock - startedAt) / minute);
+        return new Response(null, { status: 502 });
+      },
+      readBusy: async () => ({ busy: false, reasons: [] }),
+      saveForRest: async () => {
+        seen.saves += 1;
+        options.save((ms) => { clock += ms; });
+        return null;
+      },
+      requestIdleSleep: async () => {
+        seen.asks += 1;
+        await options.answer?.();
+      },
+      onWoke: () => { seen.wakes += 1; },
+    });
+    return {
+      seen,
+      checks: async (count: number) => {
+        for (let i = 0; i < count; i += 1) {
+          await keepAwake.tick();
+          clock += minute;
+        }
+      },
+      end: () => {
+        keepAwake.dispose();
+        fs.rmSync(home, { recursive: true, force: true });
+      },
+    };
+  };
+
+  // The provider's own timer can end the save. The computer is awake again only because someone or something woke it.
+  it("a sleep in the middle of the save is a wake: the computer is not put back to sleep when the save ends", async () => {
+    const computer = idleComputer({ save: (pass) => pass(60 * minute) });
+    try {
+      await computer.checks(4);
+      expect(computer.seen).toMatchObject({ saves: 1, asks: 0, wakes: 1 });
+      // It gets its full idle wait again, and the next checks see no second wake.
+      await computer.checks(2);
+      expect(computer.seen).toMatchObject({ saves: 1, asks: 0, wakes: 1 });
+    } finally {
+      computer.end();
+    }
+  });
+
+  // Each ping holds back the provider's own sleep: all that ends a paid computer whose sleep the server keeps refusing.
+  it("pings while the save runs, but never later than ten minutes after the last work", async () => {
+    const computer = idleComputer({ save: () => {}, answer: async () => { throw new Error("server away"); } });
+    try {
+      await computer.checks(40);
+      expect(computer.seen.saves).toBeGreaterThan(4);
+      expect(computer.seen.pings[0]).toBe(3);
+      expect(Math.max(...computer.seen.pings)).toBeLessThan(10);
+    } finally {
+      computer.end();
+    }
+  });
+});
