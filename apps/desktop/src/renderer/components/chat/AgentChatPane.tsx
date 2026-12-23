@@ -22677,19 +22677,24 @@ function AgentChatPaneContent({
       };
       pendingSendListPatchRef.current = listPatch;
 
+      // A DAEX Free Models chat whose last look is old (the window sat hidden): this send reports it first, once.
+      let reportsFreeModelLook = freeModelSendSeenRef.current && onFreeModelAtSend;
       /**
        * Asked right before the call that sends the message. Until then a window that closes puts the
        * words back in the chat's draft; from here on the chat has them. False: they already went back.
        */
-      const leavesWindowNow = (): boolean => {
+      const leavesWindowNow = async (): Promise<boolean> => {
+        if (reportsFreeModelLook) {
+          reportsFreeModelLook = false;
+          await noteFreeModelChatSend(sessionId);
+        }
         if (backInDraft || takenBackBy()) return false;
         endWaitInWindow?.();
         return true;
       };
 
       const steerMessage = async (): Promise<AgentChatSteerResult | null> => {
-        if (freeModelSendSeenRef.current && onFreeModelAtSend) await noteFreeModelChatSend(sessionId);
-        if (!leavesWindowNow()) return null;
+        if (!await leavesWindowNow()) return null;
         return await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.steer({
           sessionId,
           text: finalText,
@@ -22722,14 +22727,7 @@ function AgentChatPaneContent({
           }
           const sendInteractionMode: AgentChatInteractionMode | null =
             sessionProvider === "claude" ? interactionMode : null;
-          // An ADE Free Models chat whose last look is old (the window sat hidden): report it first.
-          if (
-            freeModelSendSeenRef.current
-            && onFreeModelAtSend
-          ) {
-            await noteFreeModelChatSend(sessionId);
-          }
-          if (!leavesWindowNow()) return;
+          if (!await leavesWindowNow()) return;
           sendTiming.attach(sessionId);
           sendTiming.mark("sendCalled");
           // Shows the turn as starting until its first event arrives (see
