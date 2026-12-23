@@ -74,15 +74,16 @@ export function cloudReleaseHoldCommand(reason: string): string {
 export const SIGN_IN_STATUS_COMMAND = 'export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade auth status --json 2>/dev/null';
 
 /**
- * `SIGN_IN_STATUS_COMMAND`'s output read; null when no brain answered, or it
- * can't read its saved sign-in: that one may still be good, and a new version
- * that can't read it is a reason to go back.
+ * `SIGN_IN_STATUS_COMMAND`'s output read; null when no brain answered, or one that can't read its saved sign-in
+ * (`unreadable`). That can pass by itself with the sign-in still good, so it never asks for a new one. When it
+ * stays, DAEX there sets the file aside as it saves any other key, and reads as signed out from then on.
  */
-export function isSignedOutAnswer(stdout: string): boolean | null {
+export function readSignInAnswer(stdout: string): "signed_in" | "signed_out" | null {
   try {
     const status = JSON.parse(stdout.trim()) as { signedIn?: unknown; sessionState?: unknown } | null;
-    if (typeof status?.signedIn !== "boolean" || status.sessionState === "unreadable") return null;
-    return !status.signedIn;
+    if (typeof status?.signedIn !== "boolean") return null;
+    if (status.signedIn) return "signed_in";
+    return status.sessionState === "unreadable" ? null : "signed_out";
   } catch {
     return null;
   }

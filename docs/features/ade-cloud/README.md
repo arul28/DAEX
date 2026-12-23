@@ -2690,11 +2690,15 @@ special case it reads as "offline", and its update as one that did not start.
 - **How the server knows** (`computerSignIn.ts`). It runs `daex auth status
   --json` on the computer through the provider and reads `signedIn`
   (`computerCommands.ts`). Only a running brain answers, so no answer says
-  nothing about the sign-in; a `sessionState` of `unreadable` counts as no
-  answer too. The command wakes a computer at rest, so the server
-  asks an awake one only, and only where a missing report has a cost: before an
-  update is rolled back (`updates.ts`), before a computer with no check-in is
-  put to sleep (`cron.ts`), and when the person chooses "Sign in again".
+  nothing about the sign-in. The command wakes a computer at rest, so the server
+  asks an awake one only: when it has said nothing for 3 minutes, because the
+  provider puts an idle one to sleep after 5, and before its sleep for no
+  check-in (`cron.ts`); before an update is rolled back (`updates.ts`); and when
+  the person chooses "Sign in again". A `sessionState` of `unreadable` says
+  nothing: a file that can't be read for a moment reads so too, with the sign-in
+  still good. When it stays, the brain sets the file aside the next time it
+  saves any key, and then reads as signed out. A command that fails says nothing
+  about the version, so the rollback waits at most 5 more minutes.
 - **What it does with the answer.** An update of a signed-out computer is put
   off (`deferred`), not rolled back: the sign-in restarts the brain, and that
   boot report settles the update or, when the database does not open, rolls it
@@ -2706,17 +2710,20 @@ special case it reads as "offline", and its update as one that did not start.
   again**: the lane header menu, the resting lane, the chat's banner, the tool
   panes, a scout's page and its settings, the CTO page, the computer list in
   Settings, the phone's lane and computer screens, and `daex cloud status`. An
-  agent uses `daex cloud sign-in <machine>` (`cloud.computer_sign_in`). For a
-  computer at rest it asks as a wake does. For one that runs, only the person
-  can say yes, each time, because the sign-in stops the work there.
+  agent uses `daex cloud sign-in <machine>` (`cloud.computer_sign_in`). Only the
+  person can say yes, each time: no saved rule covers it.
 - **A wake of a signed-out computer.** A wake alone never brings the sign-in
   back, and it uses credits. So the server refuses a wake that only brings DAEX
   up on a computer at rest that is signed out (`wakesForNothing` in
   `routes.ts`): a person's start, a timer, a webhook, an agent.
   `POST /cloud/instances/:id/start` answers `computer_unavailable` with a
-  sentence that names **Sign in again**, which an older app shows as it is. A
-  chat message to it stays queued and goes out when its brain starts after the
-  sign-in. What works without the sign-in still wakes it: a resize, an update, a
+  sentence that names **Sign in again**, which an older app shows as it is.
+  `daex chat message` and an outside agent (DAEX MCP) wake first, so they get
+  that sentence and send nothing. A person's message stays queued, with the
+  banner on the chat, and goes out when its brain starts after the sign-in;
+  after 24 hours it fails and says so. A scout's or an agent's ask
+  (`origin: "bot"`) is refused with the same code before it is stored, because
+  nobody would see it wait. What works without the sign-in still wakes it: a resize, an update, a
   command, Free computer. The apps stop a connect early with the same reason
   (`machineConnect.ts`, `wakeCloudMachineThroughServer` on the phone).
 - **Sign in again** is `POST /cloud/instances/:id/sign-in`. It wakes a resting

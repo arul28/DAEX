@@ -1,6 +1,6 @@
 import { randomBase64Url } from "../githubApp/seal";
 import { sha256Hex } from "../sinkUtils";
-import { handCopyJoinCommand, isSignedOutAnswer, SIGN_IN_STATUS_COMMAND } from "./computerCommands";
+import { handCopyJoinCommand, readSignInAnswer, SIGN_IN_STATUS_COMMAND } from "./computerCommands";
 import { CLOUD_LAUNCH_JOIN_TTL_MS, type CloudComputerSignInAnswer, type CloudLaunchRecord } from "./contract";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
@@ -10,9 +10,9 @@ import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type Compute
  *
  * Nothing it sends is accepted then: no check-in, no boot report. So it read
  * as offline, and its update as one that didn't start. The server can still
- * run a command on it. It asks it by itself (`recordIfSignedOut`) only where a
- * missing report is about to cost it something: before an update is rolled
- * back (`updates.ts`), and before it is put to sleep (`cron.ts`).
+ * run a command on it. It asks it by itself (`recordIfSignedOut`) once it has
+ * said nothing for a few minutes, before it is put to sleep (`cron.ts`), and
+ * before an update is rolled back (`updates.ts`).
  *
  * "Sign in again" (`signInComputer`) hands it a one-time code through that
  * same command, as a copy gets its first sign-in (`copies.ts`). It then joins
@@ -47,57 +47,58 @@ const APPROVAL_SILENT_MS = 12 * 60_000;
 /** A sign-in that just ended answers `done` without another command on the computer. */
 const JUST_DONE_MS = 2 * 60_000;
 
+/**
+ * `now`: when it was asked, not when it answered. An answer can take a while, and a sign-in or a check-in
+ * from meanwhile is the newer fact. Never for a computer deleted meanwhile: its row here would outlive it.
+ */
 async function markSignedOut(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id" | "signed_out_at">, now: number): Promise<void> {
   await env.DB.prepare(`
-    insert into cloud_computer_sign_ins (instance_id, user_id, signed_out_at, created_at, updated_at) values (?1, ?2, ?3, ?3, ?3)
+    insert into cloud_computer_sign_ins (instance_id, user_id, signed_out_at, created_at, updated_at)
+    select instance_id, user_id, ?3, ?3, ?3 from cloud_computers where instance_id = ?1 and user_id = ?2 and deleted_at is null
     on conflict (instance_id) do update set signed_out_at = excluded.signed_out_at
   `).bind(computer.instance_id, computer.user_id, now).run();
   computer.signed_out_at = now;
 }
 
 /**
- * Asks an awake computer whether it is signed in: when it was found signed
- * out, or what it said instead. Only a running brain answers, so `no_answer`
- * says nothing about the sign-in: the brain is down or still starting. The
- * command wakes a computer at rest, so never ask one.
+ * What an awake computer said of its sign-in. `no_answer`: its brain is down,
+ * still starting, or can't read its saved sign-in now. `not_asked`: the
+ * command didn't run, or not in time. Neither says that the sign-in is lost.
  */
-async function askSignIn(
-  provider: Partial<Pick<CloudProvider, "exec">>,
-  computer: ComputerRow,
-  now: number,
-): Promise<"signed_in" | "no_answer" | { signedOutAt: number }> {
+type SignInAnswer = "signed_in" | "signed_out" | "no_answer" | "not_asked";
+
+/** Asks an awake computer whether it is signed in. The command wakes a computer at rest, so never ask one. */
+async function askSignIn(provider: Partial<Pick<CloudProvider, "exec">>, computer: ComputerRow): Promise<SignInAnswer> {
   if (!provider.exec) return "no_answer";
-  const askedAt = Date.now();
-  let signedOut: boolean | null = null;
+  let state: ReturnType<typeof readSignInAnswer>;
   try {
-    signedOut = isSignedOutAnswer((await provider.exec(computer.instance_id, SIGN_IN_STATUS_COMMAND, EXEC_MS)).stdout);
+    state = readSignInAnswer((await provider.exec(computer.instance_id, SIGN_IN_STATUS_COMMAND, EXEC_MS)).stdout);
   } catch (error) {
     logCloud("cloud.sign_in_check_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    return "not_asked";
   }
-  if (signedOut == null) return "no_answer";
-  if (!signedOut) return "signed_in";
-  logCloud("cloud.computer_signed_out", { instanceId: computer.instance_id });
-  // The answer can take a while: a check-in from before it must not read as one after it.
-  return { signedOutAt: now + (Date.now() - askedAt) };
+  if (state === "signed_out") logCloud("cloud.computer_signed_out", { instanceId: computer.instance_id });
+  return state ?? "no_answer";
 }
 
 /**
- * Asks an awake computer whether it is signed in, and records a lost sign-in
- * for its person to see. True when its brain runs and says it is signed out,
- * also when that can't be written; false when it can't be asked.
+ * Whether a computer lost its sign-in: as it was found already (since its
+ * update started, when one waits for its report), else asked now, and then
+ * recorded for its person to see. `signed_out` also when that can't be written.
  */
 export async function recordIfSignedOut(
   env: CloudEnv,
   provider: Partial<Pick<CloudProvider, "exec">>,
   computer: ComputerRow,
   now: number,
-): Promise<boolean> {
-  const answer = await askSignIn(provider, computer, now);
-  if (typeof answer === "string") return false;
-  await markSignedOut(env, computer, answer.signedOutAt).catch((error: unknown) => {
+): Promise<"signed_out" | "not_asked" | "no"> {
+  if (computer.signed_out_at != null && computer.signed_out_at >= (computer.update_started_at ?? 0)) return "signed_out";
+  const answer = await askSignIn(provider, computer);
+  if (answer !== "signed_out") return answer === "not_asked" ? "not_asked" : "no";
+  await markSignedOut(env, computer, now).catch((error: unknown) => {
     reportCloudFailure("cloud.signed_out_write_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
   });
-  return true;
+  return "signed_out";
 }
 
 /** The sign-in a join or its computer names by id. */
@@ -131,21 +132,22 @@ export async function signInComputer(env: CloudEnv, provider: Pick<CloudProvider
     if (row.state === "needs_approval" && row.approval_url && now - row.updated_at < APPROVAL_SILENT_MS) return { state: "needs_approval", approvalUrl: row.approval_url };
     if (row.state === "joining" && now - row.updated_at < SILENT_MS) return { state: "signing_in" };
   }
-  const answer = await askSignIn(provider, computer, now);
-  if (answer === "no_answer") return { state: "waking" };
+  const answer = await askSignIn(provider, computer);
+  if (answer === "no_answer" || answer === "not_asked") return { state: "waking" };
   if (answer === "signed_in") {
     await env.DB.prepare("update cloud_computer_sign_ins set state = 'done', signed_out_at = null, join_hash = null, updated_at = ? where instance_id = ?")
       .bind(now, computer.instance_id).run();
     return { state: "done" };
   }
-  await markSignedOut(env, computer, answer.signedOutAt);
+  await markSignedOut(env, computer, now);
+  // Claimed on the row as read above: a join that went on while the computer was asked keeps its code.
   const signInId = crypto.randomUUID();
   const code = randomBase64Url(32);
   const claimed = await env.DB.prepare(`
     update cloud_computer_sign_ins set sign_in_id = ?, state = 'joining', join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0,
       join_user_code = null, approval_url = null, created_at = ?, updated_at = ?
-    where instance_id = ? and user_id = ? and sign_in_id is ? and coalesce(state, '') = ?
-  `).bind(signInId, await sha256Hex(code), now + CLOUD_LAUNCH_JOIN_TTL_MS, now, now, computer.instance_id, computer.user_id, row?.sign_in_id ?? null, row?.state ?? "").run();
+    where instance_id = ? and user_id = ? and sign_in_id is ? and coalesce(state, '') = ? and updated_at = ?
+  `).bind(signInId, await sha256Hex(code), now + CLOUD_LAUNCH_JOIN_TTL_MS, now, now, computer.instance_id, computer.user_id, row?.sign_in_id ?? null, row?.state ?? "", row?.updated_at ?? now).run();
   if (claimed.meta.changes !== 1) return { state: "signing_in" };
   let handed = false;
   try {

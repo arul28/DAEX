@@ -111,6 +111,10 @@ enum CloudNoComputerPreviews {
       return AnyView(CloudLaneStatusFixture(kind: .asleep))
     case "duo-cloud-status-signed-out":
       return AnyView(CloudLaneStatusFixture(kind: .signedOut))
+    case "duo-cloud-cto-signed-out":
+      return AnyView(CloudLaneStatusFixture(kind: .signedOut, page: .cto))
+    case "duo-cloud-scout-signed-out":
+      return AnyView(CloudLaneStatusFixture(kind: .signedOut, page: .scoutSettings))
     case "duo-cloud-status-stopping":
       return AnyView(CloudLaneStatusFixture(kind: .stopping))
     case "duo-cloud-status-mac":
@@ -778,6 +782,9 @@ private struct CloudLaunchRowsFixture: View {
 private struct CloudLaneStatusFixture: View {
   enum Kind { case awake, asleep, stopping, mac, held, signedOut }
   let kind: Kind
+  /// What shows the computer's state: its status sheet over a chat, or a page of the CTO or scout that lives on it.
+  enum Page { case chat, cto, scoutSettings }
+  var page = Page.chat
 
   @EnvironmentObject private var syncService: SyncService
   @State private var open = false
@@ -789,6 +796,45 @@ private struct CloudLaneStatusFixture: View {
   private var fleetKey: String { HiddenMachineStore.fleetKey(deviceId: Self.deviceId) }
 
   var body: some View {
+    if page == .chat {
+      statusSheet
+    } else {
+      home
+        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .task {
+          seed()
+          syncService.ctoHomeCloudInstanceId = "inst-lane-1"
+          seeded = true
+        }
+    }
+  }
+
+  @ViewBuilder
+  private var home: some View {
+    if !seeded {
+      Color.clear
+    } else if page == .cto {
+      let copy = ctoHomeOfflineCopy(sync: syncService)
+      CtoStateCard(
+        look: CtoPreviewData.look, name: CtoPreviewData.name, state: .asleep, line: copy.line, message: copy.message,
+        actionTitle: copy.actionTitle, action: {}, secondaryActionTitle: "Pick another home", secondaryAction: {}
+      )
+    } else {
+      NavigationStack {
+        ADESettingsPage(title: BotSettingsRoute.memory.title, subtitle: BotSettingsRoute.memory.subtitle, backdrop: .subtle) {
+          BotWakeLine(bot: scout) {}
+        }
+      }
+    }
+  }
+
+  private var scout: BotSummary {
+    var bot = BotsPreviewData.bot(BotsPreviewData.releaseId)
+    bot.home = .cloud(instanceId: "inst-lane-1", deviceId: Self.deviceId, machineKey: Self.machineKey, name: nil, chosenAt: "2026-12-23T00:00:00.000Z")
+    return bot
+  }
+
+  private var statusSheet: some View {
     NavigationStack {
       ScrollView {
         Text("Make the game screen simpler.")

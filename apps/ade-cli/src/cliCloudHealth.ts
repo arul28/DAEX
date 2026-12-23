@@ -250,12 +250,11 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
       const asked = deps.unwrap(await deps.request("cloud.call", { action: "wake", args: { machine: cloudSelector } }, { timeoutMs: WAKE_CALL_TIMEOUT_MS }));
       answer = isRecord(asked) ? asked : {};
     } catch (error) {
-      // Declined, out of credits, plan mode: the wake's own sentence, in the same report.
-      wake = { message: errorText(error) };
-      return report({ phase: "refused", route: { ready: false, error: wake.message }, current: null });
+      answer = { ok: false, message: errorText(error) };
     }
     wake = { message: text(answer.message) };
-    if (answer.ok === false) return report({ phase: "refused", route: { ready: false, error: wake.message }, current: null });
+    // Declined, out of credits, plan mode: the wake's own sentence, in the same report. A lost sign-in is what to fix first.
+    if (answer.ok === false) return report({ phase: isSignedOut(cloud) ? "signed_out" : "refused", route: { ready: false, error: wake.message }, current: null });
     if (wake.message) say(`${label}: ${wake.message}`);
     takeCloud(await readCloud().catch(() => null));
   }

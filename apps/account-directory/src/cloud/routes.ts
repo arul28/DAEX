@@ -2103,6 +2103,17 @@ async function wakesForNothing(env: CloudEnv, computer: ComputerRow): Promise<bo
  * went back to rest meanwhile (the person's own Sleep) stays there.
  */
 async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  // Its launch, move or copy signs it in: a second code would end the first. Before a wake, which uses credits.
+  const settingUp = await env.DB.prepare("select 1 as busy from cloud_launches where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'retrying') limit 1")
+    .bind(computer.instance_id).first();
+  if (settingUp || (await computersInJobs(env)).has(computer.instance_id)) {
+    return fail("computer_busy", "This computer is still being set up, moved or copied. Try again when that is done.", 409);
+  }
+  if (computer.status === "running") {
+    // The row can still say `running` after the provider put it to sleep, and a command would wake it past the checks of a start.
+    const live = await provider.getInstance(computer.instance_id).catch(() => null);
+    if (live && isRestingStatus(live.status)) await recordStatus(env, computer, live.status, ctx.now, "seen_by_tick");
+  }
   if (isRestingStatus(computer.status)) {
     if ((await readJson(request.clone() as Request))?.started === true) return fail("computer_asleep", "It stopped before it signed in. Try again.", 409);
     const started = await handleStart(request, env, computer, provider, ctx);
@@ -2110,12 +2121,6 @@ async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerR
   }
   const refused = await idleUseRefusal(env, computer, ctx.now);
   if (refused) return refused;
-  // Its launch, move or copy signs it in: a second code would end the first.
-  const settingUp = await env.DB.prepare("select 1 as busy from cloud_launches where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'retrying') limit 1")
-    .bind(computer.instance_id).first();
-  if (settingUp || (await computersInJobs(env)).has(computer.instance_id)) {
-    return fail("computer_busy", "This computer is still being set up, moved or copied. Try again when that is done.", 409);
-  }
   if (computer.status !== "running") return json({ state: "waking" } satisfies CloudComputerSignInAnswer);
   const answer = await signInComputer(env, provider, computer, ctx.now);
   return answer ? json(answer) : fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503);

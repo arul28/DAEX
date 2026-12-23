@@ -20,21 +20,37 @@ struct CtoAccountCopyAdoption: Equatable {
   let savedAt: String?
 }
 
+/// What the CTO screen says while its home cannot be reached, and its button.
+struct CtoHomeOfflineCopy {
+  let line: String
+  let message: String
+  /// Nil while the home's computer signs in: there is nothing to press.
+  var actionTitle: String? = "Reconnect"
+}
+
 /// The CTO screen's asleep copy: an ADE Cloud home sleeps and only ADE on a
 /// computer wakes it; any other home is offline and moving keeps its notes and
 /// recent chat.
 @MainActor
-func ctoHomeOfflineCopy(sync: SyncService) -> (line: String, message: String) {
-  guard sync.ctoHomeIsCloudComputer else {
-    let name = nonEmptyTrimmed(sync.ctoHomeMachineName) ?? sync.focusedMachineDisplayName
-    return (
-      "\(name) is offline",
-      "Pick another home to keep going; its notes and recent chat come along."
+func ctoHomeOfflineCopy(sync: SyncService) -> CtoHomeOfflineCopy {
+  if let box = sync.ctoHomeSignedOutComputer {
+    let signingIn = CloudComputerActions.shared.isSigningIn(box.id)
+    return CtoHomeOfflineCopy(
+      line: CloudMacWords.signedOutTitle(signingIn: signingIn),
+      message: CloudMacWords.signedOutDetail(signingIn: signingIn),
+      actionTitle: signingIn ? nil : CloudMacWords.signInLabel
     )
   }
-  return (
-    "Asleep on \(Brand.cloudName)",
-    "Its notes and recent chat come along. Tap Reconnect to wake it, or pick another home."
+  guard sync.ctoHomeIsCloudComputer else {
+    let name = nonEmptyTrimmed(sync.ctoHomeMachineName) ?? sync.focusedMachineDisplayName
+    return CtoHomeOfflineCopy(
+      line: "\(name) is offline",
+      message: "Pick another home to keep going; its notes and recent chat come along."
+    )
+  }
+  return CtoHomeOfflineCopy(
+    line: "Asleep on \(Brand.cloudName)",
+    message: "Its notes and recent chat come along. Tap Reconnect to wake it, or pick another home."
   )
 }
 
@@ -58,18 +74,28 @@ extension SyncService {
   /// being offline, and Reconnect wakes it through the server.
   var ctoHomeIsCloudComputer: Bool { nonEmptyTrimmed(ctoHomeCloudInstanceId) != nil }
 
+  /// The home's computer when it lost its DAEX sign-in: a wake never brings it
+  /// back, so Reconnect signs it in again.
+  var ctoHomeSignedOutComputer: CloudServerInstance? {
+    let box = nonEmptyTrimmed(ctoHomeCloudInstanceId).flatMap { id in cloudServerInstances.first { $0.id == id } }
+      ?? cloudServerInstance(fleetKey: ctoHomeMachineKey ?? focusedMachineKey)
+    return box?.signedOut == true ? box : nil
+  }
+
   /// Whether the CTO's home cannot be reached right now. The primary machine's
   /// home is offline when its own socket is; any other when its roster link is
   /// not live. A machine still dialing is not offline: the screen waits.
   var ctoHomeIsOffline: Bool {
     guard !ctoHomeNeedsChoice else { return false }
     guard let key = ctoHomeMachineKey, key != focusedMachineKey else {
-      return connectionState.isHostUnreachable
+      return connectionState.isHostUnreachable || (connectionState != .connected && ctoHomeSignedOutComputer != nil)
     }
     guard let machine = machineFleet?.machine(for: key) else { return false }
     switch machine.state {
-    case .live, .connecting, .inactive:
+    case .live:
       return false
+    case .connecting, .inactive:
+      return ctoHomeSignedOutComputer != nil
     case .offline, .paused, .needsUpdate, .needsAttention:
       return true
     }
@@ -79,6 +105,7 @@ extension SyncService {
   /// machine's own connection. For an ADE Cloud home the dial is the phone's
   /// wake, so this is what "Reconnect" does when the CTO is asleep.
   func reconnectCtoHome() async {
+    if let box = ctoHomeSignedOutComputer, await !signInCloudComputerAgain(box, sync: self) { return }
     guard !ctoHomeNeedsChoice, let key = ctoHomeMachineKey, key != focusedMachineKey else {
       if let focused = focusedMachineKey, isCloudFleetKey(focused) {
         _ = await wakeCloudComputer(fleetKey: focused, reason: .userButton)

@@ -931,6 +931,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     offline,
     awayCloud: awayCloudInstanceId != null,
     awayCloudGone,
+    awayCloudSignedOut: awayCloudSignedOutId != null,
     identityLoaded,
     facts: {
       turnActive: live.turnActive,

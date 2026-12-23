@@ -87,20 +87,20 @@ function scheduleSettlingRead(result: CloudMachinesResult | null): void {
   settlingTimer = window.setTimeout(load, settlingFor < SETTLING_POLL_FAST_FOR_MS ? SETTLING_POLL_MS : SETTLING_POLL_SLOW_MS);
 }
 
-function load(): void {
+async function load(): Promise<void> {
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines || listeners.size === 0) return;
   const current = ++generation;
   const account = accountReadStamp();
   lastReadAt = Date.now();
   publish({ loading: true });
-  void listMachines().then(
+  await listMachines().then(
     (result) => {
       if (current !== generation) return;
       // A read the last account started (before a sign-out or another account)
       // lands nowhere; the account signed in now is read again.
       if (!isAccountReadCurrent(account)) {
-        load();
+        void load();
         return;
       }
       // The lane computers outlive this read, for the composer and chat chips.
@@ -203,16 +203,15 @@ export function watchedCloudMachines(): CloudMachinesResult | null {
  * (a cloud lane's chat header). With a surface open this is its own read;
  * without one, a single read that only refreshes the lane computer index and
  * the account, so a menu built from them stops offering what was just done.
+ * Resolves once that read is in (or failed), for a caller that goes on from it.
  */
-export function refreshCloudMachines(): void {
-  if (listeners.size > 0) {
-    load();
-    return;
-  }
+export async function refreshCloudMachines(): Promise<void> {
+  if (listeners.size > 0) return await load();
   if (unsubscribedRefreshPromise) {
     // Preserve post-mutation refreshes that arrive while a pre-mutation read is in flight.
     unsubscribedRefreshQueued = true;
-    return;
+    await unsubscribedRefreshPromise;
+    return await (unsubscribedRefreshPromise ?? undefined);
   }
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines) return;
@@ -248,6 +247,7 @@ export function refreshCloudMachines(): void {
     if (runTrailing) refreshCloudMachines();
   });
   unsubscribedRefreshPromise = run;
+  await run;
 }
 
 /** Whether a read of the list is out now, whoever started it. */

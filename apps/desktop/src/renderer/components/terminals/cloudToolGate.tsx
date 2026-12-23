@@ -637,8 +637,9 @@ export function CloudToolGate({
   useStillWatching(tool, pin, box, needsComputer, opened, toolContainerRef);
 
   const down = computerIsDown(box);
-  // A connected computer is signed in, whatever the last list read said.
-  const connected = useRemoteConnectionMark(pin?.kind === "remote" ? pin.targetId : null) !== "";
+  // A connected computer is signed in, whatever the last list read said. Its own project window has no pin.
+  const binding = effectiveRuntimeBinding(pin, useAppStore((state) => state.projectBinding ?? null));
+  const connected = useRemoteConnectionMark(binding?.kind === "remote" ? binding.targetId : null) !== "";
   const signedOut = box?.signedOut === true && !connected;
   // Out of hours stops the sizes that use them; a Small computer keeps working.
   const tier = box ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;

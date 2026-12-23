@@ -112,17 +112,14 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
 
 /// Wakes a cloud lane's computer through the chat's own path (and connects the
 /// chat). Any failure surfaces as the lane's wake-failed state. A computer
-/// that lost its DAEX sign-in never answers a wake: it signs in again instead.
+/// that lost its DAEX sign-in never answers a wake: it signs in again first.
 @MainActor
 func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
   sync.clearCloudWakeFailure(fleetKey: fleetKey)
-  if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
-    Task { @MainActor in
-      await signInCloudComputerAgain(box, sync: sync)
-    }
-    return
-  }
   Task { @MainActor in
+    if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
+      guard await signInCloudComputerAgain(box, sync: sync) else { return }
+    }
     _ = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
   }
 }
@@ -167,6 +164,9 @@ func cloudHeldWorkingPresentation(
       return ("Starting \(providerLabel)…", nil)
     }
     return ("Sending to the agent…", nil)
+  }
+  if case .signedOut(let signingIn)? = state {
+    return (signingIn ? "Signing in…" : "Waiting for a sign-in…", "Sent once the computer is signed in.")
   }
   if computer.macPhase == .queued {
     return ("Waiting for a free Mac…", "Starts as soon as one is free.")

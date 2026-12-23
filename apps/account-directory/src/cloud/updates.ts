@@ -7,7 +7,7 @@ import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpda
 export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
 import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus } from "./plans";
-import { recordIfSignedOut } from "./computerSignIn";
+import { computersSigningIn, recordIfSignedOut } from "./computerSignIn";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -1153,7 +1153,7 @@ async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Prom
 }
 
 /** Puts off an update whose computer could not report: it went to rest first, or lost its sign-in (`DEFERRED`). */
-export async function deferUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
+async function deferUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
   const deferred = await env.DB.prepare(`
     update cloud_computers set update_state = ?, update_started_at = null
     where instance_id = ? and update_state = 'updating' and update_started_at = ? and status = ?
@@ -1564,12 +1564,16 @@ export async function runCloudAutoUpdates(
   const targets = await readUpdateTargets(env);
 
   // Asleep or stopped: non-wake updates report when they next boot; a wake-update
-  // or wake-rollback left asleep past the free window is put off or timed out.
+  // or wake-rollback left asleep past the free window is put off or timed out. An
+  // update found signed out is put off at once: only "Sign in again" wakes it.
   const timedOut = waiting.filter((computer) =>
     (isMeteredStatus(computer.status) && now - reportClockStart(computer) >= UPDATE_BOOT_REPORT_MS)
     || (isWakeBootUpdateInFlight(computer)
       && (computer.status === "sleeping" || computer.status === "stopped")
-      && now - computer.update_started_at! >= UPDATE_FREE_WINDOW_MS));
+      && now - computer.update_started_at! >= UPDATE_FREE_WINDOW_MS)
+    || (computer.update_state === "updating"
+      && (computer.status === "sleeping" || computer.status === "stopped")
+      && (computer.signed_out_at ?? 0) >= computer.update_started_at!));
   let budget = UPDATE_TIMEOUTS_PER_TICK;
   for (const computer of timedOut.slice(0, budget)) {
     budget -= 1;
@@ -1581,12 +1585,21 @@ export async function runCloudAutoUpdates(
       // rollback ends here: there is no version to try after it. One already found
       // signed out on this version is not asked again: it may restart to sign in now.
       const startedAt = computer.update_started_at!;
-      if (isMeteredStatus(computer.status)
-        && ((computer.signed_out_at ?? 0) >= startedAt || await recordIfSignedOut(env, provider, computer, now))) {
+      const signIn = isMeteredStatus(computer.status) ? await recordIfSignedOut(env, provider, computer, now) : "no";
+      // A command that failed says nothing about the version: asked again on the next ticks, a few minutes at most.
+      if (signIn === "not_asked" && now - reportClockStart(computer) < UPDATE_FREE_WINDOW_MS) continue;
+      // Its person can have signed it in since this tick read its row: that restart is no failed start.
+      if (signIn !== "signed_out" && (await computersSigningIn(env, now, now)).includes(computer.instance_id)) continue;
+      if (signIn === "signed_out") {
         if (computer.update_state === "updating") await deferUpdate(env, computer);
         else await env.DB.prepare("update cloud_computers set update_started_at = null where instance_id = ? and update_started_at = ?").bind(computer.instance_id, startedAt).run();
-        // It runs from now on like any computer: the free window of an automatic update ends.
-        if (AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason)) await closeAutomaticFreeWindowStatement(env, computer.instance_id, startedAt, now).run();
+        // It runs from now on like any computer: the free window of an automatic update ends. On the row in
+        // hand too, so this same tick puts it to sleep (`sleepUnseen`) and no minute of it is charged.
+        if (AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason)
+          && (await closeAutomaticFreeWindowStatement(env, computer.instance_id, startedAt, now).run()).meta.changes === 1) {
+          computer.awake_since = now;
+          computer.free_wake_until = now;
+        }
       } else if (computer.update_state === "updating") {
         await failUpdate(env, provider, computer, targets, now);
       } else if (isRollbackReason(computer.update_reason)) {

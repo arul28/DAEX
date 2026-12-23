@@ -58,6 +58,8 @@ async function signIn(instanceId: string, phrase: string): Promise<boolean> {
       actions: [{ label: CLOUD_COMPUTER_SIGN_IN_LABEL, onClick: () => void signInCloudComputerAgain(instanceId, phrase) }],
     });
   }
-  refreshCloudMachines();
+  const listed = refreshCloudMachines();
+  // What goes on from here (a connect, a message that waited) must not read it as signed out from the list before this.
+  if (signedIn) await listed;
   return signedIn;
 }

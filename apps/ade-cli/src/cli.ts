@@ -26227,7 +26227,7 @@ function formatCloudList(value: unknown): string {
     const sleep = cloudListSleepNote(box);
     const rate = typeof box.hoursRate === "number" ? formatCloudHoursRate(box.hoursRate, words) : "—";
     const spent = cloudListSpentNote(box, words);
-    lines.push([String(box.name ?? box.instanceId), String(box.state), String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
+    lines.push([String(box.name ?? box.instanceId), String(box.state), box.signedOut === true ? "signed out" : "", String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
   }
   if (account) lines.push(formatCloudAccount(account));
   return lines.join("\n");

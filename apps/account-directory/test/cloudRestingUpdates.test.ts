@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runCloudMinuteCron } from "../src/cloud/cron";
+import type { CloudProvider } from "../src/cloud/provider";
 import { statusChangeStatements, withBotLinks, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import {
   automaticUpdateTarget,
@@ -116,10 +118,23 @@ describe("a wake update whose computer went to rest", () => {
     ["signed out: it started, so nothing is rolled back yet", { signedIn: false, sessionState: "signed_out" }, { template: "ade@70", state: "deferred", signedOut: true }],
     ["unable to read its sign-in: the version before may read it", { signedIn: false, sessionState: "unreadable" }, { template: "ade@60", state: "failed", signedOut: false }],
     ["silent", null, { template: "ade@60", state: "failed", signedOut: false }],
+    ["not asked, as the command failed: asked again first", "fails", { template: "ade@70", state: "updating", signedOut: false }],
+    ["signing in since this tick began: its restart is no failed start", "signs in", { template: "ade@70", state: "updating", signedOut: false }],
   ])("an updated computer that can't report is asked why, and is %s", async (_label, answer, expected) => {
     await wake(NOW);
     await setStatus("running", NOW + MINUTE, "seen_by_tick");
-    const asked = { ...provider, exec: async () => ({ exitCode: answer ? 0 : 1, stdout: answer ? JSON.stringify(answer) : "", stderr: "" }) };
+    const asked = {
+      ...provider,
+      exec: async () => {
+        if (answer === "fails") throw new Error("timeout");
+        if (answer === "signs in") {
+          await run(`insert into cloud_computer_sign_ins (instance_id, user_id, sign_in_id, state, join_expires_at, created_at, updated_at)
+            select instance_id, user_id, 'again', 'joining', ?, ?, ? from cloud_computers where instance_id = ?`, NOW + 60 * MINUTE, NOW, NOW, ID);
+        }
+        const says = typeof answer === "object" && answer;
+        return { exitCode: says ? 0 : 1, stdout: says ? JSON.stringify(says) : "", stderr: "" };
+      },
+    };
     await runCloudAutoUpdates(env, asked, [await computer()], NOW + UPDATE_BOOT_REPORT_MS);
 
     expect(updates).toEqual(expected.template === "ade@60" ? ["ade@70", "ade@60"] : ["ade@70"]);
@@ -127,6 +142,32 @@ describe("a wake update whose computer went to rest", () => {
     expect(said("cloud.update_failed")).toBe(expected.state === "failed");
     const listed = await withBotLinks(env, [await computer()]);
     expect(listed[0]!.signed_out_at != null).toBe(expected.signedOut);
+  });
+
+  it("is asked for its sign-in before the provider's 5-minute sleep, and its update is put off when it rests", async () => {
+    await startCloudUpdate(env, provider, await computer(), { reason: "manual", target: "ade@70", expectsReport: true, now: NOW });
+    await setStatus("running", NOW, "seen_by_tick");
+    const asked: number[] = [];
+    let status = "running";
+    // A sign-in it can't read for a moment is not a lost one: asked again on the next tick. A lost one is never asked for twice.
+    const cron = (minute: number) => runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+      now: NOW + minute * MINUTE + 1,
+      provider: {
+        ...provider,
+        listInstances: async () => [{ id: ID, status, metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+        exec: async () => {
+          asked.push(minute);
+          return { exitCode: 0, stdout: JSON.stringify({ signedIn: false, sessionState: asked.length === 1 ? "unreadable" : "signed_out" }), stderr: "" };
+        },
+      } as unknown as CloudProvider,
+    });
+    for (const minute of [1, 2, 3, 4]) await cron(minute);
+    expect(asked).toEqual([3, 4]);
+    status = "sleeping";
+    await cron(9);
+    expect(asked).toEqual([3, 4]);
+    expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ status: "sleeping", template_version: "ade@70", update_state: "deferred", signed_out_at: NOW + 4 * MINUTE + 1 });
   });
 
   it("stops putting off an image that three wakes in a row never heard from", async () => {
