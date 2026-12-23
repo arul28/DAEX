@@ -1057,16 +1057,47 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
+  const retry = body.retry === true;
   let restarted = false;
-  if (body.retry === true) {
+  if (retry) {
     const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
     if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
-  return await startServerLaunch(env, userId, parsed, deps, { restarted, request });
+  // The launch as this Retry found it, or made it above: a later Retry's restart moves its time.
+  const taken = retry ? await ownLaunch(env, userId, parsed.launchId) : null;
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request }).catch(async (error: unknown) => {
+    // A provider's no (too many requests, say) is thrown, with the sentence that `providerCall` shows.
+    if (taken) await endRefusedRetry(env, taken, error instanceof CloudProviderError ? error.message : undefined, deps.now);
+    throw error;
+  });
+  if (taken && !answer.ok) {
+    const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+    await endRefusedRetry(env, taken, refusal?.error?.message, deps.now);
+  }
+  return answer;
 }
+
+/**
+ * A refused Retry leaves a failed launch, with this reason and the messages
+ * that wait in it. Of two Retries at once, a computer reserved for the launch
+ * wins: then nothing changes here, and the same when a later Retry took the
+ * launch since (`updated_at`). Once the launch ended here, no computer can be
+ * reserved for it (`reserveComputer`).
+ */
+async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string | undefined, now: number): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_launches set state = 'failed', error = ?, updated_at = ?
+    where launch_id = ? and updated_at = ? and state = 'making' and instance_id is null
+      and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id
+        and c.deleted_at is null and c.mac_delete_after_save_at is null)
+  `).bind(reason ?? "DAEX Cloud couldn't start this again.", now, taken.launch_id, taken.updated_at).run();
+}
+
+/** One launch at a time works in a project's main folder. */
+const primaryBusy = (): Response => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
 
 /** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
 function agentStartedIn(row: LaunchRow): boolean {
@@ -1126,7 +1157,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
     claimed = await claim();
   } catch (error) {
     // A send started the other launch between the read above and this claim (`cloud_launches_continue`).
-    if (row.continue_chat_id && error instanceof Error && /UNIQUE/i.test(error.message)) return continuing();
+    // Or another launch holds the project's main folder since this one failed (`cloud_launch_primary`).
+    if (error instanceof Error && /UNIQUE/i.test(error.message)) return row.continue_chat_id ? continuing() : primaryBusy();
     throw error;
   }
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
@@ -1181,10 +1213,11 @@ export async function startServerLaunch(
   parsed: ParsedLaunchRequest,
   deps: LaunchRouteDeps,
   /**
+   * `retry`: a Retry, whose refusal never deletes a launch that was there before it, nor its messages.
    * `restarted`: this start follows a Retry that deleted the launch's failed computer (`restartFailedLaunch`).
    * `request`: a person's own start (the route), whose first message is its new computer's ad-price proof.
    */
-  options: { restarted?: boolean; request?: Request } = {},
+  options: { retry?: boolean; restarted?: boolean; request?: Request } = {},
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
@@ -1261,7 +1294,6 @@ export async function startServerLaunch(
 
   // The unique index protects an exact origin. A primary launch that started
   // before publication or a rename still holds this project's checkout.
-  const primaryBusy = () => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
   if (parsed.checkoutMode === "primary") {
     const addresses = await projectKeysOf(env.DB, userId, parsed.project.origin);
     if (addresses.length > 1 && await env.DB.prepare(`
@@ -1508,7 +1540,7 @@ export async function startServerLaunch(
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
         ]);
-      } else {
+      } else if (!options.retry || !existing) {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "all"),

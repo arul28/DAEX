@@ -292,6 +292,10 @@ must succeed. npm can take ~10 minutes to show new versions after a successful
 publish; the run log's `+ @daex-dev/runtime@<V>` lines are the proof. Done when
 `npm view @daex-dev/runtime@<V> version` answers `<V>`.
 
+A web or server feature that needs a newer cloud computer stays off until this
+release's template is live for Stable: a merge puts the web app and the server
+live at once, a new cloud computer still runs the last release.
+
 DAEX Cloud Macs update themselves at each start from their channel's feed (stable
 for a stable release, the Beta feed for a beta). Rebuilding the channel's Mac
 template is optional; it lets a new lane skip that first update and get the
