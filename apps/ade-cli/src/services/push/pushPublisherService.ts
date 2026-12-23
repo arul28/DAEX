@@ -1019,16 +1019,30 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
    * runs or a helper works beside it. Asked each time the runs are shown, so
    * this can neither miss an end nor disagree with the Work row, whatever
    * order the events came in. True when a run shows something else than before.
+   *
+   * How a turn ended is for its own last event to say, and a chat can be at
+   * rest some seconds before that event (Claude, at a refused usage limit). So
+   * a turn is only called completed here once that event had time to come.
    */
   const applyLiveWork = (): boolean => {
     let changed = false;
+    const nowMs = now();
     for (const run of runs.values()) {
       if (run.kind !== "chat") continue;
       const work = liveWorkOf(run.scopeKey, run.sessionId);
-      if (!work || work.turnActive) continue;
+      if (!work) continue;
       const before = agentAttentionPhase(run);
-      if (run.phase === "running" && !run.deferredTerminalPhase) settleRun(run, "completed");
-      run.helpersWorking = work.helpersWorking;
+      // During a turn a helper's end must not make the run look done.
+      if (work.helpersWorking || !work.turnActive) run.helpersWorking = work.helpersWorking;
+      const inTurn = run.phase === "starting" || (run.phase === "running" && !run.deferredTerminalPhase);
+      if (work.turnActive || !inTurn) {
+        run.atRestSince = null;
+      } else {
+        run.atRestSince ??= nowMs;
+        const waitMs = Math.max(run.atRestSince, run.lastActiveAt) + TERMINAL_RESUME_GRACE_MS - nowMs;
+        if (waitMs > 0) scheduleFlush(false, false, waitMs);
+        else settleRun(run, "completed");
+      }
       if (agentAttentionPhase(run) === before) continue;
       markRunUpdated(run);
       run.statusSinceAt = run.lastActiveAt;
@@ -1401,10 +1415,13 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     runs.get(sessionId)?.openCards?.clear();
   };
 
-  const scheduleFlush = (immediate: boolean, activityChanged = true): void => {
+  const scheduleFlush = (
+    immediate: boolean,
+    activityChanged = true,
+    delay = immediate ? promptFlushMs : flushDebounceMs,
+  ): void => {
     if (disposed || isMachineRevoked()) return;
     if (activityChanged) scheduledFlushIncludesActivity = true;
-    const delay = immediate ? promptFlushMs : flushDebounceMs;
     const fireAt = now() + delay;
     // Keep the earliest scheduled flush — a prompt (immediate) is never pushed
     // out by a later debounced event, and a burst still fires within `delay`.

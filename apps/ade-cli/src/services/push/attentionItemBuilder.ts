@@ -87,6 +87,8 @@ export type AgentRunState = {
   backgroundTaskIds: Set<string>;
   /** Helpers work beside the chat's turn, by the chat's own last answer (`applyLiveWork`). `phase` stays the turn's. */
   helpersWorking?: boolean;
+  /** Since when the chat says that no turn runs, while `phase` still waits for the event that ends one. */
+  atRestSince?: number | null;
   /**
    * Planning flavour of a running turn, mirroring what
    * `chatSessionProjection.ts` derives for the sidebar
@@ -648,7 +650,7 @@ function buildRunItems(context: AttentionItemBuildContext, machine: AttentionIte
     const expiresAt = new Date(
       run.lastActiveAt
         + (
-          run.phase === "running" || run.phase === "starting" || run.phase === "stale"
+          phase === "running" || phase === "starting" || phase === "stale"
             ? RUNNING_TTL_MS
             : ATTENTION_RECENT_TTL_MS
         ),

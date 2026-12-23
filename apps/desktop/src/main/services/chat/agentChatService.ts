@@ -77672,9 +77672,11 @@ export function createAgentChatService(args: {
         if (!isCloud && turnId) noteCursorSdkVisibleOutput(runtime, turnId, meta?.runId ?? null, ev.type);
         if (isCloud && meta?.runId && ev.type === "subagent_started") {
           const helperRuns = cursorCloudHelperRunsOf(managed.session.id);
-          for (const id of [ev.taskId, ev.agentId]) if (id) helperRuns.runIdByHelper.set(id, meta.runId);
-          // A late start opens a helper of a run already looked at.
-          helperRuns.closed.delete(meta.runId);
+          for (const id of [ev.taskId, ev.agentId]) {
+            if (id) helperRuns.runIdsByHelper.set(id, (helperRuns.runIdsByHelper.get(id) ?? new Set()).add(meta.runId));
+          }
+          // A late start can open a helper of a run already looked at.
+          helperRuns.lookedAt = null;
         }
         emitCursorSdkMappedEvent(managed, runtime, ev);
       }
@@ -80670,28 +80672,36 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * What closing a session's cloud helpers needs, per session id: the newest
-   * run each helper worked in, and the ended runs already looked at.
+   * What closing a session's cloud helpers needs, per session id: the runs
+   * each helper worked in, and the run list last looked at.
    */
-  const cursorCloudHelperRuns = new Map<string, { runIdByHelper: Map<string, string>; closed: Set<string> }>();
+  const cursorCloudHelperRuns = new Map<string, { runIdsByHelper: Map<string, Set<string>>; lookedAt: string | null }>();
   const cursorCloudHelperRunsOf = (sessionId: string) => {
     let entry = cursorCloudHelperRuns.get(sessionId);
-    if (!entry) cursorCloudHelperRuns.set(sessionId, entry = { runIdByHelper: new Map(), closed: new Set() });
+    if (!entry) cursorCloudHelperRuns.set(sessionId, entry = { runIdsByHelper: new Map(), lookedAt: null });
     return entry;
   };
 
   /**
-   * A cloud helper still open when its run is over ended with that run. How it
-   * ended is not said, because the run's record names no helper; its own
+   * A cloud helper still open when all its runs are over ended with them. How
+   * it ended is not said, because a run's record names no helper; its own
    * result still counts whenever it comes. `runs` is newest first.
    */
   const closeHelpersOfEndedCloudRuns = (managed: ManagedChatSession, runs: CursorCloudLatestRun[]): void => {
-    const { runIdByHelper, closed } = cursorCloudHelperRunsOf(managed.session.id);
-    const ended = new Set(runs.filter((run) => run.status && !isCloudRunStillLive(run.status)).map((run) => run.runId));
-    if ([...ended].every((runId) => closed.has(runId))) return;
+    if (runs.length === 0) return;
+    const helperRuns = cursorCloudHelperRunsOf(managed.session.id);
+    const runGoesOn = new Map(runs.map((run) => [run.runId, !run.status || isCloudRunStillLive(run.status)]));
+    // Not listed: too old for the list, or the one this chat follows now and newer than it.
+    const followed = managed.runtime?.kind === "cursor" ? managed.runtime.activeCloudRunId : null;
+    if (followed && !runGoesOn.has(followed)) runGoesOn.set(followed, true);
+    const lookAt = JSON.stringify([...runGoesOn]);
+    if (helperRuns.lookedAt === lookAt) return;
     // One heard of only in the chat's file is from before this process: over once the newest run is.
-    const goesOn = (event: { taskId: string; agentId?: string }): boolean =>
-      [event.taskId, event.agentId].some((id) => id && !ended.has(runIdByHelper.get(id) ?? runs[0]!.runId));
+    const goesOn = (event: { taskId: string; agentId?: string }): boolean => {
+      const known = [event.taskId, event.agentId]
+        .flatMap((id) => [...((id && helperRuns.runIdsByHelper.get(id)) || [])]);
+      return (known.length > 0 ? known : [runs[0]!.runId]).some((runId) => runGoesOn.get(runId) ?? false);
+    };
     const saved = readFullTranscriptEnvelopesForSessionId(managed.session.id);
     // Only cloud helpers: the chat can hold another agent's by now. With the
     // newest events, which may not have reached the file yet.
@@ -80706,7 +80716,7 @@ export function createAgentChatService(args: {
       helperEvents,
     );
     // A chat file that could not be read is read again at the next refresh.
-    if (saved.length > 0) for (const runId of ended) closed.add(runId);
+    if (saved.length > 0) helperRuns.lookedAt = lookAt;
   };
 
   const cursorCloudHydrateInFlight = new Set<string>();
