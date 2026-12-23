@@ -57,7 +57,7 @@ async function setup() {
   return { ...db, env, call, refs };
 }
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("isolates project credentials, freezes writes and keeps the original project and address through publication", async () => {
   const { call, env, exec, rows } = await setup();
@@ -91,17 +91,30 @@ it("isolates project credentials, freezes writes and keeps the original project 
   for (const url of ["data:image/svg+xml;base64," + btoa("<script/>"), iconDataUrl + "A".repeat(24 * 1024)]) {
     expect((await metadata({ ...detected, iconDataUrl: url })).status).toBe(400);
   }
-  const channel = new ProjectChanges();
+  // The two runtime pieces that Node does not have: a socket pair, and an answer with status 101.
+  const sockets = new Set<unknown>();
   let ready!: () => void;
   const listening = new Promise<void>((resolve) => { ready = resolve; });
+  vi.stubGlobal("WebSocketPair", function () {
+    const client = Object.assign(new EventTarget(), { accept: () => ready(), close: () => sockets.delete(server) });
+    const server = { send: (data: string) => client.dispatchEvent(new MessageEvent("message", { data })) };
+    return [client, server];
+  });
+  vi.stubGlobal("Response", class extends Response {
+    constructor(body?: BodyInit | null, init?: ResponseInit) {
+      super(body, init?.status === 101 ? {} : init);
+      Object.assign(this, { webSocket: init?.webSocket });
+    }
+  });
+  const channel = new ProjectChanges({
+    acceptWebSocket: (socket: unknown) => sockets.add(socket), getWebSockets: () => [...sockets],
+  } as unknown as DurableObjectState);
   Object.assign(env, { PROJECT_CHANGES: {
     idFromName: (owner: string) => owner,
     get: (owner: string) => ({
       fetch(url: string, init?: RequestInit) {
         expect(owner).toBe(user);
-        const answer = channel.fetch(new Request(url, init));
-        if (!init) ready();
-        return answer;
+        return channel.fetch(new Request(url, init));
       },
     }),
   } });
@@ -110,6 +123,7 @@ it("isolates project credentials, freezes writes and keeps the original project 
   await listening;
   expect(await (await metadata(detected)).json()).toMatchObject({ project: detected });
   expect(await (await wake).json()).toEqual({ cursor: before.cursor + 1 });
+  expect(sockets.size).toBe(0);
   const cleared = await (await metadata({ iconSource: "none" })).json() as { cursor: number };
   expect(await (await metadata(detected)).json()).toMatchObject({
     cursor: cleared.cursor, project: { iconSource: "none", iconDataUrl: null },

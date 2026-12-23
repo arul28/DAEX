@@ -1,4 +1,4 @@
-import { notifyProjectChanges } from "./changes";
+import { notifyProjectChanges, waitForProjectChange } from "./changes";
 import { artifactsGitHost } from "../artifacts/binding";
 import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
 import { handleHosted } from "../artifacts/hostedRepos";
@@ -195,9 +195,10 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       case "changes": {
         const channel = env.PROJECT_CHANGES;
         if (!channel) return notFound();
-        const cursor = await readAccountProjectsCursor(env.DB, userId);
+        const readCursor = () => readAccountProjectsCursor(env.DB, userId);
+        const cursor = await readCursor();
         if (parseSince(url) !== cursor) return json({ cursor });
-        return await channel.get(channel.idFromName(userId)).fetch("https://projects/changes?cursor=" + cursor);
+        return json({ cursor: await waitForProjectChange(channel, userId, cursor, readCursor, request.signal) });
       }
       case "metadata": {
         const body = await readBody(request);

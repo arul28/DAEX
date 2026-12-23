@@ -105,7 +105,9 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `sync/connection.ts`: WebSocket lifecycle, staggered Happy Eyeballs dialing
   (300 ms stagger across direct and Relay candidates), DPoP, heartbeat, backoff. Transport
   open 8 s (3 s for a speculative direct route), authenticated hello 12 s, a
-  75 s inbound watchdog. Relay negotiates ready-v2 (`sync/relayReady.ts`).
+  75 s inbound watchdog. When the page comes back in front or the browser is
+  online again, it dials at once and pings a quiet link (10 s to answer).
+  Relay negotiates ready-v2 (`sync/relayReady.ts`).
   `hello_error.code` decides auth failures
   ([code table](../sync-and-multi-device/README.md#hello_error-codes-are-the-contract-the-message-is-not)).
 - `sync/relayPolicy.ts`, `endpoints.ts`, `envStore.ts` (IndexedDB: pairings,
@@ -227,6 +229,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `ws://127.0.0.1` is local development only.
 - **Connection liveness is what the app sees.** Keep the 75 s inbound watchdog,
   and keep transport-open and hello deadlines apart.
+- **A cloud computer that announces `cloud_rest` is not redialed.**
+  `WebMachineSessionManager` frees its slot, shows it asleep and looks again
+  after 2 s, 15 s and 90 s (the server can refuse the sleep). Every other
+  `goingAway` reason redials by itself.
 - **Signed-out boot loads no workspace code**: only `window.ade.account` and
   the lazy `WebSignInScreen`. So `adapter/account.ts` stays small, and the
   account settings store is in `adapter/accountSettings.ts`. A shared module the

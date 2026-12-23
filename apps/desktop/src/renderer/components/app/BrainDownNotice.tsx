@@ -162,7 +162,8 @@ export function BrainDownNotice({ result }: { result: UpdateTransactionResult | 
     if (!pendingOpen) return;
     const target = pendingOpen.retryRootPath ?? null;
     clearProjectTransitionError();
-    if (target) void switchProjectToPath(target).catch(() => {});
+    // Behind a New Tab the person opened during the wait, not over it.
+    if (target) void switchProjectToPath(target, { behindHome: useAppStore.getState().isNewTabOpen }).catch(() => {});
   }, [pendingOpen, clearProjectTransitionError, switchProjectToPath]);
 
   const markRecovered = useCallback(() => {

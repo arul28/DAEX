@@ -1881,6 +1881,81 @@ describe("RemoteConnectionService", () => {
     }
   });
 
+  it("keeps a person's Connect when an older redial and an older read fail after the click", async () => {
+    const computer = target("cloud-computer", 1_700_000_000);
+    const registry = {
+      list: () => [computer],
+      get: (id: string) => (id === computer.id ? computer : null),
+    } as unknown as RemoteTargetRegistry;
+    let evicted!: (targetId: string, error: Error) => void;
+    const closed = () => new Error("Remote ADE service connection closed.");
+    const dials: Array<{ answer: () => void; fail: () => void }> = [];
+    const failReads: Array<() => void> = [];
+    const pool = {
+      connect: vi.fn((target: RemoteRuntimeTarget) => new Promise((resolve, reject) => {
+        dials.push({ answer: () => resolve(connectResult(target)), fail: () => reject(closed()) });
+      })),
+      disconnect: vi.fn(),
+      callActionForTarget: vi.fn(() => new Promise((_resolve, reject) => { failReads.push(() => reject(closed())); })),
+      onHostStorageWait: vi.fn(() => () => {}),
+      onHostUpdatingChange: vi.fn(() => () => {}),
+      onEntryConnected: vi.fn(() => () => {}),
+      onDialFailed: vi.fn(() => () => {}),
+      onEntryEvicted: vi.fn((listener: typeof evicted) => {
+        evicted = listener;
+        return () => {};
+      }),
+      ...poolConnectStateStubs(),
+    } as unknown as RemoteConnectionPool;
+    let asleep = false;
+    const service = new RemoteConnectionService(registry, pool, { asleepForUse: () => Promise.resolve(asleep) }, pairedStoreStub());
+    const state = () => service.snapshot().connections[0]?.state;
+    vi.useFakeTimers();
+    try {
+      const first = service.connect(computer.id, { explicit: true });
+      await vi.advanceTimersByTimeAsync(0);
+      dials[0]!.answer();
+      await first;
+
+      // The link drops; the app's own redial and a read hang past the hold.
+      evicted(computer.id, closed());
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(dials).toHaveLength(2);
+      expect(state()).toBe("error");
+      const read = () => service.callAction(computer.id, "project-1", { domain: "lane", action: "list" }).catch(() => "failed");
+      const reads = [read(), read()];
+      await vi.advanceTimersByTimeAsync(0);
+
+      const clicked = service.connect(computer.id, { explicit: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(dials).toHaveLength(3);
+      expect(state()).toBe("connecting");
+
+      // The account still says asleep: the wake the click started is seconds old.
+      asleep = true;
+      vi.mocked(pool.disconnect).mockClear();
+      failReads[0]!();
+      await reads[0];
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state()).toBe("connecting");
+      dials[1]!.fail();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state()).toBe("connecting");
+      expect(pool.disconnect).not.toHaveBeenCalled();
+
+      dials[2]!.answer();
+      await clicked;
+      asleep = false;
+      failReads[1]!();
+      await reads[1];
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state()).toBe("connected");
+    } finally {
+      vi.useRealTimers();
+      service.stopHostReturnWatches();
+    }
+  });
+
   it("drops a stale startup asleepForUse reply when an explicit connect succeeds while the check is in flight", async () => {
     const computer = target("cloud-startup-race", 1_700_000_000);
     const registry = {

@@ -12,7 +12,7 @@ import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
 import { isGitWorktreeRoot } from "./gitWorktreeRoot";
 import { detectConflictKind } from "./gitConflictState";
-import { runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
+import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
 import { GIT_PULL_TIMEOUT_MS, GIT_REMOTE_FETCH_TIMEOUT_MS } from "./gitTimeouts";
 import type {
   GitActionResult,
@@ -65,6 +65,8 @@ import type { createOperationService } from "../history/operationService";
 import { isRecord, parseDiffNameOnly, parseDiffNameOnlySorted, safeJsonParse } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
+import { writeFirstCommit } from "./firstCommit";
 
 type LaneInfo = {
   baseRef: string;
@@ -755,6 +757,78 @@ export function createGitOperationsService({
     }
   };
 
+  /** The remote branch the lane's branch follows (`refs/remotes/origin/main`), once it was fetched. */
+  const upstreamOf = async (lane: LaneInfo): Promise<string | null> => {
+    const upstream = await runGit(["rev-parse", "--symbolic-full-name", "@{upstream}"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    return upstream.exitCode === 0 ? upstream.stdout.trim() : null;
+  };
+
+  // A project that had no commit starts on DAEX's empty first commit (`FIRST_COMMIT`), and its work can come online on
+  // another root. Git runs as in any project. Only when it refused is that commit looked for, so an ordinary project,
+  // which never has it, sees no difference.
+
+  /**
+   * How the lane and `ref` stand to each other in such a project: `apart` when
+   * they share no commit, `joined` when they do. Null for every other project,
+   * and when Git can't tell.
+   */
+  const emptyStartRelation = async (lane: LaneInfo, ref: string): Promise<"apart" | "joined" | null> => {
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    const shared = await git(["merge-base", "HEAD", ref]);
+    if (shared.timedOut || shared.exitCode > 1) return null;
+    for (const side of ["HEAD", ref]) {
+      if ((await git(["merge-base", "--is-ancestor", FIRST_COMMIT.oid, side])).exitCode === 0) return shared.exitCode === 0 ? "joined" : "apart";
+    }
+    return null;
+  };
+
+  /**
+   * What a Pull that Git refused needs in such a project: origin's branch of
+   * the same name when the lane's branch follows none, and Git's word that the
+   * two may be joined. Null when neither is the reason.
+   */
+  const pullArgsAfterEmptyStart = async (lane: LaneInfo, mode: GitPullMode): Promise<string[] | null> => {
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    const branch = localBranchNameForConfig(lane.branchRef);
+    const followed = await upstreamOf(lane) !== null;
+    if (!branch || (!followed && (await git(["config", "--get", `branch.${branch}.merge`])).exitCode === 0)) return null;
+    const relation = await emptyStartRelation(lane, followed ? "@{upstream}" : `refs/remotes/origin/${branch}`);
+    if (!relation) return null;
+    const args = [...(relation === "apart" && mode === "merge" ? ["--allow-unrelated-histories"] : []), ...(followed ? [] : ["origin", branch])];
+    return args.length ? args : null;
+  };
+
+  /**
+   * For a branch whose first upload was refused because a cloud computer had
+   * put the empty first commit online meanwhile: uploads the lane's commits
+   * with that one behind them, as a merge with no change, and then moves the
+   * branch here. No file and no index entry is touched, and a push that is
+   * refused again leaves nothing here. False when that is not the reason. The
+   * server is only asked: a fetch would tell a later force push that the
+   * person has seen what is online.
+   */
+  const pushOverFirstCommit = async (lane: LaneInfo): Promise<boolean> => {
+    const branch = localBranchNameForConfig(lane.branchRef);
+    if (!branch) return false;
+    const ref = `refs/heads/${branch}`;
+    const online = await runGitWithGithubAuthFallback(["ls-remote", "origin", ref], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
+    if (online.exitCode !== 0 || online.stdout.trim() !== `${FIRST_COMMIT.oid}\t${ref}` || !await writeFirstCommit(lane.worktreePath)) return false;
+    if (await emptyStartRelation(lane, FIRST_COMMIT.oid) !== "apart") return false;
+    // DAEX makes this commit, so it carries DAEX's name: a computer with no Git name set can make it too.
+    const [name, email] = [BRAND.NAME, "noreply@ade-app.dev"];
+    const env = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000, env });
+    const head = (await git(["rev-parse", "--verify", "HEAD"])).stdout.trim();
+    const made = await git([
+      "-c", "commit.gpgsign=false", "commit-tree", `${head}^{tree}`, "-p", head, "-p", FIRST_COMMIT.oid, "-m", "Join the project's first commit",
+    ]);
+    if (made.exitCode !== 0) return false;
+    const joined = made.stdout.trim();
+    await runGitPushOrThrow(["push", "origin", `${joined}:${ref}`], { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+    await git(["update-ref", "-m", "join the first commit", ref, joined, head]);
+    return true;
+  };
+
   const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {
     const dirty = await isWorktreeDirty(lane.worktreePath);
     if (dirty) {
@@ -769,13 +843,21 @@ export function createGitOperationsService({
     // unpublished commits, and an explicit remote ref already names its tip.
     let baseRef = requestedBase;
     if (!requestedBase.startsWith("origin/") && !requestedBase.startsWith("refs/")) {
-      const counts = await runGit([
-        "rev-list", "--left-right", "--count",
-        `refs/heads/${requestedBase}...refs/remotes/origin/${requestedBase}`, "--",
-      ], { cwd: lane.worktreePath, timeoutMs: 5_000 });
+      const [local, origins] = [`refs/heads/${requestedBase}`, `refs/remotes/origin/${requestedBase}`];
+      const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 5_000 });
+      const counts = await git(["rev-list", "--left-right", "--count", `${local}...${origins}`, "--"]);
       if (counts.exitCode === 0 && !counts.timedOut) {
         const [localOnly, remoteOnly] = counts.stdout.trim().split(/\s+/).map(Number);
-        if (localOnly === 0 && remoteOnly > 0) baseRef = `refs/remotes/origin/${requestedBase}`;
+        // In a project that started empty, origin's branch is meant too when the base here is DAEX's empty first commit
+        // alone, and when it is the lane's own branch (Pull in the main folder, before it follows one).
+        const startedEmpty = async () => requestedBase === localBranchNameForConfig(lane.branchRef)
+          ? [null, origins].includes(await upstreamOf(lane)) && await emptyStartRelation(lane, origins) !== null
+          : localOnly === 1 && (await git(["rev-parse", "--verify", local])).stdout.trim() === FIRST_COMMIT.oid;
+        if (remoteOnly > 0 && (localOnly === 0 || await startedEmpty())) baseRef = origins;
+      } else if (!counts.timedOut && (await git(["rev-parse", "--verify", "--quiet", `${requestedBase}^{commit}`])).exitCode === 1
+        && (await git(["rev-parse", "--verify", "--quiet", `${origins}^{commit}`])).exitCode === 0) {
+        // Never checked out here: a copy that was made while the project had no commit.
+        baseRef = origins;
       }
     }
 
@@ -807,7 +889,9 @@ export function createGitOperationsService({
       throw new Error((res.stderr || res.stdout).trim() || "Failed to rebase");
     }
 
-    const res = await runGit(["merge", "--no-edit", baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+    const merge = (...extra: string[]) => runGit(["merge", "--no-edit", ...extra, baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+    let res = await merge();
+    if (res.exitCode !== 0 && await emptyStartRelation(lane, baseRef) === "apart") res = await merge("--allow-unrelated-histories");
     if (res.exitCode === 0) return;
     if (await treatConflictAsSuccess("merge")) {
       logger.info("git.sync_merge_conflict", { laneRef: lane.branchRef, baseRef });
@@ -1860,7 +1944,15 @@ export function createGitOperationsService({
           reason: `pull_${mode.replace("-", "_")}`,
           metadata: { mode },
           fn: async (lane) => {
-            await runGitWithGithubAuthFallbackOrThrow(commandByMode[mode], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
+            const pull = (extra: string[]) => runGitWithGithubAuthFallbackOrThrow([...commandByMode[mode], ...extra], {
+              cwd: lane.worktreePath,
+              timeoutMs: Math.max(1, deadline - Date.now()),
+            });
+            await pull([]).catch(async (error: unknown) => {
+              const extra = await pullArgsAfterEmptyStart(lane, mode);
+              if (!extra) throw error;
+              await pull(extra);
+            });
           }
         });
         return action;
@@ -1930,14 +2022,15 @@ export function createGitOperationsService({
         reason: forceWithLease ? "push_force_with_lease" : "push",
         metadata: { forceWithLease },
         fn: async (lane) => {
-          const upstreamRes = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], {
-            cwd: lane.worktreePath,
-            timeoutMs: 10_000
-          });
-
-          const cmd = upstreamRes.exitCode === 0 ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", lane.branchRef];
+          const uploaded = await upstreamOf(lane) !== null;
+          const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", lane.branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
-          const output = await runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const output = await push().catch(async (error: unknown) => {
+            if (uploaded || forceWithLease || !await pushOverFirstCommit(lane)) throw error;
+            // Nothing is left to send: this one sets what the branch follows, and says what is online.
+            return await push();
+          });
           // Porcelain reports actual destinations (including pushRemote and refspecs).
           // Never return the raw URL, which can carry credentials.
           const updates = [];
