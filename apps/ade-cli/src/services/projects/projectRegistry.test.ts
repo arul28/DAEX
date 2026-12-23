@@ -769,8 +769,18 @@ describe("ProjectRegistry", () => {
           copy.projects.push({ projectId, rootPath, displayName: "theirs", addedAt: 1, lastOpenedAt: 1,
             gitOriginUrl: null, catalogVisibility: "recent", registrationSource: "cli-explicit" });
           fs.writeFileSync(projectsPath, JSON.stringify(copy));
+          // As the real lock lets go: the name first, then the open file. The
+          // waiter opens the lock too, and Windows refuses the unlink meanwhile.
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              fs.unlinkSync(lockPath);
+              break;
+            } catch (error) {
+              if (attempt >= 200 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+            }
+          }
           fs.closeSync(fd);
-          fs.unlinkSync(lockPath);
           process.exit(0);
         }, 300);
       `;
