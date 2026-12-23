@@ -190,7 +190,7 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
   const twoProcesses = () => {
     const secretsDir = uniqueSecretsDir();
     const openFile = () => new EncryptedFileCredentialStore({ secretsDir });
-    const openSpare = () => new EncryptedFileCredentialStore({ secretsDir, credentialsPath: path.join(secretsDir, "spare.enc"), cacheSettledReads: false });
+    const openSpare = () => new EncryptedFileCredentialStore({ secretsDir, credentialsPath: path.join(secretsDir, "spare.enc") });
     const jwt = (claims: Record<string, unknown>) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
     openFile().setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify({
       accessToken: jwt({ sub: "user", exp: 1 }), refreshToken: "refresh-old", userId: "user",
