@@ -25,7 +25,9 @@ function gateWith(options: { maxSteps?: number; maxBytes?: number; turnRunning?:
 }
 
 // Every timer is fake; a macrotask per step is `setImmediate`.
-beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] }));
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
+});
 afterEach(() => {
   setUnansweringRoots([]);
   vi.useRealTimers();
