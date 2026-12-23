@@ -975,10 +975,14 @@ vi.mock("./permissionMapping", () => ({
   })),
 }));
 
-vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../shared/chatTranscript")>()),
-  parseAgentChatTranscript: vi.fn(() => []),
-}));
+vi.mock("../../../shared/chatTranscript", async (importOriginal) => {
+  const parse = vi.fn((_raw: string, _options?: unknown) => []);
+  return {
+    ...(await importOriginal<typeof import("../../../shared/chatTranscript")>()),
+    parseAgentChatTranscript: parse,
+    parseAgentChatTranscriptAsync: async (raw: string, options?: unknown) => parse(raw, options),
+  };
+});
 
 vi.mock("./cursorSdkPool", () => ({
   sanitizeCursorSdkWorkerBaseEnv: vi.fn((baseEnv: NodeJS.ProcessEnv) => {
