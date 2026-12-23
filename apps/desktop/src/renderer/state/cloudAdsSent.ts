@@ -1,5 +1,5 @@
 import type { OpenProjectBinding } from "../../shared/types";
-import { adeCloudLaneForBinding } from "./adeCloudLaneIndex";
+import { activeCloudRunnerForChat, adeCloudLaneForBinding } from "./adeCloudLaneIndex";
 import { cloudAccountNow, cloudAccountPhonePricedNow } from "./cloudAccountStore";
 import { cloudPhoneHeldBy } from "./cloudPhoneLive";
 import { noteChatCardAnchor, notePersonActive } from "./sponsoredPresence";
@@ -44,7 +44,7 @@ export function noteCloudAdsSentInChat(pin: OpenProjectBinding | null | undefine
   noteCloudAdsSent(
     {
       sessionId,
-      instanceId: adeCloudLaneForBinding(pin)?.instanceId ?? null,
+      instanceId: adeCloudLaneForBinding(pin)?.instanceId ?? activeCloudRunnerForChat(sessionId)?.instanceId ?? null,
       phoneId: cloudAccountPhonePricedNow() ? cloudPhoneHeldBy(sessionId) : null,
     },
     sessionId,

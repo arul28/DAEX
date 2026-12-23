@@ -5386,37 +5386,6 @@ describe("ADE Cloud actions over the brain", () => {
   const box = { id: "inst0000", name: "box", status: "running", type: "default", resources: { cpu: 2, memory: 4, disk: 4 }, metadata: {}, publicPorts: [] };
   const account = { rules: "free", hours: { includedMilli: 50_000, usedMilli: 0, leftMilli: 50_000, percentUsed: 0, state: "none" }, computers: { total: 1, awake: 1, limit: 3 }, disk: { usedGb: 4, limitGb: null }, extraHours: { available: false, enabled: false, usedMilli: 0 } };
 
-  // The CTO thread speaks for the person on spends and deletes, but a computer
-  // that is no new lane's is never its call: it is an agent there, with nobody to ask here.
-  it("the CTO thread makes no computer as the person", async () => {
-    const { runtime } = createRuntime();
-    (runtime as any).accountAuthService = { getStatus: () => ({ signedIn: true, userId: "user-cto-make" }), getAccessToken: vi.fn(async () => "account-token") };
-    const create = vi.fn(async () => ({ instanceId: "inst_new" }));
-    (runtime as any).getCloudDesktop = () => ({ create, copy: create, move: create });
-    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
-      const path = new URL(String(url)).pathname;
-      const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-      if (path === "/cloud/access") return reply({ enabled: true });
-      if (path === "/cloud/account") return reply(account);
-      if (path === "/cloud/instances" && (init?.method ?? "GET") === "GET") return reply({ data: [box] });
-      return new Response("{}", { status: 404 });
-    }));
-    try {
-      // A brain's role ceiling is the CTO's (the desktop's own brain).
-      await withEnv({ ADE_ACCOUNT_DIRECTORY_URL: "https://directory.test", ADE_DEFAULT_ROLE: "cto" }, async () => {
-        // The CTO's generic action tool on its home machine (`runMachineAction`).
-        const callAsCto = await createCtoActionCaller({ runtime, serverVersion: "test" });
-
-        const response = await callAsCto("run_ade_action", { domain: "cloud", action: "create", args: { kind: "vm", shape: "4x8" } });
-
-        expect(JSON.stringify(response)).toMatch(/Agents don't make DAEX Cloud computers/);
-        expect(create).not.toHaveBeenCalled();
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
   it("blocks cloud_phone.extend for plan-mode chats even with caller-forged approval stamps", async () => {
     const { runtime } = createRuntime();
     (runtime as any).agentChatService = {

@@ -57,7 +57,11 @@ daex usage limits --all-machines --text
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets
-  list|copy` (and aliases); other commands refuse it. `daex doctor --machine
+  list|copy` (and aliases); other commands refuse it. Individual per-lane DAEX
+  Cloud VMs are refused as `--machine` targets for remote work borrowing; pass
+  `--machine cloud [--os linux|mac] [--size ...]` (or `daex devices use
+  app@cloud|screen@cloud|android@cloud`) to offload tools to a private per-chat
+  DAEX Cloud runner while keeping the agent local. `daex doctor --machine
   <name>` reads that machine's health from here (one machine, read-only).
 - `groups … --machine` (and `chat group --machine`): a group named without an
   id takes the id that machine already has for the name, else this machine's

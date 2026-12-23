@@ -356,7 +356,7 @@ async function readAccessFlag(
   }
 }
 
-async function readCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadOptions): Promise<CloudAccess> {
+export async function readCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadOptions): Promise<CloudAccess> {
   const access = await askCloudAccess(deps, options);
   // A check that failed is no answer: the skills keep the yes this brain last
   // had for the account, as a cached yes rides out a failure above. Only the

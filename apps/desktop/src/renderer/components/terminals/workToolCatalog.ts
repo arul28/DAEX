@@ -1,10 +1,13 @@
-import type { ChatDeviceSources, DeviceKind } from "../../../shared/types/deviceSources";
-import { deviceKindRunsOnCloud, deviceKindRunsOnPlatform } from "../../../shared/types/deviceSources";
+import type { ChatDeviceSources, CloudDeviceRunnerSize, DeviceKind } from "../../../shared/types/deviceSources";
+import { deviceKindRunsOnPlatform } from "../../../shared/types/deviceSources";
+import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
+import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import { remoteMachineHostPlatform, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import type { AgentChatRemoteWorkUse } from "../../../shared/types/chat";
 import { isRemoteWorkCopyUse, type RemoteWorkCopyUse, type RemoteWorkDeviceFlag } from "../../../shared/chatRemoteWork";
+import { isAdeCloudComputer, type AdeCloudRunnerComputer } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_TOOL_MACHINE, type ToolMachine } from "./useToolMachines";
 import type { RemoteDeviceProbe } from "./useRemoteDeviceProbes";
 import type { ToolActivityTool } from "./useChatToolActivity";
@@ -97,7 +100,7 @@ export function visibleCatalogCards(hasSideChat: boolean): CatalogCardId[] {
  * (`cloudNoAndroid`, read from the account's computers; unread counts as yes).
  */
 export function machineRunsKind(kind: DeviceKind, machine: ToolMachine): boolean {
-  if (machine.isCloudIphone) return deviceKindRunsOnCloud(kind);
+  if (machine.isCloudIphone) return kind === "ios";
   if (kind === "android" && machine.adeCloud) return machine.platform !== "darwin" && machine.cloudNoAndroid !== true;
   return deviceKindRunsOnPlatform(kind, machine.platform);
 }
@@ -115,13 +118,20 @@ export function machinesForKind(
   machines: readonly ToolMachine[],
   chosen: ToolMachine | null,
 ): ToolMachine[] {
+  const sameChoice = (a: ToolMachine, b: ToolMachine) =>
+    sameMachineKey(a.key, b.key)
+    || Boolean(a.isCloudRunner && b.isCloudRunner && a.cloudRunnerOs === b.cloudRunnerOs);
   const able = machines.filter((machine) => machineRunsKind(kind, machine)
-    && (machine.online || Boolean(chosen && sameMachineKey(chosen.key, machine.key))));
-  if (chosen && !chosen.isChat && !able.some((machine) => sameMachineKey(machine.key, chosen.key))) able.unshift(chosen);
+    && (machine.online || Boolean(chosen && sameChoice(chosen, machine))));
+  if (chosen && !chosen.isChat) {
+    const existingIndex = able.findIndex((machine) => sameChoice(chosen, machine));
+    if (existingIndex >= 0) able[existingIndex] = chosen;
+    else able.unshift(chosen);
+  }
   // One order every time the tool opens: the chat's own machine first, then
   // this computer, then the rest by name, ADE Cloud last. The directory's
   // order moves as machines report in, and the row moved with it.
-  const rank = (machine: ToolMachine) => (machine.isChat ? 0 : machine.isViewer ? 1 : machine.isCloudIphone ? 3 : 2);
+  const rank = (machine: ToolMachine) => (machine.isChat ? 0 : machine.isViewer ? 1 : (machine.isCloudIphone || machine.isCloudRunner) ? 3 : 2);
   return able
     .map((machine, index) => ({ machine, index }))
     .sort((a, b) => rank(a.machine) - rank(b.machine)
@@ -130,6 +140,23 @@ export function machinesForKind(
       || (a.machine.key < b.machine.key ? -1 : a.machine.key > b.machine.key ? 1 : 0)
       || a.index - b.index)
     .map(({ machine }) => machine);
+}
+
+/** Placeholder ToolMachine for a chosen DAEX Cloud runner before its VM boots and reports a machineKey. */
+function cloudRunnerPlaceholder(os?: "linux" | "mac", size?: CloudDeviceRunnerSize | null): ToolMachine {
+  const mac = os === "mac";
+  return {
+    key: `ade-cloud-runner:${mac ? "mac" : "linux"}`,
+    name: mac ? CLOUD_MAC_NAME : ADE_CLOUD_NAME,
+    platform: mac ? "darwin" : "linux",
+    online: true,
+    isChat: false,
+    isViewer: false,
+    adeCloud: true,
+    isCloudRunner: true,
+    cloudRunnerOs: mac ? "mac" : "linux",
+    ...(size ? { cloudRunnerSize: size } : {}),
+  };
 }
 
 /**
@@ -144,7 +171,10 @@ export function chosenMachineFor(
 ): ToolMachine | null {
   const choice = sources?.[kind];
   if (choice?.kind === "cloud") {
-    return chatCloudKind(machines) === "mac" ? machines.find((machine) => machine.isChat) ?? null : ADE_CLOUD_TOOL_MACHINE;
+    if (kind === "ios" && choice.os !== "mac") {
+      return chatCloudKind(machines) === "mac" ? machines.find((machine) => machine.isChat) ?? null : ADE_CLOUD_TOOL_MACHINE;
+    }
+    return cloudRunnerPlaceholder(choice.os, choice.size ?? null);
   }
   if (choice) {
     const listed = machines.find((machine) => sameMachineKey(machine.key, choice.machineKey));
@@ -169,10 +199,32 @@ export function currentRemoteDeviceMachines(
   machines: readonly ToolMachine[],
   activeUses: readonly AgentChatRemoteWorkUse[],
   pickedHere: Partial<Record<DeviceKind, number>> = {},
+  _remoteWork?: readonly AgentChatRemoteWorkUse[] | null,
+  runners: readonly AdeCloudRunnerComputer[] = [],
 ): Partial<Record<DeviceKind, ToolMachine>> {
   const out: Partial<Record<DeviceKind, ToolMachine>> = {};
   for (const kind of DEVICE_KIND_ORDER) {
     if (sources?.[kind]) {
+      const choice = sources[kind];
+      if (choice.kind === "cloud" && (kind !== "ios" || choice.os === "mac")) {
+        const wantedOs: "linux" | "mac" = choice.os === "mac" || kind === "ios" ? "mac" : "linux";
+        const liveRunner = runners.find((runner) => (runner.os === "mac" ? "mac" : "linux") === wantedOs && runner.state !== "deleting");
+        out[kind] = liveRunner && liveRunner.machineKey
+          ? {
+            key: liveRunner.machineKey,
+            name: wantedOs === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME,
+            platform: wantedOs === "mac" ? "darwin" : "linux",
+            online: liveRunner.state === "running",
+            isChat: false,
+            isViewer: false,
+            adeCloud: true,
+            isCloudRunner: true,
+            cloudRunnerOs: wantedOs,
+            ...(choice.size ? { cloudRunnerSize: choice.size } : {}),
+          }
+          : cloudRunnerPlaceholder(wantedOs, choice.size ?? null);
+        continue;
+      }
       const chosen = chosenMachineFor(kind, sources, machines);
       // A choice of a machine that cannot run the kind (an iPhone on a PC)
       // is not where the device is; the tool asks for one that can.
@@ -296,13 +348,34 @@ export function leftoverMachines(
   sources: ChatDeviceSources | null,
   activeMachineKeys: readonly string[],
   cleaned: ReadonlySet<string>,
+  runners: readonly AdeCloudRunnerComputer[] = [],
+  cloudIndexKnown = false,
 ): LeftoverMachine[] {
-  const inUse = (key: string) => Object.values(sources ?? {}).some((choice) => choice?.kind === "machine" && sameMachineKey(choice.machineKey, key))
-    || activeMachineKeys.some((active) => sameMachineKey(active, key));
+  const liveRunnerByKey = (key: string): AdeCloudRunnerComputer | null =>
+    runners.find((runner) => runner.machineKey != null && sameMachineKey(runner.machineKey, key) && runner.state !== "deleting") ?? null;
+  const cloudChoiceUsesRunner = (runner: AdeCloudRunnerComputer): boolean => {
+    const runnerOs = runner.os === "mac" ? "mac" : "linux";
+    return Object.entries(sources ?? {}).some(([kind, choice]) => {
+      if (choice?.kind !== "cloud") return false;
+      if (kind === "ios" && choice.os !== "mac") return false;
+      const choiceOs = choice.os ?? (kind === "ios" ? "mac" : "linux");
+      return choiceOs === runnerOs;
+    });
+  };
+  const inUse = (key: string) => {
+    if (Object.values(sources ?? {}).some((choice) => choice?.kind === "machine" && sameMachineKey(choice.machineKey, key))) return true;
+    if (activeMachineKeys.some((active) => sameMachineKey(active, key))) return true;
+    const runner = liveRunnerByKey(key);
+    return runner != null && cloudChoiceUsesRunner(runner);
+  };
   const out: LeftoverMachine[] = [];
   for (const use of remoteWork ?? []) {
     if (!isRemoteWorkCopyUse(use) || inUse(use.machineKey) || keyIn(cleaned, use.machineKey)) continue;
     if (out.some((entry) => sameMachineKey(entry.use.machineKey, use.machineKey))) continue;
+    const liveRunner = liveRunnerByKey(use.machineKey);
+    // Drop entries whose borrowed cloud runner has already been deleted so the Clean up line clears.
+    const looksLikeCloudRunner = use.machineName === ADE_CLOUD_NAME || use.machineName === CLOUD_MAC_NAME || isAdeCloudComputer({ machineKey: use.machineKey });
+    if (!liveRunner && looksLikeCloudRunner && cloudIndexKnown) continue;
     const things = ["your code", ...DEVICE_KIND_ORDER.filter((kind) => use[DEVICE_KINDS[kind].flag]).map((kind) => DEVICE_KINDS[kind].thing)];
     out.push({ use, things });
   }

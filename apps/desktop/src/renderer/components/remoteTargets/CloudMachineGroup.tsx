@@ -1,48 +1,26 @@
-import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { connectGithubForCloud } from "../../lib/githubConnect";
-import { useEffect, useRef, type ReactNode } from "react";
-import { ArrowClockwise, CircleNotch, EyeSlash, GitBranch, Sun, UserCirclePlus } from "@phosphor-icons/react";
+import type { ReactNode } from "react";
+import { ArrowClockwise, CircleNotch, EyeSlash } from "@phosphor-icons/react";
 import {
   cloudAccountBanner,
   cloudHoursShownMilli,
   type CloudAccountState,
-  cloudMachineSelfUpdating,
   cloudOutOfHours,
-  describeCloudMachineSize,
-  describeCloudSleepPolicy,
   formatCloudHoursRate,
-  type CloudCatalog,
   type CloudMachine,
   type CloudMachinesResult,
 } from "../../../shared/adeCloud";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
-import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountStore";
-import {
-  CloudFreeGithubHold,
-  cloudFreeCreditsHoldActions,
-  freePlanGithubHold,
-  useCloudFreeUnlock,
-} from "../settings/cloudDashboard/CloudFreeGithubNotice";
-import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
-import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
+import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { CloudLaneSavedWork } from "../cloudLane/CloudLaneSavedWork";
-import { openCloudComputerLimitCard } from "../cloudLane/CloudComputerLimitCard";
 import { cloudLaneLifeAvailable } from "../cloudLane/cloudLaneActions";
 import { useCloudLanesWithoutComputer } from "../cloudLane/cloudLaneStores";
-import type { NoticeAction } from "../ui/notice/NoticeParts";
 import { CloudMark, ADE_CLOUD_NAME } from "./cloudBrand";
 import {
   adeCloudMachineLine,
-  CLOUD_STATE_LABELS,
   cloudGroupTotals,
-  cloudStateTone,
-  describeCloudRate,
-  type CloudBoxWork,
 } from "./cloudMachineModel";
-import { CloudUpdateLine } from "./CloudUpdateLine";
-import { cloudPendingLabel, type CloudBoxActionError, type CloudBoxPending } from "./useCloudBoxActions";
 import { connectButtonStyle, machineRowStyle, nameStyle, subTextStyle } from "./remoteTargetListStyles";
 import { BRAND } from "../../../shared/brand";
 
@@ -140,198 +118,6 @@ export function CloudGroupBanners({
 }
 
 /**
- * A wake, copy or move refused at 0 hours. When the free plan's GitHub rule
- * is why (the server's `CloudOutOfHoursDetail`, and the account's
- * `freePlan.github`), the hold with its way out (a card, GitHub), never
- * "out of credits". Account level, so no pin.
- */
-function CloudBoxOutOfHours({ error, onDismissError, onOpenSettings }: {
-  error: CloudBoxActionError;
-  onDismissError: () => void;
-  onOpenSettings?: (() => void) | null;
-}) {
-  const account = useCloudAccount(true);
-  const hold = freePlanGithubHold(account);
-  const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits", onUnlocked: onDismissError });
-  const { connecting } = useGithubAccountApp();
-  if (!hold) {
-    return (
-      <Banner
-        layout="inline"
-        model={{ id: "cloud-action-out-of-hours", tone: "warning", title: error.message, actions: errorActions(error, onOpenSettings), dismiss: { onDismiss: onDismissError }, report: false }}
-      />
-    );
-  }
-  return (
-    <CloudFreeGithubHold
-      hold={hold}
-      purpose="credits"
-      plusIncludedMilli={account?.catalog?.plans?.plus?.includedMilli ?? null}
-      actions={cloudFreeCreditsHoldActions(hold, {
-        addCard: () => void addCard(),
-        cardBusy: busy,
-        connectGithub: () => connectGithubForCloud("new_chat"),
-        connecting,
-        seePlans: () => onOpenSettings?.(),
-        checkAgain: refreshCloudAccount,
-      })}
-    />
-  );
-}
-
-/** What a failed action blocks on, as the buttons that clear it. */
-function errorActions(error: CloudBoxActionError, onOpenSettings?: (() => void) | null): NoticeAction[] | undefined {
-  // At the computer limit: the card with its three ways out (free up, delete, move up).
-  if (error.blocker === "computer_limit") return [{ label: "See your options", onClick: () => openCloudComputerLimitCard(error.computerLimit ?? null) }];
-  const needsPlan = error.blocker === "out_of_hours" || error.blocker === "over_plan_limits";
-  return needsPlan && onOpenSettings ? [{ label: "Plans and credits", onClick: onOpenSettings }] : undefined;
-}
-
-/**
- * The provider line on a machine's card: state, type and size, how fast it
- * uses hours in this state, and its lanes. A sleeping box gets Wake here,
- * where the row would otherwise offer nothing.
- */
-export function CloudBoxStrip({
-  box,
-  catalog,
-  words,
-  account = null,
-  work,
-  pending,
-  approvalUrl,
-  error,
-  onDismissError,
-  onWake,
-  onRetryUpdate,
-  onOpenSettings,
-}: {
-  box: CloudMachine;
-  /** The account's sizes, so the box's size reads as the pickers name it. */
-  catalog: CloudCatalog;
-  /** The account's words for the box's rate. */
-  words?: CloudUnitWords;
-  /** The account, for the box's price now under Pricing v3; null before it is read. */
-  account?: CloudAccountState | null;
-  work: CloudBoxWork;
-  pending: CloudBoxPending | null;
-  /** A copy's or move's sign-in link while its new computer waits for the person. */
-  approvalUrl?: string | null;
-  error: CloudBoxActionError | null;
-  onDismissError: () => void;
-  /** Wake on the card itself; rows that put Wake in place of Connect pass null. */
-  onWake?: (() => void) | null;
-  /** The person's own update, offered when the last one failed. */
-  onRetryUpdate?: (() => void) | null;
-  onOpenSettings?: (() => void) | null;
-}) {
-  const tone = cloudStateTone(box);
-  const stateLabel = box.pastDue ? "Suspended" : CLOUD_STATE_LABELS[box.state];
-  const rate = describeCloudRate(box, words, account);
-  const atRest = box.state === "asleep" || box.state === "stopped";
-  const canWake = atRest && !box.pastDue;
-  const laneNames = work.lanes.map((lane) => (lane.projectName ? `${lane.name} (${lane.projectName})` : lane.name));
-  // A refusal shows under the card, which can sit at the panel's bottom edge:
-  // bring it into view so the answer to the click is never off screen.
-  const errorRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (error) errorRef.current?.scrollIntoView({ block: "nearest" });
-  }, [error]);
-  return (
-    <div className="ade-cx-cloud-strip" data-cloud-instance={box.instanceId}>
-      <div className="ade-cx-cloud-facts-clip">
-        <div className="ade-cx-cloud-facts">
-          <span className="kit-tag" data-tone={tone ?? undefined} title={`${BRAND.CLOUD_NAME} status: ${box.status}`}>
-            {stateLabel}
-          </span>
-          <span className="ade-cx-cloud-fact">{describeCloudMachineSize(box, catalog)}</span>
-          {rate ? <span className="ade-cx-cloud-fact kit-num">{rate}</span> : null}
-          {box.sleep.state !== "auto" ? (
-            <span
-              className="ade-cx-cloud-fact"
-              title={`The ${BRAND.NAME} on this computer is older than sleeping on its own. It sleeps when idle once ${BRAND.NAME} on it updates.`}
-            >
-              {describeCloudSleepPolicy(box.sleep)}
-            </span>
-          ) : null}
-          {laneNames.length ? (
-            <span className="ade-cx-cloud-fact ade-cx-cloud-lanes" title={laneNames.join("\n")}>
-              <GitBranch size={11} weight="bold" />
-              <span>{laneNames.length === 1 ? laneNames[0] : `${laneNames.length} lanes`}</span>
-            </span>
-          ) : null}
-          {/* It updates itself: the line takes the place of an Update button. A failure gets its own row below. */}
-          {cloudMachineSelfUpdating(box) && box.update?.state !== "failed" ? <CloudUpdateLine update={box.update} /> : null}
-          {work.runningChats > 0 && !atRest ? (
-            <span className="ade-cx-cloud-fact">{work.runningChats === 1 ? "1 chat running" : `${work.runningChats} chats running`}</span>
-          ) : null}
-          {canWake && onWake && !pending ? (
-            <button type="button" className="ade-cx-cloud-wake" onClick={onWake}>
-              <Sun size={12} weight="bold" />
-              {box.state === "stopped" ? "Start" : "Wake"}
-            </button>
-          ) : null}
-        </div>
-      </div>
-      {pending ? (
-        <div role="status" className="ade-cx-cloud-pending">
-          <CircleNotch size={12} className="animate-spin" />
-          {cloudPendingLabel(pending)}
-          {approvalUrl ? (
-            // The approval is the account's: this computer's ADE browser (or this browser), where the person is signed in.
-            <button type="button" className="ade-cx-cloud-wake" onClick={() => openUrlInAdeBrowser(approvalUrl)}>
-              <UserCirclePlus size={12} weight="bold" />
-              Approve
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-      {cloudMachineSelfUpdating(box) && box.update?.state === "failed" ? (
-        <div>
-          <CloudUpdateLine update={box.update} onRetry={box.pastDue ? null : onRetryUpdate} retrying={pending === "update"} />
-        </div>
-      ) : null}
-      {box.failure ? (
-        <div className="ade-cx-cloud-note">{ADE_CLOUD_NAME} couldn't run it: {box.failure}</div>
-      ) : null}
-      {box.unavailable ? <div className="ade-cx-cloud-note">{box.unavailable}</div> : null}
-      {box.diskFull ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: `cloud-disk-full-${box.instanceId}`,
-            tone: "warning",
-            title: box.diskFull,
-            // A bigger size and the plans live in Settings.
-            actions: onOpenSettings ? [{ label: "Plans and credits", onClick: onOpenSettings }] : undefined,
-            report: false,
-          }}
-        />
-      ) : null}
-      {error?.blocker === "out_of_hours" ? (
-        <div ref={errorRef}>
-          <CloudBoxOutOfHours error={error} onDismissError={onDismissError} onOpenSettings={onOpenSettings} />
-        </div>
-      ) : error ? (
-        <div ref={errorRef}>
-          <Banner
-            layout="inline"
-            model={{
-              id: `cloud-action-error-${box.instanceId}`,
-              tone: error.blocker ? "warning" : "error",
-              title: error.message,
-              actions: errorActions(error, onOpenSettings),
-              dismiss: { onDismiss: onDismissError },
-              ...(error.blocker ? { report: false as const } : { report: { surface: "cloud_machine_action", remoteMachineKey: box.machineKey } }),
-            }}
-          />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/**
  * ADE Cloud as one machine in the machine list: how many lanes it has, how
  * many are awake, and the hours left. Each lane's computer is ADE's
  * business; Settings › ADE Cloud lists the lanes by name, with their sizes and
@@ -389,43 +175,6 @@ export function AdeCloudMachineRow({
   );
 }
 
-/**
- * What a row shows for a box that can't take a connection: the line in place
- * of its presence and the button in place of Connect. Null for a box that is
- * up (or moving), where the row's own Connect stays.
- */
-export function cloudParkedRow(
-  box: CloudMachine,
-  name: string,
-  pending: CloudBoxPending | null,
-  onWake: () => void,
-): { label: string; action: ReactNode } | null {
-  if (box.pastDue) {
-    return {
-      label: `Suspended on ${ADE_CLOUD_NAME}.`,
-      action: null,
-    };
-  }
-  if (box.state !== "asleep" && box.state !== "stopped") return null;
-  const verb = box.state === "stopped" ? "Start" : "Wake";
-  return {
-    label: box.state === "stopped" ? `Stopped on ${ADE_CLOUD_NAME}` : `Asleep on ${ADE_CLOUD_NAME}`,
-    action: (
-      <button
-        type="button"
-        aria-label={`${verb} ${name}`}
-        disabled={pending != null}
-        onClick={onWake}
-        style={{ ...connectButtonStyle, marginRight: 4, opacity: pending ? 0.5 : 1, cursor: pending ? "not-allowed" : "pointer" }}
-      >
-        {pending ? <CircleNotch size={13} className="animate-spin" /> : <Sun size={13} weight="bold" />}
-        {verb}
-      </button>
-    ),
-  };
-}
-
-/** The row of a box deleted on the provider site: what happened, and Remove in place of Connect. */
 /** A row whose cloud computer was deleted on the provider's side: Forget takes its entry off the list. */
 export function cloudDeletedRow(name: string, onForget: () => void): { label: string; action: ReactNode } {
   return {
