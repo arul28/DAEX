@@ -6,10 +6,10 @@ import {
   CREDENTIAL_FILE_LOCK_TIMEOUT_MS,
   subscribeCredentialFileChanges,
   type CredentialFileChangeSubscription,
+  createFileDurable,
   CredentialFileLockTimeoutError,
   defaultLockPath,
   ensureDirMode700,
-  ensureMode600,
   finishFileAtomicAsync,
   type CredentialFileStatSnapshot,
   isEnoent,
@@ -434,14 +434,14 @@ function readMachineKeyIfExists(machineKeyPath: string): Buffer | null {
 }
 
 function readOrCreateMachineKey(machineKeyPath: string): Buffer {
-  const existing = readMachineKeyIfExists(machineKeyPath);
-  if (existing) return existing;
+  return readMachineKeyIfExists(machineKeyPath) ?? createMachineKey(machineKeyPath);
+}
 
+/** The first process to make the key wins; a later one takes that key. */
+function createMachineKey(machineKeyPath: string): Buffer {
   const key = crypto.randomBytes(32);
-  ensureDirMode700(path.dirname(machineKeyPath));
   try {
-    fs.writeFileSync(machineKeyPath, `${key.toString("base64")}\n`, { flag: "wx", mode: 0o600 });
-    ensureMode600(machineKeyPath);
+    createFileDurable(machineKeyPath, `${key.toString("base64")}\n`);
     return key;
   } catch (error: unknown) {
     if (!isEexist(error)) throw error;
@@ -464,23 +464,8 @@ async function readMachineKeyIfExistsAsync(machineKeyPath: string): Promise<Buff
 }
 
 async function readOrCreateMachineKeyAsync(machineKeyPath: string): Promise<Buffer> {
-  const existing = await readMachineKeyIfExistsAsync(machineKeyPath);
-  if (existing) return existing;
-
-  const key = crypto.randomBytes(32);
-  await fs.promises.mkdir(path.dirname(machineKeyPath), { recursive: true, mode: 0o700 });
-  try {
-    await fs.promises.writeFile(machineKeyPath, `${key.toString("base64")}\n`, { flag: "wx", mode: 0o600 });
-    if (process.platform !== "win32") {
-      await fs.promises.chmod(machineKeyPath, 0o600).catch(() => undefined);
-    }
-    return key;
-  } catch (error: unknown) {
-    if (!isEexist(error)) throw error;
-    const winner = await readMachineKeyIfExistsAsync(machineKeyPath);
-    if (winner) return winner;
-    throw new Error(`${BRAND.NAME} credential machine key is invalid.`);
-  }
+  // A computer makes its key once, so that one short write may block.
+  return await readMachineKeyIfExistsAsync(machineKeyPath) ?? createMachineKey(machineKeyPath);
 }
 
 function deriveOsBoundCredentialKey(machineKey: Buffer, osMaterial: Buffer | null): Buffer {

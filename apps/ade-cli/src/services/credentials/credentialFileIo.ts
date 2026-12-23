@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -6,6 +7,7 @@ import {
   tryClaimLockFile,
   type LockFileClaim,
 } from "../../../../desktop/src/main/services/shared/lockFile";
+import { throwUnlessFsyncUnsupported } from "../../../../desktop/src/main/services/shared/layers/layerFileIo";
 
 /**
  * File-level plumbing shared by everything that reads or writes an ADE
@@ -39,12 +41,19 @@ export const CREDENTIAL_FILE_LOCK_TIMEOUT_MS = 15_000;
  */
 export const CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS = 3_000;
 /**
- * After one full synchronous wait for a lock, later ones try once and do not
- * wait for this long. Callers write several keys in a row (a sign-out writes
- * five), and each would otherwise stop the thread again for the same holder.
+ * After one full wait for a lock, synchronous ones try once and do not wait for
+ * this long. Callers write several keys in a row (a sign-out writes five), often
+ * right after `waitUntilWritable`, and each would otherwise stop the thread
+ * again for the same holder.
  */
 const SYNC_WAIT_PAUSE_MS = 30_000;
-const lastSyncTimeouts = new Map<string, { atMs: number; waitedMs: number }>();
+const lastTimeouts = new Map<string, { atMs: number; waitedMs: number }>();
+
+/** Whether a wait at least this long for the lock failed a moment ago. */
+function waitedInVain(lockPath: string, waitMs: number): boolean {
+  const last = lastTimeouts.get(lockPath);
+  return last !== undefined && last.waitedMs >= waitMs && performance.now() - last.atMs < SYNC_WAIT_PAUSE_MS;
+}
 const LOCK_RETRY_MS = 25;
 
 /** Another live process kept the credential file lock for the whole wait. Nothing was written. */
@@ -96,17 +105,24 @@ async function ensureDirMode700Async(dirPath: string): Promise<void> {
 /**
  * A crash right after the rename used to leave a zero-length credential file:
  * the bytes were never synced before the name moved. The refresh token in it
- * is spent the moment it was written, so that loss signs the machine out.
+ * is spent the moment it was written, so that loss signs the machine out. A
+ * flush that fails stops the write, and the old file stays.
  */
 function syncFileData(fd: number): void {
   try {
     fs.fsyncSync(fd);
-  } catch {
-    // Some filesystems do not support fsync; the rename still stands.
+  } catch (error) {
+    throwUnlessFsyncUnsupported(error);
   }
 }
 
-/** Persist the rename itself. Windows has no directory handle to flush. */
+/**
+ * Persist the rename itself. Windows has no directory handle to flush.
+ *
+ * A failure here is not reported: the new file is in place and every process
+ * reads it, and callers take a write that threw as one that did not happen (a
+ * sign-out would say "still signed in"). Only a power cut can still undo it.
+ */
 function syncParentDirectory(dirPath: string): void {
   if (process.platform === "win32") return;
   let fd: number | null = null;
@@ -114,7 +130,7 @@ function syncParentDirectory(dirPath: string): void {
     fd = fs.openSync(dirPath, "r");
     fs.fsyncSync(fd);
   } catch {
-    // Directory fsync is unavailable on some filesystems.
+    // See above.
   } finally {
     if (fd !== null) {
       try { fs.closeSync(fd); } catch { /* best effort */ }
@@ -122,6 +138,7 @@ function syncParentDirectory(dirPath: string): void {
   }
 }
 
+/** See {@link syncParentDirectory}. */
 async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
   if (process.platform === "win32") return;
   let handle: fs.promises.FileHandle | null = null;
@@ -129,7 +146,7 @@ async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
     handle = await fs.promises.open(dirPath, "r");
     await handle.sync();
   } catch {
-    // Directory fsync is unavailable on some filesystems.
+    // See above.
   } finally {
     if (handle !== null) {
       await handle.close().catch(() => undefined);
@@ -175,6 +192,44 @@ export function writeFileAtomic(
 }
 
 /**
+ * Creates the file with `contents`, whole and on the disk, or throws EEXIST and
+ * leaves the one that is there. A power cut never leaves an empty file: the
+ * name is made only after the flush.
+ */
+export function createFileDurable(filePath: string, contents: string): void {
+  const dirPath = path.dirname(filePath);
+  ensureDirMode700(dirPath);
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const writeNew = (target: string): void => {
+    const fd = fs.openSync(target, "wx", 0o600);
+    let written = false;
+    try {
+      fs.writeFileSync(fd, contents);
+      syncFileData(fd);
+      written = true;
+    } finally {
+      fs.closeSync(fd);
+      if (!written) fs.rmSync(target, { force: true });
+    }
+    ensureMode600(target);
+  };
+  try {
+    writeNew(tmpPath);
+    try {
+      // A rename would go over another process's file; a link never does.
+      fs.linkSync(tmpPath, filePath);
+    } catch (error) {
+      if (isEexist(error)) throw error;
+      // No hard links here (exFAT, some network drives). Still flushed, but not whole at once.
+      writeNew(filePath);
+    }
+  } finally {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* nothing reads it */ }
+  }
+  syncParentDirectory(dirPath);
+}
+
+/**
  * Writes and fsyncs `contents` to a unique sibling temp file off the event loop
  * so callers can publish it with a single atomic `fs.renameSync` under a short
  * synchronous lock without running `writeFileSync`/`fsyncSync` on the main loop.
@@ -188,11 +243,7 @@ export async function stageFileAtomicAsync(
   const handle = await fs.promises.open(tmpPath, "w", 0o600);
   try {
     await handle.writeFile(contents);
-    try {
-      await handle.sync();
-    } catch {
-      // Some filesystems do not support fsync; the rename still stands.
-    }
+    await handle.sync().catch(throwUnlessFsyncUnsupported);
   } catch (error) {
     await handle.close().catch(() => undefined);
     await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
@@ -603,8 +654,7 @@ export function withCredentialFileLock<T>(
   ensureDirMode700(path.dirname(lockPath));
   const startedAt = performance.now();
   const waitMs = options.timeoutMs ?? CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS;
-  const last = lastSyncTimeouts.get(lockPath);
-  const waitedAlready = last !== undefined && last.waitedMs >= waitMs && startedAt - last.atMs < SYNC_WAIT_PAUSE_MS;
+  const waitedAlready = waitedInVain(lockPath, waitMs);
   const deadline = waitedAlready ? startedAt : startedAt + waitMs;
   let claim: LockFileClaim | null;
   try {
@@ -616,11 +666,11 @@ export function withCredentialFileLock<T>(
   } catch (error) {
     const atMs = performance.now();
     if (error instanceof CredentialFileLockTimeoutError && !waitedAlready && atMs >= deadline) {
-      lastSyncTimeouts.set(lockPath, { atMs, waitedMs: waitMs });
+      lastTimeouts.set(lockPath, { atMs, waitedMs: waitMs });
     }
     throw error;
   }
-  lastSyncTimeouts.delete(lockPath);
+  lastTimeouts.delete(lockPath);
   try {
     return fn();
   } finally {
@@ -641,14 +691,24 @@ export async function withCredentialFileLockAsync<T>(
   options: { timeoutMs?: number } = {},
 ): Promise<T> {
   await ensureDirMode700Async(path.dirname(lockPath));
-  const deadline = performance.now() + (options.timeoutMs ?? CREDENTIAL_FILE_LOCK_TIMEOUT_MS);
-  let claim = tryClaimCredentialLock(lockPath, deadline);
-  while (claim === null) {
-    await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+  const waitMs = options.timeoutMs ?? CREDENTIAL_FILE_LOCK_TIMEOUT_MS;
+  const deadline = performance.now() + waitMs;
+  let claim: LockFileClaim | null;
+  try {
     claim = tryClaimCredentialLock(lockPath, deadline);
+    while (claim === null) {
+      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+      claim = tryClaimCredentialLock(lockPath, deadline);
+    }
+  } catch (error) {
+    // A short wait does not take back what a longer one found.
+    if (error instanceof CredentialFileLockTimeoutError && !waitedInVain(lockPath, waitMs + 1)) {
+      lastTimeouts.set(lockPath, { atMs: performance.now(), waitedMs: waitMs });
+    }
+    throw error;
   }
-  // The holder that a synchronous caller gave up on is done.
-  lastSyncTimeouts.delete(lockPath);
+  // The holder that an earlier caller gave up on is done.
+  lastTimeouts.delete(lockPath);
   try {
     return fn();
   } finally {
