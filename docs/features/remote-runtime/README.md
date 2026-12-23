@@ -650,8 +650,9 @@ Each machine connection measures itself; nothing is global.
   RPC open. Account adoption races only through host verification, then
   sends one authenticated hello. Both paths prefer the last successful
   endpoint for that peer, stagger alternatives by 60 ms and give a healthy
-  relay one of the first three slots. Consecutive adoption relays allow
-  400 ms for the readiness negotiation.
+  relay one of the first three slots. A second adoption relay starts 400 ms
+  after the first. A relay that has not answered `ready=2` in 2 s gets a fresh
+  plain socket, never a hello on the first one (close code 4510).
 - **A slow connect says so.** A connect that has not finished in 150 s reads
   "<machine> is taking longer than expected to connect. DAEX is still trying."
   A DAEX Cloud Mac the connect starts gets its own wait (about 11 minutes:

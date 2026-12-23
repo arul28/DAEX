@@ -1263,7 +1263,15 @@ export type ChatTerminalPreviewResult = {
   capturedAt: string;
 };
 
+/**
+ * The session id of a `TerminalSessionChangedEvent` that names no session: ADE
+ * Web hears only that a machine's sessions changed, not which. No session has
+ * it, so a listener reads the machine's list instead of that session.
+ */
+export const SESSIONS_INVALIDATED_SESSION_ID = "__ade_web_invalidation__";
+
 export type TerminalSessionChangedEvent = {
+  /** A session, or `SESSIONS_INVALIDATED_SESSION_ID`. */
   sessionId: string;
   reason: "meta-updated" | "deleted" | "created";
 };
