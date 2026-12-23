@@ -13725,7 +13725,7 @@ function AgentChatPaneContent({
       ? (cloudQueuedBubbles.open.length > 0 ? "Computer is signed out — sign in again to send" : null)
       : scopeComputerResting
         ? "On its way"
-        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep && !chatConnectionMark
           ? (chatCloudComputerUpdateFailed
               ? "Last update failed — wake to recover"
               : "Computer is asleep — wake to send")
