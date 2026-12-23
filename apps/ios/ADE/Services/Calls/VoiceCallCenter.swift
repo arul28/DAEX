@@ -337,11 +337,13 @@ final class VoiceCallCenter: NSObject, ObservableObject {
       guard current == nil else { return }
       rtcAudio.isAudioEnabled = false
       if ownsAudio { deactivateAudio() }
+      releaseCategory()
     }
   }
 
   private func settled() {
     settling = max(0, settling - 1)
+    if settling == 0 { SyncService.shared?.machineFleet?.holdForCall(nil) }
     releaseBackgroundIfDone()
   }
 
@@ -505,6 +507,14 @@ final class VoiceCallCenter: NSObject, ObservableObject {
     audio.unlockForConfiguration()
   }
 
+  /// Gives the sound back to the rest of the app: in the call's own mode a
+  /// video would play from the ear speaker.
+  private func releaseCategory() {
+    let session = AVAudioSession.sharedInstance()
+    guard current == nil, !audioIsActive, session.mode == .voiceChat else { return }
+    try? session.setCategory(.soloAmbient, mode: .default, options: [])
+  }
+
   private func readOutput() {
     let session = AVAudioSession.sharedInstance()
     let next: Output
@@ -579,6 +589,7 @@ extension VoiceCallCenter: CXProviderDelegate {
       rtcAudio.audioSessionDidDeactivate(audioSession)
       rtcAudio.isAudioEnabled = false
       audioIsActive = false
+      releaseCategory()
     }
   }
 

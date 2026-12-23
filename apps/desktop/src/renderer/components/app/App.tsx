@@ -57,7 +57,7 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
-import { showCallNotStarted } from "./callLinkNotice";
+import { showCallNotStarted, targetAfterHold } from "./callLinkNotice";
 import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
@@ -2684,13 +2684,14 @@ function AppNavigationBridge() {
       // tags those `deeplink:*`) that landed on its target. A notification's
       // own jump is not a link someone opened.
       const isLink = request.source?.startsWith("deeplink:") === true;
+      const target = targetAfterHold(request.target, request.heldMs);
       const seqAtArrival = navigationSeqRef.current;
-      if (namesOwner(request.target) && lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
-      void whenWindowBoundFor(request.target).then(() => {
+      if (namesOwner(target) && lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
+      void whenWindowBoundFor(target).then(() => {
         // No project came: a later one the person picks is theirs.
         if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
         // The person went elsewhere while the window waited for its project.
-        return navigationSeqRef.current === seqAtArrival ? dispatchLatest(request.target) : false;
+        return navigationSeqRef.current === seqAtArrival ? dispatchLatest(target) : false;
       }).then((landed) => {
         if (landed && isLink) markFoundHere("deep-links");
       });

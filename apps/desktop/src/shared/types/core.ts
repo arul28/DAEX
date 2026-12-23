@@ -947,6 +947,8 @@ export type AppNavigationFailure = {
 export type AppNavigationRequest = {
   target: AppNavigationTarget;
   source?: "desktop" | "cli" | string;
+  /** Set by the preload: how long this waited for the app to mount (sign-in, setup). */
+  heldMs?: number;
 };
 
 /**

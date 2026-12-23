@@ -2279,11 +2279,11 @@ let lastProjectRuntimeBindingKind: OpenProjectBinding["kind"] | null = null;
  * new window still lands on its chat or lane.
  */
 const MAX_EARLY_APP_NAVIGATIONS = 8;
-const earlyAppNavigations: AppNavigationRequest[] = [];
+const earlyAppNavigations: { request: AppNavigationRequest; at: number }[] = [];
 const appNavigateCallbacks = new Set<(request: AppNavigationRequest) => void>();
 ipcRenderer.on(IPC.appNavigate, (_event: Electron.IpcRendererEvent, payload: AppNavigationRequest) => {
   if (appNavigateCallbacks.size === 0) {
-    earlyAppNavigations.push(payload);
+    earlyAppNavigations.push({ request: payload, at: Date.now() });
     if (earlyAppNavigations.length > MAX_EARLY_APP_NAVIGATIONS) earlyAppNavigations.shift();
     return;
   }
@@ -6859,7 +6859,7 @@ const adeBridge = {
       Boolean(await ipcRenderer.invoke(IPC.appOpenOwnedDeeplink, url)),
     onNavigate: (cb: (request: AppNavigationRequest) => void) => {
       appNavigateCallbacks.add(cb);
-      for (const request of earlyAppNavigations.splice(0)) cb(request);
+      for (const { request, at } of earlyAppNavigations.splice(0)) cb({ ...request, heldMs: Date.now() - at });
       return () => {
         appNavigateCallbacks.delete(cb);
       };

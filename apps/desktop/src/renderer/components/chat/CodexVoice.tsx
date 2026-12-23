@@ -946,7 +946,9 @@ export function useCodexVoice({
     if (!canStart || !activeSessionId || !free()) return;
     const owner = ownerRef.current();
     const isScout = Boolean(owner.home?.page);
-    const agreed = options?.switchAgreed || await confirmVoiceCallSwitch({
+    // Agreed before a wake covers this window's calls. One that went live in
+    // another window since then is asked about.
+    const agreed = (options?.switchAgreed && !await callInOtherWindow(activeSessionId)) || await confirmVoiceCallSwitch({
       sessionId: activeSessionId,
       botId,
       who: async () => {

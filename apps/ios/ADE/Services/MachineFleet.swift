@@ -307,6 +307,9 @@ final class MachineFleet: ObservableObject {
   /// the user's open project or pinned machines permanently.
   private var demandedKeys: [String] = []
   private static let demandedKeyLimit = 2
+  /// The computer of the running voice call: live before all others, whatever
+  /// the person opens during the call. Not saved.
+  private var callKey: String?
   /// Machine keys whose connection phase changed since the last `publish()`,
   /// delivered to `SyncService` after `machines` updates so observers reading
   /// `liveMachineKeys` never capture the previous turn's state.
@@ -666,6 +669,7 @@ final class MachineFleet: ObservableObject {
     projectMachineKeys = []
     requestedKey = nil
     demandedKeys = []
+    callKey = nil
     pendingPhaseChangedKeys = []
     // The last account's asleep ADE Cloud rows and the saved chats behind them.
     syncService?.clearCloudServerCache()
@@ -883,12 +887,20 @@ final class MachineFleet: ObservableObject {
     reconcile()
   }
 
+  /// Keeps a voice call's computer connected until the call is settled. Nil: no call.
+  func holdForCall(_ machineKey: String?) {
+    guard callKey != machineKey else { return }
+    callKey = machineKey
+    reconcile()
+  }
+
   func stopKeepingLive(machineKey: String) {
     // A user choice: an older connect still waiting must not undo it.
     keepLiveChoices += 1
     pinnedKeys.removeAll { $0 == machineKey }
     if requestedKey == machineKey { requestedKey = nil }
     demandedKeys.removeAll { $0 == machineKey }
+    if callKey == machineKey { callKey = nil }
     persistPins()
     // The open project does not connect it again behind the user's back.
     if userDisconnectedKeys.insert(machineKey).inserted { persistUserDisconnected() }
@@ -1033,7 +1045,7 @@ final class MachineFleet: ObservableObject {
     // limit parks; the one the user asked for never does.
     let order = liveOrder(
       candidates: others.map(\.machineKey),
-      pinnedFirst: (requestedKey.map { [$0] } ?? []) + demandedKeys + projectMachineKeys + pinnedKeys
+      pinnedFirst: [callKey, requestedKey].compactMap { $0 } + demandedKeys + projectMachineKeys + pinnedKeys
     )
     if !UserDefaults.standard.bool(forKey: Self.connectedSetMigratedKey), !others.isEmpty {
       pinnedKeys = Array(order.prefix(liveOtherMachineLimit))
@@ -1381,10 +1393,10 @@ final class MachineFleet: ObservableObject {
     return syncService?.isCloudFleetMachineResting(key) ?? false
   }
 
-  /// The machines that should be live: the user's connected set and the open
-  /// project's machines, excluding resting DAEX Cloud computers.
+  /// The machines that should be live: the user's connected set, the open
+  /// project's machines and a voice call's, excluding resting DAEX Cloud computers.
   private var wantedKeys: Set<String> {
-    Set(pinnedKeys).union(projectMachineKeys).union(demandedKeys).filter { !isRestingCloudKey($0) }
+    Set(pinnedKeys + projectMachineKeys + demandedKeys + [callKey].compactMap { $0 }).filter { !isRestingCloudKey($0) }
   }
 
   /// An account left the phone: its computers leave the connected set and

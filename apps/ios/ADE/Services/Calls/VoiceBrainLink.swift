@@ -47,6 +47,7 @@ final class VoiceBrainLink {
           if nonEmptyTrimmed(bot.status?.sessionId) == nil {
             _ = try await sync.botsCall(bot, method: "ensureSession", timeoutNanoseconds: 20_000_000_000)
           }
+          sync.machineFleet?.holdForCall(home.fleetKey)
           return
         }
         switch home.kind {
@@ -73,6 +74,7 @@ final class VoiceBrainLink {
         switch sync.voiceChatReach(sessionId: sessionId) {
         case .ready:
           route = sync.voiceChatRoute(sessionId: sessionId)
+          sync.machineFleet?.holdForCall(syncFleetParseMarkedProjectId(route?.projectId)?.machineKey)
           return
         case .unsupported:
           throw Unreachable(message: "This chat can't take a call yet. Update \(Brand.name) on its computer.")

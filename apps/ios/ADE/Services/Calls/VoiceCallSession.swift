@@ -46,6 +46,8 @@ final class VoiceCallSession: ObservableObject, Identifiable {
   private let account = VoiceAccountClient()
   private let tones = VoiceCallTones()
   private var tasks: [Task<Void, Never>] = []
+  /// The dial and what closes a failed one. The call is settled when they are done.
+  private var closing: [Task<Void, Never>] = []
 
   private var engine: VoiceEngine?
   private var token: String?
@@ -86,14 +88,16 @@ final class VoiceCallSession: ObservableObject, Identifiable {
 
   func start() {
     guard tasks.isEmpty, phase == .connecting else { return }
-    tasks.append(Task { [weak self] in
+    let dialing = Task { [weak self] in
       do {
         try await self?.dial()
       } catch {
         guard let self, !Task.isCancelled else { return }
         self.end(.error, error: self.sentence(for: error))
       }
-    })
+    }
+    tasks.append(dialing)
+    closing.append(dialing)
   }
 
   private func dial() async throws {
@@ -255,14 +259,14 @@ final class VoiceCallSession: ObservableObject, Identifiable {
     if let token, let engine {
       let method = engine == .daex ? "stopGeminiVoice" : "stopCodexRealtime"
       let brain = brain
-      Task { try? await brain.call(method, ["token": token, "endReason": failed ? "error" : "user"], timeout: 15) }
+      closing.append(Task { _ = try? await brain.call(method, ["token": token, "endReason": failed ? "error" : "user"], timeout: 15) })
     }
     if let mint, let lease, let record {
       let account = account
-      Task {
+      closing.append(Task {
         try? await account.revoke(mint, lease: lease)
         await VoiceUsageLedger.settle(record, lease: lease)
-      }
+      })
     }
   }
 
@@ -630,6 +634,8 @@ final class VoiceCallSession: ObservableObject, Identifiable {
       defer {
         Task {
           await stop?.value
+          // A dial still in flight closes what it opened, and adds that here.
+          while !self.closing.isEmpty { await self.closing.removeFirst().value }
           onSettled?()
           background.end()
         }
