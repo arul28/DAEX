@@ -24,13 +24,13 @@ import {
 } from "../../../shared/adeLayout";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { Logger } from "../logging/logger";
-import { resolvePathWithinRoot } from "../shared/utils";
+import { getErrorMessage, resolvePathWithinRoot } from "../shared/utils";
 import { createLogIntegrityService, type LogIntegrityService } from "./logIntegrityService";
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
 import { gitWouldShow, gitWouldShowSecrets, repositoryTracks } from "./trackedDataFiles";
-import { gitCommonDirOf } from "./worktreeParent";
+import { resolveGitMetadataDirectory } from "./worktreeParent";
 
 type RepairOptions = {
   logger?: Logger | null;
@@ -245,30 +245,47 @@ function ensureLegacyLinkExcludeRule(projectRoot: string): AdeSyncAction | null 
 }
 
 /**
+ * The exclude file git reads for this checkout. A linked worktree's git folder
+ * names the shared one in `commondir`, and git reads no exclude file from the
+ * worktree's own. A submodule, or a repository with a separate git folder, has
+ * just the one. Null when there is no repository here.
+ */
+function sharedGitInfoExcludePath(projectRoot: string): string | null {
+  const gitDir = resolveGitMetadataDirectory(projectRoot);
+  if (!gitDir) return null;
+  const common = path.resolve(gitDir, readTextOrNull(path.join(gitDir, "commondir"))?.trim() ?? "");
+  return fs.existsSync(path.join(common, "HEAD")) ? path.join(common, "info", "exclude") : null;
+}
+
+/**
  * The data folder's ignore rules, kept in the repository's local exclude file:
  * for a project that shares files under the folder but whose `.gitignore`
- * there is missing or is not the one this build writes. An open never changes
- * that file, so git still needs these rules to leave DAEX's runtime state out.
+ * there is missing or is not the one this build writes. An open leaves that
+ * file alone, so git still needs these rules to leave DAEX's runtime state out.
  * Spelled as a glob for the same reason as `LEGACY_LINK_EXCLUDE_RULE`. The
- * folder's own `.gitignore` wins over them.
+ * folder's own `.gitignore` wins over them. False when they are not in place;
+ * DAEX then writes its own `.gitignore`.
  */
-function ensureDataFolderExcludeRules(projectRoot: string, adeDir: string): AdeSyncAction | null {
+function ensureDataFolderExcludeRules(projectRoot: string, adeDir: string, actions: AdeSyncAction[], logger?: Logger | null): boolean {
+  const excludePath = sharedGitInfoExcludePath(projectRoot);
+  // The rules reach neither through a link nor into a repository of its own.
+  if (!excludePath || fs.lstatSync(adeDir).isSymbolicLink() || fs.existsSync(path.join(adeDir, ".git"))) return false;
   const folder = `/[.]${path.basename(adeDir).slice(1)}/`;
   const rules = buildAdeGitignore().split("\n")
     .filter((line) => line && !line.startsWith("#"))
     .map((line) => (line === "*" ? `${folder}**` : `!${folder}${line.slice(1)}`));
-  // The common git dir: git reads no exclude file from a linked worktree's own.
-  // Only these rules go there: a plain `.daex/` rule would also hide new shared
-  // files in the main checkout, where the folder's `.gitignore` can't undo it.
-  const commonDir = gitCommonDirOf(projectRoot);
-  const added = appendExcludeLines(
-    projectRoot,
-    (lines) => (rules.every((rule) => lines.includes(rule)) ? [] : rules),
-    commonDir ? path.join(commonDir, "info", "exclude") : null,
-  );
-  return added
-    ? { kind: "reconcile", relativePath: ".git/info/exclude", detail: `Ignored local-only ${BRAND.NAME} runtime state.` }
-    : null;
+  try {
+    // Only these rules go in the shared file: a plain `.daex/` rule would also
+    // hide new shared files in the main checkout, where the folder's
+    // `.gitignore` can't undo it.
+    if (appendExcludeLines(projectRoot, (lines) => (rules.every((rule) => lines.includes(rule)) ? [] : rules), excludePath)) {
+      actions.push({ kind: "reconcile", relativePath: ".git/info/exclude", detail: `Ignored local-only ${BRAND.NAME} runtime state.` });
+    }
+    return true;
+  } catch (error) {
+    logger?.warn("ade.project.exclude_rules_failed", { projectRoot, error: getErrorMessage(error) });
+    return false;
+  }
 }
 
 /** The root file is the person's: only the step that shares the folder (`sharing`) changes a tracked one. */
@@ -453,15 +470,16 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
 
   if (shouldRepairSharedScaffold) {
     // Opening a project changes nothing git shows: a `.gitignore` the
-    // repository tracks stays as it is, and a missing one is not made, unless
-    // the repository's own rules would then put the person's keys in git.
+    // repository tracks stays as it is, and a missing one is not made. The
+    // person's keys come first: DAEX writes its own when nothing else hides them.
     const gitignorePath = path.join(paths.adeDir, ".gitignore");
     const existing = readTextOrNull(gitignorePath);
     if (existing?.replace(/\r\n/g, "\n") !== buildAdeGitignore()) {
       const leaveIt = (existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath);
-      const excludeAction = leaveIt ? ensureDataFolderExcludeRules(projectRoot, paths.adeDir) : null;
-      if (excludeAction) actions.push(excludeAction);
-      if (!leaveIt || gitWouldShowSecrets(projectRoot, paths.adeDir)) {
+      const hidden = leaveIt
+        && ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)
+        && !gitWouldShowSecrets(projectRoot, paths.adeDir);
+      if (!hidden) {
         fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
         actions.push({ kind: existing === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
       }

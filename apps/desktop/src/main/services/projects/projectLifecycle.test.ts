@@ -40,6 +40,9 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+/** A shared data folder whose own rules let git see the person's keys. */
+const SHOWS_KEYS = "*\n!.gitignore\n!skills/**\n!secrets/\n!secrets/**\n";
+
 function withTrailingSlash(input: string): string {
   return input.endsWith(path.sep) ? input : `${input}${path.sep}`;
 }
@@ -276,13 +279,16 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
   });
 
-  it.each([
-    ["the data folder's own rules show them", { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!secrets/\n!secrets/**\n" }, false],
-    ["the root rules show them", { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" }, false],
-    ["the repository only shares a folder of its own", { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, true],
-  ])("a commit of everything never carries the person's keys: %s", (_what, rules: Record<string, string>, staysClean) => {
+  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; gitCannotAnswer?: true }]>([
+    ["the data folder's own rules show them", { rules: { ".ade/.gitignore": SHOWS_KEYS } }],
+    ["the root rules show them", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" } }],
+    ["the repository only shares a folder of its own", { rules: { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, staysClean: true }],
+    // As in a submodule: `.git` is a file that names the git folder.
+    ["the git folder is somewhere else", { rules: {}, staysClean: true, gitFolderElsewhere: true }],
+    ["git can't answer while the project opens", { rules: { ".ade/.gitignore": SHOWS_KEYS }, gitCannotAnswer: true }],
+  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, gitCannotAnswer }) => {
     const root = makeTempDir("ade-project-own-rules-");
-    git(root, ["init"]);
+    git(root, ["init", ...(gitFolderElsewhere ? [`--separate-git-dir=${path.join(makeTempDir("ade-project-git-folder-"), "git")}`] : [])]);
     for (const [file, text] of Object.entries({ ".ade/skills/a/SKILL.md": "shared\n", ...rules })) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), text, "utf8");
@@ -290,7 +296,11 @@ describe("initializeOrRepairAdeProject", () => {
     git(root, ["add", "-f", "."]);
     git(root, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ours"]);
 
+    const index = path.join(root, ".git", "index");
+    const readable = gitCannotAnswer ? fs.readFileSync(index) : null;
+    if (readable) fs.writeFileSync(index, "not an index");
     initializeOrRepairAdeProject(root);
+    if (readable) fs.writeFileSync(index, readable);
     fs.writeFileSync(path.join(resolveAdeLayout(root).adeDir, "secrets", "key.json"), "private", "utf8");
 
     git(root, ["add", "-A"]);

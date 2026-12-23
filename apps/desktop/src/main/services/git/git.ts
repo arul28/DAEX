@@ -119,9 +119,19 @@ export async function resolveGitExecutable(): Promise<string> {
   }
 }
 
+/** The same git for a caller that cannot wait for the search: the one found earlier, else the bare name. */
+export function knownGitExecutable(): string {
+  return cachedGitExecutable ?? gitExecutableFromEnv() ?? bareGitName();
+}
+
+function gitExecutableFromEnv(): string | null {
+  const named = process.env.DAEX_GIT_EXECUTABLE?.trim() || process.env.ADE_GIT_EXECUTABLE?.trim() || "";
+  return named && fs.existsSync(named) ? named : null;
+}
+
 async function resolveGitExecutableUncached(): Promise<string> {
-  const envGitExecutable = process.env.DAEX_GIT_EXECUTABLE?.trim() || process.env.ADE_GIT_EXECUTABLE?.trim() || "";
-  if (envGitExecutable && fs.existsSync(envGitExecutable)) {
+  const envGitExecutable = gitExecutableFromEnv();
+  if (envGitExecutable) {
     cachedGitExecutable = envGitExecutable;
     return cachedGitExecutable;
   }

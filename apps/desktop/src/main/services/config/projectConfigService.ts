@@ -3729,7 +3729,7 @@ export function createProjectConfigService({
 
   const writeLocalFile = (local: ProjectConfigFile): void => {
     const safeLocal = withoutNewPlaintextKeys(local);
-    initializeOrRepairAdeProject(projectRoot, { logger });
+    if (!fs.existsSync(adeDir)) initializeOrRepairAdeProject(projectRoot, { logger });
     fs.mkdirSync(path.dirname(localPath), { recursive: true });
     writeFileAtomicSync(localPath, toCanonicalYaml(safeLocal));
     cachedLocalFile = null;
@@ -3782,7 +3782,7 @@ export function createProjectConfigService({
 
     const localYaml = toCanonicalYaml(local);
 
-    initializeOrRepairAdeProject(projectRoot, { logger });
+    if (!fs.existsSync(adeDir)) initializeOrRepairAdeProject(projectRoot, { logger });
     fs.mkdirSync(path.dirname(localPath), { recursive: true });
     writeFileAtomicSync(localPath, localYaml);
     cachedLocalFile = null;
