@@ -2602,7 +2602,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   sleep usually keeps the card in memory: the saved row reads Needs you (status
   `waiting`), the saved copy shows the card, and the answer wakes the computer.
   An agent that works on past its open card (`daex secrets request` in the
-  background) is busy, not waiting (`worksPastOpenCard`).
+  background) is busy, not waiting (`worksPastOpenCard`). So is a chat whose
+  subagents, workflows or background shells still run while the main agent waits
+  on its card (`worksBehindOpenCard`); the card still holds back a disk grow or an
+  update. The keep-awake of an ordinary computer follows the same rule
+  (`hasKeepAwakeWorkloads`).
 - **Closing a card** hides it at once and shows the chat at work while the
   computer wakes; a failed answer brings it back (`closingPendingInputs.ts`).
 - **A card whose session died with its computer** (a Mac that stopped, a crash, a
