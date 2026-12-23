@@ -341,11 +341,13 @@ export {
  */
 export const CLOUD_APPROVAL_ACTION_TIMEOUT_MS = 7 * 60_000;
 /**
- * `cloud.runner_ensure` may wait up to 5 min for a chat approval card plus a
- * cloud wake or Mac boot (up to ~9 min end-to-end). Keep the local runtime
- * timeout comfortably above both so the real runner result always wins.
+ * `cloud.runner_ensure` may wait up to 5 min for a chat approval card, 12 min
+ * for a Mac runner launch (`MAC_READY_TIMEOUT_MS`), and 6 min for the final
+ * machine-key connect (`WOKEN_MAC_CONNECT_WAIT_MS`) — 23 min worst case.
+ * Keep the local runtime timeout comfortably above that sum so the real runner
+ * result (or server-cancelled timeout) always wins.
  */
-export const CLOUD_RUNNER_ENSURE_TIMEOUT_MS = 15 * 60_000;
+export const CLOUD_RUNNER_ENSURE_TIMEOUT_MS = 25 * 60_000;
 
 const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
   ...[...CLOUD_SELF_APPROVED_ACTIONS, "tier_request", "grow_disk", "lane_launch_cancel"].map(

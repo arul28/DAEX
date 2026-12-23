@@ -48,7 +48,7 @@ import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
 
 const LINUX_READY_TIMEOUT_MS = 3 * 60_000;
-// Fits inside `CLOUD_RUNNER_ENSURE_TIMEOUT_MS` (15 min) with room for approval + connect;
+// Fits inside `CLOUD_RUNNER_ENSURE_TIMEOUT_MS` (25 min: 5m approval + 12m Mac launch + 6m connect + 2m headroom);
 // if a queued Mac launch still hasn't finished by deadline, we cancel it on the server so
 // it doesn't finish later and bill unattached.
 const MAC_READY_TIMEOUT_MS = 12 * 60_000;

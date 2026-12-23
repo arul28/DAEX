@@ -55,7 +55,7 @@ export type AdeCloudRunnerComputer = {
   state: CloudMachine["state"];
   os?: CloudComputerOs;
   macPhase?: CloudMacPhase | null;
-  unsupported?: readonly CloudComputerAction[];
+  unsupported?: CloudComputerAction[];
   unavailable?: true;
   updating?: true;
 };
