@@ -1192,7 +1192,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           ]);
           if (modelsNow) (state.mentionModels ??= {})[key] = modelsNow;
           // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
-          const models = modelsNow ?? state.mentionModels?.[key] ?? null;
+          // The last list is older than this save, so it says so too, and takes no newer list's place.
+          const kept = state.mentionModels?.[key];
+          const models = modelsNow ?? (kept ? { ...kept, truncated: true } : null);
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;

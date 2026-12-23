@@ -235,8 +235,15 @@ describe("a steer that carries its client's send id", () => {
     expect(repeat.steerId).toBe(mine.steerId);
     expect(sendIdsOf(mine.steerId)).toEqual(["send-1"]);
     expect(sendIdsOf(unnamed.steerId)).toEqual([undefined]);
+    // A shared lane's guest can read that id. With it they get no hold of the owner's queued message.
+    const guest = await service.steerUserMessage(
+      { sessionId: session.id, text: "Then the footer.", clientSendId: "send-1" },
+      { author: { kind: "guest", userId: "guest-1", name: null } },
+    );
+    expect(guest.queued).toBe(true);
+    expect(guest.steerId).not.toBe(mine.steerId);
 
-    for (let i = 0; i < 8; i += 1) await steer(`filler ${i}`);
+    for (let i = 0; i < 7; i += 1) await steer(`filler ${i}`);
     expect(await steer("One too many.", "send-2")).toMatchObject({ queued: false, reason: "queue_full" });
     await service.cancelSteer({ sessionId: session.id, steerId: unnamed.steerId });
     const retried = await steer("One too many.", "send-2");

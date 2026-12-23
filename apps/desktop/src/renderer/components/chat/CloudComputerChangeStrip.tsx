@@ -3,6 +3,7 @@ import { ArrowsClockwise } from "@phosphor-icons/react";
 import {
   cloudComputerChange,
   cloudComputerChangeText,
+  GROW_CARD_MAX_MS,
   openDiskGrowCardAt,
   type CloudComputerChange,
 } from "../../../shared/cloudComputerChange";
@@ -52,7 +53,9 @@ export function useCloudComputerChange(args: {
   const endedAtMs = lastRef.current?.endedAtMs ?? null;
   const settleUntilMs = endedAtMs != null && nowMs - endedAtMs < CHANGE_SETTLE_MS ? endedAtMs + CHANGE_SETTLE_MS : null;
 
-  const nextAtMs = change?.lateAtMs ?? settleUntilMs;
+  // A grow card nobody closed ends on its own.
+  const cardEndsAtMs = change?.kind === "grow" && growCardAtMs != null ? growCardAtMs + GROW_CARD_MAX_MS : null;
+  const nextAtMs = change?.lateAtMs ?? settleUntilMs ?? (cardEndsAtMs != null && cardEndsAtMs > nowMs ? cardEndsAtMs : null);
   useEffect(() => {
     if (nextAtMs == null) return undefined;
     const timer = window.setTimeout(redraw, Math.max(0, nextAtMs - Date.now()) + 50);

@@ -84013,6 +84013,8 @@ export function createAgentChatService(args: {
     onDispatchFailed?: () => void;
     /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
     scoutWakeGated?: boolean;
+    /** `queueClearsOf` when the message came in: a Stop since then takes a person's message back. */
+    queueClearsAtStart?: number;
     /** Internal override used by brief handoffs so auto-titling reads the brief/note instead of boilerplate display text. */
     autoTitleSeedOverride?: string | null;
   };
@@ -84157,6 +84159,7 @@ export function createAgentChatService(args: {
     // without it a release can tear down the runtime this send is about to use.
     const sending = managedSessions.get(args.sessionId);
     if (sending) sending.lastActivityTimestamp = Date.now();
+    const queueClearsAtStart = queueClearsOf(args.sessionId);
     const { clientSubmittedAtMs, ...argsWithoutTiming } = args;
     args = argsWithoutTiming;
     const timedManaged = managedSessions.get(args.sessionId);
@@ -84173,9 +84176,9 @@ export function createAgentChatService(args: {
     return clientSends.run(
       args.sessionId,
       clientSendId,
-      () => sendMessageOnce(sendArgs, options),
+      () => sendMessageOnce(sendArgs, { ...options, queueClearsAtStart }),
       () => undefined,
-      { sentAt, taken: (result) => !isDroppedSteer(result), namesSteer: true },
+      { sentAt, taken: (result) => !isDroppedSteer(result), namesSteer: true, guestId: guestIdOf(sendArgs.metadata) },
     );
   }
 
@@ -84656,6 +84659,12 @@ export function createAgentChatService(args: {
       }
     };
     assertExpectedTurn(managed, args.expectedTurnId);
+    // As a steer (`refuseAfterStop`): a Stop while this message was on its way in would else be followed by its turn.
+    const assertNotStopped = (): void => {
+      if (args.sentByUser !== true || options?.queueClearsAtStart === undefined) return;
+      if (queueClearsOf(args.sessionId) !== options.queueClearsAtStart) throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
+    };
+    assertNotStopped();
     if (options?.routeActiveToSteer && routableText && canRouteActiveSendToSteer(managed)) {
       if (isManualCompactCommand(args.text)) {
         throw turnInFlightError("A turn is already active. Use steer or interrupt.");
@@ -84732,6 +84741,7 @@ export function createAgentChatService(args: {
     if (args.metadata?.hostContinuation?.reason === "cto_child_report") {
       assertCtoChildReportFreshTurnAllowed(managed.session.id);
     }
+    assertNotStopped();
     const prepared = options?.preparedMessage
       ?? prepareSendMessage({
         ...args,
@@ -85008,6 +85018,12 @@ export function createAgentChatService(args: {
   };
 
   const queueClearsOf = (sessionId: string): number => managedSessions.get(sessionId)?.queueClears ?? 0;
+  const STOPPED_BEFORE_MESSAGE = "The chat was stopped before it got this message.";
+  /** A shared lane's guest, as the host verified them; null for the owner's own devices. */
+  const guestIdOf = (metadata: AgentChatSendArgs["metadata"]): string | null => {
+    const author = parseMessageAuthor(metadata?.author);
+    return author?.kind === "guest" ? author.userId : null;
+  };
 
   type SteerCallOptions = {
     allowPendingInput?: boolean;
@@ -85055,6 +85071,7 @@ export function createAgentChatService(args: {
         sentAt: heldSendSentAt(clientSubmittedAtMs, receivedAt),
         taken: (result) => !isDroppedSteer(result),
         namesSteer: true,
+        guestId: guestIdOf(steerArgs.metadata),
       },
     );
     // No result of its own: the message is in the chat from a call that threw
@@ -85563,7 +85580,7 @@ export function createAgentChatService(args: {
       if (!ended && (!stoppedSince() || (!row && steerArgs.sentByUser !== true))) return;
       const chat = managedSessions.get(steerArgs.sessionId);
       if (row && chat) failAcceptedSteerRow(chat, row, undefined);
-      throw new AdeExpectedError("The chat was stopped before it got this message.", "user");
+      throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
     };
     assertChatRuntimeOwnedHere(steerArgs.sessionId, "steer");
     assertChatNotMovedAway(steerArgs.sessionId, "steer");
@@ -85757,6 +85774,7 @@ export function createAgentChatService(args: {
         };
         const turnId = runtime.activeTurnId ?? undefined;
         const releaseCancel = holdSteerCancel(steerId);
+        let takenBack = false;
         emitSteerUserRow(managed, row, delivery === "steer" ? "accepted" : "queued", turnId);
         persistChatState(managed);
         try {
@@ -85791,12 +85809,19 @@ export function createAgentChatService(args: {
             ...(files.length ? { files } : {}),
           });
           row.inboxId = admitted.id;
+          // A Stop while OpenCode took it in found no row to cancel. One it can't cancel any more is delivered.
+          takenBack = stoppedSince() && await runtime.handle.client.session.inbox
+            .cancel({ sessionID: runtime.handle.sessionId, inboxID: admitted.id }).then(() => true, () => false);
         } catch (error) {
           failAcceptedSteerRow(managed, row, turnId);
           throw error;
         } finally {
           // The row is on `pendingSteers` below before a waiting cancel goes on.
           releaseCancel();
+        }
+        if (takenBack) {
+          runtime.inboxOutcomes.delete(row.inboxId);
+          refuseAfterStop(row);
         }
         if (midTask.wrapped) grantCtoMidTaskReply(managed);
         preparedSteer.onDispatched?.();
@@ -85806,11 +85831,6 @@ export function createAgentChatService(args: {
         if (earlyOutcome) {
           settleOpenCodeInboxRow(managed, runtime, row, earlyOutcome);
           return { steerId, queued: false };
-        }
-        // A Stop while OpenCode took it in found no row to cancel. One it can't cancel any more is delivered.
-        if (stoppedSince() && await runtime.handle.client.session.inbox
-          .cancel({ sessionID: runtime.handle.sessionId, inboxID: row.inboxId }).then(() => true, () => false)) {
-          refuseAfterStop(row);
         }
         runtime.pendingSteers.push(row);
         persistChatState(managed);
@@ -100061,7 +100081,6 @@ export function createAgentChatService(args: {
     };
     publishedModelsGeneration = modelsGenerationAtStart;
     modelCatalogCache = catalog;
-    if (mode !== "cached") modelCatalogAskedAgents = true;
     modelCatalogBuiltInputsKey = inputsKeyAtBuild;
     modelCatalogBuiltCopilotGen = copilotGenAtBuild;
     modelCatalogInputsChangedMemo = null;
@@ -100074,6 +100093,7 @@ export function createAgentChatService(args: {
       ? (mode !== "cached" ? [refreshProvider] : [])
       : (activateAllDynamic ? MODEL_CATALOG_REFRESH_PROVIDERS.filter(shouldRefreshProvider) : []);
     if (providersToMark.length > 0) {
+      modelCatalogAskedAgents = true;
       const refreshedAt = Date.now();
       for (const provider of providersToMark) {
         if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, catalogArgs?.cursorSource)) {

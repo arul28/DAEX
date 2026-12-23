@@ -14,7 +14,7 @@ import { cloudLaneJobGrowsDiskOnly, type CloudLaneJobSnapshot } from "./cloudLan
 /** Longer than this and the surfaces say so: a grow, a new size and an update end well within it. */
 const CHANGE_LATE_MS = 10 * 60_000;
 /** A "growing" card nobody closed in this long says nothing about the computer now. */
-const GROW_CARD_MAX_MS = 60 * 60_000;
+export const GROW_CARD_MAX_MS = 60 * 60_000;
 
 /**
  * Why the account's list reads `updating`: a new image (`update`), or a

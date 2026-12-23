@@ -47,11 +47,14 @@ export function useRestingMentionModels(args: {
     const readPin = pinRef.current;
     const saved = (await restingMentionSnapshot(sessionId, { waitMs: null }))?.snapshot ?? null;
     const catalog = saved ? cloudMentionSnapshotCatalog(saved) : null;
-    const known = getSharedRuntimeCatalog(scopeKey);
+    const held = getSharedRuntimeCatalog(scopeKey);
+    // An empty list is a read that found no computer to ask.
+    const known = held?.groups.length ? held : null;
     if (!saved || !catalog) {
       if (!known) setUnsavedFor(sessionId);
       return known != null;
     }
+    setUnsavedFor((chat) => (chat === sessionId ? null : chat));
     // A list cut to fit its copy never takes the place of a whole one.
     if (!known || (Date.parse(known.fetchedAt) < saved.savedAt && !saved.models?.truncated)) {
       rememberRuntimeCatalog(catalog, { mode: "cached", scopeKey });

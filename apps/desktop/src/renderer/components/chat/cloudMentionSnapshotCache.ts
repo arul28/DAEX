@@ -19,7 +19,7 @@ import { savedChatLocationForSession } from "../../state/cloudSavedChats";
 const RECHECK_MS = 30_000;
 const FIRST_READ_WAIT_MS = 800;
 
-type Entry = { snapshot: CloudMentionSnapshot | null; checkedAt: number; inFlight: Promise<CloudMentionSnapshot | null> | null };
+type Entry = { snapshot: CloudMentionSnapshot | null; checkedAt: number; inFlight: Promise<CloudMentionSnapshot | null> | null; failure: string | null };
 
 const entries = new Map<string, Entry>();
 registerAccountOwnedCache("cloudMentionSnapshotCache", () => {
@@ -59,13 +59,13 @@ export async function restingMentionSnapshot(
 /** The same for a computer, project and lane. */
 export async function savedMentionSnapshot(
   address: MentionAddress,
-  /** `fresh`: a caller that asks once waits for the check, also when the window holds a copy. */
+  /** `fresh`: a caller that asks once waits for the check, also when the window holds a copy. With none, a failed check throws. */
   options: { waitMs?: number | null; fresh?: boolean } = {},
 ): Promise<CloudMentionSnapshot | null> {
   // Another account in this window starts empty: it never sees the last one's file names.
   const stamp = accountReadStamp();
   const key = `${stamp.scope ?? "signed-out"}\n${stamp.generation}\n${address.machineKey}\n${address.projectKey}\n${address.laneId ?? ""}`;
-  const entry = entries.get(key) ?? { snapshot: null, checkedAt: 0, inFlight: null };
+  const entry = entries.get(key) ?? { snapshot: null, checkedAt: 0, inFlight: null, failure: null };
   entries.set(key, entry);
   if (Date.now() - entry.checkedAt >= RECHECK_MS) {
     entry.inFlight ??= runAccountCall({
@@ -76,6 +76,7 @@ export async function savedMentionSnapshot(
       since: entry.snapshot?.savedAt ?? null,
     }).then((answer) => {
       // A failed read keeps what the window holds, and asks again on the next query.
+      entry.failure = answer && !answer.ok && answer.code === "network" ? answer.message : null;
       if (!answer?.ok) return entry.snapshot;
       entry.checkedAt = Date.now();
       const result = answer.result;
@@ -91,5 +92,7 @@ export async function savedMentionSnapshot(
   const pending = entry.inFlight;
   const snapshot = (options.fresh && pending ? null : entry.snapshot) ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
   // The account changed during the wait: the answer is the last account's.
-  return isAccountReadCurrent(stamp) ? snapshot : null;
+  if (!isAccountReadCurrent(stamp)) return null;
+  if (options.fresh && !snapshot && entry.failure) throw new Error(entry.failure);
+  return snapshot;
 }

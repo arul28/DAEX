@@ -928,6 +928,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     for (const state of [...pinnedRuntimeEventPumps.values()]) {
       if (state.pin.kind !== "remote" || state.pin.targetId !== targetId || !only(state)) continue;
       state.parked = false;
+      state.resyncOnNextPoll = true;
       pollPinnedRuntimeEventsNow(state);
     }
     for (const state of [...pinnedPtyEventStates.values()]) {

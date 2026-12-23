@@ -108,6 +108,11 @@ export type ClientSendExtras<T> = {
   taken?: (value: T) => boolean;
   /** A person's own send: when it goes out as a steer, the steer's first row carries its id (`noteSteer`). */
   namesSteer?: boolean;
+  /**
+   * The shared lane's guest who sent it. A repeat is only ever the same person's: a chat's rows show their send
+   * ids, and the first result names a queued message its sender may remove.
+   */
+  guestId?: string | null;
 };
 
 type SendScope = {
@@ -173,7 +178,7 @@ export function createClientSendLedger(options: {
     ): Promise<T> {
       const id = normalizeClientSendId(clientSendId);
       if (!id) return send();
-      const key = `${sessionId}\u0000${id}`;
+      const key = `${sessionId}\u0000${extras?.guestId ?? ""}\u0000${id}`;
       for (;;) {
         const entry = entries.get(key);
         if (entry && expired(entry)) entries.delete(key);

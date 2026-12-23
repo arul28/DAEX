@@ -118,7 +118,8 @@ export function useChatFeedCatchUp(args: {
     if (!sessionId || !visible || !reachable || !arrivedIds) return undefined;
     let stopped = false;
     let timer = 0;
-    const readAfterWait = (attempt: number) => {
+    // `reads`: the ones that worked; only the waits grow with one that failed.
+    const readAfterWait = (attempt: number, reads: number) => {
       timer = window.setTimeout(() => {
         void latest.current.readHistory(sessionId).then((didRead) => {
           // The row came: `arrivedIds` changed, and this effect ended.
@@ -127,11 +128,11 @@ export function useChatFeedCatchUp(args: {
           const mine = latest.current.sent;
           const late = Date.now() - ROW_LATE_MS;
           const over = arrivedIds.split("\0").filter((id) => (
-            didRead && (attempt >= last || mine.some((message) => message.id === id && message.sentAtMs < late))
+            didRead && (reads >= last || mine.some((message) => message.id === id && message.sentAtMs < late))
           ));
           // Goes on for the others. When some are over, `arrivedIds` changes and the reads start again for the rest.
           if (over.length === 0) {
-            readAfterWait(Math.min(attempt + 1, last));
+            readAfterWait(Math.min(attempt + 1, last), didRead ? reads + 1 : reads);
             return;
           }
           setGaveUpOn((before) => new Set([...before, ...over]));
@@ -140,7 +141,7 @@ export function useChatFeedCatchUp(args: {
         });
       }, DELIVERED_ROW_REREAD_MS[attempt]);
     };
-    readAfterWait(0);
+    readAfterWait(0, 0);
     return () => {
       stopped = true;
       window.clearTimeout(timer);

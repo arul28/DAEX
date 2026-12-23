@@ -1587,6 +1587,8 @@ export function registerRuntimeBridge({
 
   /** Tells the window later that it has no stream (`runtimeEventSubscribeRetry.ts`). */
   const noticeRuntimeEventStreamMissing = (sender: WebContents, bindingKey: string, requestKey: string): void => {
+    // A closed window has no id to read.
+    if (sender.isDestroyed()) return;
     const senderId = sender.id;
     subscribeRetry.schedule(senderId, requestKey, () => {
       if (sender.isDestroyed()) subscribeRetry.forget(senderId);

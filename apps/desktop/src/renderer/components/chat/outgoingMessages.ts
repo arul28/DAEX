@@ -233,6 +233,10 @@ export function openOutgoingMessages(
       if (row.text !== message.text || row.files !== message.attachments.length) continue;
       if (rowsBeforeSend.get(message.clientSendId)?.has(rowId)) continue;
       unnamed.delete(rowId);
+      // It stays this message's once the entry is gone: for the others it was there before.
+      for (const other of messages) {
+        if (other !== message && other.text === message.text) noteRowsBeforeSend(other.clientSendId, new Set([...(rowsBeforeSend.get(other.clientSendId) ?? []), rowId]));
+      }
       return false;
     }
     return true;
