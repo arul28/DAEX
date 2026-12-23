@@ -37,6 +37,8 @@ const MAX_COMMENTS = 30;
 const EXCERPT_CHARS = 180;
 /** Of a list, a hundred on each: what a very big project has after that is not offered. */
 const MAX_PAGES = 3;
+/** Text in one statement: D1 takes two million bytes, and a character has up to three. */
+const MAX_STATEMENT_CHARS = 500_000;
 
 export type UpstreamRepoFacts = {
   /** GitHub's id: a name can go to another repository, an id cannot. */
@@ -148,7 +150,14 @@ function issueFacts(raw: Json): UpstreamIssueFacts {
   };
 }
 
-type Read<T> = { key: string; path: string; freshMs: number; compact: (body: unknown) => T };
+type Read<T> = {
+  key: string;
+  path: string;
+  freshMs: number;
+  compact: (body: unknown) => T;
+  /** The answers to other keys (`prefix` and an item's number) that a list brings along. */
+  holds?: { prefix: string; answers: (body: unknown) => Array<{ number: number; value: unknown }> };
+};
 
 export const repoRead = (repo: string): Read<UpstreamRepoFacts> => ({
   key: `repo:${repo.toLowerCase()}`,
@@ -179,6 +188,8 @@ export const issuesRead = (repo: string, at = 1): Read<UpstreamPage<UpstreamIssu
   freshMs: 5 * MINUTE,
   // GitHub lists pull requests as issues too.
   compact: (body) => pageOf(body, list(body).filter((raw) => !raw.pull_request).map(issueFacts)),
+  // Each issue comes with its whole text, so its page needs no read of its own, also while GitHub refuses.
+  holds: { prefix: issuePrefix(repo), answers: (body) => list(body).filter((raw) => !raw.pull_request).map((raw) => ({ number: count(raw.number), value: issueText(raw) })) },
 });
 
 /** Every open pull request, however old: an issue that has one is taken. */
@@ -218,15 +229,18 @@ function pullFacts(repo: string, raw: Json): UpstreamPullFacts {
   };
 }
 
+const issuePrefix = (repo: string): string => `issue:${repo.toLowerCase()}#`;
+
+function issueText(raw: Json): UpstreamIssueText {
+  const full = text(raw.body);
+  return { open: raw.state === "open", pull: Boolean(raw.pull_request), issue: issueFacts(raw), body: full.slice(0, MAX_BODY_CHARS), shortened: full.length > MAX_BODY_CHARS };
+}
+
 export const issueRead = (repo: string, number: number): Read<UpstreamIssueText> => ({
-  key: `issue:${repo.toLowerCase()}#${number}`,
+  key: `${issuePrefix(repo)}${number}`,
   path: `/repos/${repo}/issues/${number}`,
   freshMs: 5 * MINUTE,
-  compact: (body) => {
-    const raw = body as Json;
-    const full = text(raw.body);
-    return { open: raw.state === "open", pull: Boolean(raw.pull_request), issue: issueFacts(raw), body: full.slice(0, MAX_BODY_CHARS), shortened: full.length > MAX_BODY_CHARS };
-  },
+  compact: (body) => issueText(body as Json),
 });
 
 export const commentsRead = (repo: string, number: number): Read<UpstreamCommentFacts[]> => ({
@@ -323,7 +337,14 @@ async function renew<T>(env: UpstreamGithubEnv, read: Read<T>, row: Row | undefi
   if (!lease) return answerOf(row);
   const response = await fetchGithub(env, read.path, row?.body ? row.etag : null);
   if (response?.status === 304) {
-    await env.DB.prepare("update cloud_upstream_github set fetched_at = ? where key = ?").bind(now, read.key).run();
+    await env.DB.batch([
+      env.DB.prepare("update cloud_upstream_github set fetched_at = ? where key = ?").bind(now, read.key),
+      // An unchanged list says the same of the answers it brought along.
+      ...(read.holds ? [env.DB.prepare(`
+        update cloud_upstream_github set fetched_at = ?1, tried_at = max(tried_at, ?1)
+        where fetched_at < ?1 and body != '${GONE}' and key in (select ?2 || json_extract(value, '$.number') from json_each(?3, '$.items'))
+      `).bind(now, read.holds.prefix, row!.body)] : []),
+    ]);
     return answerOf(row);
   }
   const gone = response?.status === 404 || response?.status === 410 || response?.status === 451;
@@ -333,7 +354,8 @@ async function renew<T>(env: UpstreamGithubEnv, read: Read<T>, row: Row | undefi
     const value = received ? read.compact(received.body) : null;
     const body = gone ? GONE : JSON.stringify(value);
     await env.DB.batch([
-      env.DB.prepare("update cloud_upstream_github set etag = ?, body = ?, fetched_at = ? where key = ?").bind(gone ? null : response!.headers.get("etag"), body, now, read.key),
+      env.DB.prepare("update cloud_upstream_github set etag = ?1, body = ?2, fetched_at = ?3 where key = ?4 and (fetched_at is null or fetched_at <= ?3)").bind(gone ? null : response!.headers.get("etag"), body, now, read.key),
+      ...(received && read.holds ? holdStatements(env, read.holds.prefix, read.holds.answers(received.body), now) : []),
       env.DB.prepare("delete from cloud_upstream_github where tried_at < ?").bind(now - FORGET_AFTER_MS),
     ]);
     return gone ? { state: "gone" } : { state: "ok", value: value as T };
@@ -343,6 +365,31 @@ async function renew<T>(env: UpstreamGithubEnv, read: Read<T>, row: Row | undefi
   // The next caller asks once the wait is over: the lease is counted from then.
   if (waitMs > LEASE_MS) await env.DB.prepare("update cloud_upstream_github set tried_at = ? where key = ?").bind(now + waitMs - LEASE_MS, read.key).run();
   return answerOf(row);
+}
+
+/**
+ * Few statements for many answers: a request to D1 may hold only so many. An
+ * answer that GitHub was asked for later stays: a slow list does not open an
+ * issue again. The ETag belongs to the text it came with, so it goes.
+ */
+function holdStatements(env: UpstreamGithubEnv, prefix: string, answers: Array<{ number: number; value: unknown }>, now: number): D1PreparedStatement[] {
+  const parts: string[][] = [];
+  let size = 0;
+  for (const { number, value } of answers) {
+    const entry = JSON.stringify([`${prefix}${number}`, JSON.stringify(value)]);
+    if (!parts.length || size + entry.length > MAX_STATEMENT_CHARS) {
+      parts.push([]);
+      size = 0;
+    }
+    parts.at(-1)!.push(entry);
+    size += entry.length;
+  }
+  return parts.map((entries) => env.DB.prepare(`
+    insert into cloud_upstream_github (key, body, fetched_at, tried_at)
+    select json_extract(value, '$[0]'), json_extract(value, '$[1]'), ?, ? from json_each(?) where true
+    on conflict (key) do update set etag = null, body = excluded.body, fetched_at = excluded.fetched_at, tried_at = max(tried_at, excluded.tried_at)
+      where fetched_at is null or fetched_at < excluded.fetched_at
+  `).bind(now, now, `[${entries.join(",")}]`));
 }
 
 function refusedWaitMs(response: Response | null, now: number): number {
