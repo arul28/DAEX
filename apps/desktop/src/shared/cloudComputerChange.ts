@@ -104,7 +104,7 @@ export function cloudComputerChangeText(change: CloudComputerChange, turnCut: bo
   const goesOn = turnCut && change.continues;
   if (change.late) {
     return {
-      long: `${words.late} ${goesOn ? "This chat continues by itself when the computer is back." : "You can send a message now: it waits for the computer."}`,
+      long: `${words.late} ${goesOn ? "This chat still continues by itself." : "A message you send now waits for it."}`,
       short: words.late,
     };
   }
