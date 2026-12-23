@@ -144,8 +144,20 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         const toldBefore = cloudTierRequestToldOfCard(card);
         if (toldBefore === told) return { answered: true, toldAgent: false };
         const message = cloudTierRequestAgentMessage(request, { answer, outcome, error });
-        const deliver = (message.via === "wake" ? deps.approvals?.tellAgent : deps.approvals?.noteForNextTurn) ?? null;
         const answered = (toldNow: string | null) => buildCloudTierRequestAnsweredCard(card, request, { answer, outcome, error, told: toldNow });
+        // If a post-resize "online" wake arrives after the person already resumed the chat
+        // (an active/accepted turn or a human message sent after the card/reboot on this host),
+        // mark the card answered and record a quiet notice instead of queueing a stale "Sends next" steer.
+        if (outcome === "online" && message.via === "wake" && deps.approvals?.chatResumedSince) {
+          const alreadyResumed = await deps.approvals.chatResumedSince(chatSessionId, requestId).catch(() => false);
+          if (alreadyResumed) {
+            await postCard(chatSessionId, answered(told));
+            deps.approvals?.notice?.(chatSessionId, `${request.computerName} now runs at ${request.toLabel}.`);
+            logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "already_resumed" });
+            return { answered: true, toldAgent: false };
+          }
+        }
+        const deliver = (message.via === "wake" ? deps.approvals?.tellAgent : deps.approvals?.noteForNextTurn) ?? null;
         // Shown at once, and marked told before the send: a report of the same end meanwhile is a no-op.
         await postCard(chatSessionId, answered(deliver ? told : toldBefore));
         if (!deliver) return { answered: true, toldAgent: false };

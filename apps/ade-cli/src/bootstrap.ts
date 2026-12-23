@@ -25,6 +25,7 @@ import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/c
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
+import type { CrossMachineComputerWorkRead } from "../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -68,6 +69,7 @@ import {
   createAdeProjectService,
   initializeOrRepairAdeProject,
 } from "../../desktop/src/main/services/projects/adeProjectService";
+import { primeTrackedDataFiles, removeUntrackedData } from "../../desktop/src/main/services/projects/trackedDataFiles";
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
 import { createOperationService } from "../../desktop/src/main/services/history/operationService";
 import { createLaneService, type LaneDeleteTeardownDeps } from "../../desktop/src/main/services/lanes/laneService";
@@ -281,6 +283,7 @@ import {
   captureChatHandoffReplayAnalytics,
   captureChatSideChatAnalytics,
   captureAppControlAnalytics,
+  captureLiveSurfaceAnalytics,
   captureMacDesktopAnalytics,
   captureAppleDeviceAnalytics,
   captureAndroidDeviceAnalytics,
@@ -343,6 +346,8 @@ import {
 } from "./services/builtInBrowser/desktopBridgeClient";
 import { createAppControlRecorderBridgeClient } from "./services/builtInBrowser/appControlRecorderBridgeClient";
 import { createDemoEngineBridgeClient } from "./services/builtInBrowser/demoEngineBridgeClient";
+import { createLiveVideoBridgeClient } from "./services/builtInBrowser/liveVideoBridgeClient";
+import { createSurfaceStreamService, type SurfaceStreamService } from "./services/surfaceStream/surfaceStreamService";
 import { createDesktopSettingsBridgeClient } from "./services/builtInBrowser/desktopSettingsBridgeClient";
 import type { DesktopAppSettingsPort } from "../../desktop/src/shared/desktopAppSettings";
 import { desktopBridgeSocketMissing } from "./services/builtInBrowser/desktopBridgeConnection";
@@ -435,6 +440,7 @@ import { createAccountRuntimeLifecycle } from "./services/account/accountRuntime
 import type { AccountSettingsStore } from "./services/account/accountSettingsStore";
 import { createAppleStreamRelayForService } from "../../desktop/src/main/services/ios/appleStreamRelayForService";
 import { setActiveAppleStreamRouter } from "./services/sync/appleStreamListenerRoute";
+import { onSyncPairingsRevoked } from "./services/sync/syncPairingStore";
 import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey } from "../../desktop/src/shared/accountSettingsScope";
 import {
   HARNESS_PRESETS_SETTING_KEY,
@@ -753,7 +759,7 @@ export type AdeRuntime = {
   getScenePreviewer?: () => ScenePreviewer | null;
   /** Settings only this computer's desktop app holds. A call with no app open says so. */
   desktopAppSettings?: DesktopAppSettingsPort | null;
-  /** The attached desktop's cloud machine making (create, copy, move), or null with no desktop. */
+  /** The attached desktop's DAEX Cloud bridge (out-of-chat approval cards), or null with no desktop. */
   getCloudDesktop?: () => CloudDesktopBridge | null;
   macDesktopService?: MacDesktopService | null;
   /** A Scout on the person's own screen. */
@@ -781,6 +787,8 @@ export type AdeRuntime = {
   userBrowserAttachService?: UserBrowserAttachService | null;
   /** Read-only Work tools-pane state for iOS and the hosted web client. */
   workToolsStateService?: WorkToolsStateService | null;
+  /** Live video of the lane's app and browser tabs, for the sync host and a scout's tools. */
+  surfaceStreams?: SurfaceStreamService | null;
   /** Which tools each session uses now (`sessionToolUseRecord.ts`): the rows' and headers' marks. */
   sessionToolUse?: SessionToolUseRecord | null;
   /**
@@ -1183,6 +1191,8 @@ export async function createAdeRuntime(args: {
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
   crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+  /** The brain's read of every project's lanes, before a move deletes this computer. */
+  readComputerWork?: CrossMachineComputerWorkRead;
   /** The brain's way to let go of what a chat holds on other machines when its turn ends. */
   releaseRemoteWorkDevices?: (event: RemoteWorkTurnRelease) => void;
   /** The brain's way to remove what an archived or deleted chat added on other machines. */
@@ -1308,6 +1318,8 @@ export async function createAdeRuntime(args: {
     && !pathsEqual(machineRuntimeLayout.secretsDir, projectSecretsDir);
   const [baseRef] = await Promise.all([
     detectDefaultBaseRef(projectRoot),
+    // For the project repair below, which leaves alone what the repository tracks.
+    primeTrackedDataFiles(projectRoot),
     process.platform === "win32"
       ? readExistingOsBoundKeyMaterialAsync(projectSecretsDir).catch(() => null)
       : null,
@@ -3007,7 +3019,7 @@ export async function createAdeRuntime(args: {
       demoEngine: ReturnType<typeof createDemoEngineBridgeClient> | null;
       /** The desktop's scene previewer, over the same bridge. */
       scenePreview: ScenePreviewer | null;
-      /** The desktop's cloud machine making, over the same bridge. */
+      /** The desktop's DAEX Cloud bridge, over the same bridge. */
       cloud: (CloudDesktopBridge & { dispose(): void }) | null;
     } = { current: null, demoEngine: null, scenePreview: null, cloud: null };
     let localScreencastRecorder: ReturnType<typeof createAppControlScreencastRecorderHost> | null = null;
@@ -3596,8 +3608,43 @@ export async function createAdeRuntime(args: {
       });
       teardown.push(() => unsubscribeScreenHolds());
     }
+    // Live video of the lane's app and the browser's tabs, for phones, the web
+    // client and desktops, with a controller's input on the same socket.
+    // App Control works with no desktop attached (its own pictures, as they are).
+    const surfaceStreams = appControlService || builtInBrowserBridge
+      ? createSurfaceStreamService({
+        logger,
+        appControl: appControlService
+          ? {
+              getStatus: appControlService.getStatus,
+              subscribeEvents: appControlEventsFromRuntimeBuffer(eventBuffer),
+              getLatestFrame: appControlService.getLatestFrame,
+              click: appControlService.click,
+            }
+          : null,
+        bridge: createLiveVideoBridgeClient({ socketPath: builtInBrowserBridgeSocketPath }),
+        desktopAttached: desktopBridgeAttached,
+        // The runtime projection holds this project's tabs only.
+        browserTabOpen: async (tabId) =>
+          (await builtInBrowserBridge?.getStatusForRuntime())?.tabs.some((tab) => tab.id === tabId) ?? false,
+        noteAppControlUse: (laneId) => macDesktopService?.noteLaneScreenUse?.(laneId),
+        onUse: (surface, outcome) =>
+          captureLiveSurfaceAnalytics({ analytics: productAnalyticsService, surface, outcome }),
+      })
+      : null;
+    if (surfaceStreams) {
+      const detachSurfaceStreamRoute = setActiveAppleStreamRouter(surfaceStreams.router);
+      // A view's socket is its own, so Forget device has to end it here too.
+      const stopWatchingPairings = onSyncPairingsRevoked((deviceIds) => surfaceStreams.endDevices(deviceIds));
+      teardown.push(() => {
+        stopWatchingPairings();
+        detachSurfaceStreamRoute();
+        surfaceStreams.dispose();
+      });
+    }
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
+      surfaceStreams,
       toolHolds,
       seatOwnerOfChat: scoutSeats ? (chatSessionId) => scoutSeats.ownerOfChat(chatSessionId) : null,
       // A hand-off names a tool the chat has open: the lane's screen, or a
@@ -3621,13 +3668,13 @@ export async function createAdeRuntime(args: {
         }
         if (kind === "android") {
           if (!androidEmulatorService || !laneId) return null;
-          const state = (await androidEmulatorService.getStatus({ laneId })).lane?.state ?? "none";
+          const state = (await androidEmulatorService.getStatus({ laneId, known: true })).lane?.state ?? "none";
           return state === "booted" || state === "starting"
             || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
         if (kind === "ios") {
           if (!iosSimulatorService) return null;
-          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
+          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId, known: true });
           return /booted/i.test(status.activeDevice?.state ?? "")
             || iosSimulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
@@ -4229,6 +4276,7 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.crossMachineHandoffTransport
           ? { crossMachineHandoffTransport: args.crossMachineHandoffTransport }
           : {}),
+        ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
         runCrossMachineLaneSetup: async (laneId) => {
@@ -4392,6 +4440,26 @@ export async function createAdeRuntime(args: {
               cursor = listed.nextCursor;
             }
             return chats;
+          },
+          listCloudMachineKeys: async () => {
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const userId = accountAuthService.getStatus().userId ?? null;
+            if (!userId) return new Set<string>();
+            const token = await getAccountAccessToken();
+            if (!token) throw new Error("Account access token unavailable");
+            const client = createCloudServerProvider({
+              accessToken: async () => token,
+              baseUrl,
+              account: cloudAccessKey(baseUrl(), userId),
+              logger,
+            });
+            const instances = await client.listInstances();
+            const keys = new Set<string>();
+            for (const instance of instances) {
+              const machineKey = instance.metadata?.ade_machine_key?.trim();
+              if (machineKey) keys.add(machineKey.toLowerCase());
+            }
+            return keys;
           },
           getLocalMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
         },
@@ -4814,8 +4882,9 @@ export async function createAdeRuntime(args: {
             }
             // Close the SQLite archive handle before removing `.ade/cto/` (required on Windows).
             ctoMemoryService.close();
-            await fs.promises
-              .rm(path.join(paths.adeDir, "cto"), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+            // A file the repository tracks there stays: it is the team's, and
+            // its delete would be an unsaved change on every computer.
+            await removeUntrackedData(projectRoot, path.join(paths.adeDir, "cto"))
               .catch((error: unknown) => {
                 complete = false;
                 logger.warn("bots.project_cto_purge_dir_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -6182,6 +6251,7 @@ export async function createAdeRuntime(args: {
         appleDeviceService: iosSimulatorService,
         androidDeviceService: androidEmulatorService,
         androidStreamRelay,
+        surfaceStreams,
         getWebhookAutomations: () => createWebhookRemoteSource({
           automationService,
           webhooks: automationIngressService?.webhooks,
@@ -6451,6 +6521,7 @@ export async function createAdeRuntime(args: {
       builtInBrowserService: builtInBrowserBridge,
       userBrowserAttachService,
       workToolsStateService,
+      surfaceStreams,
       sessionToolUse,
       botServices,
       projectScoutId,

@@ -43,6 +43,7 @@
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
+import { mockUpstreamChats } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
 import {
   CLOUD_MACHINE_DEFAULT_NAME,
@@ -808,7 +809,31 @@ export function applyBrowserMockCloud(ade: any): void {
     return asMockMac({ ...box, state: status === "running" ? "running" : status === "starting" ? "starting" : "stopped" }, { state: macLaneState, status, usedGb: 7.4, agoMs: 3 * 60_000 }, now);
   });
   if (macParam === "1") machines.push(...mockMacMachines(now));
+  const runnerParam = param("mockCloudRunner");
+  const runnerSpec: LaneSpec | null = runnerParam
+    ? {
+      id: "r7u9n2e4",
+      lane: null,
+      tier: "medium",
+      diskGb: 20,
+      state: "running",
+      lastActiveAgoMs: 4 * 60_000,
+      createdAgoMs: 46 * 60_000,
+    }
+    : null;
+  if (runnerParam && runnerSpec) {
+    const runnerChatId = runnerParam === "1" ? "demo-chat-tax" : runnerParam;
+    machines.push({
+      ...machine(runnerSpec, now),
+      name: BRAND.CLOUD_NAME,
+      lane: null,
+      runnerChatId,
+      runnerProjectOrigin: "github.com/acme/web",
+    });
+  }
   let state = account(fix, machines, now);
+  // `&mockUpstream=`: the account DAEX Upstream is open for (`browserMockUpstream.ts`).
+  if (param("mockUpstream")) state = { ...state, upstream: { chats: mockUpstreamChats() } };
   onMockGithubConnected = () => {
     // The account's own read lifts the GitHub hold; Free Models it held unlock with it.
     const next = withCredits(account(fix, machines, Date.now()));
@@ -885,6 +910,7 @@ export function applyBrowserMockCloud(ade: any): void {
   const reasonsPage = Number(param("mockPriceReasons") ?? 0);
   const reasonsParam = reasonsPage === 1 || reasonsPage === 2;
   const specByInstance = new Map(fix.lanes.map((spec, index) => [machines[index]!.instanceId, spec]));
+  if (runnerSpec) specByInstance.set(runnerSpec.id, runnerSpec);
   /** The account's prices now, as the server works them out, for the ads state it holds. */
   const pricedState = (next: CloudAccountState, ads: CloudAdsState): CloudAccountState => {
     const catalog = next.catalog;

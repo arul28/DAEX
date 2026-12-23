@@ -1,4 +1,3 @@
-import { base64ToBytes } from "../../lib/base64";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -361,6 +360,7 @@ import {
   type CloudTranscriptDiskCacheEntry,
 } from "../../state/cloudTranscriptDiskCache";
 import { isRemoteOrCloudChatSession } from "../../state/cloudTranscriptPrefetch";
+import { hasClippedLeadingAssistantMessage } from "../../../shared/chatSnapshotBoundary";
 import { ThreadEntityProvider } from "./threadEntities";
 import { useSessionLifecyclePillVisible } from "../work/useSessionLifecycleSnapshot";
 import {
@@ -635,9 +635,6 @@ import { copyDestinationOf, type CopyDestination } from "../projects/copyDestina
 import { draftCloneRowTargetId, useDraftCopyPick, useDraftMachineSetup, type DraftCopyAnswer, type DraftCopyStart } from "./useDraftMachineSetup";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudComposer, useAdeCloudDraft, type AdeCloudSend } from "./useAdeCloudDraft";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
-import { WebCloudSetupCards } from "./launch/WebCloudSetupCards";
-import { startAccountCloudChat } from "../../state/accountCloudLaunches";
-import { readAccountProjectList } from "../../state/useRepositoryCopies";
 import { useAdeCloudSignInNeed } from "./useAdeCloudSignInNeed";
 import { CloudLaneChatStatus, CloudTierRequestsAboveComposer, useCloudTierRequestCards } from "../cloudLane/CloudLaneChatCards";
 import { CloudLaneComputerDeletedBanner, cloudLaneComputerDeletedFacts } from "../cloudLane/CloudLaneComputerDeletedBanner";
@@ -647,6 +644,8 @@ import { noteCloudAdsSent, noteCloudAdsSentInChat, type CloudAdsProofTarget } fr
 import { askCloudCliStart } from "../cloudLane/cloudCliStartNotice";
 import { useFollowLaneMoves } from "../cloudLane/useFollowLaneMoves";
 import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
+import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
+import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
@@ -657,7 +656,6 @@ import { cloudLaneRestartBranchRef, cloudLaneRestartOs, cloudLaneRestartProblem,
 import type { CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { cloudLaneStartBlock, withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
-import { accountProjectForOrigin } from "../projects/useHomeAccountProjects";
 import { resolveAdeCloudLaneBinding } from "./adeCloudLaneBinding";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { autoPickSummary } from "../lanes/machineLoadText";
@@ -707,12 +705,13 @@ import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
-import { cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { cloudQueueWaitExpiresAtMs, cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import {
   LAUNCH_PROFILE_TITLE,
   type CliProvider,
@@ -727,7 +726,6 @@ import { cursorCloudAgentWebUrl, cursorCloudErrorMessage, resolveCursorCloudPrCr
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import {
   crossMachineSendsElsewhere,
-  normalizeGitRemoteIdentity,
   pickNewerCrossMachineHandoffRecord,
 } from "../../../shared/crossMachineHandoff";
 import { showToast } from "../app/toast/toastStore";
@@ -813,9 +811,9 @@ import {
   isChatLaunchStartingFirstTurn,
   shouldSynthesizeChatLaunchThread,
 } from "./launch/chatLaunchSynthetic";
-import { buildAccountCloudDraftStart, buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
+import { buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
 import { adeCloudStartBranchReady, startAdeCloudLaunch } from "./launch/adeCloudLaunch";
-import { hasLocalCloudDraftBytes, readCloudDraftAttachmentBytes } from "./launch/cloudLaunchAttachmentSources";
+import { hasLocalCloudDraftBytes } from "./launch/cloudLaunchAttachmentSources";
 import { heldAttachmentGoneMessage } from "../../../shared/cloudLaneLaunch";
 import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
 import { cloudLaunchScope, laneOnLaunchMachine } from "./launch/cloudLaunchScope";
@@ -906,6 +904,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
+import { useLaneCatalogMachines } from "../../state/upstreamLanes";
 import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -1660,12 +1659,12 @@ const QUIET_COMMIT_MAX_WAIT_MS = 2_500;
  * it waits for the next work beat (`lib/workBeat.ts`) instead of the next
  * frame. The first text after a pause still shows in the next frame.
  */
-const STREAM_FLUSH_GAP_MS = 250;
+const STREAM_FLUSH_GAP_MS = 100;
 /**
  * Longest a chat that was just opened holds the other chats' background work
  * while it waits for its transcript (see `openPaintHoldRef`).
  */
-const OPEN_PAINT_HOLD_MAX_MS = 1_000;
+const OPEN_PAINT_HOLD_MAX_MS = 200;
 
 type LiveTranscript = {
   store: ChatLiveEventsStore;
@@ -1743,7 +1742,7 @@ const LOCAL_CHAT_OPEN_TAIL_EVENTS = 120;
  * bounds a locked Work pane, which used to keep the window of every chat it
  * had ever shown (the tabbed pane prunes against its roster instead).
  */
-const MAX_RECENTLY_VIEWED_CHATS = 2;
+const MAX_RECENTLY_VIEWED_CHATS = 4;
 
 /** `recent` with `left` in front, without `shown`, at most MAX_RECENTLY_VIEWED_CHATS long. */
 function rememberRecentlyViewedChat(
@@ -1767,7 +1766,7 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
-const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 2 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
 const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
@@ -2412,6 +2411,12 @@ type AgentChatSessionViewCache = {
    * older history (the pane's `trimmedHeadSessionsRef`).
    */
   headTrimmed?: boolean;
+  /** True when promoted from IndexedDB/disk cache rather than live RAM state. */
+  fromDiskCache?: boolean;
+  /** Origin recorded in the cloud disk cache (`live`, hover `prefetch`, `saved`). */
+  diskSource?: "live" | "prefetch" | "saved";
+  /** Tail byte offset & generation from the host snapshot for `afterOffset` delta resume. */
+  resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null;
   cachedAtMs: number;
   estimatedBytes: number;
 };
@@ -2479,10 +2484,27 @@ function scheduleIdleViewCacheReclaim(): void {
   }, IDLE_VIEW_CACHE_RECLAIM_DELAY_MS);
 }
 
+function shouldSuppressClippedCachedView(
+  cached: AgentChatSessionViewCache | null,
+  canFetchLive: boolean,
+): boolean {
+  if (!cached || !canFetchLive) return false;
+  if (!cached.fromDiskCache && !cached.headTrimmed) return false;
+  return hasClippedLeadingAssistantMessage(cached.events, { allowStreamingUnclosedTail: true });
+}
+
 function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChatSessionViewCache {
   const existing = diskCacheViewByEntry.get(entry);
   if (existing) return existing;
   const derived = deriveRuntimeState(entry.events);
+  const resumeMeta =
+    typeof entry.tailEndOffset === "number" && typeof entry.historyGeneration === "number"
+      ? {
+          routeKey: entry.routeKey ?? null,
+          offset: entry.tailEndOffset,
+          generation: entry.historyGeneration,
+        }
+      : null;
   const view: AgentChatSessionViewCache = {
     events: entry.events,
     turnActive: entry.turnActive && derived.turnActive,
@@ -2490,6 +2512,9 @@ function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChat
     pendingSteers: derived.pendingSteers,
     historyCursor: entry.historyCursor,
     headTrimmed: entry.headTrimmed,
+    fromDiskCache: true,
+    diskSource: entry.source,
+    resumeMeta,
     cachedAtMs: entry.updatedAtMs,
     estimatedBytes: entry.estimatedBytes,
   };
@@ -2513,6 +2538,7 @@ function syncCloudTranscriptDiskCacheForView(
   turnActive: boolean,
   historyCursor: number | null,
   headTrimmed: boolean,
+  resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null,
 ): void {
   if (events.length === 0) {
     deleteCloudTranscriptDiskCache(sessionId);
@@ -2521,11 +2547,22 @@ function syncCloudTranscriptDiskCacheForView(
   if (!isRemoteOrCloudChatSession(sessionId)) {
     return;
   }
+  const resumeFields = resumeMeta === undefined
+    ? {}
+    : resumeMeta === null
+      ? { tailEndOffset: null, historyGeneration: null, routeKey: null }
+      : {
+          tailEndOffset: resumeMeta.offset,
+          historyGeneration: resumeMeta.generation,
+          routeKey: resumeMeta.routeKey,
+        };
   const input = {
     events,
     turnActive,
     historyCursor,
     headTrimmed: historyCursor == null && headTrimmed,
+    ...resumeFields,
+    source: "live" as const,
     model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
   };
   const wrote = turnActive
@@ -2618,6 +2655,7 @@ function writeAgentChatSessionViewCache(
   maxEvents = MAX_SELECTED_CHAT_SESSION_EVENTS,
   detached = false,
   headTrimmed = false,
+  resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null,
 ): void {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED) return;
   // A DETACHED view is skipped, never evicted: it is an older transcript
@@ -2626,16 +2664,23 @@ function writeAgentChatSessionViewCache(
   // were current. Any previously cached (attached) entry is still coherent and
   // is left in place.
   if (detached) return;
+  // Preserve existing delta-resume metadata when omitted (e.g. `loadOlderHistory`,
+  // `flushQueuedEvents`, `appendRetainedChatSessionEvents`); only explicit
+  // `null` clears it.
+  const existingCached = agentChatSessionViewCacheBySessionId.get(sessionId);
+  const resolvedResumeMeta = resumeMeta === undefined
+    ? (existingCached?.resumeMeta ?? null)
+    : resumeMeta;
   // Cheap count check first so an oversized list never pays for the byte walk.
   if (events.length > maxEvents) {
     removeAgentChatSessionViewCache(sessionId);
-    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
     return;
   }
   const estimatedBytes = estimateAgentChatSessionViewBytes(events);
   if (!shouldCacheAgentChatSessionView(events.length, maxEvents, estimatedBytes)) {
     removeAgentChatSessionViewCache(sessionId);
-    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
     return;
   }
   removeAgentChatSessionViewCache(sessionId);
@@ -2646,12 +2691,14 @@ function writeAgentChatSessionViewCache(
     pendingSteers: derived.pendingSteers,
     historyCursor,
     headTrimmed: historyCursor == null && headTrimmed,
+    fromDiskCache: false,
+    resumeMeta: resolvedResumeMeta,
     cachedAtMs: Date.now(),
     estimatedBytes,
   });
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
-  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
+  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
   // Total bytes are recomputed from the live entries on each write (one number
   // per cached chat), so no running counter can drift. The list of entries is
   // built only when the cache is over its limit: this runs on every flush of a
@@ -2891,6 +2938,25 @@ function cloudAttachmentLimitMessage(files: readonly AgentChatFileRef[]): string
     }
   }
   return null;
+}
+
+/**
+ * Why DAEX Web can't send this draft to a new DAEX Cloud lane, checked before
+ * the prompt box clears: a tab has no disk, so it sends only what this window
+ * kept, and images a machine can read back.
+ */
+function webCloudDraftRefusal(kind: DraftLaunchKind, files: readonly AgentChatFileRef[]): string | null {
+  if (kind !== "chat") return `Start a CLI session on ${BRAND.CLOUD_NAME} from the ${BRAND.NAME} desktop app.`;
+  const tooBig = cloudAttachmentLimitMessage(files);
+  if (tooBig) return tooBig;
+  const gone = files.find((file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path));
+  if (gone) return heldAttachmentGoneMessage(gone.path);
+  const elsewhere = files
+    .filter((file) => file.type === "file" && !hasLocalCloudDraftBytes(file))
+    .map((file) => file.path.split(/[\\/]/).pop() || "file");
+  return elsewhere.length
+    ? `A new ${BRAND.CLOUD_NAME} chat from here can carry images or files attached in this window, not other files saved on another machine. Remove ${elsewhere.join(", ")} to start it.`
+    : null;
 }
 
 function subtractSentDraftAttachments(
@@ -5279,23 +5345,6 @@ function takeBackRestoredItems<T>(restored: T[]): (current: T[]) => T[] {
 }
 
 /**
- * A file the composer saved on a machine (its chat attachment store), read
- * back from that machine as bytes (`agentChat.getImageDataUrl`, the call
- * that owns those paths on the desktop and the web).
- */
-async function readMachineFile(filePath: string, pin: OpenProjectBinding | null): Promise<{ bytes: Uint8Array; contentType: string }> {
-  if (!pin) throw new Error("the machine that holds it is not connected");
-  const { dataUrl } = await window.ade.agentChat.getImageDataUrl(filePath, pin);
-  const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(dataUrl ?? "");
-  if (!match) throw new Error(`${BRAND.NAME} couldn't read the file on this machine`);
-  const body = match[3] ?? "";
-  const bytes = match[2]
-    ? base64ToBytes(body)
-    : new TextEncoder().encode(decodeURIComponent(body));
-  return { bytes, contentType: match[1] || "application/octet-stream" };
-}
-
-/**
  * A cloud chat's typing signal goes out at most this often while the person
  * types. The computer sleeps three minutes after the last one, so a 30 s
  * spacing survives five missed pings.
@@ -5647,7 +5696,7 @@ function AgentChatPaneContent({
   // unchanged unpinned path.
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot);
   const laneCacheByProject = useAppStore((s) => s.laneCacheByProject);
-  const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId);
+  const crossMachineLanesByMachineId = useLaneCatalogMachines();
   /**
    * The machines the union intends to read. `null` while it has not resolved
    * that set yet; once it has, a machine missing from it will never get a lane
@@ -6863,6 +6912,27 @@ function AgentChatPaneContent({
    * another machine re-downloaded its whole recent window every time.
    */
   const historyResumeBySessionRef = useRef<Map<string, { routeKey: string | null; offset: number; generation: number }>>(new Map());
+  /** Bounded per-session count of automatic immediate older-page fetches triggered to heal a clipped leading reply. */
+  const clippedHealAttemptsBySessionRef = useRef<Map<string, number>>(new Map());
+  /**
+   * `(sessionId, pinKey, connectionMark)` keys that have settled a live
+   * (non-saved-copy) history read in this pane. Suppresses false `"stopped"`
+   * cut-short banners while an awake cloud chat renders a stale cached tail
+   * ahead of `chat.openBundle`.
+   */
+  const [settledLiveHistoryKeys, setSettledLiveHistoryKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const markLiveHistorySettled = useCallback((key: string) => {
+    setSettledLiveHistoryKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      if (next.size >= 32) {
+        const oldest = next.values().next().value;
+        if (oldest !== undefined) next.delete(oldest);
+      }
+      next.add(key);
+      return next;
+    });
+  }, []);
   // Sessions an AUTHORITATIVE history read reported as absent while we still
   // had events on screen. We keep rendering those events rather than blanking
   // the pane; the marker is what a later pass surfaces as "chat no longer
@@ -7330,6 +7400,31 @@ function AgentChatPaneContent({
   // same job the bar above the box shows (`useChatCloudLaneJob`).
   const chatLaneJob = useChatCloudLaneJob(chatEffectiveBinding, selectedSession?.laneId ?? null);
   const chatLaneChangeKind = chatLaneJob?.phase === "running" ? chatLaneJob.kind : null;
+  const chatLaneOnlineEndedAt = chatLaneJob?.phase === "online" && !chatLaneJob.requestResumePending
+    ? (chatLaneJob.endedAt ?? chatLaneJob.updatedAt)
+    : null;
+  const [chatLaneHandoffExpired, setChatLaneHandoffExpired] = useState(false);
+  useEffect(() => {
+    if (!chatLaneOnlineEndedAt) {
+      setChatLaneHandoffExpired(false);
+      return;
+    }
+    const left = 60_000 - (Date.now() - Date.parse(chatLaneOnlineEndedAt));
+    if (!(left > 0)) {
+      setChatLaneHandoffExpired(true);
+      return;
+    }
+    setChatLaneHandoffExpired(false);
+    const timer = window.setTimeout(() => setChatLaneHandoffExpired(true), left);
+    return () => window.clearTimeout(timer);
+  }, [chatLaneOnlineEndedAt]);
+  const chatLaneTransitioning = chatLaneJob != null && (
+    cloudLaneJobIsLive(chatLaneJob)
+    || (chatLaneJob.phase === "online" && (
+      chatLaneJob.requestResumePending === true
+      || !chatLaneHandoffExpired
+    ))
+  );
   const chatLaneJobRef = useRef<CloudLaneJobSnapshot | null>(null);
   chatLaneJobRef.current = chatLaneJob;
   // The chat's own machine says, in its Work row, that no turn runs there: the
@@ -7343,7 +7438,7 @@ function AgentChatPaneContent({
     && rowSaysTurnEnded(eventsBySession[selectedSessionId], selectedChatRow)
     ? selectedSessionId
     : null;
-  const restingChatSessionId = chatComputerResting || chatComputerGone ? selectedSessionId : null;
+  const restingChatSessionId = !chatLaneTransitioning && (chatComputerResting || chatComputerGone) ? selectedSessionId : null;
   const idleChatSessionId = restingChatSessionId ?? rowEndedChatSessionId;
   const turnActiveBySession = useMemo(
     () => (idleChatSessionId && turnActiveBySessionState[idleChatSessionId]
@@ -7464,9 +7559,14 @@ function AgentChatPaneContent({
     (chatRuntimePin ?? projectBinding)?.kind === "remote",
     // Read when the notice renders: the saved-chats read marks a chat whose
     // cloud computer no longer exists (no connection, or gone from the list).
-    paneNotice != null && selectedSessionId != null
+    // Suppress while a resize/move handoff is actively finishing.
+    !chatLaneTransitioning
+      && paneNotice != null && selectedSessionId != null
       && savedChatComputerGone(chatForeignPin, selectedSessionId),
     chatCloudLane ? (chatCloudLane.laneName.trim() || laneLabel?.trim() || null) : null,
+    chatLaneTransitioning
+      ? { toLabel: cloudSizeLabel(cloudAccountNow(), chatLaneJob?.toSizeId ?? null) }
+      : null,
   );
   // A project chat on another machine, shown here: this desktop runs its
   // agent's browser commands in the browser the user can see, wherever the
@@ -7609,7 +7709,7 @@ function AgentChatPaneContent({
     if (!api?.getStatus) return;
     if (!effectiveIosSimulatorOpen || !isTileActive) return;
     let cancelled = false;
-    void api.getStatus(chatRuntimePinRef.current)
+    void api.getStatus(chatRuntimePinRef.current, { known: true })
       .then((status) => {
         if (cancelled) return;
         setIosSimulatorAvailable(status.platform === "darwin");
@@ -7863,9 +7963,14 @@ function AgentChatPaneContent({
     cloudTranscriptDiskCacheRevision,
     cloudTranscriptDiskCacheRevision,
   );
+  const canFetchLiveForRenderedChat = !chatComputerAway && !isAccountAnsweredPin(chatRuntimePin);
+  const peekedViewCache = renderedSessionId ? peekAgentChatSessionViewCache(renderedSessionId) : null;
+  const usablePeekedViewCache = shouldSuppressClippedCachedView(peekedViewCache, canFetchLiveForRenderedChat)
+    ? null
+    : peekedViewCache;
   const selectedEvents = renderedSessionId
     ? eventsBySession[renderedSessionId]
-      ?? peekAgentChatSessionViewCache(renderedSessionId)?.events
+      ?? usablePeekedViewCache?.events
       ?? EMPTY_CHAT_EVENTS
     : EMPTY_CHAT_EVENTS;
   // The model of the chat this pane shows. The summary names it; when the
@@ -8012,7 +8117,7 @@ function AgentChatPaneContent({
     && !chatLaunch
     && selectedEvents.length === 0
     && !eventsBySession[renderedSessionId]
-    && !peekAgentChatSessionViewCache(renderedSessionId),
+    && !usablePeekedViewCache,
   );
   const renderedHeadTrimmedOrPaged = Boolean(
     renderedSessionId
@@ -8916,7 +9021,26 @@ function AgentChatPaneContent({
     : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding);
   const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(sponsoredBinding);
   const scopedCloudInstanceId = useAdeCloudInstanceIdForMachine(chatScope?.cloudMachine);
-  const chatCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
+  const ownCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
+  // Active (`running`/`starting`) borrowed DAEX Cloud runner owned by this local
+  // chat: plugs into Pricing v3 ad slots and disclosure ONLY while awake/starting
+  // so a local chat never discloses messages or sends ad proofs after sleep.
+  const chatCloudRunner = useActiveCloudRunnerForChat(sponsoredSlotHidden || ownCloudInstanceId ? null : renderedSessionId);
+  const chatCloudInstanceId = ownCloudInstanceId ?? chatCloudRunner?.instanceId ?? null;
+  const isBorrowedRunnerChat = ownCloudInstanceId == null && chatCloudRunner != null;
+  // Refresh the cached cloud computer list only when a local chat's remote work
+  // touches DAEX Cloud (avoiding unnecessary account reads for personal Macs).
+  const cloudRemoteWorkKeys = selectedSession?.remoteWork
+    ?.filter((use) => (
+      use.machineName === BRAND.CLOUD_NAME
+      || use.machineName === `${BRAND.CLOUD_NAME} Mac`
+      || isAdeCloudComputer({ machineKey: use.machineKey })
+    ))
+    .map((use) => use.machineKey)
+    .join(",") ?? "";
+  useEffect(() => {
+    if (!ownCloudInstanceId && cloudRemoteWorkKeys) refreshCloudMachines();
+  }, [ownCloudInstanceId, cloudRemoteWorkKeys]);
   // Pricing v3: the account's cloud iPhone when this chat holds it (the brain
   // that drives it names the chat that started it or made its latest call).
   // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a
@@ -9030,10 +9154,11 @@ function AgentChatPaneContent({
         tailDetached={selectedDetachedFromTail}
         freeModelChat={freeModelChat}
         phoneId={adPhoneId}
+        isRunner={isBorrowedRunnerChat}
         chatTitle={sponsoredChatTitle}
       />
     )),
-    [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, sponsoredChatTitle],
+    [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, isBorrowedRunnerChat, sponsoredChatTitle],
   );
   const selectedGoalPending = composerSessionId ? (goalPendingBySession[composerSessionId] === true) : false;
   const settleGoalPending = useCallback((sessionId: string) => setGoalPendingBySession((prev) => {
@@ -11472,6 +11597,7 @@ function AgentChatPaneContent({
     }
     backfillCappedSessionsRef.current.delete(sessionId);
     missingHistorySessionsRef.current.delete(sessionId);
+    clippedHealAttemptsBySessionRef.current.delete(sessionId);
     setSyncPendingBySession((prev) => (sessionId in prev ? { ...prev, [sessionId]: false } : prev));
     delete detachedLiveEventsBySessionRef.current[sessionId];
     delete detachedSponsoredTailBySessionRef.current[sessionId];
@@ -11520,6 +11646,22 @@ function AgentChatPaneContent({
   const applyCachedSessionView = useCallback((sessionId: string): boolean => {
     const cached = readAgentChatSessionViewCache(sessionId);
     if (!cached) return false;
+    // Never flash an obviously clipped disk/trimmed cache (raw closing scene
+    // HTML/JS) when the chat's runtime is reachable and `openBundle` is about
+    // to deliver the aligned message.
+    const canFetchLive = !chatComputerAwayRef.current && !isAccountAnsweredPin(chatRuntimePinRef.current);
+    if (shouldSuppressClippedCachedView(cached, canFetchLive)) return false;
+    // Seed delta-resume state from persisted disk metadata so reopening after
+    // reload or idle cache reclaim can fetch an `afterOffset` delta instead of
+    // re-downloading 256 KiB.
+    if (
+      !historyResumeBySessionRef.current.has(sessionId)
+      && cached.resumeMeta
+      && cached.historyCursor != null
+      && !cached.headTrimmed
+    ) {
+      historyResumeBySessionRef.current.set(sessionId, cached.resumeMeta);
+    }
     loadedHistoryRef.current.add(sessionId);
     applyOlderHistoryCursor(
       sessionId,
@@ -11833,6 +11975,9 @@ function AgentChatPaneContent({
       ));
       const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
+      if (!isAccountAnsweredPin(historyPin)) {
+        markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
+      }
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
       if (merged === existing) {
@@ -11859,6 +12004,7 @@ function AgentChatPaneContent({
         maxHistoryEvents,
         detachedHistorySessionsRef.current.has(sessionId),
         trimmedHeadSessionsRef.current.has(sessionId),
+        historyResumeBySessionRef.current.get(sessionId) ?? null,
       );
       commitSessionViewState(
         sessionId,
@@ -11895,7 +12041,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markLiveHistorySettled]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -12933,7 +13079,7 @@ function AgentChatPaneContent({
     // session is already running, and switching chats and back (the clear above
     // is unconditional). Ask what is actually running instead of waiting for an
     // event that already fired.
-    void api.getStatus(chatRuntimePinRef.current).then((simulatorStatus) => {
+    void api.getStatus(chatRuntimePinRef.current, { known: true }).then((simulatorStatus) => {
       if (cancelled) return;
       const session = simulatorStatus?.activeSession ?? null;
       if (!session) return;
@@ -13249,12 +13395,23 @@ function AgentChatPaneContent({
     const remoteTail = pin?.kind === "remote" && !isBoundScopePane
       && !detachedHistorySessionsRef.current.has(readableSessionId);
     if (remoteTail) {
+      const heldForFreshCheck = eventsBySessionRef.current[readableSessionId] ?? [];
+      const cachedMeta = peekAgentChatSessionViewCache(readableSessionId);
+      const cacheNeedsImmediateReconcile =
+        !restoredFromCache
+        || trimmedHeadSessionsRef.current.has(readableSessionId)
+        || olderHistoryCursorRef.current[readableSessionId] == null
+        || cachedMeta?.diskSource === "prefetch"
+        || hasClippedLeadingAssistantMessage(heldForFreshCheck, { allowStreamingUnclosedTail: true });
       const remaining = () => remoteHistoryFreshMs(
         pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
       );
-      const freshMs = remaining();
+      const freshMs = cacheNeedsImmediateReconcile ? 0 : remaining();
       if (freshMs > 0) {
         historyReadDueRef.current = false;
+        if (!isAccountAnsweredPin(pin)) {
+          markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
+        }
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
@@ -13342,7 +13499,70 @@ function AgentChatPaneContent({
       if (handle != null) window.clearTimeout(handle);
       cancelDeferredReconcile();
     };
-  }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
+  }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, markLiveHistorySettled, preloadHistory, readableSessionId]);
+
+  // Defense-in-depth against older cloud brains or partial windows: if the
+  // rendered transcript has older history AND its leading assistant message
+  // still starts mid-fence / mid-scene, fetch the earlier page IMMEDIATELY
+  // (0 ms — bypassing both `OLDER_HISTORY_AUTO_FILL_DELAY_MS` on local and
+  // `autoFillOlderHistory: false` on remote), bounded to 2 attempts/session.
+  const renderedEventsForClipCheck = renderedSessionId ? eventsBySession[renderedSessionId] : undefined;
+  const renderedLeadingMessageClipped = useMemo(
+    () => Boolean(
+      !subagentView
+      && renderedSessionId
+      && renderedEventsForClipCheck?.length
+      && hasClippedLeadingAssistantMessage(renderedEventsForClipCheck, { allowStreamingUnclosedTail: true }),
+    ),
+    [renderedEventsForClipCheck, renderedSessionId, subagentView],
+  );
+  const renderedHasOlderForClipHeal = Boolean(
+    !subagentView
+    && renderedSessionId
+    && (
+      (olderHistoryCursorBySession[renderedSessionId] ?? 0) > 0
+      || (
+        olderHistoryCursorBySession[renderedSessionId] == null
+        && (
+          trimmedHeadSessionIds.has(renderedSessionId)
+          || (
+            hasVisibleChatThreadEvents(renderedEventsForClipCheck ?? [])
+            && residentHeadHasOlderEvents(renderedEventsForClipCheck)
+          )
+        )
+      )
+    ),
+  );
+  const renderedLoadingOlderForClipHeal = Boolean(renderedSessionId && olderHistoryLoadingBySession[renderedSessionId]);
+  const renderedOlderErrorForClipHeal = renderedSessionId ? olderHistoryErrorBySession[renderedSessionId] ?? null : null;
+  useEffect(() => {
+    if (
+      !canFetchLiveForRenderedChat
+      || !isTileVisible
+      || !renderedSessionId
+      || selectedChatCold
+      || !renderedLeadingMessageClipped
+      || !renderedHasOlderForClipHeal
+      || renderedLoadingOlderForClipHeal
+      || renderedOlderErrorForClipHeal
+    ) {
+      return;
+    }
+    const attempts = clippedHealAttemptsBySessionRef.current.get(renderedSessionId) ?? 0;
+    if (attempts >= 2) return;
+    clippedHealAttemptsBySessionRef.current.set(renderedSessionId, attempts + 1);
+    void loadOlderHistory(renderedSessionId, chatRuntimePinRef.current, { backfill: false });
+  }, [
+    canFetchLiveForRenderedChat,
+    isTileVisible,
+    loadOlderHistory,
+    renderedHasOlderForClipHeal,
+    renderedLeadingMessageClipped,
+    renderedLoadingOlderForClipHeal,
+    renderedOlderErrorForClipHeal,
+    renderedSessionId,
+    selectedChatCold,
+  ]);
 
   // Same cloud-computer record the header's cloud button reads, so the chat's
   // wake line never says "Waking the computer…" while the header already says "Awake".
@@ -13353,6 +13573,28 @@ function AgentChatPaneContent({
   );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
   const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
+  const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
+  const chatCloudComputerUpdateFailed = chatCloudComputer?.updateFailed ?? null;
+  const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
+  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitExpiresAtMs(cloudQueuedBubbles.open, {
+    laneChange: chatLaneChangeKind,
+    wake: cloudQueue.wake?.state,
+    computerAwake: chatCloudComputerAwake,
+    computerUpdating: chatCloudComputerUpdating,
+    computerAsleep: chatCloudComputerAsleep,
+    computerUpdateFailed: chatCloudComputerUpdateFailed,
+    wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
+    connected: Boolean(chatConnectionMark),
+  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueuedBubbles.open, scopeComputerResting]);
+  useEffect(() => {
+    if (cloudQueueWaitExpiresAt == null) return;
+    const remainingMs = cloudQueueWaitExpiresAt - Date.now();
+    if (remainingMs <= 0) return;
+    const timer = window.setTimeout(() => {
+      setCloudQueueWaitExpiryTick((tick) => tick + 1);
+    }, remainingMs + 50);
+    return () => window.clearTimeout(timer);
+  }, [cloudQueueWaitExpiresAt]);
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
@@ -13360,10 +13602,22 @@ function AgentChatPaneContent({
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
     computerUpdating: chatCloudComputerUpdating,
+    computerAsleep: chatCloudComputerAsleep,
+    computerUpdateFailed: chatCloudComputerUpdateFailed,
+    wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  const cloudQueuedBubbleNote = subagentView
+    ? null
+    : scopeComputerResting
+      ? "On its way"
+      : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+        ? (chatCloudComputerUpdateFailed
+            ? "Last update failed — wake to recover"
+            : "Computer is asleep — wake to send")
+        : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
   // sends a chat's events to a client that has read that chat. One forced
@@ -14257,6 +14511,7 @@ function AgentChatPaneContent({
         const meta = envelope.event;
         if (Array.isArray(meta.threadComments)) setThreadComments(envelope.sessionId, meta.threadComments);
         if (meta.historyInvalidated === true) {
+          clippedHealAttemptsBySessionRef.current.delete(envelope.sessionId);
           invalidateRecentChatHistoryEvents(chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current, envelope.sessionId);
           if (envelope.sessionId === selectedSessionIdRef.current) void loadHistory(envelope.sessionId, { force: true });
         }
@@ -16969,6 +17224,8 @@ function AgentChatPaneContent({
       restoreDraftLaunchSnapshot(chatLaunchDraftRestore.draftSnapshot);
       return;
     }
+    const { contextAttachments: restoredContext } = chatLaunchDraftRestore.prompt;
+    if (restoredContext?.length) setContextAttachments((current) => mergeChatContextAttachments(current, restoredContext));
     mergeRestoredIntoComposer({
       text: chatLaunchDraftRestore.prompt.text,
       attachments: chatLaunchDraftRestore.prompt.attachments,
@@ -18033,117 +18290,6 @@ function AgentChatPaneContent({
     return built;
   }, [buildChatCreateArgs, constrainedModelSelectionError, initialNativeControls, lastLaunchConfigStorageKey]);
 
-  /**
-   * ADE Web's send to a new ADE Cloud lane: the account server starts it
-   * (`POST /cloud/launches` with the account's project, the model and the
-   * first message), as the project page's composer does. No brain makes this
-   * lane, so the web's setup card is the launch's own (`WebCloudSetupCards`),
-   * not a lane launch card. The same request fields as the desktop's main
-   * process sends for a cloud lane (`cloudLaneComputerStages.ts`).
-   */
-  const launchDraftIntoAccountCloud = useCallback((
-    snapshot: DraftLaunchSnapshot,
-    cloud: {
-      sizeId: string;
-      sizeChoice: "default" | "picked";
-      os?: "linux" | "mac";
-      originUrl: string | null;
-      checkoutMode?: "primary" | "new-lane";
-      launchId?: string | null;
-    },
-    configuredLane: NewLaneDraftConfig | null,
-  ): boolean => {
-    const origin = normalizeGitRemoteIdentity(cloud.originUrl);
-    if (!origin) {
-      setError({ message: `This project isn't synced for ${BRAND.CLOUD_NAME} yet.`, kind: "status" });
-      return false;
-    }
-    const prepared = prepareDraftLaunch(snapshot);
-    const sizeWarning = cloudAttachmentLimitMessage(prepared.selectedAttachments);
-    if (sizeWarning) {
-      setError({ message: sizeWarning, kind: "status" });
-      return false;
-    }
-    // DAEX Web keeps held attachments only in memory: catch evicted held files before clearing the composer.
-    const missingHeld = prepared.selectedAttachments.find(
-      (file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path),
-    );
-    if (missingHeld) {
-      setError({ message: heldAttachmentGoneMessage(missingHeld.path), kind: "status" });
-      return false;
-    }
-    // Files kept on this device (`ade-held:` or in-window bytes) upload directly;
-    // only non-image files stranded on another machine have no remote reader.
-    const notImages = prepared.selectedAttachments
-      .filter((file) => file.type === "file" && !hasLocalCloudDraftBytes(file))
-      .map((file) => file.path.split(/[\\/]/).pop() || "file");
-    if (notImages.length) {
-      setError({ message: `A new ${BRAND.CLOUD_NAME} chat from here can carry images or files attached in this window, not other files saved on another machine. Remove ${notImages.join(", ")} to start it.`, kind: "status" });
-      return false;
-    }
-    let built: ReturnType<typeof buildChatCreateArgs>;
-    try {
-      built = buildDraftChatLaunch(prepared);
-    } catch (buildError) {
-      setError(errorMessage(buildError));
-      return false;
-    }
-    const laneName = configuredLane?.name.trim()
-      || createDeterministicAutoLaneName(buildDraftLaunchNamingSeed(snapshot), { genericSuffix: autoLaneGenericSuffix() });
-    const list = readAccountProjectList();
-    // Held/pasted files read straight from this window; remote images fall back
-    // to the machine that staged them.
-    const filesPin = draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current;
-    const files = prepared.selectedAttachments
-      .filter((file) => file.type !== "image-url")
-      .map((file) => ({
-        name: file.path.split(/[\\/]/).pop() || "file",
-        ...(file.type === "file" && file.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}),
-        read: () => readCloudDraftAttachmentBytes(file, filesPin, readMachineFile),
-        ...(isHeldAttachmentPath(file.path) ? { release: () => releaseHeldAttachments([file.path]) } : {}),
-      }));
-    let start: ReturnType<typeof buildAccountCloudDraftStart>;
-    try {
-      const resolvedAccountProjectId = (isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null)
-        ?? (list.state === "ready" ? accountProjectForOrigin(list.projects, cloud.originUrl) : null)?.id
-        ?? null;
-      start = buildAccountCloudDraftStart({
-        prepared,
-        chat: { create: built.createArgs, message: buildDraftChatMessageArgs(prepared, built.provider, prepared.interactionMode) },
-        origin: `https://${origin}`,
-        accountProjectId: resolvedAccountProjectId,
-        laneName,
-        laneConfig: withCloudLaneColor(configuredLane ? chatLaunchLaneConfigFromDraft(configuredLane) : null, listedProjectLanesNow(lanesRef.current)),
-        sizeId: cloud.sizeId,
-        sizeChoice: cloud.sizeChoice,
-        os: cloud.os,
-        ...(cloud.checkoutMode ? { checkoutMode: cloud.checkoutMode } : {}),
-        ...(cloud.launchId ? { launchId: cloud.launchId } : {}),
-      });
-    } catch (startError) {
-      setError({ message: errorMessage(startError), kind: "status" });
-      return false;
-    }
-    void startAccountCloudChat({
-      ...start,
-      ...(files.length ? { files } : {}),
-    })
-      .then(() => sentPromptHistory.record(snapshot.text))
-      .catch((startError: unknown) => setError({ message: errorMessage(startError), kind: "status" }));
-    clearPromptSuggestionForSession(selectedSessionId);
-    setError(null);
-    clearNewLaneConfig();
-    clearDraftLaunchComposer(snapshot);
-    return true;
-  }, [
-    buildDraftChatLaunch,
-    clearDraftLaunchComposer,
-    clearNewLaneConfig,
-    clearPromptSuggestionForSession,
-    selectedSessionId,
-    sentPromptHistory,
-  ]);
-
   const launchDraftIntoNewLane = useCallback((
     kind: DraftLaunchKind,
     mode: DraftLaunchMode,
@@ -18736,25 +18882,12 @@ function AgentChatPaneContent({
           return;
         }
         if (isWebClientMode()) {
-          // ADE Web: the account server starts the lane; its notice keeps a CLI draft off.
-          const started = kind === "chat" && launchDraftIntoAccountCloud(
-            snapshot,
-            {
-              sizeId: homeCloud?.sizeId ?? cloudSend.tierId,
-              sizeChoice: homeCloud?.sizeId ? "picked" : cloudSend.sizeChoice,
-              os: homeCloud?.os ?? cloudSend.os,
-              originUrl: cloudSend.originUrl,
-              ...(homeCloud?.checkoutMode ? { checkoutMode: homeCloud.checkoutMode } : {}),
-              ...(homeCloud?.operationId ? { launchId: homeCloud.operationId } : {}),
-            },
-            draftNewLaneConfig,
-          );
-          draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
-          if (started) {
-            adeCloudLastStartRef.current = { key: cloudRequestKey, at: Date.now() };
-            cloudSend.resetTier();
+          const refusal = webCloudDraftRefusal(kind, prepareDraftLaunch(snapshot).selectedAttachments);
+          if (refusal) {
+            draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+            setError({ message: refusal, kind: "status" });
+            return;
           }
-          return;
         }
         await ensureHarnessPresetOnBrain(draftLaunchBrainRef.current.presetId, { targetsAnotherMachine: true });
         void copyPromptForLaunch(snapshot.text);
@@ -18956,7 +19089,6 @@ function AgentChatPaneContent({
     harnessPresets,
     isWorkCliLaunchDraft,
     laneId,
-    launchDraftIntoAccountCloud,
     launchDraftIntoNewLane,
     modelId,
     onLaunchCliSession,
@@ -25030,6 +25162,18 @@ function AgentChatPaneContent({
       ? renderedSession.backgroundWork.workingCount > 0
       : (renderedSession?.activeBackgroundTaskCount ?? 0) > 0
   );
+  const currentLiveHistoryKey = selectedSessionId
+    ? `${selectedSessionId}\0${chatRuntimePinKey ?? ""}\0${chatConnectionMark}`
+    : null;
+  const awaitingLiveHistoryForCutShort = Boolean(
+    !chatComputerResting
+    && selectedSessionId
+    && (
+      isAccountAnsweredPin(chatRuntimePin)
+      || syncPendingBySession[selectedSessionId] === true
+      || (currentLiveHistoryKey != null && !settledLiveHistoryKeys.has(currentLiveHistoryKey))
+    ),
+  );
   const cloudTurnCutShort = useMemo(() => resolveCloudTurnCutShort({
     hasSession: Boolean(selectedSessionId),
     renderedMatchesSelected: renderedSessionId === selectedSessionId,
@@ -25051,8 +25195,10 @@ function AgentChatPaneContent({
     optimisticOutgoing: optimisticOutgoingMessage?.sessionId === selectedSessionId,
     isCloudChat: Boolean(chatComputerResting || chatCloudComputer || chatCloudInstanceId || isCloudChatPin(chatRuntimePin)),
     computerResting: chatComputerResting,
+    awaitingLiveHistory: awaitingLiveHistoryForCutShort,
     events: selectedEvents,
   }), [
+    awaitingLiveHistoryForCutShort,
     chatScope?.busy,
     chatCloudComputer,
     chatCloudInstanceId,
@@ -25750,7 +25896,8 @@ function AgentChatPaneContent({
       && draftMachineSelectionReconciled
       && (adeCloudMode || draftExecutionBinding != null)
     ))
-    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
+    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null)
+    && adeCloudNotice?.checking !== true;
   const prevSelectedSessionIdForStashRef = useRef<string | null>(selectedSessionId);
   const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
   const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
@@ -25785,7 +25932,9 @@ function AgentChatPaneContent({
   const homeSendCover = useHomePromptHandoff({
     coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
       || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
-    chatShowing: renderedSessionId != null && (selectedEvents.length > 0 || optimisticOutgoingMessage != null),
+    // A lane still being set up already shows the message in its thread.
+    chatShowing: renderedSessionId != null
+      && (selectedEvents.length > 0 || optimisticOutgoingMessage != null || (launchAwaitingSession && chatLaunch != null)),
     shownSessionId: renderedSessionId,
     // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
     stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
@@ -25856,6 +26005,13 @@ function AgentChatPaneContent({
     applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId, action }) => {
       const chosenLaneId = explicitLaneId?.trim() || null;
       const cloudPrimary = adeCloudMode && !chosenLaneId && launch.laneMode === "primary";
+      if (adeCloudMode && (chosenLaneId || cloudPrimary || launch.laneMode === "new-lane")) {
+        // A draft that just opened puts its saved cloud and lane back in this
+        // same pass (`useDraftCloudPick`), after `prepareDestination` read
+        // them: what the prompt was sent with has the last word.
+        handleDraftShelfMachineChange(ADE_CLOUD_MACHINE_ID);
+        setAdeCloudLaneId(chosenLaneId);
+      }
       const laneReady = chosenLaneId
         ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
         : cloudPrimary || launch.laneMode !== "primary" || homePrimaryLane != null;
@@ -26050,11 +26206,17 @@ function AgentChatPaneContent({
   // needs no freshness test of its own.
   //
   // The composer model still does — see `composerModelDescribesRenderedChat`.
+  // A lane still being set up has no session yet: its launch names the model.
+  const accentModelDesc = composerModelDescribesRenderedChat
+    ? selectedModelDesc
+    : !renderedSession && chatLaunch?.modelId
+      ? resolveScopedModelDescriptor(chatLaunch.modelId, modelCatalogScopeKey)
+      : null;
   const draftAccent = chatAccentForRenderedChat({
     sessionProvider: renderedSession?.provider ?? null,
     lockSessionProvider,
-    modelFamily: composerModelDescribesRenderedChat ? selectedModelDesc?.family ?? null : null,
-    modelColor: composerModelDescribesRenderedChat ? selectedModelDesc?.color ?? null : null,
+    modelFamily: accentModelDesc?.family ?? null,
+    modelColor: accentModelDesc?.color ?? null,
   });
   const proofArtifactCount = renderedComputerUseSnapshot?.artifacts?.length ?? 0;
   // Always handed to the drawer: the panel is runtime-agnostic (Codex and
@@ -26079,7 +26241,7 @@ function AgentChatPaneContent({
       onStopTerminalWatch={chatTerminalWatches.stop}
       terminalWatchesLoadFailure={chatTerminalWatches.loadFailure}
       onRetryTerminalWatches={chatTerminalWatches.retry}
-      runtimeAlive={selectedSession?.runtimeAlive}
+      runtimeAlive={chatComputerGone ? false : selectedSession?.runtimeAlive}
       childChatStatuses={knownChatStatusesById}
       waitingSubagentKeys={waitingSubagentKeys}
       events={selectedEvents}
@@ -26894,10 +27056,12 @@ function AgentChatPaneContent({
   const showsSurfaceHeader = !(compactShell || hideSurfaceHeader);
   // A chat whose computer was deleted has its own banner and no computer to wake: no cloud button.
   const headerCloudLaneId = showsSurfaceHeader && !chatComputerDeleted ? selectedSession?.laneId ?? laneId ?? null : null;
+  const headerCloudRunnerChatId = showsSurfaceHeader && !chatComputerDeleted ? selectedSessionId : null;
   const headerToolUse = sessionToolUseOf(selectedSession, "chatSummary");
   const chatActionsToggle = cachedForRender(headerSlotCacheRef.current, "actions", [
     selectedSessionId,
     headerCloudLaneId,
+    headerCloudRunnerChatId,
     workSidebar.setTool,
     selectedSession?.sideChatParentSessionId,
     selectedSession?.sideChatSessionId,
@@ -26949,7 +27113,7 @@ function AgentChatPaneContent({
         rowStatus={sideChatRowStatus}
         onClick={openSideChatFromActions}
       />
-      <CloudLaneHeaderButton laneId={headerCloudLaneId} turnRunning={turnActive} />
+      <CloudLaneHeaderButton laneId={headerCloudLaneId} runnerChatId={headerCloudRunnerChatId} turnRunning={turnActive} />
       {hasAttachedTerminal ? (
         <button
           type="button"
@@ -26988,7 +27152,7 @@ function AgentChatPaneContent({
         parentLaneId={selectedSession?.laneId ?? null}
         snapshots={selectedSubagentSnapshots}
         childChatStatuses={knownChatStatusesById}
-        runtimeAlive={selectedSession?.runtimeAlive}
+        runtimeAlive={chatComputerGone ? false : selectedSession?.runtimeAlive}
         taskProgress={selectedTaskProgress}
       />
     </button>
@@ -28300,12 +28464,6 @@ function AgentChatPaneContent({
       style={{ ...chatAppearanceRootStyle, paddingRight: "var(--chat-pane-reserve-right, 0px)" }}
       className={cn(compactShell ? "min-w-0 w-full" : undefined, "space-y-2")}
     >
-      {forceDraft && isWebClientMode() ? (
-        <WebCloudSetupCards
-          originUrl={originUrlForBinding(projectBinding)}
-          className={layoutVariant === "grid-tile" ? "mx-auto w-full max-w-[var(--chat-column,52rem)]" : "mx-3 max-w-[var(--chat-column,52rem)]"}
-        />
-      ) : null}
       {visibleDraftLaunchJobs.map((job) => {
         const isFailed = job.status === "failed";
         const isReady = job.status === "ready";
@@ -28531,7 +28689,7 @@ function AgentChatPaneContent({
   );
   return (
     <AgentChatApiProvider scope={chatScope}>
-    <ChatRuntimeScopeProvider pin={chatRuntimePin} binding={chatEffectiveBinding} laneId={chatScopeLaneId} sessionId={renderedSessionId} machineRests={chatComputerResting}>
+    <ChatRuntimeScopeProvider pin={chatRuntimePin} binding={chatEffectiveBinding} laneId={chatScopeLaneId} sessionId={renderedSessionId} machineRests={chatComputerResting} computerGone={chatComputerGone} runtimeAlive={selectedSession?.runtimeAlive}>
     <ChatMachineWakeProvider>
     <ChatWorkspacePathProvider value={chatWorkspacePaths}>
     <>
@@ -28827,7 +28985,7 @@ function AgentChatPaneContent({
                       <ChatTerminalRevealContext.Provider value={subagentView ? false : chatTerminalVisible ? revealCodeBlockTerminal : null}>
                       <SponsoredOutletsContext.Provider value={sponsoredSlotHidden ? null : sponsoredOutlets}>
                       <CloudQueuedBubbleContext.Provider value={subagentView ? null : cloudQueue.cancel}>
-                      <CloudQueuedBubbleNoteContext.Provider value={scopeComputerResting && !subagentView ? "On its way" : null}>
+                      <CloudQueuedBubbleNoteContext.Provider value={cloudQueuedBubbleNote}>
                       <LiveChatMessageList
                         liveTranscript={subagentView ? null : liveTranscript}
                         key={renderedSessionId ?? "chat-draft"}

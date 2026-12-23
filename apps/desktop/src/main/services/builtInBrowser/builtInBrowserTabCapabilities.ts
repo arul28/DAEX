@@ -139,6 +139,7 @@ import type {
   BuiltInBrowserElementTargetInput,
 } from "./builtInBrowserService";
 import { evaluateInTab } from "./builtInBrowserCdp";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { DEMO_RAW_FILE_EXTENSION, type DemoArtifactMetadata, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
 import { demoProofSentence, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
 import type {
@@ -941,6 +942,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         // A phone's phone-size layout is not the person's ask either: it comes
         // off (and stays off while DevTools is open) instead of refusing.
         await remoteViewport.release(tab);
+        // Someone driving the tab from another device keeps plain clicks, which
+        // need no debugger (`builtInBrowserLiveView.ts`).
+        if (tab.debuggerHolds.has("live-input")) releaseDebuggerHold(tab, "live-input");
         if (tab.debuggerHolds.size > 0) {
           const owner = tab.debuggerHolds.has("network") ? "network" : "emulation";
           const fix = owner === "network"
@@ -1216,7 +1220,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         entries,
         pageUrl: tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getURL()),
         pageTitle: tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getTitle()),
-        creatorVersion: app.getVersion?.() ?? "0.0.0",
+        creatorVersion: effectiveAppVersion(app.getVersion?.() ?? "0.0.0"),
         exportedAt,
       });
       const dir = observationDirectory(tab);

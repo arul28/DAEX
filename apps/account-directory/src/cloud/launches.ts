@@ -24,6 +24,7 @@ import {
   CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   CLOUD_LAUNCH_JOIN_TTL_MS,
+  CLOUD_MAC_QUEUE_JOIN_GRACE_MS,
   CLOUD_LAUNCH_MAX_ARGS_BYTES,
   CLOUD_LAUNCH_MAX_FILE_BYTES,
   CLOUD_LAUNCH_MAX_FILES,
@@ -58,10 +59,14 @@ import {
   type CloudLaunchState,
   type CloudMachineLaunchFacts,
   type CloudBotLaunchFacts,
+  type CloudRunnerLaunchFacts,
+  type CloudComputerOs,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_HOME_ENV,
   CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING,
   CLOUD_BOT_LAUNCH_UNAVAILABLE_CODE,
+  CLOUD_RUNNER_ENV,
+  CLOUD_RUNNER_HAS_COMPUTER_CODE,
   type CloudServerLaunchRequest,
   type CloudTierId,
   type CloudUpdateChannel,
@@ -117,6 +122,8 @@ import type { ServerGitCheck } from "./accountVault";
 // A cycle (chatMessages imports this file); only called at request time.
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { liveBotComputer } from "./botComputers";
+import { liveRunnerComputerForChat, runnerRowTier, runnerTierRank } from "./runnerComputers";
+import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
 import { isBotId } from "../../../desktop/src/shared/types/bots";
@@ -204,6 +211,8 @@ export type LaunchRow = {
   computer_used_at?: number | null;
   /** Migration 0096: the bot a `bot` launch is for (one live launch per bot). */
   bot_id?: string | null;
+  /** Migration 0135: the local chat a `runner` launch is for. */
+  runner_chat_id?: string | null;
   /** Migration 0106: `CloudLaunchSnapshotInfo` as JSON (used/eligible/buildQueued). */
   snapshot_info_json?: string | null;
   created_at: number;
@@ -551,15 +560,15 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   return {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
-    kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" ? row.kind : null,
+    kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? row.kind : null,
     sizeId: (row.size_id as CloudTierId | null) ?? null,
     autoSize: autoSizeOf(row),
     projectOrigin: row.project_origin,
     laneId: row.lane_id,
     laneName: row.lane_name,
     instanceId: retrying ? null : row.instance_id,
-    // A computer with nothing on it (or a bot's) has no lane's facts: an app that reads `request` sees none.
-    request: row.kind === "machine" || row.kind === "bot" ? null : parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" }),
+    // A computer with nothing on it (or a bot's / runner's) has no lane's facts: an app that reads `request` sees none.
+    request: row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? null : parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" }),
     approval: !neverJoined && row.state === "needs_approval" && row.approval_url && row.join_user_code
       ? { url: row.approval_url, userCode: row.join_user_code }
       : null,
@@ -572,6 +581,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
     ...(row.kind === "bot" ? { bot: botLaunchFactsOf(row) } : {}),
+    ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
     computerInUse,
     keptComputerId: row.state === "cancelled" && row.error === CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? row.instance_id : null,
     ...(row.kind !== "machine" && row.kind !== "bot" && row.request_json?.includes('"os":"mac"') ? { os: "mac" as const } : {}),
@@ -1008,13 +1018,15 @@ const computerNameOf = (laneName: string): string => laneName.replace(/\s+/g, " 
 /* ---- Start ---- */
 
 /** How much longer a Mac launch's join window stays open: the longest a start waits for a free Mac. */
-const MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
+/** Extra join window when a Mac waits in the queue before its brain can join (`CLOUD_MAC_QUEUE_JOIN_GRACE_MS`). */
+const MAC_QUEUE_JOIN_GRACE_MS = CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
 
 async function handleStart(request: Request, env: CloudEnv, userId: string, deps: LaunchRouteDeps): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (body.kind === "machine") return await handleMachineStart(env, userId, body, deps);
   if (body.kind === "bot") return await handleBotStart(env, userId, body, deps);
+  if (body.kind === "runner") return await handleRunnerStart(request, env, userId, body, deps);
   // One of the account's projects, named by id (the web, the phone): its current clone origin.
   const project = body.project && typeof body.project === "object" ? body.project as Record<string, unknown> : null;
   if (project?.accountProjectId != null) {
@@ -1046,6 +1058,8 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
   let restarted = false;
   if (body.retry === true) {
+    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
+    if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
@@ -1898,6 +1912,341 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
 
 /** A bot's computer is still being made by a start whose launch record isn't readable yet. */
 const BOT_COMPUTER_BUSY_MESSAGE = `This ${BRAND.BOT_NOUN}'s computer is being made. Try again in a minute.`;
+
+/* ---- A borrowed DAEX Cloud runner for a local chat (`kind: "runner"`) ---- */
+
+function runnerLaunchFactsOf(row: LaunchRow): CloudRunnerLaunchFacts | null {
+  const raw = parseJsonColumn<Record<string, unknown> | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  const chatSessionId = row.runner_chat_id ?? (typeof raw?.chatSessionId === "string" ? raw.chatSessionId : null);
+  if (!chatSessionId) return null;
+  const os: CloudComputerOs = raw?.os === "mac" ? "mac" : "linux";
+  const sizeId = os === "mac" ? null : ((row.size_id as CloudTierId | null) ?? (typeof raw?.sizeId === "string" ? raw.sizeId as CloudTierId : null));
+  const projectOrigin = typeof raw?.projectOrigin === "string" ? raw.projectOrigin : row.project_origin ?? null;
+  const name = typeof raw?.name === "string" && raw.name.trim() ? raw.name.trim() : BRAND.CLOUD_NAME;
+  return { chatSessionId, os, sizeId, projectOrigin, name };
+}
+
+const RUNNER_COMPUTER_BUSY_MESSAGE = `This chat's ${BRAND.CLOUD_NAME} runner is already being started. Try again in a moment.`;
+
+/**
+ * Reuses a live borrowed runner (or an in-flight runner launch) for the same
+ * chat + OS so repeated or concurrent tool calls share one runner per OS.
+ * When `explicitSize` is set on Linux and the existing runner is smaller than
+ * requested, refuses with a clear error instead of silently creating a second VM.
+ */
+async function liveRunnerLaunchAnswer(
+  env: CloudEnv,
+  userId: string,
+  chatSessionId: string,
+  match: { os: CloudComputerOs; sizeId: CloudTierId | null; explicitSize?: boolean },
+  now: number,
+): Promise<Response | null> {
+  const computer = await liveRunnerComputerForChat(env, userId, chatSessionId, { os: match.os });
+  if (computer) {
+    const existingTier = runnerRowTier(computer);
+    if (match.os === "linux" && match.explicitSize && match.sizeId && existingTier && runnerTierRank(existingTier) < runnerTierRank(match.sizeId)) {
+      return fail(
+        "runner_too_small",
+        `This chat already has a ${existingTier} ${BRAND.CLOUD_NAME} runner, which is smaller than ${match.sizeId}. Resize it or delete it before starting a larger one.`,
+        409,
+      );
+    }
+    const made = await env.DB.prepare("select * from cloud_launches where user_id = ? and instance_id = ? and kind = 'runner' order by created_at desc limit 1")
+      .bind(userId, computer.instance_id).first<LaunchRow>();
+    if (made && made.expires_at > now && made.state !== "failed" && made.state !== "cancelled") return json(recordOf(made, now), 200);
+    const os: CloudComputerOs = isMacRow(computer) ? "mac" : "linux";
+    const facts: CloudRunnerLaunchFacts = {
+      chatSessionId,
+      os,
+      sizeId: os === "mac" ? null : existingTier,
+      projectOrigin: computer.runner_project_origin ?? null,
+      name: computer.name ?? BRAND.CLOUD_NAME,
+    };
+    return json(recordOf({
+      launch_id: computer.request_id ?? computer.instance_id, user_id: userId, state: "done", kind: "runner",
+      size_id: facts.sizeId, auto_size: null, project_origin: facts.projectOrigin, lane_id: null, lane_name: null,
+      request_json: JSON.stringify({ kind: "runner", ...facts }), instance_id: computer.instance_id,
+      join_salt: null, join_hash: null, join_expires_at: null, join_used_at: null, join_rejoins: 0, join_user_code: null,
+      approval_url: null, stages_json: null, error: null, session_id: null, sign_in_json: null, runner_chat_id: chatSessionId,
+      created_at: computer.created_at, updated_at: now, expires_at: now + CLOUD_LAUNCH_RECORD_TTL_MS,
+    }, now), 200);
+  }
+  const liveRows = (await env.DB.prepare(`
+    select l.* from cloud_launches l
+    left join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
+    where l.user_id = ? and l.runner_chat_id = ? and l.kind = 'runner' and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
+      and (
+        l.instance_id is null
+        or (c.instance_id is not null and c.deleted_at is null and c.mac_delete_after_save_at is null and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted'))
+      )
+    order by l.created_at desc limit 5
+  `).bind(userId, chatSessionId, now).all<LaunchRow>()).results ?? [];
+  for (const row of liveRows) {
+    const facts = runnerLaunchFactsOf(row);
+    if (!facts || facts.os !== match.os) continue;
+    if (match.os === "linux" && match.sizeId) {
+      const liveTier = facts.sizeId ?? cloudSizeForTier(row.size_id)?.tier ?? "small";
+      if (runnerTierRank(liveTier) < runnerTierRank(match.sizeId)) {
+        return fail(
+          "runner_too_small",
+          `This chat already has a ${liveTier} ${BRAND.CLOUD_NAME} runner starting, which is smaller than ${match.sizeId}. Wait for it to finish, then resize or delete it before starting a larger one.`,
+          409,
+        );
+      }
+    }
+    return json(recordOf(row, now), 200);
+  }
+  return null;
+}
+
+/**
+ * `POST /cloud/launches` with `kind: "runner"`: boots a private DAEX Cloud
+ * runner computer (Linux in any tier or Mac) owned by an existing local chat.
+ * Counts toward the account's plan computer limit per tier (no 1-per-account cap),
+ * resolves warm per-repo snapshots when `projectOrigin` is provided on Linux,
+ * and supports Pricing v3 ad proofs from the owning local chat.
+ */
+async function handleRunnerStart(
+  request: Request,
+  env: CloudEnv,
+  userId: string,
+  body: Record<string, unknown>,
+  deps: LaunchRouteDeps,
+): Promise<Response> {
+  const { now } = deps;
+  const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
+  if (!UUID.test(launchId)) return badRequest("A launch needs a launch id (a UUID).");
+  const chatSessionId = typeof body.chatSessionId === "string" ? body.chatSessionId.trim() : "";
+  if (!chatSessionId || !ROW_ID.test(chatSessionId)) return badRequest("A runner launch needs a valid chatSessionId.");
+  const os: CloudComputerOs = body.os === "mac" ? "mac" : body.os == null || body.os === "linux" ? "linux" : ("" as CloudComputerOs);
+  if (!os) return badRequest("Pick linux or mac for a runner.");
+  const isMac = os === "mac";
+  if (isMac && !await macReaches(env, userId)) return badRequest("DAEX Cloud Mac is not available on this account yet.");
+  const explicitSize = !isMac && body.sizeId != null && body.sizeId !== "";
+  const requestedSizeId = isMac ? null : (!explicitSize ? "small" : (typeof body.sizeId === "string" ? body.sizeId.trim().toLowerCase() : ""));
+  const size: CloudSize | null = isMac ? MAC_SIZE : cloudSizeForTier(requestedSizeId);
+  if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
+  const rawProjectOrigin = botProjectOriginOf(body.projectOrigin);
+  if (rawProjectOrigin === undefined) return badRequest("That project isn't a repository DAEX can read.");
+  const projectOrigin = rawProjectOrigin
+    ? (await cloneOriginOf(env.DB, userId, rawProjectOrigin)) ?? rawProjectOrigin
+    : null;
+  if (body.name != null && !shortString(body.name, 60)) return badRequest("That name isn't valid.");
+  const name = shortString(body.name, 60) ?? (isMac ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME);
+  const channelRequested = readUpdateChannel(body.channel);
+  const sizeTier: CloudTierId | null = isMac ? null : (size.tier as CloudTierId);
+  const rawMadeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
+  const madeByAgent = rawMadeBy?.kind === "agent"
+    && (rawMadeBy.agent === "chat" || rawMadeBy.agent === "mcp" || rawMadeBy.agent === "automation")
+    ? rawMadeBy.agent
+    : null;
+  const madeByChat = rawMadeBy?.kind === "agent"
+    && typeof rawMadeBy.chatSessionId === "string"
+    && ROW_ID.test(rawMadeBy.chatSessionId.trim())
+    ? rawMadeBy.chatSessionId.trim()
+    : null;
+
+  const existing = await readLaunch(env, launchId);
+  if (existing && (existing.user_id !== userId || existing.kind !== "runner" || runnerLaunchFactsOf(existing)?.chatSessionId !== chatSessionId)) {
+    return badRequest("That launch id can't be used.");
+  }
+  if (existing && !(existing.state === "making" && !existing.instance_id)) return json(recordOf(existing, now), 200);
+  if (!existing) {
+    const reused = await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, sizeId: sizeTier, explicitSize }, now);
+    if (reused) return reused;
+    const refusal = await deps.refuseNewLaunch?.();
+    if (refusal) return refusal;
+  }
+  if (!deps.provider) return fail("unavailable", "DAEX Cloud can't make a computer right now. Try again soon.", 503);
+  if (!env.CLOUD_LAUNCH_JOIN_KEY?.trim()) {
+    reportCloudFailure("cloud.launch_join_key_missing");
+    return fail("unavailable", "DAEX Cloud can't make a computer right now. Try again soon.", 503);
+  }
+  let salt = existing?.join_salt ?? newJoinSalt();
+  if (!existing) {
+    const facts: CloudRunnerLaunchFacts & { kind: "runner" } = {
+      kind: "runner",
+      chatSessionId,
+      os,
+      sizeId: sizeTier,
+      projectOrigin,
+      name,
+    };
+    const firstHash = await sha256Hex((await joinCodeOf(env, launchId, salt))!);
+    // One write: claimed only while no other live runner launch for this chat and OS is in flight.
+    const claimed = await env.DB.prepare(`
+      insert into cloud_launches (launch_id, user_id, state, kind, size_id, project_origin, request_json, join_salt, join_hash, runner_chat_id, created_at, updated_at, expires_at)
+      select ?, ?, 'making', 'runner', ?, ?, ?, ?, ?, ?, ?, ?, ?
+      where not exists (
+        select 1 from cloud_launches l
+        left join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
+        where l.user_id = ? and l.runner_chat_id = ? and l.kind = 'runner'
+          and ((? = 'mac' and l.size_id is null) or (? = 'linux' and l.size_id is not null))
+          and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
+          and (
+            l.instance_id is null
+            or (c.instance_id is not null and c.deleted_at is null and c.mac_delete_after_save_at is null and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted'))
+          )
+      )
+      on conflict (launch_id) do nothing
+    `).bind(
+      launchId, userId, sizeTier, projectOrigin, JSON.stringify(facts), salt, firstHash, chatSessionId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
+      userId, chatSessionId, os, os, now,
+    ).run();
+    if ((claimed.meta?.changes ?? 0) !== 1) {
+      const row = await readLaunch(env, launchId);
+      if (!row) {
+        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, sizeId: sizeTier, explicitSize }, now)
+          ?? fail("computer_busy", RUNNER_COMPUTER_BUSY_MESSAGE, 409);
+      }
+      if (row.user_id !== userId || row.kind !== "runner" || runnerLaunchFactsOf(row)?.chatSessionId !== chatSessionId) {
+        return badRequest("That launch id can't be used.");
+      }
+      if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);
+      // Atomically renew `making` before provisioning so a concurrent `failUnjoinedLaunches`
+      // sweep cannot flip the launch to `failed` right before we create a computer.
+      const renewed = await env.DB.prepare(
+        "update cloud_launches set updated_at = ? where launch_id = ? and state = 'making' and instance_id is null",
+      ).bind(now, launchId).run();
+      if ((renewed.meta?.changes ?? 0) !== 1) {
+        const latest = (await readLaunch(env, launchId)) ?? row;
+        return json(recordOf(latest, now), 200);
+      }
+      salt = row.join_salt ?? salt;
+    }
+  }
+  const joinCode = (await joinCodeOf(env, launchId, salt))!;
+  const joinHash = await sha256Hex(joinCode);
+  const joinExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS + (isMac ? MAC_QUEUE_JOIN_GRACE_MS : 0);
+
+  const targets = await readUpdateTargets(env);
+  const requestedChannel = isMac ? channelRequested ?? "stable" : launchChannel(targets, channelRequested);
+  const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
+  const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
+  const snapshotsEligible = !isMac
+    && projectOrigin != null
+    && (size.type === "default" || size.type === "vm")
+    && await repoSnapshotsEnabled(env);
+  const resolvedSnapshot = snapshotsEligible && projectOrigin
+    ? await resolveLaunchSnapshot(env, {
+      userId,
+      repoOrigin: projectOrigin,
+      setupKey: "default",
+      instanceType: size.type as "default" | "vm",
+      channel: effectiveChannel,
+      activeTemplateVersion,
+      maxDiskGb: size.diskMaxGb,
+      enabled: true,
+    })
+    : null;
+
+  const rawAdProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
+  const proofChatId = typeof rawAdProof?.chatId === "string" && ROW_ID.test(rawAdProof.chatId.trim()) ? rawAdProof.chatId.trim() : null;
+  const proofMessageId = typeof rawAdProof?.messageId === "string" && ROW_ID.test(rawAdProof.messageId.trim()) ? rawAdProof.messageId.trim() : null;
+  const adProof = proofChatId && proofMessageId ? { request, chatId: proofChatId, messageId: proofMessageId } : undefined;
+
+  const serverEnv: Record<string, string> = {
+    [CLOUD_LAUNCH_ENV.launchId]: launchId,
+    [CLOUD_LAUNCH_ENV.join]: joinCode,
+    [CLOUD_RUNNER_ENV.chatId]: chatSessionId,
+    ...(resolvedSnapshot
+      ? {
+        [CLOUD_SNAPSHOT_ENV.used]: "1",
+        ...(resolvedSnapshot.commitSha ? { [CLOUD_SNAPSHOT_ENV.commitSha]: resolvedSnapshot.commitSha } : {}),
+        ...(resolvedSnapshot.lockfileFingerprint ? { [CLOUD_SNAPSHOT_ENV.lockfileFingerprint]: resolvedSnapshot.lockfileFingerprint } : {}),
+      }
+      : {}),
+  };
+
+  const outcome = await deps.createComputer(userId, deps.provider, {
+    ...(adProof ? { adProof } : {}),
+    ...(isMac ? { mac: true } : {}),
+    runner: { chatId: chatSessionId, projectOrigin },
+    ...(resolvedSnapshot
+      ? {
+        repoSnapshot: {
+          id: resolvedSnapshot.id,
+          snapshotName: resolvedSnapshot.snapshotName,
+          baseTemplateVersion: resolvedSnapshot.baseTemplateVersion,
+          diskGb: resolvedSnapshot.diskGb,
+          sizeBytes: resolvedSnapshot.sizeBytes,
+          region: resolvedSnapshot.region,
+        },
+      }
+      : {}),
+    snapshotEligible: snapshotsEligible,
+    body: {
+      name: computerNameOf(name),
+      type: size.type,
+      resources: { cpu: size.cpu, memory: size.memoryGb },
+      metadata: {
+        [CLOUD_LAUNCH_METADATA.launchId]: launchId,
+        created_by: "ade",
+        ...(madeByAgent ? { ade_made_by_agent: madeByAgent } : {}),
+        ...(madeByChat ? { ade_made_by_chat: madeByChat } : {}),
+        ade_request_id: launchId,
+      },
+      ...(isMac ? {} : { publicPorts: [{ port: WAKE_PORT, label: "ADE wake" }] }),
+      channel: requestedChannel,
+    },
+    serverEnv,
+    onMade: (instance) => [
+      env.DB.prepare(`
+        update cloud_launches
+           set instance_id = ?,
+               join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+               join_expires_at = case
+                 when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                 when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                 else ?
+               end,
+               join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+               join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+               join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
+               state = case when state = 'making' then 'joining' else state end,
+               updated_at = ?
+         where launch_id = ?
+      `).bind(
+        instance.id,
+        instance.id,
+        joinHash,
+        instance.id,
+        joinExpiresAt,
+        instance.id,
+        joinExpiresAt,
+        joinExpiresAt,
+        instance.id,
+        instance.id,
+        instance.id,
+        now,
+        launchId,
+      ),
+    ],
+  });
+  if (outcome.kind === "replayed") {
+    await env.DB.prepare(`
+      update cloud_launches set instance_id = coalesce(instance_id, ?), join_expires_at = coalesce(join_expires_at, ?),
+        state = case when state = 'making' then 'joining' else state end, updated_at = ?
+      where launch_id = ?
+    `).bind(outcome.instance.id, joinExpiresAt, now, launchId).run();
+  } else if (outcome.kind !== "made") {
+    if (outcome.kind === "refused") {
+      await env.DB.prepare("delete from cloud_launches where launch_id = ? and state = 'making' and instance_id is null").bind(launchId).run();
+      const code = await outcome.response.clone().json().then((answer) => (answer as { error?: { code?: unknown } }).error?.code).catch(() => null);
+      if (code === CLOUD_RUNNER_HAS_COMPUTER_CODE) {
+        return await liveRunnerLaunchAnswer(env, userId, chatSessionId, { os, sizeId: sizeTier, explicitSize }, now)
+          ?? fail("computer_busy", RUNNER_COMPUTER_BUSY_MESSAGE, 409);
+      }
+    }
+    return createAnswerOf(outcome);
+  }
+  const after = (await readLaunch(env, launchId))!;
+  if ((after.state === "cancelled" || after.state === "failed") && after.instance_id) {
+    await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
+  }
+  logCloud("cloud.launch_started", { userId, launchId, instanceId: after.instance_id, launchKind: "runner", os, sizeId: sizeTier, replay: outcome.kind === "replayed" });
+  return json(recordOf(after, now), outcome.kind === "made" ? 201 : 200);
+}
 
 /* ---- A server copy's sign-in (`copies.ts`) ---- */
 
@@ -2763,11 +3112,24 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
           await env.DB.prepare(`
             update cloud_launches
                set instance_id = coalesce(instance_id, ?),
-                   join_expires_at = coalesce(join_expires_at, ?),
+                   join_expires_at = coalesce(
+                     join_expires_at,
+                     case
+                       when exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
+                       else ?
+                     end
+                   ),
                    state = case when state = 'making' then 'joining' else state end,
                    updated_at = ?
              where launch_id = ? and state = 'making' and instance_id is null
-          `).bind(adoptedInstanceId, deps.now + CLOUD_LAUNCH_JOIN_TTL_MS, deps.now, current.launch_id).run();
+          `).bind(
+            adoptedInstanceId,
+            adoptedInstanceId,
+            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS + MAC_QUEUE_JOIN_GRACE_MS,
+            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS,
+            deps.now,
+            current.launch_id,
+          ).run();
         }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }
@@ -2804,7 +3166,7 @@ async function handleActiveList(env: CloudEnv, userId: string, deps: Pick<Launch
     where user_id = ? and state not in ('draft', 'done', 'cancelled') and (state <> 'failed' or updated_at > ?)
       -- A computer with nothing on it is followed by its own caller (a move, the phone's new computer), never listed:
       -- an older app reads every row here as a chat or a lane.
-      and coalesce(kind, '') not in ('machine', 'bot')
+      and coalesce(kind, '') not in ('machine', 'bot', 'runner')
       -- A launch still "in progress" on a deleted computer is not (one left from before the delete closed it).
       -- A failure stays for its window with its error and Retry; a Retry in flight stays too.
       and (state in ('failed', 'retrying')
@@ -3283,7 +3645,7 @@ export async function failUnjoinedLaunches(
   // of "making" for a week.
   const unmade = (await env.DB.prepare(`
     select * from cloud_launches l
-    where l.state = 'making' and l.instance_id is null and l.kind in ('chat', 'lane') and l.updated_at <= ?
+    where l.state = 'making' and l.instance_id is null and l.kind in ('chat', 'lane', 'runner') and l.updated_at <= ?
       and not exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.request_id = l.launch_id and c.deleted_at is null)
     limit ?
   `).bind(now - MADE_NOTHING_AFTER_MS, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];
@@ -3312,7 +3674,7 @@ export async function failUnjoinedLaunches(
   // (`request_id` cleared; the link above matched it by `request_id`).
   const leftByCancel = (await env.DB.prepare(`
     select l.* from cloud_launches l join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
-    where l.state = 'cancelled' and l.kind in ('chat', 'lane') and l.join_used_at is null and coalesce(l.error, '') <> ?
+    where (l.state = 'cancelled' or (l.state = 'failed' and l.kind = 'runner')) and l.kind in ('chat', 'lane', 'runner') and l.join_used_at is null and coalesce(l.error, '') <> ?
       and c.deleted_at is null and c.machine_key is null and c.mac_delete_after_save_at is null and c.request_id = l.launch_id
     limit ?
   `).bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];

@@ -106,6 +106,7 @@ export async function deleteCloudLane(instanceId: string, options: CloudLaneDele
     ...(options.onlyChats ? { onlyChats: [...options.onlyChats] } : {}),
     ...(options.keepLane ? { keepLane: true } : {}),
     ...(typeof options.onlyIfRestedAt === "number" ? { onlyIfRestedAt: options.onlyIfRestedAt } : {}),
+    ...(typeof options.onlyBefore === "number" ? { onlyBefore: options.onlyBefore } : {}),
   });
   if (done.ok) forgetCloudLaneComputer(instanceId);
   return done;
@@ -145,6 +146,11 @@ export async function listCloudLaneJobs(): Promise<CloudLaneJobSnapshot[]> {
 
 export async function retryCloudLaneJob(jobId: string): Promise<void> {
   await call("retryJob", { jobId });
+}
+
+/** Promotes a waiting ("when idle") tier-change job to run right now, stopping any running turn. */
+export async function promoteCloudLaneJobNow(jobId: string): Promise<CloudLaneJobSnapshot | null> {
+  return await call("promoteJobNow", { jobId });
 }
 
 export async function cancelCloudLaneJob(jobId: string): Promise<void> {

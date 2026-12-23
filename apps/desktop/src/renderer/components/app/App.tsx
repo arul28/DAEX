@@ -248,6 +248,9 @@ const BrowserPage = React.lazy(() =>
 const MusicPage = React.lazy(() =>
   import("../music/MusicPage").then((m) => ({ default: m.MusicPage }))
 );
+const UpstreamPage = React.lazy(() =>
+  import("../upstream/UpstreamPage").then((m) => ({ default: m.UpstreamPage }))
+);
 const AccountPage = React.lazy(() =>
   import("../account/AccountPage").then((m) => ({ default: m.AccountPage }))
 );
@@ -275,6 +278,7 @@ import {
   createProjectAppStore,
   hasKnownProjectInfo,
   hydrateProjectAppStore,
+  projectSurfacePreferences,
   releaseProjectAppStore,
   retainProjectAppStoreState,
   selectActiveProjectRoot,
@@ -305,6 +309,9 @@ import {
 } from "../../lib/openExternal";
 import { isBrowserTabRoute } from "../browser/browserTab";
 import { isMusicTabRoute } from "../music/musicTab";
+import { isUpstreamRoute, upstreamChatOfRoute, upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
+import { openTargetBesideUpstreamChat } from "../upstream/upstreamChatLinks";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
 import {
   githubRepoSlugsEqual,
   parseGithubRemoteUrl,
@@ -1185,33 +1192,7 @@ function ProjectTabHost() {
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots ?? EMPTY_PROJECT_TAB_ROOTS);
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot ?? EMPTY_PROJECT_INFO_BY_ROOT);
-  const rootPrefs = useAppStore(useShallow((s) => ({
-    theme: s.theme,
-    themeId: s.themeId,
-    customThemes: s.customThemes,
-    themeFollowsSystem: s.themeFollowsSystem,
-    interfacePreferences: s.interfacePreferences,
-    systemColorScheme: s.systemColorScheme,
-    terminalPreferences: s.terminalPreferences,
-    codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
-    agentTurnCompletionSound: s.agentTurnCompletionSound,
-    agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
-    agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
-    chatFontSizePx: s.chatFontSizePx,
-    chatUserMinimapEnabled: s.chatUserMinimapEnabled,
-    chatTranscriptDensity: s.chatTranscriptDensity,
-    chatChromeTint: s.chatChromeTint,
-    chatUserBubbleFill: s.chatUserBubbleFill,
-    chatShellGeometry: s.chatShellGeometry,
-    smartTooltipsEnabled: s.smartTooltipsEnabled,
-    promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
-    launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
-    draftsButtonEnabled: s.draftsButtonEnabled,
-    voiceInputEnabled: s.voiceInputEnabled,
-    codexVoice: s.codexVoice,
-    appleDevice: s.appleDevice,
-    androidDevice: s.androidDevice,
-  })));
+  const rootPrefs = useAppStore(useShallow(projectSurfacePreferences));
   const storesRef = React.useRef(new Map<string, AppStoreApi>());
   const bindingsRef = React.useRef(new Map<string, OpenProjectBinding>());
   const filesCacheKeysRef = React.useRef(new Map<string, string>());
@@ -1223,7 +1204,9 @@ function ProjectTabHost() {
   const isMusicRoute = !webMode && isMusicTabRoute(location.pathname);
   // Lanes other accounts share with me: an account page, not a project's.
   const isSharedLanesRoute = location.pathname === "/shared";
-  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isSharedLanesRoute;
+  // DAEX Upstream: other people's open source projects, not the open one.
+  const isUpstream = isUpstreamRoute(location.pathname);
+  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstream || isSharedLanesRoute;
   const isAccountRoute = location.pathname === "/account" || location.pathname.startsWith("/account/");
   // Settings with no project open: the welcome screen's own Settings entry
   // sends you here, and the machine-scoped sections of the page are the only
@@ -1635,6 +1618,13 @@ function ProjectTabHost() {
           </React.Suspense>
         </PageErrorBoundary>
       ) : null}
+      {isUpstream ? (
+        <PageErrorBoundary>
+          <React.Suspense fallback={LazyFallback}>
+            <UpstreamPage />
+          </React.Suspense>
+        </PageErrorBoundary>
+      ) : null}
       {isSharedLanesRoute ? (
         <PageErrorBoundary>
           <React.Suspense fallback={LazyFallback}>
@@ -1704,6 +1694,8 @@ function AppNavigationBridge() {
   const [proof, setProof] = React.useState<{ id: string; pin: OpenProjectBinding } | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
+  const upstreamChatRef = React.useRef(upstreamChatOfRoute(location.pathname));
+  upstreamChatRef.current = upstreamChatOfRoute(location.pathname);
   const thisMachineKey = useThisMachineKey(true);
   const thisMachineKeyRef = React.useRef<string | null>(thisMachineKey);
   thisMachineKeyRef.current = thisMachineKey;
@@ -1920,16 +1912,24 @@ function AppNavigationBridge() {
     // "cannot find" modal. A project-switch retry does not wait for them: it
     // already retries on its own.
     const mayWaitForOtherMachines = !options.forceLocal && !options.suppressUnresolved;
-    const onOtherMachines = <T,>(find: (other: OtherMachines) => T | null) =>
+    const onOtherMachines = <T,>(
+      find: (other: OtherMachines) => T | null,
+      allowedMachineIds?: readonly string[] | null,
+    ) =>
       mayWaitForOtherMachines
-        ? findOnOtherMachines(readOtherMachinesNow, find, onOtherMachineWait)
+        ? findOnOtherMachines(readOtherMachinesNow, find, onOtherMachineWait, { allowedMachineIds })
         : Promise.resolve(find(readOtherMachinesNow()));
     const otherMachineIdForLane = (
       laneId: string | null | undefined,
       machineId: string | null | undefined,
       allowedMachineIds?: readonly string[] | null,
     ) =>
-      laneId ? onOtherMachines((other) => other.machineIdForLane(laneId, machineId, allowedMachineIds)) : Promise.resolve(null);
+      laneId
+        ? onOtherMachines(
+            (other) => other.machineIdForLane(laneId, machineId, allowedMachineIds),
+            allowedMachineIds ?? (machineId ? [machineId] : null),
+          )
+        : Promise.resolve(null);
     // A saved chat that did not open: one sentence that stays until it is
     // closed, and a Retry that runs this same open again.
     const showSavedCopyFailure = (sessionId: string) => {
@@ -2032,8 +2032,10 @@ function AppNavigationBridge() {
       isCancelled: () => boolean,
     ) => {
       for (let attempt = 0; attempt < 6 && !isCancelled(); attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 150 : 500));
-        if (isCancelled()) return null;
+        if (attempt > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, attempt === 1 ? 150 : 500));
+          if (isCancelled()) return null;
+        }
         const session = await window.ade?.sessions?.get?.(sessionId, pin).catch(() => null);
         // A late answer is not this request's anymore.
         if (isCancelled()) return null;
@@ -2042,7 +2044,14 @@ function AppNavigationBridge() {
       return null;
     };
 
+    if (upstreamChatRef.current && openTargetBesideUpstreamChat(upstreamChatRef.current, target)) return true;
     if (target.kind === "chat" || target.kind === "work") {
+      // A chat of a donated task opens in the Upstream tab, never in a project tab.
+      const upstreamRoute = upstreamChatRouteOf(cloudAccountNow()?.upstream, target);
+      if (upstreamRoute) {
+        navigate(upstreamRoute);
+        return true;
+      }
       if (target.sessionId && target.savedCopy && !options.forceLocal) {
         return await openFromSavedCopy(target.sessionId, target.laneId, {
           event: target.event,
@@ -2100,7 +2109,10 @@ function AppNavigationBridge() {
                 .then((session) => (session ? finish(true) : miss()));
             }
             if (mayWaitForOtherMachines) {
-              void onOtherMachines((other) => (other.hasSession(sessionId, allowedOwnerMachines) ? true : null))
+              void onOtherMachines(
+                (other) => (other.hasSession(sessionId, allowedOwnerMachines) ? true : null),
+                allowedOwnerMachines,
+              )
                 .then((hit) => (hit === true ? finish(true) : miss()));
             }
           });
@@ -2109,6 +2121,31 @@ function AppNavigationBridge() {
         // window no longer owns the request, so nothing opens and nothing says
         // the chat is missing.
         if (abandoned()) return true;
+        // When `hasSession` matched ONLY a `cloud-saved:` entry for an explicit
+        // owner machine (no live connection yet), navigate immediately for 0 ms
+        // paint AND trigger a non-blocking zero-wake background connect so an
+        // awake cloud box upgrades live right away instead of waiting on 15 s
+        // background retry timers.
+        if (
+          found
+          && mayWaitForOtherMachines
+          && ownerMachineKey
+          && !readOtherMachinesNow().hasLiveSession(sessionId, allowedOwnerMachines)
+        ) {
+          const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
+            ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
+            : null;
+          void (async () => {
+            const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo().catch(() => null);
+            const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
+            await connectOnlineUnconnectedMachinesForTarget({
+              sessionId,
+              laneId: target.laneId ?? null,
+              accountMachineKey: ownerMachineKey,
+              repoOrigin: activeOrigin,
+            });
+          })().catch(() => undefined);
+        }
         if (!found && mayWaitForOtherMachines) {
           const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
             ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
@@ -2136,7 +2173,10 @@ function AppNavigationBridge() {
             const allowedMachines = autoConnect.targetIds.length > 0
               ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
               : autoConnect.machineKeys;
-            const hit = await onOtherMachines((other) => (other.hasSession(sessionId, allowedMachines) ? true : null));
+            const hit = await onOtherMachines(
+              (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
+              allowedMachines,
+            );
             if (abandoned()) return true;
             if (hit === true) {
               found = true;

@@ -2,10 +2,12 @@ import { notifyProjectChanges } from "./changes";
 import { artifactsGitHost } from "../artifacts/binding";
 import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
 import { handleHosted } from "../artifacts/hostedRepos";
+import { waitForRegistration } from "../artifacts/tokens";
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
+import { upstreamReposOfComputer } from "../cloud/upstream";
 import { parseMachineKey, parseRepoKey } from "../laneShares/shareRows";
 import { logAccountProject } from "../logging";
 import { readBoundedBody } from "../sinkUtils";
@@ -167,7 +169,11 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
       : fail("unauthorized", "Sign in to DAEX to see your projects.", 401);
   }
   // A computer removed from the account (its key in `X-ADE-Machine-Key`) is signed out here too.
-  const signedOut = await refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" || route.kind === "metadata" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
+  const signOutCheck = () => refuseSignedOutMachine(request, caller.userId, env, route.kind === "hosted" || route.kind === "metadata" ? { tokenIssuedAtMs: caller.tokenIssuedAtMs } : undefined);
+  let signedOut = await signOutCheck();
+  if (!signedOut && route.kind === "hosted" && route.action === "git-token" && await waitForRegistration(env, caller.userId, request)) {
+    signedOut = await signOutCheck();
+  }
   if (signedOut) return signedOut;
   const userId = caller.userId;
   const now = Date.now();
@@ -435,6 +441,13 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
     const add = record.add === undefined || record.add === "none" ? "none" : record.add === "auto" ? "auto" : null;
     if (!add) return badRequest(`Copy ${index + 1}: the add mode isn't one DAEX reads.`);
     copies.push({ ...identity, checkoutId, rootPath, isMain: record.isMain === true, add });
+  }
+  // Somebody else's project, on a computer made to work on one of its issues: it stays off the person's list.
+  const upstream = copies.some((copy) => copy.add === "auto") ? await upstreamReposOfComputer(env, userId, machineKey) : null;
+  if (upstream?.size) {
+    for (const copy of copies) {
+      if (copy.add === "auto" && upstream.has(`${copy.owner}/${copy.name}`.toLowerCase())) copy.add = "none";
+    }
   }
   const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now, new URL(request.url).searchParams.get("hosted") === "1");
   const response: AccountProjectCopiesResponse = { copies: results, cursor: await readAccountProjectsCursor(env.DB, userId) };

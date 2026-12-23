@@ -31,7 +31,8 @@ function makeTempRoot(): string {
 
 function makeWorktreeTempRoot(): string {
   const root = fs.mkdtempSync(path.join(process.cwd(), ".test-brain-wiring-"));
-  tempRoots.push(root);
+  // Removed once, after every test: a runtime's late write can bring a removed
+  // folder back, and the removal guard refuses a folder mkdtemp did not make.
   worktreeTempRoots.push(root);
   return root;
 }
@@ -143,9 +144,6 @@ describe("createAdeRuntime dispose", () => {
       await runtime.dispose();
       await shutDownMachine();
       setTimeoutSpy.mockRestore();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      await removeTestTree(projectRoot);
-      expect(fs.existsSync(projectRoot)).toBe(false);
     }
   }, 60_000);
 });

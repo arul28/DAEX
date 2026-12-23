@@ -1,22 +1,29 @@
 import geistVariableUrl from "../../../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2?url";
 import jetbrainsMonoUrl from "../../../../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2?url";
 
-import { isWoff2, SCENE_FONT_FACES, sceneFontFaceRule } from "../../../shared/sceneFontFaces";
+import {
+  isWoff2,
+  SCENE_FONT_FACES,
+  sceneFontFaceRule,
+  sceneProtocolFontFaceCss,
+} from "../../../shared/sceneFontFaces";
 
 /**
  * ADE's own fonts, for scene frames.
  *
- * A scene is another origin and its policy allows fonts from `data:` only, so
- * the frame cannot use the faces ADE's renderer loads; scenes fell back to a
- * system font and never looked like the reply around them. The two variable
- * faces ADE ships (Geist for text, JetBrains Mono for code) are fetched once
- * from the renderer's own bundle and inlined as data URLs. About 150 KB per
- * prepared document, read once per app session; every scene after the first
- * reuses the same string.
+ * On desktop Electron, frames load the two bundled variable faces (Geist for
+ * text, JetBrains Mono for code) directly from the static `ade-scene://font/*`
+ * protocol (`sceneProtocolFontFaceCss()`): synchronous on render #1, ~360 B
+ * instead of ~150-210 KB of base64 in every scene HTML payload, and cached
+ * immutably by Chromium across every scene frame.
  *
- * A host where the fetch fails (a test, an odd bundle) gets the empty string,
- * and the scene uses the theme's system fallbacks — the same as before.
+ * On the hosted web client and standalone browser previews (where no
+ * `ade-scene:` protocol exists), `loadSceneFontFaceCss()` fetches the faces
+ * once from the renderer bundle and inlines them as `data:` URLs. A host where
+ * the fetch fails gets the empty string and falls back to system fonts.
  */
+
+export { sceneProtocolFontFaceCss };
 
 const FONT_LOAD_TIMEOUT_MS = 1_500;
 

@@ -79,6 +79,10 @@ export type ChatRuntimeScope = ChatMachineScope & {
    * writing never wakes the computer. False outside a chat pane.
    */
   machineRests: boolean;
+  /** True when the chat's cloud computer has been deleted/replaced (`chatComputerGone`). */
+  computerGone: boolean;
+  /** `false` when the host reports no live provider runtime for this chat; `undefined` when unknown. */
+  runtimeAlive: boolean | undefined;
 };
 
 const FALLBACK_SCOPE: ChatRuntimeScope = {
@@ -88,6 +92,8 @@ const FALLBACK_SCOPE: ChatRuntimeScope = {
   laneId: null,
   sessionId: null,
   machineRests: false,
+  computerGone: false,
+  runtimeAlive: undefined,
   lane: null,
   laneWorktreePath: null,
   rootPath: null,
@@ -328,6 +334,10 @@ export type ChatRuntimeScopeProviderProps = {
   sessionId: string | null;
   /** The chat's ADE Cloud computer rests, as the pane reads it (`machineIsCloudResting`). */
   machineRests?: boolean;
+  /** The chat's ADE Cloud computer is gone/deleted (`chatComputerGone`). */
+  computerGone?: boolean;
+  /** Host runtime liveness for this chat (`selectedSession?.runtimeAlive`). */
+  runtimeAlive?: boolean;
   children: React.ReactNode;
 };
 
@@ -337,10 +347,15 @@ export function ChatRuntimeScopeProvider({
   laneId,
   sessionId,
   machineRests = false,
+  computerGone = false,
+  runtimeAlive,
   children,
 }: ChatRuntimeScopeProviderProps) {
   const machineScope = useChatRuntimeScopeForPin(pin, laneId, binding);
-  const scope = useMemo(() => ({ ...machineScope, sessionId, machineRests }), [machineRests, machineScope, sessionId]);
+  const scope = useMemo(
+    () => ({ ...machineScope, sessionId, machineRests, computerGone, runtimeAlive }),
+    [computerGone, machineRests, machineScope, runtimeAlive, sessionId],
+  );
   return (
     <ChatRuntimeScopeContext.Provider value={scope}>
       {children}

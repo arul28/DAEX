@@ -587,6 +587,16 @@ describe("describeUnsavedWorktreeWork", () => {
     // So is a scaffold file a person edited.
     fs.appendFileSync(path.join(repo, ".ade", ".gitignore"), "!notes/\n", "utf8");
     expect(await describeUnsavedWorktreeWork(repo)).toBe(UNCOMMITTED_CHANGES_REASON);
+    fs.writeFileSync(path.join(repo, ".ade", ".gitignore"), adeScaffoldFileContents().get(".gitignore")!, "utf8");
+
+    // An ignore rule taken out is DAEX's own change only where an older build opened the folder as a project.
+    fs.writeFileSync(path.join(repo, ".gitignore"), "dist/\n.ade/\n", "utf8");
+    git(repo, ["add", ".gitignore"]);
+    git(repo, ["commit", "-q", "-m", "ignore rules"]);
+    fs.writeFileSync(path.join(repo, ".gitignore"), "dist/\n", "utf8");
+    expect(await describeUnsavedWorktreeWork(repo)).toBe(UNCOMMITTED_CHANGES_REASON);
+    fs.writeFileSync(path.join(repo, ".ade", "ade.db"), "", "utf8");
+    expect(await describeUnsavedWorktreeWork(repo)).toBeNull();
   });
 
   it("checks every submodule for commits no remote has, past an empty uninitialized one", async () => {

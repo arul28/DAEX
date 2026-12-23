@@ -77,10 +77,12 @@ export function whyContextFor(input: {
   freeModels: boolean;
   instanceId: string | null;
   phoneId: string | null;
+  runner?: boolean;
   timed: boolean;
   chatTitle?: string | null;
 }): SponsoredWhyContext {
   if (input.freeModels) return { kind: "free_models", chatTitle: input.chatTitle };
   if (!input.instanceId && input.phoneId) return { kind: "phone", chatTitle: input.chatTitle };
+  if (input.runner && !input.timed) return { kind: "runner", chatTitle: input.chatTitle };
   return { kind: input.timed ? "timed" : "cloud", chatTitle: input.chatTitle };
 }

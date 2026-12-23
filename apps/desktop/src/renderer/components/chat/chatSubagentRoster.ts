@@ -18,7 +18,7 @@ import { projectStateKeyForBinding, useAppStore } from "../../state/appStore";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { isBackgroundShellCommand } from "../../../shared/chatSubagents";
-import { paneRowChildSessionId, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
+import { paneRowChildSessionId, resolveSubagentDisplayStatus, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 /**
@@ -359,24 +359,37 @@ export function useChatSubagentRows(
     runtimeChildStatuses,
     parentLaneId,
   );
+  const scope = useChatRuntimeScope();
   const rows = useMemo(
     () => settleChildRowsLikeCards(
-      selfHealSubagentSnapshots(withRoster, { runtimeAlive, childChatStatuses: childStatuses }),
+      selfHealSubagentSnapshots(withRoster, {
+        runtimeAlive,
+        computerGone: scope.computerGone,
+        childChatStatuses: childStatuses,
+      }),
       childById,
       childStatuses,
     ),
-    [withRoster, runtimeAlive, childStatuses, childById],
+    [withRoster, runtimeAlive, scope.computerGone, childStatuses, childById],
   );
   return { rows, childById, managedChildIds };
 }
 
-/** How many of those rows are running now: the toolbar badge's number. */
-export function runningSubagentRowCount(rows: readonly ChatSubagentSnapshot[]): number {
+/** How many of those rows are actively running now: the toolbar badge's number. */
+export function runningSubagentRowCount(
+  rows: readonly ChatSubagentSnapshot[],
+  options?: { machineRests?: boolean },
+): number {
   let count = 0;
   for (const row of rows) {
-    if (row.status !== "running") continue;
     if (isBackgroundShellCommand({ taskType: row.taskType, agentType: row.agentType, description: row.description })) continue;
-    count += 1;
+    const displayStatus = resolveSubagentDisplayStatus({
+      status: row.status,
+      standby: row.standby,
+      childSessionId: paneRowChildSessionId(row),
+      machineRests: options?.machineRests,
+    });
+    if (displayStatus === "running") count += 1;
   }
   return count;
 }

@@ -1,3 +1,4 @@
+import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
 import { isWorkToolShowSurface } from "../../../shared/types/workToolShow";
 import type { SyncWorkToolShowPayload } from "../../../shared/types/sync";
 import type {
@@ -239,6 +240,7 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
   ["archive.delete", ARCHIVE_DELETE_TIMEOUT_MS],
   // A `needsTools` branch variable runs a read-only agent task (3 min on the machine).
   ["chat.resolveBranchVars", 200_000],
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // A model call, a provider fork, or a merge that polls GitHub.
   ...[
     "chat.generateAutoLaneIdentity",
@@ -1190,6 +1192,12 @@ export class AdeSyncClient {
 
   async getProjectCatalog(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<SyncProjectCatalogPayload> {
     if (this.currentCatalog) return this.currentCatalog;
+    this.requireReadyGeneration();
+    return await this.requestProjectCatalog(timeoutMs);
+  }
+
+  /** The host's projects as they are now, for a project it made since its last catalog. */
+  async refreshProjectCatalog(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<SyncProjectCatalogPayload> {
     this.requireReadyGeneration();
     return await this.requestProjectCatalog(timeoutMs);
   }

@@ -209,6 +209,7 @@ import {
 } from "./windowAppearance";
 import type { openKvDb } from "./services/state/kvDb";
 import { ensureAdeDirs } from "./services/state/projectState";
+import { primeTrackedDataFiles } from "./services/projects/trackedDataFiles";
 import {
   persistableRemoteProjectIconDataUrl,
   persistableRemoteProjectBinding,
@@ -562,6 +563,7 @@ import {
 } from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
+import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services/liveVideo/liveVideoEncoderHost";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
@@ -654,6 +656,7 @@ import {
   replaceMovedRoots,
 } from "./services/projects/projectMoveController";
 import type { ProjectMoveRecord } from "../shared/types/projectMove";
+import { upstreamChatRouteOf } from "../shared/upstreamRoutes";
 import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/projects/adeDirMigrationGuards";
 // `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
 let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
@@ -689,15 +692,16 @@ import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./deskto
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
 
 /**
- * ADE's own windows: every BrowserWindow but the hidden offscreen ones that
- * paint a cloud iPhone, the quick prompt pop-up and popped-out chats. For
- * counting and picking windows ("the last window", "a window to show this
- * in"); broadcasts may still reach every window. Those two are left out so
- * they can never be "another window" that keeps DAEX running after the last
+ * ADE's own windows: every BrowserWindow but the hidden ones that paint a
+ * cloud iPhone or encode live video, the quick prompt pop-up and popped-out
+ * chats. For counting and picking windows ("the last window", "a window to
+ * show this in"); broadcasts may still reach every window. Those are left out
+ * so they can never be "another window" that keeps DAEX running after the last
  * project window closes.
  */
 function adeWindows(): BrowserWindow[] {
-  return BrowserWindow.getAllWindows().filter((win) => !isCloudPhoneViewWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
+  return BrowserWindow.getAllWindows().filter((win) =>
+    !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
 }
 
 /**
@@ -818,7 +822,7 @@ if (
   && app.isPackaged
   && deferToRunningWindowsInstall({
     channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-    appVersion: app.getVersion(),
+    appVersion: shellAppVersion(app.getVersion()),
   })
 ) {
   process.exit(0);
@@ -1012,7 +1016,7 @@ function installAdeCliForTerminalInBackground(
       logger,
       readState: () => readGlobalState(globalStatePath),
       writeState: (state) => writeGlobalState(globalStatePath, state),
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       repairRequestPath: path.join(resolveMachineAdeLayout().runtimeDir, "cli-shim-repair-request"),
     }).catch((error) => {
       logger.warn("ade_cli.auto_install_failed", {
@@ -2035,10 +2039,11 @@ protocol.registerSchemesAsPrivileged([
   {
     // Agent-authored scenes. Non-standard on purpose: a non-standard scheme
     // gives the frame an opaque origin, which is exactly what a document ADE
-    // did not write should get. It never streams because a scene is a single
-    // in-memory string, and it never touches the filesystem at all.
+    // did not write should get. `corsEnabled` lets opaque scene frames load
+    // static bundled fonts from `ade-scene://font/<slug>` (`Access-Control-Allow-Origin: *`)
+    // while HTML responses omit CORS headers so no other page can read them.
     scheme: "ade-scene",
-    privileges: { standard: false, supportFetchAPI: true, stream: false },
+    privileges: { standard: false, supportFetchAPI: true, stream: false, corsEnabled: true },
   },
 ]);
 
@@ -2290,6 +2295,8 @@ app.whenReady().then(async () => {
   // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
   // zero double-counting between JS layer strikes and native shell rollback.
   const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  // The version this process booted. A project or connection opened later reads
+  // `effectiveAppVersion` itself: a renderer-only layer can raise it without a relaunch.
   const runningAppVersion = effectiveAppVersion(app.getVersion());
   const runningShellVersion = shellAppVersion(app.getVersion());
   const runningLayerApplied = isLayerApplied();
@@ -2381,7 +2388,9 @@ app.whenReady().then(async () => {
     resourcesPath: process.resourcesPath,
     executablePath: process.execPath,
     userDataPath: app.getPath("userData"),
-    version: app.getVersion(),
+    // The shell binary's version, never the layer's: readers overlay the active
+    // desktop layer themselves (`readInstalledDesktopAppEffective`).
+    version: runningShellVersion,
     downloadUrl: `https://github.com/${packagedReleaseRepository}/releases/latest`,
     logger: getMachineMainLogger(),
   });
@@ -2504,7 +2513,7 @@ app.whenReady().then(async () => {
       userDataDir: app.getPath("userData"),
       rendererRoot: path.join(__dirname, "../renderer"),
       preloadPath: path.join(__dirname, "../preload/originMigrate.cjs"),
-      appVersion: app.getVersion(),
+      appVersion: runningAppVersion,
       forceRetry: process.env.DAEX_RETRY_ORIGIN_MIGRATION === "1",
       logger: getMachineMainLogger(),
     });
@@ -2527,12 +2536,16 @@ app.whenReady().then(async () => {
     }
   }
 
-  // Handle ade-scene:// requests — serves agent-authored scenes from memory.
-  // The id in `ade-scene://view/<id>` is a key into `sceneDocumentStore`, never
-  // a path: this scheme has no filesystem reach by construction, so there is no
-  // jail here to widen and none of `ade-artifact`'s allow-root applies to it.
+  // Handle ade-scene:// requests — serves agent-authored scenes from memory
+  // plus the two allowlisted bundled variable fonts under `ade-scene://font/*`.
+  // Scene ids in `ade-scene://view/<id>` are memory keys, and font slugs come
+  // from a fixed two-entry allowlist: no caller input ever forms a path.
+  const sceneFontRoots = {
+    appPath: app.getAppPath(),
+    rendererDir: path.join(__dirname, "../renderer"),
+  };
   protocol.handle("ade-scene", (request) => {
-    const { status, body, headers } = respondToSceneProtocolRequest(request.url);
+    const { status, body, headers } = respondToSceneProtocolRequest(request.url, sceneFontRoots);
     return new Response(body, { status, headers });
   });
 
@@ -3120,6 +3133,9 @@ app.whenReady().then(async () => {
   const appControlScreencastRecorder = createAppControlScreencastRecorderHost({
     logger: builtInBrowserBridgeLogger,
   });
+  // Live video of browser tabs and App Control apps for viewers on other
+  // devices. It opens no window until someone watches.
+  const liveVideo = createLiveVideoEncoderHost({ logger: builtInBrowserBridgeLogger });
   let builtInBrowserBridgeServer: ReturnType<typeof startBuiltInBrowserDesktopBridgeServer> | null = null;
   // "Update & restart" pressed on another machine, forwarded by this machine's
   // brain. Built once the update service exists, further down.
@@ -3157,6 +3173,7 @@ app.whenReady().then(async () => {
       logger: builtInBrowserBridgeLogger,
       appControlScreencastRecorder,
       demoEngine: chromiumDemoEngine,
+      liveVideo,
       getAppUpdateInstaller: () => remoteUpdateInstaller,
       desktopSettings: createDesktopAppSettings({
         browser: builtInBrowserService,
@@ -4998,7 +5015,7 @@ app.whenReady().then(async () => {
     updateLogger.info("autoUpdate.runtime_service_uninstalled_before_install", payload);
     runtimeServiceUninstalledForUpdate = true;
     const installingVersion = autoUpdateService.getSnapshot().version;
-    if (runningAppImagePath() && installingVersion && compareUpdateVersions(installingVersion, app.getVersion()) < 0) {
+    if (runningAppImagePath() && installingVersion && compareUpdateVersions(installingVersion, runningShellVersion) < 0) {
       await markAppImageDowngrade(installingVersion);
     }
     if (autoUpdateInstallRollbackReason) {
@@ -5117,14 +5134,14 @@ app.whenReady().then(async () => {
     ? resolveLayerRuntime({
         isPackaged: app.isPackaged,
         env: process.env,
-        shellVersion: app.getVersion(),
+        shellVersion: runningShellVersion,
         resourcesDir: process.resourcesPath ?? null,
         candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
       })
     : null;
   if (fastLayerRuntime && !fastLayerRuntime.builtinShellCompat) {
     // Without the stamped contract no layer can be trusted: full updates only.
-    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
+    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: runningShellVersion });
   }
   const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
     await saveWindowDraftsBeforeQuit(
@@ -5149,7 +5166,7 @@ app.whenReady().then(async () => {
     ? createDesktopFastLayerHost({
         logger: updateLogger,
         platform: process.platform,
-        shellVersion: app.getVersion(),
+        shellVersion: runningShellVersion,
         effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
         bootHandle: bootHandle ?? null,
         layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
@@ -5215,7 +5232,7 @@ app.whenReady().then(async () => {
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
     currentVersion: runningAppVersion,
-    shellVersion: app.getVersion(),
+    shellVersion: runningShellVersion,
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {
@@ -5294,14 +5311,14 @@ app.whenReady().then(async () => {
           // Always record the immutable shell binary's version for fallback rescue
           // staging (not the desktop JS layer's effective version), so rescue
           // archives match the `.app` / installer actually on disk.
-          currentVersion: app.getVersion(),
+          currentVersion: runningShellVersion,
         })
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
           channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
           productName: appPackageChannelDisplayName(normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL)),
-          currentVersion: app.getVersion(),
+          currentVersion: runningShellVersion,
           targetVersion: version,
           appExe: process.execPath,
           installerPath,
@@ -5805,7 +5822,7 @@ app.whenReady().then(async () => {
     // install it was made during.
     launchRequested: process.platform === "win32" && app.isPackaged && takeWindowsLaunchRequest({
       channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-      appVersion: app.getVersion(),
+      appVersion: runningShellVersion,
     }),
   })) {
     app.on("activate", () => installOnQuit.reveal("activate"));
@@ -6148,6 +6165,7 @@ app.whenReady().then(async () => {
     assertLocalProjectDataAvailable(projectRoot);
     const hadAdeDir = fs.existsSync(path.join(resolveProjectAdeDir(projectRoot), "ade.db"));
     const scaffoldedFirstOpen = consumeFirstOpenStabilityMarker(projectRoot);
+    await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
     registerAccountConfigProjectRoot(projectRoot);
@@ -6232,7 +6250,7 @@ app.whenReady().then(async () => {
     const db = await measureProjectInitStep("db_open", () =>
       openKvDb(adePaths.dbPath, logger, {
         hasSyncPeers,
-        appVersion: shippedVersionOrNull(app.getVersion()),
+        appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
       }),
     );
     recordLocalProjectDatabaseIdentity(projectRoot, logger);
@@ -7020,7 +7038,7 @@ app.whenReady().then(async () => {
         });
       },
       diskPressureMonitor,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       terminalShellPreferences: terminalShellPreferenceStoreFor(resolveMachineAdeDir(), logger),
       loadPty,
       disposePtyBackend: ptyBackend?.dispose,
@@ -7333,7 +7351,7 @@ app.whenReady().then(async () => {
       ctoStateService,
       ctoMemoryService,
       logger,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       getAdeCliAgentEnv: adeCliService.agentEnv,
       getSessionGithubEnv: (env) => githubService.peekSessionGithubEnv(env),
       getLocalGitHubToken: () => githubService.getGitTransportTokenOrThrowAsync(),
@@ -8408,7 +8426,7 @@ app.whenReady().then(async () => {
       projectRoot,
       projectId,
       runtimeProjectId: recentProjectInspectionForRoot(projectRoot)?.projectId ?? projectId,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       localDeviceIdPath: path.join(machineAdeLayout.secretsDir, "sync-device-id"),
       fileService,
       laneService,
@@ -9002,7 +9020,7 @@ app.whenReady().then(async () => {
         let stop: ReturnType<typeof startJsonRpcServer> | null = null;
         const rpcHandler = createAdeRpcRequestHandler({
           runtime: rpcRuntime,
-          serverVersion: app.getVersion(),
+          serverVersion: effectiveAppVersion(app.getVersion()),
         });
         stop = startJsonRpcServer(rpcHandler, transport, {
           nonFatal: true,
@@ -9263,6 +9281,7 @@ app.whenReady().then(async () => {
     // freezes on the same drive.
     if (!refusalChecked) await localRuntimePool.assertProjectOpenable(projectRoot);
     assertLocalProjectDataAvailable(projectRoot);
+    await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
     const project = toProjectInfo(projectRoot, baseRef);
@@ -9277,7 +9296,7 @@ app.whenReady().then(async () => {
           // The machine runtime owns sync and the real storage doctor in this mode;
           // this dormant fallback has no authoritative local peer signal.
           hasSyncPeers: () => true,
-          appVersion: shippedVersionOrNull(app.getVersion()),
+          appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
         })),
       import("./services/storage/storageInsightsService"),
       import("./services/storage/diskPressure"),
@@ -11625,6 +11644,7 @@ app.whenReady().then(async () => {
         // ignore
       }
       try {
+        liveVideo.dispose();
         appControlScreencastRecorder.dispose();
         chromiumDemoEngine.dispose();
       } catch {
@@ -13576,6 +13596,15 @@ app.whenReady().then(async () => {
     item: AttentionItem,
     request: AppNavigationRequest,
   ): Promise<void> => {
+    // A donated chat stays in the Upstream tab: its repository is no project of this person.
+    const upstreamRoute = item.destination.kind === "session"
+      ? upstreamChatRouteOf(ipcBridge?.upstream(), { sessionId: item.destination.sessionId, laneId: item.laneId })
+      : null;
+    if (upstreamRoute) {
+      dispatchOrQueueAppNavigationRequest({ ...request, target: { kind: "route", route: upstreamRoute } });
+      return;
+    }
+
     const accountMachineKey = item.machine.accountMachineKey?.trim() ?? "";
     const localMachineKey = ipcBridge?.getLocalMachineIdentity().machineKey ?? "";
     const targetId = accountMachineKey
@@ -13880,7 +13909,8 @@ app.whenReady().then(async () => {
   const voiceCapture = registerVoiceCaptureIpc({
     removeModel: () => getSharedTranscriptionService(getMachineMainLogger(), transcriptionModelChanged).removeModel(),
     logger: getMachineMainLogger(),
-    windows: () => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isCloudPhoneViewWindow(win)),
+    windows: () => BrowserWindow.getAllWindows().filter((win) =>
+      !win.isDestroyed() && !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win)),
     focusWindow: (win) => {
       if (win.isDestroyed()) return;
       activateAdeApp();

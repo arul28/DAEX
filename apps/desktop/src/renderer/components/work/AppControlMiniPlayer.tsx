@@ -41,6 +41,7 @@ import {
 } from "./appControlCardGrants";
 import { withChatPin } from "../chat/chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
+import { useLiveSurface } from "../device/useLiveSurface";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -202,9 +203,9 @@ function AppControlMiniPlayerBox({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pip = useCanvasPictureInPicture(() => canvasRef.current);
   const stopPip = pip.stop;
-  const [frameSize, setFrameSize] = useState<FloatingPlayerSize | null>(null);
-  const [viewport, setViewport] = useState<{ viewportWidth: number; viewportHeight: number } | null>(null);
-  const [hasFrame, setHasFrame] = useState(false);
+  const [stillSize, setStillSize] = useState<FloatingPlayerSize | null>(null);
+  const [stillViewport, setStillViewport] = useState<{ viewportWidth: number; viewportHeight: number } | null>(null);
+  const [hasStillFrame, setHasStillFrame] = useState(false);
   const [capture, setCapture] = useState<AppControlCaptureState>(NO_CAPTURE);
   const recording = capture.running;
   const [cursor, setCursor] = useState<AgentCursorState | null>(null);
@@ -215,6 +216,19 @@ function AppControlMiniPlayerBox({
   const rafRef = useRef<number | null>(null);
   const visibleRef = useRef(visible || pip.active);
   visibleRef.current = visible || pip.active;
+  // Live video, where the machine has it. The frames below are the fallback.
+  const video = useLiveSurface({
+    target: session.status === "connected" ? { surface: "app-control", laneId } : null,
+    pin: runtimePinRef.current,
+    paused: !(visible || pip.active),
+    control: "held",
+    canvas: () => canvasRef.current,
+  });
+  const hasFrame = video.showing || hasStillFrame;
+  const frameSize = video.showing && video.geometry ? video.geometry : stillSize;
+  const viewport = video.showing && video.geometry ? video.geometry : stillViewport;
+  const showsVideoRef = useRef(false);
+  showsVideoRef.current = !video.needsFallback;
   const targetIdRef = useRef<string | null>(session.cdpTargetId);
   targetIdRef.current = session.cdpTargetId;
 
@@ -253,12 +267,12 @@ function AppControlMiniPlayerBox({
   /** Paints one frame (newest wins) and learns the picture's shape from it. */
   const acceptFrame = useCallback((frame: AppControlScreencastFrame) => {
     if (frame.cdpTargetId && targetIdRef.current && frame.cdpTargetId !== targetIdRef.current) return;
-    // A hidden player keeps its place but paints nothing.
-    if (!visibleRef.current) return;
+    // A hidden player keeps its place but paints nothing. Video paints for itself.
+    if (!visibleRef.current || showsVideoRef.current) return;
     pendingRef.current = frame;
     if (rafRef.current == null) rafRef.current = window.requestAnimationFrame(pump);
     if (frame.width > 0 && frame.height > 0) {
-      setFrameSize((current) => (
+      setStillSize((current) => (
         current && current.width === frame.width && current.height === frame.height
           ? current
           : { width: frame.width, height: frame.height }
@@ -269,13 +283,13 @@ function AppControlMiniPlayerBox({
       const viewportHeight = frame.viewportHeight && frame.viewportHeight > 0
         ? frame.viewportHeight
         : Math.round(frame.height / (frame.scale || 1));
-      setViewport((current) => (
+      setStillViewport((current) => (
         current && current.viewportWidth === viewportWidth && current.viewportHeight === viewportHeight
           ? current
           : { viewportWidth, viewportHeight }
       ));
     }
-    setHasFrame(true);
+    setHasStillFrame(true);
   }, [pump]);
 
   const lastTraceIdRef = useRef<string | null>(session.lastTraceEntryId);
@@ -293,7 +307,7 @@ function AppControlMiniPlayerBox({
       // The recording is filed by its own stop path; a demo still being made
       // keeps saying so until its `recording-changed` arrives.
       setCapture((current) => (current.makingDemo ? { ...NO_CAPTURE, makingDemo: true } : NO_CAPTURE));
-      setHasFrame(false);
+      setHasStillFrame(false);
       return;
     }
     if (event.type !== "session-started" && event.type !== "session-updated") return;
@@ -322,7 +336,7 @@ function AppControlMiniPlayerBox({
    * comes back over a still app would stay blank. One read each time it
    * shows a connected window: the lane's newest frame, or a fresh capture.
    */
-  const shownForSeed = visible || pip.active;
+  const shownForSeed = (visible || pip.active) && video.needsFallback;
   const connectedTargetId = session.status === "connected" ? session.cdpTargetId : null;
   // Frames reach a view only while it holds its lane (over the relay on the
   // web client, over IPC on the desktop). The feed's own listener is

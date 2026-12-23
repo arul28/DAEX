@@ -120,6 +120,7 @@ import {
   useForeignSettledPagingState,
   useRetainedCrossMachineSlices,
 } from "../../state/crossMachineLanes";
+import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
 import { cachedGitRemoteIdentity, originUrlForBinding } from "../lanes/laneMachines";
 import { useWorkMachineRouter } from "./useWorkMachineRouter";
 import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
@@ -954,7 +955,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
-  const chatLaunchRowSources = useChatLaunchRowSources();
+  const chatLaunchRowSources = useLaunchesWithoutUpstream(useChatLaunchRowSources());
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);
   useEffect(() => {

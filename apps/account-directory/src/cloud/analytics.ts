@@ -587,6 +587,24 @@ export function captureScoutTexts(env: CloudEnv, waitUntil: CloudWaitUntil, user
   })());
 }
 
+/* ---- DAEX Upstream (`upstream.ts`) ---- */
+
+export type UpstreamTaskStep = "started" | "pull_open" | "merged" | "closed";
+
+/** One `ade_upstream_task` per task and step, however often it is read. `launchId` is hashed into the uuid and never sent, like the project and the issue. */
+export function captureUpstreamTask(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, step: UpstreamTaskStep, launchId: string, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_upstream_task",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-upstream-task-v1:${userId}:${launchId}:${step}`),
+      timestamp: new Date(now).toISOString(),
+      properties: { client: "account", step, $geoip_disable: true },
+    });
+  })());
+}
+
 /* ---- DAEX Free Models refusals (`freeModels.ts`) ---- */
 
 /** The refusal's closed code: what the call's answer says in `error.code`. */

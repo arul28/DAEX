@@ -10,10 +10,12 @@ import { useReadRetryOnReconnect, useRemoteConnectionSnapshot } from "../../stat
 import { useAppStore } from "../../state/appStore";
 import { adeCloudLaneComputerForMachine, isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
-import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
-import { isCloudPhoneMissingAnswer } from "../../../shared/types/deviceSources";
+import { CLOUD_MAC_NAME, cloudMacOfferOf } from "../../../shared/cloudMac";
+import { isCloudPhoneMissingAnswer, type CloudDeviceRunnerSize } from "../../../shared/types/deviceSources";
 import { BRAND } from "../../../shared/brand";
 import { cloudMachineRunsAndroid } from "../../../shared/adeCloud";
+import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useCloudComputer } from "../remoteTargets/useCloudComputer";
 
 /**
@@ -35,6 +37,12 @@ export type ToolMachine = {
   adeCloud?: boolean;
   /** ADE Cloud: the account's cloud iPhone, not a machine of the person's (`ios@cloud`). */
   isCloudIphone?: boolean;
+  /** Borrowed DAEX Cloud runner option (`app@cloud`, `screen@cloud`, `android@cloud`, `ios@cloud --os mac`). */
+  isCloudRunner?: true;
+  /** Target OS when `isCloudRunner` is true (`"linux"` or `"mac"`). */
+  cloudRunnerOs?: "linux" | "mac";
+  /** Optional pinned Linux tier when `isCloudRunner` is true. */
+  cloudRunnerSize?: CloudDeviceRunnerSize | null;
   /**
    * The chat's DAEX Cloud Linux computer can't run the Android emulator (a
    * standard computer, or a full one too small: `cloudMachineRunsAndroid`).
@@ -131,6 +139,8 @@ export function useToolMachines(runtimePin: OpenProjectBinding | null, active: b
   const [read, setRead] = useState<ToolMachines["read"]>("pending");
   const [localKey, setLocalKey] = useState<string | null>(localKeyCache);
   const cloudIndex = useAdeCloudLaneComputers();
+  const cloudEnabled = useAdeCloudEnabled();
+  const cloudAccount = useCloudAccount(active && cloudEnabled);
 
   useEffect(() => {
     if (!active) return undefined;
@@ -284,10 +294,37 @@ export function useToolMachines(runtimePin: OpenProjectBinding | null, active: b
     // A chat on a DAEX Cloud Mac runs its own simulators at no extra cost: the cloud iPhone would charge on top.
     const onCloudMac = Boolean(chatMachine?.adeCloud && chatMachine.platform === "darwin");
     if (cloudIphone === "on" && !onCloudMac) out.push(ADE_CLOUD_TOOL_MACHINE);
+    // Local chats can pick DAEX Cloud as a borrowed runner right from the device picker.
+    if (!chatOnCloud && (cloudEnabled || cloudAccount != null)) {
+      out.push({
+        key: "ade-cloud-runner:linux",
+        name: ADE_CLOUD_NAME,
+        platform: "linux",
+        online: true,
+        isChat: false,
+        isViewer: false,
+        adeCloud: true,
+        isCloudRunner: true,
+        cloudRunnerOs: "linux",
+      });
+      if (cloudMacOfferOf(cloudAccount)) {
+        out.push({
+          key: "ade-cloud-runner:mac",
+          name: CLOUD_MAC_NAME,
+          platform: "darwin",
+          online: true,
+          isChat: false,
+          isViewer: false,
+          adeCloud: true,
+          isCloudRunner: true,
+          cloudRunnerOs: "mac",
+        });
+      }
+    }
     return { machines: out, read, cloudIphone, cloudIphoneLinkLost };
     // `bindingKey` stands for the binding's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bindingKey, bindingName, cloudIndex, cloudIphone, cloudIphoneLinkLost, directory, hostPlatform, localKey, read, snapshot, targetId]);
+  }, [bindingKey, bindingName, cloudAccount, cloudEnabled, cloudIndex, cloudIphone, cloudIphoneLinkLost, directory, hostPlatform, localKey, read, snapshot, targetId]);
 
   // A chat on a DAEX Cloud Linux computer: whether that computer runs the
   // Android emulator comes from the account's computer list, found by the

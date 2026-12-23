@@ -60,11 +60,11 @@ function base64Of(text: string): string {
 /* ---- Sleep holds ---- */
 
 /** Shell: keeps the computer awake for `reason` (`holdCloudBusy` in cloudKeepAwake.ts); expires by itself. */
-export function cloudHoldCommand(reason: string, ttlMs: number): string {
+export function cloudHoldCommand(reason: "move" | "copy", ttlMs: number): string {
   return `d="$ADE_HOME/cloud/holds"; mkdir -p "$d"; printf '{"reason":"${reason}","until":%s}' "$(( $(date +%s%3N) + ${Math.round(ttlMs)} ))" > "$d/${reason}.json"`;
 }
 
-export function cloudReleaseHoldCommand(reason: string): string {
+export function cloudReleaseHoldCommand(reason: "move" | "copy"): string {
   return `rm -f "$ADE_HOME/cloud/holds/${reason}.json"`;
 }
 
@@ -178,10 +178,11 @@ export function readProjectRoots(stdout: string): string[] {
  * route) keeps its agent's conversation in that account's home under
  * `~/.ade/provider-homes`, and without it the agent can't resume its own
  * session on the new machine. So a second archive follows the first inside
- * the same gzip stream, with only those conversation files: Claude's
- * `projects/<cwd slug>/<session id>.jsonl` and the folder of the same name
- * beside it, and Codex's `rollout-*.jsonl` files under `sessions` and
- * `archived_sessions`. Nothing else in those homes (logins, settings) goes.
+ * the same gzip stream, with only those conversation/session files (Claude
+ * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
+ * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
+ * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
+ * in those homes (logins, auth tokens, settings) goes.
  * The home path is the same on both machines, so the cwd in each file and in
  * Claude's folder name stays correct. The second archive is made in full
  * before the stream starts, so a failure there leaves only the first.
@@ -214,30 +215,58 @@ def tree(root):
     return entries, size
 
 def conversations():
-    """Each agent conversation in ADE's provider homes: (time, bytes, home, paths)."""
+    """Each agent conversation in ADE's provider homes (and managed OpenCode store): (time, bytes, home, paths)."""
     found = []
-    root = os.path.join(HOME, ".ade", "provider-homes")
-    homes = glob.glob(os.path.join(root, "*", "*")) + glob.glob(os.path.join(root, "credential", "*", "*"))
-    for home in homes:
-        if not real_dir(home):
-            continue
-        for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
-            if not real_file(transcript):
+    for ade_dir in (".ade", ".daex"):
+        root = os.path.join(HOME, ade_dir, "provider-homes")
+        homes = glob.glob(os.path.join(root, "*", "*")) + glob.glob(os.path.join(root, "credential", "*", "*"))
+        for home in homes:
+            if not real_dir(home):
                 continue
-            paths, size = [transcript], os.path.getsize(transcript)
-            beside = transcript[:-len(".jsonl")]
-            if real_dir(beside):
-                more, more_size = tree(beside)
-                paths += more
-                size += more_size
-            found.append((os.path.getmtime(transcript), size, home, paths))
-        for folder in ("sessions", "archived_sessions"):
-            for dirpath, dirs, files in os.walk(os.path.join(home, folder)):
-                dirs[:] = [name for name in dirs if real_dir(os.path.join(dirpath, name))]
-                for name in files:
-                    path = os.path.join(dirpath, name)
-                    if name.startswith("rollout-") and (name.endswith(".jsonl") or name.endswith(".jsonl.zst")) and real_file(path):
-                        found.append((os.path.getmtime(path), os.path.getsize(path), home, [path]))
+            for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
+                if not real_file(transcript):
+                    continue
+                paths, size = [transcript], os.path.getsize(transcript)
+                beside = transcript[:-len(".jsonl")]
+                if real_dir(beside):
+                    more, more_size = tree(beside)
+                    paths += more
+                    size += more_size
+                found.append((os.path.getmtime(transcript), size, home, paths))
+            for transcript in glob.glob(os.path.join(home, "projects", "*", "chats", "*.jsonl")):
+                if real_file(transcript):
+                    found.append((os.path.getmtime(transcript), os.path.getsize(transcript), home, [transcript]))
+            for folder in ("sessions", "archived_sessions", os.path.join(".factory", "sessions")):
+                folder_root = os.path.join(home, folder)
+                if not real_dir(folder_root):
+                    continue
+                for dirpath, dirs, files in os.walk(folder_root):
+                    dirs[:] = [name for name in dirs if real_dir(os.path.join(dirpath, name))]
+                    for name in files:
+                        path = os.path.join(dirpath, name)
+                        if (name.endswith(".jsonl") or name.endswith(".jsonl.zst") or name == "state.json") and real_file(path):
+                            found.append((os.path.getmtime(path), os.path.getsize(path), home, [path]))
+            for index_name in ("session_index.jsonl", "workspaces.json"):
+                index_path = os.path.join(home, index_name)
+                if real_file(index_path):
+                    found.append((os.path.getmtime(index_path), os.path.getsize(index_path), home, [index_path]))
+            for state_entry in glob.glob(os.path.join(home, "session-state", "*")):
+                if real_dir(state_entry):
+                    paths, size = tree(state_entry)
+                    found.append((os.path.getmtime(state_entry), size, home, paths))
+                elif state_entry.endswith(".jsonl") and real_file(state_entry):
+                    found.append((os.path.getmtime(state_entry), os.path.getsize(state_entry), home, [state_entry]))
+        opencode_root = os.path.join(HOME, ade_dir, "opencode-runtime", "xdg-v1", "data", "opencode")
+        opencode_db = os.path.join(opencode_root, "opencode.db")
+        if real_file(opencode_db):
+            paths, size = [opencode_db], os.path.getsize(opencode_db)
+            mtime = os.path.getmtime(opencode_db)
+            wal_path = opencode_db + "-wal"
+            if real_file(wal_path):
+                paths.append(wal_path)
+                size += os.path.getsize(wal_path)
+                mtime = max(mtime, os.path.getmtime(wal_path))
+            found.append((mtime, size, opencode_root, paths))
     return found
 
 def pack_history():

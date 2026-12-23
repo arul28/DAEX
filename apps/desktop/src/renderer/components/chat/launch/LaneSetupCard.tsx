@@ -528,6 +528,8 @@ export function LaneSetupCard({
     && snapshot.stages.some((stage) => stage.id === "join" && stage.status === "running")
     ? snapshot.cloud?.approvalUrl ?? null
     : null;
+  // A refusal with a page that fixes it (GitHub has no access to the repository): that page, beside Retry.
+  const failureFix = failed ? snapshot.cloud?.fix ?? null : null;
   // The new computer waits for the chat's provider sign-in (the server launcher's `waiting_for_sign_in`).
   const signIn = snapshot.phase === "running" ? snapshot.cloud?.signIn ?? null : null;
   const textSize = compact ? "text-[11.5px]" : "text-[length:calc(var(--chat-font-size)*12/14)]";
@@ -545,7 +547,7 @@ export function LaneSetupCard({
   const visibleStages = pendingStageCount > 0 && !showPendingInCompact
     ? snapshot.stages.filter((stage) => stage.status !== "pending")
     : snapshot.stages;
-  const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen)
+  const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen) || failureFix != null
     || actions.startNow || actions.retry || actions.startAnyway || actions.delete || actions.cancel;
 
   return (
@@ -741,6 +743,17 @@ export function LaneSetupCard({
             <TextAction tone="primary" onClick={onOpen} testId="lane-setup-open">
               <ArrowSquareOut size={11} weight="bold" aria-hidden />
               Open
+            </TextAction>
+          ) : null}
+          {failureFix ? (
+            <TextAction
+              tone="primary"
+              // A page of the person's own account, so this computer's browser, not the chat's machine.
+              onClick={() => openUrlInAdeBrowser(failureFix.url)}
+              testId="lane-setup-fix"
+            >
+              <ArrowSquareOut size={11} weight="bold" aria-hidden />
+              {failureFix.label}
             </TextAction>
           ) : null}
           {actions.startNow ? (

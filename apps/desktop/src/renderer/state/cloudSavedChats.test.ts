@@ -627,4 +627,51 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
     expect(pinFor).toHaveBeenCalledTimes(1);
     expect(messageSubagent).toHaveBeenCalledWith({ sessionId: "chat-1", taskId: "task-1", text: "Keep going" }, wokenPin);
   });
+
+  it("routes sends through the new computer during a move handoff and downgrades transient errors to status notices", async () => {
+    const { shownChatNotice } = await import("../components/chat/chatNotice");
+    const { REMOTE_TARGET_NOT_FOUND_MESSAGE } = await import("../../shared/types/remoteRuntime");
+    const row = { chatId: "chat-moved", machineKey: "mk-old", laneId: "lane-moved", provider: "antigravity", model: "gemini" } as CloudSavedChatRow;
+    replaceSavedChatLocations([{
+      pinKey: PIN.key,
+      location: { machineKey: "mk-old", readMachineKey: "mk-old", chatId: "chat-moved", machineId: "env-cloud", computerGone: true, row },
+    }]);
+    const queueSend = vi.fn(async () => "sent" as const);
+    const send = vi.fn(async () => { throw new Error(REMOTE_TARGET_NOT_FOUND_MESSAGE); });
+    const api = withSavedChatReads({ send } as unknown as AgentChatApi, {} as never, () => false, {
+      pinFor: async () => null,
+      reached: () => {},
+      queueSend,
+      movedMachineKeyFor: () => "mk-new",
+    });
+
+    await expect(api.send({ sessionId: "chat-moved", text: "continue", clientSendId: "s-moved" }, PIN)).resolves.toBeUndefined();
+    expect(queueSend).toHaveBeenCalledWith(
+      expect.objectContaining({ machineKey: "mk-new", chatId: "chat-moved" }),
+      expect.objectContaining({ sessionId: "chat-moved", text: "continue" }),
+    );
+
+    // Direct send hitting REMOTE_TARGET_NOT_FOUND_MESSAGE right after old computer removal also queues to mk-new.
+    replaceSavedChatLocations([]);
+    replaceCloudConnectionTargets([]);
+    queueSend.mockClear();
+    await expect(api.send({ sessionId: "chat-moved", text: "continue 2", clientSendId: "s-moved-2" }, { ...PIN, hostname: "inst-old" } as OpenProjectBinding)).resolves.toBeUndefined();
+    expect(queueSend).toHaveBeenCalledWith(
+      expect.objectContaining({ machineKey: "mk-new", chatId: "chat-moved" }),
+      expect.objectContaining({ sessionId: "chat-moved", text: "continue 2" }),
+    );
+
+    // Transient or gone-target errors during an active/recent handoff render as a calm status notice, not red failure.
+    const downgraded = shownChatNotice(
+      { kind: "failure", message: REMOTE_TARGET_NOT_FOUND_MESSAGE },
+      true,
+      false,
+      "Approval Flow",
+      { toLabel: "X-Large" },
+    );
+    expect(downgraded).toEqual({
+      kind: "status",
+      message: "Connecting to X-Large… Your chat stays here and reconnects automatically.",
+    });
+  });
 });

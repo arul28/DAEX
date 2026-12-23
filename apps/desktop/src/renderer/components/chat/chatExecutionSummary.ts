@@ -8,6 +8,7 @@ import type {
 import {
   isAgentChatWorkflowProgress,
   isGenericSubagentName,
+  isSubagentStandbySummary,
   normalizeSubagentLifecycleEvent,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
@@ -33,6 +34,8 @@ export type ChatSubagentSnapshot = {
   parentAgentId?: string | null;
   description: string;
   status: "running" | "completed" | "failed" | "stopped";
+  /** True when a persistent swarm/team worker is parked idle waiting for messages. */
+  standby?: boolean;
   turnId?: string;
   startedAt: string;
   /** Current run's clock for elapsed labels; null when a legacy row resumed without a start event. */
@@ -277,6 +280,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = existing?.spawnKind;
       const workflowProgress = workflowProgressForSnapshot(event, existing);
+      const isStandby = event.standby === true || isSubagentStandbySummary(event.summary);
       snapshots.set(key, {
         taskId,
         childSessionId: mergeSubagentChildSessionId({ existing, taskId, agentId, spawnKind }),
@@ -295,6 +299,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
           ? existing.description
           : event.description?.trim()) || existing?.description || "Subagent task",
         status: "running",
+        ...(isStandby ? { standby: true } : {}),
         turnId: event.turnId ?? existing?.turnId,
         startedAt: existing?.startedAt ?? envelope.timestamp,
         elapsedStartAt: existing?.elapsedStartAt ?? existing?.startedAt ?? envelope.timestamp,

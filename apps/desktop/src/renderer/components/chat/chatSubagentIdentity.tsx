@@ -31,6 +31,7 @@ import {
 } from "../../lib/sessions";
 import { ToolLogo } from "../terminals/ToolLogos";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
+import type { SubagentDisplayStatus } from "./chatPaneSelfHeal";
 
 export type ChatSubagentIdentityInput = {
   agentType?: string | null;
@@ -189,7 +190,7 @@ export function ChatSubagentGlyph({
   // When omitted, renders the plain mark: no spinner ring, no
   // completed/failed corner badge, no dimming. Used for compact lineage cues
   // (e.g. the Work sidebar card) where only the identity mark matters.
-  status?: ChatSubagentSnapshot["status"];
+  status?: ChatSubagentSnapshot["status"] | SubagentDisplayStatus;
   /** Overall glyph size in px (wrapper). Defaults to 18. */
   size?: number;
   /** Waiting on the user: a still amber ring replaces the running spinner. */
@@ -212,7 +213,7 @@ export function ChatSubagentGlyph({
 }) {
   const ink = toneText(color);
   const isRunning = status === "running";
-  const dimmed = status === "completed" || status === "stopped";
+  const dimmed = status === "completed" || status === "stopped" || status === "standby" || status === "paused";
   const resolvedBotId = resolveSubagentBotId(botId, id);
   const RoleIcon = !resolvedBotId && !spawnedChat ? subagentRoleIcon(agentType) : null;
   const knownProvider = resolveKnownSubagentProvider(provider);

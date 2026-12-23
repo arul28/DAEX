@@ -1,24 +1,9 @@
-import {
-  CLOUD_LAUNCH_CONTENT_TYPES,
-  heldAttachmentGoneMessage,
-  type CloudLaneLaunchAttachmentSource,
-} from "../../../../shared/cloudLaneLaunch";
+import type { CloudLaneLaunchAttachmentSource } from "../../../../shared/cloudLaneLaunch";
 import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { AgentChatFileRef, OpenProjectBinding } from "../../../../shared/types";
-import { base64ToBytes } from "../../../lib/base64";
+import { bytesToBase64 } from "../../../../shared/base64";
 import { attachmentMachine, draftAttachmentSource } from "../draftAttachmentSources";
 import { hasHeldAttachmentBytesInMemory, hydrateHeldAttachment, isHeldAttachmentPath } from "../heldChatAttachments";
-
-function inferContentType(filename: string, mimeType: string | null | undefined, fileType: AgentChatFileRef["type"]): string {
-  const explicit = mimeType?.trim().toLowerCase();
-  if (explicit) return explicit;
-  const dot = filename.lastIndexOf(".");
-  if (dot >= 0) {
-    const known = CLOUD_LAUNCH_CONTENT_TYPES[filename.slice(dot).toLowerCase()];
-    if (known) return known;
-  }
-  return fileType === "image" ? "image/png" : "application/octet-stream";
-}
 
 function remoteHintOf(
   binding: OpenProjectBinding | null | undefined,
@@ -32,11 +17,12 @@ function remoteHintOf(
 }
 
 /**
- * Resolves where each non-URL attachment's bytes live so the desktop main
- * process can materialize them into the cloud launch folder before uploading
- * to DAEX Cloud:
+ * Resolves where each non-URL attachment's bytes live, so whoever runs the
+ * launch (the desktop's main process, or DAEX Web's `cloudChatLaunches.ts`)
+ * can upload them to DAEX Cloud:
  * 1. Held on this device (`ade-held:` in memory or IndexedDB) -> `bytes`
  * 2. In-window draft source (`draftAttachmentSource`) -> `bytes` or `local`
+ *    (a browser's own File is read here, so it goes as `bytes`)
  * 3. Recorded remote machine (`attachmentMachine(path)` or `fallbackOwner`) -> `remote`
  *
  * Returns null when every attachment is a plain local file or URL with no
@@ -70,6 +56,12 @@ export async function resolveCloudLaunchAttachmentSources(
       count += 1;
       continue;
     }
+    if (source?.kind === "browser") {
+      const bytes = new Uint8Array(await source.file.arrayBuffer());
+      out[file.path] = { kind: "bytes", data: bytesToBase64(bytes), filename: source.filename, ...(source.file.type ? { mimeType: source.file.type } : {}) };
+      count += 1;
+      continue;
+    }
     if (source?.kind === "local") {
       out[file.path] = { kind: "local", sourcePath: source.sourcePath, filename: source.filename };
       count += 1;
@@ -93,38 +85,4 @@ export function hasLocalCloudDraftBytes(file: AgentChatFileRef): boolean {
   if (isHeldAttachmentPath(file.path)) return hasHeldAttachmentBytesInMemory(file.path);
   const source = draftAttachmentSource(file.path);
   return source?.kind === "bytes" || source?.kind === "browser";
-}
-
-/**
- * Reads a draft attachment's bytes for an account-server cloud launch (DAEX Web):
- * held bytes or in-memory paste bytes first, then falling back to reading from
- * the machine that staged the attachment.
- */
-export async function readCloudDraftAttachmentBytes(
-  file: AgentChatFileRef,
-  fallbackOwner: OpenProjectBinding | null,
-  readRemote: (filePath: string, pin: OpenProjectBinding | null) => Promise<{ bytes: Uint8Array; contentType: string }>,
-): Promise<{ bytes: Uint8Array; contentType: string }> {
-  if (isHeldAttachmentPath(file.path)) {
-    const held = await hydrateHeldAttachment(file.path);
-    if (!held) throw new Error(heldAttachmentGoneMessage(file.path));
-    return {
-      bytes: base64ToBytes(held.data),
-      contentType: inferContentType(held.filename, held.mimeType, file.type),
-    };
-  }
-  const source = draftAttachmentSource(file.path);
-  if (source?.kind === "bytes") {
-    return {
-      bytes: base64ToBytes(source.data),
-      contentType: inferContentType(source.filename, null, file.type),
-    };
-  }
-  if (source?.kind === "browser") {
-    return {
-      bytes: new Uint8Array(await source.file.arrayBuffer()),
-      contentType: inferContentType(source.filename, source.file.type, file.type),
-    };
-  }
-  return await readRemote(file.path, attachmentMachine(file.path) ?? fallbackOwner);
 }

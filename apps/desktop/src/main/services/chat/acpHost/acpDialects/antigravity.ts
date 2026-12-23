@@ -479,6 +479,12 @@ export const antigravityDialect = defineAcpDialect({
   // A session agy cannot read fails every `session/load` with -32603, and one
   // that takes agy down does so on every try: either opens a new session.
   loadFailureOpensNewSession: true,
+  // Before it opens a session agy asks Google for its flags, with no time
+  // limit. While Google's service has trouble (503s, calls left without an
+  // answer; seen 2026-12-23 on 1.5.32), one lost call hangs that process for
+  // good, and the next process gets its answer. A healthy open takes about
+  // 3 s, the first one on a small cloud computer 8 s.
+  sessionOpenTriesMs: [20_000, 20_000, 20_000, 60_000],
   // agy saves every session as a conversation, and has no ACP delete (1.5.32).
   probeReusesSession: true,
   // `ask_question` ends the turn; the answer is the next message.

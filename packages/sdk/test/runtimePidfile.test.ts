@@ -244,7 +244,7 @@ describe("reclaimStaleRuntime", () => {
     expect(kill).not.toHaveBeenCalledWith(4242, "SIGKILL");
   });
 
-  it("refuses to act on a pidfile naming this very process", async () => {
+  it("clears a pidfile naming this very process: its runtime was a child, so it is gone", async () => {
     const home = makeHome();
     await writeRuntimePidfile(home, {
       pid: process.pid,
@@ -261,8 +261,11 @@ describe("reclaimStaleRuntime", () => {
       sleep: noSleep,
       processStartedAt: recentStart,
     });
-    expect(outcome).toMatchObject({ action: "left", pid: process.pid });
+    // A container starts the same processes each time, so it can hand the dead
+    // runtime's pid to the next host on every start.
+    expect(outcome).toMatchObject({ action: "none" });
     expect(kill).not.toHaveBeenCalled();
+    expect(fs.existsSync(runtimePidfilePath(home))).toBe(false);
   });
 
   it("clears a pidfile whose process is already gone", async () => {
@@ -287,7 +290,10 @@ describe("reclaimStaleRuntime", () => {
     expect(fs.existsSync(runtimePidfilePath(home))).toBe(false);
   });
 
-  it("never kills a recycled pid that predates the pidfile", async () => {
+  it.each([
+    ["a day before", "2026-08-29T12:00:00.000Z"],
+    ["a day after", "2026-08-31T12:00:00.000Z"],
+  ])("never kills a recycled pid whose process started %s the pidfile", async (_when, startedAt) => {
     // THE case this corroboration exists for. Host is SIGKILLed so the pidfile
     // survives; the orphan is reaped; days later the OS hands that pid to the
     // user's editor. Endpoint matches (it is our own home), the process is
@@ -307,8 +313,7 @@ describe("reclaimStaleRuntime", () => {
       kill,
       probeEndpoint: async () => false,
       sleep: noSleep,
-      // Started a day BEFORE the pidfile was written: cannot be our runtime.
-      processStartedAt: async () => new Date("2026-08-29T12:00:00.000Z"),
+      processStartedAt: async () => new Date(startedAt),
     });
     expect(outcome).toMatchObject({ action: "left" });
     expect((outcome as { reason: string }).reason).toMatch(/recycled/);

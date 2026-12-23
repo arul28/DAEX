@@ -941,13 +941,14 @@ vi.mock("../ai/localModelDiscovery", () => ({}));
 
 vi.mock("../git/git", () => {
   const runGit = vi.fn(async (_args: string[], _options?: unknown) => ({ stdout: "", stderr: "", exitCode: 0 }));
+  const gitStdoutOrThrow = (result: { stdout: string; stderr: string; exitCode: number }, args: string[]): string => {
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args.join(" ")} failed`);
+    return result.stdout;
+  };
   return {
     runGit,
-    runGitOrThrow: vi.fn(async (args: string[], options: unknown) => {
-      const result = await runGit(args, options as never);
-      if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args.join(" ")} failed`);
-      return result.stdout;
-    }),
+    gitStdoutOrThrow,
+    runGitOrThrow: vi.fn(async (args: string[], options: unknown) => gitStdoutOrThrow(await runGit(args, options as never), args)),
   };
 });
 

@@ -936,6 +936,8 @@ function startCliSessionArgs(record: Record<string, unknown>): Record<string, un
   return {
     laneId: record.laneId,
     provider: runtimeProvider ?? providerFromToolType(record.toolType),
+    // The chat's Terminal tool names its chat, so the terminal is a part of that chat there too.
+    ...(record.toolType === "shell" && record.chatSessionId ? { chatSessionId: record.chatSessionId } : {}),
     title: record.title,
     initialInput: runtimeProvider
       ? launch.initialPrompt ?? record.initialInput ?? null

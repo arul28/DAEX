@@ -1,4 +1,5 @@
 import type { DeeplinkTarget } from "../../../shared/deeplinks";
+import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
 import { createLinkStash } from "./linkStash";
 
 // The link a visitor arrived with, held across sign-in and the welcome page.
@@ -31,7 +32,16 @@ const stash = createLinkStash<DeeplinkTarget>({
     : null),
 });
 
+/** A page of DAEX Upstream has no deeplink target: its address is the link. */
+const upstreamPage = createLinkStash<string>({
+  key: "ade-web:pending-upstream-page",
+  ttlMs: PENDING_TARGET_TTL_MS,
+  parse: (value) => (typeof value === "string" && isUpstreamRoute(value) ? value : null),
+});
+
+/** Keeps this link and forgets the one before it, an Upstream page too. */
 export function stashPendingTarget(target: DeeplinkTarget | null, nowMs = Date.now()): void {
+  upstreamPage.remove();
   try {
     // Links stashed before the move to localStorage must not resurface later.
     sessionStorage.removeItem(PENDING_TARGET_KEY);
@@ -44,4 +54,13 @@ export function stashPendingTarget(target: DeeplinkTarget | null, nowMs = Date.n
 
 export function readPendingTarget(nowMs = Date.now()): DeeplinkTarget | null {
   return stash.read(nowMs);
+}
+
+export function stashPendingUpstreamPage(path: string): void {
+  stashPendingTarget(null);
+  upstreamPage.write(path);
+}
+
+export function readPendingUpstreamPage(): string | null {
+  return upstreamPage.read();
 }

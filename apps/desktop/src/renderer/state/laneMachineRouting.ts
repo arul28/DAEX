@@ -58,10 +58,12 @@ import {
   useAppStore,
   useRootAppStore,
   type CrossMachineMachineLanes,
+  type CrossMachinePrsEntry,
 } from "./appStore";
 import { listedLanesOfMachine } from "./cloudRestingRows";
 import { useCrossMachineLaneSync } from "./crossMachineLanes";
 import { LANES_MACHINE_FILTER_ALL } from "./laneMachineFilterIds";
+import { useMachinesWithoutUpstream } from "./upstreamLanes";
 
 /** One version, or both when the machine's app and brain drift ("1.2.123 · brain 1.2.125"). */
 function connectionVersionLabel(
@@ -753,6 +755,8 @@ function buildAdeCloudLaneGroup(
   };
 }
 
+const NO_MACHINES: Record<string, CrossMachinePrsEntry> = {};
+
 /**
  * Every lane of the active project's repo on every machine, each tagged with
  * its machine, online state, binding and pin.
@@ -766,13 +770,13 @@ export function useAllMachineLanes(active = true): AllMachineLanes {
   useCrossMachineLaneSync(active);
   const activeBinding = useAppStore((state) => state.projectBinding);
   const activeLanes = useAppStore((state) => state.lanes);
-  const machines = useRootAppStore((state) => state.crossMachinePrsByMachineId);
+  const machines = useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachinePrsByMachineId) ?? NO_MACHINES);
   const cloudIndex = useAdeCloudLaneComputers();
   return useMemo(
     () => buildAllMachineLanes({
       activeBinding: activeBinding ?? null,
       activeLanes,
-      machines: machines ?? {},
+      machines,
       adeCloud: { computers: cloudIndex.computers, cloudComputers: cloudIndex.cloudComputers },
     }),
     [activeBinding, activeLanes, machines, cloudIndex],

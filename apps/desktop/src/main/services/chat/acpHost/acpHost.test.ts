@@ -248,7 +248,6 @@ describe("dialect capability declarations", () => {
 // Spawn plans
 // ─────────────────────────────────────────────────────────────────────────────
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Handshake and lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
@@ -527,11 +526,19 @@ describe("session entry policy", () => {
     });
   });
 
-
-
-
-
-
+  it("opens a stored session on a fresh process when the agent hangs, and leaves the other chat on the first one alone", async () => {
+    const agents: MockAcpAgent[] = [];
+    const spawnOverride = () => {
+      const hangs = agents.push(createMockAcpAgent()) === 1;
+      agents.at(-1)!.on(ACP_METHOD.sessionNew, respondWithSession("other-chat"));
+      agents.at(-1)!.on(ACP_METHOD.sessionResume, hangs ? () => new Promise(() => {}) : () => ({ result: {} }));
+      return agents.at(-1)!.child;
+    };
+    const harness = makeHarness({ ...acpDialectFor("antigravity"), sessionOpenTriesMs: [20, 5_000] });
+    await withDeadline("other chat", harness.open({ spawnOverride }));
+    expect(await withDeadline("open", harness.open({ existingSessionId: "kept-session", spawnOverride }))).toMatchObject({ sessionId: "kept-session", entryPlan: { mode: "resume" } });
+    expect([agents.length, harness.exits.length]).toEqual([2, 0]);
+  });
 
   it("sends the grok auto-mode neutralizer after session/new, not before", async () => {
     const harness = makeHarness(grokDialect);
@@ -1289,8 +1296,6 @@ describe("slash command advertisement", () => {
     expect(seen[1]).toHaveLength(2);
   });
 
-
-
   it("reports config options and mode changes through the typed callback", () => {
     const snapshots: Array<{ currentModeId: string | null; count: number }> = [];
     const translator = createAcpEventTranslator({
@@ -1364,8 +1369,6 @@ describe("session config", () => {
     // As the runtime sets it: the dialect's value, else the ladder word.
     expect(kimiDialect.nativeModeValue?.(acpWord) ?? acpWord).toBe(chatMode);
   });
-
-
 
 });
 
@@ -1863,7 +1866,6 @@ describe("unsupervised session invariant", () => {
     expect(notices(harness)).toHaveLength(0);
   });
 
-
   it("stays silent for a read-only turn, because reads never prompt anywhere", async () => {
     const harness = makeHarness(grokDialect);
     writingTurn(harness, "read");
@@ -2170,7 +2172,6 @@ describe("cancel", () => {
     expect(outcome.interrupted).toBe(true);
   });
 
-
   it("reports an uncancelled turn as not interrupted", async () => {
     const harness = makeHarness(qwenDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, () => ({ result: { stopReason: "end_turn" } }));
@@ -2341,7 +2342,6 @@ describe("close and eviction", () => {
     await withDeadline("close again", session.close("second"));
     expect(harness.agent.methodsReceived().filter((method) => method === ACP_METHOD.sessionClose)).toHaveLength(1);
   });
-
 
 });
 

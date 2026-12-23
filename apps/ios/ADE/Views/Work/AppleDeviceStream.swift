@@ -1207,6 +1207,8 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
   @MainActor var onError: ((AppleStreamSocketFailure) -> Void)?
   @MainActor var onStats: ((AppleStreamNetworkStats) -> Void)?
   @MainActor var onPosture: ((AppleStreamPosture) -> Void)?
+  /// The host's `{t:"control"}` note: this viewer's control is `taken` or `ended`.
+  @MainActor var onControlNote: ((String) -> Void)?
   /// The connection the main actor asked for last. `connect` and `close` both
   /// change it, so a callback of an earlier one is dropped.
   @MainActor private(set) var connection = 0
@@ -1292,7 +1294,12 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
   /// Dispatched on `inputQueue` directly to the live WebSocket task so touch
   /// uplink never sits behind video frame parsing/decoding on `queue`.
   func sendLiveTouch(gestureId: Int, phase: String, screenId: Int?, samples: [[Double]]) {
-    let text = Self.encodeLiveTouchJSON(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples)
+    sendLiveInput(Self.encodeLiveTouchJSON(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples))
+  }
+
+  /// One finished live input message (`LiveSurfaceInput`), on the same lane as
+  /// a touch: fire and forget, in order, never behind the video.
+  func sendLiveInput(_ text: String) {
     inputQueue.async { [weak self] in
       guard let task = self?.currentTask() else { return }
       task.send(.string(text)) { _ in }
@@ -1463,6 +1470,10 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
     }
     if let posture = AppleStreamPosture(control: object) {
       deliver { $0.onPosture?(posture) }
+      return
+    }
+    if object["t"] as? String == "control", let state = object["state"] as? String {
+      deliver { $0.onControlNote?(state) }
       return
     }
     // The host explaining itself: its own sentence, never redialed.

@@ -23,6 +23,7 @@
 
 import { useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  Cloud,
   GitBranch,
   GearSix,
   GitPullRequest,
@@ -149,6 +150,7 @@ const KIND_ICONS: Partial<Record<Chip["kind"], Icon>> = {
   browser_tab: Globe,
   setting: GearSix,
   place: SignIn,
+  cloud: Cloud,
 };
 
 const ICON_MARK_CLASS = "inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center opacity-80";

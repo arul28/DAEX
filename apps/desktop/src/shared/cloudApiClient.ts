@@ -119,7 +119,9 @@ import {
   type CloudRemoteSignInStatus,
   type CloudServerLaunchRequest,
   type CloudBotLaunchRequest,
+  type CloudRunnerLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
+import type { CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamStart, CloudUpstreamTask } from "../../../account-directory/src/cloud/contract";
 import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
@@ -516,6 +518,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** `enabled` false with `readOnly` true: blocked, but reading works (`reason` is the server's sentence). */
     access: () => request<CloudAccess>("GET", CLOUD_PATHS.access),
     account: () => request<CloudAccountState>("GET", CLOUD_PATHS.account, { conditional: true }),
+    /** DAEX Upstream's page. Null: it does not reach this account, or an older server. */
+    upstreamHome: () => orNullOn404(() => request<CloudUpstreamHome>("GET", CLOUD_PATHS.upstream, { conditional: true })),
+    /** One issue with its text and comments. A refusal says why it is not offered. */
+    upstreamIssue: (repo: string, number: number) =>
+      request<CloudUpstreamIssueDetail>("GET", `${CLOUD_PATHS.upstreamIssue}?repo=${encodeURIComponent(repo)}&number=${number}`, { conditional: true }),
+    upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**
      * Enter a friend's invite (a link or the code) for this account
      * (`POST /cloud/referrals/redeem`). A refusal throws `CloudApiError` with
@@ -598,7 +606,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * message, Small). A scout's own computer is `CloudBotLaunchRequest`
      * (`kind: "bot"`).
      */
-    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest) =>
+    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest) =>
       request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */

@@ -18,6 +18,7 @@ import { wokenMachineConnectWaitMs } from "../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../shared/cloudMac";
 import { rootAppStoreApi } from "./appStore";
 import { adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, cloudLaneIndexFresh } from "./adeCloudLaneIndex";
+import { getChatLaunchEntry } from "./chatLaunchStore";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { sameRepositoryNow } from "./accountProjectListStore";
@@ -1244,7 +1245,7 @@ export function savedChatAwareAgentChatApi(api: AgentChatApi): AgentChatApi {
     // Loaded on use: that module reads this one.
     const { editSavedCloudSessions } = await import("./cloudSavedSessionEdits");
     await editSavedCloudSessions(location.machineKey, [location.chatId], edit, pin);
-  });
+  }, (chatId) => getChatLaunchEntry(chatId)?.snapshot ?? null);
   wrappedApis.set(api, wrapped);
   return wrapped;
 }

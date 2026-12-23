@@ -189,8 +189,9 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
  * always-allow rules / agent limits) inside the cloud domain itself.
  */
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
-  "create", "resize", "update", "copy", "move", "delete", "set_limits", "wake",
+  "resize", "update", "delete", "set_limits", "wake",
   "lane_launch", "lane_start", "lane_delete", "lane_free",
+  "runner_ensure", "runner_stop",
   "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
 ]);
 
@@ -212,6 +213,8 @@ export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
   // Out-of-chat approval cards (terminal CLI / DAEX MCP): person-only reads and answers.
   "pending_approvals",
   "respond_approval",
+  // Borrowed DAEX Cloud runner status (read-only, scoped to the host-stamped calling chat).
+  "runner_status",
 ]);
 
 const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);
@@ -717,6 +720,10 @@ export type CloudMachine = {
    * server's units; worded with `CloudUnitWords.milli`. Absent from an older server.
    */
   usedMilli?: number | null;
+  /** The local chat borrowing this computer as a runner, or null. */
+  runnerChatId?: string | null;
+  /** Optional repository origin cloned into this borrowed runner at boot. */
+  runnerProjectOrigin?: string | null;
 };
 
 /**
@@ -1218,6 +1225,12 @@ export function cloudHoursShownMilli(account: CloudAccountState | null | undefin
 
 /** The name DAEX shows for a computer it made with no lane name (`cloudMachineCreator`). */
 export const CLOUD_MACHINE_DEFAULT_NAME = `${BRAND.CLOUD_NAME} computer`;
+
+/** A cloud computer's name as DAEX saves it: one line, at most 60 characters. */
+export function normalizeCloudMachineName(raw: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+  return cleaned || CLOUD_MACHINE_DEFAULT_NAME;
+}
 
 /**
  * True for the name DAEX gives a computer with no lane name, under either

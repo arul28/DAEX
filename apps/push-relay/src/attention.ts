@@ -3519,8 +3519,13 @@ async function handleSnapshot(
   const responseRevision = Number.isFinite(boundary)
     ? Math.min(headRevision, boundary)
     : headRevision;
+  // Live items never wait for old tombstones: with many of them, a new reader
+  // would get its newest chats only with a later poll. The cursor stays at the
+  // last tombstone sent, so the next read repeats these items (readers merge
+  // by id) and no tombstone is skipped.
+  const itemRevision = Math.min(headRevision, itemBoundary);
   const responseItemRows = itemRowResults.filter(
-    (row) => row.account_revision <= responseRevision,
+    (row) => row.account_revision <= itemRevision,
   );
   const responseTombstoneRows = tombstoneRowResults.filter(
     (row) => row.account_revision <= responseRevision,

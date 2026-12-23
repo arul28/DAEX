@@ -532,8 +532,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // coarse outcomes and nothing about the lane, the chat, or the screen.
   "mac_desktop",
   // The same three coarse outcomes for the lane's App Control session: one
-  // started, an agent drove it, or a recording was filed as proof.
+  // started, an agent drove it, or a recording was filed as proof. Plus a live
+  // view of it opened, as video or as pictures.
   "app_control",
+  // A live view of a browser tab opened from another device or window, as
+  // video or as pictures. Never the page, its URL or title, or the viewer.
+  "browser_live_view",
   // Whether agents use the user's own browser (`ade browser attach`): one
   // coarse `started` outcome. Never the browser, machine, tab, URL, or chat.
   "user_browser",
@@ -1224,6 +1228,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // being created; these two are an agent driving it and a recording filed
     // as proof. A fourth spelling is dropped, not widened.
     "agent_drove", "recorded",
+    // A live view of App Control or a browser tab: encoded video, the picture
+    // fallback where no encoder runs, and somebody taking control in it.
+    "viewed_video", "viewed_pictures", "took_control",
     // The Apple panel's facts (`apple_device`), closed in
     // `APPLE_DEVICE_ANALYTICS_OUTCOMES`.
     ...APPLE_DEVICE_ANALYTICS_OUTCOMES,
@@ -1309,7 +1316,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // What a saved computer-use sequence did (`cua_replay`).
     ...CUA_REPLAY_OUTCOMES,
     // Focus Home prompt blocked & auto-open cloud chat outcomes.
-    "blocked", "deferred_hidden", "connect_failed",
+    "blocked",
     // Artifacts auto-save skipped-file categories (never file names or paths).
     "large_file", "secret_file", "large_and_secret",
     // On-demand project copy outcomes (`project_copy`).

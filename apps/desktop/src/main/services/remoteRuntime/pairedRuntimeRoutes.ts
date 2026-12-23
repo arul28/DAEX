@@ -50,8 +50,16 @@ export function prioritizeRaceRoutes<T extends { endpoint: string; kind: string;
     }
   }
   if (best) routes.unshift(...routes.splice(best, 1));
-  const relay = routes.findIndex((route) => !route.failing && route.kind === "relay");
-  if (relay > 2) routes.splice(2, 0, ...routes.splice(relay, 1));
+  const healthyRelay = routes.findIndex((route) => !route.failing && route.kind === "relay");
+  if (healthyRelay > 2) {
+    routes.splice(2, 0, ...routes.splice(healthyRelay, 1));
+  } else if (healthyRelay < 0) {
+    // When a cloud machine's relay briefly marked failing after sleeping (4501),
+    // still keep it inside the early race window rather than behind unreachable
+    // container-private LAN candidates.
+    const anyRelay = routes.findIndex((route) => route.kind === "relay");
+    if (anyRelay > 2) routes.splice(2, 0, ...routes.splice(anyRelay, 1));
+  }
   return routes;
 }
 
@@ -228,8 +236,11 @@ export function orderPairedCandidates(
     ...candidates.filter(
       (candidate) => !candidate.failing && candidate.kind === "relay",
     ),
+    // On a relay-only (e.g. cloud) machine whose relay hit 4501 while sleeping,
+    // keep relay ahead of unverified private LAN routes (`afterRelay`).
+    ...candidates.filter((candidate) => candidate.failing && candidate.kind === "relay"),
     ...candidates.filter((candidate) => !candidate.failing && candidate.afterRelay),
-    ...candidates.filter((candidate) => candidate.failing),
+    ...candidates.filter((candidate) => candidate.failing && candidate.kind !== "relay"),
   ];
 }
 
@@ -396,8 +407,11 @@ export function buildPairedEndpointCandidates(args: {
   }
 
   const machine = {
+    // A cloud machine's relay still counts as the machine's proven route even
+    // after 4501 HOST_OFFLINE failures during sleep; otherwise a fresh wake
+    // demotes relay behind unreachable container-private 10.x LAN addresses.
     relayAnswered: candidates.some(
-      (candidate) => candidate.kind === "relay" && candidate.lastSucceededAt != null && !candidate.failing,
+      (candidate) => candidate.kind === "relay" && candidate.lastSucceededAt != null,
     ),
     // Any saved direct route that ever answered, also one no longer in the list.
     directAnswered: [...successByEndpoint.keys()].some(
@@ -415,14 +429,20 @@ export function buildPairedEndpointCandidates(args: {
   };
   const routeRank = (candidate: PairedRuntimeEndpointCandidate): number =>
     candidate.afterRelay ? rank.relay + 1 : rank[candidate.kind];
+  const tier = (candidate: PairedRuntimeEndpointCandidate): number => {
+    if (!candidate.failing && !candidate.afterRelay) return 0;
+    if (candidate.failing && candidate.kind === "relay") return 1;
+    if (!candidate.failing && candidate.afterRelay) return 2;
+    return 3;
+  };
   return candidates
     .sort(
       (left, right) =>
-        Number(left.failing) - Number(right.failing) ||
+        tier(left) - tier(right) ||
         // Among failing routes, the one that answered most recently goes first.
         // A failing route's last answer predates its last failure, so this
         // puts a route that answered after another's failure in front of it.
-        (left.failing
+        (left.failing && right.failing
           ? (right.lastSucceededAt ?? 0) - (left.lastSucceededAt ?? 0)
           : 0) ||
         routeRank(left) - routeRank(right) ||

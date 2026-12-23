@@ -1,8 +1,15 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  lockOwnerIsGone,
+  processStartId,
+  releaseLockFile,
+  tryClaimLockFile,
+  type LockFileClaim,
+} from "../../../desktop/src/main/services/shared/lockFile";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLock } from "./exclusiveFileLock";
 
 const tempDirs: string[] = [];
@@ -48,23 +55,6 @@ describe("withExclusiveFileLock", () => {
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 
-  it("reaps a lock whose recorded pid was reused by a live process", async () => {
-    const lockPath = tempLockPath();
-    // The pid is alive, but it cannot be the writer: the lock predates this
-    // boot, so whichever identity rule answers, the holder is gone.
-    fs.writeFileSync(lockPath, JSON.stringify({ id: "older-owner", pid: process.pid }));
-    const beforeBoot = new Date(Date.now() - os.uptime() * 1_000 - 120_000);
-    fs.utimesSync(lockPath, beforeBoot, beforeBoot);
-    let ran = false;
-
-    await withExclusiveFileLock(lockPath, async () => {
-      ran = true;
-    }, { waitMs: 1_000, label: "test lock" });
-
-    expect(ran).toBe(true);
-    expect(fs.existsSync(lockPath)).toBe(false);
-  });
-
   it("gives up with its named timeout error, and never runs the task, when the holder outlasts the wait", async () => {
     const lockPath = tempLockPath();
     let release!: () => void;
@@ -81,5 +71,117 @@ describe("withExclusiveFileLock", () => {
 
     release();
     await holder;
+  });
+});
+
+describe("the owner of a lock file", () => {
+  const HOUR_MS = 3_600_000;
+  const isExists = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "EEXIST";
+  let dir = "";
+  let lockPath = "";
+  let peer: ChildProcess;
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-lock-file-"));
+    lockPath = path.join(dir, "peer.lock");
+    // A live process that holds the lock, as an older build writes it.
+    peer = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const fd = fs.openSync(process.argv[1], "wx");
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+      process.stdout.write("held");
+      setInterval(() => fd, 1000);
+    `, lockPath], { stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise((resolve, reject) => {
+      peer.stdout!.once("data", resolve);
+      peer.once("exit", reject);
+    });
+  });
+
+  afterAll(async () => {
+    if (peer.exitCode === null && peer.signalCode === null) {
+      peer.kill();
+      await new Promise((resolve) => peer.once("exit", resolve));
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Windows tells by the open file instead, as the next test shows.
+  it.skipIf(process.platform === "win32")("tells a live holder from a later process with the same id", () => {
+    const pid = peer.pid!;
+    const startId = processStartId(pid);
+    const createdAtMs = Date.now() - 14 * HOUR_MS;
+    expect(startId).not.toBeNull();
+    // Held for hours by a process that still runs: never taken, whatever its age.
+    expect(lockOwnerIsGone({ id: "a", pid, startId, createdAtMs })).toBe(false);
+    expect(lockOwnerIsGone({ id: "a", pid, startId: `${startId}0`, createdAtMs })).toBe(true);
+    // An older build's lock names no start: written before this process began, so not by it.
+    expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs })).toBe(true);
+    expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() + HOUR_MS })).toBe(false);
+
+    // Written about when this process began: the clocks cannot tell, so only its age ends it.
+    const [now, uptime, ticks] = [Date.now(), os.uptime(), performance.now()];
+    const start = Number(startId!.split(":").at(-1));
+    const startedAtMs = process.platform === "linux" ? now - uptime * 1000 + start * 10 : start;
+    // Five seconds after the start, the process is clearly the holder. macOS drops the part of a
+    // second of a start, so at 200 ms it can be a later process, as it is at minus one second.
+    const areGone = () => [5_000, 200, -1_000].map((offsetMs) =>
+      lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: startedAtMs + offsetMs }));
+    let laterMs = 5 * 60_000;
+    const clocks = [
+      vi.spyOn(Date, "now").mockImplementation(() => now + laterMs),
+      vi.spyOn(os, "uptime").mockImplementation(() => uptime + laterMs / 1000),
+      vi.spyOn(performance, "now").mockImplementation(() => ticks + laterMs),
+    ];
+    try {
+      expect(areGone()).toEqual([false, false, false]);
+      laterMs = 11 * 60_000;
+      // The computer may have slept, and the holder with it: watch the lock first.
+      expect(areGone()).toEqual([false, false, false]);
+      laterMs += 6_000;
+      expect(areGone()).toEqual([false, true, true]);
+    } finally {
+      for (const clock of clocks) clock.mockRestore();
+    }
+  });
+
+  it("leaves a live holder's lock alone, takes it once that process is killed, and keeps it against itself", async () => {
+    expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
+
+    peer.kill("SIGKILL");
+    await new Promise((resolve) => peer.once("exit", resolve));
+    // A lock younger than a second is waited for in any case.
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: peer.pid, createdAt: new Date(Date.now() - 5_000).toISOString() }));
+
+    const claim = tryClaimLockFile(lockPath, isExists) as LockFileClaim;
+    expect(claim).toHaveProperty("id");
+    // This process's own id is on the lock, and here that does mean held.
+    expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
+    releaseLockFile(claim);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  // Windows never removes a lock that is open, so there nobody can take it over meanwhile.
+  it.skipIf(process.platform === "win32")("gives its claim up after a pause in which another process took the lock over", () => {
+    const pausedPath = path.join(dir, "paused.lock");
+    const now = Date.now;
+    let pausedMs = 0;
+    const other = JSON.stringify({ id: "other", pid: process.ppid, startId: processStartId(process.ppid) });
+    // The computer sleeps right after the file is made and before its owner is in it.
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+      if (pausedMs === 0 && fs.existsSync(pausedPath)) {
+        pausedMs = 60_000;
+        fs.unlinkSync(pausedPath);
+        fs.writeFileSync(pausedPath, other);
+      }
+      return now() + pausedMs;
+    });
+    try {
+      expect(tryClaimLockFile(pausedPath, isExists)).toHaveProperty("heldError");
+      expect(fs.readFileSync(pausedPath, "utf8")).toBe(other);
+    } finally {
+      clock.mockRestore();
+      fs.rmSync(pausedPath, { force: true });
+    }
   });
 });

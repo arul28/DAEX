@@ -84,6 +84,7 @@ import { deliverQueuedMessagesWithRetry, isFinalRefusal } from "./cloudLaunchMes
 import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady } from "./cloudLaunchSignInWait";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
+import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { providerFieldsNameAccess, type SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
@@ -145,7 +146,7 @@ export type CloudBootLaunchDeps = {
   /** Holds the computer awake from the join to the hand-off (nothing on its busy list sees them). */
   hold?: <T>(run: () => Promise<T>) => Promise<T>;
   /** Holds the computer awake for one named step, up to `ttlMs` (the provider sign-in wait outlasts `hold`'s limit). */
-  holdFor?: <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
+  holdFor?: HoldCloudWork;
   /** Told when the provider sign-in wait begins and ends: the first remote work during it goes to the server at once. */
   onSignInWait?: (waiting: boolean) => void;
   /**
@@ -664,20 +665,34 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       return;
     }
     const record = await api.launchStatus(launchId);
-    if (record.kind === "machine" || record.kind === "bot") {
-      // A computer with nothing on it (a move's new computer, a new one from
-      // the phone) or a scout's own computer (its brain restores the scout
-      // from the account copy): signed in and named on the computer above, it
-      // is done. The server takes it from here; a launch left joining would be
-      // failed and its computer deleted by the minute cron.
+    if (record.kind === "machine" || record.kind === "bot" || record.kind === "runner") {
+      // A computer with nothing on it (a move's new computer), a scout's home,
+      // or a borrowed local-chat runner: sign in and publish `ade_machine_key`
+      // first, then (for a runner naming a repository) warm-clone the repo from
+      // its snapshot before reporting `done` so the calling chat can drive it.
       await afterJoinDone;
       if (record.state === "cancelled" || record.state === "done" || record.state === "failed") {
         writeState(deps.stateFile, { launchId, phase: "ended" });
         return;
       }
-      const update: CloudLaunchStagesUpdate = { state: "done", stages: [doneStage("computer"), doneStage("join")] };
+      const stages: CloudLaunchStage[] = [doneStage("computer"), doneStage("join")];
+      const runnerOrigin = record.kind === "runner" ? record.runner?.projectOrigin?.trim() || null : null;
+      if (runnerOrigin) {
+        const repoLabel = runnerOrigin.replace(/^github\.com\//, "");
+        await report({ state: "joined", stages: [...stages, { id: "clone", status: "running", detail: repoLabel }] });
+        try {
+          const cloned = await deps.setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
+          if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
+          stages.push({ id: "clone", status: "done", detail: repoLabel });
+        } catch (error) {
+          // Best effort: the local chat can still push its work copy even if
+          // GitHub warm-clone failed (e.g. a local-only or non-GitHub repo).
+          logger.warn("cloud_boot_launch.runner_clone_skipped", { launchId, origin: runnerOrigin, error: errorText(error) });
+        }
+      }
+      const update: CloudLaunchStagesUpdate = { state: "done", stages };
       const landed = await reportFinal(report, update, sleep);
-      if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "machine" });
+      if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: record.kind });
       writeState(deps.stateFile, { launchId, phase: "ended", ...(landed ? {} : { unsent: update }) });
       return;
     }
@@ -1229,8 +1244,6 @@ async function follow(
   });
   return { phase: finalPhase, environmentClean };
 }
-
-type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
 
 /** What the brain hands a server launch at start (`runServe`). */
 export type CloudBootLaunchHost = {

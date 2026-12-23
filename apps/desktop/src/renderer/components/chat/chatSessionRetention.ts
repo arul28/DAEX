@@ -63,7 +63,7 @@ export const CHAT_SESSION_RETENTION_TTL_MS = 5 * 60 * 1000;
  * caller — a grid of tiles all hiding at once — from fanning out into one
  * subscription per session.
  */
-export const MAX_RETAINED_CHAT_SESSIONS = 2;
+export const MAX_RETAINED_CHAT_SESSIONS = 4;
 
 /**
  * Coalescing window for buffered envelopes. A hidden chat draws nothing, and

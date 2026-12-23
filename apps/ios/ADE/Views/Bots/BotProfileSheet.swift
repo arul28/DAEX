@@ -483,29 +483,25 @@ func botBrowsesOnItsScreen(home: BotHomeView, snapshot: BotComputerSnapshot?) ->
   home.kind == .cloud && snapshot?.owner?.isOwn != false
 }
 
-/// Shows a scout's tool live: the browser as a sheet, a screen full size. It
-/// goes on a view that stays while the scout's home reconnects.
+/// Shows a scout's tool live, full size: a tab of its browser, or its screen.
+/// It goes on a view that stays while the scout's home reconnects.
 struct BotToolPresenter: ViewModifier {
   @Binding var opened: OpenedBotTool?
   var onClosed: () -> Void = {}
 
   func body(content: Content) -> some View {
     content
-      .sheet(item: shown(onScreen: false), onDismiss: onClosed) { tool in
-        WorkToolsSheet(laneId: tool.laneId, tool: .browser, chatSessionId: tool.chatSessionId)
-          .presentationDetents([.large])
-          .presentationDragIndicator(.visible)
+      .fullScreenCover(item: $opened, onDismiss: onClosed) { tool in
+        if tool.onScreen {
+          MacDesktopViewer(laneId: tool.laneId, initialState: nil, chatSessionId: tool.chatSessionId)
+        } else {
+          WorkToolsSheet(
+            laneId: tool.laneId,
+            tool: .browser,
+            stage: WorkToolsBrowserStageHost(chatSessionId: tool.chatSessionId)
+          )
+        }
       }
-      .fullScreenCover(item: shown(onScreen: true), onDismiss: onClosed) { tool in
-        MacDesktopViewer(laneId: tool.laneId, initialState: nil, chatSessionId: tool.chatSessionId)
-      }
-  }
-
-  private func shown(onScreen: Bool) -> Binding<OpenedBotTool?> {
-    Binding(
-      get: { opened.flatMap { $0.onScreen == onScreen ? $0 : nil } },
-      set: { opened = $0 }
-    )
   }
 }
 

@@ -294,6 +294,16 @@ export type AgentMachineBridgeOptions = {
    */
   asleepForUse?: (machine: AdeAccountMachine) => Promise<boolean | null>;
   /**
+   * Brain-side guard for remote work calls (shells, screens, App Control,
+   * simulators, emulators, file sync): rejects borrowing another DAEX Cloud
+   * lane's computer (failing closed when the cloud list cannot be verified) and
+   * returns `{ allowAutoClone: true }` when targeting this chat's own runner.
+   */
+  checkRemoteWorkTarget?: (
+    machine: AdeAccountMachine,
+    callerChatSessionId: string | null,
+  ) => Promise<{ allowAutoClone?: boolean; forbidWake?: boolean } | void>;
+  /**
    * The account project an id names, as this machine last read the account's
    * list: its ids after merges and its repository addresses. With it, an id
    * also finds a folder there that has no account link yet (an older brain,
@@ -658,6 +668,21 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     }
   };
 
+  const isRemoteWorkTargetCall = (method: string, params: Record<string, unknown>): boolean => {
+    if (method !== "ade/actions/call") return false;
+    const name = typeof params.name === "string" ? params.name : "";
+    if (name === "work_copy_file" || name === "find_remote_work_copy" || name === "release_remote_work_copy") return true;
+    if (name !== "run_ade_action" || !isRecord(params.arguments)) return false;
+    const args = params.arguments;
+    if (isRecord(args.args) && isRecord(args.args.remoteWork)) return true;
+    const domain = typeof args.domain === "string" ? args.domain : "";
+    return domain === "ios_simulator"
+      || domain === "android_emulator"
+      || domain === "mac_desktop"
+      || domain === "app_control"
+      || (domain === "pty" && args.action === "create");
+  };
+
   const callOnce = async (input: MachineCallRequest, picked?: (machineKey: string) => void): Promise<MachineCallResult> => {
     const method = input.method.trim();
     const params = isRecord(input.params) ? { ...input.params } : {};
@@ -665,9 +690,17 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     const selected = await pool.selectMachine(input.machine);
     picked?.(selected.machineKey);
     if (pool.isThisMachine(selected)) throw new MachineIsLocalError(machineName(selected));
+    let allowAutoClone = false;
+    let forbidWake = false;
+    if (options.checkRemoteWorkTarget && isRemoteWorkTargetCall(method, params)) {
+      const checked = await options.checkRemoteWorkTarget(selected, input.caller?.chatSessionId?.trim() || null);
+      allowAutoClone = checked?.allowAutoClone === true;
+      forbidWake = checked?.forbidWake === true;
+    }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
+    // Borrowed DAEX Cloud runners (`forbidWake`) are never woken here behind `cloud.runner_ensure`'s approval gate.
     const acquired = await acquireWaking(selected, {
-      mayWake: input.wake ?? (input.clone === true || machineCallStartsComputer(method, params)),
+      mayWake: forbidWake ? false : (input.wake ?? (input.clone === true || machineCallStartsComputer(method, params))),
       wake: (target) => wakeIfSleepingCloudMachine(target, input.onWakeProgress),
       refuseIfAsleep: async (target) => {
         if (await asleepForUse(target)) {
@@ -748,10 +781,10 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
             const origin = peerGitRemoteIdentity(originUrl);
             if (origin) project = pickLiveCheckout(records.filter((row) => row.exists !== false && holdsRepositoryVia(row, origin, aliases)));
           }
-          if (!project && (!input.clone || scope.kind !== "repo")) throw error;
+          if (!project && ((!input.clone && !allowAutoClone) || scope.kind !== "repo")) throw error;
         }
       }
-      if (input.clone && scope.kind === "repo" && (!project || project.catalogVisibility === "system")) {
+      if ((input.clone || allowAutoClone) && scope.kind === "repo" && (!project || project.catalogVisibility === "system")) {
         try {
           await setUpThere(scope.originUrl, input.cloneDir);
         } catch (error) {

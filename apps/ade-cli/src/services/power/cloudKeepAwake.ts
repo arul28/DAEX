@@ -32,8 +32,60 @@ import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActi
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
 import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
 
+/**
+ * Every busy reason, and whether a move waits for it before it deletes this
+ * computer (`readComputerWorkForDelete`). True: it writes files or a chat, or
+ * carries something for one, so the delete would lose it. A new reason, a new
+ * hold's name too, picks its side here. One that is not here counts as work.
+ */
+export const MOVE_DELETE_WAITS_FOR = {
+  // Agents, and what sets a lane up for them.
+  chat: true,
+  agent_cli: true,
+  shell_agent_cli: true,
+  setup: true,
+  lane_setup: true,
+  lane_launch: true,
+  first_clone: true,
+  provider_sign_in: true,
+  // Something on its way to a chat, or from one.
+  chat_messages: true,
+  chat_message_sign_in: true,
+  outbox_delivery: true,
+  // This computer is being copied or moved, or its work is on its way to GitHub.
+  move: true,
+  copy: true,
+  push_work: true,
+  // A write another machine asked for that still runs.
+  remote_action: true,
+  // A read that failed, or a project still opening.
+  unknown: true,
+  // A command in a terminal: a dev server left running must not keep a computer whose work moved.
+  terminal: false,
+  terminal_watch: false,
+  // It makes room on a disk that goes away.
+  disk_grow_command: false,
+  // Copies for reading while the computer rests; the check reads the work itself.
+  save_for_rest: false,
+  // A person looking, or a timer: no work of its own. The check itself is use.
+  in_use: false,
+  cloud_phone: false,
+  waiting_on_person: false,
+  schedule: false,
+} as const satisfies Record<string, boolean>;
+
+export type CloudBusyReason = keyof typeof MOVE_DELETE_WAITS_FOR;
+
+/** Keeps the computer awake for one named step while `run` runs, up to `ttlMs`. */
+export type HoldCloudWork = <T>(
+  reason: CloudBusyReason,
+  ttlMs: number,
+  run: () => Promise<T>,
+  options?: { noteUse?: boolean | ((result: T) => boolean) },
+) => Promise<T>;
+
 /** Busy reason while the cross-scope outbox is actively delivering a child or scout completion. */
-export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
+export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery" satisfies CloudBusyReason;
 
 /**
  * Reasons that cleanly resume across a `disk_grow` restart (`chatAutoResume.ts`),
@@ -42,7 +94,7 @@ export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
  * lane setups, moves/copies, or chats waiting on a person's approval card) still
  * blocks an automatic restart.
  */
-const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set([
+const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set<CloudBusyReason>([
   "chat",
   "agent_cli",
   "in_use",
@@ -50,7 +102,7 @@ const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set([
   "disk_grow_command",
 ]);
 
-const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set([
+const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set<CloudBusyReason>([
   "terminal",
   "shell_agent_cli",
   "setup",
@@ -63,6 +115,8 @@ const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set([
 
 /** One ping a minute: a 5-minute timeout (the provider's shortest) survives four missed pings. */
 export const CLOUD_KEEP_AWAKE_INTERVAL_MS = 60_000;
+/** Debounce window for lightweight live `keep-awake.json` refreshes on chat/PTY/hold transitions. */
+export const CLOUD_KEEP_AWAKE_REFRESH_DEBOUNCE_MS = 200;
 /**
  * A timer (a scheduled wake-up, an automation) this close keeps the machine
  * awake. A later one is sent to ADE's account server, which wakes the machine
@@ -95,7 +149,7 @@ const PING_TIMEOUT_MS = 10_000;
  * person's taps go to the phone, so the brain sees no use of its own. The
  * account server counts it as a person's use, not the agent's work.
  */
-export const CLOUD_PHONE_BUSY_REASON = "cloud_phone";
+export const CLOUD_PHONE_BUSY_REASON = "cloud_phone" satisfies CloudBusyReason;
 
 /** Idle this long and the brain asks the server to sleep it; matches the chat process timer `SESSION_INACTIVITY_TIMEOUT_MS`. */
 export const CLOUD_IDLE_SLEEP_AFTER_MS = 3 * 60_000;
@@ -150,21 +204,27 @@ export const CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS = 5 * 60_000;
  */
 const FREEZE_WATCH_MS = 2_000;
 const FREEZE_WAKE_DRIFT_MS = 2_000;
-/** After the server's yes, a drift is asked about only after this long awake, or {@link FREEZE_DRIFT_SETTLE_WALL_MS} by the wall clock. */
+/**
+ * After the server's yes, a drift is asked about once the container has been
+ * awake this long (past the few seconds where the provider may still report
+ * `running` before freezing), or once {@link FREEZE_DRIFT_SETTLE_WALL_MS} has
+ * passed by the wall clock.
+ */
 const FREEZE_DRIFT_SETTLE_AWAKE_MS = 10_000;
-const FREEZE_DRIFT_SETTLE_WALL_MS = 2 * 60_000;
+const FREEZE_DRIFT_SETTLE_WALL_MS = 60_000;
 /**
  * With the ask still open, a drift (or a late look) on a Linux computer is
- * asked about only after this long awake since the ask, or
+ * asked about once awake this long since the ask, or
  * {@link FREEZE_DRIFT_SETTLE_WALL_MS} by the wall clock since it. The server
  * can sleep the computer before its yes arrives: the answer is lost, and the
  * dead connection holds the ask open until its timeout (minutes after the
  * wake, with the relay link closed). The server takes seconds to sleep it, so
  * an ask open this long awake is one the sleep already cut off.
  */
-const FREEZE_OPEN_ASK_SETTLE_AWAKE_MS = 30_000;
-/** Past the limit, the server is asked again this often while it says the sleep is under way. */
-const FREEZE_RECHECK_MS = 30_000;
+const FREEZE_OPEN_ASK_SETTLE_AWAKE_MS = 25_000;
+/** Progressive recheck backoff while the server still reports a sleep/stop under way. */
+const FREEZE_RECHECK_BACKOFF_MS = [5_000, 10_000, 15_000] as const;
+const FREEZE_RECHECK_MAX_MS = FREEZE_RECHECK_BACKOFF_MS[FREEZE_RECHECK_BACKOFF_MS.length - 1];
 /** The freeze's wall-clock end, past its limit: a backstop the watch never needs. */
 const FREEZE_BACKSTOP_SLACK_MS = 60_000;
 /** The longest the ask may stay open (the account client's lifecycle timeout): the backstop waits for its answer. */
@@ -544,6 +604,8 @@ export type CloudKeepAwakeOptions = {
     warn(event: string, data?: unknown): void;
   };
   intervalMs?: number;
+  /** Debounce window for `refreshState()` file updates (default {@link CLOUD_KEEP_AWAKE_REFRESH_DEBOUNCE_MS}). */
+  refreshDebounceMs?: number;
   now?: () => number;
 };
 
@@ -564,6 +626,23 @@ export type CloudKeepAwake = {
    * didn't count.
    */
   noteTyping(): boolean;
+  /**
+   * Lightweight debounced refresh of `keep-awake.json` from live `readBusy()`,
+   * with no pings, disk prune, or idle-sleep side effects (safe even while a
+   * full `tick()` awaits maintenance). Wired to chat/PTY/hold transitions so
+   * wait-for-idle readers see busy↔idle changes within ~200 ms instead of 60 s.
+   */
+  refreshState(): void;
+  /**
+   * Live in-memory busy snapshot for the `cloud.busyState` RPC, applying the
+   * exact same Mac `waiting_on_person` grace rules as `keep-awake.json`.
+   */
+  readBusyState(): Promise<{
+    busy: boolean;
+    reasons: string[];
+    waitingOnPerson?: boolean;
+    updatedAt: number;
+  }>;
   /** One check now (tests, and a host that knows work just started). */
   tick(): Promise<void>;
 };
@@ -591,13 +670,22 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   const instanceId = env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
   const paths = cloudKeepAwakePaths(options.adeHome);
   const intervalMs = Math.max(1_000, options.intervalMs ?? CLOUD_KEEP_AWAKE_INTERVAL_MS);
+  const refreshDebounceMs = Math.max(0, options.refreshDebounceMs ?? CLOUD_KEEP_AWAKE_REFRESH_DEBOUNCE_MS);
   const now = options.now ?? Date.now;
   const fetcher = options.fetch ?? ((url, init) => fetch(url, { ...init, redirect: "manual" }));
   let timer: ReturnType<typeof setInterval> | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshing = false;
+  let refreshPending = false;
   let ticking = false;
   let disposed = false;
-  /** busy, reasons and wake-URL presence as last written, so the file changes only when they do. */
+  /** busy, reasons, wake-URL presence, and waitingOnPerson as last written. */
   let lastState: string | null = null;
+  /** Wall time `keep-awake.json` was last written, so continuous work still refreshes `updatedAt`. */
+  let lastWrittenAt: number | null = null;
+  /** Monotonic sequence incremented before each `readBusy()` call so an older `tick()` never overwrites a newer `refreshState()`. */
+  let busyReadSeq = 0;
+  let latestPersistedSeq = 0;
   let lastPingAt: number | null = null;
   /** Work noted since the last check took it. Kept until one does, however late it runs. */
   let usedSinceTick = false;
@@ -663,6 +751,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     awakeMs: number;
     /** When the server may be asked again, and whether a read is in flight. */
     nextReadAt: number;
+    recheckAttempts: number;
     reading: boolean;
     /** A late look or a drift of the clocks (a wake, a stall, or a step of the wall clock): the server confirms which before the freeze lifts. */
     driftSeen: boolean;
@@ -738,12 +827,19 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    * stalled or the wall clock only stepped (a time correction) and the sleep
    * is still coming (hold).
    */
+  const nextFreezeRecheckDelayMs = (current: NonNullable<typeof freeze>): number => {
+    const index = Math.min(current.recheckAttempts, FREEZE_RECHECK_BACKOFF_MS.length - 1);
+    current.recheckAttempts += 1;
+    return FREEZE_RECHECK_BACKOFF_MS[index] ?? FREEZE_RECHECK_MAX_MS;
+  };
+
   const askServer = (current: NonNullable<typeof freeze>, why: "limit" | "drift"): void => {
     if (current.reading) return;
     current.reading = true;
-    if (why === "limit") current.nextReadAt = current.awakeMs + FREEZE_RECHECK_MS;
+    const recheckMs = why === "limit" ? nextFreezeRecheckDelayMs(current) : FREEZE_RECHECK_MAX_MS;
+    if (why === "limit") current.nextReadAt = current.awakeMs + recheckMs;
     // The door's wall-clock backstop must not open it while the answer is out or the sleep is coming.
-    freezeCloudComputerForIdleSleep(now(), FREEZE_RECHECK_MS + FREEZE_BACKSTOP_SLACK_MS);
+    freezeCloudComputerForIdleSleep(now(), recheckMs + FREEZE_BACKSTOP_SLACK_MS);
     void options.readSleepState!().then(
       (state) => {
         if (freeze !== current) return;
@@ -754,7 +850,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         if (why === "drift") {
           current.driftSeen = false;
           // The ask still open: a provider that reads the wake late is asked again, until the ask ends.
-          if (!current.answered) current.openAskRecheckAt = current.awakeMs + FREEZE_RECHECK_MS;
+          if (!current.answered) current.openAskRecheckAt = current.awakeMs + nextFreezeRecheckDelayMs(current);
           options.logger?.info("cloud.idle_sleep_clock_step", { awakeMs: current.awakeMs, askOpen: !current.answered });
           return;
         }
@@ -981,24 +1077,56 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     return held;
   };
 
-  /** Written on every change, so ADE (and a person on the box) can read why it is awake. */
-  const writeState = (busy: boolean, reasons: string[], hasWakeUrl: boolean) => {
+  /** Written on every change (and periodically while steady), so ADE can read fresh busy state. */
+  const writeState = (busy: boolean, reasons: string[], hasWakeUrl: boolean, waitingOnPerson = false) => {
     try {
       fs.mkdirSync(paths.dir, { recursive: true });
       const tmp = `${paths.state}.${process.pid}.tmp`;
+      const updatedAt = now();
       fs.writeFileSync(tmp, `${JSON.stringify({
         v: 1,
         pid: process.pid,
         busy,
         reasons,
         hasWakeUrl,
+        ...(waitingOnPerson ? { waitingOnPerson: true } : {}),
         lastPingAt,
         lastPingOk,
-        updatedAt: now(),
+        updatedAt,
       })}\n`, { mode: 0o600 });
       fs.renameSync(tmp, paths.state);
+      lastWrittenAt = updatedAt;
     } catch (error) {
       options.logger?.warn("cloud.keep_awake_state_write_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  const persistState = (
+    busy: boolean,
+    reasons: string[],
+    hasWakeUrl: boolean,
+    waitingOnPerson = false,
+    forceTimestamp = false,
+    readSeq?: number,
+  ): void => {
+    if (readSeq != null) {
+      if (readSeq < latestPersistedSeq) return;
+      latestPersistedSeq = readSeq;
+    }
+    const key = `${busy}|${reasons.join(",")}|${hasWakeUrl}|${waitingOnPerson}`;
+    if (key !== lastState) {
+      options.logger?.info("cloud.keep_awake_state", {
+        busy,
+        reasons,
+        hasWakeUrl,
+        ...(waitingOnPerson ? { waitingOnPerson: true } : {}),
+      });
+      lastState = key;
+      writeState(busy, reasons, hasWakeUrl, waitingOnPerson);
+      return;
+    }
+    if (forceTimestamp || lastWrittenAt == null || now() - lastWrittenAt >= intervalMs) {
+      writeState(busy, reasons, hasWakeUrl, waitingOnPerson);
     }
   };
 
@@ -1060,7 +1188,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // runs). Someone's work during the look ends the freeze at once
       // (`useEndsFreezeBeforeAsk`) and goes ahead; from the ask on, work is
       // refused at the door with `computer_sleeping`, before it changes anything.
-      freeze = { askedAt: null, answered: false, answeredAt: 0, answeredAwakeMs: 0, relayPaused: false, watch: null, lastLookAt: now(), lastLookMono: monotonicNow(), awakeMs: 0, nextReadAt: freezeLimitMs, reading: false, driftSeen: false, openAskRecheckAt: null, leaveAsk: null };
+      freeze = { askedAt: null, answered: false, answeredAt: 0, answeredAwakeMs: 0, relayPaused: false, watch: null, lastLookAt: now(), lastLookMono: monotonicNow(), awakeMs: 0, nextReadAt: freezeLimitMs, recheckAttempts: 0, reading: false, driftSeen: false, openAskRecheckAt: null, leaveAsk: null };
       freezeCloudComputerForIdleSleep(now(), Math.max(freezeLimitMs, FREEZE_ASK_TIMEOUT_MS) + FREEZE_BACKSTOP_SLACK_MS);
       // Busy is read again too: work that started during the save may not be in it.
       // A timer that changed during the save (a project done opening) is
@@ -1198,6 +1326,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     reportBoot();
     try {
       const url = readWakeUrl(paths.wakeUrl, instanceId);
+      const readSeq = ++busyReadSeq;
       let state: CloudKeepAwakeBusy;
       try {
         state = await options.readBusy();
@@ -1261,6 +1390,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         });
       }
       const at = now();
+      // Persist busy/idle state BEFORE slow maintenance awaits (cache prune, early
+      // disk grow, rest save, idle sleep) so wait-for-idle readers never see stale
+      // busy state while maintenance runs. Guarded by `readSeq` so a newer
+      // `refreshState()` write that finished during `syncTimedWake`/`ping` wins.
+      persistState(state.busy, state.reasons, url != null, state.waitingOnPerson === true, false, readSeq);
       // Time spent asleep doesn't count: woken, the machine gets its full three
       // minutes. A short sleep leaves no gap, so a check after an ask counts too.
       const gapWake = lastTickAt != null && at - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS;
@@ -1319,17 +1453,120 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         warnedNoUrl = true;
         options.logger?.info("cloud.keep_awake_no_wake_url", {});
       }
-      const key = `${state.busy}|${state.reasons.join(",")}|${url != null}`;
-      if (key !== lastState) {
-        options.logger?.info("cloud.keep_awake_state", { busy: state.busy, reasons: state.reasons, hasWakeUrl: url != null });
-        lastState = key;
-        writeState(state.busy, state.reasons, url != null);
-      }
     } finally {
       ticking = false;
     }
     // Work noted while this check ran, and no ping for it yet.
     if (usedSinceTick && pingIsDue()) await tick();
+  };
+
+  /**
+   * Pure derivation of effective busy state + reasons from a raw `readBusy()`
+   * reading, applying in-use, upcoming schedule, and Mac waiting-on-person
+   * grace without mutating any timer state (safe for read-only RPC callers).
+   */
+  const deriveBusy = (
+    raw: CloudKeepAwakeBusy,
+    opts: { includeInUse: boolean; serverHoldsSchedule: boolean; waitingSince: number | null; at: number },
+  ): { busy: boolean; reasons: string[]; waitingOnPerson: boolean } => {
+    const reasons = [...raw.reasons];
+    let busy = raw.busy;
+    if (opts.includeInUse && usedSinceTick && !reasons.includes("in_use")) {
+      busy = true;
+      reasons.push("in_use");
+    }
+    const nextWakeAt = liveWakeAt(raw.nextWakeAt);
+    if (nextWakeAt != null) {
+      const heldWindow = onMac ? CLOUD_MAC_KEEP_AWAKE_SCHEDULE_WINDOW_MS : CLOUD_KEEP_AWAKE_SCHEDULE_WINDOW_MS;
+      const window = opts.serverHoldsSchedule ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
+      if (nextWakeAt - opts.at < window && !reasons.includes("schedule")) {
+        busy = true;
+        reasons.push("schedule");
+      }
+    }
+    if (
+      onMac
+      && raw.waitingOnPerson === true
+      && !busy
+      && (opts.waitingSince == null || opts.at - opts.waitingSince < CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS)
+    ) {
+      busy = true;
+      if (!reasons.includes("waiting_on_person")) reasons.push("waiting_on_person");
+    }
+    return { busy, reasons, waitingOnPerson: raw.waitingOnPerson === true };
+  };
+
+  /**
+   * Lightweight file-only refresh: reads live busy state and updates
+   * `keep-awake.json` with zero side effects on pings, maintenance, or idle
+   * sleep timers. Safe to run even while `tick()` awaits slow maintenance.
+   */
+  const runRefreshState = async (): Promise<void> => {
+    if (!enabled || disposed) return;
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      do {
+        refreshPending = false;
+        if (!enabled || disposed) return;
+        const url = readWakeUrl(paths.wakeUrl, instanceId);
+        const readSeq = ++busyReadSeq;
+        let state: CloudKeepAwakeBusy;
+        try {
+          state = await options.readBusy();
+        } catch (error) {
+          options.logger?.warn("cloud.keep_awake_refresh_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        if (disposed) return;
+        const derived = deriveBusy(state, {
+          includeInUse: true,
+          serverHoldsSchedule: sentWake != null && sentWake !== "none",
+          waitingSince: waitingOnPersonSince,
+          at: now(),
+        });
+        persistState(derived.busy, derived.reasons, url != null, derived.waitingOnPerson, true, readSeq);
+      } while (refreshPending && !disposed);
+    } finally {
+      refreshing = false;
+    }
+  };
+
+  const readBusyState = async (): Promise<{
+    busy: boolean;
+    reasons: string[];
+    waitingOnPerson?: boolean;
+    updatedAt: number;
+  }> => {
+    const state = await options.readBusy();
+    const at = now();
+    const derived = deriveBusy(state, {
+      includeInUse: true,
+      serverHoldsSchedule: sentWake != null && sentWake !== "none",
+      waitingSince: waitingOnPersonSince,
+      at,
+    });
+    return {
+      busy: derived.busy,
+      reasons: derived.reasons,
+      ...(derived.waitingOnPerson ? { waitingOnPerson: true } : {}),
+      updatedAt: at,
+    };
+  };
+
+  const refreshState = (): void => {
+    if (!enabled || disposed) return;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      void runRefreshState();
+    }, refreshDebounceMs);
+    refreshTimer.unref?.();
   };
 
   return {
@@ -1345,6 +1582,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     dispose() {
       disposed = true;
       clearBootReportRetryTimer();
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = null;
+      refreshPending = false;
       if (freeze?.watch) clearInterval(freeze.watch);
       freeze?.leaveAsk?.();
       if (freeze) liftCloudIdleSleepFreeze(now());
@@ -1383,6 +1623,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       lastUseAt = at;
       return true;
     },
+    refreshState,
+    readBusyState,
     tick,
   };
 }
@@ -1397,7 +1639,7 @@ function holdFile(adeHome: string, reason: string): string {
  * (a first clone; the desktop writes the same file over exec for a move or copy).
  * Expires on its own so a crashed caller never keeps a machine awake.
  */
-export function holdCloudBusy(adeHome: string, reason: string, ttlMs: number): () => void {
+export function holdCloudBusy(adeHome: string, reason: CloudBusyReason, ttlMs: number): () => void {
   const file = holdFile(adeHome, reason);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });

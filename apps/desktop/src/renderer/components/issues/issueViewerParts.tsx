@@ -60,8 +60,9 @@ export function IssueViewerHeader({
   onRefresh: () => void;
   url: string | null;
   openLabel: string;
-  copyEntries: ContextMenuEntry[];
-  copyTitle: string;
+  /** The More menu. Absent: no menu. */
+  copyEntries?: ContextMenuEntry[];
+  copyTitle?: string;
   onViewAll?: () => void;
   onClose?: () => void;
 }) {
@@ -87,26 +88,28 @@ export function IssueViewerHeader({
             <ArrowSquareOut size={13} />
           </button>
         ) : null}
-        <button
-          type="button"
-          className="kit-icon-btn"
-          aria-label="More"
-          title={copyTitle}
-          disabled={copyEntries.length === 0}
-          onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect();
-            setMenu({ x: rect.right - 4, y: rect.bottom + 4 });
-          }}
-        >
-          <DotsThree size={14} weight="bold" />
-        </button>
+        {copyEntries ? (
+          <button
+            type="button"
+            className="kit-icon-btn"
+            aria-label="More"
+            title={copyTitle}
+            disabled={copyEntries.length === 0}
+            onClick={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              setMenu({ x: rect.right - 4, y: rect.bottom + 4 });
+            }}
+          >
+            <DotsThree size={14} weight="bold" />
+          </button>
+        ) : null}
         {onClose ? (
           <button type="button" className="kit-icon-btn" aria-label="Close" title="Close (Esc)" onClick={onClose}>
             <X size={13} />
           </button>
         ) : null}
       </span>
-      {menu ? (
+      {menu && copyEntries ? (
         <ContextMenu menu={menu} entries={copyEntries} onClose={() => setMenu(null)} label="Issue actions" portal />
       ) : null}
     </header>

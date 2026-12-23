@@ -248,6 +248,8 @@ export type CloudMachineCardActions = {
   onKeep?: () => void;
   onDeleteAnyway?: () => void;
   onDeleteLane?: () => void;
+  /** Override for the footer delete button label (defaults to "Delete lane"; borrowed runners say "Delete runner"). */
+  deleteLabel?: string;
   onFree?: () => void;
   onCloudPage: () => void;
   onManageAds?: () => void;
@@ -522,7 +524,7 @@ export function CloudMachineCard({
           )}
           right={actions.onDeleteLane ? (
             <CardButton variant="quiet" tone="danger" onClick={actions.onDeleteLane}>
-              <Trash size={11} aria-hidden="true" />Delete lane
+              <Trash size={11} aria-hidden="true" />{actions.deleteLabel ?? "Delete lane"}
             </CardButton>
           ) : null}
         />

@@ -243,6 +243,12 @@ export function parseAccountMachine(value: unknown): AdeAccountMachine | null {
     ...parseMachineInventory(value),
     ...parseMachinePower(value),
     ...parseMachineUpdate(value),
+    ...(isRecord(value.cloud)
+      && typeof value.cloud.state === "string"
+      && typeof value.cloud.stateAt === "number"
+      && Number.isFinite(value.cloud.stateAt)
+      ? { cloud: { state: value.cloud.state.slice(0, 32), stateAt: value.cloud.stateAt } }
+      : {}),
   };
 }
 

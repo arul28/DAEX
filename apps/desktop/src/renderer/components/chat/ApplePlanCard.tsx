@@ -37,7 +37,7 @@ import { BRAND } from "../../../shared/brand";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { withChatPin } from "./chatMachinePin";
-import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
+import { useAgentChatApi } from "./agentChatApi";
 import { showToast } from "../app/toast/toastStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { moveMenuFocus } from "../ui/ContextMenu";
@@ -45,6 +45,9 @@ import { Z_LAYERS } from "../ui/zLayers";
 import { CardError, CardReceipt } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
+import { BrandMark } from "../terminals/workToolBrandMarks";
+import { PromptCard, PromptCardFact, usePromptCardAsker } from "./PromptCard";
+import { IphoneArt } from "./promptCardArt";
 import "./applePlanCard.css";
 
 type TileKind = "mac" | "cloud" | "flight" | "link" | "expo" | "phone" | "shot" | "setup" | "watch";
@@ -371,7 +374,7 @@ export function ApplePlanComposer({
   onDecline: () => void | Promise<boolean>;
   chatProvider?: string | null;
 }) {
-  const scoutName = useChatPaneScope()?.scoutName;
+  const asker = usePromptCardAsker(null);
   const checkAgain = card.options.find((opt) => opt.id === "check-again") ?? null;
   // "Check again" and the checklist's fixes are not places to run the app:
   // each lives beside the line it helps.
@@ -451,19 +454,34 @@ export function ApplePlanComposer({
   ) : null;
 
   return (
-    <div className="ade-apple-plan-card" data-testid="apple-plan-card" role="region" aria-label={question}>
-      <div className="ade-apple-plan-head">
-        {scoutName ? <div className="ade-apple-plan-asker">{scoutName} is asking</div> : null}
-        {/* One line, never under 14px: a card too narrow for the full question at
-            14px shows the brain's shorter one instead. Only a long app name wraps. */}
-        <h3 className="ade-apple-plan-question">
+    <PromptCard
+      testId="apple-plan-card"
+      label={question}
+      asker={asker}
+      className="ade-apple-plan-card"
+      sky="62% 44%"
+      art={(
+        <IphoneArt
+          app={card.appName ?? null}
+          mark={card.intent === "ship" ? <TestFlightIcon size={44} /> : <BrandMark brand="apple" size={40} color="#17161f" />}
+        />
+      )}
+      question={(
+        // One line, never under 14px: a card too narrow for the full question at
+        // 14px shows the brain's shorter one instead. Only a long app name wraps.
+        <span className="ade-apple-plan-question">
           <span className="ade-apple-plan-question-full" style={{ "--q-len": question.length } as CSSProperties}>{question}</span>
           {narrowQuestion ? (
             <span className="ade-apple-plan-question-narrow" style={{ "--q-len": narrowQuestion.length } as CSSProperties}>{narrowQuestion}</span>
           ) : null}
-        </h3>
-        {explainer ? <p className="ade-apple-plan-explainer" title={explainer}>{explainer}</p> : null}
-      </div>
+        </span>
+      )}
+      onClose={() => void onDecline()}
+      closeLabel="Not now"
+      closeDisabled={responding}
+      closeTestId="apple-plan-close"
+    >
+      {explainer ? <PromptCardFact>{explainer}</PromptCardFact> : null}
 
       {card.checklist?.length ? (
         <section className="ade-apple-plan-section" aria-label="Before you can send it">
@@ -571,43 +589,37 @@ export function ApplePlanComposer({
         ) : null}
       </section>
 
-      <div className="ade-apple-plan-footer">
+      <div className="ade-pc-actions">
+        {setupOnly ? (
+          <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding}
+            onClick={() => answer(checkAgain!.id, false, false)} data-testid="apple-plan-confirm">
+            {responding ? <SpinnerGap size={13} className="ade-spin" /> : <ArrowClockwise size={13} weight="bold" aria-hidden />}
+            <span>Check again</span>
+          </button>
+        ) : (
+          <button type="button" className="ade-pc-btn" data-kind="primary"
+            disabled={responding || !selectedOption || blockers.length > 0 || needsModel}
+            title={blockers.length ? "Finish the steps above first" : needsModel ? "Choose a simulator model first" : undefined}
+            onClick={submit} data-testid="apple-plan-confirm">
+            {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
+            <span>{selectedOption ? actionLabel(selectedOption, paid, card.intent) : "Continue"}</span>
+          </button>
+        )}
+        <button type="button" className="ade-pc-btn" disabled={responding}
+          onClick={onDecline} data-testid="apple-plan-decline">
+          Not now
+        </button>
         {card.canRemember && !setupOnly ? (
-          <label className="ade-apple-plan-remember">
+          <label className="ade-apple-plan-remember ade-pc-push">
             <input type="checkbox" checked={rememberChoice} disabled={responding} data-testid="apple-plan-remember"
               onChange={(event) => setRememberChoice(event.target.checked)} />
             <span>Use this next time</span>
           </label>
-        ) : <span />}
-        <div className="ade-apple-plan-actions">
-          <button type="button" className="ade-apple-plan-secondary-btn" disabled={responding}
-            onClick={onDecline} data-testid="apple-plan-decline">
-            Not now
-          </button>
-          {setupOnly ? (
-            <button type="button" className="ade-apple-plan-primary-btn" disabled={responding}
-              onClick={() => answer(checkAgain!.id, false, false)} data-testid="apple-plan-confirm">
-              {responding ? <SpinnerGap size={13} className="ade-spin" /> : <ArrowClockwise size={13} weight="bold" aria-hidden />}
-              <span>Check again</span>
-            </button>
-          ) : (
-            <button type="button" className="ade-apple-plan-primary-btn"
-              disabled={responding || !selectedOption || blockers.length > 0 || needsModel}
-              title={blockers.length ? "Finish the steps above first" : needsModel ? "Choose a simulator model first" : undefined}
-              onClick={submit} data-testid="apple-plan-confirm">
-              {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
-              <span>{selectedOption ? actionLabel(selectedOption, paid, card.intent) : "Continue"}</span>
-            </button>
-          )}
-        </div>
+        ) : null}
       </div>
 
-      {error ? (
-        <div className="ade-apple-plan-error">
-          <CardError id="apple-plan-error" message={friendly(error, "Couldn’t use this option. Try another one.")} />
-        </div>
-      ) : null}
-    </div>
+      {error ? <CardError id="apple-plan-error" message={friendly(error, "Couldn’t use this option. Try another one.")} /> : null}
+    </PromptCard>
   );
 }
 

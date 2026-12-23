@@ -209,7 +209,7 @@ import {
   remoteAppControlFrameHoldKey,
   type RemoteAppControlFrameHold,
 } from "../shared/appControlFrameDemand";
-import { isUnsupportedAdeActionError } from "../shared/codedError";
+import { encodeCodedErrorMessage, isUnsupportedAdeActionError } from "../shared/codedError";
 import { normalizeSyncStatusLaneIds, settleLaneSyncStatuses } from "../shared/gitSyncStatuses";
 import { settlePrDetailBundle } from "../shared/prDetailBundle";
 import type { SceneStillRecord } from "../shared/chatScene";
@@ -245,7 +245,7 @@ import type {
   CtoCloudHomeEvent,
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
@@ -327,6 +327,13 @@ import type {
   WorkToolsReadObservationPreviewArgs,
   WorkToolsSetActiveToolArgs,
 } from "../shared/types/workTools";
+import {
+  SURFACE_STREAM_UNAVAILABLE_CODE,
+  type SurfaceControlGrant,
+  type SurfaceControlGrantArgs,
+  type SurfaceStreamTicket,
+  type SurfaceStreamTarget,
+} from "../shared/types/surfaceStream";
 import {
   WORK_TOOL_SHOW_REQUEST_EVENT,
   type WorkToolShowAck,
@@ -1355,6 +1362,7 @@ import type {
   AppleRecordStopArgs,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   MacDesktopActionResult,
   MacDesktopClaimArgs,
   MacDesktopClickArgs,
@@ -2007,10 +2015,12 @@ const agentChatSummaryCache =
   );
 
 const iosSimulatorStatusCache = createKeyedShortIpcCache<IosSimulatorStatus>(
-  () =>
-    callProjectRuntimeActionOr("ios_simulator", "getStatus", {}, () =>
-      iosSimulatorLocalFallback("getStatus", () => ipcRenderer.invoke(IPC.iosSimulatorGetStatus)),
-    ),
+  (key) => {
+    const args = parseBoundReadCacheArgs<Pick<IosSimulatorStatusArgs, "known">>(key, {});
+    return callProjectRuntimeActionOr("ios_simulator", "getStatus", { args }, () =>
+      iosSimulatorLocalFallback("getStatus", () => ipcRenderer.invoke(IPC.iosSimulatorGetStatus, args)),
+    );
+  },
   2_000,
 );
 
@@ -3887,6 +3897,16 @@ function callAppControlActionOr<T>(
   return callPinnedOrBoundRuntimeActionOr(pin, "app_control", action, request, local);
 }
 
+/** Input to the lane's app, or a switch of its window: names this window, so another device in control keeps it. */
+function driveAppControlOr<T>(
+  pin: OpenProjectBinding | null | undefined,
+  action: string,
+  args: object,
+  local: () => Promise<T>,
+): Promise<T> {
+  return callAppControlActionOr(pin, action, { args: { ...args, clientId: surfaceStreamClientId } }, local);
+}
+
 /**
  * The lane's Android emulator runs on the machine that owns the lane, so
  * every call is per-lane in exactly the way `callIosSimulatorActionOr`
@@ -5756,6 +5776,9 @@ function createLoopbackStreamUrlResolver(forwardTag: string) {
 
 const resolveAndroidEmulatorStreamUrl = createLoopbackStreamUrlResolver("android");
 const resolveMacDesktopStreamUrl = createLoopbackStreamUrlResolver("mac-desktop");
+const resolveSurfaceStreamUrl = createLoopbackStreamUrlResolver("live-view");
+/** Tells this window's live views from another window's, for who has control. */
+const surfaceStreamClientId = globalThis.crypto.randomUUID();
 
 /**
  * Lanes whose screencast frames a mounted viewer is painting, refcounted. Main
@@ -11625,15 +11648,16 @@ const adeBridge = {
   iosSimulator: {
     getStatus: async (
       pin?: OpenProjectBinding | null,
+      args: Pick<IosSimulatorStatusArgs, "known"> = {},
     ): Promise<IosSimulatorStatus> =>
       pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
-            {},
+            { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus")),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
     listDevices: async (
       pin?: OpenProjectBinding | null,
     ): Promise<IosSimulatorDevice[]> =>
@@ -12534,28 +12558,28 @@ const adeBridge = {
       args: AppControlClickArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "click", { args }, () =>
+      driveAppControlOr(pin, "click", args, () =>
         ipcRenderer.invoke(IPC.appControlClick, args),
       ),
     typeText: async (
       args: AppControlTypeTextArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "typeText", { args }, () =>
+      driveAppControlOr(pin, "typeText", args, () =>
         ipcRenderer.invoke(IPC.appControlTypeText, args),
       ),
     scroll: async (
       args: AppControlScrollArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "scroll", { args }, () =>
+      driveAppControlOr(pin, "scroll", args, () =>
         ipcRenderer.invoke(IPC.appControlScroll, args),
       ),
     dispatchKey: async (
       args: AppControlDispatchKeyArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "dispatchKey", { args }, () =>
+      driveAppControlOr(pin, "dispatchKey", args, () =>
         ipcRenderer.invoke(IPC.appControlDispatchKey, args),
       ),
     listTargets: async (
@@ -12572,11 +12596,8 @@ const adeBridge = {
       clearAround(
         () => appControlStatusCache.clear(),
         () =>
-          callAppControlActionOr(
-            pin,
-            "attachToTarget",
-            { args },
-            () => ipcRenderer.invoke(IPC.appControlAttachToTarget, args),
+          driveAppControlOr(pin, "attachToTarget", args, () =>
+            ipcRenderer.invoke(IPC.appControlAttachToTarget, args),
           ),
       ),
     // Recording: the same contract as Mac Desktop's (cap, idle cut, caption
@@ -12677,7 +12698,7 @@ const adeBridge = {
       clearAround(
         () => appControlStatusCache.clear(),
         () =>
-          callAppControlActionOr(pin, "switchWindow", { args }, () =>
+          driveAppControlOr(pin, "switchWindow", args, () =>
             appControlNeedsProjectRuntime("switchWindow"),
           ),
       ),
@@ -15375,9 +15396,6 @@ const adeBridge = {
   },
   cloud: {
     getStatus: (): Promise<CloudStatus | null> => ipcRenderer.invoke(IPC.cloudGetStatus),
-    onCreateProgress: bindEvent<CloudCreateProgress>(IPC.cloudCreateProgress),
-    cancelCreate: (requestId: string): Promise<{ cancelled: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudCancelCreate, { requestId }),
     listMachines: (): Promise<CloudMachinesResult | null> => ipcRenderer.invoke(IPC.cloudListMachines),
     /** True while this window is in front and the person moved or typed in the last few minutes. */
     personIsHere: (): Promise<boolean> => ipcRenderer.invoke(IPC.cloudPersonIsHere),
@@ -15471,12 +15489,6 @@ const adeBridge = {
     redeemInvite: (code: string): Promise<CloudInviteRedeemOutcome> => ipcRenderer.invoke(IPC.cloudRedeemInvite, { code }),
     openBillingPortal: (): Promise<{ opened: boolean }> => ipcRenderer.invoke(IPC.cloudOpenBillingPortal),
     openFreeUnlock: (): Promise<{ opened: boolean; unlocked: boolean }> => ipcRenderer.invoke(IPC.cloudOpenFreeUnlock),
-    copyMachine: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }): Promise<{ started: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudCopyMachine, args),
-    moveMachine: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }): Promise<{ started: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudMoveMachine, args),
-    reconnectMachine: (args: { requestId: string; instanceId: string }): Promise<{ started: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudReconnectMachine, args),
     /** ADE Cloud's status changed; read it again. */
     onStatusChanged: (cb: () => void): (() => void) => cloudStatusChangedFanout(() => cb()),
     /** Pending out-of-chat approval cards (terminal CLI and DAEX MCP). */
@@ -16298,6 +16310,7 @@ const adeBridge = {
         maxWidth?: number | null;
         viewport?: BuiltInBrowserRemoteViewport | null;
         ifNoneMatchCapturedAt?: string | null;
+        live?: boolean;
       },
       pin?: OpenProjectBinding | null,
     ): Promise<BuiltInBrowserRemoteTabFrame | null> => {
@@ -16316,8 +16329,40 @@ const adeBridge = {
       pin,
       "work_tools",
       "sendBrowserTabInput",
-      { args },
+      { args: { ...args, clientId: surfaceStreamClientId } },
       async () => ({ ok: false }),
+    ),
+    /**
+     * A single-use address for live video of a browser tab or the lane's app
+     * on the pinned machine. Rejects where that machine has none
+     * (`SURFACE_STREAM_UNAVAILABLE`, or an older DAEX without the action).
+     */
+    surfaceStreamTicket: async (
+      args: SurfaceStreamTarget,
+      pin?: OpenProjectBinding | null,
+    ): Promise<SurfaceStreamTicket> => {
+      const ticket = await callPinnedOrBoundRuntimeActionOr<SurfaceStreamTicket>(
+        pin,
+        "work_tools",
+        "surfaceStreamTicket",
+        { args: { ...args, clientId: surfaceStreamClientId } },
+        async () => { throw new Error(encodeCodedErrorMessage(SURFACE_STREAM_UNAVAILABLE_CODE, "Live video needs an open project.")); },
+      );
+      // The forward knows http addresses. It is the same port either way.
+      const resolved = await resolveSurfaceStreamUrl(ticket.url?.replace(/^ws:/, "http:") ?? null, pin);
+      if (resolved.error) throw new Error(resolved.error);
+      return { ...ticket, url: resolved.url?.replace(/^http:/, "ws:") ?? null };
+    },
+    /** Takes, renews or gives back control of what a ticket's viewer watches. */
+    surfaceControlGrant: async (
+      args: SurfaceControlGrantArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<SurfaceControlGrant> => callPinnedOrBoundRuntimeActionOr<SurfaceControlGrant>(
+      pin,
+      "work_tools",
+      "surfaceControlGrant",
+      { args: { ...args, clientId: surfaceStreamClientId } },
+      async () => { throw new Error(encodeCodedErrorMessage(SURFACE_STREAM_UNAVAILABLE_CODE, "Live video needs an open project.")); },
     ),
     /** Dev servers on the lane's machine; see `builtInBrowser.getDevServers`. */
     listDevServers: async (

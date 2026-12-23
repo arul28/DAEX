@@ -283,11 +283,14 @@ function logStep(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "use
     .catch((error: unknown) => reportCloudFailure("cloud.idle_cleanup_log_failed", { message: error instanceof Error ? error.message : "unknown" }));
 }
 
-const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id">>): string => {
+const labelOf = (computer: Pick<ComputerRow, "lane_name" | "name"> & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id">>): string => {
   if (computer.bot_id) {
     // A bot's computer is named "<bot name> · DAEX Scouts" (`launches.ts`): the email names the bot.
     const botName = computer.name?.split(" · ")[0]?.trim();
     return `The ${BRAND.CLOUD_NAME} computer for your ${BRAND.BOT_NOUN}${botName && botName !== BRAND.BOT_NOUN ? ` ${botName}` : ""}`;
+  }
+  if (computer.runner_chat_id) {
+    return `Your borrowed ${BRAND.CLOUD_NAME} runner`;
   }
   return computer.lane_name ? `The computer for ${computer.lane_name}` : computer.name ? `${computer.name}` : "A DAEX Cloud computer";
 };
@@ -308,6 +311,16 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
         `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
         `Its memory, skills and routines stay in your ${BRAND.NAME} account.`,
         `To keep it, open ${BRAND.NAME} and choose Keep it in Settings › ${BRAND.CLOUD_NAME}, or send your ${BRAND.BOT_NOUN} a message.`,
+      ].join("\n"),
+    };
+  }
+  if (computer.runner_chat_id) {
+    return {
+      subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
+      text: [
+        `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
+        `Your local chat and code on your own computer stay untouched.`,
+        `To keep it, open ${BRAND.NAME} and choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
       ].join("\n"),
     };
   }
@@ -359,6 +372,15 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
       text: [
         `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use.`,
         `Its memory, skills and routines stay in your ${BRAND.NAME} account. Your next message to it makes it a new computer.`,
+      ].join("\n"),
+    };
+  }
+  if (computer.runner_chat_id) {
+    return {
+      subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+      text: [
+        `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use.`,
+        `Your local chat and code on your own computer stay untouched. Run a tool with --machine cloud again whenever you need a fresh runner.`,
       ].join("\n"),
     };
   }

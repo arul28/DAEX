@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -155,6 +155,14 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   GITHUB_APP_TOKEN_KEY?: string;
   GITHUB_WEB_BASE_URL?: string;
   GITHUB_API_BASE_URL?: string;
+  /**
+   * The "DAEX Upstream" GitHub OAuth app (`upstreamGithub.ts`). With both, the
+   * server's reads of public repositories count against the app (5,000 an
+   * hour); without the secret they count against a shared address (60 an hour).
+   */
+  UPSTREAM_GITHUB_CLIENT_ID?: string;
+  /** Secret. */
+  UPSTREAM_GITHUB_CLIENT_SECRET?: string;
 };
 
 /** The deployed production Worker, where a missing secret or an email that can't be sent is a failure, not a setup. */
@@ -252,6 +260,12 @@ export type ComputerRow = {
   bot_id?: string | null;
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
+   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   */
+  runner_chat_id?: string | null;
+  runner_project_origin?: string | null;
   /** `freed`, `inactive`, `idle_cleanup` or `plan_limit` while a delete that keeps the lane runs: closing the row writes the lane's row. */
   lane_keep_reason?: string | null;
   /** Use facts (migration 0022, `diskUsage.ts`): the last disk measure, as JSON, and when it was taken. */
@@ -490,6 +504,10 @@ const REQUESTS_PER_MINUTE = {
   bot_reads: 60,
   /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */
   agent_ledger_write: 30,
+  /** DAEX Upstream's page and its issues (`upstream.ts`), kept apart from the starts. */
+  upstream_reads: 90,
+  /** Issues one account starts in DAEX Upstream. */
+  upstream_starts: 20,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */
@@ -845,24 +863,45 @@ export async function claimEvery(env: CloudDb, key: string, everyMs: number, now
  * `bot_id` / `bot_project_origin`, in one read. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
-export async function withBotLinks<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLinks<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+>(
   env: CloudDb,
   rows: T[],
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
-  const links = (await env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
-    .bind(JSON.stringify([...new Set(rows.map((row) => row.instance_id))])).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>()).results ?? [];
-  const byId = new Map(links.map((link) => [link.instance_id, link]));
+  const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
+  const [botRes, runnerRes] = await Promise.all([
+    env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
+    env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
+          return { results: [] as Array<{ instance_id: string; chat_id: string; project_origin: string | null }> };
+        }
+        reportCloudFailure("cloud.runner_links_read_failed", { message });
+        throw error;
+      }),
+  ]);
+  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
+  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
   for (const row of rows) {
-    const link = byId.get(row.instance_id);
+    const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
     row.bot_project_origin = link?.bot_project_origin ?? null;
+    const runner = runnerById.get(row.instance_id);
+    row.runner_chat_id = runner?.chat_id ?? null;
+    row.runner_project_origin = runner?.project_origin ?? null;
   }
   return rows;
 }
 
 /** `withBotLinks` for one row, or none. */
-export async function withBotLink<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLink<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+>(
   env: CloudDb,
   row: T | null,
 ): Promise<T | null> {
@@ -1296,6 +1335,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
     where instance_id = ?
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
+  statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
   // Its unfinished launch ends too, or the web and phone list it as running for good.
   // Not a Retry in flight ('retrying'): that launch is getting a new computer.
   statements.push(env.DB.prepare(`
@@ -1504,6 +1544,13 @@ export function adoptionStatements(
         and not exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_bot_computers where instance_id = ?)
     `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
+    // Its borrowed chat-runner link follows it in the exact same way.
+    env.DB.prepare(`
+      update cloud_chat_runners set instance_id = ?
+      where instance_id = ? and exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_chat_runners where instance_id = ?)
+    `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
     // An adoption that learns the machine key after the account's machine
     // row exists names that row here (the registration names a row made
     // later, and the tick only names on a key it hasn't seen).
@@ -1525,7 +1572,7 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    lostStartLinkStatement(env, instance.id, now),
+    lostStartLinkStatement(env, instance.id, now, instance.os === "mac"),
   ];
 }
 
@@ -1543,15 +1590,23 @@ export function adoptionStatements(
  * (`failUnjoinedLaunches`). A create that answered links its own launch after
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
-function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number): D1PreparedStatement {
+function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, isMac = false): D1PreparedStatement {
+  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
+  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
-      join_expires_at = case when state = 'making' then ? else join_expires_at end,
+      join_expires_at = case
+        when state = 'making' then case
+          when ? = 1 or exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
+          else ?
+        end
+        else join_expires_at
+      end,
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
-    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane')
+    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instanceId, now + CLOUD_LAUNCH_JOIN_TTL_MS, now, instanceId);
+  `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {
@@ -2041,24 +2096,26 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
 
 /**
  * The owner's lists of testers by email: the ADE Cloud iPhone's beta
- * (`phoneBeta.ts`) and the DAEX Cloud Mac's (`macSwitch.ts`). Each is a pair
+ * (`phoneBeta.ts`), the DAEX Cloud Mac's (`macSwitch.ts`) and DAEX Upstream's
+ * (`upstream.ts`). Each is a pair
  * of tables of one shape: the accounts on it (`user_id`, the `email` the
  * owner typed, `added_at`) and the emails no account had yet
  * (`email`, `added_at`, `checked_at`). One mechanism adds, claims, retries
- * and removes for both (`handleOwnerTesterList` in `phoneBeta.ts`).
+ * and removes for all of them (`handleOwnerTesterList` in `phoneBeta.ts`).
  */
 export type TesterList = {
   /** The accounts on the list. A constant, never input: it is put in the SQL. */
-  table: "cloud_phone_beta" | "cloud_mac_testers";
+  table: "cloud_phone_beta" | "cloud_mac_testers" | "cloud_upstream_testers";
   /** The emails waiting for an account. */
-  pendingTable: "cloud_phone_beta_pending" | "cloud_mac_testers_pending";
+  pendingTable: "cloud_phone_beta_pending" | "cloud_mac_testers_pending" | "cloud_upstream_testers_pending";
   /** The log and Sentry name of its events (`cloud.<event>_claimed`). */
-  event: "phone_beta" | "mac_tester";
+  event: "phone_beta" | "mac_tester" | "upstream_tester";
 };
 
 export const PHONE_TESTERS: TesterList = { table: "cloud_phone_beta", pendingTable: "cloud_phone_beta_pending", event: "phone_beta" };
 export const MAC_TESTERS: TesterList = { table: "cloud_mac_testers", pendingTable: "cloud_mac_testers_pending", event: "mac_tester" };
-const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS];
+export const UPSTREAM_TESTERS: TesterList = { table: "cloud_upstream_testers", pendingTable: "cloud_upstream_testers_pending", event: "upstream_tester" };
+const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS, UPSTREAM_TESTERS];
 
 /**
  * Puts `userId` on a tester list, keeping `email` (the address the owner

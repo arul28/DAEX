@@ -153,9 +153,9 @@ export function captureInstantProjectCreated(args: {
   );
 }
 
-/** Auto-open cloud chat outcome and wait time after a cloud launch starts. */
+/** DAEX Web: how long a cloud chat that already runs took to show in the tab that sent it. */
 export function captureCloudChatAutoOpened(args: {
-  outcome: "opened" | "deferred_hidden" | "timed_out" | "connect_failed";
+  outcome: "opened" | "timed_out";
   waitMs: number;
 }): void {
   capture(

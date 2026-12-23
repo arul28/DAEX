@@ -43,6 +43,9 @@ import type { AccountLaneIndexRow } from "../../../../../account-directory/src/c
 import { PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
 import { openOnMachineOrSavedCopy } from "../../../shared/savedChatRoute";
+import { upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
+import { navigateToAppTarget } from "../../lib/openExternal";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { openSavedChatOnWeb, webSavedChatReads } from "./savedChatOnWeb";
 
 /** How long one read of the account lane index names the lanes of later snapshots. */
@@ -1087,6 +1090,14 @@ export function createAttentionNamespace(
     },
 
     async openItem(item: AttentionItem) {
+      // A donated chat stays in the Upstream tab, as on the desktop.
+      const upstreamRoute = item.destination.kind === "session"
+        ? upstreamChatRouteOf(cloudAccountNow()?.upstream, { sessionId: item.destination.sessionId, laneId: item.laneId })
+        : null;
+      if (upstreamRoute) {
+        navigateToAppTarget({ kind: "route", route: upstreamRoute });
+        return;
+      }
       // The desktop's rule: an offline machine may be gone, and only its
       // saved chats' own answer skips the pair. Its chat then opens from the
       // saved copy; a pair that fails opens the saved copy too, and the

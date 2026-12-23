@@ -116,21 +116,27 @@ import {
   shouldSendPtyDataToWebContents,
   type RemotePtyDataFilter,
 } from "../pty/ptyDataSubscriptions";
-import { shouldSendChatEventToWebContents } from "./chatEventSubscriptions";
+import {
+  openRemoteChatEventFilter,
+  shouldSendChatEventToWebContents,
+  type RemoteChatEventFilter,
+} from "./chatEventSubscriptions";
 import {
   readChatEnvelopeSessionId,
   shouldFlushChatEventImmediately,
 } from "../../../shared/chatEventFilter";
 
-function withRemotePtyDataFilter(
+function withRemoteEventFilters(
   sender: WebContents,
   bindingKey: string,
   carriesPtyData: boolean,
+  carriesChatEvents: boolean,
   subscribe: (
     onEvent: (event: RemoteRuntimeBufferedEvent, eventEpoch?: string | null) => void,
     onEnded: () => void,
     onSubscribed?: (result: RuntimeEventSubscriptionInit) => void,
     ptyDataFilter?: RemotePtyDataFilter,
+    chatEventFilter?: RemoteChatEventFilter,
   ) => Promise<() => void>,
 ): (
   onEvent: (event: RemoteRuntimeBufferedEvent, eventEpoch?: string | null) => void,
@@ -139,17 +145,29 @@ function withRemotePtyDataFilter(
 ) => Promise<() => void> {
   return async (onEvent, onEnded, onSubscribed) => {
     const ptyFilter = carriesPtyData ? openRemotePtyDataFilter(sender, bindingKey) : null;
+    const chatFilter = carriesChatEvents ? openRemoteChatEventFilter(sender, bindingKey) : null;
     try {
-      const cleanup = await subscribe(onEvent, onEnded, onSubscribed, ptyFilter?.filter);
+      const cleanup = await subscribe(
+        onEvent,
+        onEnded,
+        onSubscribed,
+        ptyFilter?.filter,
+        chatFilter?.filter,
+      );
       return () => {
         try {
           ptyFilter?.release();
         } finally {
-          cleanup();
+          try {
+            chatFilter?.release();
+          } finally {
+            cleanup();
+          }
         }
       };
     } catch (error) {
       ptyFilter?.release();
+      chatFilter?.release();
       throw error;
     }
   };
@@ -735,6 +753,13 @@ export type RuntimeBridgeRegistration = {
     resolveBinding(targetId: string, projectId: string, rootPath: string): Promise<OpenProjectBinding & { kind: "remote" }>;
     /** One runtime action through a pin; the action's own result. */
     callAction(binding: OpenProjectBinding & { kind: "remote" }, request: RemoteRuntimeActionRequest): Promise<unknown>;
+    /** Opportunistic machine RPC over an already-open link; never dials or wakes a sleeping cloud box. */
+    callConnectedMachineMethod<T>(
+      targetId: string,
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { timeoutMs?: number },
+    ): Promise<{ connected: true; value: T } | { connected: false }>;
     /** The account machine key a saved connection reaches (or a gone one reached, or now reaches after a move), or null. */
     machineKeyOf(targetId: string): string | null;
     /** Streams one file from this computer to the pin's project there; the path there. */
@@ -803,14 +828,42 @@ export function registerRuntimeBridge({
     ) return null;
     return { userId, token };
   };
-  const getAuthorizedAccountOwnerId = async (): Promise<string | null> =>
-    (await getAccountRelayProof())?.userId ?? null;
+  /**
+   * Synchronous fast-path for an unexpired signed-in session so live RPC calls
+   * never stall behind a Clerk `/oauth/token` refresh. When within 2 minutes of
+   * expiry, triggers a non-blocking background refresh. Returns null if the
+   * token is expired or expiry is unknown so callers fall back to a live check.
+   */
+  const getCachedValidAccountOwnerId = (): string | null => {
+    const status = accountAuthService.getStatus();
+    const userId = status.signedIn ? status.userId?.trim() ?? "" : "";
+    if (!userId) return null;
+    const expiresAtMs = status.expiresAt ? Date.parse(status.expiresAt) : Number.NaN;
+    const nowMs = Date.now();
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return null;
+    if (expiresAtMs - nowMs <= 2 * 60_000) {
+      void accountAuthService.getAccessToken().catch(() => undefined);
+    }
+    return userId;
+  };
+  const getAuthorizedAccountOwnerId = async (): Promise<string | null> => {
+    const cached = getCachedValidAccountOwnerId();
+    if (cached) return cached;
+    const status = accountAuthService.getStatus();
+    const userId = status.signedIn ? status.userId?.trim() ?? "" : "";
+    if (!userId) return null;
+    const token = (await accountAuthService.getAccessToken()).trim();
+    const refreshedStatus = accountAuthService.getStatus();
+    if (!token || !refreshedStatus.signedIn) return null;
+    return refreshedStatus.userId?.trim() || null;
+  };
   const remoteConnectionPool = new RemoteConnectionPool(
     remoteTargetRegistry,
     appVersion,
     pairedMachineStore,
     {
       getAccountRelayProof,
+      getCurrentAccountOwnerId: getCachedValidAccountOwnerId,
     },
   );
   const remoteConnectionService = new RemoteConnectionService(
@@ -1162,6 +1215,12 @@ export function registerRuntimeBridge({
         request,
         { projectRootPath: binding.rootPath },
       )).result,
+      callConnectedMachineMethod: <T,>(
+        targetId: string,
+        method: string,
+        params?: Record<string, unknown>,
+        options?: { timeoutMs?: number },
+      ) => remoteConnectionService.callConnectedMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
       machineKeyOf: (targetId) => remoteConnectionService.getTarget(targetId)?.pairedMachine?.machineKey ?? goneTargetMachineKey(targetId),
       uploadAttachment: (binding, input) => remoteConnectionService.uploadChatAttachment({
         targetId: requireRemoteTarget(binding.targetId).id,
@@ -1193,14 +1252,32 @@ export function registerRuntimeBridge({
     if (target && await cloudAsleepForUse(target) === true) throw new CloudComputerAsleepError();
   }
 
-  /** A person opening a remote project: refused on a sleeping cloud computer, and the connect never wakes one. */
+  /**
+   * A person opening a remote project: refused on a sleeping cloud computer,
+   * and the connect never wakes one. Only skip the pre-open `/cloud/instances`
+   * check when the open pool link has proven recent inbound traffic (<= 5s)
+   * so a silently-slept half-open socket can never return stale cached projects.
+   */
   async function openRemoteProjectForRead(
     targetId: string,
     projectId: string,
     rootPath?: string | null,
   ): Promise<OpenProjectBinding & { kind: "remote" }> {
-    await refuseOpenOnSleepingCloudComputer(targetId);
-    return await resolveRemoteProjectBinding(targetId, projectId, rootPath, { wake: false });
+    const trimmedTargetId = targetId.trim();
+    const provenLive = trimmedTargetId.length > 0
+      && typeof remoteConnectionService.hasRecentInboundTraffic === "function"
+      && remoteConnectionService.hasRecentInboundTraffic(trimmedTargetId);
+    if (!provenLive) {
+      await refuseOpenOnSleepingCloudComputer(targetId);
+    }
+    try {
+      return await resolveRemoteProjectBinding(targetId, projectId, rootPath, { wake: false });
+    } catch (error) {
+      if (provenLive) {
+        await refuseOpenOnSleepingCloudComputer(targetId);
+      }
+      throw error;
+    }
   }
 
   async function resolveRemoteProjectBinding(
@@ -2259,6 +2336,11 @@ export function registerRuntimeBridge({
         throw new Error("Remote action domain and action are required.");
       await checkPersonBeforeRuntimeAction(domain, action, request);
       const target = await targetForAction(id, domain, action);
+      if (target.id !== id && !event.sender.isDestroyed()) {
+        // A stale pin redirected transparently via goneTargets: nudge this window's
+        // connection snapshot so open panes drop the dead target id promptly.
+        event.sender.send(IPC.remoteRuntimeConnectionSnapshotChanged, remoteConnectionService.snapshot());
+      }
       const actionRequest = withRuntimeActionClientMetadata(
         { ...request!, domain, action },
         event.sender.id,
@@ -2738,10 +2820,11 @@ export function registerRuntimeBridge({
       if (binding?.kind === "local" || requestedRootPath) {
         const bindingKey = localRuntimeEventBindingKey(binding, rootPath);
         const carriesPtyData = request.category === undefined || request.category === "pty";
-        const subscribe = withRemotePtyDataFilter(
+        const subscribe = withRemoteEventFilters(
           event.sender,
           bindingKey,
           carriesPtyData,
+          false,
           (onEvent, onEnded, onSubscribed, ptyDataFilter) =>
             localRuntimeConnectionPool.subscribeEventsForRoot(
               rootPath,
@@ -2806,15 +2889,17 @@ export function registerRuntimeBridge({
       // the machine is asked by the id it lists, found at each (re)subscribe.
       const bindingKey = remoteProjectBindingKey(id, projectId);
       const requestKey = runtimeEventRequestKey(bindingKey, request);
-      // Terminal output crosses the link only for the terminals this window
-      // shows; it drops the rest itself (`shouldForwardRuntimeEvent`).
+      // Terminal output and streaming chat deltas cross the link only for what
+      // this window shows/retains; lifecycle chat edges always pass.
       const carriesPtyData = request.category === undefined || request.category === "pty";
+      const carriesChatEvents = request.category === undefined || request.category === "runtime";
       const makeSubscribe = (cursor: number | undefined) =>
-        withRemotePtyDataFilter(
+        withRemoteEventFilters(
           event.sender,
           bindingKey,
           carriesPtyData,
-          (onEvent, onEnded, onSubscribed, ptyDataFilter) =>
+          carriesChatEvents,
+          (onEvent, onEnded, onSubscribed, ptyDataFilter, chatEventFilter) =>
             remoteConnectionService.subscribeEvents(
               target.id,
               projectId,
@@ -2827,7 +2912,11 @@ export function registerRuntimeBridge({
               onEvent,
               onEnded,
               onSubscribed,
-              { projectRootPath, ...(ptyDataFilter ? { ptyDataFilter } : {}) },
+              {
+                projectRootPath,
+                ...(ptyDataFilter ? { ptyDataFilter } : {}),
+                ...(chatEventFilter ? { chatEventFilter } : {}),
+              },
             ),
         );
       if (request.replay === false) {

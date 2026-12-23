@@ -16,6 +16,7 @@ import type {
   RemoteRuntimeDoctorResult,
   RemoteRuntimeProjectRecord,
   RemoteRuntimeUpdateAndRestartResult,
+  SyncMobileProjectSummary,
   SyncRemoteCommandAction,
   UpdateImpact,
   CloneProjectInput,
@@ -57,6 +58,10 @@ import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { createAccountSettingsNamespace } from "./accountSettings";
 import { createWebBots } from "./bots";
+import { createCloudChatLaunches } from "./cloudChatLaunches";
+import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
+import { captureWebPreConnectStep } from "../preConnectAnalytics";
+import { bytesToBase64 } from "../../../shared/base64";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import {
   getWebHostCapabilities,
@@ -830,6 +835,24 @@ export function createFederatedWebAdapter({
     return commitRestingBinding(binding);
   };
 
+  /** A connected computer's project, as the pin of every call to it. */
+  const bindingOfProject = (targetId: string, project: SyncMobileProjectSummary): RemoteBinding => {
+    const environment = manager.getSession(targetId)?.environment;
+    const info = projectInfo(project);
+    return {
+      kind: "remote",
+      key: bindingKey(targetId, project.id),
+      targetId,
+      runtimeName: environment?.machineName ?? "Machine",
+      hostname: environment?.hostIdentity?.name,
+      projectId: project.id,
+      rootPath: info.rootPath,
+      displayName: info.displayName,
+      gitOriginUrl: gitOriginUrl(project),
+      iconDataUrl: project.iconDataUrl ?? null,
+    };
+  };
+
   const openProject = async (
     targetId: string,
     projectId: string,
@@ -876,19 +899,7 @@ export function createFederatedWebAdapter({
       }
       const { project } = await manager.openProject(targetId, projectId);
       const info = projectInfo(project);
-      const environment = manager.getSession(targetId)?.environment;
-      const binding: RemoteBinding = {
-        kind: "remote",
-        key: bindingKey(targetId, project.id),
-        targetId,
-        runtimeName: environment?.machineName ?? "Machine",
-        hostname: environment?.hostIdentity?.name,
-        projectId: project.id,
-        rootPath: info.rootPath,
-        displayName: info.displayName,
-        gitOriginUrl: gitOriginUrl(project),
-        iconDataUrl: project.iconDataUrl ?? null,
-      };
+      const binding = bindingOfProject(targetId, project);
       if (seq !== openSeq) return binding;
       // The guard has to span the commit, not just the await: binding the new
       // adapter can drive the client and the manager synchronously, and until
@@ -1016,6 +1027,9 @@ export function createFederatedWebAdapter({
     accountMetadata: (id: string, patch: AccountProjectMetadata) => accountClient.updateProjectMetadata(id, patch),
     async accountAdd(origin: string) {
       return await accountClient.addAccountProject(origin);
+    },
+    async accountRemove(projectId: string) {
+      return await accountClient.removeAccountProject(projectId);
     },
     // A connected machine read a changed list from the account: read it too.
     onAccountListChanged(cb: () => void) {
@@ -1723,7 +1737,47 @@ export function createFederatedWebAdapter({
   );
   const botsOverrides = webBots.namespace;
 
+  /** A member of the adapter a call is pinned to, past this file's own answer for it. */
+  const machineMember = <T>(namespace: string, member: string): T => dynamicMember([namespace, member], { machine: true }) as T;
+  const machineNamespace = <T extends object>(namespace: string): T => new Proxy({} as T, {
+    get: (_target, member) => typeof member === "string" ? machineMember(namespace, member) : undefined,
+  });
+  const cloudChatLaunches = createCloudChatLaunches({
+    cloud: () => (browserAccountIsSignedIn(accountClient.getSnapshot().state) ? webAccountCloudApi(accountClient) : null),
+    computers: () => listServerComputers({ forceRefresh: true }),
+    connect: async (machineKey, options) => {
+      // A computer that just joined isn't in the list this page read yet.
+      if (!accountMachineFor(machineKey)) await accountClient.loadMachines().catch(() => undefined);
+      const result = await machinesOverrides.connect(machineKey, options);
+      return result.ok && result.address.kind === "remote" ? result.address.targetId : null;
+    },
+    projectOn: async (targetId, projectOrigin) => {
+      const find = (projects: readonly SyncMobileProjectSummary[] | undefined) => projects?.find((project) =>
+        project.isAvailable && sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
+      const project = find(manager.getSession(targetId)?.projects)
+        ?? find((await manager.getClient(targetId)?.refreshProjectCatalog())?.projects);
+      return project ? bindingOfProject(targetId, project) : null;
+    },
+    brain: machineNamespace<Window["ade"]["chatLaunch"]>("chatLaunch"),
+    readImage: (path, pin) => machineMember<Window["ade"]["agentChat"]["getImageDataUrl"]>("agentChat", "getImageDataUrl")(path, pin),
+    stageFile: async ({ bytes, filename, contentType }, pin) => {
+      const chat = machineNamespace<Window["ade"]["agentChat"]>("agentChat");
+      const { mode } = await chat.getAttachmentStagingMode(pin);
+      return mode === "chunked" && chat.stageBrowserAttachment
+        ? await chat.stageBrowserAttachment({ file: new File([bytes], filename, { type: contentType }), filename }, pin)
+        : await chat.saveTempAttachment({ data: bytesToBase64(bytes), filename }, pin);
+    },
+    onStarted: () => captureWebPreConnectStep("cloud_started", accountClient.getSnapshot().userId ?? null),
+    onChatOpened: captureCloudChatAutoOpened,
+    onComputersChanged: () => {
+      invalidateServerComputers();
+      void import("../../components/remoteTargets/useCloudMachines").then((module) => module.refreshCloudMachines());
+    },
+  });
+  const cloudLaunchesAccountDispose = accountClient.onSessionCleared?.(() => cloudChatLaunches.reset());
+
   const OVERRIDES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+    chatLaunch: cloudChatLaunches.chatLaunch as unknown as Readonly<Record<string, unknown>>,
     bots: botsOverrides as unknown as Readonly<Record<string, unknown>>,
     adeCloud: adeCloudOverrides,
     cloud: cloudQueueOverrides,
@@ -1772,10 +1826,10 @@ export function createFederatedWebAdapter({
   };
 
   const namespaceProxyCache = new Map<string, unknown>();
-  const dynamicMember = (path: PropertyKey[]): unknown => {
+  const dynamicMember = (path: PropertyKey[], options?: { machine?: boolean }): unknown => {
     // Overrides win over the displayed adapter, and are never cached as proxies
     // — they are already the final value.
-    if (path.length === 2) {
+    if (path.length === 2 && options?.machine !== true) {
       const overrides = OVERRIDES[String(path[0])];
       if (overrides && Object.prototype.hasOwnProperty.call(overrides, path[1] as string)) {
         return overrides[path[1] as string];
@@ -2096,6 +2150,8 @@ export function createFederatedWebAdapter({
     dispose() {
       stopFollowingPublishedOrigins();
       webBots.dispose();
+      cloudLaunchesAccountDispose?.();
+      cloudChatLaunches.dispose();
       invalidationDispose();
       managerDispose();
       accountMachinesDispose();

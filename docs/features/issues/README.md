@@ -77,8 +77,8 @@ Renderer (`apps/desktop/src/renderer/components/issues/`):
 
 ## Gotchas
 
-- **The in-place host is registered by `TerminalsPage` only while it is the
-  active page** (pages stay warm behind others).
+- **The in-place host is registered by `useWorkToolsPane` (`WorkToolsPane.tsx`)
+  only while its page is the active one** (pages stay warm behind others).
 - **The Work page reveals, the panel drains**: the page only switches the pane;
   `IssuesToolPanel` takes the held request. The page must not clear the hold.
 - **One launch dialog**: every launch goes to `IssueLaunchHost`. A cancel returns

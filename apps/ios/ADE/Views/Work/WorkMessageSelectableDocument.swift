@@ -247,9 +247,9 @@ func workInlineCodeNamesWorkspacePath(_ value: String) -> Bool {
   guard let path = workInlineCodePath(text) else { return false }
   // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
   if path.contains(":") { return false }
-  // Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/.../out.txt`).
+  // Only slashes (`/`, `//`), outside the workspace (`../x`, `~/x`) or shortened (`/tmp/.../out.txt`).
   let segments = path.split(separator: "/").map(String.init)
-  if path == "." || path == ".." || path.hasPrefix("../") || path.hasPrefix("~/")
+  if text.allSatisfy({ $0 == "/" }) || path == "." || path == ".." || path.hasPrefix("../") || path.hasPrefix("~/")
     || segments.contains(where: { $0 == "..." || $0 == "\u{2026}" }) { return false }
   // A drive, a leading `./` or a trailing `/` says "path" outright.
   if text.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil

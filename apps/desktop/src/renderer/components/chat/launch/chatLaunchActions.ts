@@ -31,6 +31,7 @@ import { afterFailedTry, cancelCopyJob, runCopyJob } from "../../projects/projec
 import { newClientSendId } from "../../../../shared/adeCloud/chatQueue";
 import { showToast } from "../../app/toast/toastStore";
 import { forgetCloudLaneComputer } from "../../../state/adeCloudLaneIndex";
+import { cloudAccountNow } from "../../../state/cloudAccountStore";
 import { extractError } from "../../../lib/format";
 import {
   announceChatLaunchClosed,
@@ -46,6 +47,7 @@ import { CLOUD_WAKE_WAIT_MS } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
 import type { ChatLaunchCopyFirst, ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
 import { resolveCloudLaunchAttachmentSources } from "./cloudLaunchAttachmentSources";
+import { keepUpstreamMessage } from "../../upstream/upstreamMessages";
 
 /**
  * Every button a launch surface offers (thread card, slide-out, sidebar) goes
@@ -405,6 +407,7 @@ function restoreRequestFor(
     prompt: {
       text: entry.snapshot.prompt.text,
       attachments: entry.snapshot.prompt.attachments,
+      contextAttachments: entry.snapshot.prompt.contextAttachments,
     },
   };
 }
@@ -424,7 +427,9 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
   if (!entry) return;
   const snapshot = entry.snapshot;
   const restorePrompt = options.restorePrompt ?? true;
-  const restore = restorePrompt ? restoreRequestFor(launchId, entry) : null;
+  // An Upstream task's message goes back to its issue: no project's composer may take it.
+  const upstreamTask = cloudAccountNow()?.upstream?.chats.find((chat) => chat.laneId === launchId) ?? null;
+  const restore = restorePrompt && !upstreamTask ? restoreRequestFor(launchId, entry) : null;
   // The prompt goes back now. The host cancel waits out an in-flight fetch,
   // and the composer must not stay empty for that. The tab stays until the
   // host accepts: a refusal means the agent is already running, and closing
@@ -433,7 +438,10 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     noteChatLaunchPromptRestored(launchId, true);
     queueChatLaunchDraftRestore(restore);
   }
-  const closeTab = () => announceChatLaunchClosed(closedNoticeFor(entry), restore);
+  const closeTab = () => {
+    if (restorePrompt && upstreamTask) keepUpstreamMessage(upstreamTask, snapshot.prompt.text);
+    announceChatLaunchClosed(closedNoticeFor(entry), restore);
+  };
   try {
     // Waiting here for a sleeping DAEX Cloud computer (`startAfterCloudWake`) or resolving
     // cloud attachments before `api.start`: the host has not taken this launch yet.

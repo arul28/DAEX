@@ -114,6 +114,8 @@ export function chatSeatOwnerId(
  */
 /** Of `work_tools`, the ones that name a tab or a show request, not a scout. */
 const PERSON_TAB_TOOL_ACTIONS = new Set(["readBrowserTabFrame", "sendBrowserTabInput", "acknowledgeShow"]);
+/** Of `work_tools`, live video and its control: of a tab, as those are. A lane's app is no scout's. */
+const PERSON_TAB_VIDEO_ACTIONS = new Set(["surfaceStreamTicket", "surfaceControlGrant"]);
 /** Of `work_tools`, the ones that name a chat: it must be one of this scope's. */
 const PERSON_CHAT_TOOL_ACTIONS = new Set(["takeOver", "handBack", "listHolds"]);
 /** The `mac_desktop` actions about the computer, which need no scout named. */
@@ -148,6 +150,7 @@ export function botsScopePersonToolRefusal(
     return here.hostsScout(owner) ? null : `No ${BRAND.BOT_NOUN} with that id lives on this computer.`;
   }
   if (domain === "work_tools" && PERSON_TAB_TOOL_ACTIONS.has(action)) return null;
+  if (domain === "work_tools" && PERSON_TAB_VIDEO_ACTIONS.has(action) && named("surface") === "browser") return null;
   if (domain === "work_tools" && PERSON_CHAT_TOOL_ACTIONS.has(action)) {
     return here.hasChat(named("chatSessionId")) ? null : `No ${BRAND.BOT_NOUN} on this computer has that chat.`;
   }

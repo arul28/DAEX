@@ -23,7 +23,7 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -1121,6 +1121,7 @@ import type {
   IosSimulatorShutdownResult,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   IosSimulatorStreamStatus,
   IosSimulatorAppLifecycleArgs,
   IosSimulatorRelaunchArgs,
@@ -1364,6 +1365,12 @@ import type {
   WorkToolsLaneState,
   WorkToolsObservationPreview,
 } from "../shared/types/workTools";
+import type {
+  SurfaceControlGrant,
+  SurfaceControlGrantArgs,
+  SurfaceStreamTicket,
+  SurfaceStreamTarget,
+} from "../shared/types/surfaceStream";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
   ToolHold,
@@ -3709,6 +3716,8 @@ declare global {
             includeLeadingMessage?: boolean;
             maxEvents?: number;
             maxBytes?: number;
+            afterOffset?: number;
+            historyGeneration?: number;
           },
           pin: OpenProjectBinding,
         ) => Promise<AgentChatEventHistorySnapshot>;
@@ -3889,6 +3898,7 @@ declare global {
       iosSimulator: {
         getStatus: (
           pin?: OpenProjectBinding | null,
+          args?: Pick<IosSimulatorStatusArgs, "known">,
         ) => Promise<IosSimulatorStatus>;
         listDevices: (
           pin?: OpenProjectBinding | null,
@@ -5815,10 +5825,6 @@ declare global {
           readProof: (args: CloudSavedChatProofArgs) => Promise<CloudSavedChatProofResult | null>;
         };
         getStatus: () => Promise<CloudStatus | null>;
-        /** A copy or move reports through `onCreateProgress`, ending in `done` or `failed`. */
-        onCreateProgress: (cb: (progress: CloudCreateProgress) => void) => () => void;
-        /** Stops a create and deletes the box it made, unless it already signed in. */
-        cancelCreate: (requestId: string) => Promise<{ cancelled: boolean }>;
         /**
          * The account's boxes with state, size, price and spend. Account-level
          * (cloud access is the account's), so no pin: it answers the same on
@@ -5958,15 +5964,6 @@ declare global {
         openBillingPortal?: () => Promise<{ opened: boolean }>;
         /** Save a card with no charge so a too-new GitHub account gets the free hours now (`unlocked`: a card on file did it). Account level: no pin. */
         openFreeUnlock?: () => Promise<{ opened: boolean; unlocked: boolean }>;
-        /**
-         * Copy (fork) or move (box ↔ VM) one box. Both answer at once and
-         * report through `onCreateProgress` with this request id. Account
-         * level (they act on the account's cloud machines), so no pin.
-         */
-        copyMachine?: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }) => Promise<{ started: boolean }>;
-        moveMachine?: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }) => Promise<{ started: boolean }>;
-        /** Signs a box that was removed from the account ("Not in ADE") back in, as the same machine. Reports like a copy. */
-        reconnectMachine?: (args: { requestId: string; instanceId: string }) => Promise<{ started: boolean }>;
         personIsHere?: () => Promise<boolean>;
         pushAllWork?: (instanceId: string) => Promise<CloudMachineActionResult>;
         /** The account's lane backups (`laneBackups.ts`); the web reads them too. */
@@ -6435,9 +6432,24 @@ declare global {
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
+            /** The live view shows the picture: answer everything else, with `frame: null`. */
+            live?: boolean;
           },
           pin?: OpenProjectBinding | null,
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;
+        /**
+         * A single-use address for live video of a browser tab or the lane's
+         * app. Rejects where that machine has none; feature-detect before use.
+         */
+        surfaceStreamTicket?: (
+          args: SurfaceStreamTarget,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceStreamTicket>;
+        /** Takes, renews or gives back control of what a ticket's viewer watches. */
+        surfaceControlGrant?: (
+          args: SurfaceControlGrantArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceControlGrant>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
           args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },

@@ -76,6 +76,9 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 - **DAEX never deletes a simulator it did not create.** Attached devices are
   only detached, never idle-powered-off, and the cleanup pass deletes nothing
   when `simctl list` cannot be read.
+- **A chat on screen lists no simulators.** Cards, pills, menus and the phone ask
+  with `known: true`: `simctl list` runs only when the lane has a device or a
+  session.
 - **Stale CoreSimulator context.** After CoreSimulatorService restarts, the
   helper's shared context keeps the old device list. `SimServiceContextCache.swift`
   asks a new context (at most once a second) when a lookup misses or finds a

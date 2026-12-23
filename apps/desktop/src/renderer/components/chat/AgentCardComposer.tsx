@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ChatCircleDots, ShieldCheck } from "@phosphor-icons/react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
@@ -7,11 +6,11 @@ import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import { PublishProjectCard } from "./PublishProjectCard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
-import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
 import { ApprovalText } from "./ApprovalText";
 import { approvalDescriptionText, approvalDetailIsRedundant, approvalRequestDetail } from "./approvalRequestDetail";
+import { PromptCard, PromptCardChip, usePromptCardAsker } from "./PromptCard";
+import { McpTile, PlugArt } from "./promptCardArt";
 import {
-  AgentCardFrame,
   CardActionRow,
   CardError,
   CardLinkAction,
@@ -32,6 +31,11 @@ import {
  * receipt carries on from there; a failed answer reopens the card with the
  * reason on it (`CardError`).
  */
+/** The words of a name or a sentence, spaced, so one can be looked up in the other whole. */
+function asWords(text: string): string {
+  return ` ${text.toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, " ").trim()} `;
+}
+
 export function AgentCardComposer(props: {
   request: PendingInputRequest;
   card: AgentCardV1;
@@ -130,14 +134,15 @@ function AgentCardComposerBody({
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
-  const { family: askerFamily, name: askerName } = useCardAsker(request.source, chatProvider);
+  const { family } = useCardAsker(request.source, chatProvider);
+  const asker = usePromptCardAsker(family);
   const serverName = card.asker?.serverName ?? null;
-  const via = [request.subagent?.name, serverName].filter((name): name is string => Boolean(name));
-  const catalogue = mcpCatalogueEntry(serverName);
-  const brand = catalogue ? (() => {
-    const look = mcpCatalogueBrand(catalogue);
-    return { accent: look.accent, inkDark: look.inkDark, banner: look.banner, mark: look.logo.mark };
-  })() : null;
+  // The headline often names the server already, as a word of its own ("mail" is not in "send_gmail").
+  const namesServer = serverName != null && asWords(card.headline).includes(asWords(serverName));
+  const via = [request.subagent?.name, namesServer ? null : serverName].filter((name): name is string => Boolean(name));
+  // An MCP server's sign-in plugs that app in. A command or a tool comes up
+  // all day, so it has no picture.
+  const signInTo = card.body.kind === "link" ? mcpCatalogueEntry(serverName) : null;
   const onKeyDown = cardEscapeHandler({ responding: busyId != null, onDecline: decline });
 
   let body: ReactNode = null;
@@ -200,9 +205,12 @@ function AgentCardComposerBody({
       ),
       testId: "agent-card-choice",
     }));
+    // No option fits a plain Allow (`allow: false`): only the provider's own
+    // choices can approve, so no Allow is drawn that would go out as a cancel.
     const actions: CardAction[] = [
-      { id: "decline", label: AGENT_CARD_LABELS.deny, busyLabel: AGENT_CARD_LABELS.sending, tone: "quiet", onClick: deny, testId: "agent-card-deny" },
-      ...choiceActions,
+      ...(approve.allow === false
+        ? []
+        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: focusAllow }]),
       ...(approve.allowForChat
         ? [{
             id: "accept_for_session",
@@ -213,50 +221,50 @@ function AgentCardComposerBody({
             testId: "agent-card-allow-for-chat",
           }]
         : []),
-      // No option fits a plain Allow (`allow: false`): only the provider's own
-      // choices can approve, so no Allow is drawn that would go out as a cancel.
-      ...(approve.allow === false
-        ? []
-        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: focusAllow }]),
+      ...choiceActions,
+      { id: "decline", label: AGENT_CARD_LABELS.deny, busyLabel: AGENT_CARD_LABELS.sending, tone: "quiet", onClick: deny, testId: "agent-card-deny" },
     ];
     body = (
       <>
         <ApproveSubject request={request} card={card} />
-        {approve.denyNote ? (
-          noteOpen ? (
-            <textarea
-              className="ade-acf-note-input"
-              data-testid="agent-card-deny-note"
-              aria-label={AGENT_CARD_LABELS.denyNotePlaceholder}
-              placeholder={AGENT_CARD_LABELS.denyNotePlaceholder}
-              value={note}
-              rows={2}
-              autoFocus
-              disabled={busyId != null}
-              onChange={(event) => setNote(event.target.value)}
-              onKeyDown={(event) => {
-                // Esc leaves the field only; the typed reason stays.
-                if (event.key === "Escape") {
-                  event.stopPropagation();
-                  (event.target as HTMLTextAreaElement).blur();
-                }
-              }}
-            />
-          ) : (
+        {approve.denyNote && noteOpen ? (
+          <textarea
+            className="ade-acf-note-input"
+            data-testid="agent-card-deny-note"
+            aria-label={AGENT_CARD_LABELS.denyNotePlaceholder}
+            placeholder={AGENT_CARD_LABELS.denyNotePlaceholder}
+            value={note}
+            rows={2}
+            autoFocus
+            disabled={busyId != null}
+            onChange={(event) => setNote(event.target.value)}
+            onKeyDown={(event) => {
+              // Esc leaves the field only; the typed reason stays.
+              if (event.key === "Escape") {
+                event.stopPropagation();
+                (event.target as HTMLTextAreaElement).blur();
+              }
+            }}
+          />
+        ) : null}
+        <CardActionRow
+          actions={actions}
+          busyId={busyId}
+          trail={approve.denyNote && !noteOpen ? (
             <button
               type="button"
-              className="ade-icc-reason ade-acf-note-toggle"
+              className="ade-pc-btn"
+              data-kind="quiet"
               data-testid="agent-card-deny-note-toggle"
               disabled={busyId != null}
               onClick={() => setNoteOpen(true)}
             >
               {AGENT_CARD_LABELS.denyWithNote}
             </button>
-          )
-        ) : null}
-        <CardActionRow actions={actions} busyId={busyId} />
+          ) : null}
+        />
         {request.subagent && approve.allowForChat ? (
-          <p className="ade-icc-reason ade-acf-note">
+          <p className="ade-pc-foot">
             {approve.allowForChat.label} covers this whole chat: the main agent and all its subagents.
           </p>
         ) : null}
@@ -280,17 +288,19 @@ function AgentCardComposerBody({
   }
 
   return (
-    <AgentCardFrame
-      askerFamily={askerFamily}
-      askerName={askerName}
-      via={via}
-      headline={card.headline}
-      brand={brand}
-      tile={card.body.kind === "approve" ? <ShieldCheck size={17} weight="duotone" /> : card.body.kind === "answer" ? <ChatCircleDots size={17} weight="duotone" /> : undefined}
-      onDecline={decline}
-      responding={busyId != null || responding}
-      onKeyDown={onKeyDown}
+    <PromptCard
       testId={`agent-card-${card.body.kind}`}
+      label={card.headline}
+      asker={asker}
+      question={card.headline}
+      art={signInTo ? <PlugArt app={<McpTile entry={signInTo} size={56} />} /> : undefined}
+      sky="60% 35%"
+      chips={via.map((name, index) => <PromptCardChip key={`${index}:${name}`} title={name}>{name}</PromptCardChip>)}
+      onClose={decline}
+      closeLabel="Not now (Esc)"
+      closeTestId={`agent-card-${card.body.kind}-close`}
+      closeDisabled={busyId != null || responding}
+      onKeyDown={onKeyDown}
     >
       {card.detail && card.body.kind !== "approve" ? (
         <div className="ade-acf-detail" data-testid="agent-card-detail">
@@ -299,7 +309,7 @@ function AgentCardComposerBody({
       ) : null}
       {body}
       {error ? <CardError id="agent-card-error" message={error} /> : null}
-    </AgentCardFrame>
+    </PromptCard>
   );
 }
 

@@ -590,6 +590,7 @@ export class BotsScope implements BotsScopeHandle {
           macDesktopService: runtime.macDesktopService ?? null,
           workToolsStateService: runtime.workToolsStateService ?? null,
           builtInBrowserService: runtime.builtInBrowserService ?? null,
+          surfaceStreams: runtime.surfaceStreams ?? null,
           logger: runtime.logger,
         }),
       };

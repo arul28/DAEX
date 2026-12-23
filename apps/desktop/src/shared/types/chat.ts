@@ -2539,6 +2539,13 @@ export type AgentChatEvent =
       parentToolUseId?: string | null;
       description?: string;
       summary: string;
+      /**
+       * True when a persistent worker (e.g. Antigravity `/swarm`, Claude team
+       * teammate) has finished its current assignment and parked idle waiting
+       * for future messages. Surfaces show it as standing by (no ticking clock,
+       * excluded from active `running` counts).
+       */
+      standby?: boolean;
       usage?: AgentChatSubagentUsage;
       lastToolName?: string;
       taskType?: "subagent" | "background" | "local_workflow" | "cron" | "other";
@@ -6240,6 +6247,10 @@ export type AgentChatCrossMachineBatchSourceChangedResult = {
   changed: boolean;
   /** What changed, for logs. */
   reason?: string | null;
+  /** The work is not on the moved lanes: another lane, the computer's main folder or another project has work that isn't on GitHub. */
+  elsewhere?: boolean;
+  /** The answer covers everything on the computer. Older builds read the moved lanes only and do not send it, so their "not changed" allows no delete. */
+  wholeComputer?: boolean;
 };
 export type AgentChatResolveCrossMachineBatchMoveApprovalArgs = { batchId: string; approve: boolean };
 
@@ -8901,6 +8912,7 @@ export type AgentChatOpenBundleArgs = {
   includeAiStatus?: boolean;
   includeProjectConfig?: boolean;
   includeSlashCommands?: boolean;
+  includeThreadComments?: boolean;
   provider?: AgentChatProvider;
 };
 
@@ -8911,4 +8923,5 @@ export type AgentChatOpenBundleResult = {
   aiStatus?: AiSettingsStatus;
   projectConfig?: ProjectConfigSnapshot;
   slashCommands?: AgentChatSlashCommand[];
+  threadComments?: ChatThreadComment[];
 };
