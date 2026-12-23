@@ -1174,9 +1174,6 @@ struct HubInlineComposer: View {
     draft = ""
     attachments.removeAll()
     launchIssues.removeAll()
-    // Drop the persisted draft synchronously: the collapse must not race the
-    // 400ms autosave debounce and leave the just-sent text behind.
-    WorkComposerDraftStore.clear(WorkComposerDraftStore.hubNewChatKey)
     // Another machine's project: make that machine primary first, then start.
     if let key = pickedMachineKey, key != syncService.focusedMachineKey, !pickedAccountCloud {
       holdsDestination = true
@@ -1225,13 +1222,9 @@ struct HubInlineComposer: View {
   /// the person typed after it, with the reason.
   @MainActor
   private func takeFailedSubmission() {
-    guard let failed = liveSelection.takeFailed() else { return }
-    let key = WorkComposerDraftStore.hubNewChatKey
-    let typed = WorkComposerDraftStore.ComposerContent(text: draft, attachments: attachments)
-    // A composer built a moment ago has not read its own draft yet.
-    let newer = typed.isEmpty ? WorkComposerDraftStore.loadComposer(key) : typed
-    let restored = WorkComposerDraftStore.ComposerContent(text: failed.text, attachments: failed.attachments)
-      .joined(with: newer)
+    guard let (failed, restored) = liveSelection.takeFailed(
+      before: .init(text: draft, attachments: attachments)
+    ) else { return }
     draft = restored.text
     attachments = restored.attachments
     launchIssues = failed.issues + launchIssues.filter { issue in !failed.issues.contains { $0.id == issue.id } }
@@ -1239,9 +1232,6 @@ struct HubInlineComposer: View {
       errorMessage = message
       errorIsGitHubHold = failed.failure?.isGitHubHold ?? false
     }
-    // The composer's own entry names the files before the held copy goes.
-    WorkComposerDraftStore.saveComposer(restored, for: key)
-    liveSelection.releaseHeldCopy()
   }
 
   /// Makes the picked project's machine primary so the chat can be created
@@ -1686,17 +1676,16 @@ private func hubPrettyModelName(_ model: String) -> String {
 /// lane's computer and an open project or Run on sheet stay as the person
 /// left them. A send saves the lasting default (`HubLastDestination`).
 ///
-/// It also holds the message being sent (`submission`), for the same reason:
-/// the start can outlive the layout that sent it.
+/// It also holds the message being sent (`WorkPendingSubmissionStore`), for the
+/// same reason: the start can outlive the layout that sent it.
 @MainActor
-final class HubComposerLiveSelection: ObservableObject {
+final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   static let shared = HubComposerLiveSelection()
 
   private init() {
-    // The app stopped during a send: its message is a draft again.
-    WorkComposerDraftStore.recoverHeldSubmission(
-      from: WorkComposerDraftStore.hubPendingSubmissionKey,
-      into: WorkComposerDraftStore.hubNewChatKey
+    super.init(
+      heldKey: WorkComposerDraftStore.hubPendingSubmissionKey,
+      draftKey: WorkComposerDraftStore.hubNewChatKey
     )
   }
 
@@ -1727,108 +1716,13 @@ final class HubComposerLiveSelection: ObservableObject {
     let issues: [WorkLaunchIssue]
   }
 
-  // MARK: The message being sent
-
-  /// One Send, from the tap until its start is accepted or its message is
-  /// back in a composer.
-  struct Submission: Identifiable {
-    struct Failure {
-      let message: String?
-      let isGitHubHold: Bool
-    }
-
-    let id = UUID()
-    /// The account that sent it. Nil: signed out.
-    let accountUserId: String?
-    /// The layout that sent it (`HubInlineComposer.layoutId`).
-    let owner: UUID
-    let text: String
-    let attachments: [WorkChatInputAttachment]
-    let issues: [WorkLaunchIssue]
-    /// The id of the project this message makes: each try sends the same one.
-    let hostedRequestId: String?
-    var failure: Failure?
-  }
-
-  @Published private(set) var submission: Submission?
-
-  /// A start is in progress and not accepted yet.
-  var isSubmitting: Bool { submission.map { $0.failure == nil } ?? false }
-
-  var failedSubmissionId: UUID? { submission.flatMap { $0.failure == nil ? nil : $0.id } }
-
-  func isSubmitting(outside owner: UUID) -> Bool {
-    isSubmitting && submission?.owner != owner
-  }
-
-  /// The submission with this id while it is still the current one.
-  func submission(_ id: UUID) -> Submission? {
-    submission.flatMap { $0.id == id ? $0 : nil }
-  }
-
-  func begin(
-    owner: UUID,
-    text: String,
-    attachments: [WorkChatInputAttachment],
-    issues: [WorkLaunchIssue],
-    hostedRequestId: String?
-  ) -> UUID {
-    let next = Submission(
-      accountUserId: AccountProjectStore.shared.activeUserId,
-      owner: owner,
-      text: text,
-      attachments: attachments,
-      issues: issues,
-      hostedRequestId: hostedRequestId
-    )
-    WorkComposerDraftStore.saveComposer(
-      .init(text: text, attachments: attachments),
-      for: WorkComposerDraftStore.hubPendingSubmissionKey
-    )
-    submission = next
-    return next.id
-  }
-
-  /// The start has its launch: the message and its files are no longer needed.
-  func accept(_ id: UUID) {
-    guard submission?.id == id else { return }
-    discardSubmission()
-  }
-
-  /// The start failed. The composer on screen takes the message back.
-  func fail(_ id: UUID, message: String?, isGitHubHold: Bool = false) {
-    guard submission?.id == id else { return }
-    submission?.failure = .init(message: message, isGitHubHold: isGitHubHold)
-  }
-
-  /// Hands the failed message to one composer. The caller saves it, then
-  /// calls `releaseHeldCopy`.
-  func takeFailed() -> Submission? {
-    guard let failed = submission, failed.failure != nil else { return nil }
-    guard failed.accountUserId == AccountProjectStore.shared.activeUserId else {
-      discardSubmission()
-      return nil
-    }
-    submission = nil
-    return failed
-  }
-
-  func releaseHeldCopy() {
-    WorkComposerDraftStore.clear(WorkComposerDraftStore.hubPendingSubmissionKey)
-  }
-
-  func discardSubmission() {
-    guard submission != nil else { return }
-    submission = nil
-    releaseHeldCopy()
-  }
-
   /// Every pick back to its first value: the account left, and its projects,
   /// machines, DAEX Cloud computers and answers are not the next account's.
-  /// New Chat's kept picks and a first message's project id go with them.
+  /// New Chat's kept picks, its message being sent and a first message's
+  /// project id go with them.
   func reset() {
-    submission = nil
-    releaseHeldCopy()
+    discardSubmission()
+    WorkNewChatPendingSubmission.shared.discardSubmission()
     HubNewProjectRequest.clearAll()
     WorkNewChatPoseCarry.shared.clearAll()
     projectId = nil

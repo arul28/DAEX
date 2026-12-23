@@ -11,6 +11,53 @@ final class WorkComposerDraftAttachmentTests: XCTestCase {
     WorkComposerDraftStore.chatKey(sessionId: "draft-attach-\(UUID().uuidString)")
   }
 
+  /// A new-chat message must outlive the composer that sent it. A failed start
+  /// gives it back with its file, before what the person typed meanwhile, and
+  /// so does an app that stopped during the start. An accepted start and a
+  /// sign-out leave nothing behind.
+  @MainActor
+  func testAHeldMessageComesBackAfterAFailureAndGoesOnceAccepted() {
+    let held = key()
+    let draft = key()
+    defer {
+      WorkComposerDraftStore.clear(held)
+      WorkComposerDraftStore.clear(draft)
+    }
+    let file = WorkChatInputAttachment(uploadData: Data("notes".utf8), filename: "notes.txt", kind: .file, state: .ready)
+    let store = WorkPendingSubmissionStore(heldKey: held, draftKey: draft)
+    func send() -> UUID {
+      store.begin(owner: UUID(), text: "Fix the login", attachments: [file], issues: [])
+    }
+
+    let failed = send()
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(draft))
+    WorkComposerDraftStore.save("and the logout", for: draft)
+    store.fail(failed, message: "No answer")
+    let taken = store.takeFailed(before: .init(text: "", attachments: []))
+    XCTAssertEqual(taken?.content.text, "Fix the login\n\nand the logout")
+    XCTAssertEqual(WorkComposerDraftStore.loadComposer(draft).attachments.map(\.filename), ["notes.txt"])
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
+    WorkComposerDraftStore.clear(draft)
+
+    // The app stops during the start: the next launch recovers the message.
+    let interrupted = send()
+    _ = WorkPendingSubmissionStore(heldKey: held, draftKey: draft)
+    XCTAssertEqual(WorkComposerDraftStore.load(draft), "Fix the login")
+    XCTAssertEqual(WorkComposerDraftStore.loadComposer(draft).attachments.count, 1)
+    store.accept(interrupted)
+    WorkComposerDraftStore.clear(draft)
+
+    store.accept(send())
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
+    XCTAssertFalse(store.isSubmitting)
+
+    let signedOut = send()
+    store.discardSubmission()
+    store.fail(signedOut, message: "Late")
+    XCTAssertNil(store.takeFailed(before: .init(text: "", attachments: [])))
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
+  }
+
   /// v1 held `{text, updatedAt}` under `ade.work.composerDrafts.v1`. The lift to
   /// v2 must keep the text: an unsent prompt is the entire reason this store
   /// exists, and dropping it on upgrade would be the regression the store was

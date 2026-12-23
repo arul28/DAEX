@@ -813,7 +813,13 @@ struct WorkNewChatScreen: View {
   @State var modelId: String = ""
   /// The first message, kept here so the model picker's actions edit it.
   @StateObject private var firstMessage = WorkNewChatFirstMessage()
+  /// A step of this copy's own start runs. Controls read `isSending`.
   @State var busy: Bool = false
+  /// The message being sent. It outlives this copy of the page, so a fold
+  /// during a start that fails keeps the message and its files.
+  @ObservedObject var pendingSubmission = WorkNewChatPendingSubmission.shared
+  /// Owns a send when the page has no route id (previews).
+  @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
   /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
@@ -1041,6 +1047,10 @@ struct WorkNewChatScreen: View {
     selectedLaneId == workAutoCreateLaneSentinelId
   }
 
+  /// A start runs here, or another copy of the page has one that is not
+  /// accepted yet.
+  var isSending: Bool { busy || pendingSubmission.isSubmitting }
+
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
 
@@ -1129,10 +1139,6 @@ struct WorkNewChatScreen: View {
     let pick = cloudPick
     if let refusal = cloudStore.startRefusal(pick.startSize) { return (refusal, true) }
     if let refusal = pick.sendRefusal { return (refusal, true) }
-    if let entry = cloudProviderEntry, entry.remoteSignIn == "desktop" {
-      // The desktop's sign-in already reached ADE Cloud: nothing to do.
-      return ("Uses your \(entry.label) sign-in from \(Brand.name) desktop.", false)
-    }
     if cloudLaunches.catalog != nil, cloudProviderEntry?.models.contains(where: { $0.id == modelId }) != true {
       return ("Pick a model \(Brand.cloudName) runs.", false)
     }
@@ -1345,7 +1351,7 @@ struct WorkNewChatScreen: View {
             // A tab on the prompt box, inset from its sides.
             WorkModelUpgradeStrip(
               upgrade: upgrade,
-              isBusy: busy,
+              isBusy: isSending,
               fastOn: codexFastMode,
               provider: provider,
               onSwitch: { switchToNewerModelVersion(upgrade) },
@@ -1402,8 +1408,8 @@ struct WorkNewChatScreen: View {
     .modifier(WorkNewChatTopBackButton(shown: displayHasEdgeRail) { dismiss() })
     .modifier(WorkNewChatTopSwitcher(
       selection: $sessionMode,
-      busy: busy,
-      disabled: busy || shellLaunchBusy,
+      busy: isSending,
+      disabled: isSending || shellLaunchBusy,
       onUserSelect: { mode in WorkNewSessionModePreferences.save(mode, projectId: activeProjectId) }
     ))
     // First: the page a fold or an unfold just built again keeps its picks.
@@ -1591,7 +1597,7 @@ struct WorkNewChatScreen: View {
     let generation = host.map { freeModelsStore.generation(for: $0) } ?? 0
     // DAEX Cloud: the account's answer arriving (sign-ins, the model list) runs it again.
     let cloud = isCloudSelected ? (cloudFreeDefaultModelId ?? "-") : ""
-    return "\(machine)|\(phase)|\(sessionMode)|\(generation)|\(busy)|\(cloud)"
+    return "\(machine)|\(phase)|\(sessionMode)|\(generation)|\(isSending)|\(cloud)"
   }
 
   /// DAEX Cloud's free default for a new chat (`NewChatCloudPick.freeDefaultModelId`), while DAEX Cloud is picked.
@@ -1630,7 +1636,7 @@ struct WorkNewChatScreen: View {
     }
     // A launch reads the composer, so nothing changes while one runs, and the
     // free list is not read either. The task runs again when it ends.
-    guard !busy else { return }
+    guard !isSending else { return }
     let pick = await workFreeDefaultModelId(on: host, status: status)
     guard !Task.isCancelled else { return }
     freeDefaultModelId = pick
@@ -1650,7 +1656,7 @@ struct WorkNewChatScreen: View {
   private func takesFreeDefault(_ pick: String) -> Bool {
     NewChatCloudPick.takesFreeDefault(
       pick, modelId: modelId, onFreeDefault: isOnFreeDefault, pickedByPerson: modelPickedByPerson,
-      hasHarness: selectedPreset != nil, busy: busy, sessionMode: sessionMode
+      hasHarness: selectedPreset != nil, busy: isSending, sessionMode: sessionMode
     )
   }
 
@@ -1747,7 +1753,7 @@ struct WorkNewChatScreen: View {
 
   /// Switch: the same change a pick in the picker makes.
   private func switchToNewerModelVersion(_ upgrade: WorkModelUpgrade) {
-    guard !busy, modelId == upgrade.fromModelId, shownModelUpgrade == upgrade else { return }
+    guard !isSending, modelId == upgrade.fromModelId, shownModelUpgrade == upgrade else { return }
     modelPickedByPerson = true
     modelUpgradeHandPicked = nil
     // A saved Custom harness still loading must not land over the switch.
@@ -1846,7 +1852,7 @@ struct WorkNewChatScreen: View {
 
   /// A launch reads the composer: the revert waits until it ends.
   private func revertFreeDefaultUnlessBusy() {
-    guard !busy else { return }
+    guard !isSending else { return }
     revertFreeDefault()
   }
 
@@ -1860,7 +1866,7 @@ struct WorkNewChatScreen: View {
 
   private func useFreeModel(_ id: String) {
     // A launch in progress keeps the model it started with.
-    guard !busy else { return }
+    guard !isSending else { return }
     modelPickedByPerson = true
     freeDefaultSelection = nil
     selectedPreset = nil
@@ -1907,7 +1913,7 @@ struct WorkNewChatScreen: View {
           lane: isAutoCreateLane ? "New lane" : selectedConcreteLane?.displayName ?? (remoteLanesLoading ? "\u{2026}" : "Select lane")
         ),
         runOn: runOnPill,
-        disabled: busy || openingPlace != nil,
+        disabled: isSending || openingPlace != nil,
         onPlace: { openSheet($placePresented) },
         onRunOn: { openSheet($runOnPresented) }
       )
@@ -1925,7 +1931,7 @@ struct WorkNewChatScreen: View {
               .foregroundStyle(ADEColor.accent)
               .buttonStyle(.plain)
               .fixedSize()
-              .disabled(busy)
+              .disabled(isSending)
               .accessibilityIdentifier("Work.NewChat.UseFreeModel")
           }
         }
@@ -2026,7 +2032,8 @@ struct WorkNewChatScreen: View {
   /// A new machine: its lanes and accounts. A machine that is not connected is
   /// reconnected; its lanes load once it is live.
   private func selectMachine(_ option: WorkNewChatMachineOption) {
-    // A send in flight has already read its machine, account and issues.
+    // A send in flight has already read its machine, account and issues. Only
+    // this copy's own: one built during a send still restores its place.
     guard !busy else { return }
     errorMessage = nil
     if option.isCloud, let refusal = projectCloudRefusal {
@@ -2635,7 +2642,7 @@ struct WorkNewChatScreen: View {
   /// Opens another project under this page: the message, the model and the
   /// mode stay; the lane and the computer start over for that project.
   private func openProject(_ copy: HubComposerCopy, of entry: HubComposerProjectEntry) {
-    guard !busy, openingPlace == nil else { return }
+    guard !isSending, openingPlace == nil else { return }
     if !copy.isCloud, let key = copy.machineKey {
       openOnComputer(WorkNewChatOpenTarget(
         copy: copy, entry: entry, machineKey: key,
@@ -2655,7 +2662,7 @@ struct WorkNewChatScreen: View {
 
   /// Opens the project on its computer and waits for that computer.
   private func openOnComputer(_ target: WorkNewChatOpenTarget) {
-    guard !busy, openingPlace == nil else { return }
+    guard !isSending, openingPlace == nil else { return }
     let carry = WorkNewChatPoseCarry.shared
     carry.projectChangePageId = pageId
     errorMessage = nil
@@ -2805,7 +2812,7 @@ struct WorkNewChatScreen: View {
   private var startModeMenu: WorkStartModeMenu {
     WorkStartModeMenu(
       mode: sessionMode,
-      disabled: busy || shellLaunchBusy,
+      disabled: isSending || shellLaunchBusy,
       onSelect: { mode in
         sessionMode = mode
         WorkNewSessionModePreferences.save(mode, projectId: activeProjectId)
@@ -2925,7 +2932,7 @@ struct WorkNewChatScreen: View {
   @ViewBuilder
   private var sessionActionChips: some View {
     if !isCloudSelected, let lane = selectedConcreteLane {
-      let chipsDisabled = busy || shellLaunchBusy
+      let chipsDisabled = isSending || shellLaunchBusy
       let shellQueued = queuedShellLaneIds.contains(lane.id)
       let shellDisabled = chipsDisabled || shellQueued
       HStack(spacing: 8) {
@@ -3002,9 +3009,9 @@ struct WorkNewChatScreen: View {
       modelName: selectedPreset?.name ?? prettyNewChatModelName(modelId),
       modelBrandKey: modelBrandKey,
       preset: selectedPreset,
-      busy: busy,
+      busy: isSending,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
-      canStart: !busy && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
+      canStart: !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
       runtimeMode: $runtimeMode,
@@ -3016,8 +3023,43 @@ struct WorkNewChatScreen: View {
         modelPickerPresented = true
       },
       launchMenu: AnyView(launchOptionsMenu),
-      onSubmit: submit(openingMessage:attachments:)
+      onSend: send(text:attachments:),
+      onTakeFailed: takeFailedSubmission(before:)
     )
+  }
+
+  private var submissionOwner: UUID { pageId ?? fallbackPageId }
+
+  /// Sends the message. The shared store holds it, on disk too, until the
+  /// start is accepted; a failure gives it to the composer on screen then.
+  @MainActor
+  private func send(text: String, attachments: [WorkChatInputAttachment]) {
+    errorMessage = nil
+    let id = pendingSubmission.begin(
+      owner: submissionOwner, text: text, attachments: attachments, issues: launchIssues
+    )
+    Task {
+      guard let submission = pendingSubmission.submission(id) else { return }
+      if await submit(submission) {
+        pendingSubmission.accept(id)
+      } else {
+        pendingSubmission.fail(id, message: errorMessage)
+      }
+    }
+  }
+
+  /// The message that did not start, for this composer, with the reason.
+  @MainActor
+  private func takeFailedSubmission(
+    before typed: WorkComposerDraftStore.ComposerContent
+  ) -> WorkComposerDraftStore.ComposerContent? {
+    guard let (failed, content) = pendingSubmission.takeFailed(before: typed) else { return nil }
+    // Issues are this page's own picks. A page opened later starts without them.
+    if failed.owner == submissionOwner {
+      launchIssues = failed.issues + launchIssues.filter { issue in !failed.issues.contains { $0.id == issue.id } }
+    }
+    if let message = failed.failure?.message { errorMessage = message }
+    return content
   }
 
   private func prettyNewChatModelName(_ model: String) -> String {
@@ -3055,7 +3097,7 @@ struct WorkNewChatScreen: View {
 
   @MainActor
   private func launchShell(in lane: LaneSummary) async {
-    guard !busy && !shellLaunchBusy else { return }
+    guard !isSending && !shellLaunchBusy else { return }
     shellLaunchBusy = true
     errorMessage = nil
     defer { shellLaunchBusy = false }
@@ -3142,8 +3184,11 @@ private struct WorkNewChatComposerBar: View {
   /// Launch options the ⋯ menu draws (account, issue context), owned by the
   /// screen so the picks survive the composer's own state.
   var launchMenu: AnyView? = nil
-  let onSubmit: @MainActor (String, [WorkChatInputAttachment]) async -> Bool
+  let onSend: @MainActor (String, [WorkChatInputAttachment]) -> Void
+  /// Takes back a message whose start failed, joined with what is typed here.
+  let onTakeFailed: @MainActor (WorkComposerDraftStore.ComposerContent) -> WorkComposerDraftStore.ComposerContent?
 
+  @ObservedObject private var pendingSubmission = WorkNewChatPendingSubmission.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   private var draft: String {
@@ -3180,23 +3225,19 @@ private struct WorkNewChatComposerBar: View {
 
   @MainActor
   private func dispatch() {
-    let outgoingAttachments = workChatInputReadyAttachments(attachments)
     guard canSend else { return }
-    let restoredDraft = draft
-    let restoredAttachments = attachments
     composerFocused = false
+    onSend(draft, attachments)
     draft = ""
     attachments.removeAll()
-    // Drop the persisted draft synchronously — navigating into the new chat must
-    // not race the 400ms autosave debounce and leave the just-sent text behind.
-    WorkComposerDraftStore.clear(WorkComposerDraftStore.workNewChatKey)
-    Task {
-      let started = await onSubmit(restoredDraft, outgoingAttachments)
-      if !started {
-        draft = restoredDraft
-        attachments = restoredAttachments
-      }
-    }
+  }
+
+  /// Puts a message that did not start back in this composer.
+  @MainActor
+  private func takeFailedSubmission() {
+    guard let restored = onTakeFailed(.init(text: draft, attachments: attachments)) else { return }
+    draft = restored.text
+    attachments = restored.attachments
   }
 
   var body: some View {
@@ -3257,6 +3298,10 @@ private struct WorkNewChatComposerBar: View {
     )
     .workPersistedDraft($firstMessage.text, key: WorkComposerDraftStore.workNewChatKey)
     .workPersistedDraftAttachments($attachments, key: WorkComposerDraftStore.workNewChatKey)
+    // A start that failed, here or in the copy of the page before this one.
+    .onChange(of: pendingSubmission.failedSubmissionId, initial: true) { _, failed in
+      if failed != nil { takeFailedSubmission() }
+    }
     .workChatFileAttachmentPickers(
       presentedPicker: $presentedPicker,
       attachments: $attachments,

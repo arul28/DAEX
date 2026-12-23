@@ -203,6 +203,8 @@ enum WorkComposerDraftStore {
   /// The Hub message whose start is not accepted yet. Its text and files stay
   /// here until the start is accepted, or until a composer takes them back.
   static let hubPendingSubmissionKey = "hub-new-chat-sending"
+  /// The same for Work's New Chat page.
+  static let workPendingSubmissionKey = "work-new-chat-sending"
 
   /// The stored draft, or "" when the key is blank, absent, or undecodable —
   /// restoring must never be able to fail loudly in a view body.
@@ -430,6 +432,137 @@ enum WorkComposerDraftStore {
       }
     }
     defaults.removeObject(forKey: legacyStorageKey)
+  }
+}
+
+/// The message a new-chat composer is sending. Each pose lays the composer out
+/// again on a fold or an unfold, and a start can outlive the copy that sent it.
+/// So this holds the message, on disk too, until its start is accepted. A
+/// failure gives it to the composer on screen then. A sign-out drops it.
+@MainActor
+class WorkPendingSubmissionStore: ObservableObject {
+  /// One Send, from the tap until its start is accepted or its message is
+  /// back in a composer.
+  struct Submission: Identifiable {
+    struct Failure {
+      let message: String?
+      let isGitHubHold: Bool
+    }
+
+    let id = UUID()
+    /// The account that sent it. Nil: signed out.
+    let accountUserId: String?
+    /// The Hub layout (`HubInlineComposer.layoutId`) or the New Chat page that sent it.
+    let owner: UUID
+    let text: String
+    let attachments: [WorkChatInputAttachment]
+    let issues: [WorkLaunchIssue]
+    /// The id of the project this message makes: each try sends the same one.
+    let hostedRequestId: String?
+    var failure: Failure?
+  }
+
+  @Published private(set) var submission: Submission?
+
+  private let heldKey: String
+  private let draftKey: String
+
+  /// `draftKey` is the composer's own draft; `heldKey` keeps the message
+  /// while it is being sent.
+  init(heldKey: String, draftKey: String) {
+    self.heldKey = heldKey
+    self.draftKey = draftKey
+    // The app stopped during a send: its message is a draft again.
+    WorkComposerDraftStore.recoverHeldSubmission(from: heldKey, into: draftKey)
+  }
+
+  /// A start is in progress and not accepted yet.
+  var isSubmitting: Bool { submission.map { $0.failure == nil } ?? false }
+
+  var failedSubmissionId: UUID? { submission.flatMap { $0.failure == nil ? nil : $0.id } }
+
+  func isSubmitting(outside owner: UUID) -> Bool {
+    isSubmitting && submission?.owner != owner
+  }
+
+  /// The submission with this id while it is still the current one.
+  func submission(_ id: UUID) -> Submission? {
+    submission.flatMap { $0.id == id ? $0 : nil }
+  }
+
+  /// Holds the message and drops the composer's own draft of it. The draft
+  /// goes at once: a page change must not race the autosave debounce and leave
+  /// the text just sent behind.
+  func begin(
+    owner: UUID,
+    text: String,
+    attachments: [WorkChatInputAttachment],
+    issues: [WorkLaunchIssue],
+    hostedRequestId: String? = nil
+  ) -> UUID {
+    let next = Submission(
+      accountUserId: AccountProjectStore.shared.activeUserId,
+      owner: owner,
+      text: text,
+      attachments: attachments,
+      issues: issues,
+      hostedRequestId: hostedRequestId
+    )
+    WorkComposerDraftStore.saveComposer(.init(text: text, attachments: attachments), for: heldKey)
+    WorkComposerDraftStore.clear(draftKey)
+    submission = next
+    return next.id
+  }
+
+  /// The start has its launch: the message and its files are no longer needed.
+  func accept(_ id: UUID) {
+    guard submission?.id == id else { return }
+    discardSubmission()
+  }
+
+  /// The start failed. The composer on screen takes the message back.
+  func fail(_ id: UUID, message: String?, isGitHubHold: Bool = false) {
+    guard submission?.id == id else { return }
+    submission?.failure = .init(message: message, isGitHubHold: isGitHubHold)
+  }
+
+  /// Hands the failed message to one composer, before what the person typed
+  /// after it (`typed`). The composer's own draft names the files before the
+  /// held copy goes.
+  func takeFailed(
+    before typed: WorkComposerDraftStore.ComposerContent
+  ) -> (failed: Submission, content: WorkComposerDraftStore.ComposerContent)? {
+    guard let failed = submission, failed.failure != nil else { return nil }
+    guard failed.accountUserId == AccountProjectStore.shared.activeUserId else {
+      discardSubmission()
+      return nil
+    }
+    // A composer built a moment ago has not read its own draft yet.
+    let newer = typed.isEmpty ? WorkComposerDraftStore.loadComposer(draftKey) : typed
+    let content = WorkComposerDraftStore.ComposerContent(text: failed.text, attachments: failed.attachments)
+      .joined(with: newer)
+    WorkComposerDraftStore.saveComposer(content, for: draftKey)
+    discardSubmission()
+    return (failed, content)
+  }
+
+  /// Drops the message and its files. Also what a sign-out does.
+  func discardSubmission() {
+    if submission != nil { submission = nil }
+    WorkComposerDraftStore.clear(heldKey)
+  }
+}
+
+/// The message Work's New Chat page is sending.
+@MainActor
+final class WorkNewChatPendingSubmission: WorkPendingSubmissionStore {
+  static let shared = WorkNewChatPendingSubmission()
+
+  private init() {
+    super.init(
+      heldKey: WorkComposerDraftStore.workPendingSubmissionKey,
+      draftKey: WorkComposerDraftStore.workNewChatKey
+    )
   }
 }
 

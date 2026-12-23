@@ -11,6 +11,16 @@ export type AddProjectIntent = "project-add" | "project-create" | "project-clone
 let pending: AddProjectIntent | null = null;
 const listeners = new Set<() => void>();
 
+/**
+ * Consume the pending intent outside the React hook so React Compiler cannot
+ * alias-fold a module-level `let` read past the `pending = null` reset.
+ */
+function takePendingAddProject(): AddProjectIntent | null {
+  const intent = pending;
+  pending = null;
+  return intent;
+}
+
 export function requestAddProject(intent: AddProjectIntent = "project-add"): void {
   pending = intent;
   for (const listener of [...listeners]) listener();
@@ -20,10 +30,8 @@ export function requestAddProject(intent: AddProjectIntent = "project-add"): voi
 export function useAddProjectRequest(open: (intent: AddProjectIntent) => void): void {
   useEffect(() => {
     const take = () => {
-      if (!pending) return;
-      const intent = pending;
-      pending = null;
-      open(intent);
+      const intent = takePendingAddProject();
+      if (intent) open(intent);
     };
     listeners.add(take);
     take();
