@@ -349,7 +349,8 @@ A hosted project binds to DAEX Cloud when no own computer with a copy is online
 (`openAdeCloudProject`). Opening a tab whose copy is on a sleeping cloud
 computer never wakes it: `openProject` asks the account server and binds to the
 repository's DAEX Cloud tab, which moves to the copy when the computer is back
-(`useAdeCloudTabFollowsCopy`). A sleeping cloud lane is read through a
+(`useAdeCloudTabFollowsCopy`; if that move fails, the tab stays on DAEX Cloud
+and no banner shows). A sleeping cloud lane is read through a
 `cloud-saved:<machineKey>` pin. Both are account-answered:
 
 | Surface | Source while the computer sleeps |
