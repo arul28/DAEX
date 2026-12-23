@@ -16,6 +16,7 @@ import {
   type StorageFault,
 } from "../../../../desktop/src/main/services/storage/storageErrnoClassifier";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { redactCommandLine } from "../../../../desktop/src/shared/secretRedaction";
 
 /**
  * How many stale owners one startup loop may stop within
@@ -408,7 +409,7 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
       ownerApp: owner.appName ?? null,
       ownerPid: owner.pid,
       ownerPort: owner.port ?? null,
-      ownerCommandLine: owner.commandLine,
+      ownerCommandLine: owner.commandLine && redactCommandLine(owner.commandLine),
       conflictReason: reason,
       stoppedPids: takeovers.map((takeover) => takeover.pid),
       retryDelayMs: slowRetryDelayMs,
