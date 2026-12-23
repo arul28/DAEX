@@ -48,6 +48,11 @@ import {
   parseModelMentions,
   type ModelMentionModelInfo,
 } from "../../../shared/modelMentions";
+import {
+  buildCloudMentionDetail,
+  CLOUD_MENTION_MAX_PER_MESSAGE,
+  parseCloudMentions,
+} from "../../../shared/cloudMentions";
 import type {
   ChatMentionDetail,
   ChatMentionKind,
@@ -146,6 +151,12 @@ export type ChatMentionServiceDeps = {
   getAccountActivity?: (() => Promise<AttentionSnapshot | null>) | null;
   /** Optional: saved DAEX Cloud chats (covers asleep, older, or deleted cloud computers). */
   listSavedCloudChats?: (() => Promise<CloudSavedChatRow[]>) | null;
+  /**
+   * Optional: machine keys (lowercased) of the account's per-lane DAEX Cloud
+   * computers, so the `@` menu never surfaces individual cloud lane VMs as
+   * standalone machines.
+   */
+  listCloudMachineKeys?: (() => Promise<ReadonlySet<string>>) | null;
   /** Optional: this machine's directory key, so its row reads "this machine". */
   getLocalMachineKey?: (() => string | null) | null;
   logger?: { warn?: (message: string, meta?: Record<string, unknown>) => void } | null;
@@ -365,6 +376,24 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     return promise;
   };
 
+  let cloudMachineKeysCache: { at: number; promise: Promise<ReadonlySet<string> | null> } | null = null;
+
+  const loadCloudMachineKeys = (): Promise<ReadonlySet<string> | null> => {
+    const list = deps.listCloudMachineKeys;
+    if (!list) return Promise.resolve(null);
+    const now = Date.now();
+    if (cloudMachineKeysCache && now - cloudMachineKeysCache.at < MACHINE_CACHE_TTL_MS) {
+      return cloudMachineKeysCache.promise;
+    }
+    const promise = withTimeout(list(), "cloud machine keys read").catch((error: unknown): ReadonlySet<string> | null => {
+      deps.logger?.warn?.("chat mention cloud machine keys read failed", { error });
+      if (cloudMachineKeysCache?.promise === promise) cloudMachineKeysCache = null;
+      return null;
+    });
+    cloudMachineKeysCache = { at: now, promise };
+    return promise;
+  };
+
   const localMachineKey = (): string | null => {
     try {
       return deps.getLocalMachineKey?.()?.trim() || null;
@@ -399,13 +428,14 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     return accountKey === localKey || sourceKey === localKey;
   };
 
-  const isCloudInstanceName = (name: string): boolean => (
-    /^[a-z0-9]{10}$/.test(name) || isCloudMacInstanceId(name)
+  const isFallbackCloudInstanceName = (name: string): boolean => (
+    isCloudMacInstanceId(name) || /^[a-z0-9]{10}$/.test(name)
   );
 
   const describeActivityMachine = (
     item: { machine: { accountMachineKey?: string | null; machineKey?: string | null; name?: string | null } },
     roster: MachineRoster,
+    cloudKeys: ReadonlySet<string> | null,
   ): { machineKey: string; displayName: string; isCloud: boolean } => {
     const machineKey = activityMachineKey(item);
     const directoryMachine = machineKey
@@ -413,7 +443,14 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
       : null;
     const rawName = (directoryMachine ? accountMachineDisplayName(directoryMachine) : item.machine.name?.trim()) || "";
     const hostCandidate = directoryMachine?.name?.trim() || item.machine.name?.trim() || "";
-    const isCloud = isCloudInstanceName(hostCandidate) || rawName === BRAND.CLOUD_NAME;
+    // Prefer the authoritative cloud machine key list; only fall back to the
+    // hostname shape when the cloud list could not be read so personal hosts
+    // like `devmachine` or `workserver` are never misclassified.
+    const isCloud = rawName === BRAND.CLOUD_NAME
+      || isCloudMacInstanceId(hostCandidate)
+      || (cloudKeys != null
+        ? Boolean(machineKey && cloudKeys.has(machineKey.toLowerCase()))
+        : isFallbackCloudInstanceName(hostCandidate));
     const displayName = isCloud ? BRAND.CLOUD_NAME : (rawName || machineKey || "another machine");
     return { machineKey, displayName, isCloud };
   };
@@ -446,9 +483,10 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     const canReadActivity = Boolean(deps.getAccountActivity && deps.listAccountMachines);
     const canReadSavedCloud = Boolean(deps.listSavedCloudChats);
     if (!includeForeign || (!canReadActivity && !canReadSavedCloud)) return localRows;
-    const [machineRoster, savedCloudChats] = await Promise.all([
+    const [machineRoster, savedCloudChats, cloudKeys] = await Promise.all([
       canReadActivity ? withinMenuBudget(loadMachineRoster()) : Promise.resolve(null),
       canReadSavedCloud ? withinMenuBudget(loadSavedCloudChats()) : Promise.resolve(null),
+      canReadActivity ? withinMenuBudget(loadCloudMachineKeys()) : Promise.resolve(null),
     ]);
     const seen = new Set(localRows.map((row) => row.id));
     if (excludeSessionId) seen.add(excludeSessionId);
@@ -458,7 +496,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
       const sessionId = item.destination?.kind === "session" ? item.destination.sessionId : null;
       if (!sessionId || seen.has(sessionId) || isLocalActivityItem(item, localKey)) continue;
       seen.add(sessionId);
-      const { displayName } = describeActivityMachine(item, machineRoster!);
+      const { displayName } = describeActivityMachine(item, machineRoster!, cloudKeys);
       const subtitle = [
         item.laneName?.trim() || null,
         displayName,
@@ -535,11 +573,25 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     // The menu waits only briefly for a cold network read: the read keeps
     // going and fills the cache, so the machine rows join on the next
     // keystroke instead of holding the chat and lane rows back.
-    const roster = await withinMenuBudget(loadMachineRoster());
+    const [roster, cloudKeys] = await Promise.all([
+      withinMenuBudget(loadMachineRoster()),
+      withinMenuBudget(loadCloudMachineKeys()),
+    ]);
     if (!roster || roster.state !== "ok") return [];
     const localKey = localMachineKey();
     const nowMs = Date.now();
-    return roster.machines.map((machine) => accountMachineMentionSuggestion(machine, {
+    // Per-lane DAEX Cloud computers are internal to their lanes; never list
+    // them as individual machines in the `@` mention menu.
+    const ownMachines = roster.machines.filter((machine) => {
+      if (accountMachineDisplayName(machine) === BRAND.CLOUD_NAME) return false;
+      const hostCandidate = machine.name?.trim() || "";
+      if (isCloudMacInstanceId(hostCandidate)) return false;
+      if (cloudKeys != null) {
+        return !cloudKeys.has(machine.machineKey.toLowerCase());
+      }
+      return !isFallbackCloudInstanceName(hostCandidate);
+    });
+    return ownMachines.map((machine) => accountMachineMentionSuggestion(machine, {
       activityItems: roster.activity,
       localMachineKey: localKey,
       nowMs,
@@ -1175,6 +1227,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     sessionId: string,
     machines: MachineRoster,
     savedCloudChats: readonly CloudSavedChatRow[],
+    cloudKeys: ReadonlySet<string> | null = null,
   ): ChatMentionDetail | null => {
     const items = machines.activity ?? [];
     const localKey = localMachineKey();
@@ -1188,7 +1241,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
         ),
     );
     if (item) {
-      const { machineKey, displayName, isCloud } = describeActivityMachine(item, machines);
+      const { machineKey, displayName, isCloud } = describeActivityMachine(item, machines, cloudKeys);
       const title = mentionFirstLine(item.title) ?? `Chat ${sessionId.slice(0, 8)}`;
       const projectFlag = safeProjectFlag(item.project.projectId || item.project.canonicalId);
       const readCommand = machineKey
@@ -1318,8 +1371,12 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
           // local roster; resolve it from account Activity and saved cloud
           // chats so the agent gets the owning machineKey and read command.
           if (!detail && target.kind === "chat") {
-            const [machineRoster, saved] = await Promise.all([ensureMachines(), ensureSavedCloudChats()]);
-            detail = resolveForeignChatDetail(target.id, machineRoster, saved);
+            const [machineRoster, saved, cloudKeys] = await Promise.all([
+              ensureMachines(),
+              ensureSavedCloudChats(),
+              withinMenuBudget(loadCloudMachineKeys()),
+            ]);
+            detail = resolveForeignChatDetail(target.id, machineRoster, saved, cloudKeys);
           }
           out.set(key, detail);
         }
@@ -1345,7 +1402,8 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     const userText = maskBrowserTabMentions(text);
     const targets = collectChatMentionTargets(userText);
     const modelBlocks = renderModelMentionBlocks(userText);
-    if (!targets.length && !modelBlocks.length) return text;
+    const cloudBlocks = renderCloudMentionBlocks(userText);
+    if (!targets.length && !modelBlocks.length && !cloudBlocks.length) return text;
     const { details, reasons } = await resolveDetailsWithReasons(targets);
     const blocks = targets.map((target) => {
       const key = `${target.kind}:${target.id}`;
@@ -1354,7 +1412,20 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
         ? renderChatMentionBlock(detail)
         : renderUnresolvedChatMentionBlock(target.kind, target.id, reasons.get(key));
     });
-    return appendChatMentionBlocks(text, [...blocks, ...modelBlocks]);
+    return appendChatMentionBlocks(text, [...blocks, ...modelBlocks, ...cloudBlocks]);
+  };
+
+  /** One block per distinct `@cloud:` chip. Needs no network call. */
+  const renderCloudMentionBlocks = (text: string): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const mention of parseCloudMentions(text)) {
+      if (seen.has(mention.token)) continue;
+      seen.add(mention.token);
+      out.push(renderChatMentionBlock(buildCloudMentionDetail(mention)));
+      if (out.length >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
+    }
+    return out;
   };
 
   /** One block per distinct model chip. Needs no roster, only the model catalog. */

@@ -3,6 +3,8 @@ import type { CloudMachine } from "../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
 import { accountScopedCopy } from "./accountScopedStorage";
+import { CLOUD_MAC_NAME, cloudMacPhaseOf, type CloudMacPhase } from "../../shared/cloudMac";
+import type { CloudComputerAction, CloudComputerOs } from "../../../../account-directory/src/cloud/contract";
 import { machineIdOfSlot, machineNameForBinding } from "../../shared/machineIdentity";
 import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeCloudTargetId } from "../../shared/adeCloud/binding";
@@ -43,6 +45,21 @@ const LEGACY_CLOUD_COMPUTERS_STORAGE_KEY = "ade.cloudComputerIds.v1";
  */
 export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true };
 
+/** A borrowed DAEX Cloud runner computer owned by a local chat (`runnerChatId`). */
+export type AdeCloudRunnerComputer = {
+  instanceId: string;
+  chatId: string;
+  name: string;
+  projectOrigin: string | null;
+  machineKey: string | null;
+  state: CloudMachine["state"];
+  os?: CloudComputerOs;
+  macPhase?: CloudMacPhase | null;
+  unsupported?: readonly CloudComputerAction[];
+  unavailable?: boolean;
+  updating?: boolean;
+};
+
 export type AdeCloudIndexState = IndexState;
 type IndexState = {
   computers: readonly AdeCloudLaneComputer[];
@@ -52,6 +69,8 @@ type IndexState = {
    * wakes the same way).
    */
   cloudComputers: readonly AdeCloudComputerId[];
+  /** Borrowed DAEX Cloud runner computers owned by local chats. */
+  runners: readonly AdeCloudRunnerComputer[];
   /** True once a read (or the saved copy) filled it. */
   known: boolean;
   /** When a read in this window last filled it (the saved copy doesn't count), or null. */
@@ -61,7 +80,7 @@ type IndexState = {
 /** How long a read of the account's computers is fresh enough to call a computer missing from it deleted. */
 const FRESH_LANE_INDEX_MS = 10 * 60_000;
 
-const EMPTY_INDEX: IndexState = { computers: [], cloudComputers: [], known: false, readAtMs: null };
+const EMPTY_INDEX: IndexState = { computers: [], cloudComputers: [], runners: [], known: false, readAtMs: null };
 let state: IndexState = EMPTY_INDEX;
 const listeners = new Set<() => void>();
 
@@ -84,6 +103,31 @@ function parseSavedCloudComputers(raw: unknown): AdeCloudComputerId[] {
   });
 }
 
+const VALID_CLOUD_MACHINE_STATES: ReadonlySet<string> = new Set([
+  "running", "starting", "stopped", "error", "deleting",
+]);
+
+function parseSavedCloudRunners(raw: unknown): AdeCloudRunnerComputer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== "object") return [];
+    const row = entry as Record<string, unknown>;
+    if (typeof row.instanceId !== "string" || !row.instanceId || typeof row.chatId !== "string" || !row.chatId) return [];
+    const state = typeof row.state === "string" && VALID_CLOUD_MACHINE_STATES.has(row.state)
+      ? row.state as CloudMachine["state"]
+      : "stopped";
+    return [{
+      instanceId: row.instanceId,
+      chatId: row.chatId,
+      name: typeof row.name === "string" && row.name.trim() ? row.name.trim() : ADE_CLOUD_NAME,
+      projectOrigin: typeof row.projectOrigin === "string" ? row.projectOrigin : null,
+      machineKey: typeof row.machineKey === "string" && row.machineKey ? row.machineKey : null,
+      state,
+      ...(row.os === "mac" ? { os: "mac" as const } : {}),
+    }];
+  });
+}
+
 // This computer's copy, for the account signed in here only (`accountScopedStorage.ts`):
 // lane names and computer ids of one account never show for the next one, and ADE Web keeps none.
 const saved = accountScopedCopy({
@@ -95,6 +139,7 @@ const saved = accountScopedCopy({
     state = {
       computers: parseSavedLaneComputers(row.computers),
       cloudComputers: parseSavedCloudComputers(row.cloudComputers),
+      runners: parseSavedCloudRunners(row.runners),
       known: true,
       readAtMs: null,
     };
@@ -119,14 +164,19 @@ try {
   // Storage unavailable: nothing was kept.
 }
 
-function signature(computers: readonly AdeCloudLaneComputer[], cloudComputers: readonly AdeCloudComputerId[]): string {
+function signature(
+  computers: readonly AdeCloudLaneComputer[],
+  cloudComputers: readonly AdeCloudComputerId[],
+  runners: readonly AdeCloudRunnerComputer[],
+): string {
   return [
     ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.updating ? 1 : 0].join("\u0001")),
     ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.updating ? 1 : 0}`),
   ].join("\u0002");
 }
 
-/** Records the lane computers of a good read of the account's computers. */
+/** Records the lane and borrowed-runner computers of a good read of the account's computers. */
 export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
   // One computer per lane, the same rule as the main process's follower: while
   // a move runs, the lane stays on the old computer.
@@ -139,23 +189,48 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       ...((machine as CloudLaneMachine).lane ? { hasLane: true as const } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
-  noteCloudLaneComputers(computers, cloudComputers);
+  const runners: AdeCloudRunnerComputer[] = machines
+    .filter((machine) => Boolean(machine.runnerChatId))
+    .map((machine): AdeCloudRunnerComputer => ({
+      instanceId: machine.instanceId,
+      chatId: machine.runnerChatId!,
+      name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
+      projectOrigin: machine.runnerProjectOrigin ?? null,
+      machineKey: machine.machineKey?.trim() || null,
+      state: machine.state,
+      ...(machine.os === "mac" ? { os: "mac" as const, macPhase: cloudMacPhaseOf(machine.mac, machine.status) } : {}),
+      ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
+      ...(machine.unavailable ? { unavailable: true } : {}),
+      ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true } : {}),
+    }))
+    .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
+  noteCloudLaneComputers(computers, cloudComputers, runners);
 }
 
 function noteCloudLaneComputers(
   computers: readonly AdeCloudLaneComputer[],
   cloudComputers: readonly AdeCloudComputerId[] = state.cloudComputers,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
 ): void {
   const readAtMs = Date.now();
-  if (state.known && signature(computers, cloudComputers) === signature(state.computers, state.cloudComputers)) {
+  if (state.known && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)) {
     // Same list: fresher, but nothing for a listener to redraw.
     state = { ...state, readAtMs };
     return;
   }
-  state = { computers, cloudComputers, known: true, readAtMs };
+  state = { computers, cloudComputers, runners, known: true, readAtMs };
   saved.save({
     computers: savedLaneComputers(computers),
     cloudComputers,
+    runners: runners.map((r) => ({
+      instanceId: r.instanceId,
+      chatId: r.chatId,
+      name: r.name,
+      projectOrigin: r.projectOrigin,
+      machineKey: r.machineKey,
+      state: r.state,
+      ...(r.os ? { os: r.os } : {}),
+    })),
   });
   emit();
 }
@@ -199,8 +274,9 @@ export function forgetCloudLaneComputer(instanceId: string, machineKey: string |
   for (const key of [gone?.machineKey, machineKey]) if (key?.trim()) forgotten.add(key.trim());
   const computers = state.computers.filter((computer) => computer.instanceId !== instanceId);
   const cloudComputers = state.cloudComputers.filter((computer) => computer.instanceId !== instanceId);
-  if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length) return;
-  noteCloudLaneComputers(computers, cloudComputers);
+  const runners = state.runners.filter((runner) => runner.instanceId !== instanceId);
+  if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length && runners.length === state.runners.length) return;
+  noteCloudLaneComputers(computers, cloudComputers, runners);
 }
 
 /**
@@ -228,6 +304,11 @@ export function adeCloudCloudComputersNow(): readonly AdeCloudComputerId[] {
 /** The lane computers as last read, for code outside React. */
 export function adeCloudLaneComputersNow(): readonly AdeCloudLaneComputer[] {
   return state.computers;
+}
+
+/** The borrowed runner computers as last read, for code outside React. */
+export function adeCloudRunnersNow(): readonly AdeCloudRunnerComputer[] {
+  return state.runners;
 }
 
 /**
@@ -341,6 +422,101 @@ export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | nu
 export function useAdeCloudInstanceIdForMachine(machine: AdeCloudMachineRef | null | undefined): string | null {
   const index = useAdeCloudLaneComputers();
   return machine ? adeCloudInstanceIdForMachine(machine, index) : null;
+}
+
+const EMPTY_RUNNERS: readonly AdeCloudRunnerComputer[] = [];
+
+function runnerPriority(runner: AdeCloudRunnerComputer): number {
+  if (runner.state === "running") return 0;
+  if (runner.state === "starting") return 1;
+  return 2;
+}
+
+/** All live (non-deleting) borrowed DAEX Cloud runners owned by `chatId`, running first. */
+export function cloudRunnersForChat(
+  chatId: string | null | undefined,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): readonly AdeCloudRunnerComputer[] {
+  const id = chatId?.trim();
+  if (!id) return EMPTY_RUNNERS;
+  const matching = runners.filter((runner) => runner.chatId === id && runner.state !== "deleting");
+  if (!matching.length) return EMPTY_RUNNERS;
+  return matching.sort(
+    (a, b) => runnerPriority(a) - runnerPriority(b)
+      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
+      || a.instanceId.localeCompare(b.instanceId),
+  );
+}
+
+/**
+ * The currently active (`running` or `starting`) borrowed DAEX Cloud runner
+ * owned by `chatId`, or null when all runners are asleep/stopped/errored.
+ * Used for Pricing v3 ads & disclosure so a local chat NEVER discloses text
+ * or sends ad proofs after its runner has gone to sleep.
+ */
+export function activeCloudRunnerForChat(
+  chatId: string | null | undefined,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): AdeCloudRunnerComputer | null {
+  const live = cloudRunnersForChat(chatId, runners);
+  return live.find((runner) => runner.state === "running" || runner.state === "starting") ?? null;
+}
+
+/** The active (or sleeping) borrowed DAEX Cloud runner owned by `chatId`, preferring running over stopped. */
+export function cloudRunnerForChat(
+  chatId: string | null | undefined,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): AdeCloudRunnerComputer | null {
+  return cloudRunnersForChat(chatId, runners)[0] ?? null;
+}
+
+// Per-chat referentially stable cache keyed on `state.runners` so `useSyncExternalStore`
+// returns the exact same array reference when `state.runners` hasn't changed.
+let runnersByChatCacheSource: readonly AdeCloudRunnerComputer[] | null = null;
+const runnersByChatCache = new Map<string, readonly AdeCloudRunnerComputer[]>();
+
+function cachedCloudRunnersForChat(chatId: string | null | undefined): readonly AdeCloudRunnerComputer[] {
+  const id = chatId?.trim();
+  if (!id) return EMPTY_RUNNERS;
+  if (runnersByChatCacheSource !== state.runners) {
+    runnersByChatCacheSource = state.runners;
+    runnersByChatCache.clear();
+  }
+  const hit = runnersByChatCache.get(id);
+  if (hit) return hit;
+  const computed = cloudRunnersForChat(id, state.runners);
+  runnersByChatCache.set(id, computed);
+  return computed;
+}
+
+/** Follows all live (non-deleting) borrowed DAEX Cloud runners owned by `chatId`. */
+export function useCloudRunnersForChat(chatId: string | null | undefined): readonly AdeCloudRunnerComputer[] {
+  const get = useCallback(() => cachedCloudRunnersForChat(chatId), [chatId]);
+  return useSyncExternalStore(
+    chatId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    get,
+    () => EMPTY_RUNNERS,
+  );
+}
+
+/** Follows the currently active (`running`/`starting`) borrowed DAEX Cloud runner owned by `chatId`. */
+export function useActiveCloudRunnerForChat(chatId: string | null | undefined): AdeCloudRunnerComputer | null {
+  const get = useCallback(() => activeCloudRunnerForChat(chatId), [chatId]);
+  return useSyncExternalStore(
+    chatId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    get,
+    () => null,
+  );
+}
+
+/** Follows the borrowed DAEX Cloud runner owned by `chatId`, redrawing only when that chat's runner changes. */
+export function useCloudRunnerForChat(chatId: string | null | undefined): AdeCloudRunnerComputer | null {
+  const get = useCallback(() => cloudRunnerForChat(chatId), [chatId]);
+  return useSyncExternalStore(
+    chatId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    get,
+    () => null,
+  );
 }
 
 /** Identifying fields any machine list or binding can pass to match an ADE Cloud computer. */

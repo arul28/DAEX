@@ -752,7 +752,7 @@ export type AdeRuntime = {
   getScenePreviewer?: () => ScenePreviewer | null;
   /** Settings only this computer's desktop app holds. A call with no app open says so. */
   desktopAppSettings?: DesktopAppSettingsPort | null;
-  /** The attached desktop's cloud machine making (create, copy, move), or null with no desktop. */
+  /** The attached desktop's DAEX Cloud bridge (out-of-chat approval cards), or null with no desktop. */
   getCloudDesktop?: () => CloudDesktopBridge | null;
   macDesktopService?: MacDesktopService | null;
   /** A Scout on the person's own screen. */
@@ -3003,7 +3003,7 @@ export async function createAdeRuntime(args: {
       demoEngine: ReturnType<typeof createDemoEngineBridgeClient> | null;
       /** The desktop's scene previewer, over the same bridge. */
       scenePreview: ScenePreviewer | null;
-      /** The desktop's cloud machine making, over the same bridge. */
+      /** The desktop's DAEX Cloud bridge, over the same bridge. */
       cloud: (CloudDesktopBridge & { dispose(): void }) | null;
     } = { current: null, demoEngine: null, scenePreview: null, cloud: null };
     let localScreencastRecorder: ReturnType<typeof createAppControlScreencastRecorderHost> | null = null;
@@ -4374,6 +4374,26 @@ export async function createAdeRuntime(args: {
               cursor = listed.nextCursor;
             }
             return chats;
+          },
+          listCloudMachineKeys: async () => {
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const userId = accountAuthService.getStatus().userId ?? null;
+            if (!userId) return new Set<string>();
+            const token = await getAccountAccessToken();
+            if (!token) throw new Error("Account access token unavailable");
+            const client = createCloudServerProvider({
+              accessToken: async () => token,
+              baseUrl,
+              account: cloudAccessKey(baseUrl(), userId),
+              logger,
+            });
+            const instances = await client.listInstances();
+            const keys = new Set<string>();
+            for (const instance of instances) {
+              const machineKey = instance.metadata?.ade_machine_key?.trim();
+              if (machineKey) keys.add(machineKey.toLowerCase());
+            }
+            return keys;
           },
           getLocalMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
         },

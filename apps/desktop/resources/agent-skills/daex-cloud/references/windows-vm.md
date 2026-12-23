@@ -48,7 +48,7 @@ docker info --format '{{.ServerVersion}}'
 If `/dev/kvm` or Docker is missing, this is a standard computer (Small or
 Medium). Do as for Android (end of SKILL.md): push the branch, start a lane
 with `--size large` (`xlarge` gives Windows more memory and disk), and start a
-chat there. Never `daex cloud create`.
+chat there.
 
 Do the VM work from a chat **on that computer**. From another machine, start a
 chat there (`daex chat create --machine <computer> --lane <lane id> ...`) and

@@ -119,6 +119,7 @@ import {
   type CloudRemoteSignInStatus,
   type CloudServerLaunchRequest,
   type CloudBotLaunchRequest,
+  type CloudRunnerLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
 import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
@@ -598,7 +599,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * message, Small). A scout's own computer is `CloudBotLaunchRequest`
      * (`kind: "bot"`).
      */
-    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest) =>
+    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest) =>
       request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */

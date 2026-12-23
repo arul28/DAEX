@@ -18,7 +18,7 @@ daex devices use ios@here             # back to this machine
 ```
 
 A device id is `<kind>@<source>`. Kinds: `ios`, `android`, `screen`, `app`.
-The source is `here`, or a machine's name or key. Each row says what the
+The source is `here`, another machine's name or key, or `cloud` (DAEX Cloud iPhone for `ios@cloud`, or a private per-chat borrowed DAEX Cloud runner for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac`; optional `--os linux|mac` and `--size small|medium|large|xlarge` — never target individual cloud-lane VMs, and never auto-start paid cloud compute without the person's ask or `@DAEX Cloud` tag). Each row says what the
 device needs first ("SDK missing there", "repository missing there: use
 --clone"). A machine that did not answer (asleep) is listed as such. Listing starts
 and copies nothing. An `ios` row is never the Mac's already-booted simulator:

@@ -712,7 +712,8 @@ import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import {
   LAUNCH_PROFILE_TITLE,
   type CliProvider,
@@ -8916,7 +8917,26 @@ function AgentChatPaneContent({
     : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding);
   const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(sponsoredBinding);
   const scopedCloudInstanceId = useAdeCloudInstanceIdForMachine(chatScope?.cloudMachine);
-  const chatCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
+  const ownCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
+  // Active (`running`/`starting`) borrowed DAEX Cloud runner owned by this local
+  // chat: plugs into Pricing v3 ad slots and disclosure ONLY while awake/starting
+  // so a local chat never discloses messages or sends ad proofs after sleep.
+  const chatCloudRunner = useActiveCloudRunnerForChat(sponsoredSlotHidden || ownCloudInstanceId ? null : renderedSessionId);
+  const chatCloudInstanceId = ownCloudInstanceId ?? chatCloudRunner?.instanceId ?? null;
+  const isBorrowedRunnerChat = ownCloudInstanceId == null && chatCloudRunner != null;
+  // Refresh the cached cloud computer list only when a local chat's remote work
+  // touches DAEX Cloud (avoiding unnecessary account reads for personal Macs).
+  const cloudRemoteWorkKeys = selectedSession?.remoteWork
+    ?.filter((use) => (
+      use.machineName === BRAND.CLOUD_NAME
+      || use.machineName === `${BRAND.CLOUD_NAME} Mac`
+      || isAdeCloudComputer({ machineKey: use.machineKey })
+    ))
+    .map((use) => use.machineKey)
+    .join(",") ?? "";
+  useEffect(() => {
+    if (!ownCloudInstanceId && cloudRemoteWorkKeys) refreshCloudMachines();
+  }, [ownCloudInstanceId, cloudRemoteWorkKeys]);
   // Pricing v3: the account's cloud iPhone when this chat holds it (the brain
   // that drives it names the chat that started it or made its latest call).
   // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a
@@ -9030,10 +9050,11 @@ function AgentChatPaneContent({
         tailDetached={selectedDetachedFromTail}
         freeModelChat={freeModelChat}
         phoneId={adPhoneId}
+        isRunner={isBorrowedRunnerChat}
         chatTitle={sponsoredChatTitle}
       />
     )),
-    [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, sponsoredChatTitle],
+    [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, isBorrowedRunnerChat, sponsoredChatTitle],
   );
   const selectedGoalPending = composerSessionId ? (goalPendingBySession[composerSessionId] === true) : false;
   const settleGoalPending = useCallback((sessionId: string) => setGoalPendingBySession((prev) => {
@@ -26891,10 +26912,12 @@ function AgentChatPaneContent({
   const showsSurfaceHeader = !(compactShell || hideSurfaceHeader);
   // A chat whose computer was deleted has its own banner and no computer to wake: no cloud button.
   const headerCloudLaneId = showsSurfaceHeader && !chatComputerDeleted ? selectedSession?.laneId ?? laneId ?? null : null;
+  const headerCloudRunnerChatId = showsSurfaceHeader && !chatComputerDeleted ? selectedSessionId : null;
   const headerToolUse = sessionToolUseOf(selectedSession, "chatSummary");
   const chatActionsToggle = cachedForRender(headerSlotCacheRef.current, "actions", [
     selectedSessionId,
     headerCloudLaneId,
+    headerCloudRunnerChatId,
     workSidebar.setTool,
     selectedSession?.sideChatParentSessionId,
     selectedSession?.sideChatSessionId,
@@ -26946,7 +26969,7 @@ function AgentChatPaneContent({
         rowStatus={sideChatRowStatus}
         onClick={openSideChatFromActions}
       />
-      <CloudLaneHeaderButton laneId={headerCloudLaneId} turnRunning={turnActive} />
+      <CloudLaneHeaderButton laneId={headerCloudLaneId} runnerChatId={headerCloudRunnerChatId} turnRunning={turnActive} />
       {hasAttachedTerminal ? (
         <button
           type="button"

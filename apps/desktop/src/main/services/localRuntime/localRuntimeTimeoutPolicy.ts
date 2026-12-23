@@ -340,11 +340,18 @@ export {
  * the transport from reporting a false timeout while the card is still open.
  */
 export const CLOUD_APPROVAL_ACTION_TIMEOUT_MS = 7 * 60_000;
+/**
+ * `cloud.runner_ensure` may wait up to 5 min for a chat approval card plus a
+ * cloud wake or Mac boot (up to ~9 min end-to-end). Keep the local runtime
+ * timeout comfortably above both so the real runner result always wins.
+ */
+export const CLOUD_RUNNER_ENSURE_TIMEOUT_MS = 15 * 60_000;
 
 const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
   ...[...CLOUD_SELF_APPROVED_ACTIONS, "tier_request", "grow_disk", "lane_launch_cancel"].map(
     (action): [string, number] => [`cloud.${action}`, CLOUD_APPROVAL_ACTION_TIMEOUT_MS],
   ),
+  ["cloud.runner_ensure", CLOUD_RUNNER_ENSURE_TIMEOUT_MS],
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS],
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
   ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS],

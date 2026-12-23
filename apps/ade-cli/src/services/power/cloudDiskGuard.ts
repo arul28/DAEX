@@ -69,8 +69,8 @@ export function cloudDiskGrowStatePath(adeHome: string): string {
 
 /**
  * The state, or null. With `instanceId`, a state another computer wrote is
- * null: the file is on the disk that `ade cloud copy` and `move` copy, so a
- * copy would otherwise inherit its source's cooldown or refusal.
+ * null: the file lives on the disk copied during a tier move, so the new
+ * computer would otherwise inherit its source's cooldown or refusal.
  */
 export function readCloudDiskGrowState(file: string, instanceId?: string | null): CloudDiskGrowState | null {
   try {

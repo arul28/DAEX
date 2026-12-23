@@ -4,6 +4,8 @@
  * with the desktop's own copy of the same rules.
  */
 
+import { CLOUD_RUNNER_METADATA } from "../../../../../account-directory/src/cloud/contract";
+import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
@@ -50,6 +52,51 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       ]);
       const instance = instances ? cloudInstanceForMachine(instances, machine.machineKey, machine.name) : null;
       return instance ? instance.status !== "running" : null;
+    },
+    /**
+     * Brain-side guard for remote work calls (`shell`, `screen`, `app-control`,
+     * `apple`, `android`, `files`): refuses borrowing another DAEX Cloud lane's
+     * computer (failing closed if the cloud list cannot be verified), while
+     * allowing this chat's own borrowed runner (with automatic `--clone`).
+     */
+    async checkRemoteWorkTarget(
+      machine: Pick<AdeAccountMachine, "machineKey" | "name">,
+      callerChatSessionId: string | null,
+    ): Promise<{ allowAutoClone: boolean }> {
+      const cloud = await client().catch((error: unknown) => {
+        credentials.logger?.warn("cloud.remote_work_check_client_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      });
+      if (!cloud) return { allowAutoClone: false };
+      const instances = await Promise.race([
+        cloud.listInstances().catch((error: unknown) => {
+          credentials.logger?.warn("cloud.remote_work_check_list_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
+      ]);
+      if (!instances) {
+        const label = machine.name?.trim() || machine.machineKey;
+        throw new AdeExpectedError(
+          `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
+          "user",
+        );
+      }
+      const instance = cloudInstanceForMachine(instances, machine.machineKey, machine.name);
+      if (!instance) return { allowAutoClone: false };
+      const runnerChat = instance.runnerChatId?.trim() || instance.metadata?.[CLOUD_RUNNER_METADATA.chatId]?.trim() || null;
+      if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
+        return { allowAutoClone: true };
+      }
+      const label = machine.name?.trim() || instance.name?.trim() || machine.machineKey;
+      throw new AdeExpectedError(
+        `${label} is a ${BRAND.CLOUD_NAME} lane's own computer. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this chat's own runner), not inside another cloud lane's computer.`,
+        "user",
+      );
     },
   };
 }

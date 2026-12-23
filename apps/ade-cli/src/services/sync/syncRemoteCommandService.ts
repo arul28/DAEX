@@ -7938,7 +7938,7 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
  * client with no cloud credential of its own (ADE Web's Work list and Lanes).
  */
 const CLOUD_REMOTE_READS: ReadonlySet<string> = new Set([
-  "access", "status", "list", "hours", "limits", "make_status", "cloud_sign_in_status", "referral",
+  "access", "status", "list", "hours", "limits", "cloud_sign_in_status", "referral",
   "saved_chats_list", "saved_chats_read",
 ]);
 /**
@@ -7946,7 +7946,7 @@ const CLOUD_REMOTE_READS: ReadonlySet<string> = new Set([
  * `tier_request_answer`: the person's answer to an agent's size request card in a chat of this machine.
  */
 const CLOUD_REMOTE_WRITES: ReadonlySet<string> = new Set([
-  "create", "copy", "move", "sleep", "wake", "resize", "delete", "update", "set_limits", "invite_redeem",
+  "sleep", "wake", "resize", "delete", "update", "set_limits", "invite_redeem",
   "tier_request_answer",
 ]);
 

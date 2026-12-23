@@ -4,6 +4,7 @@ import {
   cloudAndroidVmShape,
   cloudCatalogOf,
   cloudDiskGrowPlan,
+  cloudFullComputerSizeLabel,
   cloudMachineKindOf,
   cloudMachineRunsAndroid,
   cloudShape,
@@ -12,7 +13,7 @@ import {
   type CloudMachine,
 } from "../../../shared/adeCloud";
 import { androidLowDiskSentence } from "../../../shared/androidDisk";
-import { cloudTierOfMachine, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudTierOfMachine, cloudTierOfShape, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
 import { confirmDialog } from "../ui/dialog";
 import { changeCloudLaneTier, cloudLaneChangesAvailable } from "../cloudLane/cloudLaneActions";
 import { tierChangeDiskOnlyWait } from "../cloudLane/cloudTierChangeFacts";
@@ -127,8 +128,32 @@ export function AndroidCloudComputerNotice({
     }
   } else {
     sentence = cloudAndroidNeedsVmCost(boxShape, kind);
-    if (kind === "box" && canMove(box)) {
-      items.push({ label: "Move to a full computer…", onClick: () => void actions.moveBox(ctx, cloudAndroidVmShape(boxShape).id) });
+    if (kind === "box" && canMove(box) && cloudLaneChangesAvailable()) {
+      const targetShape = cloudAndroidVmShape(boxShape);
+      const targetSizeId: CloudTierId = cloudTierOfShape(
+        { type: "vm", cpu: targetShape.cpu, memoryGb: targetShape.memoryGb },
+        cloudTiers(cloudCatalogOf(account)),
+      )?.id ?? "large";
+      items.push({
+        label: "Move to a full computer…",
+        onClick: () => void (async () => {
+          const ok = await confirmDialog({
+            title: `Move ${ctx.name} to a full computer?`,
+            message: `${BRAND.NAME} moves ${ctx.name} to a ${cloudFullComputerSizeLabel(targetShape)} full computer (runs Android and Docker; uses credits faster), copies every repo, lane and chat into it, then deletes the old one. Running processes stop.`,
+            confirmLabel: "Move",
+            destructive: true,
+            size: "md",
+          });
+          if (!ok) return;
+          try {
+            actions.dismissError(box.instanceId);
+            await changeCloudLaneTier({ instanceId: box.instanceId, sizeId: targetSizeId, timing: "now" });
+            onDismiss?.();
+          } catch (error) {
+            actions.reportError(box.instanceId, plainErrorText(error, `${BRAND.NAME} couldn't move the cloud computer.`));
+          }
+        })(),
+      });
     } else if (kind === "vm" && box.state === "running" && box.resources) {
       items.push({ label: "Resize…", onClick: () => actions.resize(ctx) });
     }

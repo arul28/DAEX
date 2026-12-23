@@ -457,6 +457,19 @@ export async function owedSidebarCard(
   const winner = dueCandidates[0];
   if (winner) {
     if (winner.kind === "computer") {
+      if (winner.computer.runner_chat_id) {
+        return {
+          owed: {
+            kind: "computer",
+            instanceId: winner.computer.instance_id,
+            phoneId: null,
+            chatId: winner.computer.runner_chat_id,
+            laneName: null,
+            runnerChatId: winner.computer.runner_chat_id,
+            count: dueCandidates.length,
+          },
+        };
+      }
       const chatRow = await env.DB.prepare(`
         select chat_id from cloud_chat_copies
         where user_id = ? and instance_id = ? and ${NOT_SUBAGENT_COPY_SQL("cloud_chat_copies")}

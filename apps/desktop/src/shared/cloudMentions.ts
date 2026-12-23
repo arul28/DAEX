@@ -1,0 +1,223 @@
+// Grammar + send-time expansion for composer @-mentions of DAEX Cloud.
+//
+// A DAEX Cloud mention lets a user write "run the dev Electron app on <chip>"
+// and choose the OS (Linux or Mac) and size (Auto / Small / Medium / Large /
+// X-Large) inline, so the agent gets exact CLI flags and explicit user intent
+// instead of guessing or asking back-and-forth.
+//
+// Token form (pure text — what drafts, transcripts, copy/paste, and every
+// surface store):
+//
+//   @cloud:linux                  (Linux, agent picks size for the task)
+//   @cloud:linux?size=medium      (Linux, explicit size)
+//   @cloud:mac                    (Mac, single fixed spec)
+//
+// Using `@cloud:<os>` (with a colon) matches `@model:`, `@chat:`, `@lane:`,
+// `@mac:` so review-quote neutralization (`threadComments.ts`) and boundary
+// parsing work uniformly without false-matching plain `@cloud` words in prose.
+
+import { BRAND } from "./brand";
+import { CLOUD_TIER_IDS, isCloudTierId, type CloudTierId } from "./cloudTiers";
+
+export const CLOUD_MENTION_OSES = ["linux", "mac"] as const;
+export type CloudMentionOs = (typeof CLOUD_MENTION_OSES)[number];
+
+export const CLOUD_MENTION_SIZES = ["auto", ...CLOUD_TIER_IDS] as const;
+export type CloudMentionSize = (typeof CLOUD_MENTION_SIZES)[number];
+
+export type CloudMention = {
+  os: CloudMentionOs;
+  /** Linux size choice (`"auto"` or a tier id). Always `null` when `os === "mac"`. */
+  size: CloudMentionSize | null;
+  /** Unrecognized query parameter values (e.g. `?size=huge`) reported in the agent hint rather than silently dropped. */
+  ignoredSize?: string | null;
+};
+
+export type ParsedCloudMention = CloudMention & {
+  /** The matched canonical token text. */
+  token: string;
+  /** Offset of the `@` within the source text. */
+  start: number;
+  end: number;
+};
+
+const OS_LABELS: Record<CloudMentionOs, string> = {
+  linux: "Linux",
+  mac: "Mac",
+};
+
+const SIZE_LABELS: Record<CloudMentionSize, string> = {
+  auto: "Auto",
+  small: "Small",
+  medium: "Medium",
+  large: "Large",
+  xlarge: "X-Large",
+};
+
+export function isCloudMentionOs(value: unknown): value is CloudMentionOs {
+  return value === "linux" || value === "mac";
+}
+
+export function isCloudMentionSize(value: unknown): value is CloudMentionSize {
+  return value === "auto" || isCloudTierId(value);
+}
+
+export function normalizeCloudMentionSize(value: unknown): CloudMentionSize | null {
+  if (typeof value !== "string") return null;
+  const compact = value.trim().toLowerCase().replace(/[\s-]+/g, "");
+  return isCloudMentionSize(compact) ? compact : null;
+}
+
+export function cloudMentionOsLabel(os: CloudMentionOs): string {
+  return OS_LABELS[os];
+}
+
+export function cloudMentionSizeLabel(size: CloudMentionSize | null | undefined): string {
+  if (!size) return SIZE_LABELS.auto;
+  return SIZE_LABELS[size];
+}
+
+/** Normalize a cloud mention so Mac never carries a Linux size segment. */
+export function normalizeCloudMention(mention: { os?: unknown; size?: unknown; ignoredSize?: string | null }): CloudMention {
+  const os: CloudMentionOs = isCloudMentionOs(mention.os) ? mention.os : "linux";
+  if (os === "mac") return { os: "mac", size: null, ...(mention.ignoredSize ? { ignoredSize: mention.ignoredSize } : {}) };
+  const size: CloudMentionSize = normalizeCloudMentionSize(mention.size) ?? "auto";
+  return { os: "linux", size, ...(mention.ignoredSize ? { ignoredSize: mention.ignoredSize } : {}) };
+}
+
+/** Serialize one DAEX Cloud mention into its chip/draft token form. */
+export function formatCloudMentionToken(mention: CloudMention): string {
+  const normalized = normalizeCloudMention(mention);
+  if (normalized.os === "mac") return "@cloud:mac";
+  if (!normalized.size || normalized.size === "auto") return "@cloud:linux";
+  return `@cloud:linux?size=${normalized.size}`;
+}
+
+// Negative lookahead after `(linux|mac)` keeps prose words like `@cloud:macos`
+// or `@cloud:linuxes` from matching as a chip plus leftover letters.
+const CLOUD_TOKEN_SOURCE = "(?:^|[\\s(\\[{,])@cloud:(linux|mac)(?![A-Za-z0-9_-])(?:\\?([A-Za-z0-9=&._-]+))?";
+const TRAILING_PROSE_RE = /[.:-]+$/;
+
+function parseQuerySize(query: string | undefined): { size: CloudMentionSize | null; ignoredSize: string | null } {
+  for (const pair of (query ?? "").split("&")) {
+    const [key, value] = pair.split("=");
+    if (key === "size" && value) {
+      const normalized = normalizeCloudMentionSize(value);
+      if (normalized) return { size: normalized, ignoredSize: null };
+      return { size: null, ignoredSize: value };
+    }
+  }
+  return { size: null, ignoredSize: null };
+}
+
+/** Find every `@cloud:` token in `text`, in document order. */
+export function parseCloudMentions(text: string): ParsedCloudMention[] {
+  if (!text || !text.includes("@cloud:")) return [];
+  const re = new RegExp(CLOUD_TOKEN_SOURCE, "g");
+  const out: ParsedCloudMention[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const os = match[1] as CloudMentionOs;
+    let query = match[2];
+    if (query) query = query.replace(TRAILING_PROSE_RE, "");
+    const tokenStart = (match.index ?? 0) + match[0]!.indexOf("@cloud:");
+    const token = `@cloud:${os}${query ? `?${query}` : ""}`;
+    const parsedSize = parseQuerySize(query);
+    const size = os === "mac" ? null : (parsedSize.size ?? "auto");
+    const ignoredSize = os === "mac"
+      ? (parsedSize.size ?? parsedSize.ignoredSize)
+      : parsedSize.ignoredSize;
+    out.push({
+      os,
+      size,
+      ...(ignoredSize ? { ignoredSize } : {}),
+      token,
+      start: tokenStart,
+      end: tokenStart + token.length,
+    });
+  }
+  return out;
+}
+
+/** Parse one token such as `@cloud:linux?size=medium` or `@cloud:mac`. */
+export function parseCloudMentionToken(token: string): CloudMention | null {
+  const [first] = parseCloudMentions(token.trim());
+  if (!first || first.token !== token.trim()) return null;
+  return { os: first.os, size: first.size, ...(first.ignoredSize ? { ignoredSize: first.ignoredSize } : {}) };
+}
+
+/** Compact label for sent-message chips, transcripts, and hover cards. */
+export function cloudMentionChipLabel(mention: CloudMention): string {
+  const normalized = normalizeCloudMention(mention);
+  if (normalized.os === "mac") return `${BRAND.CLOUD_NAME} · Mac`;
+  const sizePart = normalized.size && normalized.size !== "auto"
+    ? ` · ${cloudMentionSizeLabel(normalized.size)}`
+    : "";
+  return `${BRAND.CLOUD_NAME} · Linux${sizePart}`;
+}
+
+export const CLOUD_MENTION_MAX_PER_MESSAGE = 4;
+
+/**
+ * Detail for one `<ade-mention kind="cloud">` block expanded at send time.
+ * Gives the agent the exact flags for borrowing a DAEX Cloud runner from this
+ * local chat (default when asked to run a tool/app/build on DAEX Cloud) and
+ * for starting a separate cloud lane if the user asked for one.
+ */
+export function buildCloudMentionDetail(mention: CloudMention): {
+  kind: "cloud";
+  id: string;
+  title: string;
+  attributes: Array<[string, string]>;
+  hint: string;
+} {
+  const normalized = normalizeCloudMention(mention);
+  const osFlag = `--os ${normalized.os}`;
+  const explicitSize: CloudTierId | null = normalized.os === "linux" && normalized.size && normalized.size !== "auto"
+    ? normalized.size
+    : null;
+  const sizeFlag = explicitSize ? ` --size ${explicitSize}` : "";
+  const runnerFlags = `${osFlag}${sizeFlag}`;
+  const sizeGuidance = normalized.os === "mac"
+    ? `Mac uses ${BRAND.CLOUD_NAME} Mac's fixed spec.`
+    : explicitSize
+      ? `Use exact size \`${explicitSize}\`.`
+      : "Size is Auto: pick the smallest size that fits the job (`small` for light scripts, `medium` for Electron/dev servers, `large` or `xlarge` for Docker, Android, or heavy monorepo builds).";
+  const androidRunsHere = normalized.os === "linux" && (!explicitSize || explicitSize === "large" || explicitSize === "xlarge");
+  const pinExamples = normalized.os === "mac"
+    ? `\`${BRAND.CLI} devices use app@cloud --os mac\` (or \`screen@cloud --os mac\`, \`ios@cloud --os mac\`)`
+    : androidRunsHere
+      ? `\`${BRAND.CLI} devices use app@cloud ${runnerFlags}\` (or \`screen@cloud\`, \`android@cloud\`)`
+      : `\`${BRAND.CLI} devices use app@cloud ${runnerFlags}\` (or \`screen@cloud\`; Android requires \`--size large\` or \`xlarge\`)`;
+  const toolVerbs = normalized.os === "mac"
+    ? `\`${BRAND.CLI} app-control\`, \`${BRAND.CLI} screen\`, or \`${BRAND.CLI} apple\``
+    : androidRunsHere
+      ? `\`${BRAND.CLI} app-control\`, \`${BRAND.CLI} screen\`, or \`${BRAND.CLI} android\``
+      : `\`${BRAND.CLI} app-control\` or \`${BRAND.CLI} screen\``;
+  const ignoredNote = normalized.ignoredSize
+    ? normalized.os === "mac"
+      ? `Ignored from the chip: size "${normalized.ignoredSize}" (${BRAND.CLOUD_NAME} Mac has one fixed spec).`
+      : `Ignored from the chip: size "${normalized.ignoredSize}" (valid sizes: auto, ${CLOUD_TIER_IDS.join(", ")}); using Auto.`
+    : null;
+
+  return {
+    kind: "cloud",
+    id: normalized.os === "mac" ? "mac" : (explicitSize ? `linux-${explicitSize}` : "linux"),
+    title: cloudMentionChipLabel(normalized),
+    attributes: [
+      ["os", normalized.os],
+      ["size", normalized.os === "mac" ? "" : (normalized.size ?? "auto")],
+    ].filter((pair): pair is [string, string] => pair[1].length > 0),
+    hint: [
+      `The user explicitly tagged ${BRAND.CLOUD_NAME} (${cloudMentionOsLabel(normalized.os)}${normalized.os === "linux" ? `, size: ${cloudMentionSizeLabel(normalized.size)}` : ""}).`,
+      sizeGuidance,
+      `- To run tools, apps, screens, or builds on ${BRAND.CLOUD_NAME} while keeping this chat local (the default when the user asks you to run/test something on ${BRAND.CLOUD_NAME}):`,
+      `  • Pin a device for this chat: ${pinExamples}, then run normal ${toolVerbs} commands.`,
+      `  • Or target one command directly: \`${BRAND.CLI} app-control launch --machine cloud ${runnerFlags} -- <command>\` or \`${BRAND.CLI} shell start --machine cloud ${runnerFlags} --wait -- <command>\`.`,
+      `  • Your chat stays local; ${BRAND.CLOUD_NAME} boots a private runner for this chat, streams its screen/app into your Work tools pane, and shows its status card in the chat header.`,
+      `- Only if the user explicitly asks to start a whole separate lane/agent on ${BRAND.CLOUD_NAME}: \`${BRAND.CLI} chat create --machine cloud ${runnerFlags} --provider <p> --model <id> --prompt "<task>"\`.`,
+      `- When finished with a borrowed runner (or if the user asks to stop it): \`${BRAND.CLI} cloud runner stop\` (sleeps it) or \`${BRAND.CLI} cloud runner delete\`.`,
+      ignoredNote,
+    ].filter(Boolean).join("\n"),
+  };
+}

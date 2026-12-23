@@ -387,7 +387,7 @@ import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
-import { noteCloudComputerMade, observeCloudComputerLists, observeCloudComputerMakes } from "../providerLogins/providerLoginCloudComputers";
+import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
 import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
@@ -409,12 +409,12 @@ import { createCloudLaneAccount } from "../adeCloud/cloudLaneAccount";
 import { cloudDiskGrowHost } from "../adeCloud/cloudDiskGrowHost";
 import type { KeptLaneRestoreProject } from "../../../../../ade-cli/src/services/cloudChats/keptLaneRestore";
 import { pickKeptLaneRestoreArgs, type CloudKeptLaneRestorePreview, type CloudKeptLaneRestoreRecord } from "../../../shared/cloudKeptLaneRestore";
-import { createCloudBrainMaker, type CloudBrainMaker, type CloudBrainMakerBase } from "../adeCloud/cloudBrainMaker";
 import {
   cloudLaneLaunchRecordsDir,
   cloudLaneLaunchTransportSet,
   createCloudLaneLaunchBrainHost,
   hasCloudLaneLaunchRecords,
+  type CloudBrainMakerBase,
   type CloudLaneLaunchBrainHost,
 } from "../adeCloud/cloudLaneLaunchBrainHost";
 import { accountAppConnection, cloudGitPreflight } from "../adeCloud/cloudGitCredential";
@@ -5202,20 +5202,6 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
 }
 
 /**
- * One maker per runtime: the domain services are rebuilt per call, and a
- * background make (the phone's) is read back by a later `make_status`.
- */
-const cloudBrainMakers = new WeakMap<AccountDomainRuntime, CloudBrainMaker | null>();
-
-function cloudBrainMakerFor(runtime: AccountDomainRuntime, machines: ReturnType<typeof createCloudMachines>): CloudBrainMaker | null {
-  if (cloudBrainMakers.has(runtime)) return cloudBrainMakers.get(runtime) ?? null;
-  const base = cloudBrainMakerBase(runtime, machines);
-  const maker = base ? createCloudBrainMaker({ base, logger: runtime.logger }) : null;
-  cloudBrainMakers.set(runtime, maker);
-  return maker;
-}
-
-/**
  * The brain's ADE Cloud lane launches. One per process, not per runtime: the
  * records live in the machine's ADE folder, and two owners would resume each
  * launch twice. Built on first use, or at the brain's start when a quit left
@@ -6226,7 +6212,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     },
     logger: runtime.logger,
   }));
-  const maker = observeCloudComputerMakes(cloudBrainMakerFor(runtime, machines));
   // The account side of a lane's life, shared with the desktop (`cloudLaneAccount.ts`).
   // A brain holds no connections to the computers, and the desktop reads the list again on its own.
   const laneAccount = createCloudLaneAccount({
@@ -6244,8 +6229,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
   const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
     machines,
     limits: agentLimits,
-    desktop: () => runtime.getCloudDesktop?.() ?? null,
-    maker,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),

@@ -5,7 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCliPlan, parseCliArgs, runCli } from "./cli";
-import { commandStartsComputer, createMachineRemoteConnection, extractMachineTargeting } from "./cliMachineTargeting";
+import {
+  commandStartsComputer,
+  createMachineRemoteConnection,
+  ensureCloudRunnerTarget,
+  extractCloudRunnerFlags,
+  extractMachineTargeting,
+  peekCloudRunnerOs,
+} from "./cliMachineTargeting";
 import type { GlobalOptions } from "./cli";
 
 /**
@@ -439,5 +446,198 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
       if (savedLane === undefined) delete process.env.ADE_LANE_ID;
       else process.env.ADE_LANE_ID = savedLane;
     }
+  });
+});
+
+describe("refuses borrowing another DAEX Cloud lane's computer for remote work", () => {
+  it("blocks remote shell and device calls to a cloud lane computer while allowing chat reads", async () => {
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}-cloud` : path.join(dir, "cloud.sock");
+    const forwarded: string[] = [];
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, any> };
+          if (message.id === undefined) continue;
+          let result: unknown = {};
+          if (message.method === "ade/initialize") result = { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
+          else if (message.method === "machines.list") {
+            result = {
+              state: "ok",
+              machines: [
+                { machineKey: "k-studio", name: "Mac Studio", online: true, isThisMachine: true },
+                { machineKey: "k-cloud-lane", name: "DAEX Cloud · scouts check", online: true, isThisMachine: false },
+              ],
+            };
+          } else if (message.method === "cloud.call") {
+            result = { result: { machines: [{ machineKey: "k-cloud-lane" }] } };
+          } else if (message.method === "machines.call") {
+            const domain = message.params?.request?.params?.arguments?.domain ?? message.params?.request?.params?.name;
+            forwarded.push(String(domain));
+            result = { machine: { name: "DAEX Cloud · scouts check" }, result: {} };
+          }
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    const options = parseCliArgs(["--socket", socketPath, "--machine-project", "demo", "app-control", "status"]).options;
+    const connection = await createMachineRemoteConnection(options, "k-cloud-lane");
+    try {
+      await expect(connection.request("ade/actions/call", {
+        name: "run_ade_action",
+        arguments: { domain: "app_control", action: "status", args: {} },
+      })).rejects.toThrow(/DAEX Cloud lane's own computer/);
+      await expect(connection.request("ade/actions/call", {
+        name: "run_ade_action",
+        arguments: { domain: "pty", action: "create", args: { command: "echo hi" } },
+      })).rejects.toThrow(/DAEX Cloud lane's own computer/);
+      await expect(connection.request("ade/actions/call", {
+        name: "run_ade_action",
+        arguments: { domain: "chat", action: "listSessions", args: {} },
+      })).resolves.toBeDefined();
+      expect(forwarded).toEqual(["chat"]);
+    } finally {
+      connection.close();
+    }
+    // A borrowed runner explicitly ensured for THIS chat is allowed for remote tools.
+    const runnerOptions = {
+      ...options,
+      cloudRunner: { instanceId: "runner-1", machineKey: "k-cloud-lane", os: "linux" as const, size: "medium" as const },
+    };
+    const runnerConnection = await createMachineRemoteConnection(runnerOptions, "k-cloud-lane");
+    try {
+      await expect(runnerConnection.request("ade/actions/call", {
+        name: "run_ade_action",
+        arguments: { domain: "app_control", action: "status", args: {} },
+      })).resolves.toBeDefined();
+      expect(forwarded).toEqual(["chat", "app_control"]);
+    } finally {
+      runnerConnection.close();
+    }
+  });
+
+  it("fails closed when cloud.call list fails while guarding a remote work call", async () => {
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}-failclosed` : path.join(dir, "failclosed.sock");
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string };
+          if (message.id === undefined) continue;
+          if (message.method === "ade/initialize") {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } } })}\n`);
+          } else if (message.method === "machines.list") {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { state: "ok", machines: [{ machineKey: "k-other", name: "Other Box", online: true }] } })}\n`);
+          } else if (message.method === "cloud.call") {
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "cloud api temporarily unreachable" } })}\n`);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    const options = parseCliArgs(["--socket", socketPath, "--machine-project", "demo", "app-control", "status"]).options;
+    const connection = await createMachineRemoteConnection(options, "k-other");
+    try {
+      await expect(connection.request("ade/actions/call", {
+        name: "run_ade_action",
+        arguments: { domain: "app_control", action: "status", args: {} },
+      })).rejects.toThrow(/Couldn't verify/i);
+    } finally {
+      connection.close();
+    }
+  });
+});
+
+describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
+  it("unwraps the real cloud.call { domain, action, result } envelope and uses runner_status for reads/stops/--no-wake", async () => {
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}-runner` : path.join(dir, "runner.sock");
+    const cloudActions: string[] = [];
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, any> };
+          if (message.id === undefined) continue;
+          let result: unknown = {};
+          if (message.method === "ade/initialize") result = { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
+          else if (message.method === "cloud.call") {
+            const action = String(message.params?.action ?? "");
+            cloudActions.push(action);
+            if (action === "runner_ensure") {
+              // Exact envelope returned by machineAccountActions.ts (`{ domain, action, result, statusHints }`).
+              result = {
+                domain: "cloud",
+                action: "runner_ensure",
+                result: {
+                  instanceId: "inst-runner-1",
+                  machineKey: "mk-runner-1",
+                  os: "linux",
+                  size: "medium",
+                  state: "running",
+                  created: true,
+                  woke: false,
+                },
+                statusHints: [],
+              };
+            } else if (action === "runner_status") {
+              result = {
+                domain: "cloud",
+                action: "runner_status",
+                result: { chatSessionId: "chat-1", runners: [] },
+                statusHints: [],
+              };
+            }
+          }
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    const prevCloud = process.env.ADE_CLOUD_INSTANCE_ID;
+    delete process.env.ADE_CLOUD_INSTANCE_ID;
+    try {
+      const workParsed = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--size", "medium", "--command", "npm run dev"]));
+      const routed = await ensureCloudRunnerTarget(workParsed, { mayStart: true });
+      expect(routed.options.machine).toBe("mk-runner-1");
+      expect(routed.options.machineClone).toBe(true);
+      expect(routed.options.cloudRunner).toEqual(expect.objectContaining({ instanceId: "inst-runner-1", machineKey: "mk-runner-1", os: "linux", size: "medium" }));
+
+      // Read/stop/--no-wake (`mayStart: false`) must call runner_status only and NEVER call runner_ensure.
+      const readParsed = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "status", "--machine", "cloud"]));
+      await expect(ensureCloudRunnerTarget(readParsed, { mayStart: false })).rejects.toThrow(/never start a new runner/i);
+      expect(cloudActions).toEqual(["runner_ensure", "runner_status"]);
+
+      // Help with `--machine cloud` must never call runner_ensure or runner_status.
+      const helpResult = await runCli(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--help"]);
+      expect(helpResult.exitCode).toBe(0);
+      expect(cloudActions.filter((action) => action.startsWith("runner_"))).toEqual(["runner_ensure", "runner_status"]);
+    } finally {
+      if (prevCloud !== undefined) process.env.ADE_CLOUD_INSTANCE_ID = prevCloud;
+    }
+  });
+
+  it("preserves subcommand pixel geometry in `apple window --size 600x800` and peeks --os without throwing", () => {
+    expect(peekCloudRunnerOs(["apple", "window", "--size", "600x800"])).toBeNull();
+    expect(peekCloudRunnerOs(["apple", "launch", "--os", "mac", "--", "--os", "linux"])).toBe("mac");
+    const win = extractCloudRunnerFlags(["apple", "window", "--size", "600x800", "--os", "mac"]);
+    expect(win).toEqual({ command: ["apple", "window", "--size", "600x800"], os: "mac", size: null });
+    expect(() => extractCloudRunnerFlags(["app-control", "launch", "--size", "huge"])).toThrow(/--size takes/);
+    // Full CLI plan for `daex apple window --size 600x800` must succeed cleanly.
+    const parsedWin = extractMachineTargeting(parseCliArgs(["apple", "window", "--size", "600x800"]));
+    const plan = buildCliPlan(parsedWin.command, parsedWin.options);
+    expect(plan.kind).toBe("execute");
   });
 });

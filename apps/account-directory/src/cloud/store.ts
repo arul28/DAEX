@@ -252,6 +252,12 @@ export type ComputerRow = {
   bot_id?: string | null;
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
+   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   */
+  runner_chat_id?: string | null;
+  runner_project_origin?: string | null;
   /** `freed`, `inactive`, `idle_cleanup` or `plan_limit` while a delete that keeps the lane runs: closing the row writes the lane's row. */
   lane_keep_reason?: string | null;
   /** Use facts (migration 0022, `diskUsage.ts`): the last disk measure, as JSON, and when it was taken. */
@@ -845,24 +851,45 @@ export async function claimEvery(env: CloudDb, key: string, everyMs: number, now
  * `bot_id` / `bot_project_origin`, in one read. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
-export async function withBotLinks<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLinks<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+>(
   env: CloudDb,
   rows: T[],
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
-  const links = (await env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
-    .bind(JSON.stringify([...new Set(rows.map((row) => row.instance_id))])).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>()).results ?? [];
-  const byId = new Map(links.map((link) => [link.instance_id, link]));
+  const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
+  const [botRes, runnerRes] = await Promise.all([
+    env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
+    env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
+          return { results: [] as Array<{ instance_id: string; chat_id: string; project_origin: string | null }> };
+        }
+        reportCloudFailure("cloud.runner_links_read_failed", { message });
+        throw error;
+      }),
+  ]);
+  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
+  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
   for (const row of rows) {
-    const link = byId.get(row.instance_id);
+    const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
     row.bot_project_origin = link?.bot_project_origin ?? null;
+    const runner = runnerById.get(row.instance_id);
+    row.runner_chat_id = runner?.chat_id ?? null;
+    row.runner_project_origin = runner?.project_origin ?? null;
   }
   return rows;
 }
 
 /** `withBotLinks` for one row, or none. */
-export async function withBotLink<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLink<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+>(
   env: CloudDb,
   row: T | null,
 ): Promise<T | null> {
@@ -1296,6 +1323,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
     where instance_id = ?
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
+  statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
   // Its unfinished launch ends too, or the web and phone list it as running for good.
   // Not a Retry in flight ('retrying'): that launch is getting a new computer.
   statements.push(env.DB.prepare(`
@@ -1503,6 +1531,13 @@ export function adoptionStatements(
       where instance_id = ? and exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_bot_computers where instance_id = ?)
+    `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
+    // Its borrowed chat-runner link follows it in the exact same way.
+    env.DB.prepare(`
+      update cloud_chat_runners set instance_id = ?
+      where instance_id = ? and exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_chat_runners where instance_id = ?)
     `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
     // An adoption that learns the machine key after the account's machine
     // row exists names that row here (the registration names a row made

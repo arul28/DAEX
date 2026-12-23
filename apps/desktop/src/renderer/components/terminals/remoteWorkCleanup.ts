@@ -3,6 +3,9 @@ import { remoteWorkReadErrorText } from "../../lib/remoteWorkPins";
 import type { AgentChatRemoteWorkUse } from "../../../shared/types/chat";
 import type { RemoteWorkCopyListing } from "../../../shared/types/remoteWork";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
+import { forgetCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { callCloudMachineAction } from "../remoteTargets/useCloudBoxActions";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { joinNames, type LeftoverMachine } from "./workToolCatalog";
 import { BRAND } from "../../../shared/brand";
 
@@ -39,7 +42,23 @@ export async function cleanUpRemoteWork(args: {
   const unreachable: string[] = [];
   const kept: string[] = [];
   const failed: string[] = [];
-  for (const { use } of args.leftovers) {
+  for (const { use, cloudRunnerInstanceId } of args.leftovers) {
+    if (cloudRunnerInstanceId) {
+      const deletedRunner = await callCloudMachineAction({
+        instanceId: cloudRunnerInstanceId,
+        action: "delete",
+        machineKey: use.machineKey,
+      });
+      if (deletedRunner?.ok) {
+        forgetCloudLaneComputer(cloudRunnerInstanceId, use.machineKey);
+        refreshCloudMachines();
+        deletedOn.push(use.machineName);
+        clean.push(use.machineKey);
+      } else {
+        failed.push(`${use.machineName}: ${deletedRunner?.message || `couldn't delete this chat's ${BRAND.CLOUD_NAME} runner.`}`);
+      }
+      continue;
+    }
     const pin = args.resolvePin(use);
     if (pin === "unreachable") {
       unreachable.push(use.machineName);
