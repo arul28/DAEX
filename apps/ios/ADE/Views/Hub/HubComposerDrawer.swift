@@ -352,10 +352,10 @@ struct HubInlineComposer: View {
 
   // MARK: Body
 
-  // The body is split in four parts: one modifier chain this long made the
+  // The body is split in five parts: one modifier chain this long made the
   // type checker give up on older Xcode releases.
   var body: some View {
-    destinationObservers(selectionObservers(composerChrome))
+    accountObservers(destinationObservers(selectionObservers(composerChrome)))
     .sheet(isPresented: $placePresented, onDismiss: {
       // One sheet at a time: the add-project sheet opens once this one is gone.
       if addProjectAfterPlace {
@@ -608,7 +608,7 @@ struct HubInlineComposer: View {
   }
 
   /// Keeps the destination (project, lane, machine, DAEX Cloud computer) and
-  /// an open picker honest as the selection or the account changes.
+  /// an open picker honest as the selection changes.
   private func destinationObservers<Content: View>(_ content: Content) -> some View {
     content
     // A pose change builds this composer again in another layout; these keep
@@ -635,6 +635,12 @@ struct HubInlineComposer: View {
     .onChange(of: cloudSizeId) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudSizePicked) { _, _ in rememberLiveSelection() }
     .onChange(of: runOnPresented) { _, _ in rememberLiveSelection() }
+  }
+
+  /// Keeps the destination honest as the account changes. Apart from
+  /// `destinationObservers`: one chain of both is too long for Swift to type-check.
+  private func accountObservers<Content: View>(_ content: Content) -> some View {
+    content
     // Projects/lanes can appear or vanish while the hub sits open (reconnects,
     // roster refreshes) — keep the persisted destination honest against them.
     .onChange(of: syncService.rosterRevision) { _, _ in reconcileDestination() }

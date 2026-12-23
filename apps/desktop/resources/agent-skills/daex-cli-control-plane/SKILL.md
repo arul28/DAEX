@@ -1,6 +1,6 @@
 ---
 name: daex-cli-control-plane
-description: "DAEX state (`daex`): hand work to another agent, wait/check, ask or make scouts (permanent helpers), read another agent's transcript, Work-row status/question, organize Workstream Groups, wake-ups, later chat messages, rename chat, create lanes, secrets, MCP servers, runtime/socket status."
+description: "DAEX state (`daex`): hand work to another agent, wait/check, ask or make scouts (permanent helpers), set up or fix texting a scout from iMessage, read another agent's transcript, Work-row status/question, organize Workstream Groups, wake-ups, later chat messages, rename chat, create lanes, secrets, MCP servers, runtime/socket status."
 ---
 
 # DAEX CLI control plane
@@ -467,6 +467,30 @@ They are two separate signals on the row the user is looking at:
   hour, and the same words twice within ten minutes go out once; past the limit
   the command exits non-zero and says when to try again. It is not a question:
   if you need an answer, `ask`.
+- **`daex scouts text "<words>" [--file <path>]`** is for a scout whose person
+  texts it from their phone, from the scout's own chat only. The last message of
+  a turn that answers a text is texted by itself, so use this only for something
+  sooner than that, or to send a picture. Never text a password or a key.
+
+**Texting a scout from iMessage** (scouts only; not SMS, not Android, no calls yet):
+
+- **When the person asks for it** ("set up texting"), run
+  `daex scouts texting setup` in the background from your own chat. It shows
+  them a card, waits up to 30 minutes, and answers once it is on. On the card
+  they type their iPhone's number and send you the first text; you text back a
+  hello and your contact card to save. Say one short line ("Fill in the card
+  below"), don't explain the steps, and never ask for or repeat their number.
+- **When something is off, or they ask how it works**, run `daex scouts texting`
+  first. It says whether texting is `on`, the number they text, the last text
+  each way, whether this computer is picking texts up, what went wrong, and in
+  `next` what to do. Tell them that one thing in plain words.
+- How it works: the number is theirs to text, and only the phone they entered
+  gets an answer. One scout at a time; switching keeps the number. Your last
+  message of a turn is texted back. You answer only while your computer is on
+  (a DAEX Cloud computer wakes by itself). A password, a key or a purchase never
+  goes by text: they get a link to open DAEX. 200 texts a day each way. After 10
+  and 14 quiet days they get an email, and on day 15 the number goes back.
+- To turn it off they text STOP, or use your settings, under Texting.
 
 #### The Work board
 

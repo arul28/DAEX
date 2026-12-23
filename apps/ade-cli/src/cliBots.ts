@@ -25,6 +25,7 @@ import { sameRepositoryHere } from "./services/projects/accountProjectAliases";
 import { botBrainRefusal } from "../../desktop/src/shared/botBrain";
 import { getModelById, resolveModelAlias } from "../../desktop/src/shared/modelRegistry";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   asString,
   CliToolError,
@@ -60,7 +61,7 @@ import {
 
 export const SCOUTS_SUBCOMMANDS = [
   "list", "ls", "show", "create", "new", "rename", "look", "project", "brain", "model", "home", "move",
-  "mute", "unmute", "delete", "rm", "ask", "send", "status", "chat", "adopt", "pin", "unpin", "screen",
+  "mute", "unmute", "delete", "rm", "ask", "send", "text", "texting", "status", "chat", "adopt", "pin", "unpin", "screen",
 ] as const;
 
 export const SCOUTS_HELP_BODY = `  ${BRAND.BOTS_NAME}: the person's permanent helpers, each with a name and a face.
@@ -73,6 +74,9 @@ export const SCOUTS_HELP_BODY = `  ${BRAND.BOTS_NAME}: the person's permanent he
     $ daex scouts ask <id|name> --text "…" [--wait]  Ask it something; the answer comes back
                                                      into your chat, or here with --wait
     $ daex scouts send <id|name> --text "…"          A message into its chat, marked as not the person's own
+    $ daex scouts text "…" [--file <path>]           For the ${BRAND.BOT_NOUN} the person texts: text them from its own chat
+    $ daex scouts texting                            From a ${BRAND.BOT_NOUN}'s own chat: is texting (iMessage) on, what's wrong, what to do
+    $ daex scouts texting setup [--timeout <s>]      Shows the person a card that sets it up; waits until it's on
     $ daex scouts chat <id|name> read|status|pending  Its chat; also send|steer|interrupt --text "…"
     $ daex scouts create --name "…" [--animal <a>] [--skin <s>] [--home this|<machine>|cloud]
         [--project <repo|name>] [--job "…"]          Make one (the person's terminal only)
@@ -822,6 +826,41 @@ export function readAskAnswer(entries: unknown, askText: string, askedAtMs: numb
   return { found: true, answer, done: Boolean(answer) && (closed || !busy) };
 }
 
+/** `daex scouts text`: from the texted scout's own chat, to the person's phone. */
+function buildTextPlan(args: string[]): CliPlan {
+  const file = readValue(args, ["--file", "--image"])?.trim();
+  const text = (readValue(args, ["--text", "--message"]) ?? args.filter((arg) => !arg.startsWith("-")).join(" ")).trim();
+  if (!text && !file) throw new CliUsageError(`scouts text needs a message: daex scouts text "…" [--file <path>].`);
+  return {
+    kind: "execute",
+    label: "scouts text",
+    ...READ_PLAN,
+    steps: [{ key: "result", method: "bots.text", params: { text, ...(file ? { filePath: path.resolve(file) } : {}) } }],
+    shapeResult: () => ({ sent: true, message: "Texted. Your last message of this turn is texted too, so don't say this again there." }),
+  };
+}
+
+/** `daex scouts texting [setup]`, from a scout's own chat: how texting stands, or the setup card. */
+function buildTextingPlan(args: string[]): CliPlan {
+  const timeoutRaw = readValue(args, ["--timeout"]);
+  const seconds = timeoutRaw == null ? 30 * 60 : Number(timeoutRaw);
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new CliUsageError("--timeout takes seconds.");
+  const action = args.find((arg) => !arg.startsWith("-")) ?? "status";
+  if (action !== "status" && action !== "setup") throw new CliUsageError("Use: daex scouts texting [status|setup].");
+  const setup = action === "setup";
+  return {
+    kind: "execute",
+    label: "scouts texting",
+    ...READ_PLAN,
+    steps: [{
+      key: "result",
+      method: "bots.texting",
+      params: setup ? { setup: true, timeoutMs: seconds * 1_000 } : {},
+      ...(setup ? { timeoutMs: seconds * 1_000 + 30_000 } : {}),
+    }],
+  };
+}
+
 function buildAskPlan(args: string[]): CliPlan {
   const wait = readFlag(args, ["--wait"]);
   const timeoutRaw = readValue(args, ["--wait-timeout", "--wait-ms"]);
@@ -1234,6 +1273,10 @@ export function buildScoutsPlan(args: string[], helpText: string): CliPlan {
       return buildAskPlan(args);
     case "send":
       return buildSendPlan(args);
+    case "text":
+      return buildTextPlan(args);
+    case "texting":
+      return buildTextingPlan(args);
     case "chat":
       return buildChatPlan(args);
     case "adopt":

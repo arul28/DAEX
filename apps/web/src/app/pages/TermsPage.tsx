@@ -39,6 +39,12 @@ const sections: Array<{ title: string; body: string[] }> = [
     ],
   },
   {
+    title: "Texting a scout",
+    body: [
+      "If you turn on texting, you agree to get texts from your scout at the number you enter, which must be your own. How many depends on how much you text it. Message and data rates may apply. Reply STOP to turn it off, or use the scout's settings; for help, email support@daex.dev. The scout's number is lent to you and can change or end.",
+    ],
+  },
+  {
     title: "No warranty",
     body: [
       "DAEX is provided as is, without warranties of any kind, to the extent the law allows. Agents can make mistakes and can run commands on your computers.",

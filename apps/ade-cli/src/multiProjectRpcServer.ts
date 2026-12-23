@@ -464,7 +464,7 @@ export type MultiProjectRpcHandlerOptions = {
    * changes, machine-level), and `bots.subscribeChatEvents` (one scout's chat
    * events, for a page watching it). Absent: no scouts on this runtime.
    */
-  bots?: Pick<BotHostRouter, "call" | "list" | "subscribe"> & Partial<Pick<BotHostRouter, "resolve" | "port" | "subscribeChat" | "adoptChat" | "notifyFromChat" | "available">> | null;
+  bots?: Pick<BotHostRouter, "call" | "list" | "subscribe"> & Partial<Pick<BotHostRouter, "resolve" | "port" | "subscribeChat" | "adoptChat" | "notifyFromChat" | "textFromChat" | "textingFromChat" | "available">> | null;
   /**
    * DAEX Scouts: the host the phone's and the web client's `bots.*` sync
    * commands use. `bots.screenStop` here runs that same command for the
@@ -1080,6 +1080,8 @@ const RUNTIME_METHODS = new Set([
   "bots.screenStop",
   "bots.route",
   "bots.ask",
+  "bots.text",
+  "bots.texting",
   "botsRegistry.call",
   "machineInfo.get",
   "machine.bootIdentity",
@@ -5319,6 +5321,29 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "bots.unsubscribeEvents") {
       return unsubscribeRuntimeEvents(params);
+    }
+
+    // `daex scouts text`: the scout the person texts writes to them first, and
+    // `daex scouts texting`: any scout checks or sets up texting. The chat is
+    // this connection's own claim, and only that scout's chat may.
+    if (method === "bots.text" || method === "bots.texting") {
+      const clientName = callerClientName();
+      const chat = callerChatSessionId();
+      if (!options.bots?.textFromChat || !options.bots.textingFromChat) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `${BRAND.BOTS_NAME} aren't available on this runtime.`);
+      if (isAgentRemoteClientName(clientName) || isRemoteBrainCallerClientName(clientName) || options.peerDeviceId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "A request from another machine can't use a scout's texting.");
+      }
+      const refused = method === "bots.texting"
+        ? `Run this from the ${BRAND.BOT_NOUN}'s own chat, or ask that ${BRAND.BOT_NOUN} to: ${BRAND.CLI} ${BRAND.BOTS_NOUN} ask <name> --text "…".`
+        : `Only the ${BRAND.BOT_NOUN} the person texts can text them. To reach their phone another way: ${BRAND.CLI} notify --title "…".`;
+      if (!chat) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, refused);
+      try {
+        const answer = method === "bots.texting" ? await options.bots.textingFromChat(chat, params) : await options.bots.textFromChat(chat, params);
+        if (answer) return answer;
+      } catch (error) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error instanceof Error ? error.message : String(error));
+      }
+      throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, refused);
     }
 
     // DAEX Scouts for this computer's terminals and DAEX MCP (`daex scouts`,

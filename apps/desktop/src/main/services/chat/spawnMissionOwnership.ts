@@ -131,6 +131,9 @@ export const HOST_AUTHORED_MESSAGE_PROVENANCE_KEYS = [
   // relay delivers it (`botAskRelay`). A caller asserting one would draw its
   // own words with a scout's name and look, as that scout's reply.
   "botReply",
+  // A text the person sent their scout from Messages: stamped in-process by
+  // `botTexting`. A caller asserting one would pass its own words off as theirs.
+  "phoneText",
   ...NON_DIRECTIVE_METADATA_KEYS,
   // Host-only dispatch markers are host-authored provenance too, and they are
   // the load-bearing kind: each one exempts its message from the auto-resume

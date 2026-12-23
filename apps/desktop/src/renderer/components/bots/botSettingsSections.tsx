@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from "react";
-import { ArrowsLeftRight, Bell, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
+import React, { useCallback, useMemo, useState } from "react";
+import { ArrowsLeftRight, Bell, ChatCircleText, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isSameProject } from "../../../shared/botRegistry";
+import type { AgentChatSendArgs } from "../../../shared/types";
 import type { BotSummary } from "../../../shared/types/bots";
 import { setMainScout, useProjectMainScout, writeBotPart } from "../../state/botsStore";
 import { ipcErrorMessage } from "../../lib/format";
@@ -13,12 +14,15 @@ import { deleteBotAsPerson, deleteBotConfirmCopy } from "./botActions";
 import { useBotHome, useLocalDeviceId, type BotHomeView } from "./botHome";
 import { useBotProjectOptions } from "./botProjectOptions";
 import { BotMoveSheet } from "./BotComputerPanel";
+import { createBotAgentChatApi } from "./botAgentChatApi";
+import { TextingSection } from "./BotTexting";
+import { useScoutTextingAsk, useScoutTexts, type ScoutTextingAsk } from "./scoutTexts";
 import { botLookTintVar } from "./botTheme";
 import "./botPill.css";
 
 /**
- * A scout's workspace sections in Settings (Computer, Project, Notifications,
- * Delete) and its home badge. Shared by a scout's settings on /bots and the
+ * A scout's workspace sections in Settings (Computer, Project, Texting,
+ * Notifications, Delete) and its home badge. Shared by a scout's settings on /bots and the
  * project CTO's on /cto.
  */
 
@@ -39,7 +43,10 @@ export function useBotWorkspaceExtraSections(
   home: BotHomeView,
   onDeleted: () => void,
   onMoveOverride?: (() => void) | null,
+  /** Settings is open: the texting state is read only then. */
+  active = true,
 ): CtoSettingsExtraSection[] {
+  const texting = useScoutTexts(active && bot != null, true);
   return useMemo<CtoSettingsExtraSection[]>(() => {
     if (!bot) return [];
     return [
@@ -61,6 +68,15 @@ export function useBotWorkspaceExtraSections(
         group: "workspace",
         render: () => <ProjectSection bot={bot} />,
       },
+      ...(texting ? [{
+        id: "texting",
+        label: "Texting",
+        description: `Text ${bot.name} from your phone's Messages app.`,
+        icon: <ChatCircleText size={14} weight="bold" />,
+        tone: "green" as const,
+        group: "workspace" as const,
+        render: () => <TextingSection bot={bot} view={texting} />,
+      }] : []),
       {
         id: "notifications",
         label: "Notifications",
@@ -81,7 +97,7 @@ export function useBotWorkspaceExtraSections(
         render: () => <DeleteSection bot={bot} onDeleted={onDeleted} />,
       },
     ];
-  }, [bot, home, onDeleted, onMoveOverride]);
+  }, [bot, home, onDeleted, onMoveOverride, texting]);
 }
 
 /**
@@ -91,12 +107,19 @@ export function useBotWorkspaceExtraSections(
 export function useScoutWorkspaceSettings(
   bot: BotSummary | null,
   active: boolean,
-  onDeleted: () => void,
+  /** Leaves Settings for the chat: the scout is gone, or was just asked something. */
+  onClose: () => void,
   onMoveOverride: () => void,
-): { extraSections: CtoSettingsExtraSection[]; homeBadge: BotHomeBadge | null } {
+): { extraSections: CtoSettingsExtraSection[]; homeBadge: BotHomeBadge | null; textingAsk: ScoutTextingAsk } {
   const home = useBotHome(bot, active);
-  const extraSections = useBotWorkspaceExtraSections(bot, home, onDeleted, onMoveOverride);
-  return { extraSections, homeBadge: bot ? botHomeBadgeFor(home) : null };
+  const botId = bot?.id ?? null;
+  const sessionId = bot?.status?.sessionId ?? null;
+  const send = useCallback(async (args: AgentChatSendArgs) => {
+    if (botId) await createBotAgentChatApi(botId, { target: home.target, resting: home.resting, machineKey: home.machineKey, sessionId }).send(args);
+  }, [botId, home, sessionId]);
+  const textingAsk = useScoutTextingAsk(bot, home, sessionId, send, onClose);
+  const extraSections = useBotWorkspaceExtraSections(bot, home, onClose, onMoveOverride, active);
+  return { extraSections, homeBadge: bot ? botHomeBadgeFor(home) : null, textingAsk };
 }
 
 function ComputerSection({

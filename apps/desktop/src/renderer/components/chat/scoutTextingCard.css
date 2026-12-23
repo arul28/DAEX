@@ -1,0 +1,90 @@
+/* The texting setup card (ScoutTextingCard.tsx): a text thread under the DAEX
+   sky, with the scout's face as the other end of it. The frame, focus and
+   entrance come from `.ade-icc` (integrationConnectCard.css). */
+.ade-stc {
+  --ig-accent: #0a84ff;
+  flex-direction: row;
+  align-items: center;
+  gap: 14px;
+  min-height: 226px;
+  padding: 22px 34px 22px 16px;
+  border-radius: 18px;
+  background: #17123f;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 26px 60px -30px rgba(10, 132, 255, 0.75);
+}
+.ade-stc-scout {
+  flex: none;
+  margin: -14px -18px -14px -14px;
+  color: #fff;
+  /* A painted shadow: a filter would redraw with every frame of the scout. */
+  background: radial-gradient(42% 30% at 50% 74%, rgba(6, 4, 24, 0.62), transparent);
+  animation: ade-stc-arrive 760ms cubic-bezier(0.2, 1.45, 0.4, 1) both;
+}
+@keyframes ade-stc-arrive { from { transform: translateY(130px) rotate(-14deg) scale(0.7); } to { transform: none; } }
+.ade-stc-thread > .ade-txt-bubble { font-size: 16.5px; line-height: 22px; padding: 11px 18px; border-radius: 23px; }
+.ade-stc-thread > .ade-stc-mine { padding: 7px 7px 7px 18px; border-radius: 27px; }
+.ade-stc-thread { display: flex; flex: 1 1 auto; flex-direction: column; align-items: flex-start; gap: 12px; min-width: 0; }
+.ade-stc-thread > .ade-txt-bubble[data-from="scout"] { margin-right: 24px; }
+
+/* The person's own bubble: they type their number straight into it. */
+.ade-stc-mine { gap: 10px; width: min(330px, 100%); animation-delay: 480ms; box-shadow: 0 14px 34px -16px rgba(10, 132, 255, 0.95); }
+.ade-stc-mine > input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: #fff;
+  caret-color: #fff;
+  font: 600 22px/40px -apple-system, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.015em;
+}
+.ade-stc-mine > input::placeholder { color: rgba(255, 255, 255, 0.66); font-weight: 500; font-size: 18px; }
+.ade-stc-mine:focus-within { box-shadow: 0 0 0 5px rgba(10, 132, 255, 0.34), 0 14px 34px -16px rgba(10, 132, 255, 0.95); }
+/* The bubble draws the focus ring, so the app's own ring on inputs is off here. */
+.ade-stc .ade-stc-mine > input:is(:focus, :focus-visible) { border: 0 !important; outline: none !important; box-shadow: none !important; }
+.ade-stc-send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  color: #0a84ff;
+  background: #fff;
+  transition: transform 180ms cubic-bezier(0.22, 1.5, 0.36, 1), opacity 180ms;
+}
+.ade-stc-send:disabled { opacity: 0.38; transform: scale(0.86); }
+.ade-stc-send:not(:disabled):hover { transform: scale(1.08); }
+.ade-stc-reply { font-weight: 600; animation-delay: 480ms; }
+.ade-stc-reply:hover { filter: brightness(1.1); }
+
+/* The number they gave, already sent. */
+.ade-stc-sent { display: inline-flex; align-self: flex-end; align-items: center; gap: 11px; padding-right: 10px; }
+.ade-stc-sent > .ade-txt-bubble { font-weight: 600; font-variant-numeric: tabular-nums; white-space: pre; }
+.ade-stc-sent > button { font-size: 12.5px; font-weight: 550; color: rgba(255, 255, 255, 0.86); text-shadow: 0 1px 6px rgba(6, 4, 24, 0.7); }
+.ade-stc-sent > button:hover { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
+
+.ade-stc-code {
+  flex: none;
+  display: inline-flex;
+  margin: 0 18px 0 6px;
+  padding: 9px;
+  border-radius: 24px;
+  background: #fff;
+  box-shadow: 0 22px 44px -18px rgba(6, 4, 24, 0.85);
+  animation: ade-stc-code 620ms 420ms cubic-bezier(0.22, 1.4, 0.36, 1) both;
+}
+@keyframes ade-stc-code { from { transform: translateY(34px) rotate(8deg) scale(0.72); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* A narrow chat (a popout, a phone browser): a smaller scout, and room for the words. */
+@media (max-width: 620px) {
+  .ade-stc { gap: 6px; padding-right: 16px; padding-left: 8px; }
+  .ade-stc-scout { zoom: 0.62; }
+  .ade-stc-code { zoom: 0.8; margin-right: 0; }
+  .ade-stc-thread > .ade-txt-bubble[data-from="scout"] { margin-right: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .ade-stc-scout, .ade-stc-code { animation: none; } }
+html[data-motion="reduced"] :is(.ade-stc-scout, .ade-stc-code) { animation: none; }

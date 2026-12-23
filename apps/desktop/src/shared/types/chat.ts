@@ -1739,6 +1739,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   plainPrompt?: true;
   /** Identifies the outside app that sent this person-side message through ADE MCP. */
   remoteMcp?: { connectionId: string; label: string };
+  /** The person sent this from Messages on their phone (`botTexting.ts`). Their own words, like a typed message. */
+  phoneText?: { id: string };
   /**
    * A chat that sent this message on the person's behalf, when it is not the
    * person: the CTO messaging or steering a chat (`AgentChatSentByMetadata`).
