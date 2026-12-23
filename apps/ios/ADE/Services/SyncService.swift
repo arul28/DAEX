@@ -12500,7 +12500,11 @@ final class SyncService: ObservableObject {
     // notification with `allowCloudWake: true`) wakes it.
     if isCloudMachineResting(accountMachineKey: machine.machineKey) {
       guard allowCloudWake else { return false }
-      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userMessage)
+      if case .failed(let message) = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userMessage) {
+        lastError = message
+        lastConnectAttemptFailure = SyncConnectAttemptFailure(message: message)
+        return false
+      }
       return await pairAccountMachineKeepingPrevious(machine, authorization: authorization)
     }
 

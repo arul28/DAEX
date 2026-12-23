@@ -3389,7 +3389,7 @@ export async function computersJoiningLaunches(env: CloudEnv, now: number): Prom
       or (join_used_at is not null and state not in ('joining', 'needs_approval', 'failed', 'cancelled') and updated_at > ?)
     )
   `).bind(now, now - JUST_JOINED_MS).all<{ instance_id: string }>()).results ?? [];
-  return new Set([...rows.map((row) => row.instance_id), ...await computersSigningIn(env, now, now - JUST_JOINED_MS)]);
+  return new Set([...rows.map((row) => row.instance_id), ...await computersSigningIn(env, now)]);
 }
 
 

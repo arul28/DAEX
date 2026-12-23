@@ -46,6 +46,19 @@ const SILENT_MS = 4 * 60_000;
 const APPROVAL_SILENT_MS = 12 * 60_000;
 /** A sign-in that just ended answers `done` without another command on the computer. */
 const JUST_DONE_MS = 2 * 60_000;
+/** A computer that just signed in restarts DAEX: its first check-in and its boot report can take this long. */
+const JUST_SIGNED_IN_MS = 5 * 60_000;
+/**
+ * An awake computer checks in each minute: one silent this long is asked whether it lost its sign-in (`cron.ts`).
+ * An update's new image is in place by then too: an answer from before it can be the old image's (`foundSignedOut`).
+ */
+export const ASK_SIGN_IN_AFTER_MS = 3 * 60_000;
+
+/** Whether the computer, on the image it runs now, was found signed out already. */
+export function foundSignedOut(computer: Pick<ComputerRow, "signed_out_at" | "update_started_at">): boolean {
+  if (computer.signed_out_at == null) return false;
+  return computer.update_started_at == null || computer.signed_out_at >= computer.update_started_at + ASK_SIGN_IN_AFTER_MS;
+}
 
 /**
  * `now`: when it was asked, not when it answered. An answer can take a while, and a sign-in or a check-in
@@ -55,23 +68,30 @@ async function markSignedOut(env: CloudDb, computer: Pick<ComputerRow, "instance
   await env.DB.prepare(`
     insert into cloud_computer_sign_ins (instance_id, user_id, signed_out_at, created_at, updated_at)
     select instance_id, user_id, ?3, ?3, ?3 from cloud_computers where instance_id = ?1 and user_id = ?2 and deleted_at is null
-    on conflict (instance_id) do update set signed_out_at = excluded.signed_out_at
+    on conflict (instance_id) do update set signed_out_at = excluded.signed_out_at where cloud_computer_sign_ins.updated_at <= excluded.signed_out_at
   `).bind(computer.instance_id, computer.user_id, now).run();
   computer.signed_out_at = now;
 }
 
 /**
  * What an awake computer said of its sign-in. `no_answer`: its brain is down,
- * still starting, or can't read its saved sign-in now. `not_asked`: the
- * command didn't run, or not in time. Neither says that the sign-in is lost.
+ * still starting, or can't read its saved sign-in now. `not_asked`: it doesn't
+ * run now, or the command failed. Neither says that the sign-in is lost.
  */
 type SignInAnswer = "signed_in" | "signed_out" | "no_answer" | "not_asked";
 
-/** Asks an awake computer whether it is signed in. The command wakes a computer at rest, so never ask one. */
-async function askSignIn(provider: Partial<Pick<CloudProvider, "exec">>, computer: ComputerRow): Promise<SignInAnswer> {
-  if (!provider.exec) return "no_answer";
+type SignInProvider = Pick<CloudProvider, "exec" | "getInstance">;
+
+/**
+ * Asks a computer whether it is signed in. The command wakes one at rest, and
+ * its row can say `running` for a while after it went to sleep: so only one
+ * that the provider says runs now.
+ */
+async function askSignIn(provider: Partial<SignInProvider>, computer: ComputerRow): Promise<SignInAnswer> {
+  if (!provider.exec || !provider.getInstance) return "no_answer";
   let state: ReturnType<typeof readSignInAnswer>;
   try {
+    if ((await provider.getInstance(computer.instance_id)).status !== "running") return "not_asked";
     state = readSignInAnswer((await provider.exec(computer.instance_id, SIGN_IN_STATUS_COMMAND, EXEC_MS)).stdout);
   } catch (error) {
     logCloud("cloud.sign_in_check_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
@@ -82,17 +102,17 @@ async function askSignIn(provider: Partial<Pick<CloudProvider, "exec">>, compute
 }
 
 /**
- * Whether a computer lost its sign-in: as it was found already (since its
- * update started, when one waits for its report), else asked now, and then
- * recorded for its person to see. `signed_out` also when that can't be written.
+ * Whether a computer lost its sign-in: as it was found already
+ * (`foundSignedOut`), else asked now, and then recorded for its person to see.
+ * `signed_out` also when that can't be written.
  */
 export async function recordIfSignedOut(
   env: CloudEnv,
-  provider: Partial<Pick<CloudProvider, "exec">>,
+  provider: Partial<SignInProvider>,
   computer: ComputerRow,
   now: number,
 ): Promise<"signed_out" | "not_asked" | "no"> {
-  if (computer.signed_out_at != null && computer.signed_out_at >= (computer.update_started_at ?? 0)) return "signed_out";
+  if (foundSignedOut(computer)) return "signed_out";
   const answer = await askSignIn(provider, computer);
   if (answer !== "signed_out") return answer === "not_asked" ? "not_asked" : "no";
   await markSignedOut(env, computer, now).catch((error: unknown) => {
@@ -110,12 +130,12 @@ export async function readComputerSignIn(env: CloudDb, signInId: string): Promis
   `).bind(signInId).first<ComputerSignInRow>();
 }
 
-/** The computers a sign-in is open for, or was done for after `doneSince`: their first check-in can still be on its way. */
-export async function computersSigningIn(env: CloudDb, now: number, doneSince: number): Promise<string[]> {
+/** The computers a sign-in is open for, or was just done for: their first check-in can still be on its way. */
+export async function computersSigningIn(env: CloudDb, now: number): Promise<string[]> {
   const rows = (await env.DB.prepare(`
     select instance_id from cloud_computer_sign_ins
     where (state in ('joining', 'needs_approval') and join_expires_at > ?) or (state = 'done' and updated_at > ?)
-  `).bind(now, doneSince).all<{ instance_id: string }>()).results ?? [];
+  `).bind(now, now - JUST_SIGNED_IN_MS).all<{ instance_id: string }>()).results ?? [];
   return rows.map((row) => row.instance_id);
 }
 
@@ -124,7 +144,7 @@ export async function computersSigningIn(env: CloudDb, now: number, doneSince: n
  * until `done`. Asking twice hands one code (the write below claims it).
  * Null: the computer didn't take its code.
  */
-export async function signInComputer(env: CloudEnv, provider: Pick<CloudProvider, "exec">, computer: ComputerRow, now: number): Promise<CloudComputerSignInAnswer | null> {
+export async function signInComputer(env: CloudEnv, provider: SignInProvider, computer: ComputerRow, now: number): Promise<CloudComputerSignInAnswer | null> {
   const row = await env.DB.prepare("select * from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id)
     .first<Omit<ComputerSignInRow, "state"> & { state: ComputerSignInRow["state"] | null }>();
   if (row?.state === "done" && row.signed_out_at == null && now - row.updated_at < JUST_DONE_MS) return { state: "done" };
@@ -134,13 +154,14 @@ export async function signInComputer(env: CloudEnv, provider: Pick<CloudProvider
   }
   const answer = await askSignIn(provider, computer);
   if (answer === "no_answer" || answer === "not_asked") return { state: "waking" };
+  // Both writes hold only on the row as read above: a join that went on while the computer was asked keeps its code.
   if (answer === "signed_in") {
-    await env.DB.prepare("update cloud_computer_sign_ins set state = 'done', signed_out_at = null, join_hash = null, updated_at = ? where instance_id = ?")
-      .bind(now, computer.instance_id).run();
-    return { state: "done" };
+    if (!row) return { state: "done" };
+    const done = await env.DB.prepare("update cloud_computer_sign_ins set state = 'done', signed_out_at = null, join_hash = null, updated_at = ? where instance_id = ? and updated_at = ?")
+      .bind(now, computer.instance_id, row.updated_at).run();
+    return { state: done.meta.changes === 1 ? "done" : "signing_in" };
   }
   await markSignedOut(env, computer, now);
-  // Claimed on the row as read above: a join that went on while the computer was asked keeps its code.
   const signInId = crypto.randomUUID();
   const code = randomBase64Url(32);
   const claimed = await env.DB.prepare(`

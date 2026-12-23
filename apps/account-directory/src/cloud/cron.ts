@@ -30,7 +30,7 @@ import { runPlanLimitChecks } from "./planCleanup";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
 import { computersInJobs } from "./jobs";
-import { computersSigningIn, recordIfSignedOut } from "./computerSignIn";
+import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
 import { runCloudAutoUpdates, updateBootStatements } from "./updates";
 import {
   withBotLinks,
@@ -77,10 +77,9 @@ import {
 
 const NO_CHECK_IN_MS = 10 * 60_000;
 /**
- * An awake computer checks in each minute. One silent this long is asked whether it lost its sign-in: the
- * provider sleeps an idle one after 5 quiet minutes, and nobody would know. The two minutes are two ticks.
+ * A computer silent for `ASK_SIGN_IN_AFTER_MS` is asked whether it lost its sign-in, up to here: the provider
+ * sleeps an idle one after 5 quiet minutes, and nobody would know. The two minutes are two ticks.
  */
-const ASK_SIGN_IN_AFTER_MS = 3 * 60_000;
 const ASK_SIGN_IN_UNTIL_MS = 5 * 60_000;
 /** Most of them asked in one tick: when the account server itself was away, every computer looks silent. */
 const ASK_SIGN_IN_PER_TICK = 8;
@@ -575,7 +574,7 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
       // It may run and only be signed out: asked while it is awake, so its person reads that and not "offline".
       await recordIfSignedOut(env, provider, computer, now);
       // The answer can take a while: a sign-in asked for meanwhile keeps it awake.
-      if ((await computersSigningIn(env, now, now)).includes(computer.instance_id)) return;
+      if ((await computersSigningIn(env, now)).includes(computer.instance_id)) return;
       const status = await provider.sleepInstance(computer.instance_id, "no_check_in");
       const statements = statusChangeStatements(env, computer, status, now, "no_check_in");
       if (statements.length) await env.DB.batch(statements);
@@ -590,7 +589,7 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
 async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
   const silent = computers.filter((computer) => {
     const ms = silentMs(computer, now);
-    return computer.signed_out_at == null && ms > ASK_SIGN_IN_AFTER_MS && ms <= ASK_SIGN_IN_UNTIL_MS;
+    return !foundSignedOut(computer) && ms > ASK_SIGN_IN_AFTER_MS && ms <= ASK_SIGN_IN_UNTIL_MS;
   });
   await runWithConcurrency((await unexpectedlySilent(env, silent, now)).slice(0, ASK_SIGN_IN_PER_TICK), 4, async (computer) => {
     await recordIfSignedOut(env, provider, computer, now);
@@ -601,7 +600,8 @@ async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computer
 function silentMs(computer: TickComputer, now: number): number {
   if (computer.status !== "running" || computer.awake_since == null) return 0;
   // Its wake, not its stretch: a rate move (Pricing v3) or the daily settle restarts the stretch, not the clock.
-  return now - Math.max(computer.last_seen_at ?? 0, computer.status_changed_at ?? computer.awake_since);
+  // An update restarts it: its new image starts quiet.
+  return now - Math.max(computer.last_seen_at ?? 0, computer.status_changed_at ?? computer.awake_since, computer.update_started_at ?? 0);
 }
 
 /** Silent computers without those that are silent for a reason: one that joins its account, or one in a server job. */

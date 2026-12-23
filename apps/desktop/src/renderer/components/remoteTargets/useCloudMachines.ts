@@ -47,7 +47,9 @@ const listeners = new Set<() => void>();
  * on menu) subscribes without them, so it never starts that timer itself.
  */
 let settlingSubscribers = 0;
+/** Counts the reads: only the newest one's answer is used. */
 let generation = 0;
+let newestRead: Promise<void> = Promise.resolve();
 let lastReadAt = 0;
 let lastCompletedAt = 0;
 let unsubscribedRefreshPromise: Promise<void> | null = null;
@@ -57,6 +59,7 @@ let settlingTimer: number | null = null;
 let stopWatching: (() => void) | null = null;
 
 function publish(next: Partial<Snapshot>): void {
+  if (listeners.size === 0) return;
   snapshot = { ...snapshot, ...next };
   for (const listener of listeners) listener();
 }
@@ -87,20 +90,20 @@ function scheduleSettlingRead(result: CloudMachinesResult | null): void {
   settlingTimer = window.setTimeout(load, settlingFor < SETTLING_POLL_FAST_FOR_MS ? SETTLING_POLL_MS : SETTLING_POLL_SLOW_MS);
 }
 
-async function load(): Promise<void> {
+function load(): void {
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines || listeners.size === 0) return;
   const current = ++generation;
   const account = accountReadStamp();
   lastReadAt = Date.now();
   publish({ loading: true });
-  await listMachines().then(
+  newestRead = listMachines().then(
     (result) => {
       if (current !== generation) return;
       // A read the last account started (before a sign-out or another account)
       // lands nowhere; the account signed in now is read again.
       if (!isAccountReadCurrent(account)) {
-        void load();
+        load();
         return;
       }
       // The lane computers outlive this read, for the composer and chat chips.
@@ -175,7 +178,6 @@ function subscribeWith(listener: () => void, settle: boolean): () => void {
     stopWatching?.();
     clearSettlingTimer();
     settlingSince = null;
-    generation += 1;
     snapshot = EMPTY;
   };
 }
@@ -203,18 +205,31 @@ export function watchedCloudMachines(): CloudMachinesResult | null {
  * (a cloud lane's chat header). With a surface open this is its own read;
  * without one, a single read that only refreshes the lane computer index and
  * the account, so a menu built from them stops offering what was just done.
- * Resolves once that read is in (or failed), for a caller that goes on from it.
+ * Resolves once the newest read is in (or failed), for a caller that goes on from it.
  */
 export async function refreshCloudMachines(): Promise<void> {
-  if (listeners.size > 0) return await load();
+  readAgain();
+  // A read that starts meanwhile (a cloud event, a surface that opens) replaces this one.
+  let read: Promise<void>;
+  do {
+    read = newestRead;
+    await read;
+  } while (read !== newestRead);
+}
+
+function readAgain(): void {
+  if (listeners.size > 0) {
+    load();
+    return;
+  }
   if (unsubscribedRefreshPromise) {
     // Preserve post-mutation refreshes that arrive while a pre-mutation read is in flight.
     unsubscribedRefreshQueued = true;
-    await unsubscribedRefreshPromise;
-    return await (unsubscribedRefreshPromise ?? undefined);
+    return;
   }
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines) return;
+  const current = ++generation;
   const account = accountReadStamp();
   lastReadAt = Date.now();
   const run = listMachines().then(
@@ -224,9 +239,10 @@ export async function refreshCloudMachines(): Promise<void> {
           unsubscribedRefreshPromise = null;
           unsubscribedRefreshQueued = false;
         }
-        refreshCloudMachines();
+        if (current === generation) readAgain();
         return;
       }
+      if (current !== generation) return;
       // An unread list (the web app with no computer online) is not "no computers": keep the last index.
       if (result?.state === "ok" && !result.computersUnread) noteCloudLaneMachines(result.machines);
       noteCloudAccountRead(result);
@@ -244,10 +260,10 @@ export async function refreshCloudMachines(): Promise<void> {
     if (isAccountReadCurrent(account)) {
       lastCompletedAt = Date.now();
     }
-    if (runTrailing) refreshCloudMachines();
+    if (runTrailing) readAgain();
   });
   unsubscribedRefreshPromise = run;
-  await run;
+  newestRead = run;
 }
 
 /** Whether a read of the list is out now, whoever started it. */

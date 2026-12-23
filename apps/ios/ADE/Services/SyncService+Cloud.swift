@@ -951,7 +951,8 @@ extension SyncService {
   /// it, through the machine the phone is on now, else through another
   /// connected machine that can send cloud commands, else through the
   /// account server itself. `name` is the computer's name for the failure
-  /// message.
+  /// message. A computer that lost its DAEX sign-in is refused, awake or not:
+  /// nothing reaches it before "Sign in again".
   func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
@@ -960,6 +961,7 @@ extension SyncService {
     if cloudSupported, connectionState == .connected,
        let list = try? await cloudRead("list", as: CloudPhoneList.self),
        let box = list.machines.first(where: { $0.machineKey == machineKey }) {
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake { return .started }
       if (try? await cloudWrite("wake", args: ["machine": box.instanceId], as: CloudPhoneAck.self)) != nil {
         noteCloudWakeRequested(accountMachineKey: machineKey)
@@ -978,6 +980,7 @@ extension SyncService {
        ),
        let list = machineConnectionDecode(raw, as: CloudPhoneList.self),
        let box = list.machines.first(where: { $0.machineKey == machineKey }) {
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake { return .started }
       if (try? await connection.sendCommand(
         action: "cloud.write",

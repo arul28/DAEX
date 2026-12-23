@@ -4432,8 +4432,7 @@ describe("ADE Cloud server launcher", () => {
   });
 
   it("a signed-out computer signs in again with a code only it can use, and is never deleted for not joining", async () => {
-    seedComputer(harness, { machine_key: "mk-signed-out" });
-    provide(harness), seedDeviceSignIn();
+    seedComputer(harness, { machine_key: "mk-signed-out" }), provide(harness), seedDeviceSignIn();
     const handed: Array<{ launchId: string; join: string }> = [];
     harness.net.hooks.exec = (_id, command) => {
       if (command.includes("auth status")) return { exit_code: 0, stdout: JSON.stringify({ signedIn: false, sessionState: "expired" }) };
@@ -4448,8 +4447,7 @@ describe("ADE Cloud server launcher", () => {
     expect((await harness.send(OTHER, "POST", `/cloud/instances/${INSTANCE}/sign-in`, {})).status).toBe(404);
     // Asked again while the computer signs in: one code, no second restart.
     expect([await ask("sign-in"), await ask("sign-in"), handed.length, await signedOut()]).toEqual([{ state: "signing_in" }, { state: "signing_in" }, 1, true]);
-    expect([(await joinAs("x".repeat(43), INSTANCE)).status, (await joinAs(handed[0]!.join, "otherbox1234")).status]).toEqual([403, 403]);
-    expect(providerCalls(harness, /sign_in_tokens/)).toHaveLength(0);
+    expect([(await joinAs("x".repeat(43), INSTANCE)).status, (await joinAs(handed[0]!.join, "otherbox1234")).status, providerCalls(harness, /sign_in_tokens/).length]).toEqual([403, 403, 0]);
     expect(((await (await joinAs(handed[0]!.join, INSTANCE)).json()) as { url: string }).url).toContain(`ticket=t_${OWNER}`);
     clock = NOW + 2 * HOUR; // Its window ended with no word: a launch's computer goes then, this one stays.
     await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
@@ -6679,10 +6677,12 @@ describe("ADE Cloud without a computer", () => {
   it("a computer with no boot report yet keeps a message (not known yet) and wakes; a report without chat_queue then fails it with the update's words", async () => {
     await restingChat();
     const send = async (messageId: string) => [(await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId, text: "Fix the footer." })).status, providerCalls(harness, /POST .*\/start$/).length];
-    // Signed out of DAEX, it could not read one: kept for its sign-in, with no wake.
+    // Signed out of DAEX, it could not read one: kept for its sign-in, with no wake. Nor by the command of a row that still says it runs.
     harness.insert("cloud_computer_sign_ins", { instance_id: INSTANCE, user_id: OWNER, signed_out_at: NOW, created_at: NOW, updated_at: NOW });
     expect(await send("m0")).toEqual([201, 0]);
-    harness.exec("delete from cloud_computer_sign_ins");
+    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", INSTANCE);
+    expect([await send("m0b"), providerCalls(harness, /exec/).length]).toEqual([[201, 0], 0]);
+    harness.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", INSTANCE), harness.exec("delete from cloud_computer_sign_ins");
     expect(await send("m1")).toEqual([201, 1]);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.100" })).status).toBe(200);
     const row = harness.row("select state, error from cloud_chat_messages where message_id = 'm1'") as { state: string; error: string };

@@ -116,27 +116,35 @@ describe("a wake update whose computer went to rest", () => {
 
   it.each([
     ["signed out: it started, so nothing is rolled back yet", { signedIn: false, sessionState: "signed_out" }, { template: "ade@70", state: "deferred", signedOut: true }],
+    ["signed out, but signed in again while it answered: the older answer isn't kept", "signs in late", { template: "ade@70", state: "deferred", signedOut: false }],
     ["unable to read its sign-in: the version before may read it", { signedIn: false, sessionState: "unreadable" }, { template: "ade@60", state: "failed", signedOut: false }],
     ["silent", null, { template: "ade@60", state: "failed", signedOut: false }],
     ["not asked, as the command failed: asked again first", "fails", { template: "ade@70", state: "updating", signedOut: false }],
+    ["asleep by now: the command would wake it", "sleeps", { template: "ade@70", state: "updating", signedOut: false }],
     ["signing in since this tick began: its restart is no failed start", "signs in", { template: "ade@70", state: "updating", signedOut: false }],
+    ["signed in a moment ago: its boot report is on its way", "signed in", { template: "ade@70", state: "updating", signedOut: false }],
   ])("an updated computer that can't report is asked why, and is %s", async (_label, answer, expected) => {
     await wake(NOW);
     await setStatus("running", NOW + MINUTE, "seen_by_tick");
+    const signIn = (state: string, at: number) => run(`insert into cloud_computer_sign_ins (instance_id, user_id, sign_in_id, state, join_expires_at, created_at, updated_at)
+      select instance_id, user_id, 'again', ?, ?, ?, ? from cloud_computers where instance_id = ?`, state, NOW + 60 * MINUTE, NOW, at, ID);
+    if (answer === "signed in") await signIn("done", NOW + UPDATE_BOOT_REPORT_MS - MINUTE);
+    let commands = 0;
     const asked = {
       ...provider,
+      getInstance: async () => ({ status: answer === "sleeps" ? "sleeping" : "running" }) as Awaited<ReturnType<CloudProvider["getInstance"]>>,
       exec: async () => {
+        commands += 1;
         if (answer === "fails") throw new Error("timeout");
-        if (answer === "signs in") {
-          await run(`insert into cloud_computer_sign_ins (instance_id, user_id, sign_in_id, state, join_expires_at, created_at, updated_at)
-            select instance_id, user_id, 'again', 'joining', ?, ?, ? from cloud_computers where instance_id = ?`, NOW + 60 * MINUTE, NOW, NOW, ID);
-        }
-        const says = typeof answer === "object" && answer;
+        if (answer === "signs in") await signIn("joining", NOW);
+        if (answer === "signs in late") await signIn("done", NOW + UPDATE_BOOT_REPORT_MS + 1);
+        const says = answer === "signs in late" ? { signedIn: false } : typeof answer === "object" && answer;
         return { exitCode: says ? 0 : 1, stdout: says ? JSON.stringify(says) : "", stderr: "" };
       },
     };
     await runCloudAutoUpdates(env, asked, [await computer()], NOW + UPDATE_BOOT_REPORT_MS);
 
+    expect(commands).toBe(answer === "sleeps" ? 0 : 1);
     expect(updates).toEqual(expected.template === "ade@60" ? ["ade@70", "ade@60"] : ["ade@70"]);
     expect(await computer()).toMatchObject({ template_version: expected.template, update_state: expected.state });
     expect(said("cloud.update_failed")).toBe(expected.state === "failed");
@@ -144,10 +152,20 @@ describe("a wake update whose computer went to rest", () => {
     expect(listed[0]!.signed_out_at != null).toBe(expected.signedOut);
   });
 
-  it("is asked for its sign-in before the provider's 5-minute sleep, and its update is put off when it rests", async () => {
-    await startCloudUpdate(env, provider, await computer(), { reason: "manual", target: "ade@70", expectsReport: true, now: NOW });
-    await setStatus("running", NOW, "seen_by_tick");
+  it.each([
+    ["an update is put off", { template_version: "ade@70", update_state: "deferred" }, async () => {
+      await startCloudUpdate(env, provider, await computer(), { reason: "manual", target: "ade@70", expectsReport: true, now: NOW });
+    }],
+    ["a rollback ends as it is: nothing starts it again, or puts the failed version back", { template_version: "ade@60", update_state: "failed", update_reason: "wake_rollback", update_error: null }, async () => {
+      await run(`update cloud_computers set previous_template = 'ade@60', update_failed_template = 'ade@70', update_state = 'failed',
+        update_reason = 'wake_rollback', update_started_at = ? where instance_id = ?`, NOW, ID);
+    }],
+  ])("is asked for its sign-in before the provider's 5-minute sleep, and once it rests %s", async (_label, settled, begin) => {
+    // Silent for 3 minutes when its new image goes in: an answer from now on could still be the old image's.
+    await setStatus("running", NOW - 3 * MINUTE, "seen_by_tick");
+    await begin();
     const asked: number[] = [];
+    let starts = 0;
     let status = "running";
     // A sign-in it can't read for a moment is not a lost one: asked again on the next tick. A lost one is never asked for twice.
     const cron = (minute: number) => runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
@@ -155,6 +173,8 @@ describe("a wake update whose computer went to rest", () => {
       provider: {
         ...provider,
         listInstances: async () => [{ id: ID, status, metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        getInstance: async () => ({ id: ID, status }),
+        startInstance: async () => { starts += 1; return "running"; },
         billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
         exec: async () => {
           asked.push(minute);
@@ -165,9 +185,9 @@ describe("a wake update whose computer went to rest", () => {
     for (const minute of [1, 2, 3, 4]) await cron(minute);
     expect(asked).toEqual([3, 4]);
     status = "sleeping";
-    await cron(9);
-    expect(asked).toEqual([3, 4]);
-    expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ status: "sleeping", template_version: "ade@70", update_state: "deferred", signed_out_at: NOW + 4 * MINUTE + 1 });
+    for (const minute of [6, 8, 21]) await cron(minute);
+    expect([asked, starts]).toEqual([[3, 4], 0]);
+    expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ ...settled, status: "sleeping", update_started_at: null, signed_out_at: NOW + 4 * MINUTE + 1 });
   });
 
   it("stops putting off an image that three wakes in a row never heard from", async () => {

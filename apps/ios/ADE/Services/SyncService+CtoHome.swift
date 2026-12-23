@@ -105,7 +105,11 @@ extension SyncService {
   /// machine's own connection. For an ADE Cloud home the dial is the phone's
   /// wake, so this is what "Reconnect" does when the CTO is asleep.
   func reconnectCtoHome() async {
-    if let box = ctoHomeSignedOutComputer, await !signInCloudComputerAgain(box, sync: self) { return }
+    if let box = ctoHomeSignedOutComputer {
+      let home = (ctoHomeProjectId, ctoHomeMachineKey, focusedMachineKey)
+      // It takes minutes: a home, project or machine picked meanwhile is not the one to dial.
+      guard await signInCloudComputerAgain(box, sync: self), home == (ctoHomeProjectId, ctoHomeMachineKey, focusedMachineKey) else { return }
+    }
     guard !ctoHomeNeedsChoice, let key = ctoHomeMachineKey, key != focusedMachineKey else {
       if let focused = focusedMachineKey, isCloudFleetKey(focused) {
         _ = await wakeCloudComputer(fleetKey: focused, reason: .userButton)

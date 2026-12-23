@@ -883,9 +883,14 @@ async function readSignedOutAt(env: CloudDb, idsJson: string): Promise<Map<strin
   }
 }
 
-/** Whether the computer is known to be signed out, read now: a row read without `withBotLinks` doesn't say. */
+/**
+ * Whether the computer is known to be signed out, read now: a row read without `withBotLinks` doesn't say.
+ * A failed read throws: taken as signed in, it would wake the computer for nothing.
+ */
 export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boolean> {
-  return (await readSignedOutAt(env, JSON.stringify([instanceId]))).get(instanceId) != null;
+  const row = await env.DB.prepare(`select ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id = ?`)
+    .bind(instanceId).first<{ signed_out_at: number | null }>();
+  return row?.signed_out_at != null;
 }
 
 /**

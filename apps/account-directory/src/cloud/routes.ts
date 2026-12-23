@@ -3287,8 +3287,11 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
-      // Kept, and sent when its brain starts after "Sign in again".
-      if (await wakesForNothing(env, computer)) return;
+      // Signed out, it isn't woken: the message is kept, and read when its brain starts after "Sign in again". One
+      // that runs is still told: it can have signed in just now, and it reads its messages at its start only.
+      // A failed read stops no message: nothing asks for this wake again.
+      if (await isSignedOut(env, computer.instance_id).catch(() => false)
+        && (isRestingStatus(computer.status) || (await provider.getInstance(computer.instance_id).catch(() => null))?.status !== "running")) return;
       if (isWakeBootUpdateInFlight(computer)) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to

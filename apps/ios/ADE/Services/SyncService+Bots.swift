@@ -1273,15 +1273,12 @@ extension SyncService {
         guard mayWake else {
           throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is resting.")
         }
-        guard cloudServerInstance(fleetKey: fleetKey)?.signedOut != true else {
-          throw BotRegistryRefusal(message: CloudMacWords.signedOutConnect)
-        }
         let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userCommand
         let connected = await wakeCloudComputer(fleetKey: fleetKey, reason: reason)
         if connected || botFleetKeyIsLive(fleetKey) {
           return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
         }
-        throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is starting. Try again in a minute.")
+        throw BotRegistryRefusal(message: cloudWakeFailure(fleetKey: fleetKey) ?? "\(bot.name)'s \(Brand.cloudName) computer is starting. Try again in a minute.")
       }
       // No computer yet: the first message starts it through any live brain.
       if method == "chat.startScout", let brainKey = anyLiveBotsBrain() {
