@@ -34,8 +34,9 @@ const standInCache = new Map<string, StandInEntry>();
 /**
  * The record on a host with no account store (a `--no-sync` brain, a desktop
  * whose brain is not answering): the same rows in `project-record.json` in the
- * project's folder in DAEX's home, on this computer only. Reads are kept in memory until the file changes, so a
- * project list costs a stat, not a read. The desktop main process and the
+ * project's folder in DAEX's home, on this computer only. Reads are kept in
+ * memory until the file changes, so a project list costs two small reads (to
+ * find that folder) and a stat for each project. The desktop main process and the
  * brain both write the file, at times in one timestamp tick;
  * createFileVersionTracker tells such writes apart.
  */

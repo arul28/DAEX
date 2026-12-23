@@ -10100,7 +10100,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         health: [],
         cleanup: { changed: false, actions: [] },
         config: {
-          sharedPath: "/tmp/daex-home/project-data/demo/ade.yaml",
           localPath: "/tmp/daex-home/project-data/demo/local.yaml",
           secretPath: "/tmp/daex-home/project-data/demo/local.secret.yaml",
           trust: {

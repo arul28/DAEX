@@ -22,8 +22,12 @@ project has a folder in DAEX's home (`apps/ade-cli/src/services/projects/project
 
 - **How a project finds its folder:** the same folder on disk (file number and
   creation time: a rename, a move on one drive), then the key in the project (a
-  copy, a backup, another drive), then the same path with the same origin. A
-  copied project gets a copy of the settings.
+  copy, a backup, another drive). A copied project gets a copy of the settings.
+  A new clone in the place of an old one starts empty; the account's settings
+  apply to it as to every clone.
+- **When it goes:** when DAEX deletes the project's folder for good. After a
+  move to the Trash, or a removal from the list, it stays, so the project can
+  come back with its settings.
 - **Settings from before** (an older DAEX kept them in the project) come over
   once, and only when this computer already had the project: it is in the
   project list, its database names this folder, and git tracks neither the

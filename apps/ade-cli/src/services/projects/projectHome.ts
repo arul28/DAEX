@@ -4,13 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   GIT_CONFIG_OVERRIDE_ARGS,
-  GIT_ENGLISH_MESSAGES_ENV,
   GIT_HEADLESS_PROMPT_ENV,
   GIT_PROJECT_ENV,
   GIT_READ_ENV,
 } from "../../../../desktop/src/main/services/git/gitReadEnv";
-import { canonicalGitOriginUrl } from "../../../../desktop/src/main/services/github/githubSshAlias";
-import { readGitOriginUrlFromConfigOrGit } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import { YAML } from "../../../../desktop/src/main/services/shared/lazyPackages";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
@@ -38,14 +35,13 @@ import { realpathIfExists } from "./projectRoots";
  *   after a rename or a move on the same drive;
  * - the key in the project: a copy, a restored backup or a move to another
  *   drive. Another folder than the one the key belongs to gets a copy of the
- *   settings, as a copied project folder always had;
- * - the same path and the same origin (a new clone in the old place).
+ *   settings, as a copied project folder always had.
+ * A new clone in the place of an old one has neither, and starts empty.
  *
  * Settings an older DAEX kept in the project come over once
  * (`settingsFromProjectFolder`). The old files stay for that older DAEX.
  */
 
-const ACCOUNT_STATE_FILE = "account-settings-move.state.json";
 /** What an older DAEX kept in a project's data folder and now lives here, by the same names. `ade.yaml` is older still (`projectConfigCarryOver.ts`). */
 const FILES_FROM_PROJECT_FOLDER = [
   "local.yaml",
@@ -53,7 +49,7 @@ const FILES_FROM_PROJECT_FOLDER = [
   "ade.yaml",
   "new-lane-settings.json",
   "project-record.json",
-  ACCOUNT_STATE_FILE,
+  "account-settings-move.state.json",
   "automation-rules.state.json",
   "secrets/lane-template-secrets.json",
 ] as const;
@@ -61,33 +57,29 @@ const FILES_FROM_PROJECT_FOLDER = [
 const HOMES_DIR = "project-data";
 const ABOUT_FILE = "project.json";
 /** In a project's data folder. */
-export const PROJECT_KEYS_DIR = "project-keys";
+const PROJECT_KEYS_DIR = "project-keys";
 const KEY_PATTERN = /^[0-9a-f]{32}$/;
 const LOCK_WAIT_MS = 2_000;
 const GIT_TIMEOUT_MS = 5_000;
 
 type About = {
-  version: 1;
   /** Where the project was when it was last opened. */
   root: string;
   /** The project folder on disk (`folderIdentity`); null where the file system cannot say. */
   folder: string | null;
-  createdAt: string;
-  /** The files that came from the project's data folder. */
-  imported: string[];
-  /** The import got no answer (git or the project's database); the next open tries again. */
+  /** The import got no answer (git, the project's database or its drive); the next open tries again. */
   importPending?: true;
 };
 type Home = { key: string; dir: string; about: About };
 
 type Logger = {
-  info(event: string, data?: Record<string, unknown>): void;
-  warn(event: string, data?: Record<string, unknown>): void;
+  info(event: string, data: Record<string, unknown>): void;
+  warn(event: string, data: Record<string, unknown>): void;
 };
 
 export type OpenProjectHomeOptions = {
-  /** The project's record in this computer's project list, from before this open; null when it had none. */
-  known: { gitOriginUrl?: string | null } | null;
+  /** Whether this computer's project list had the project before this open. */
+  known: boolean;
   machineDir?: string;
   logger?: Logger | null;
 };
@@ -99,32 +91,46 @@ function pathPointer(machineDir: string, root: string): string {
   return path.join(homesDir(machineDir), `${digest}.home`);
 }
 
+/** Null, or false, only when nothing is there. Any other error is no answer, and throws: a new folder must not take the place of one that cannot be read now. */
+const ifThere = <T>(read: () => T): T | null => {
+  try {
+    return read();
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+};
+const readText = (filePath: string): string | null => ifThere(() => fs.readFileSync(filePath, "utf8"));
+const isFile = (filePath: string): boolean => ifThere(() => fs.statSync(filePath).isFile()) ?? false;
+
 function readHome(machineDir: string, key: string | null): Home | null {
   if (!key || !KEY_PATTERN.test(key)) return null;
   const dir = path.join(homesDir(machineDir), key);
+  const text = readText(path.join(dir, ABOUT_FILE));
   try {
-    const about = JSON.parse(fs.readFileSync(path.join(dir, ABOUT_FILE), "utf8")) as About;
+    const about = JSON.parse(text ?? "null") as About | null;
     return about && typeof about === "object" ? { key, dir, about } : null;
   } catch {
-    // Not there, or never finished: `project.json` is written last.
+    // Never finished: `project.json` is written last.
     return null;
   }
 }
 
 function homeAtPath(machineDir: string, root: string): Home | null {
   const pointer = pathPointer(machineDir, root);
+  const home = readHome(machineDir, readText(pointer)?.trim() ?? null);
+  // The project was renamed since: this path is free for another one.
+  return home && pathPointer(machineDir, home.about.root) === pointer ? home : null;
+}
+
+/** The folder of the project at `root`, or null when this computer has none yet. Reads DAEX's home only, and never throws. */
+export function findProjectHome(root: string, machineDir: string = resolveMachineAdeDir()): string | null {
   try {
-    const home = readHome(machineDir, fs.readFileSync(pointer, "utf8").trim());
-    // The project was renamed since: this path is free for another one.
-    return home && pathPointer(machineDir, home.about.root) === pointer ? home : null;
+    return (homeAtPath(machineDir, root) ?? homeAtPath(machineDir, realpathIfExists(root)))?.dir ?? null;
   } catch {
     return null;
   }
-}
-
-/** The folder of the project at `root`, or null when this computer has none yet. Reads DAEX's home only. */
-export function findProjectHome(root: string, machineDir: string = resolveMachineAdeDir()): string | null {
-  return (homeAtPath(machineDir, root) ?? homeAtPath(machineDir, realpathIfExists(root)))?.dir ?? null;
 }
 
 /** The project's `local.yaml`, or null when the project has no folder here yet. */
@@ -175,7 +181,12 @@ function homeOfFolder(machineDir: string, root: string): Home | null {
     return null;
   }
   for (const key of keys) {
-    const home = readHome(machineDir, key);
+    let home: Home | null = null;
+    try {
+      home = readHome(machineDir, key);
+    } catch {
+      // Not to be read now. If it is this project's, the key in the project says so.
+    }
     if (home?.about.folder === folder) return settleAt(machineDir, root, home);
   }
   return null;
@@ -183,11 +194,8 @@ function homeOfFolder(machineDir: string, root: string): Home | null {
 
 /** Whether the move of a cloud computer brought the project here: the computer it came from knew it (`registerProjectsCommand`). */
 function cameWithComputer(machineDir: string, root: string): boolean {
-  try {
-    return fs.readFileSync(path.join(homesDir(machineDir), MOVED_PROJECTS_FILE), "utf8").split("\n").some((line) => line !== "" && pathsEqual(line, root));
-  } catch {
-    return false;
-  }
+  const roots = readText(path.join(homesDir(machineDir), MOVED_PROJECTS_FILE))?.split("\n") ?? [];
+  return roots.some((line) => line !== "" && pathsEqual(line, root));
 }
 
 /** Whether `dir` or a folder above it is a git checkout. */
@@ -210,7 +218,7 @@ function untrackedHere(dir: string, names: readonly string[]): Set<string> | nul
     "-C", dir, "ls-files", "--others", "-z", "--", ...names,
   ], {
     encoding: "utf8",
-    env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV, ...GIT_ENGLISH_MESSAGES_ENV, ...GIT_HEADLESS_PROMPT_ENV },
+    env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV, ...GIT_HEADLESS_PROMPT_ENV },
     stdio: ["ignore", "pipe", "ignore"],
     timeout: GIT_TIMEOUT_MS,
     windowsHide: true,
@@ -219,65 +227,53 @@ function untrackedHere(dir: string, names: readonly string[]): Set<string> | nul
   return new Set(result.stdout.split("\0").filter(Boolean));
 }
 
-function isFile(filePath: string): boolean {
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** The files of `names` in the project's data folder that a repository did not bring. Null: no answer. */
-function ownFilesInProject(root: string, names: readonly string[]): { dir: string; names: Set<string> } | null {
+/** The files of `names` in the project's data folder, and those of them that a repository did not bring. Null: git gave no answer. */
+function filesInProject(root: string, names: readonly string[]): { dir: string; present: string[]; own: Set<string> } | null {
   const dataDir = resolveProjectAdeDir(root);
   const dir = realpathIfExists(dataDir);
-  if (!isRealDirectory(dataDir)) {
-    // A data folder on another disk, linked by the person. A link in the
-    // repository can lead to another project's folder.
-    const link = fs.existsSync(dataDir) ? untrackedHere(root, [path.basename(dataDir)]) : new Set<string>();
-    if (!link) return null;
-    if (!link.has(path.basename(dataDir))) return { dir, names: new Set() };
-  }
   const present = names.filter((name) =>
     isFile(path.join(dir, name)) && (path.dirname(name) === "." || isRealDirectory(path.join(dir, path.dirname(name)))));
+  if (present.length > 0 && !isRealDirectory(dataDir)) {
+    // A data folder on another disk, linked by the person. A link in the
+    // repository can lead to another project's folder.
+    const link = untrackedHere(root, [path.basename(dataDir)]);
+    if (!link?.size) return link && { dir, present, own: link };
+  }
   const own = untrackedHere(dir, present);
-  return own && { dir, names: own };
+  return own && { dir, present, own };
 }
 
 /** The keys in the project's data folder that this computer has a folder for. */
 function keysInProject(machineDir: string, root: string): string[] {
+  let names: string[];
   try {
-    return fs.readdirSync(path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR)).filter((name) => readHome(machineDir, name));
+    names = fs.readdirSync(path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR));
   } catch {
     return [];
   }
-}
-
-/** Leaves the key in the project. Without it, only a copy or a restored backup starts with no settings. */
-function writeKeyInProject(root: string, key: string, replaced: string | null, logger: Logger | null): void {
-  const dir = path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR);
-  if (!replaced && fs.existsSync(path.join(dir, key))) return;
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    // Ignores itself too, also where an older DAEX writes the data folder's own list.
-    fs.writeFileSync(path.join(dir, ".gitignore"), "*\n");
-    fs.writeFileSync(path.join(dir, key), "");
-    if (replaced) fs.rmSync(path.join(dir, replaced), { force: true });
-  } catch (error) {
-    logger?.warn("project_home.key_write_failed", { root, code: (error as NodeJS.ErrnoException).code ?? null });
-  }
+  return names.filter((name) => readHome(machineDir, name));
 }
 
 /**
- * More settings follow the account than that older DAEX knew, so all of them
- * are compared with the account's once more. Values that came from there are
- * marked in the same file, and stay as they are.
+ * Leaves the key in the project. Without it, only a copy or a restored backup
+ * starts with no settings. Writes only new files in a folder of its own, never
+ * through a link that is there.
  */
-function comparedOnceMore(state: Buffer): Buffer {
+function writeKeyInProject(root: string, key: string, replaced: string | null, logger: Logger | null): void {
+  const dir = path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR);
   try {
-    return Buffer.from(JSON.stringify({ ...(JSON.parse(state.toString("utf8")) as object), moved: false }));
-  } catch {
-    return state;
+    if (!replaced && fs.existsSync(path.join(dir, key))) return;
+    fs.mkdirSync(dir, { recursive: true });
+    if (!isRealDirectory(dir)) {
+      logger?.warn("project_home.key_not_written", { root, reason: "not_a_folder" });
+      return;
+    }
+    // Ignores itself too, also where an older DAEX writes the data folder's own list.
+    writeFileAtomic(path.join(dir, ".gitignore"), "*\n", { renameOnly: true });
+    fs.writeFileSync(path.join(dir, key), "", { flag: "wx" });
+    if (replaced) fs.rmSync(path.join(dir, replaced), { force: true });
+  } catch (error) {
+    logger?.warn("project_home.key_not_written", { root, reason: (error as NodeJS.ErrnoException).code ?? null });
   }
 }
 
@@ -290,78 +286,76 @@ const NOTHING: Import = { files: new Map(), pending: false };
  * moved from), and git says that no file came with the repository.
  */
 function settingsFromProjectFolder(root: string, logger: Logger | null): Import {
-  const own = ownFilesInProject(root, [...FILES_FROM_PROJECT_FOLDER, "ade.db"]);
-  if (!own) {
-    logger?.warn("project_home.import_waits", { root, reason: "git" });
+  const wait = (reason: string | null): Import => {
+    logger?.warn("project_home.import_waits", { root, reason });
     return { ...NOTHING, pending: true };
+  };
+  try {
+    const found = filesInProject(root, [...FILES_FROM_PROJECT_FOLDER, "ade.db"]);
+    if (!found) return wait("git");
+    const names = found.present.filter((name) => name !== "ade.db");
+    if (names.length === 0 || !found.own.has("ade.db")) return NOTHING;
+    const savedRoots = readSavedProjectRoots(path.join(found.dir, "ade.db"));
+    if (savedRoots.length === 0) return wait("database");
+    const roots = [root, ...previousProjectRoots(root)];
+    if (!savedRoots.some((saved) => roots.some((known) => pathsEqual(known, saved)))) {
+      logger?.info("project_home.import_skipped", { root, reason: "another_project" });
+      return NOTHING;
+    }
+    const files = new Map(names.filter((name) => found.own.has(name)).map((name) => [name, fs.readFileSync(path.join(found.dir, name))]));
+    logger?.info("project_home.imported", { root, files: [...files.keys()], fromRepository: names.filter((name) => !files.has(name)) });
+    return { files, pending: false };
+  } catch (error) {
+    return wait((error as NodeJS.ErrnoException).code ?? "read");
   }
-  const present = FILES_FROM_PROJECT_FOLDER.filter((name) => isFile(path.join(own.dir, name)));
-  if (present.length === 0 || !own.names.has("ade.db")) return NOTHING;
-  const savedRoots = readSavedProjectRoots(path.join(own.dir, "ade.db"));
-  if (savedRoots.length === 0) {
-    logger?.warn("project_home.import_waits", { root, reason: "database" });
-    return { ...NOTHING, pending: true };
-  }
-  const names = [root, ...previousProjectRoots(root)];
-  if (!savedRoots.some((saved) => names.some((name) => pathsEqual(name, saved)))) {
-    logger?.info("project_home.import_skipped", { root, reason: "another_project" });
-    return NOTHING;
-  }
-  const files = new Map<string, Buffer>();
-  for (const name of present) if (own.names.has(name)) files.set(name, fs.readFileSync(path.join(own.dir, name)));
-  const state = files.get(ACCOUNT_STATE_FILE);
-  if (state) files.set(ACCOUNT_STATE_FILE, comparedOnceMore(state));
-  const skipped = present.filter((name) => !files.has(name));
-  logger?.info("project_home.imported", { root, files: [...files.keys()], ...(skipped.length ? { fromRepository: skipped } : {}) });
-  return { files, pending: false };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
-/** `older` with each value `newer` sets in its place. */
+/** `older` with each value `newer` sets in its place; null is a value ("none"). */
 function withNewer(older: unknown, newer: unknown): unknown {
-  if (!isRecord(older) || !isRecord(newer)) return newer ?? older;
+  if (!isRecord(older) || !isRecord(newer)) return newer === undefined ? older : newer;
   const merged = { ...older };
   for (const [key, value] of Object.entries(newer)) merged[key] = withNewer(older[key], value);
   return merged;
 }
 
-function writeImport(dir: string, files: ReadonlyMap<string, Buffer>): string[] {
-  const written: string[] = [];
+const isStateFile = (name: string): boolean => name.endsWith(".state.json");
+
+/** The text of an imported file on top of which `newer` was saved meanwhile. A JSON file is a list of rows, each a value of its own. */
+function mergedText(name: string, older: string, newer: string): string {
+  if (name.endsWith(".json")) return JSON.stringify({ ...JSON.parse(older) as object, ...JSON.parse(newer) as object }, null, 2);
+  return YAML.stringify(withNewer(YAML.parse(older), YAML.parse(newer) ?? {}), { indent: 2 });
+}
+
+function writeImport(dir: string, files: ReadonlyMap<string, Buffer>, logger: Logger | null): void {
   for (const [name, content] of files) {
     const target = path.join(dir, name);
     let next: Buffer | string = content;
-    if (fs.existsSync(target)) {
+    const saved = isStateFile(name) ? null : readText(target);
+    if (saved !== null) {
       // A late import: what was saved here meanwhile stays.
-      if (name !== "local.yaml") continue;
-      next = YAML.stringify(withNewer(YAML.parse(content.toString("utf8")), YAML.parse(fs.readFileSync(target, "utf8"))), { indent: 2 });
+      try {
+        next = mergedText(name, content.toString("utf8"), saved);
+      } catch {
+        logger?.warn("project_home.import_unreadable", { dir, file: name });
+        continue;
+      }
     }
     fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
     writeFileAtomic(target, next, { mode: 0o600 });
-    written.push(name);
   }
-  return written;
 }
 
-function createHome(machineDir: string, root: string, imported: Import, copyOf: Home | null): Home {
+function createHome(machineDir: string, root: string, imported: Import, copyOf: Home | null, logger: Logger | null): Home {
   const key = randomBytes(16).toString("hex");
   const dir = path.join(homesDir(machineDir), key);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (copyOf) fs.cpSync(copyOf.dir, dir, { recursive: true, filter: (source) => path.relative(copyOf.dir, source) !== ABOUT_FILE });
-  const home: Home = {
-    key,
-    dir,
-    about: {
-      version: 1,
-      root,
-      folder: folderIdentity(root),
-      createdAt: new Date().toISOString(),
-      imported: copyOf ? copyOf.about.imported : writeImport(dir, imported.files),
-      ...(imported.pending ? { importPending: true as const } : {}),
-    },
-  };
+  writeImport(dir, imported.files, logger);
+  const about: About = { root, folder: folderIdentity(root), ...(imported.pending ? { importPending: true } : {}) };
   // Last: a folder without it was never finished, and nothing reads it.
-  return settleAt(machineDir, root, saveAbout(home, home.about));
+  return settleAt(machineDir, root, saveAbout({ key, dir, about }, about));
 }
 
 function withHomesLock<T>(machineDir: string, logger: Logger | null, task: () => T): T {
@@ -381,9 +375,29 @@ function finishImport(machineDir: string, root: string, home: Home, logger: Logg
   const late = settingsFromProjectFolder(root, logger);
   if (late.pending) return home;
   return withHomesLock(machineDir, logger, () => {
-    const { importPending: _waited, ...about } = home.about;
-    return saveAbout(home, { ...about, imported: [...about.imported, ...writeImport(home.dir, late.files)] });
+    const now = readHome(machineDir, home.key) ?? home;
+    if (!now.about.importPending) return now;
+    // As on a first import, every value is compared with the account's: nothing
+    // that was noted before these files came says otherwise.
+    if (late.files.size > 0) for (const name of FILES_FROM_PROJECT_FOLDER.filter(isStateFile)) fs.rmSync(path.join(now.dir, name), { force: true });
+    writeImport(now.dir, late.files, logger);
+    const { importPending: _done, ...about } = now.about;
+    return saveAbout(now, about);
   });
+}
+
+/** The key in the project that this computer has a folder for, when no repository brought it. */
+function ownKeyInProject(machineDir: string, root: string): string | null {
+  const keys = keysInProject(machineDir, root);
+  if (keys.length === 0) return null;
+  let own: Set<string> | null = null;
+  try {
+    own = filesInProject(root, keys.map((key) => `${PROJECT_KEYS_DIR}/${key}`))?.own ?? null;
+  } catch {
+    // No answer, as below.
+  }
+  // With no answer the key counts: only this computer knows it.
+  return keys.find((key) => !own || own.has(`${PROJECT_KEYS_DIR}/${key}`)) ?? null;
 }
 
 /**
@@ -404,21 +418,16 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
 
   // Everything slow (git, the project's drive) before the lock.
   const atPath = homeAtPath(machineDir, root);
-  const keys = keysInProject(machineDir, root);
-  const own = keys.length ? ownFilesInProject(root, keys.map((key) => `${PROJECT_KEYS_DIR}/${key}`)) : null;
-  // With no answer from git the key counts: only this computer knows it.
-  const key = keys.find((candidate) => !own || own.names.has(`${PROJECT_KEYS_DIR}/${candidate}`)) ?? null;
-  const savedOrigin = options.known?.gitOriginUrl ?? null;
-  const sameProject = atPath !== null
-    && (atPath.key === key || (!key && savedOrigin !== null && savedOrigin === canonicalGitOriginUrl(readGitOriginUrlFromConfigOrGit(root))));
-  const known = options.known !== null || cameWithComputer(machineDir, root);
+  const key = ownKeyInProject(machineDir, root);
+  const known = options.known || cameWithComputer(machineDir, root);
   const imported = !atPath && !key && known ? settingsFromProjectFolder(root, logger) : NOTHING;
 
   const opened = withHomesLock(machineDir, logger, () => {
-    const meanwhile = homeOfFolder(machineDir, root);
-    if (meanwhile) return meanwhile;
-    if (atPath && sameProject) return settleAt(machineDir, root, atPath);
-    return createHome(machineDir, root, imported, readHome(machineDir, key));
+    const now = homeAtPath(machineDir, root);
+    // Another process of DAEX opened the project meanwhile.
+    if (now && now.key !== atPath?.key) return now;
+    if (now && now.key === key) return settleAt(machineDir, root, now);
+    return createHome(machineDir, root, imported, readHome(machineDir, key), logger);
   });
   writeKeyInProject(root, opened.key, key === opened.key ? null : key, logger);
   return (opened.key === atPath?.key ? finishImport(machineDir, root, opened, logger) : opened).dir;
@@ -427,9 +436,15 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
 /** The project moved from one of `oldRoots` to `newRoot`; its folder here goes along. */
 export function relocateProjectHome(oldRoots: readonly string[], newRoot: string, machineDir: string = resolveMachineAdeDir()): void {
   const home = oldRoots.map((root) => homeAtPath(machineDir, root)).find((found) => found !== null);
+  if (home) settleAt(machineDir, newRoot, home);
+}
+
+/** The project's folder was deleted for good; its settings and secrets here go too. */
+export function deleteProjectHome(root: string, machineDir: string): void {
+  const home = homeAtPath(machineDir, root);
   if (!home) return;
-  settleAt(machineDir, newRoot, home);
-  for (const root of oldRoots) if (!pathsEqual(root, newRoot)) fs.rmSync(pathPointer(machineDir, root), { force: true });
+  fs.rmSync(home.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  fs.rmSync(pathPointer(machineDir, root), { force: true });
 }
 
 /** Brings the folder of the project at `root` over from another DAEX home (`importStrandedSiblingList`). */

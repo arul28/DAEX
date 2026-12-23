@@ -35825,7 +35825,7 @@ async function runServe(
   }
   const syncEnabled = syncRequested && syncCapableHome && serviceBrainPid == null;
   // A repository's name and icon, shared by every machine of the account.
-  // With sync off they stay in each project's `.ade/project-record.json`.
+  // With sync off they stay in `project-record.json` in each project's folder in DAEX's home.
   const [{ createMachineProjectRecords }, { getMachineAccountStores }, projectRecordIcons] = await Promise.all([
     import("./services/projects/projectRecords"),
     import("./services/account/machineAccountStores"),

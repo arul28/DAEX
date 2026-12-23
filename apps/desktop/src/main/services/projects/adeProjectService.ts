@@ -45,7 +45,7 @@ type AdeProjectServiceArgs = {
         sharedHash: string;
         localHash: string;
       };
-      paths: { sharedPath: string; localPath: string };
+      paths: { localPath: string };
     };
   };
   ctoStateService?: { getSnapshot?: () => unknown } | null;
@@ -675,7 +675,7 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
         relativePath: issue.path,
       });
     }
-    const { sharedPath, localPath } = configSnapshot.paths;
+    const { localPath } = configSnapshot.paths;
     const secretPath = path.join(path.dirname(localPath), "local.secret.yaml");
     if (!fs.existsSync(secretPath) && fs.existsSync(localPath) && fs.readFileSync(localPath, "utf8").includes("secretRef:")) {
       health.push({
@@ -695,7 +695,6 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
       health,
       cleanup: repair.cleanup,
       config: {
-        sharedPath,
         localPath,
         secretPath,
         trust: {

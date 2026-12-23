@@ -194,7 +194,7 @@ export function createProjectCopyRemoval(deps: ProjectCopyRemovalDeps) {
         const deleted = await deleteFolderPermanently(refusal.folderPath);
         if (deleted.kind === "untouched") return { status: "refused", code: deleted.code, reason: deleted.reason };
         // The folder is out of its place: the entry goes with it.
-        deps.projectRegistry.remove(projectId);
+        deps.projectRegistry.remove(projectId, { folderDeleted: true });
         if (deleted.kind === "partial") {
           return { status: "partial", reason: deleted.reason, remainingPath: deleted.remainingPath };
         }

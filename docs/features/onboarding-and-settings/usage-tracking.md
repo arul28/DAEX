@@ -563,7 +563,7 @@ account server's `/account/spend`
   but never saved) moves to the account once per account and repository, after
   the account settings synced. A second computer's different old cap joins a
   moved one, the stricter rule winning, and the cap says so; a cap a person
-  saved is never replaced. The file keeps the old cap for older versions.
+  saved is never replaced. The file keeps the old cap, for when nobody is signed in.
 
 | Provider | Chat: dollars | Chat: plan % | CLI |
 |---|---|---|---|

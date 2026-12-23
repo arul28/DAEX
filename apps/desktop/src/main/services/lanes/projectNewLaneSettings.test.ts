@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pathKeyAcrossDataFolderMove } from "../../../shared/adeDirNames";
 import type { LaneTemplate, ProjectConfigSnapshot } from "../../../shared/types";
+import { pathKey } from "../shared/pathCompare";
 import type { NewLaneAccountStore } from "./newLaneSettingsStore";
 import { createProjectNewLaneSettings } from "./projectNewLaneSettings";
 
@@ -88,6 +91,56 @@ describe("new-lane settings of a project", () => {
     expect(laptop.resolveNotice(notice!.key, "use_local")).toBe(true);
     expect(desk.getDefaults()).toMatchObject({ templateId: "b", branchPattern: "mine/{slug}" });
     expect(laptop.notices()).toEqual([]);
+  });
+
+  it("changed while signed out wait for the account they were made under", () => {
+    const laptop = computer("laptop");
+    laptop.setTemplates([template("a", "Mine")]);
+    auth.userId = null;
+    laptop.setTemplates([template("a", "Mine, changed")]);
+    laptop.setDefaults({ ...laptop.getDefaults(), templateId: "a" });
+
+    const mine = new Map(rows);
+    rows.clear();
+    auth.userId = "another";
+    laptop.adoptLegacySettings();
+    expect([names(laptop), laptop.getDefaults().templateId, [...rows]]).toEqual([[], null, []]);
+
+    rows = mine;
+    auth.userId = "me";
+    laptop.adoptLegacySettings();
+    expect([names(computer("desk")), computer("desk").getDefaults().templateId]).toEqual([["Mine, changed"], "a"]);
+  });
+
+  it("an older version saved in a file reach the account beside what it has, and a different default asks", () => {
+    const desk = computer("desk");
+    desk.setTemplates([template("a", "Account")]);
+    desk.setDefaults({ ...desk.getDefaults(), templateId: "a" });
+    const file = path.join(dir, "laptop-home", "new-lane-settings.json");
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, JSON.stringify({
+      "repo:github.com/acme/app|lanes.templates": [template("b", "File")],
+      "repo:github.com/acme/app|lanes.newLaneDefaults": { start: { on: "remote" }, templateId: "b" },
+    }));
+    const laptop = computer("laptop");
+    expect(names(laptop)).toEqual(["Account"]);
+    laptop.adoptLegacySettings();
+    laptop.adoptLegacySettings();
+    expect(names(desk)).toEqual(["Account", "File"]);
+    expect([desk.getDefaults().templateId, laptop.notices().length]).toEqual(["a", 1]);
+  });
+
+  it("of a project with no remote that an older version kept in the account come over at the sign-in, beside what was changed before it", () => {
+    const place = createHash("sha256").update(pathKeyAcrossDataFolderMove(pathKey(path.join(dir, "solo")))).digest("hex").slice(0, 16);
+    rows.set(`all|lanes.templates.local.${place}`, [template("a", "Old")]);
+    rows.set(`all|lanes.newLaneDefaults.local.${place}`, { start: { on: "remote" }, templateId: null });
+    auth.userId = null;
+    const solo = computer("solo", null);
+    expect(names(solo)).toEqual([]);
+    solo.setDefaults({ ...solo.getDefaults(), templateId: "a" });
+    auth.userId = "me";
+    expect(names(solo)).toEqual(["Old"]);
+    expect(solo.getDefaults().templateId).toBe("a");
   });
 
   it("of a project with no remote stay on this computer, and reach the account once it has one", () => {

@@ -3298,21 +3298,8 @@ export function createProjectConfigService({
   let lastSeenLocalHash: string | null = null;
 
   /**
-   * Two content hashes, and no verdict.
-   *
-   * There used to be a trust gate here: a committed `ade.yaml` could
-   * introduce commands a teammate never approved, so execution refused until
-   * someone confirmed the file. That gate went with the file it guarded — ADE's
-   * configuration is now personal, scoped to an account or a machine, and
-   * nothing arrives from a repository that could run on your computer.
-   *
-   * It was also, by the end, a gate nobody could open. The only control that
-   * called `confirmTrust` was a banner in the Automations tab that renders only
-   * when the rule list contains a shared rule, so a repository with
-   * `automations: []` — ADE's own, among others — could reach a state where
-   * test runs refused and no UI existed to clear it.
-   *
-   * The hashes stay because change detection still needs them.
+   * Two content hashes, for change detection only: a save built on an older
+   * read of the files is refused.
    */
   const buildTrust = ({ sharedHash, localHash }: { sharedHash: string; localHash: string }): ProjectConfigTrust => ({
     sharedHash,

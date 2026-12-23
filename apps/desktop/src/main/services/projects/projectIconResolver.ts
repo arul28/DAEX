@@ -34,12 +34,11 @@ function isImportedProjectIconPath(relativePath: string): boolean {
 }
 
 /**
- * DAEX-WINDOW: an imported icon stored under the other data folder name,
- * spelled under the name the project's folder has now (`.ade/project-icons/x`
- * in a moved project → `.daex/project-icons/x`), or null when it already
- * matches or is not an imported icon. Only stored paths written before the
- * move need it, and the repoint pass rewrites those (`dataFolderRepoint.ts`);
- * delete with that pass.
+ * An imported icon stored under the other data folder name, spelled under the
+ * name the project's folder has now (`.ade/project-icons/x` in a moved project
+ * → `.daex/project-icons/x`), or null when it already matches or is not an
+ * imported icon. The stored path can be older than the folder's name, or come
+ * from another computer of the account.
  */
 function importedIconPathInCurrentFolder(root: string, relativePath: string): string | null {
   const normalized = relativePath.replace(/\\/g, "/");

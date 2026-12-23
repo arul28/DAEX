@@ -45,8 +45,6 @@ export type MovedKeySpec = {
    * own file or older row lists, until someone takes it off on this computer.
    */
   takenOffRow?: string;
-  /** The file always holds this list: an empty one is no value. */
-  emptyIsUnset?: true;
   /** Everything such a list can hold. */
   items?: readonly string[];
   /** A value only this computer's file has, which the account's never replaces: a person changes it here. */
@@ -224,7 +222,7 @@ const AI_KEYS: readonly MovedKeySpec[] = [
 const RECIPE_KEYS: readonly MovedKeySpec[] = [
   { row: "lanes.envInit", label: "Lane setup", path: ["laneEnvInit"], validate: true },
   // One row for all of them: a later rule wins, so their order matters.
-  { row: "lanes.overlayPolicies", label: "Lane rules", path: ["laneOverlayPolicies"], validate: true, emptyIsUnset: true },
+  { row: "lanes.overlayPolicies", label: "Lane rules", path: ["laneOverlayPolicies"], validate: true },
 ];
 
 const COLLECTIONS: readonly CollectionSpec[] = [
@@ -281,7 +279,8 @@ function keyFromSpec(spec: MovedKeySpec, rules: ProjectConfigRules, access?: {
   };
   const read = access?.read ?? ((local: ProjectConfigFile) => {
     const value = getIn(local, spec.path);
-    return spec.emptyIsUnset && Array.isArray(value) && value.length === 0 ? undefined : value;
+    // `local.yaml` always holds some lists: an empty one is no value.
+    return !spec.home && Array.isArray(value) && value.length === 0 ? undefined : value;
   });
   const write = access?.write ?? ((local: ProjectConfigFile, value: unknown) => setIn(local, spec.path, value));
   const shape = access?.shape ?? ((value: unknown) => setIn({}, spec.path, value));

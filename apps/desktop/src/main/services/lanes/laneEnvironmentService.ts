@@ -184,7 +184,7 @@ async function secureCopyPath(
   }
 }
 
-/** Older templates copy DAEX's own settings file. It is in DAEX's home now, so a missing one is no problem. */
+/** Older templates copy DAEX's own settings file. It is in DAEX's home now, and a lane has no use for the old one. */
 function isDaexSettingsFile(source: string): boolean {
   return /^(\.\/)?\.(ade|daex)\/local(\.secret)?\.yaml$/.test(source.replace(/\\/g, "/"));
 }
@@ -660,10 +660,10 @@ export function createLaneEnvironmentService({
     laneVars: Record<string, string>
   ): Promise<void> {
     for (const file of envFiles) {
+      if (isDaexSettingsFile(file.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
-        if (isDaexSettingsFile(file.source)) continue;
         throw new Error("Needs you - " + path.basename(file.source) + " is missing. Add the file in the project folder and check again.");
       }
 
@@ -950,6 +950,7 @@ export function createLaneEnvironmentService({
   ): Promise<void> {
     const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
+      if (isDaexSettingsFile(cp.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
 
@@ -959,7 +960,6 @@ export function createLaneEnvironmentService({
       }
 
       if (!fs.existsSync(sourcePath)) {
-        if (isDaexSettingsFile(cp.source)) continue;
         throw new Error("Needs you - " + path.basename(cp.source) + " is missing. Restore it in the project folder and check again.");
       }
 

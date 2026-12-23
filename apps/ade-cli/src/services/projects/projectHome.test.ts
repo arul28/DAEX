@@ -31,10 +31,9 @@ const write = (file: string, content: string) => {
 };
 
 /** A project an older DAEX used at `root`: a checkout, its database and its own settings, none of them committed. */
-function usedProject(origin = "https://github.com/acme/app.git"): void {
+function usedProject(): void {
   fs.mkdirSync(root);
   git(root, "init", "-q");
-  git(root, "remote", "add", "origin", origin);
   write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: mine.png\n");
   const db = new (loadNodeSqlite().DatabaseSync)(path.join(root, ".ade", "ade.db"));
   db.exec("create table projects (id text, root_path text, last_opened_at text)");
@@ -42,9 +41,7 @@ function usedProject(origin = "https://github.com/acme/app.git"): void {
   db.close();
 }
 
-const known = { gitOriginUrl: "https://github.com/acme/app.git" };
-const open = (at = root, record: { gitOriginUrl?: string | null } | null = known, home = machineDir) =>
-  openProjectHome(at, { known: record, machineDir: home });
+const open = (at = root, known = true, home = machineDir) => openProjectHome(at, { known, machineDir: home });
 const settings = (dir: string) => {
   try {
     return fs.readFileSync(path.join(dir, "local.yaml"), "utf8");
@@ -66,21 +63,21 @@ describe("a project's settings in DAEX's home", () => {
     expect(git(root, "status", "--porcelain", "--", ".ade/project-keys").toString()).toBe("");
   });
 
-  it.each<[string, () => { gitOriginUrl: string } | null]>([
-    ["this computer never had the project", () => null],
+  it.each<[string, () => boolean]>([
+    ["this computer never had the project", () => false],
     ["the repository brought the settings file", () => {
       git(root, "add", "-f", ".ade/local.yaml");
-      return known;
+      return true;
     }],
     ["the repository brought the database", () => {
       git(root, "add", "-f", ".ade/ade.db");
-      return known;
+      return true;
     }],
     ["the database names another folder", () => {
       const db = new (loadNodeSqlite().DatabaseSync)(path.join(root, ".ade", "ade.db"));
       db.exec("update projects set root_path = '/somewhere/else'");
       db.close();
-      return known;
+      return true;
     }],
   ])("stay empty when %s", (_name, prepare) => {
     usedProject();
@@ -94,22 +91,45 @@ describe("a project's settings in DAEX's home", () => {
   it("come over on a new cloud computer when the old one slept through the update", () => {
     usedProject();
     write(path.join(machineDir, "project-data", MOVED_PROJECTS_FILE), `/home/node/other\n${root}\n`);
-    expect(settings(open(root, null))).toContain("mine.png");
+    expect(settings(open(root, false))).toContain("mine.png");
   });
 
-  it("belong to the repository at a path, not to the path", () => {
+  it("do not go to another folder that takes the project's place", () => {
     usedProject();
     const home = open();
-    const replaceWith = (origin: string) => {
-      fs.renameSync(root, path.join(scratch, `old-${origin.length}-${Date.now()}`));
-      fs.mkdirSync(root);
-      git(root, "init", "-q");
-      git(root, "remote", "add", "origin", origin);
-    };
-    replaceWith("https://github.com/acme/app.git");
-    expect(open()).toBe(home);
-    replaceWith("https://github.com/other/thing.git");
+    const away = path.join(scratch, "away");
+    fs.renameSync(root, away);
+    fs.mkdirSync(root);
+    git(root, "init", "-q");
     expect(settings(open())).toBeNull();
+    // The first one still finds its own.
+    expect(open(away, false)).toBe(home);
+  });
+
+  it("leave a mark in the project without writing through a link that is there", () => {
+    usedProject();
+    const outside = path.join(scratch, "outside");
+    write(path.join(outside, ".gitignore"), "kept");
+    const link = (target: string, at: string, type: "dir" | "file") => {
+      try {
+        fs.symlinkSync(target, at, type === "dir" && process.platform === "win32" ? "junction" : type);
+        return true;
+      } catch {
+        // Windows: a link to a file needs a right the test may not have.
+        return false;
+      }
+    };
+    const keys = path.join(root, ".ade", "project-keys");
+    link(outside, keys, "dir");
+    open();
+    expect(fs.readdirSync(outside)).toEqual([".gitignore"]);
+
+    fs.unlinkSync(keys);
+    fs.mkdirSync(keys);
+    const linked = link(path.join(outside, ".gitignore"), path.join(keys, ".gitignore"), "file");
+    const home = open();
+    expect(fs.readdirSync(keys).sort()).toEqual([".gitignore", path.basename(home)]);
+    if (linked) expect(fs.readFileSync(path.join(outside, ".gitignore"), "utf8")).toBe("kept");
   });
 
   it("follow a renamed folder, and a copied folder starts with its own copy of them", () => {
@@ -117,10 +137,10 @@ describe("a project's settings in DAEX's home", () => {
     const home = open();
     const renamed = path.join(scratch, "renamed");
     fs.renameSync(root, renamed);
-    expect(open(renamed, null)).toBe(home);
+    expect(open(renamed, false)).toBe(home);
 
     fs.cpSync(renamed, root, { recursive: true });
-    const copy = open(root, null);
+    const copy = open(root, false);
     expect(copy).not.toBe(home);
     expect(settings(copy)).toContain("mine.png");
     write(path.join(copy, "local.yaml"), "version: 1\n");
@@ -135,12 +155,20 @@ describe("a project's settings in DAEX's home", () => {
     expect(open(moved)).toBe(home);
   });
 
-  it("are not replaced by empty ones while the project's drive is away", () => {
+  it("are not replaced by empty ones while the project's drive is away or DAEX's home cannot be read", () => {
     usedProject();
     const home = open();
     fs.renameSync(root, path.join(scratch, "unplugged"));
     expect(() => open()).toThrow();
     fs.renameSync(path.join(scratch, "unplugged"), root);
+    expect(open()).toBe(home);
+
+    const about = path.join(home, "project.json");
+    fs.renameSync(about, `${about}.away`);
+    fs.mkdirSync(about);
+    expect(() => open()).toThrow();
+    fs.rmdirSync(about);
+    fs.renameSync(`${about}.away`, about);
     expect(open()).toBe(home);
   });
 
@@ -150,23 +178,30 @@ describe("a project's settings in DAEX's home", () => {
     fs.renameSync(gitDir, path.join(scratch, "git-away"));
     fs.writeFileSync(gitDir, "gitdir: /nowhere\n");
     write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: mine.png\n  name: Mine\n");
+    write(path.join(root, ".ade", "new-lane-settings.json"), '{"older":1,"both":1}');
     const home = open();
     expect(settings(home)).toBeNull();
-    write(path.join(home, "local.yaml"), "version: 1\nproject:\n  iconPath: newer.png\n");
+    write(path.join(home, "local.yaml"), "version: 1\nproject:\n  iconPath: null\n");
+    write(path.join(home, "new-lane-settings.json"), '{"both":2,"newer":2}');
+    write(path.join(home, "account-settings-move.state.json"), '{"moved":2}');
 
     fs.rmSync(gitDir);
     fs.renameSync(path.join(scratch, "git-away"), gitDir);
     expect(open()).toBe(home);
-    expect(settings(home)).toContain("newer.png");
+    expect(settings(home)).toContain("iconPath: null");
     expect(settings(home)).toContain("Mine");
+    expect(JSON.parse(fs.readFileSync(path.join(home, "new-lane-settings.json"), "utf8"))).toEqual({ older: 1, both: 2, newer: 2 });
+    // The account has not seen the values that came late.
+    expect(fs.existsSync(path.join(home, "account-settings-move.state.json"))).toBe(false);
   });
 
   it("are separate for two DAEX homes that open one folder", () => {
     usedProject();
     const other = path.join(scratch, "other-home");
-    const [mine, theirs] = [open(), open(root, known, other)];
-    expect([settings(mine), settings(theirs)]).toEqual([settings(mine), settings(mine)]);
+    const [mine, theirs] = [open(), open(root, true, other)];
+    expect(settings(mine)).toContain("mine.png");
+    expect(settings(theirs)).toBe(settings(mine));
     expect(open()).toBe(mine);
-    expect(open(root, known, other)).toBe(theirs);
+    expect(open(root, true, other)).toBe(theirs);
   });
 });

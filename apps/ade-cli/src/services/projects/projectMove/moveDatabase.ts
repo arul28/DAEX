@@ -294,7 +294,7 @@ function openForRead(dbPath: string): DatabaseSyncType {
   // reads it without leaving `-wal`/`-shm` files behind or taking locks.
   return fs.existsSync(`${dbPath}-wal`)
     ? new DatabaseSync(dbPath, { readOnly: true })
-    : new DatabaseSync(`file:${encodeURI(dbPath)}?immutable=1`, { readOnly: true });
+    : new DatabaseSync(`file:${encodeURI(dbPath).replace(/[?#]/g, encodeURIComponent)}?immutable=1`, { readOnly: true });
 }
 
 /** The folders a project's database says it was opened in, the latest first. Empty when it can't be read. */

@@ -286,7 +286,14 @@ export function LaneTemplatesSection() {
     >
       {/* The project's lane setup and test suites follow the account too;
           one that stays on this computer says why here. */}
-      <AccountSettingNotices pin={pin} keys={RECIPE_ACCOUNT_KEYS} />
+      <AccountSettingNotices
+        pin={pin}
+        keys={RECIPE_ACCOUNT_KEYS}
+        onResolved={() => {
+          void refresh();
+          refreshNewLaneDefaults();
+        }}
+      />
       {templates.length === 0 ? (
         <div className="ade-lt-empty">
           <Stack size={22} weight="light" />

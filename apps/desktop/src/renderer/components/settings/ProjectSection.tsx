@@ -217,9 +217,6 @@ export function ProjectSection() {
           <span className="ade-modern-stat-value">
             <span className="kit-stat kit-num" style={warnings.length > 0 ? { color: "var(--kit-warn)" } : undefined}>{warnings.length}</span>
           </span>
-          <span className="ade-modern-stat-sub">
-            Settings: <span className="kit-num">{basename(snapshot.config.localPath)}</span>
-          </span>
         </div>
       </div>
 

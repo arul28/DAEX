@@ -1328,7 +1328,7 @@ export async function createAdeRuntime(args: {
   // when the database already names this folder.
   const settingsDir = resolvedArgs.ownFolderInMachineHome
     ? paths.adeDir
-    : openLocalProjectHome(projectRoot, { info: (event, data) => migrationLines.push({ level: "info", event, data: data ?? {} }), warn: (event, data) => migrationLines.push({ level: "warn", event, data: data ?? {} }) });
+    : openLocalProjectHome(projectRoot, migrationLogger);
   const runtimeSocketPath = typeof resolvedArgs.runtimeSocketPath === "string"
     ? resolvedArgs.runtimeSocketPath.trim() || paths.socketPath
     : paths.socketPath;
@@ -2254,7 +2254,7 @@ export async function createAdeRuntime(args: {
       logger,
       isEnabled: (feature) => jevEnabled(projectConfigService.get().effective.ai?.chat, feature),
       // Spending the user's own Zen balance is theirs to switch on: read the
-      // machine-local file only, never a repo's shared `.ade/ade.yaml`.
+      // machine-local file only, never the shared layer (`ade.yaml`).
       useZenCredit: () => projectConfigService.get().local.ai?.chat?.jevZenCreditEnabled === true,
       bonus: {
         baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),

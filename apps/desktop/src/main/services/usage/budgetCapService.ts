@@ -466,8 +466,8 @@ export function createBudgetCapService({
   /**
    * Moves this computer's old cap (`local.yaml`) to the account, once per
    * computer, account and repository. Call after the account settings
-   * synced, so another computer's row is known. The file keeps its cap
-   * (older versions read it).
+   * synced, so another computer's row is known. The file keeps its cap, for
+   * when nobody is signed in.
    * - The account has none: the old cap goes there.
    * - The account's cap came from another computer's move: the two join,
    *   the stricter rule wins, and the cap says so.

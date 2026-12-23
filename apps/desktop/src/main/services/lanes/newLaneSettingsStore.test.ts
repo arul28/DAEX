@@ -20,8 +20,7 @@ function memoryStore(): NewLaneAccountStore & { rows: Map<string, unknown> } {
 function settings(store: NewLaneAccountStore) {
   return createNewLaneSettingsStore({
     store,
-    accountBacked: false,
-    readOriginUrl: () => null,
+    readOriginUrl: null,
     legacy: () => ({}),
   });
 }
@@ -32,8 +31,7 @@ describe("keys in lane templates", () => {
     const store = memoryStore();
     const computer = (name: string) => createNewLaneSettingsStore({
       store,
-      accountBacked: false,
-      readOriginUrl: () => null,
+      readOriginUrl: null,
       legacy: () => ({}),
       templateSecrets: createLaneTemplateSecrets(path.join(dir, `${name}.json`)),
     });

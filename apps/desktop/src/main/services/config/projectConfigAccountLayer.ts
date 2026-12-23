@@ -70,6 +70,11 @@ type FirstWrite = { row: string; value: unknown; at: number };
  * its value in a notice instead of losing it.
  */
 const FIRST_WRITE_WATCH_MS = 60 * 60_000;
+/**
+ * What the state file holds for `moved`. An older DAEX wrote `true`, and moved
+ * fewer settings: then all of them are compared with the account's once more.
+ */
+const MOVED = 2;
 type LayerState = {
   /** The account these rows belong to; another account starts afresh. */
   account: string | null;
@@ -390,7 +395,7 @@ export function createProjectConfigAccountLayer(args: {
           state = {
             account: typeof parsed.account === "string" ? parsed.account : null,
             scope: typeof parsed.scope === "string" ? parsed.scope : null,
-            moved: parsed.moved === true,
+            moved: parsed.moved === MOVED,
             conflicts: Array.isArray(parsed.conflicts)
               ? parsed.conflicts.filter((entry): entry is PendingConflict => isRecord(entry) && typeof entry.row === "string")
               : [],
@@ -444,7 +449,7 @@ export function createProjectConfigAccountLayer(args: {
     try {
       fs.mkdirSync(path.dirname(args.statePath), { recursive: true });
       const tmp = `${args.statePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ ...next, moved: next.moved ? MOVED : false }), { mode: 0o600 });
       fs.renameSync(tmp, args.statePath);
     } catch (error) {
       args.logger.warn("projectConfig.account_move_state_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
@@ -533,7 +538,7 @@ export function createProjectConfigAccountLayer(args: {
      * value. A save from a snapshot read before another computer's change
      * is refused earlier, by the base hash (`fingerprint` is part of it).
      * Returns the config to write to the file, which carries the account's
-     * value for every moved key (the one-release mirror), and the labels of
+     * value for every moved key (the mirror), and the labels of
      * the settings the account store refused: the caller fails the save, as
      * the account's value would hide the change on the next read. A refused
      * row puts back the rows this save already wrote. The caller writes the
@@ -735,8 +740,8 @@ export function createProjectConfigAccountLayer(args: {
 
     /**
      * The file with the account's value for each moved key (and without the
-     * values deleted elsewhere), or null when the file already matches. The
-     * one-release mirror. `commit` records which rows the file now mirrors:
+     * values deleted elsewhere), or null when the file already matches: the
+     * mirror, for a time when nobody is signed in. `commit` records which rows the file now mirrors:
      * the caller calls it after the file write succeeds (or when `file` is
      * null), so a failed write leaves the old marks.
      */

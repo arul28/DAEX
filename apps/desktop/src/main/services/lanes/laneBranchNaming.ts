@@ -665,10 +665,7 @@ export function createLaneBranchNaming(deps: {
     const settings = deps.getNewLaneSettings();
     const branchNames = settings?.getBranchNames();
     if (!settings || !branchNames) return {};
-    const computer = settings.computer() ?? undefined;
-    return settings.canShareWithProjects()
-      ? { branchNames, computer, startProjects: settings.startProjects() }
-      : { branchNames: { ...branchNames, projects: "this" }, computer };
+    return { branchNames, computer: settings.computer() ?? undefined, startProjects: settings.startProjects() };
   };
 
   /** Throws when the pattern is invalid, or a branch on this machine is in its way. */

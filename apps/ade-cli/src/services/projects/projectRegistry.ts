@@ -25,7 +25,7 @@ import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
 import { readProjectFolderStates } from "./projectFolderPresence";
 import { assertProjectRootReadable } from "./projectRootAccess";
-import { copyProjectHomeFrom, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
+import { copyProjectHomeFrom, deleteProjectHome, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -610,9 +610,11 @@ export class ProjectRegistry {
     return found;
   }
 
+  /** `hadBefore`: this computer had the project already, and only this list did not name it (`machineStateMigration.ts`). */
   add(
     rootPath: string,
     registration: ProjectRegistrationIntent = SYSTEM_PROJECT_REGISTRATION,
+    { hadBefore = false }: { hadBefore?: boolean } = {},
   ): ProjectRecord {
     const normalized = normalizeRoot(rootPath);
     if (isDisallowedProjectRoot(normalized, os.homedir(), this.layout.adeDir)) {
@@ -651,7 +653,7 @@ export class ProjectRegistry {
     // Before the record: a project with a record and no folder in DAEX's home
     // is one an older DAEX had, and the host that opens it brings its settings
     // over (`projectHome.ts`). A new project has none to bring.
-    if (!known) openProjectHome(normalized, { known: null, machineDir: this.layout.adeDir });
+    if (!known && !hadBefore) openProjectHome(normalized, { known: false, machineDir: this.layout.adeDir });
     this.recordDatabaseIfPresent(projectId, normalized);
     // Outside the lock: it can start git, which can take seconds. The folder's
     // origin replaces the saved one, so the file follows a changed origin.
@@ -793,14 +795,24 @@ export class ProjectRegistry {
     return updated ? withCanonicalOrigin(updated) : null;
   }
 
-  remove(projectId: ProjectId): boolean {
-    const removed = this.mutate("remove", { projectId }, (file) => {
-      const projects = file.projects.filter((record) => record.projectId !== projectId);
-      if (projects.length === file.projects.length) return { file: null, result: false };
-      return { file: { ...file, projects }, result: true };
+  /**
+   * `folderDeleted`: DAEX deleted the project's folder for good, so its folder
+   * in DAEX's home goes too. Otherwise that stays: the person can add the
+   * project again, or take its folder back out of the Trash.
+   */
+  remove(projectId: ProjectId, { folderDeleted = false }: { folderDeleted?: boolean } = {}): boolean {
+    const removed = this.mutate<ProjectRecord | null>("remove", { projectId }, (file) => {
+      const record = file.projects.find((candidate) => candidate.projectId === projectId) ?? null;
+      return { file: record && { ...file, projects: file.projects.filter((candidate) => candidate.projectId !== projectId) }, result: record };
     });
-    if (removed) this.forgetDatabaseIdentity(projectId);
-    return removed;
+    if (!removed) return false;
+    this.forgetDatabaseIdentity(projectId);
+    try {
+      if (folderDeleted) deleteProjectHome(removed.rootPath, this.layout.adeDir);
+    } catch (error) {
+      forwardLogToSentry("warn", "project_home.delete_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+    }
+    return true;
   }
 
   private touchRecord(projectId: ProjectId): ProjectRecord {
@@ -1031,7 +1043,12 @@ export class ProjectRegistry {
     });
     this.forgetDatabaseIdentity(oldId);
     this.recordDatabaseIfPresent(newId, newNormalized);
-    relocateProjectHome(oldCandidates, newNormalized, this.layout.adeDir);
+    try {
+      relocateProjectHome(oldCandidates, newNormalized, this.layout.adeDir);
+    } catch (error) {
+      // The key in the project brings a copy of its settings at the next open.
+      forwardLogToSentry("warn", "project_home.relocate_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+    }
     this.updateAliases((aliases) => {
       for (const [from, to] of Object.entries(aliases)) {
         if (to === oldId) aliases[from] = newId;
@@ -1427,10 +1444,8 @@ const heldRegistryLocks = new Set<string>();
  */
 export function openLocalProjectHome(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): string {
   const root = normalizeRoot(projectRoot);
-  const registry = new ProjectRegistry();
-  const known = registry.findAtRootPath(root);
-  registry.assertProjectDataAvailable(known);
-  return openProjectHome(root, { known, logger });
+  assertLocalProjectDataAvailable(root);
+  return openProjectHome(root, { known: new ProjectRegistry().findByRootPath(root) !== null, logger });
 }
 
 /**
@@ -1448,7 +1463,6 @@ export async function openProjectHomesInBackground(
       const [state] = await readProjectFolderStates([record]);
       if (state !== "present") continue;
       await assertProjectRootReadable(record.rootPath);
-      assertLocalProjectDataAvailable(record.rootPath);
       openLocalProjectHome(record.rootPath, options.logger);
     } catch (error) {
       options.logger.warn("project_home.background_open_failed", { root: record.rootPath, error: error instanceof Error ? error.message : String(error) });

@@ -709,7 +709,10 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
   return errors;
 }
 
-const SETTINGS_IN_PROJECT_FOLDER = /(?:adeDir|AdeDir\([^()]*\)|"\.(?:ade|daex)")\s*,\s*"(?:local(?:\.secret)?\.yaml|ade\.yaml|new-lane-settings\.json|project-record\.json)"/g;
+const SETTINGS_FILES = String.raw`(?:local(?:\.secret)?\.yaml|ade\.yaml|new-lane-settings\.json|project-record\.json|automation-rules\.state\.json|(?:secrets(?:\/|"\s*,\s*"))?lane-template-secrets\.json)`;
+// `path.join(adeDir, "local.yaml")`, `".ade/local.yaml"` and `${root}/.daex/local.yaml`.
+const SETTINGS_IN_PROJECT_FOLDER = new RegExp(
+  String.raw`(?:adeDir|AdeDir\([^()]*\)|"\.(?:ade|daex)")\s*,\s*"${SETTINGS_FILES}"|(?:"[^"\n]*|\}\/)\.(?:ade|daex)\/${SETTINGS_FILES}["\x60]`, "g");
 
 /** A project's settings are in DAEX's home (`projectHome.ts`). A reader of the project folder would take them from a repository. */
 export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT) {
