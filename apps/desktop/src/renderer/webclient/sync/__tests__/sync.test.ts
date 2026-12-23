@@ -1768,12 +1768,22 @@ describe("browser sync connection and client", () => {
     hostUp = false;
     script.sockets.at(-1)!.close(1006, "network");
     await vi.advanceTimersByTimeAsync(190_000);
-    const dials = script.sockets.length;
+    let dials = script.sockets.length;
     // A look at another tab for a moment is no reason to dial.
     visibility.setVisibility("hidden");
     visibility.setVisibility("visible");
     await vi.advanceTimersByTimeAsync(1_010);
     expect(script.sockets).toHaveLength(dials);
+    // The wait ends during such looks: the dial that is due goes out, and the next wait stays long.
+    for (let look = 0; look < 6; look += 1) {
+      visibility.setVisibility("hidden");
+      await vi.advanceTimersByTimeAsync(5_000);
+      visibility.setVisibility("visible");
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(script.sockets.length).toBeLessThanOrEqual(dials + 2);
+    dials = script.sockets.length;
     hostUp = true;
     network.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(1_010);

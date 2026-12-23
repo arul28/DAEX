@@ -2278,12 +2278,13 @@ export class SyncConnection {
       return;
     }
     if (!this.environment || !this.shouldReconnect) return;
-    // The network is new: if the attempt that runs now fails, the next one does not wait long either.
-    if (quietMs === 0) this.backoffMs = BACKOFF_MIN_MS;
+    // A look at another tab for a moment changes no wait. Otherwise the waits so far were for a computer nobody could
+    // reach from here: start over, also for the wait after an attempt that runs now and fails.
+    const brief = Date.now() - this.hiddenAtMs < quietMs;
+    if (!brief) this.backoffMs = BACKOFF_MIN_MS;
     if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
-    if (this.reconnectTimer && Date.now() - this.hiddenAtMs < quietMs) return;
-    // The waits so far were for a computer nobody could reach from here.
-    this.backoffMs = BACKOFF_MIN_MS;
+    // No timer: the wait ended while the page was hidden, so the dial is due.
+    if (brief && this.reconnectTimer) return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.scheduleReconnect(this.visibilityReconnectDelayMs(), true);
