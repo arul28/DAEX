@@ -11,6 +11,7 @@ import {
 } from "../git/git";
 import { isGitObjectId } from "../git/gitHeadFs";
 import { snapshotFolderTree } from "../git/folderSnapshot";
+import type { Logger } from "../logging/logger";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
 import { startEmptyRepository } from "./emptyRepositoryStart";
 import {
@@ -111,6 +112,7 @@ export async function resolveLaneStart(args: {
   skipFetch?: boolean;
   /** With `skipFetch`: the remote-tracking ref the caller read (`origin/main`) and its commit. */
   fetchedRemote?: { ref: string; sha: string } | null;
+  logger?: Logger;
 }): Promise<ResolvedLaneStart> {
   const { start, projectRoot } = args;
   const sourceBranch = laneStartSourceBranch(start, {
@@ -128,7 +130,7 @@ export async function resolveLaneStart(args: {
   const remoteRef = `origin/${sourceBranch}`;
   /** A repository with no commit at all starts from its remote's work, or from the first commit made now. */
   const emptyRepositoryStart = async (): Promise<ResolvedLaneStart | null> => {
-    const empty = await startEmptyRepository(projectRoot, args.primary);
+    const empty = await startEmptyRepository(projectRoot, args.primary, args.logger);
     if (empty.kind === "fetched") return await resolveLaneStart({ ...args, skipFetch: true, fetchedRemote: null });
     if (empty.kind === "no") return null;
     return { start, sourceBranch: empty.branch, startRef: empty.startRef, startSha: empty.sha, copyFrom: empty.copyFrom, notes: empty.notes };

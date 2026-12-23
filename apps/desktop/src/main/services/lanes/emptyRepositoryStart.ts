@@ -6,6 +6,7 @@ import { snapshotFolderTree } from "../git/folderSnapshot";
 import { runGit } from "../git/git";
 import { GIT_REMOTE_FETCH_TIMEOUT_MS } from "../git/gitTimeouts";
 import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
+import type { Logger } from "../logging/logger";
 import type { LaneStartFolder } from "./laneStartResolver";
 
 const LOCAL_TIMEOUT_MS = 10_000;
@@ -33,16 +34,23 @@ async function lookAtRemote(cwd: string): Promise<Remote> {
 /**
  * A DAEX Cloud computer's push of the first commit, so the project has a
  * branch online from its first lane on. Only to the branch name the remote
- * gave with the clone. A refusal is no reason to stop: the lane starts anyway.
+ * gave with the clone. A refusal is logged and is no reason to stop: the lane
+ * starts anyway.
  */
-async function pushFirstCommit(cwd: string, branch: string): Promise<boolean> {
+async function pushFirstCommit(cwd: string, branch: string, logger?: Logger): Promise<boolean> {
   const upstream = await runGit(["config", "--get", `branch.${branch}.merge`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
-  if (upstream.stdout.trim() !== `refs/heads/${branch}`) return false;
+  if (upstream.stdout.trim() !== `refs/heads/${branch}`) {
+    logger?.info("lane.empty_start.push_skipped", { reason: "remote_named_no_default_branch" });
+    return false;
+  }
   const pushed = await runGitWithGithubAuthFallback(
     ["push", "--no-verify", "origin", `${FIRST_COMMIT.oid}:refs/heads/${branch}`],
     { cwd, timeoutMs: FIRST_PUSH_TIMEOUT_MS },
   );
-  if (pushed.exitCode !== 0) return false;
+  if (pushed.exitCode !== 0) {
+    logger?.warn("lane.empty_start.push_refused", { branch, error: (pushed.stderr || pushed.stdout).trim().slice(0, 400) });
+    return false;
+  }
   // A one-branch clone of an empty repository has no fetch rule, so Git noted nothing about origin.
   const fetchRule = await runGit(["config", "--get-all", "remote.origin.fetch"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
   if (fetchRule.exitCode !== 0) {
@@ -58,7 +66,11 @@ async function pushFirstCommit(cwd: string, branch: string): Promise<boolean> {
  * in the main folder that were never committed go to the lane as uncommitted
  * changes; when they can't be read, the answer is `no`.
  */
-export async function startEmptyRepository(projectRoot: string, primary: LaneStartFolder | null): Promise<EmptyRepositoryStart> {
+export async function startEmptyRepository(
+  projectRoot: string,
+  primary: LaneStartFolder | null,
+  logger?: Logger,
+): Promise<EmptyRepositoryStart> {
   const git = (args: string[]) => runGit(args, { cwd: projectRoot, timeoutMs: LOCAL_TIMEOUT_MS });
   const refs = await git(["for-each-ref", "--count=1", "--format=%(refname)"]);
   if (refs.exitCode !== 0 || refs.stdout.trim()) return { kind: "no" };
@@ -82,12 +94,13 @@ export async function startEmptyRepository(projectRoot: string, primary: LaneSta
 
   let pushed = false;
   if (remote === "empty" && isAdeCloudComputer()) {
-    pushed = await pushFirstCommit(projectRoot, branch);
+    pushed = await pushFirstCommit(projectRoot, branch, logger);
     // Refused because somebody was faster: their work is the start.
     if (!pushed && await lookAtRemote(projectRoot) === "has_work" && await fetchedRemoteWork()) return { kind: "fetched" };
   }
 
   if (!await startBranchAtFirstCommit(projectRoot, branch)) return { kind: "no" };
+  logger?.info("lane.empty_start.started", { branch, remote, pushed, hasFiles: files !== EMPTY_TREE });
   return {
     kind: "started",
     branch,

@@ -8012,6 +8012,7 @@ export function createLaneService({
           folders,
           skipFetch: runtimeOptions.skipStartFetch === true,
           fetchedRemote: runtimeOptions.fetchedStart ?? null,
+          logger,
         });
         let resolved: Awaited<ReturnType<typeof resolveLaneStart>>;
         const fallbackNotes: string[] = [];

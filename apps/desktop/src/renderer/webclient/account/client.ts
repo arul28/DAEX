@@ -1525,7 +1525,9 @@ export class BrowserAccountClient {
    */
   async projectRequest(path: string, body: object): Promise<unknown> {
     if (!["/account/projects/hosted", "/account/surveys/offer", "/account/surveys/event"].includes(path)) throw new Error("Unknown account request.");
-    const response = await this.allowedDirectoryRequest({ method: "POST", path, body: { ...body } });
+    // The server makes a new project's repository while this waits: on a slow connection that is more than a moment.
+    const response = await this.allowedDirectoryRequest({ method: "POST", path, body: { ...body } },
+      path === "/account/projects/hosted" ? { timeoutMs: CLOUD_REQUEST_TIMEOUT_MS } : {});
     if (response.status < 200 || response.status >= 300) {
       throw new Error((response.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
     }

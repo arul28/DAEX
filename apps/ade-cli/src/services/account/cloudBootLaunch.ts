@@ -69,6 +69,7 @@ import {
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { repositoryLabel } from "../../../../desktop/src/shared/codeHost";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import type {
@@ -698,7 +699,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       const stages: CloudLaunchStage[] = [doneStage("computer"), doneStage("join")];
       const runnerOrigin = record.kind === "runner" ? record.runner?.projectOrigin?.trim() || null : null;
       if (runnerOrigin) {
-        const repoLabel = runnerOrigin.replace(/^github\.com\//, "");
+        const repoLabel = repositoryLabel(runnerOrigin);
         await report({ state: "joined", stages: [...stages, { id: "clone", status: "running", detail: repoLabel }] });
         try {
           const cloned = await setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
@@ -735,7 +736,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const computerStage = doneStage("computer");
     const joinStage = doneStage("join");
     const github = request.project.origin.startsWith("github.com/");
-    const repository = request.project.origin.replace(/^github\.com\//, "");
+    const repository = repositoryLabel(request.project.origin);
     await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
 
     let project: { projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null };

@@ -229,6 +229,11 @@ export function isDaexHostedRemote(
   return parseCodeHostRemote(url)?.kind === "daex";
 }
 
+/** The repository as a person knows it ("owner/name"), or null for a DAEX project: its address means nothing to them. */
+export function repositoryLabel(origin: string): string | null {
+  return isDaexHostedRemote(origin) ? null : origin.replace(/^github\.com\//i, "");
+}
+
 /** Extract the 24-character opaque slug from a DAEX-hosted remote URL or repoKey, or null. */
 export function daexSlugFromRemote(
   url: string | null | undefined,
