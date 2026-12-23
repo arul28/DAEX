@@ -1375,7 +1375,10 @@ struct WorkStructuredQuestionCard: View {
     workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
   }
 
-  private var providerAccent: Color { ADEColor.providerChatAccent(for: resolvedProvider) }
+  /// An agent's card wears its color; a scout's keeps DAEX's.
+  private var agentColor: WorkAgentCardColor? { scoutAvatar == nil ? .of(resolvedProvider) : nil }
+  private var cardAccent: Color { agentColor?.fill(colorScheme) ?? ADEColor.accent }
+  @Environment(\.colorScheme) private var colorScheme
 
   @State private var currentPage: Int = 0
   @State private var singleQuestionFreeformText: String = ""
@@ -1443,7 +1446,7 @@ struct WorkStructuredQuestionCard: View {
   private var showsScene: Bool {
     guard !freeformFocused, !dynamicTypeSize.isAccessibilitySize else { return false }
     let budget = maxCardHeight > 0 ? maxCardHeight : 320
-    let tabs: CGFloat = isPaged ? 64 : 0
+    let tabs: CGFloat = isPaged ? 42 : 0
     let words = (measuredBodyHeight ?? 160) + (answersByTap ? 0 : bottomChromeHeight)
     return words + tabs + Self.cardFixedInsets + WorkPromptCard.sceneHeight <= budget
   }
@@ -1578,6 +1581,8 @@ struct WorkStructuredQuestionCard: View {
       guard didRestoreDrafts else { return }
       persistDrafts()
     }
+    .environment(\.workAgentCardColor, agentColor)
+    .tint(cardAccent)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(askerLine). \(activeQuestion.question)")
   }
@@ -1657,7 +1662,7 @@ struct WorkStructuredQuestionCard: View {
     VStack(alignment: .leading, spacing: 10) {
       if showsScene {
         WorkPromptScene(asker: sceneAsker, provider: resolvedProvider, showsMark: false) {
-          WorkAskerArt(provider: resolvedProvider)
+          WorkAskerArt(provider: resolvedProvider, answered: isQuestionAnswered(activeQuestion))
         }
       } else {
         providerRow
@@ -1716,11 +1721,11 @@ struct WorkStructuredQuestionCard: View {
         WorkProviderBareLogo(
           provider: resolvedProvider,
           fallbackSymbol: providerIcon(resolvedProvider ?? ""),
-          tint: providerAccent,
+          tint: cardAccent,
           size: 18
         )
       }
-      if scoutAvatar == nil, let headline = question.cardHeadline, !headline.isEmpty {
+      if scoutAvatar == nil, let headline = question.cardHeadline, !headline.isEmpty, !Self.saysOnlyThatItAsks(headline) {
         // The agent card frame's header: who asks, small (the provider, then
         // the MCP server), then what they ask.
         VStack(alignment: .leading, spacing: 1) {
@@ -1746,7 +1751,7 @@ struct WorkStructuredQuestionCard: View {
       } else {
         Text(askerLine)
           .font(.caption.weight(.semibold))
-          .foregroundStyle(scoutAvatar == nil ? providerAccent : ADEColor.textPrimary)
+          .foregroundStyle(ADEColor.textPrimary)
       }
       Spacer(minLength: 0)
     }
@@ -1774,13 +1779,22 @@ struct WorkStructuredQuestionCard: View {
 
       if !isPaged, let body = question.body, !body.isEmpty,
          normalizedText(body) != normalizedText(activeQuestion.question),
-         normalizedText(body) != normalizedText(question.title ?? "") {
+         normalizedText(body) != normalizedText(question.title ?? ""),
+         !Self.saysOnlyThatItAsks(body) {
         Text(body)
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
+  }
+
+  /// "Questions from Claude", "Claude needs your input", "Waiting on your
+  /// answers.": the card already says it (desktop `saysOnlyThatItAsks`).
+  private static func saysOnlyThatItAsks(_ text: String) -> Bool {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(
+      of: /(?i)(questions? from \S+( \S+)?|\S+( \S+)? needs your input|waiting on your answers?\.)/
+    ) != nil
   }
 
   private func normalizedText(_ value: String) -> String {
@@ -1854,11 +1868,9 @@ struct WorkStructuredQuestionCard: View {
     }
   }
 
-  // Horizontal tab strip replacing the old nested page-view pager: one chip per
-  // question (answered chips get a checkmark) plus an answered-count caption.
-  @ViewBuilder
+  /// One tab a question, with a check when it has its answer.
   private var questionTabStrip: some View {
-    VStack(alignment: .leading, spacing: 6) {
+    ScrollViewReader { strip in
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
           ForEach(Array(question.questions.enumerated()), id: \.offset) { index, q in
@@ -1867,9 +1879,7 @@ struct WorkStructuredQuestionCard: View {
         }
         .padding(.horizontal, 1)
       }
-      Text("\(answeredCount) of \(question.questions.count) answered")
-        .font(.caption2)
-        .foregroundStyle(ADEColor.textMuted)
+      .onChange(of: currentPage) { _, page in withAnimation(.smooth(duration: 0.2)) { strip.scrollTo(page) } }
     }
   }
 
@@ -1895,16 +1905,17 @@ struct WorkStructuredQuestionCard: View {
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
       .background(
-        isSelected ? ADEColor.accent.opacity(0.16) : WorkPromptCard.field,
+        isSelected ? cardAccent.opacity(0.2) : WorkPromptCard.field,
         in: Capsule(style: .continuous)
       )
       .overlay(
         Capsule(style: .continuous)
-          .stroke(isSelected ? ADEColor.accent.opacity(0.5) : ADEColor.glassBorder, lineWidth: 1)
+          .stroke(isSelected ? cardAccent.opacity(0.55) : ADEColor.glassBorder, lineWidth: 1)
       )
     }
     .buttonStyle(.plain)
     .disabled(busy)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
     .accessibilityLabel("\(header.isEmpty ? "" : "\(header), ")Question \(index + 1) of \(question.questions.count)\(answered ? ", answered" : "")")
   }
 
@@ -1914,8 +1925,15 @@ struct WorkStructuredQuestionCard: View {
     return !freeform.isEmpty
   }
 
-  private var answeredCount: Int {
-    question.questions.filter { isQuestionAnswered($0) }.count
+  /// The first question without an answer, once the person is on the last one.
+  private var skippedPage: Int? {
+    guard isPaged, currentPage == question.questions.count - 1 else { return nil }
+    return question.questions.firstIndex { !isQuestionAnswered($0) && $0.questionId != activeQuestion.questionId }
+  }
+
+  private func show(_ page: Int) {
+    ADEHaptics.light()
+    withAnimation(.easeInOut(duration: 0.18)) { currentPage = page }
   }
 
   @ViewBuilder
@@ -1975,12 +1993,44 @@ struct WorkStructuredQuestionCard: View {
     .animation(.smooth(duration: 0.18), value: freeformFocused)
   }
 
+  /// Back, and Next until the last question, where it sends. Next never needs
+  /// an answer: a skipped question is asked for at the end.
+  @ViewBuilder
   private func submitButton(wide: Bool) -> some View {
-    Button(submitLabel) {
-      Task { await submitAll() }
+    HStack(spacing: 8) {
+      if isPaged {
+        Button { show(currentPage - 1) } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "chevron.left").font(.footnote.weight(.bold))
+            Text("Back")
+          }
+        }
+        .buttonStyle(WorkPromptButtonStyle())
+        .disabled(busy || currentPage == 0)
+        .accessibilityLabel("Previous question")
+      }
+      if isPaged, currentPage < question.questions.count - 1 {
+        Button { show(currentPage + 1) } label: {
+          HStack(spacing: 5) {
+            Text("Next")
+            Image(systemName: "chevron.right").font(.footnote.weight(.bold))
+          }
+        }
+        .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
+        .disabled(busy)
+        .accessibilityLabel("Next question")
+      } else if let skippedPage, isQuestionAnswered(activeQuestion) {
+        Button("\(question.questions.filter { !isQuestionAnswered($0) }.count) left to answer") { show(skippedPage) }
+          .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
+          .disabled(busy)
+      } else {
+        Button(submitLabel) {
+          Task { await submitAll() }
+        }
+        .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
+        .disabled(busy || !canSubmit)
+      }
     }
-    .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
-    .disabled(busy || !canSubmit)
   }
 
   @ViewBuilder
@@ -1994,8 +2044,8 @@ struct WorkStructuredQuestionCard: View {
         Image(systemName: "keyboard.chevron.compact.down")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 32, height: 32)
-          .background(ADEColor.surfaceBackground.opacity(0.6), in: Circle())
+          .frame(width: 36, height: 36)
+          .background(WorkPromptCard.choice, in: Circle())
       }
       .buttonStyle(.plain)
       .accessibilityLabel("Dismiss keyboard")
@@ -2019,7 +2069,7 @@ struct WorkStructuredQuestionCard: View {
   }
 
   private var submitLabel: String {
-    if isPaged { return "Send answers" }
+    if isPaged { return "Send" }
     if activeQuestion.options.isEmpty { return "Send answer" }
     return "Send"
   }
@@ -2123,50 +2173,47 @@ struct WorkStructuredQuestionCard: View {
     let selected = selectedSet.contains(option.value)
     let expanded = expandedPreviews.contains(previewKey(for: q, option: option))
     let showsCheckbox = q.multiSelect
-    let accent = ADEColor.accent
+    let accent = cardAccent
     VStack(alignment: .leading, spacing: 6) {
       HStack(alignment: .top, spacing: 10) {
         Button {
           tapOption(option, in: q)
         } label: {
-          VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-              if showsCheckbox {
-                Image(systemName: selected ? "checkmark.square.fill" : "square")
-                  .foregroundStyle(selected ? accent : ADEColor.textSecondary)
-              } else if selected {
-                Image(systemName: "largecircle.fill.circle")
-                  .foregroundStyle(accent)
+          HStack(alignment: .firstTextBaseline, spacing: 9) {
+            // Always there, so a pick never moves the words.
+            Image(systemName: showsCheckbox
+              ? (selected ? "checkmark.square.fill" : "square")
+              : (selected ? "largecircle.fill.circle" : "circle"))
+              .foregroundStyle(selected ? accent : ADEColor.textSecondary)
+            VStack(alignment: .leading, spacing: 4) {
+              HStack(spacing: 6) {
+                Text(option.label)
+                  .font(.subheadline.weight(.semibold))
+                  .foregroundStyle(ADEColor.textPrimary)
+                if option.recommended {
+                  Text("Recommended")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                }
+                Spacer(minLength: 0)
               }
-              Text(option.label)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-              if option.recommended {
-                Text("★ Recommended")
-                  .font(.caption2.weight(.bold))
-                  .foregroundStyle(ADEColor.success)
-                  .padding(.horizontal, 6)
-                  .padding(.vertical, 2)
-                  .background(ADEColor.success.opacity(0.14), in: Capsule())
+              if let description = option.description, !description.isEmpty {
+                Text(description)
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .frame(maxWidth: .infinity, alignment: .leading)
               }
-              Spacer(minLength: 0)
-            }
-            if let description = option.description, !description.isEmpty {
-              Text(description)
-                .font(.caption)
-                .foregroundStyle(ADEColor.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(10)
           .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .fill(selected ? accent.opacity(0.18) : WorkPromptCard.field)
+              .fill(selected ? accent.opacity(0.2) : WorkPromptCard.choice)
           )
           .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .stroke(selected ? accent.opacity(0.6) : ADEColor.glassBorder, lineWidth: 1)
+              .stroke(selected ? accent : ADEColor.glassBorder, lineWidth: selected ? 1.5 : 1)
           )
         }
         .buttonStyle(.plain)

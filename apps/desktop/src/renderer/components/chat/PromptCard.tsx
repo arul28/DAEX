@@ -9,13 +9,15 @@
  *
  * A card people see all day (a command, a plan) passes no `art`.
  */
-import type { CSSProperties, DragEvent, KeyboardEvent, MouseEvent, ReactNode, Ref } from "react";
+import { createContext, useContext, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { GearSix, Robot, X } from "@phosphor-icons/react";
 import { providerDisplayName } from "../../../shared/pendingInputLabels";
+import { contrastRatio, parseColor } from "../../../shared/theme/color";
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
+import { providerColor } from "../usage/providerColors";
 import { cn } from "../ui/cn";
 import { useChatPaneScope } from "./agentChatApi";
 import "./promptCard.css";
@@ -34,6 +36,29 @@ export function usePromptCardAsker(family: string | null): PromptCardAsker {
   return { name: "Your agent", face: <Robot size={15} weight="duotone" aria-hidden /> };
 }
 
+/**
+ * The running turn's Stop button. A card stands in for the prompt box and its
+ * row of buttons, so the card carries the one that still counts.
+ */
+const PromptCardStopContext = createContext<ReactNode>(null);
+export const PromptCardStopProvider = PromptCardStopContext.Provider;
+export function PromptCardStop() {
+  return <>{useContext(PromptCardStopContext)}</>;
+}
+
+/** White or near-black words, whichever reads better on a color. */
+function inkOn(color: string): string {
+  const fill = parseColor(color)!;
+  return contrastRatio({ r: 255, g: 255, b: 255 }, fill) >= 4 ? "#ffffff" : "#1b1512";
+}
+
+/** Dresses a card in the asking agent's own color: its buttons, its keys and its sky. */
+export function agentCardColors(family: string): CSSProperties {
+  const dark = providerColor(family, "dark");
+  const light = providerColor(family, "light");
+  return { "--agent-dark": dark, "--agent-dark-ink": inkOn(dark), "--agent-light": light, "--agent-light-ink": inkOn(light) } as CSSProperties;
+}
+
 /** A short fact beside who asks: a state, a limit, where it came from. A long name is cut, so the close button keeps its place. */
 export function PromptCardChip({ tone, title, testId, children }: { tone?: "warn" | "danger"; title?: string; testId?: string; children: ReactNode }) {
   return <span className="ade-pc-chip" data-tone={tone} title={title} data-testid={testId}>{typeof children === "string" ? <span className="ade-pc-chip-text">{children}</span> : children}</span>;
@@ -47,7 +72,9 @@ export function PromptCard({
   question,
   art,
   sky = "30% 40%",
+  lead,
   chips,
+  buttons,
   onOpenSettings,
   settingsLabel = "Open settings",
   onClose,
@@ -75,7 +102,11 @@ export function PromptCard({
   art?: ReactNode;
   /** Which part of the sky the window shows, so two cards in a row differ. */
   sky?: string;
+  /** Right after who asks: what it asks through, the questions it has. */
+  lead?: ReactNode;
   chips?: ReactNode;
+  /** The card's own small buttons, before Settings and Close. */
+  buttons?: ReactNode;
   onOpenSettings?: () => void;
   settingsLabel?: string;
   onClose?: () => void;
@@ -125,8 +156,11 @@ export function PromptCard({
                 <span className="ade-pc-asker-name">{asker.name} {verb}</span>
               </span>
             ) : null}
+            {lead ? <span className="ade-pc-lead">{lead}</span> : null}
             <span className="ade-pc-tools">
               {chips}
+              <PromptCardStop />
+              {buttons}
               {onOpenSettings ? (
                 <button type="button" className="ade-pc-icon" title={settingsLabel} aria-label={settingsLabel} data-testid={settingsTestId} onClick={onOpenSettings}>
                   <GearSix size={15} weight="bold" aria-hidden />

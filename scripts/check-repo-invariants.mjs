@@ -1120,6 +1120,50 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/**
+ * iOS draws an SVG path with squeezed arc flags wrong ("a4 4 0 012-3" where
+ * "0 0 1 2 -3" is meant), so half of a logo goes missing. Browsers draw both
+ * forms, so nobody notices on desktop. Write the two flags on their own.
+ */
+export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
+  const errors = [];
+  const NUMBER = "[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?";
+  const SEP = "[\\s,]*";
+  // One arc: radii, rotation, the two flags, the end point.
+  const arc = new RegExp(
+    `^${SEP}${NUMBER}${SEP}${NUMBER}${SEP}${NUMBER}${SEP}[01](?<gap>${SEP})[01](?=(?<next>.))${SEP}${NUMBER}${SEP}${NUMBER}`,
+  );
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".svg")) continue;
+      const text = fs.readFileSync(full, "utf8");
+      const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
+        [...d.matchAll(/[aA]([^a-zA-Z]*)/g)].some(([, args]) => {
+          let rest = args;
+          for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
+            // "0 1-3" is fine: the sign starts the next number.
+            if (!hit.groups.gap || /[\d.]/.test(hit.groups.next)) return true;
+            rest = rest.slice(hit[0].length);
+          }
+          return false;
+        }));
+      if (squeezed) {
+        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws squeezed ones wrong.`);
+      }
+    }
+  };
+  for (const rel of IOS_APP_SOURCES_RELS) {
+    const dir = path.join(root, rel);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return errors;
+}
+
 const MACHINE_WIPE_DESKTOP_REL = "apps/desktop/src/shared/machineWipe.ts";
 const MACHINE_WIPE_IOS_REL = "apps/ios/ADE/Views/Settings/SettingsMachinePage.swift";
 
@@ -1220,6 +1264,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
   ];

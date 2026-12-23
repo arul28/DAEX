@@ -328,8 +328,8 @@ export function splitAnswerForQuestion(
  * The four legible answer states for a single question.
  *
  *   EMPTY      nothing picked, no note   → Send disabled
- *   PICK       option(s) picked          → "Send 1"  ·  "Send 3 picks"
- *   PICK_NOTE  option(s) + note          → "Send 1 + note"  ·  "Send 3 + note"
+ *   PICK       option(s) picked          → "Send"  ·  "Send 3 picks"
+ *   PICK_NOTE  option(s) + note          → "Send with note"  ·  "Send 3 + note"
  *   NOTE       note only, no pick        → "Send note"
  */
 type AnswerState = "EMPTY" | "PICK" | "PICK_NOTE" | "NOTE";
@@ -404,9 +404,9 @@ export function sendLabel(args: {
   }
   switch (state) {
     case "PICK":
-      return picks.length > 1 ? `Send ${picks.length} picks` : "Send 1";
+      return picks.length > 1 ? `Send ${picks.length} picks` : "Send";
     case "PICK_NOTE":
-      return picks.length > 1 ? `Send ${picks.length} + note` : "Send 1 + note";
+      return picks.length > 1 ? `Send ${picks.length} + note` : "Send with note";
     case "NOTE":
       return "Send note";
     default:

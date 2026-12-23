@@ -69,6 +69,29 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     ] },
     { id: "second", header: "Notes", question: "Anything to say in the release notes?" },
   ] },
+  // An agent's own ask-user tool, with the filler title and line its provider sends.
+  "question-agent": {
+    request: { source: "claude", title: "Questions from Claude", description: "Waiting on your answers." },
+    questions: [
+      { id: "release", header: "Release order", question: "Which one should ship first on Friday?", options: [
+        option("New checkout", "checkout", { description: "Ready now, and every test passes.", recommended: true }),
+        option("Dark mode", "dark", { description: "One bug left on the settings page." }),
+        option("Both together", "both", { description: "One release to watch, but a longer day if something breaks." }),
+      ] },
+      { id: "fixes", header: "Code fixes", question: "I found two small bugs on the way. Fix them in this pull request?", options: [
+        option("Fix both here", "here"), option("Open a separate one", "separate"), option("Leave them", "leave"),
+      ] },
+      { id: "notes", header: "Release notes", question: "Anything you want in the release notes?" },
+    ],
+  },
+  "question-long": { request: { source: "claude", title: "Question from Claude" }, questions: [
+    { id: "store", header: "Storage", question: "Where should the saved searches live?", options: [
+      option("In the browser", "browser", { description: "Fastest to build. They don't follow a person to another device.", preview: "localStorage.setItem('searches', JSON.stringify(list))" }),
+      option("In the account", "account", { description: "Follows them everywhere. Needs one new table and a small migration.", recommended: true, preview: "create table saved_searches (\n  user_id text,\n  query text\n);" }),
+      option("Both, account wins", "both", { description: "Works offline and syncs later." }),
+      option("Skip it for now", "skip"),
+    ] },
+  ] },
   "question-crowded": {
     request: { subagent: { name: "release-notes-writer-for-the-launch" } },
     metadata: { mcpElicitation: true, serverName: "acme-warehouse-reporting" },
@@ -147,15 +170,22 @@ const HAND_OFFS: Record<string, Record<string, unknown>> = {
  * Preview only: `window.adeMockCard("connect-github")` raises that card in the
  * example scout's chat, so every card can be looked at without its real cause.
  */
-export function installBrowserMockCards(raise: (kind: string, event: Record<string, unknown>) => void): void {
-  (window as unknown as { adeMockCard?: (kind: string) => string[] }).adeMockCard = (kind) => {
+/** `adeMockCard("question-agent", { sessionId, source: "codex" })` raises it in an ordinary chat, asked by that agent. */
+export function installBrowserMockCards(raise: (kind: string, event: Record<string, unknown>, sessionId?: string) => void): void {
+  (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string; source?: string }) => string[] }).adeMockCard = (kind, at) => {
     const card = CARDS[kind];
     if (HAND_OFFS[kind]) {
-      raise(kind, HAND_OFFS[kind]);
+      raise(kind, HAND_OFFS[kind], at?.sessionId);
       return [];
     }
     if (!card) return [...Object.keys(CARDS), ...Object.keys(HAND_OFFS)];
     const itemId = `mock-card-${kind}`;
+    if (at?.sessionId) {
+      // An agent asks in the middle of its turn, through its own tool.
+      raise(kind, { type: "status", turnStatus: "started", turnId: `${itemId}-turn` }, at.sessionId);
+      raise(kind, { type: "tool_call", tool: "AskUserQuestion", args: {}, turnId: `${itemId}-turn`, itemId: `${itemId}-tool` }, at.sessionId);
+      raise(kind, { type: "activity", activity: "tool_calling", detail: "AskUserQuestion", turnId: `${itemId}-turn` }, at.sessionId);
+    }
     const questions = card.questions ?? [{ id: "decision", question: "Example card", allowsFreeform: false, options: [option("OK", "yes")] }];
     raise(kind, {
       type: "approval_request",
@@ -165,8 +195,9 @@ export function installBrowserMockCards(raise: (kind: string, event: Record<stri
         requestId: itemId, itemId, turnId: `${itemId}-turn`, source: "ade", kind: "structured_question",
         title: null, description: null, blocking: true, allowsFreeform: true, canProceedWithoutAnswer: false,
         providerMetadata: card.metadata ?? {}, questions, ...card.request,
+        ...(at?.source ? { source: at.source } : {}),
       } },
-    });
+    }, at?.sessionId);
     return [];
   };
 }

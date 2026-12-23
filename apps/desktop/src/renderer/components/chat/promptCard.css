@@ -35,6 +35,9 @@
 }
 /* A light theme's recessed grey reads as switched off: a field is a tint of the ink there. */
 [data-theme="light"] .ade-pc { color-scheme: light; --pc-field: color-mix(in srgb, var(--color-fg) 3%, var(--color-card)); }
+/* An agent's own color (`agentCardColors`), on its buttons, its keys and its sky. */
+.ade-pc[data-agent] { --pc-accent: var(--agent-dark); --pc-accent-ink: var(--agent-dark-ink); }
+[data-theme="light"] .ade-pc[data-agent] { --pc-accent: var(--agent-light); --pc-accent-ink: var(--agent-light-ink); }
 @keyframes ade-pc-in { from { opacity: 0; transform: translateY(6px); } }
 
 /* In the prompt box the box is the card: one edge, one color, nothing behind it. */
@@ -66,6 +69,8 @@
   background-size: auto max(318px, 100%);
   border-radius: 12px;
 }
+.ade-pc[data-agent] .ade-pc-window { background-color: var(--agent-dark); background-blend-mode: luminosity; }
+.ade-pc[data-agent] .ade-pc-window::before { content: ""; position: absolute; inset: 0; background: linear-gradient(color-mix(in srgb, var(--agent-dark) 62%, transparent), color-mix(in srgb, var(--agent-dark) 26%, transparent)); }
 .ade-pc-window::after {
   content: "";
   position: absolute;
@@ -82,6 +87,15 @@
 .ade-pc-lift { filter: drop-shadow(0 9px 10px rgba(12, 8, 50, 0.45)); }
 .ade-pc-lift-near { filter: drop-shadow(0 5px 6px rgba(12, 8, 50, 0.5)); }
 .ade-pc-app-tile { display: grid; place-items: center; }
+
+/* An agent asking: its icon, and what it says. */
+.ade-pc-agent { position: absolute; left: 6px; bottom: 0; display: grid; place-items: center; overflow: hidden; width: 62px; height: 62px; border-radius: 17px; background: #fff; box-shadow: 0 10px 16px -4px rgba(12, 8, 50, 0.55); transform: rotate(-4deg); }
+/* A logo that brings its own disc fills the icon. */
+.ade-pc-agent > [style*="background"] { width: 100% !important; height: 100% !important; border-radius: 0 !important; }
+.ade-pc-agent:has(> img.rounded-full) { background: #020202; }
+.ade-pc-says { position: absolute; right: 2px; top: 0; display: grid; place-items: center; min-width: 34px; height: 34px; border-radius: 17px 17px 17px 5px; background: #fff; box-shadow: 0 6px 10px -3px rgba(12, 8, 50, 0.5); color: #1b1512; font-size: 19px; font-weight: 700; transform-origin: 0 100%; animation: ade-pc-says 320ms cubic-bezier(0.2, 1.5, 0.4, 1) 160ms both; }
+.ade-pc-says[data-answered] { background: #2fb768; color: #fff; animation-delay: 0ms; }
+@keyframes ade-pc-says { from { transform: scale(0.3); opacity: 0; } }
 
 /* Two pointers on one tool: the agent's, and the person's as it comes in. */
 .ade-pc-turn { position: absolute; left: 0; top: 0; display: block; transition: transform 520ms cubic-bezier(0.3, 0.9, 0.3, 1); }
@@ -108,6 +122,7 @@
 .ade-pc-asker { display: inline-flex; align-items: center; flex: 0 1000000 auto; gap: 7px; min-width: 20px; color: var(--pc-dim); font-size: 12.5px; font-weight: 500; }
 .ade-pc-face { display: grid; place-items: center; flex: none; width: 20px; height: 20px; }
 .ade-pc-asker-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pc-lead { display: inline-flex; align-items: center; flex: 0 1 auto; gap: 6px; min-width: 0; }
 .ade-pc-tools { display: inline-flex; align-items: center; justify-content: flex-end; flex: 0 1 auto; gap: 5px; min-width: 0; margin-left: auto; }
 .ade-pc-tools > * { flex: none; }
 .ade-pc-chip {
@@ -125,7 +140,7 @@
   white-space: nowrap;
 }
 .ade-pc-chip-text { min-width: 0; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
-.ade-pc-tools > .ade-pc-chip:has(> .ade-pc-chip-text) { flex: 0 1 auto; min-width: 0; }
+:is(.ade-pc-tools, .ade-pc-lead) > .ade-pc-chip:has(> .ade-pc-chip-text) { flex: 0 1 auto; min-width: 0; }
 .ade-pc-chip[data-tone="warn"] { background: var(--pc-warn-bg); color: color-mix(in srgb, var(--color-warning) 72%, var(--color-fg)); }
 .ade-pc-chip[data-tone="danger"] { background: color-mix(in srgb, var(--color-error) 22%, var(--color-card)); color: color-mix(in srgb, var(--color-error) 65%, var(--color-fg)); }
 .ade-pc-icon {
@@ -389,6 +404,6 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   .ade-pc-option-text > span { margin-left: 0; }
 }
 
-@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing { animation: none; } .ade-pc-turn { transition: none; } }
-html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing) { animation: none; }
+@media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing, .ade-pc-says { animation: none; } .ade-pc-turn { transition: none; } }
+html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing, .ade-pc-says) { animation: none; }
 html[data-motion="reduced"] .ade-pc-turn { transition: none; }

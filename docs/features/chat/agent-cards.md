@@ -130,7 +130,12 @@ type AgentCardBody =
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
     the same card: who asks, with the subagent and the MCP server as chips,
-    then the question. Every ACP agent's question arrives here: an
+    then the question. An agent's card wears its own color, from
+    `shared/providerColors.ts` (`agentCardColors`; iPhone
+    `WorkAgentCardColor`): the sky, the picks and the main button. A scout's
+    keeps DAEX's. Several questions are named tabs with **Back** and **Next**;
+    Next never needs an answer, and the last page asks for the skipped ones.
+    A headline that only says who asks is not shown. Every ACP agent's question arrives here: an
     `elicitation/create` form (Devin, Antigravity), or Grok's own
     `_x.ai/ask_user_question`, which the host turns into the same form
     (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves

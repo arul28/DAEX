@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CaretDown, CaretRight, CaretUp, Check, Paperclip } from "@phosphor-icons/react";
-import type { PendingInputQuestion, PendingInputRequest } from "../../../shared/types";
+import { CaretDown, CaretLeft, CaretRight, CaretUp, Check, Paperclip } from "@phosphor-icons/react";
+import { waitingOnYouDescription, type PendingInputQuestion, type PendingInputRequest } from "../../../shared/types";
 import {
   answerState,
   answeredQuestionCount,
@@ -26,8 +26,8 @@ import {
   type PendingInputSubmittedDraft,
 } from "./closingPendingInputs";
 import { QuestionOptionPreview } from "./questionOptionPreview";
-import { PromptCard, PromptCardChip, PromptCardFact, usePromptCardAsker } from "./PromptCard";
-import { FaceArt } from "./promptCardArt";
+import { agentCardColors, PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
+import { AgentArt, FaceArt } from "./promptCardArt";
 import "./askQuestionCard.css";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
 import { navigateToAppTarget } from "../../lib/openExternal";
@@ -78,6 +78,12 @@ import { isImeComposing } from "../../lib/imeComposition";
 const OPTIONS_HEIGHT_FRACTION = 0.55;
 const OPTIONS_MIN_HEIGHT = 260;
 const OPTIONS_MAX_HEIGHT = 520;
+
+/** "Questions from Claude", "Claude needs your input", "Waiting on your answers.": the card already says it. */
+function saysOnlyThatItAsks(text: string): boolean {
+  const said = text.trim();
+  return /^(questions? from \S+( \S+)?|\S+( \S+)? needs your input)$/i.test(said) || said === waitingOnYouDescription() || said === waitingOnYouDescription(2);
+}
 
 /**
  * Measure the chat surface — the flex column that holds the transcript and the
@@ -142,54 +148,58 @@ function OptionRow({
   onTogglePreview: () => void;
 }) {
   return (
-    <div data-ask-question-option-row="" className="ade-pq-option" data-checked={checked || undefined}>
-      <button
-        type="button"
-        role={multi ? "checkbox" : "radio"}
-        aria-checked={checked}
-        disabled={disabled}
-        data-testid={`ask-question-option-${questionId}-${option.value}`}
-        onClick={onToggle}
-        className="ade-pq-option-main"
-      >
-        <span className="ade-pq-key" aria-hidden>{checked ? <Check size={11} weight="bold" /> : index + 1}</span>
-        <span className="ade-pq-words">
-          <b>{option.label}</b>
-          {option.description ? <span>{option.description}</span> : null}
-        </span>
-        {option.recommended ? <PromptCardChip>Recommended</PromptCardChip> : null}
-      </button>
-      {option.preview ? (
+    <>
+      <div data-ask-question-option-row="" className="ade-pq-option" data-checked={checked || undefined}>
         <button
           type="button"
-          aria-expanded={expanded}
+          role={multi ? "checkbox" : "radio"}
+          aria-checked={checked}
           disabled={disabled}
-          data-testid={`ask-question-preview-toggle-${questionId}-${option.value}`}
-          /* Neither selects nor advances. Preview visibility is a deliberate
-             click on its own control, never a hover side-effect — that is
-             half the fix for the row running away from the cursor. */
-          onClick={(event) => {
-            event.stopPropagation();
-            onTogglePreview();
-          }}
-          className="ade-pq-preview-toggle"
+          data-testid={`ask-question-option-${questionId}-${option.value}`}
+          onClick={onToggle}
+          className="ade-pq-option-main"
         >
-          <CaretRight size={10} weight="bold" aria-hidden />
-          {expanded ? "Hide preview" : "Preview"}
+          <span className="ade-pq-key" aria-hidden>{checked ? <Check size={12} weight="bold" /> : index + 1}</span>
+          <span className="ade-pq-words">
+            <span className="ade-pq-label">
+              <b>{option.label}</b>
+              {option.recommended ? <span className="ade-pq-best">Recommended</span> : null}
+            </span>
+            {option.description ? <span className="ade-pq-about">{option.description}</span> : null}
+          </span>
         </button>
-      ) : null}
+        {option.preview ? (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            disabled={disabled}
+            data-testid={`ask-question-preview-toggle-${questionId}-${option.value}`}
+            /* Neither selects nor advances. Preview visibility is a deliberate
+               click on its own control, never a hover side-effect: that is
+               half the fix for the row running away from the cursor. */
+            onClick={(event) => {
+              event.stopPropagation();
+              onTogglePreview();
+            }}
+            className="ade-pq-preview-toggle"
+          >
+            <CaretRight size={10} weight="bold" aria-hidden />
+            {expanded ? "Hide preview" : "Preview"}
+          </button>
+        ) : null}
+      </div>
       {expanded && option.preview ? (
         <div
           data-testid={`ask-question-preview-${questionId}-${option.value}`}
-          /* Explicit disclosure may grow the option region up to its cap.
-             Hover and focus never open this panel, so that deliberate growth
-             cannot recreate the old runaway-row interaction. */
+          /* The full width under its row of choices. Explicit disclosure may
+             grow the option region up to its cap; hover and focus never open
+             this panel, so that growth cannot move a row under the cursor. */
           className="ade-pq-preview"
         >
           <QuestionOptionPreview preview={option.preview} previewFormat={option.previewFormat} />
         </div>
       ) : null}
-    </div>
+    </>
   );
 }
 
@@ -353,8 +363,8 @@ export function AskQuestionComposer({
     : null;
 
   const answered = answeredQuestionCount(questions, picksById, effectiveNotes);
-  const canProceed = answerState(picks, note) !== "EMPTY";
-  const canSend = questions.length > 1 ? answered === questions.length : canProceed;
+  const hasAnswer = answerState(picks, note) !== "EMPTY";
+  const canSend = questions.length > 1 ? answered === questions.length : hasAnswer;
   const loneTypedReply = isLoneTypedReply({ picks, note, totalAnswered: answered, totalQuestions: questions.length });
 
   /* Select MARKS. It never advances — the note field is right below it, and
@@ -414,13 +424,20 @@ export function AskQuestionComposer({
     setPage(target);
   }, [answerValue, isRichQuestion, notesById, onAnswerValueChange, question, questions, richAnswerActive, safePage]);
 
+  /* Moving on needs no answer: every question can be come back to. Sending does. */
+  const skippedPage = isLast && !canSend
+    ? questions.findIndex((entry, index) => index !== safePage && !isQuestionAnswered(
+      ownQuestionValue(picksById, entry.id) ?? [],
+      ownQuestionValue(effectiveNotes, entry.id) ?? "",
+    ))
+    : -1;
+  const canAdvance = !isLast || canSend || skippedPage >= 0;
   const advance = useCallback(() => {
-    if (!isLast) {
-      goToPage(safePage + 1);
-      return;
-    }
-    if (canSend) submit();
-  }, [canSend, goToPage, isLast, safePage, submit]);
+    if (!isLast) goToPage(safePage + 1);
+    else if (canSend) submit();
+    // At the end with a question skipped: back to it, instead of a dead button.
+    else if (skippedPage >= 0) goToPage(skippedPage);
+  }, [canSend, goToPage, isLast, safePage, skippedPage, submit]);
 
   /* Whether the list has more below the fold, and how many rows fall fully
      under it. Measured, not guessed, so a short list gets no false affordance —
@@ -510,7 +527,7 @@ export function AskQuestionComposer({
     // with "That request is no longer active"; OpenCode throws).
     if (event.key === "Enter" && !event.shiftKey && !inField) {
       event.preventDefault();
-      if (isLast ? canSend : canProceed) advance();
+      if (canAdvance) advance();
     }
   };
 
@@ -534,7 +551,14 @@ export function AskQuestionComposer({
     ? `${scoutName} ${verb}`
     : answerCard?.headline ?? pendingInputHeaderLabel(askerFamily, request.kind, { blocking: request.blocking });
   // The card's own headline ("Linear needs some details"), when it says more than who asks.
-  const headline = !scoutName && answerCard?.headline && answerCard.headline !== question.question ? answerCard.headline : null;
+  const headline = !scoutName && answerCard?.headline && answerCard.headline !== question.question && !saysOnlyThatItAsks(answerCard.headline)
+    ? answerCard.headline
+    : null;
+  // The request's own words, when they add something the questions do not already say.
+  const description = request.description?.trim();
+  const about = description && !saysOnlyThatItAsks(description) && !questions.some((entry) => entry.question.trim() === description)
+    ? description
+    : null;
   const cloudLimits = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
     <button
       type="button"
@@ -547,19 +571,23 @@ export function AskQuestionComposer({
     </button>
   ) : null;
 
+  // An agent's card wears its color and its own sky; a scout's keeps DAEX's.
+  const agentColors = scoutName || !askerFamily ? undefined : agentCardColors(askerFamily);
+
   /* FOLDED. The gate is still open and still blocking — it has just collapsed
      to one line so the transcript gets the screen back. Deliberately NOT a
      dismiss: `×` declines, this only hides. */
   if (folded) {
     const { label, text } = foldedSummary(question, safePage);
     return (
-      <div className="ade-pc" data-testid="ask-question-composer-folded">
+      <div className="ade-pc ade-pq-fold" data-agent={agentColors ? "" : undefined} style={agentColors} data-testid="ask-question-composer-folded">
         <button type="button" onClick={() => setFolded(false)} className="ade-pq-folded">
           <span className="ade-pc-face" aria-hidden>{asker.face}</span>
           <span className="ade-pq-folded-text"><b>{label}</b> {text}</span>
           <PromptCardChip>{questions.length > 1 ? `${answered} of ${questions.length}` : "Answer"}</PromptCardChip>
           <CaretUp size={12} weight="bold" aria-hidden />
         </button>
+        <PromptCardStop />
       </div>
     );
   }
@@ -573,8 +601,12 @@ export function AskQuestionComposer({
       asker={asker}
       verb={verb}
       question={question.question}
-      art={scoutName ? <FaceArt><CtoAvatar look={scoutLook} state="idle" size={104} /></FaceArt> : undefined}
-      sky="64% 44%"
+      className="ade-pq"
+      rootProps={agentColors ? { "data-agent": "", style: agentColors } : undefined}
+      art={scoutName
+        ? <FaceArt><CtoAvatar look={scoutLook} state={hasAnswer ? "happy" : "idle"} size={104} /></FaceArt>
+        : agentColors ? <AgentArt family={askerFamily} answered={hasAnswer} /> : undefined}
+      sky="64% 96%"
       rootRef={setRootNode}
       onKeyDown={onKeyDown}
       /* The number keys only reach this card while focus is inside it: unless
@@ -589,42 +621,48 @@ export function AskQuestionComposer({
         if (target.closest("button, a, input, textarea, select, [contenteditable='true']")) return;
         event.currentTarget.focus({ preventScroll: true });
       }}
-      chips={
+      lead={
         <>
           {via.map(({ role, name }) => <PromptCardChip key={role} title={name}>{name}</PromptCardChip>)}
-          {question.header && !(answerButtons && scoutName) ? <PromptCardChip title={question.header}>{question.header}</PromptCardChip> : null}
           {questions.length > 1 ? (
-            <span role="tablist" aria-label="Questions" className="ade-pq-dots">
-              {questions.map((entry, index) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={index === safePage}
-                  aria-label={`Question ${index + 1}: ${entry.header ?? entry.question}`}
-                  title={entry.header ?? entry.question}
-                  data-testid={`ask-question-dot-${entry.id}`}
-                  data-answered={isQuestionAnswered(
-                    ownQuestionValue(picksById, entry.id) ?? [],
-                    ownQuestionValue(effectiveNotes, entry.id) ?? "",
-                  ) || undefined}
-                  onClick={() => goToPage(index)}
-                />
-              ))}
-              <span>{safePage + 1} of {questions.length}</span>
+            <span role="tablist" aria-label="Questions" className="ade-pq-tabs">
+              {questions.map((entry, index) => {
+                const done = isQuestionAnswered(
+                  ownQuestionValue(picksById, entry.id) ?? [],
+                  ownQuestionValue(effectiveNotes, entry.id) ?? "",
+                );
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={index === safePage}
+                    aria-label={`Question ${index + 1} of ${questions.length}: ${entry.header ?? entry.question}${done ? ", answered" : ""}`}
+                    title={entry.header ?? entry.question}
+                    data-testid={`ask-question-dot-${entry.id}`}
+                    data-answered={done || undefined}
+                    onClick={() => goToPage(index)}
+                  >
+                    {done ? <Check size={11} weight="bold" aria-hidden /> : <span className="ade-pq-tab-number">{index + 1}</span>}
+                    <span className="ade-pq-tab-name">{entry.header?.trim() || `Question ${index + 1}`}</span>
+                  </button>
+                );
+              })}
             </span>
-          ) : null}
-          <button
-            type="button"
-            title="Minimize. The question stays open while you scroll the chat."
-            aria-label="Minimize question"
-            data-testid="ask-question-minimize"
-            onClick={() => setFolded(true)}
-            className="ade-pc-icon"
-          >
-            <CaretDown size={14} weight="bold" aria-hidden />
-          </button>
+          ) : question.header && !(answerButtons && scoutName) ? <PromptCardChip title={question.header}>{question.header}</PromptCardChip> : null}
         </>
+      }
+      buttons={
+        <button
+          type="button"
+          title="Minimize. The question stays open while you scroll the chat."
+          aria-label="Minimize question"
+          data-testid="ask-question-minimize"
+          onClick={() => setFolded(true)}
+          className="ade-pc-icon"
+        >
+          <CaretDown size={14} weight="bold" aria-hidden />
+        </button>
       }
       onClose={onDismiss ?? onDecline}
       closeLabel={onDismiss ? "Dismiss without answering" : `${AGENT_CARD_LABELS.notNow} (Esc)`}
@@ -632,11 +670,7 @@ export function AskQuestionComposer({
       closeTestId={onDismiss ? "ask-question-dismiss-x" : "ask-question-decline-x"}
     >
       {headline ? <PromptCardFact>{headline}</PromptCardFact> : null}
-      {/* The request-level description renders only when it adds something the
-          question text does not already say. */}
-      {request.description && !questions.some((entry) => entry.question.trim() === request.description?.trim()) ? (
-        <PromptCardFact>{request.description}</PromptCardFact>
-      ) : null}
+      {about ? <PromptCardFact>{about}</PromptCardFact> : null}
       {/* Pre-line: an impact may list its items one per line (the lanes whose work isn't on GitHub). */}
       {question.impact ? <div className="ade-pq-impact"><PromptCardFact testId="ask-question-impact">{question.impact}</PromptCardFact></div> : null}
       {question.defaultAssumption ? (
@@ -704,6 +738,7 @@ export function AskQuestionComposer({
                 role={question.multiSelect ? "group" : "radiogroup"}
                 aria-label={question.question}
                 data-testid={`ask-question-options-${question.id}`}
+                data-count={options.length > 6 ? "many" : options.length}
                 className="ade-pq-options"
               >
                 {options.map((option, index) => (
@@ -748,96 +783,6 @@ export function AskQuestionComposer({
             </div>
           ) : null}
 
-          {question.allowsFreeform !== false ? (
-            <div className="ade-pq-field">
-              {richAnswerActive ? (
-                /* The composer's editor, not a copy of it. Everything the main
-                   prompt box can do — @-mentions, PR chips, smart links, pasted
-                   images, dropped files — works here because it is literally the
-                   same editor, re-homed for as long as the question blocks. */
-                <div data-testid={`ask-question-rich-answer-${question.id}`} className="ade-pq-editor">
-                  {renderAnswerEditor!({
-                    placeholder,
-                    onSubmitAnswer: () => {
-                      if (responding) return;
-                      if (isLast ? canSend : canProceed) advance();
-                    },
-                  })}
-                </div>
-              ) : question.isSecret ? (
-                <input
-                  type="password"
-                  value={note}
-                  disabled={responding}
-                  data-testid={`ask-question-note-${question.id}`}
-                  /* The field has two jobs and the placeholder says which one is
-                     live: an ANSWER when nothing is picked, a QUALIFIER once
-                     something is. No disabled state, no mode switch. */
-                  placeholder={placeholder}
-                  onChange={(event) => setNotes((prev) => ({ ...prev, [question.id]: event.target.value }))}
-                  onKeyDown={(event) => {
-                    if (isImeComposing(event)) return;
-                    if (event.key !== "Enter") return;
-                    event.preventDefault();
-                    if (isLast ? canSend : canProceed) advance();
-                  }}
-                />
-              ) : (
-                /* A textarea, not an input: an answer is regularly a paragraph, a
-                   pasted stack trace, or a short list, and a single-line field
-                   silently swallowed every newline. Enter still sends, so the
-                   common one-line answer is unchanged; Shift+Enter adds a line. */
-                <textarea
-                  // Keyed per question: without it the inline height set while
-                  // answering question N carries into question N+1, and a note
-                  // restored by navigating back renders at one row until edited.
-                  key={`note-${question.id}`}
-                  ref={(node) => {
-                    if (!node) return;
-                    node.style.height = "auto";
-                    node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
-                  }}
-                  rows={1}
-                  value={note}
-                  disabled={responding}
-                  data-testid={`ask-question-note-${question.id}`}
-                  placeholder={placeholder}
-                  onChange={(event) => {
-                    setNotes((prev) => ({ ...prev, [question.id]: event.target.value }));
-                    const node = event.currentTarget;
-                    node.style.height = "auto";
-                    node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
-                  }}
-                  onKeyDown={(event) => {
-                    if (isImeComposing(event)) return;
-                    if (event.key !== "Enter" || event.shiftKey) return;
-                    event.preventDefault();
-                    if (isLast ? canSend : canProceed) advance();
-                  }}
-                />
-              )}
-              {/* A pending question locks TEXT, not files. Attaching while you
-                  answer is the one moment you most want it — the agent just
-                  asked which of two screenshots to use — and the files ride the
-                  next turn, because no provider adapter carries one inside an
-                  answer. The secret field keeps its own bare row: a password
-                  prompt has nothing to attach. */}
-              {onAttachFiles && !question.isSecret ? (
-                <button
-                  type="button"
-                  data-testid="ask-question-attach"
-                  disabled={responding || attachDisabled}
-                  title={attachBlockedReason ?? "Attach a file. It goes with your next message."}
-                  aria-label="Attach a file"
-                  onClick={onAttachFiles}
-                  className="ade-pc-icon"
-                >
-                  <Paperclip size={14} weight="bold" aria-hidden />
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-
           {error ? (
             <div data-testid="ask-question-error">
               <Banner
@@ -857,55 +802,151 @@ export function AskQuestionComposer({
             </div>
           ) : null}
 
-          <div className="ade-pc-actions">
-            <button
-              type="button"
-              disabled={responding || (isLast ? !canSend : !canProceed)}
-              data-testid="ask-question-send"
-              onClick={advance}
-              className="ade-pc-btn"
-              data-kind="primary"
-            >
-              {responding ? AGENT_CARD_LABELS.sending : sendLabel({
-                picks,
-                note,
-                isLast,
-                totalAnswered: answered,
-                totalQuestions: questions.length,
-              })}
-            </button>
-            {loneTypedReply ? (
+          <div className="ade-pq-foot">
+            {question.allowsFreeform !== false ? (
+              <div className="ade-pq-field">
+                {richAnswerActive ? (
+                  /* The composer's editor, not a copy of it. Everything the main
+                     prompt box can do — @-mentions, PR chips, smart links, pasted
+                     images, dropped files — works here because it is literally the
+                     same editor, re-homed for as long as the question blocks. */
+                  <div data-testid={`ask-question-rich-answer-${question.id}`} className="ade-pq-editor">
+                    {renderAnswerEditor!({
+                      placeholder,
+                      onSubmitAnswer: () => {
+                        if (responding) return;
+                        if (canAdvance) advance();
+                      },
+                    })}
+                  </div>
+                ) : question.isSecret ? (
+                  <input
+                    type="password"
+                    value={note}
+                    disabled={responding}
+                    data-testid={`ask-question-note-${question.id}`}
+                    /* The field has two jobs and the placeholder says which one is
+                       live: an ANSWER when nothing is picked, a QUALIFIER once
+                       something is. No disabled state, no mode switch. */
+                    placeholder={placeholder}
+                    onChange={(event) => setNotes((prev) => ({ ...prev, [question.id]: event.target.value }))}
+                    onKeyDown={(event) => {
+                      if (isImeComposing(event)) return;
+                      if (event.key !== "Enter") return;
+                      event.preventDefault();
+                      if (canAdvance) advance();
+                    }}
+                  />
+                ) : (
+                  /* A textarea, not an input: an answer is regularly a paragraph, a
+                     pasted stack trace, or a short list, and a single-line field
+                     silently swallowed every newline. Enter still sends, so the
+                     common one-line answer is unchanged; Shift+Enter adds a line. */
+                  <textarea
+                    // Keyed per question: without it the inline height set while
+                    // answering question N carries into question N+1, and a note
+                    // restored by navigating back renders at one row until edited.
+                    key={`note-${question.id}`}
+                    ref={(node) => {
+                      if (!node) return;
+                      node.style.height = "auto";
+                      node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
+                    }}
+                    rows={1}
+                    value={note}
+                    disabled={responding}
+                    data-testid={`ask-question-note-${question.id}`}
+                    placeholder={placeholder}
+                    onChange={(event) => {
+                      setNotes((prev) => ({ ...prev, [question.id]: event.target.value }));
+                      const node = event.currentTarget;
+                      node.style.height = "auto";
+                      node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
+                    }}
+                    onKeyDown={(event) => {
+                      if (isImeComposing(event)) return;
+                      if (event.key !== "Enter" || event.shiftKey) return;
+                      event.preventDefault();
+                      if (canAdvance) advance();
+                    }}
+                  />
+                )}
+                {/* A pending question locks TEXT, not files. Attaching while you
+                    answer is the one moment you most want it — the agent just
+                    asked which of two screenshots to use — and the files ride the
+                    next turn, because no provider adapter carries one inside an
+                    answer. The secret field keeps its own bare row: a password
+                    prompt has nothing to attach. */}
+                {onAttachFiles && !question.isSecret ? (
+                  <button
+                    type="button"
+                    data-testid="ask-question-attach"
+                    disabled={responding || attachDisabled}
+                    title={attachBlockedReason ?? "Attach a file. It goes with your next message."}
+                    aria-label="Attach a file"
+                    onClick={onAttachFiles}
+                    className="ade-pc-icon"
+                  >
+                    <Paperclip size={14} weight="bold" aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="ade-pq-buttons">
+              {canCompare ? (
+                <button
+                  type="button"
+                  disabled={responding}
+                  aria-pressed={comparing}
+                  data-testid="ask-question-compare-toggle"
+                  onClick={() => setComparing((prev) => !prev)}
+                  className="ade-pc-btn"
+                  data-kind="quiet"
+                >
+                  {comparing ? "Stop comparing" : "Compare"}
+                </button>
+              ) : null}
+              {cloudLimits}
+              <button type="button" disabled={responding} data-testid="ask-question-decline" onClick={onDecline} className="ade-pc-btn" data-kind="quiet">
+                {AGENT_CARD_LABELS.notNow}
+                <kbd aria-hidden>esc</kbd>
+              </button>
+              {questions.length > 1 ? (
+                <button type="button" disabled={responding || safePage === 0} data-testid="ask-question-back" onClick={() => goToPage(safePage - 1)} className="ade-pc-btn">
+                  <CaretLeft size={13} weight="bold" aria-hidden />
+                  Back
+                </button>
+              ) : null}
+              {loneTypedReply ? (
+                <button
+                  type="button"
+                  disabled={responding}
+                  data-testid="ask-question-send-reply"
+                  title="Send just this reply; the other questions stay unanswered"
+                  onClick={submitLoneReply}
+                  className="ade-pc-btn"
+                >
+                  Send note
+                </button>
+              ) : null}
               <button
                 type="button"
-                disabled={responding}
-                data-testid="ask-question-send-reply"
-                title="Send just this reply; the other questions stay unanswered"
-                onClick={submitLoneReply}
+                disabled={responding || !canAdvance}
+                data-testid="ask-question-send"
+                onClick={advance}
                 className="ade-pc-btn"
+                data-kind="primary"
               >
-                Send note
+                {responding ? AGENT_CARD_LABELS.sending : skippedPage >= 0 ? `${questions.length - answered} left to answer` : sendLabel({
+                  picks,
+                  note,
+                  isLast,
+                  totalAnswered: answered,
+                  totalQuestions: questions.length,
+                })}
+                {isLast && skippedPage < 0 ? <kbd aria-hidden>↵</kbd> : <CaretRight size={13} weight="bold" aria-hidden />}
               </button>
-            ) : null}
-            <button type="button" disabled={responding} data-testid="ask-question-decline" onClick={onDecline} className="ade-pc-btn">
-              {AGENT_CARD_LABELS.notNow}
-            </button>
-            {canCompare ? (
-              <button
-                type="button"
-                disabled={responding}
-                aria-pressed={comparing}
-                data-testid="ask-question-compare-toggle"
-                onClick={() => setComparing((prev) => !prev)}
-                className="ade-pc-btn"
-                data-kind="quiet"
-              >
-                {comparing ? "Stop comparing" : "Compare"}
-              </button>
-            ) : null}
-            <span className="ade-pq-keys ade-pc-push" aria-hidden>
-              {options.length > 0 ? <><kbd>1-9</kbd> pick, </> : null}<kbd>↵</kbd> {isLast ? "send" : "next"}, <kbd>esc</kbd> not now
-            </span>
-            {cloudLimits}
+            </div>
           </div>
         </>
       )}

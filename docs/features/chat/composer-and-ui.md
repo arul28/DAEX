@@ -1033,7 +1033,7 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
 `shared/pendingInputAnswers.ts` (iOS mirrors):
 
 1. Selection and note both travel; typing never deselects.
-2. The Send label is the payload receipt (`Send 1`, `Send 1 + note`, …).
+2. The Send label is the payload receipt (`Send`, `Send with note`, `Send 3 picks`, …).
 3. Multi-question Send needs every answer, except a lone typed reply
    (`isLoneTypedReply`), which marks the rest
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.

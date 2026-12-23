@@ -12,19 +12,67 @@ enum WorkPromptCard {
   static let cornerRadius: CGFloat = 22
   static let padding: CGFloat = 14
   static let sceneHeight: CGFloat = 92
-  /// A row to pick or type in: dark in dark, barely tinted in light, where a
-  /// grey fill reads as switched off.
+  /// A row to type in: a small step up from the card. Darker than the card, it
+  /// was a black hole; in light a grey fill reads as switched off.
   static let field = Color(uiColor: UIColor { traits in
-    traits.userInterfaceStyle == .dark
-      ? UIColor(ADEColor.recessedBackground).resolvedColor(with: traits)
-      : UIColor.black.withAlphaComponent(0.03)
+    traits.userInterfaceStyle == .dark ? UIColor.white.withAlphaComponent(0.045) : UIColor.black.withAlphaComponent(0.03)
+  })
+
+  /// A choice to tap: one step further.
+  static let choice = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark ? UIColor.white.withAlphaComponent(0.075) : UIColor.black.withAlphaComponent(0.03)
   })
 
   /// The card's main button: white on the light theme's green, dark ink on the
-  /// dark theme's pale violet, as on desktop.
-  static func mainInk(_ scheme: ColorScheme) -> (fill: Color, label: Color) {
-    (ADEColor.accent, scheme == .dark ? settingsProviderHexColor(0x17122A) : .white)
+  /// dark theme's pale violet, as on desktop; an agent's card, its own color.
+  static func mainInk(_ scheme: ColorScheme, agent: WorkAgentCardColor? = nil) -> (fill: Color, label: Color) {
+    if let agent { return (agent.fill(scheme), agent.ink(scheme)) }
+    return (ADEColor.accent, scheme == .dark ? settingsProviderHexColor(0x17122A) : .white)
   }
+}
+
+/// The asking agent's own color, on its card's buttons, picks and sky (desktop
+/// `agentCardColors`, from `shared/providerColors.ts`).
+struct WorkAgentCardColor: Equatable {
+  let light: UInt32
+  let dark: UInt32
+
+  static func of(_ provider: String?) -> WorkAgentCardColor {
+    switch ADESharedTheme.providerFamilyKey(for: provider ?? "") {
+    case "claude", "anthropic": return .init(light: 0xC15F3C, dark: 0xD97757)
+    case "codex", "openai": return .init(light: 0x0F9E8E, dark: 0x2DD4BF)
+    case "copilot": return .init(light: 0x2DA44E, dark: 0x3FB950)
+    case "gemini", "google": return .init(light: 0x2C6FE0, dark: 0x5B93F5)
+    case "droid": return .init(light: 0xB45309, dark: 0xE0A82E)
+    case "opencode": return .init(light: 0x7C5CE0, dark: 0xA78BFA)
+    case "grok", "xai": return .init(light: 0x3F3F46, dark: 0xB4B4BD)
+    case "devin": return .init(light: 0x1F1F1F, dark: 0xA1A1AA)
+    case "muse": return .init(light: 0x0866FF, dark: 0x4A9BFF)
+    case "antigravity": return .init(light: 0x2563EB, dark: 0x4F8EF7)
+    case "pi": return .init(light: 0xC2570C, dark: 0xF97316)
+    case "qwen": return .init(light: 0x5B3DE0, dark: 0x8B74FF)
+    case "kimi": return .init(light: 0x1D4F94, dark: 0x6FA0E8)
+    default: return .init(light: 0x52627A, dark: 0x93A6C4)
+    }
+  }
+
+  func fill(_ scheme: ColorScheme) -> Color { settingsProviderHexColor(scheme == .dark ? dark : light) }
+
+  /// White or near-black words, whichever reads better on it.
+  func ink(_ scheme: ColorScheme) -> Color {
+    let hex = scheme == .dark ? dark : light
+    let parts = [16, 8, 0].map { shift -> Double in
+      let part = Double((hex >> UInt32(shift)) & 0xFF) / 255
+      return part <= 0.03928 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
+    }
+    let light = 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+    return 1.05 / (light + 0.05) >= 4 ? .white : settingsProviderHexColor(0x1B1512)
+  }
+}
+
+extension EnvironmentValues {
+  /// Set by an agent's own card; a scout's card and DAEX's own keep DAEX's color.
+  @Entry var workAgentCardColor: WorkAgentCardColor?
 }
 
 extension View {
@@ -89,9 +137,10 @@ struct WorkPromptScene<Art: View>: View {
   var busy = false
   var onClose: (() -> Void)?
   @ViewBuilder let art: Art
+  @Environment(\.workAgentCardColor) private var agentColor
 
   var body: some View {
-    TextingSky()
+    TextingSky(tint: agentColor.map { settingsProviderHexColor($0.dark) })
       .frame(height: WorkPromptCard.sceneHeight)
       .overlay(alignment: .trailing) {
         art
@@ -127,9 +176,10 @@ struct WorkPromptButtonStyle: ButtonStyle {
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.workAgentCardColor) private var agentColor
 
   func makeBody(configuration: Configuration) -> some View {
-    let main = WorkPromptCard.mainInk(colorScheme)
+    let main = WorkPromptCard.mainInk(colorScheme, agent: agentColor)
     let ink = kind == .primary ? main.label : kind == .danger ? ADEColor.danger : ADEColor.textPrimary
     return configuration.label
       .font(.subheadline.weight(.semibold))
@@ -140,7 +190,7 @@ struct WorkPromptButtonStyle: ButtonStyle {
       .padding(.horizontal, 17)
       .padding(.vertical, 6)
       .frame(minHeight: 44)
-      .background(kind != .primary ? .clear : isEnabled ? main.fill : WorkApplePlanInk.offFill, in: Capsule())
+      .background(kind != .primary ? .clear : main.fill.opacity(isEnabled ? 1 : 0.28), in: Capsule())
       .overlay { if kind != .primary { Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1) } }
       .contentShape(Capsule())
       .opacity(configuration.isPressed ? 0.7 : 1)
@@ -331,27 +381,38 @@ struct WorkCloudComputerArt: View {
 /// as an app icon.
 struct WorkAskerArt: View {
   let provider: String?
+  /// The question on screen has its answer.
+  var answered = false
   @Environment(\.ctoBotAvatar) private var scoutAvatar
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     if let scoutAvatar {
-      BotAvatarView(look: scoutAvatar.look, size: 104, state: .idle, offline: scoutAvatar.homeOffline)
+      BotAvatarView(look: scoutAvatar.look, size: 104, state: answered ? .done : .idle, offline: scoutAvatar.homeOffline)
         .offset(y: 14)
     } else {
-      RoundedRectangle(cornerRadius: 15, style: .continuous)
-        .fill(.white)
-        .overlay {
-          WorkProviderBareLogo(
-            provider: provider,
-            fallbackSymbol: providerIcon(provider ?? ""),
-            tint: ADEColor.providerChatAccent(for: provider),
-            size: 36
-          )
-          .environment(\.colorScheme, .light)
-        }
-        .frame(width: 60, height: 60)
+      ADEBrandTile(brand: .provider(provider ?? ""), size: 60)
+        .rotationEffect(.degrees(-4))
         .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
+        .overlay(alignment: .topTrailing) { says.offset(x: 19, y: -15) }
+        .offset(x: -6, y: 6)
     }
+  }
+
+  /// What it says: a question, then a check once it has its answer.
+  private var says: some View {
+    UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 5, bottomTrailingRadius: 16, topTrailingRadius: 16, style: .continuous)
+      .fill(answered ? ink(0x2FB768) : .white)
+      .frame(width: 32, height: 32)
+      .overlay {
+        Group {
+          if answered { Image(systemName: "checkmark") } else { Text(verbatim: "?") }
+        }
+        .font(.system(size: answered ? 14 : 18, weight: .bold))
+        .foregroundStyle(answered ? .white : ink(0x1B1512))
+      }
+      .shadow(color: ink(0x0C0832).opacity(0.4), radius: 4, y: 3)
+      .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.35), value: answered)
   }
 }
 
@@ -520,7 +581,7 @@ private struct WorkPointerShape: Shape {
 
 #if DEBUG
 /// `-adePreviewScreen duo-cloud-cards-<cloud|ask|multi|agent>`: the cards on
-/// one page, in a scout's chat (`agent`: another agent's). `cloud-short` and
+/// one page, in a scout's chat (`agent`, `agent-multi`: another agent's). `cloud-short` and
 /// `cloud-tiny`: with a keyboard up, and on a phone on its side. Names are made up.
 struct WorkPromptCardsFixture: View {
   let set: String
@@ -562,6 +623,16 @@ struct WorkPromptCardsFixture: View {
           option("Deny", value: "deny", recommended: true),
         ], allowsFreeform: false, impact: "Account: sam@acme.com"),
       ], source: "claude")]
+    case "agent-multi":
+      return ["claude", "codex"].map { (source: String) in
+        WorkPendingQuestionModel(id: "fixture-agent-multi-\(source)", questions: [
+          WorkPendingQuestion(questionId: "a", question: "Which one should ship first on Friday?", options: [
+            option("New checkout", "Ready now, and every test passes.", recommended: true), option("Dark mode", "One bug left on the settings page."),
+          ], allowsFreeform: true, header: "Release order"),
+          WorkPendingQuestion(questionId: "b", question: "Which fixes should go in with it?", options: [option("Sign-in"), option("Search")], allowsFreeform: true, header: "Code fixes", multiSelect: true),
+          WorkPendingQuestion(questionId: "c", question: "Anything you want in the release notes?", options: [], allowsFreeform: true, header: "Release notes"),
+        ], cardHeadline: "Questions from Claude", source: source)
+      }
     case "multi":
       return [WorkPendingQuestionModel(id: "fixture-multi", questions: [
         WorkPendingQuestion(questionId: "a", question: "Which release goes out first?", options: [
@@ -592,7 +663,7 @@ struct WorkPromptCardsFixture: View {
           WorkStructuredQuestionCard(
             question: card, busy: false,
             onSelectOption: { _, _ in true }, onSubmitAll: { _, _ in true }, onDecline: { true },
-            fallbackProvider: set == "agent" ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
+            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
           )
         }
       }
@@ -600,7 +671,7 @@ struct WorkPromptCardsFixture: View {
       .padding(.vertical, 8)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .environment(\.ctoBotAvatar, set == "agent" ? nil : CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
+    .environment(\.ctoBotAvatar, set.hasPrefix("agent") ? nil : CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
   }
 }
 #endif
