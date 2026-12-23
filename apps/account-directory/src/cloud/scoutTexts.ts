@@ -210,9 +210,18 @@ async function noteSeats(env: CloudEnv, userId: string, now: number, waitUntil: 
   captureScoutTexts(env, waitUntil, userId, { step: "seats", reason: level }, String(seats), now);
 }
 
+/** What last went wrong, while it still says something: a used-up day ends with the day, and a setup that ran out is old news after one. */
+function problemOf(row: Row, now: number): { problem?: CloudScoutTextsProblem } {
+  if (!row.problem) return {};
+  const at = row.problem_at ?? row.updated_at;
+  if (row.problem === "limit" && Math.floor(at / DAY_MS) !== Math.floor(now / DAY_MS)) return {};
+  if (row.problem === "expired" && at < now - DAY_MS) return {};
+  return { problem: { kind: row.problem, at } };
+}
+
 async function stateOf(env: CloudEnv, userId: string, now: number, row: Row | null, waitUntil?: CloudWaitUntil): Promise<CloudScoutTexts> {
   if (!offeredTo(env, userId)) return { state: "hidden" };
-  const problem = row?.problem ? { problem: { kind: row.problem, at: row.problem_at ?? row.updated_at } } : {};
+  const problem = row ? problemOf(row, now) : {};
   if (row && row.bot_id && row.number && row.phone_last4) {
     if (row.state === "on") {
       return { state: "on", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number), lastTextAt: row.last_text_at, ...problem };
@@ -333,7 +342,8 @@ async function endOthersSetup(env: CloudEnv, userId: string, phoneHash: string, 
   if (!other) return;
   const ended = await env.DB.prepare(`
     update scout_texts set state = 'off', code = null, code_expires_at = null, setup_at = null, phone_hash = null, phone_last4 = null, assignment_id = null, number = null,
-      problem = 'expired', problem_at = ?1, updated_at = ?1 where user_id = ?2 and phone_hash = ?3 and state <> 'on'
+      problem = case state when 'pending' then 'expired' else problem end, problem_at = case state when 'pending' then ?1 else problem_at end, updated_at = ?1
+      where user_id = ?2 and phone_hash = ?3 and state <> 'on'
   `).bind(now, other.user_id, phoneHash).run();
   // Its seat is this phone's own: one Photon doesn't free now is the one it gives this setup.
   if (ended.meta?.changes && other.assignment_id) await releaseAssignment(env, other.assignment_id).catch(() => logCloud("scout_texts.seat_kept"));
