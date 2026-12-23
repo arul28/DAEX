@@ -499,9 +499,26 @@ async function handleBlockedGithub(
   return changed;
 }
 
+/** On the free plan with neither a card nor the owner's exemption: only a GitHub claim verifies it. */
+const verifiedByClaimOnly = (account: AccountRow): boolean =>
+  accountRules(account) === "free" && !cardOnFile(account) && account.free_github_exempt === 0;
+
 export async function isUnverifiedFreeAccount(env: CloudEnv, account: AccountRow): Promise<boolean> {
-  return accountRules(account) === "free" && !cardOnFile(account) && account.free_github_exempt === 0
-    && !await hasClaim(env, account.user_id);
+  return verifiedByClaimOnly(account) && !await hasClaim(env, account.user_id);
+}
+
+/**
+ * {@link isUnverifiedFreeAccount} for a job that asks it of many accounts: the claims of all of them are read
+ * once, when the first account needs one. The account row still comes with each question, as a period roll changes it.
+ */
+export function unverifiedFreeAccountCheck(env: CloudEnv, userIds: readonly string[]): (account: AccountRow) => Promise<boolean> {
+  let claims: Promise<Set<string>> | null = null;
+  const readClaims = async (): Promise<Set<string>> => {
+    const rows = await env.DB.prepare("select user_id from cloud_free_github_claims where user_id in (select value from json_each(?))")
+      .bind(JSON.stringify(userIds)).all<{ user_id: string }>();
+    return new Set((rows.results ?? []).map((row) => row.user_id));
+  };
+  return async (account) => verifiedByClaimOnly(account) && !(await (claims ??= readClaims())).has(account.user_id);
 }
 
 async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
