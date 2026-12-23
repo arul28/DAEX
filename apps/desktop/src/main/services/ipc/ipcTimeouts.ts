@@ -692,6 +692,7 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.iosSimulatorRotate:
     case IPC.iosSimulatorTypeText:
     case IPC.iosSimulatorDrag:
+    case IPC.iosSimulatorTouch:
     case IPC.iosSimulatorSwipe:
     case IPC.appControlLaunch:
     case IPC.appControlLaunchInTerminal:

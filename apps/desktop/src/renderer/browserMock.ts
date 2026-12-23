@@ -13324,6 +13324,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       longPress: resolved({ ok: true as const, action: "long-press" as const, durationMs: 1000 }),
       typeText: resolved({ ok: true as const }),
       drag: resolved({ ok: true as const }),
+      touch: resolved({ ok: true as const }),
       swipe: resolved({ ok: true as const }),
       selectPoint: resolvedArg({} as any),
       openDevice: resolvedArg({

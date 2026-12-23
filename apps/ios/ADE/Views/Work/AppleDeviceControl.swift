@@ -362,10 +362,12 @@ final class AppleLiveHingeMirror {
   private enum Rest {
     case tent(at: Double)
     case end(at: Double)
+    /// A pose that the person picked by hand.
+    case picked(at: Double)
 
     var angle: Double {
       switch self {
-      case .tent(let angle), .end(let angle): return angle
+      case .tent(let angle), .end(let angle), .picked(let angle): return angle
       }
     }
   }
@@ -405,6 +407,16 @@ final class AppleLiveHingeMirror {
     sent = nil
   }
 
+  /// The person picked a pose by hand: hold it until the hinge moves for real.
+  func keepPickedPose() {
+    guard isRunning else { return }
+    restTask?.cancel()
+    restTask = nil
+    awaitsFold = false
+    rest = .picked(at: hold.degrees)
+    sent = nil
+  }
+
   func update(_ next: ApplePhoneHold) {
     var next = next
     if let angle = next.angle {
@@ -429,8 +441,8 @@ final class AppleLiveHingeMirror {
   private func stream() {
     var next = hold
     switch rest {
-    // Any raw angle would end the tent.
-    case .tent: return
+    // Any raw angle would end the tent, or undo what the person picked.
+    case .tent, .picked: return
     case .end: next.angle = hold.end
     case nil: next.angle = hold.degrees
     }
@@ -461,6 +473,10 @@ final class AppleLiveHingeMirror {
   /// One look at the hinge: how long until the next, or nil when it rests and
   /// the simulator agrees with it.
   private func checkRest() -> TimeInterval? {
+    if case .picked = rest {
+      restTask = nil
+      return nil
+    }
     let still = ProcessInfo.processInfo.systemUptime - movedAt
     if still < Self.tentAfter { return Self.tentAfter - still }
     if rest == nil, !hold.inner, let angle = hold.angle, Self.tentRange.contains(angle) {

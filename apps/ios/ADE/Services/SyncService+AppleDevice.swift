@@ -199,32 +199,34 @@ extension SyncService {
     )
   }
 
-  /// Lets the viewer `viewerId` (from its stream ticket) drive the simulator on
-  /// its video socket, or takes that back. The host forgets it after 30 s, so
-  /// a viewer that drives asks again and again.
+  /// Lets the viewer `viewerId` (from its stream ticket) drive the lane's
+  /// simulator or emulator on its video socket, or takes that back. The host
+  /// forgets it after 30 s, so a viewer that drives asks again and again.
   ///
   /// The lease travels here, not on the video socket: this channel knows who
   /// the phone is and may refuse it. False on a host that predates it, on a
   /// refusal and on a dead link; the viewer then sends commands instead.
-  func grantAppleControl(
+  func grantDeviceControl(
+    _ platform: DevicePlatform,
     laneId: String,
     viewerId: String,
     deviceUdid: String?,
-    chatSessionId: String? = nil,
-    revoke: Bool = false
+    chatSessionId: String?,
+    revoke: Bool
   ) async -> Bool {
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard appleCommandDescriptor("apple.controlGrant", laneId: trimmed)?.policy.allowsPhone == true else { return false }
+    let action = platform == .apple ? "apple.controlGrant" : "android.controlGrant"
+    guard laneCommandDescriptor(action, laneId: trimmed)?.policy.allowsPhone == true else { return false }
     var args: [String: Any] = ["laneId": trimmed, "viewerId": viewerId, "revoke": revoke]
     if let deviceUdid, !deviceUdid.isEmpty { args["deviceUdid"] = deviceUdid }
     // The host's ownership guard reads it, as it does for `apple.input`.
     if let chatSessionId { args["chatSessionId"] = chatSessionId }
     do {
       let reply = try await sendCommand(
-        action: "apple.controlGrant",
+        action: action,
         args: args,
         disconnectOnTimeout: false,
-        timeoutNanoseconds: Self.appleGrantTimeoutNanoseconds,
+        timeoutNanoseconds: Self.deviceGrantTimeoutNanoseconds,
         attemptedLiveFailurePolicy: .preserveForManualRetry,
         queueWhenOffline: false
       )
@@ -299,7 +301,7 @@ extension SyncService {
   }
 
   /// Two tries fit in the lease's 30 s before it runs out.
-  private static let appleGrantTimeoutNanoseconds: UInt64 = 5_000_000_000
+  private static let deviceGrantTimeoutNanoseconds: UInt64 = 5_000_000_000
 
   /// A cold simulator boot on a busy Mac can take over a minute.
   private static let appleStartTimeoutNanoseconds: UInt64 = 120_000_000_000
