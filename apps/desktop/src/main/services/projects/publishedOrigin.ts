@@ -1,4 +1,5 @@
 import { daexRepoIdentityFromOrigin, githubRepoIdentityFromOrigin, type AccountProjectView } from "../../../shared/accountProject";
+import { codedError } from "../../../shared/codedError";
 import { runGit } from "../git/git";
 import { invalidateRepoTransportCache, privateSaveDestination, withRepositoryBarrier } from "../git/gitTransportAuth";
 
@@ -31,6 +32,18 @@ export async function prepareHostedOriginSwitch(cwd: string, expected: string): 
   const source = await privateSaveDestination(cwd, true);
   if (!source || daexRepoIdentityFromOrigin(source)?.cloneUrl !== expected) {
     throw new Error("DAEX origin changed. Check the project's remotes before switching.");
+  }
+  // The switch writes the repository's own config file, so an address or push
+  // address set elsewhere is refused.
+  for (const key of ["remote.origin.url", "remote.origin.pushurl"]) {
+    const [used, own] = await Promise.all([git(["config", "--get-all", key]), git(["config", "--local", "--no-includes", "--get-all", key])]);
+    if ([used, own].some((result) => result.stdoutTruncated || (result.exitCode !== 0 && result.exitCode !== 1))) {
+      throw new Error("Cannot read the project's Git remotes.");
+    }
+    if (used.stdout !== own.stdout) {
+      throw codedError(`DAEX can't switch this project to GitHub: its ${key} is not set in the repository's own .git/config. `
+        + `Run "git config --show-origin --get-all ${key}" to see which file sets it, and move it to .git/config.`, "origin_set_elsewhere");
+    }
   }
   const listed = await git(["config", "--null", "--get-regexp", "^remote\\..*\\."]);
   if (listed.stdoutTruncated || (listed.exitCode !== 0 && listed.exitCode !== 1)) throw new Error("Cannot read the project's Git remotes.");

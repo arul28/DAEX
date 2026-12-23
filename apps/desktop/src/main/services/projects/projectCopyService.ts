@@ -1,6 +1,7 @@
 import { ensureDirectory, hasCompleteCheckout } from "./projectScaffoldService";
 import { hasLocalBranch } from "../git/branchSafety";
 import { runGit } from "../git/git";
+import { GIT_ORIGIN_READ_ENV } from "../github/gitConfigOrigin";
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 import { renameRetryingOnWindowsAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
@@ -92,7 +93,10 @@ async function matches(folder: string, aliases: Set<string>) {
   const git = path.join(folder, ".git");
   if (!(await stat(git))?.isDirectory() || !(await stat(path.join(git, "config")))?.isFile()
     || !(await stat(path.join(git, "HEAD")))?.isFile()) return false;
-  const origin = parseCodeHostRemote(canonicalGitOriginUrl((await readCheckoutOrigins(folder)).simple));
+  // Only Git can answer for an origin in an included file or per-worktree config.
+  const url = (await readCheckoutOrigins(folder)).simple
+    ?? (await runGit(["remote", "get-url", "origin"], { cwd: folder, timeoutMs: 5_000, env: GIT_ORIGIN_READ_ENV })).stdout.trim();
+  const origin = parseCodeHostRemote(canonicalGitOriginUrl(url));
   if (!origin || !aliases.has(origin.repoKey)) return false;
   return await hasCompleteCheckout(folder) || await isCopyOfEmptyProject(folder);
 }
