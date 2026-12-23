@@ -12532,7 +12532,12 @@ final class SyncService: ObservableObject {
         stage: stage
       )
       guard wake else { return false }
-      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton)
+      // Only this refusal ends the try: a computer of one's own is no cloud computer, and is dialled as it is.
+      let signedOut = CloudMacWords.signedOutConnect
+      if await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton) == .failed(signedOut) {
+        stage = .failed(signedOut)
+        continue
+      }
       if await pairAccountMachineKeepingPrevious(machine, authorization: authorization) {
         pendingMachineWake = nil
         return true

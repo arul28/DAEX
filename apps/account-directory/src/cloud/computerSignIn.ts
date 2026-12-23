@@ -48,16 +48,15 @@ const APPROVAL_SILENT_MS = 12 * 60_000;
 const JUST_DONE_MS = 2 * 60_000;
 /** A computer that just signed in restarts DAEX: its first check-in and its boot report can take this long. */
 const JUST_SIGNED_IN_MS = 5 * 60_000;
-/**
- * An awake computer checks in each minute: one silent this long is asked whether it lost its sign-in (`cron.ts`).
- * An update's new image is in place by then too: an answer from before it can be the old image's (`foundSignedOut`).
- */
-export const ASK_SIGN_IN_AFTER_MS = 3 * 60_000;
+/** An awake computer checks in each minute: one silent this long is asked whether it lost its sign-in (`cron.ts`). */
+export const ASK_SIGN_IN_AFTER_MS = 2 * 60_000;
+/** An update's new image is in place by then: an answer from before it can be the old image's. */
+const NEW_IMAGE_AFTER_MS = 3 * 60_000;
 
 /** Whether the computer, on the image it runs now, was found signed out already. */
 export function foundSignedOut(computer: Pick<ComputerRow, "signed_out_at" | "update_started_at">): boolean {
   if (computer.signed_out_at == null) return false;
-  return computer.update_started_at == null || computer.signed_out_at >= computer.update_started_at + ASK_SIGN_IN_AFTER_MS;
+  return computer.update_started_at == null || computer.signed_out_at >= computer.update_started_at + NEW_IMAGE_AFTER_MS;
 }
 
 /**
@@ -97,8 +96,9 @@ async function askSignIn(provider: Partial<SignInProvider>, computer: ComputerRo
     logCloud("cloud.sign_in_check_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return "not_asked";
   }
-  if (state === "signed_out") logCloud("cloud.computer_signed_out", { instanceId: computer.instance_id });
-  return state ?? "no_answer";
+  const answer = state ?? "no_answer";
+  logCloud("cloud.sign_in_checked", { instanceId: computer.instance_id, answer });
+  return answer;
 }
 
 /**

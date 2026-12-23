@@ -211,7 +211,8 @@ func cloudLaneStatusModel(
   let shownSetup = power == .awake || power == .waking ? setup : nil
   let unavailable = instance?.unavailable
   let updating = instance?.isUpdating == true
-  let signedOut = unavailable == nil && instance?.signedOut == true
+  // A live link is the newer fact: the list can still say signed out for a moment (`cloudLaneState`).
+  let signedOut = unavailable == nil && instance?.signedOut == true && (power == .trouble || power == .waking)
   let powerWord = unavailable != nil ? CloudMacWords.unavailableLabel
     : signedOut ? (power == .waking ? "Signing in" : CloudMacWords.signedOutLabel)
     : power.text(macPhase: macPhase, updating: updating)

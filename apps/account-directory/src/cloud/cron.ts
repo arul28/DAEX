@@ -78,7 +78,7 @@ import {
 const NO_CHECK_IN_MS = 10 * 60_000;
 /**
  * A computer silent for `ASK_SIGN_IN_AFTER_MS` is asked whether it lost its sign-in, up to here: the provider
- * sleeps an idle one after 5 quiet minutes, and nobody would know. The two minutes are two ticks.
+ * sleeps an idle one after 4 to 5 quiet minutes, and nobody would know. The three minutes are three ticks.
  */
 const ASK_SIGN_IN_UNTIL_MS = 5 * 60_000;
 /** Most of them asked in one tick: when the account server itself was away, every computer looks silent. */

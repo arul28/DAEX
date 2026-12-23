@@ -2691,18 +2691,28 @@ special case it reads as "offline", and its update as one that did not start.
   --json` on the computer through the provider and reads `signedIn`
   (`computerCommands.ts`). Only a running brain answers, so no answer says
   nothing about the sign-in. The command wakes a computer at rest, so the server
-  asks an awake one only: when it has said nothing for 3 minutes, because the
-  provider puts an idle one to sleep after 5, and before its sleep for no
-  check-in (`cron.ts`); before an update is rolled back (`updates.ts`); and when
-  the person chooses "Sign in again". A `sessionState` of `unreadable` says
-  nothing: a file that can't be read for a moment reads so too, with the sign-in
-  still good. When it stays, the brain sets the file aside the next time it
-  saves any key, and then reads as signed out. A command that fails says nothing
-  about the version, so the rollback waits at most 5 more minutes.
+  first reads its live status from the provider and asks only one that runs:
+  when it has said nothing for 2 minutes, because the provider puts an idle one
+  to sleep after 4 to 5, and before its sleep for no check-in (`cron.ts`); before an
+  update is rolled back (`updates.ts`); and when the person chooses "Sign in
+  again". A `sessionState` of `unreadable` says nothing: a file that can't be
+  read for a moment reads so too, with the sign-in still good. When a store
+  stays broken, the brain sets the file aside the next time it saves any key,
+  and then reads as signed out. A damaged sign-in record in a good store stays
+  `unreadable`, so that computer reads as offline.
+- **When an answer counts.** The person sees "Signed out" at the first answer.
+  For an update, only an answer from 3 minutes or more after its start is about
+  its new image (`foundSignedOut`). A command
+  that fails says nothing about the version, so the rollback waits at most 5
+  more minutes. A sign-in that is open, or ended in the last 5 minutes, holds
+  the rollback too: its boot report is on its way. An older answer never
+  replaces a newer sign-in.
 - **What it does with the answer.** An update of a signed-out computer is put
   off (`deferred`), not rolled back: the sign-in restarts the brain, and that
   boot report settles the update or, when the database does not open, rolls it
-  back. The fact is `signed_out_at` in the side table
+  back. A rollback that is found signed out ends as it is. Both happen at once
+  when the computer already rests, and nothing starts it to finish them. The
+  fact is `signed_out_at` in the side table
   `cloud_computer_sign_ins` (migration `0146_cloud_computer_sign_ins.sql`), and
   clients read it as `signedOut` on the instance. The next accepted check-in or
   a finished "Sign in again" clears it.
@@ -2725,10 +2735,12 @@ special case it reads as "offline", and its update as one that did not start.
   (`origin: "bot"`) is refused with the same code before it is stored, because
   nobody would see it wait. What works without the sign-in still wakes it: a resize, an update, a
   command, Free computer. The apps stop a connect early with the same reason
-  (`machineConnect.ts`, `wakeCloudMachineThroughServer` on the phone).
+  (`machineConnect.ts`, `wakeCloudMachineIfNeeded` on the phone).
 - **Sign in again** is `POST /cloud/instances/:id/sign-in`. It wakes a resting
   computer first. Then it hands the computer a one-time code through the
-  provider, as a copy gets its first sign-in, and restarts its brain, which ends
+  provider, as a copy gets its first sign-in, removes a lock that a dead brain
+  left on the sign-in file (`handCopyJoinCommand`: a DAEX from before 1.2.153
+  can wait for it for ever), and restarts its brain, which ends
   the work that runs there. The brain joins with that code
   (`POST /cloud/launches/:id/join`). The answer is `waking`, `signing_in`,
   `needs_approval` (with an approval link) or `done`; a client asks again every

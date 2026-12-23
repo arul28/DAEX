@@ -6677,12 +6677,12 @@ describe("ADE Cloud without a computer", () => {
   it("a computer with no boot report yet keeps a message (not known yet) and wakes; a report without chat_queue then fails it with the update's words", async () => {
     await restingChat();
     const send = async (messageId: string) => [(await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId, text: "Fix the footer." })).status, providerCalls(harness, /POST .*\/start$/).length];
-    // Signed out of DAEX, it could not read one: kept for its sign-in, with no wake. Nor by the command of a row that still says it runs.
+    // Signed out of DAEX, it could not read one: kept for its sign-in, with no wake. Nor by the command of a row that still says it runs, nor of one on its way to sleep.
+    const goes = (status: string, live: string, claimedAt: number | null) => (harness.net.instances.get(INSTANCE)!.status = live, harness.exec("update cloud_computers set status = ?, idle_claimed_at = ? where instance_id = ?", status, claimedAt, INSTANCE));
     harness.insert("cloud_computer_sign_ins", { instance_id: INSTANCE, user_id: OWNER, signed_out_at: NOW, created_at: NOW, updated_at: NOW });
-    expect(await send("m0")).toEqual([201, 0]);
-    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", INSTANCE);
-    expect([await send("m0b"), providerCalls(harness, /exec/).length]).toEqual([[201, 0], 0]);
-    harness.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", INSTANCE), harness.exec("delete from cloud_computer_sign_ins");
+    for (const [messageId, commands, ...at] of [["m0", 0, "sleeping", "sleeping", null], ["m0b", 0, "running", "sleeping", null], ["m0c", 1, "running", "running", clock]] as const)
+      goes(...at), expect([await send(messageId), providerCalls(harness, /exec/).length]).toEqual([[201, 0], commands]);
+    goes("sleeping", "sleeping", null), harness.exec("delete from cloud_computer_sign_ins");
     expect(await send("m1")).toEqual([201, 1]);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.100" })).status).toBe(200);
     const row = harness.row("select state, error from cloud_chat_messages where message_id = 'm1'") as { state: string; error: string };

@@ -53,7 +53,6 @@ let newestRead: Promise<void> = Promise.resolve();
 let lastReadAt = 0;
 let lastCompletedAt = 0;
 let unsubscribedRefreshPromise: Promise<void> | null = null;
-let unsubscribedRefreshQueued = false;
 let settlingSince: number | null = null;
 let settlingTimer: number | null = null;
 let stopWatching: (() => void) | null = null;
@@ -134,7 +133,6 @@ onAccountScopeChange(() => {
   lastReadAt = 0;
   lastCompletedAt = 0;
   unsubscribedRefreshPromise = null;
-  unsubscribedRefreshQueued = false;
   publish({ result: null, loadError: null });
   if (listeners.size > 0) load();
 });
@@ -222,27 +220,19 @@ function readAgain(): void {
     load();
     return;
   }
-  if (unsubscribedRefreshPromise) {
-    // Preserve post-mutation refreshes that arrive while a pre-mutation read is in flight.
-    unsubscribedRefreshQueued = true;
-    return;
-  }
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines) return;
+  // One already out can predate what was just done: only this one's answer is used.
   const current = ++generation;
   const account = accountReadStamp();
   lastReadAt = Date.now();
   const run = listMachines().then(
     (result) => {
+      if (current !== generation) return;
       if (!isAccountReadCurrent(account)) {
-        if (unsubscribedRefreshPromise === run) {
-          unsubscribedRefreshPromise = null;
-          unsubscribedRefreshQueued = false;
-        }
-        if (current === generation) readAgain();
+        readAgain();
         return;
       }
-      if (current !== generation) return;
       // An unread list (the web app with no computer online) is not "no computers": keep the last index.
       if (result?.state === "ok" && !result.computersUnread) noteCloudLaneMachines(result.machines);
       noteCloudAccountRead(result);
@@ -255,12 +245,7 @@ function readAgain(): void {
   ).finally(() => {
     if (unsubscribedRefreshPromise !== run) return;
     unsubscribedRefreshPromise = null;
-    const runTrailing = unsubscribedRefreshQueued;
-    unsubscribedRefreshQueued = false;
-    if (isAccountReadCurrent(account)) {
-      lastCompletedAt = Date.now();
-    }
-    if (runTrailing) readAgain();
+    if (isAccountReadCurrent(account)) lastCompletedAt = Date.now();
   });
   unsubscribedRefreshPromise = run;
   newestRead = run;

@@ -1,4 +1,9 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { handCopyJoinCommand } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import type { CloudProvider } from "../src/cloud/provider";
 import { statusChangeStatements, withBotLinks, type CloudEnv, type ComputerRow } from "../src/cloud/store";
@@ -153,21 +158,29 @@ describe("a wake update whose computer went to rest", () => {
   });
 
   it.each([
-    ["an update is put off", { template_version: "ade@70", update_state: "deferred" }, async () => {
+    ["an update is put off", [2, 3, 4], { template_version: "ade@70", update_state: "deferred" }, async () => {
       await startCloudUpdate(env, provider, await computer(), { reason: "manual", target: "ade@70", expectsReport: true, now: NOW });
     }],
-    ["a rollback ends as it is: nothing starts it again, or puts the failed version back", { template_version: "ade@60", update_state: "failed", update_reason: "wake_rollback", update_error: null }, async () => {
+    ["a rollback ends as it is: nothing starts it again, or puts the failed version back", [2, 3, 4], { template_version: "ade@60", update_state: "failed", update_reason: "wake_rollback", update_error: null }, async () => {
       await run(`update cloud_computers set previous_template = 'ade@60', update_failed_template = 'ade@70', update_state = 'failed',
         update_reason = 'wake_rollback', update_started_at = ? where instance_id = ?`, NOW, ID);
     }],
-  ])("is asked for its sign-in before the provider's 5-minute sleep, and once it rests %s", async (_label, settled, begin) => {
+    // Two real computers on 2026-12-22: silent on both versions for days, and awake for only 4 minutes at a wake.
+    ["an update that failed days ago stays as it was", [2], { template_version: "ade@60", update_state: "failed", update_reason: "rollback" }, async () => {
+      await setStatus("sleeping", NOW - 2 * MINUTE, "seen_by_tick");
+      await setStatus("running", NOW, "user");
+      await run(`update cloud_computers set previous_template = 'ade@60', update_failed_template = 'ade@65', update_state = 'failed',
+        update_reason = 'rollback', update_started_at = null, ade_version_at = ? where instance_id = ?`, NOW - 5 * 24 * 60 * MINUTE, ID);
+    }],
+  ])("is asked for its sign-in before the provider's 5-minute sleep, and once it rests %s", async (_label, askedAt, settled, begin) => {
     // Silent for 3 minutes when its new image goes in: an answer from now on could still be the old image's.
     await setStatus("running", NOW - 3 * MINUTE, "seen_by_tick");
     await begin();
     const asked: number[] = [];
     let starts = 0;
     let status = "running";
-    // A sign-in it can't read for a moment is not a lost one: asked again on the next tick. A lost one is never asked for twice.
+    // Asked again after an answer that can be the old image's (minute 2), and one that can't read the sign-in for a
+    // moment (minute 3). A lost sign-in that counts is never asked for twice.
     const cron = (minute: number) => runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
       now: NOW + minute * MINUTE + 1,
       provider: {
@@ -178,16 +191,39 @@ describe("a wake update whose computer went to rest", () => {
         billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
         exec: async () => {
           asked.push(minute);
-          return { exitCode: 0, stdout: JSON.stringify({ signedIn: false, sessionState: asked.length === 1 ? "unreadable" : "signed_out" }), stderr: "" };
+          return { exitCode: 0, stdout: JSON.stringify({ signedIn: false, sessionState: minute === 3 ? "unreadable" : "signed_out" }), stderr: "" };
         },
       } as unknown as CloudProvider,
     });
     for (const minute of [1, 2, 3, 4]) await cron(minute);
-    expect(asked).toEqual([3, 4]);
+    expect(asked).toEqual(askedAt);
     status = "sleeping";
     for (const minute of [6, 8, 21]) await cron(minute);
-    expect([asked, starts]).toEqual([[3, 4], 0]);
-    expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ ...settled, status: "sleeping", update_started_at: null, signed_out_at: NOW + 4 * MINUTE + 1 });
+    expect([asked, starts]).toEqual([askedAt, 0]);
+    expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ ...settled, status: "sleeping", update_started_at: null, signed_out_at: NOW + askedAt.at(-1)! * MINUTE + 1 });
+  });
+
+  it("the sign-in it is handed goes through on an old DAEX that a dead brain's lock blocks, and a lock in use stays", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sign-in-"));
+    try {
+      const lock = path.join(home, "secrets", "credentials.json.enc.lock");
+      // Never the real `pkill`: this one only stands in for it on the PATH.
+      fs.mkdirSync(path.join(home, "bin")), fs.mkdirSync(path.dirname(lock));
+      fs.writeFileSync(path.join(home, "bin", "pkill"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const hand = (lockAgeMs: number) => {
+        fs.writeFileSync(lock, JSON.stringify({ pid: process.pid }));
+        fs.utimesSync(lock, new Date(Date.now() - lockAgeMs), new Date(Date.now() - lockAgeMs));
+        const said = execFileSync("/bin/sh", ["-c", handCopyJoinCommand("launch-1", "code-1")], {
+          encoding: "utf8", env: { ADE_HOME: home, PATH: `${path.join(home, "bin")}:/usr/bin:/bin` },
+        });
+        return [said.trim(), fs.existsSync(lock)];
+      };
+      expect(hand(5_000)).toEqual(["handed", true]);
+      expect(hand(5 * MINUTE)).toEqual(["handed", false]);
+      expect(JSON.parse(fs.readFileSync(path.join(home, "cloud", "launch-join.json"), "utf8"))).toEqual({ launchId: "launch-1", join: "code-1" });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("stops putting off an image that three wakes in a row never heard from", async () => {

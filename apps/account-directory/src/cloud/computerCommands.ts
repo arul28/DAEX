@@ -674,6 +674,9 @@ export function copiedComputerMetadata(source: Record<string, string>, extra: Re
  * restarts (the entrypoint loop starts it again), so the new brain reads the
  * file, deletes it, and signs in. pkill's pattern is expanded and the
  * command's own shell holds it unexpanded, so pkill never matches itself.
+ * A lock a killed brain left on the sign-in file goes too: a DAEX from before
+ * 1.2.153 waits for the process number in it for ever, and saves no sign-in.
+ * A save takes no minute, so a younger lock is one in use and stays.
  * Prints `handed`. The command holds the code: never logged, never kept.
  */
 export function handCopyJoinCommand(launchId: string, joinCode: string): string {
@@ -685,6 +688,7 @@ export function handCopyJoinCommand(launchId: string, joinCode: string): string 
     'rm -f "$ADE_HOME/logs/cloud-sign-in.log" "$ADE_HOME/logs/cloud-sign-in.pid" "$ADE_HOME/brain.paused"',
     cloudReleaseHoldCommand("copy"),
     'pkill -f "serve --socket $ADE_HOME/sock/ade.sock" || true',
+    'find "$ADE_HOME/secrets" -maxdepth 1 -name credentials.json.enc.lock -mmin +1 -delete 2>/dev/null || true',
     "echo handed",
   ].join("\n");
 }
