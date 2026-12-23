@@ -11,6 +11,7 @@ import type { FileChange, GitCommitSummary, OpenProjectBinding } from "../../../
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { CloudLaneSavedWork } from "../cloudLane/CloudLaneSavedWork";
+import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { freeWithAdsNow, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { computerIsDown, useCloudComputer } from "../remoteTargets/useCloudComputer";
 import { Banner } from "../ui/notice";
@@ -27,6 +28,7 @@ import {
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
 import { useAppStore } from "../../state/appStore";
+import { useRemoteConnectionMark } from "../../state/projectMachines";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseOf, cloudMacSentence } from "../../../shared/cloudMac";
 
@@ -633,6 +635,10 @@ export function CloudToolGate({
   useStillWatching(tool, pin, box, needsComputer, opened, toolContainerRef);
 
   const down = computerIsDown(box);
+  // A connected computer is signed in, whatever the last list read said. Its own project window has no pin.
+  const binding = effectiveRuntimeBinding(pin, useAppStore((state) => state.projectBinding ?? null));
+  const connected = useRemoteConnectionMark(binding?.kind === "remote" ? binding.targetId : null) !== "";
+  const signedOut = box?.signedOut === true && !connected;
   // Out of hours stops the sizes that use them; a Small computer keeps working.
   const tier = box ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
   // A free plan the GitHub rule holds has no hours for any size, Small too: the hold says why, not "out of credits".
@@ -668,7 +674,7 @@ export function CloudToolGate({
     );
   }, [instanceId, refresh]);
 
-  if (!needsComputer || !box || (!down && !waking && box.state !== "starting")) {
+  if (!needsComputer || !box || (!down && !waking && !signedOut && box.state !== "starting")) {
     return (
       <div ref={toolContainerRef} className="flex h-full min-h-0 flex-1 flex-col">
         {children}
@@ -710,6 +716,9 @@ export function CloudToolGate({
         }}
       />,
     );
+  }
+  if (signedOut) {
+    return restingBody(<CloudSignedOutBanner instanceId={box.instanceId} phrase="this lane's computer" onSignedIn={refresh} />);
   }
   if (hold && down) {
     return restingBody(

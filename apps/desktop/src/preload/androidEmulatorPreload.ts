@@ -106,7 +106,7 @@ export function createAndroidEmulatorBridge(deps: AndroidEmulatorBridgeDeps): An
     (args: A, pin?: OpenProjectBinding | null): Promise<R> => method({ ...(args as object), source: "user" } as A, pin);
 
   return {
-    getStatus: callOptional<{ laneId?: string | null }, AndroidEmulatorStatus>(
+    getStatus: callOptional<{ laneId?: string | null; known?: boolean }, AndroidEmulatorStatus>(
       "getStatus",
       IPC.androidEmulatorGetStatus,
     ),

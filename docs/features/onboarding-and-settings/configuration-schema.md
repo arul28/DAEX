@@ -51,7 +51,9 @@ read at runtime. Some keys follow the DAEX account per repository.
 DAEX does not read repository-committed `.ade/ade.yaml`. If one is in the
 working tree, the first read carries only non-executable keys (`project`,
 `environments`, `github`, `ai`, `linearSync`, `ui`, `browser`) into
-`local.yaml`, local values winning, then deletes the legacy file. Executable
+`local.yaml`, local values winning, then deletes the legacy file. A file the
+repository tracks stays as it is; `.ade/ade-yaml-imported` holds the hash of the
+text already carried, so only changed text is read again. Executable
 keys (`testSuites`, `laneOverlayPolicies`, `automations`, `laneEnvInit`,
 `laneTemplates`, `defaultLaneTemplate`, `git`, `laneCleanup`) and the top-level
 `providers` bag are dropped. The carried `ai` value is allowlisted: model ids

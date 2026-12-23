@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowSquareOut, ArrowsOutLineVertical, Clock, Cpu, Moon, Package, Trash } from "@phosphor-icons/react";
+import { ArrowSquareOut, ArrowsOutLineVertical, Clock, Cpu, Moon, Package, SignIn, Trash } from "@phosphor-icons/react";
 import { idleCleanupWhen } from "../../../shared/adeCloud";
 import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import type { TerminalSessionSummary } from "../../../shared/types";
@@ -15,8 +15,9 @@ import { cloudLaneChangesAvailable, cloudLaneComputerOfLane, cloudLaneGrowDiskOf
 import { cloudLanePower } from "./cloudLaneStatus";
 import { CloudMachineHeroLive } from "./machineCard/CloudMachineCard";
 import { useCloudLanePendingPower } from "./cloudLanePendingPower";
+import { signInCloudComputerAgain } from "./cloudSignInAgain";
 import { cloudLaneJobFor, useCloudLaneJobs } from "./cloudLaneStores";
-import { cloudMachineAllows, cloudMacOfferOf } from "../../../shared/cloudMac";
+import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, cloudMachineAllows, cloudMacOfferOf } from "../../../shared/cloudMac";
 import { freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
 import "./cloudLane.css";
@@ -106,8 +107,16 @@ export function CloudLaneComputerPanel({
         inspector
         restart={computer.state === "deleting" ? null : computer.restart}
         unavailable={computer.unavailable === true}
+        signedOut={computer.signedOut === true}
       />
       <ul className="adecl-manage-rows">
+        {computer.signedOut ? (
+          <ManageRow icon={<SignIn size={14} />} title={`Signed out of ${BRAND.NAME}`} hint={CLOUD_COMPUTER_SIGNED_OUT_SENTENCE} tone="warn">
+            <button type="button" className="kit-btn" data-size="sm" disabled={pendingPower != null} onClick={() => void signInCloudComputerAgain(computer.instanceId, `${laneName}'s ${mac ? "Mac" : "computer"}`)}>
+              {pendingPower === "waking" ? "Signing in…" : CLOUD_COMPUTER_SIGN_IN_LABEL}
+            </button>
+          </ManageRow>
+        ) : null}
         {idle && window.ade.cloud?.keepIdleComputer ? (
           <ManageRow
             icon={<Clock size={14} />}

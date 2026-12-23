@@ -6214,7 +6214,14 @@ final class SyncService: ObservableObject {
   /// The account's ADE Cloud computers as the account server last listed
   /// them to this phone itself (`readCloudServer`); empty when it could not
   /// tell. A wake with no connected computer finds its computer here.
-  var cloudServerInstances: [CloudServerInstance] = []
+  var cloudServerInstances: [CloudServerInstance] = [] {
+    didSet {
+      // A wake that failed because the computer was signed out: over once it is signed in, from any app.
+      for box in oldValue where box.signedOut && cloudServerInstances.contains(where: { $0.id == box.id && !$0.signedOut }) {
+        if let key = box.machineKey { clearCloudWakeFailure(fleetKey: cloudFleetKey(accountMachineKey: key)) }
+      }
+    }
+  }
   /// The saved copies of the ADE Cloud computers' chats, from the account
   /// server: the rows a sleeping computer shows (`restingCloudMachines`).
   var cloudSavedChats: [CloudSavedChatRow] = []
@@ -12493,7 +12500,11 @@ final class SyncService: ObservableObject {
     // notification with `allowCloudWake: true`) wakes it.
     if isCloudMachineResting(accountMachineKey: machine.machineKey) {
       guard allowCloudWake else { return false }
-      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userMessage)
+      if case .failed(let message) = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userMessage) {
+        lastError = message
+        lastConnectAttemptFailure = SyncConnectAttemptFailure(message: message)
+        return false
+      }
       return await pairAccountMachineKeepingPrevious(machine, authorization: authorization)
     }
 
@@ -12521,7 +12532,12 @@ final class SyncService: ObservableObject {
         stage: stage
       )
       guard wake else { return false }
-      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton)
+      // Only this refusal ends the try: a computer of one's own is no cloud computer, and is dialled as it is.
+      let signedOut = CloudMacWords.signedOutConnect
+      if await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton) == .failed(signedOut) {
+        stage = .failed(signedOut)
+        continue
+      }
       if await pairAccountMachineKeepingPrevious(machine, authorization: authorization) {
         pendingMachineWake = nil
         return true

@@ -11529,7 +11529,7 @@ export function registerIpc({
     },
   );
 
-  handle(IPC.iosSimulatorGetStatus, async () => ensureIosSimulator().getStatus());
+  handle(IPC.iosSimulatorGetStatus, async (_event, arg = {}) => ensureIosSimulator().getStatus(arg ?? {}));
 
   handle(IPC.iosSimulatorListDevices, async () => ensureIosSimulator().listDevices());
 
@@ -14158,9 +14158,9 @@ export function registerIpc({
       });
     },
     // Which box actions people take from ADE. One prefixed outcome per action
-    // and a six-hour dedupe each: at most 32 accepted events a day.
+    // and a six-hour dedupe each: at most 44 accepted events a day.
     recordMachineAction: (action) => {
-      const outcome = `box_${action}`;
+      const outcome = `box_${action.replace("-", "_")}`;
       productAnalyticsService?.capture({
         event: "ade_feature_used",
         surface: "desktop",
@@ -14729,6 +14729,7 @@ export function registerIpc({
   });
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
+    await accountBridge.waitUntilSignOutCanSave();
     const status = accountBridge.signOut();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);

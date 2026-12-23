@@ -7744,7 +7744,7 @@ function AgentChatPaneContent({
     if (!api?.getStatus) return;
     if (!effectiveIosSimulatorOpen || !isTileActive) return;
     let cancelled = false;
-    void api.getStatus(chatRuntimePinRef.current)
+    void api.getStatus(chatRuntimePinRef.current, { known: true })
       .then((status) => {
         if (cancelled) return;
         setIosSimulatorAvailable(status.platform === "darwin");
@@ -13143,7 +13143,7 @@ function AgentChatPaneContent({
     // session is already running, and switching chats and back (the clear above
     // is unconditional). Ask what is actually running instead of waiting for an
     // event that already fired.
-    void api.getStatus(chatRuntimePinRef.current).then((simulatorStatus) => {
+    void api.getStatus(chatRuntimePinRef.current, { known: true }).then((simulatorStatus) => {
       if (cancelled) return;
       const session = simulatorStatus?.activeSession ?? null;
       if (!session) return;
@@ -13650,6 +13650,8 @@ function AgentChatPaneContent({
   });
   const shellsComputerAway = chatComputerAway !== "asleep" ? chatComputerAway
     : chatComputerChange ? "restarting" : chatCloudComputerAwake ? "unreachable" : "asleep";
+  // Nothing wakes or connects it before it signs in again: its banner and the bubble's note say so.
+  const chatCloudComputerSignedOut = chatCloudComputer?.signedOut === true && !chatConnectionMark;
   const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
   // A view detached from the tail keeps the old rows it shows; Jump to latest reads the tail again.
   // One that waited while another chat opened reads nothing: the pin is that chat's now.
@@ -13679,7 +13681,7 @@ function AgentChatPaneContent({
       if (answeredSendId && sendIds.has(answeredSendId)) setOptimisticOutgoingMessageSynced(null);
     },
   });
-  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitExpiresAtMs(cloudQueueWaiting, {
+  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitExpiresAtMs(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     computerAwake: chatCloudComputerAwake,
@@ -13688,7 +13690,7 @@ function AgentChatPaneContent({
     computerUpdateFailed: chatCloudComputerUpdateFailed,
     wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     connected: Boolean(chatConnectionMark),
-  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueueWaiting, scopeComputerResting]);
+  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueueWaiting, scopeComputerResting]);
   useEffect(() => {
     if (cloudQueueWaitExpiresAt == null) return;
     const remainingMs = cloudQueueWaitExpiresAt - Date.now();
@@ -13699,7 +13701,7 @@ function AgentChatPaneContent({
     return () => window.clearTimeout(timer);
   }, [cloudQueueWaitExpiresAt]);
   // While queued messages wait, the working line under the chat says for what.
-  const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueueWaiting, {
+  const cloudQueueWait = useMemo(() => (scopeComputerResting || chatCloudComputerSignedOut ? null : cloudQueueWaitLine(cloudQueueWaiting, {
     laneChange: chatLaneChangeKind,
     change: chatComputerChange?.kind,
     wake: cloudQueue.wake?.state,
@@ -13712,16 +13714,18 @@ function AgentChatPaneContent({
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
   const cloudQueuedBubbleNote = subagentView
     ? null
-    : scopeComputerResting
-      ? "On its way"
-      : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
-        ? (chatCloudComputerUpdateFailed
-            ? "Last update failed — wake to recover"
-            : "Computer is asleep — wake to send")
-        : null;
+    : chatCloudComputerSignedOut
+      ? (cloudQueuedBubbles.open.length > 0 ? "Computer is signed out — sign in again to send" : null)
+      : scopeComputerResting
+        ? "On its way"
+        : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+          ? (chatCloudComputerUpdateFailed
+              ? "Last update failed — wake to recover"
+              : "Computer is asleep — wake to send")
+          : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
   // sends a chat's events to a client that has read that chat. One forced
@@ -25607,7 +25611,8 @@ function AgentChatPaneContent({
     cloudQueueWait: Boolean(cloudQueueWait),
     awaitingInput: selectedSessionAwaitingInput,
     closingInput: closingInputStartedAtMs != null,
-    computerGone: chatComputerGone,
+    // Signed out, it takes no message either.
+    computerGone: chatComputerGone || chatCloudComputerSignedOut,
     chatCold: selectedChatCold,
     detachedFromTail: selectedDetachedFromTail,
     cloudConversationPending,
@@ -25624,6 +25629,7 @@ function AgentChatPaneContent({
     chatScope?.busy,
     chatCloudComputer,
     chatCloudComputerAwake,
+    chatCloudComputerSignedOut,
     chatCloudInstanceId,
     chatComputerChange,
     chatComputerChangeSettling,
@@ -25657,7 +25663,9 @@ function AgentChatPaneContent({
     [chatComputerChange, selectedEvents, selectedSessionAwaitingInput],
   );
   // The lane job's own bar says the same above the box, so the strip adds only what becomes of a cut turn, and that it takes too long.
+  // Signed out, nothing goes on by itself and a send is refused: its own banner says what to do.
   const shownComputerChange = chatComputerChange != null
+    && !chatCloudComputerSignedOut
     && !subagentView
     && !turnActive
     && !chatComputerGone

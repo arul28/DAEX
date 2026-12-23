@@ -242,9 +242,12 @@ const QWEN_AGENT_TOOL = "agent";
  */
 export function createQwenSubagentTracker(): AcpSubagentTracker {
   const open = new Set<string>();
+  /** One call is one run: an update repeated after its end starts nothing. */
+  const ended = new Set<string>();
   return (update) => {
     if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return [];
     const toolCallId = update.toolCallId;
+    if (toolCallId && ended.has(toolCallId)) return [];
     const toolName = toOptionalString(asRecord(update._meta)?.toolName);
     if (!toolCallId || (toolName !== QWEN_AGENT_TOOL && !open.has(toolCallId))) return [];
     const signals: AcpTelemetrySignal[] = [];
@@ -256,6 +259,7 @@ export function createQwenSubagentTracker(): AcpSubagentTracker {
     const status = update.status === "completed" ? "completed" : update.status === "failed" ? "failed" : null;
     if (status) {
       open.delete(toolCallId);
+      ended.add(toolCallId);
       signals.push({ kind: "subagent_finished", agentId: toolCallId, status, usage: {} });
     }
     return signals;

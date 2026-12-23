@@ -1,5 +1,5 @@
-import fs from "node:fs";
 import type { AdeDb } from "../state/kvDb";
+import { readLinuxBootId, readLinuxProcessStat } from "../processes/processStartTime";
 import type { Logger } from "../logging/logger";
 import { createRepeatedFailureGate } from "../logging/repeatedFailure";
 
@@ -69,25 +69,7 @@ const PROCESS_START_SLACK_MS = 1_000;
  */
 const PROCESS_STARTED_MS = Date.now() - process.uptime() * 1000;
 
-/**
- * On Linux, reads `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since
- * kernel boot) synchronously with zero subprocesses. Returns `null` off Linux
- * or when unreadable.
- */
-function defaultReadLinuxProcStartTicks(targetPid: number): number | null {
-  if (process.platform !== "linux" || !Number.isInteger(targetPid) || targetPid <= 0) return null;
-  try {
-    const raw = fs.readFileSync(`/proc/${targetPid}/stat`, "utf8");
-    const closeParen = raw.lastIndexOf(")");
-    if (closeParen < 0) return null;
-    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
-    // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
-    const startTicks = Number(fields[19]);
-    return Number.isSafeInteger(startTicks) && startTicks >= 0 ? startTicks : null;
-  } catch {
-    return null;
-  }
-}
+const defaultReadLinuxProcStartTicks = (pid: number): number | null => readLinuxProcessStat(pid)?.startTicks ?? null;
 
 const PID1_START_TICKS = defaultReadLinuxProcStartTicks(1);
 
@@ -98,14 +80,9 @@ const PID1_START_TICKS = defaultReadLinuxProcStartTicks(1);
  * staying stable across memory-preserving sleep/wake). Null off Linux.
  */
 function readLinuxBootIncarnation(): string | null {
-  if (process.platform !== "linux") return null;
-  try {
-    const kernelBootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    if (!kernelBootId) return null;
-    return PID1_START_TICKS != null ? `${kernelBootId}:${PID1_START_TICKS}` : kernelBootId;
-  } catch {
-    return null;
-  }
+  const kernelBootId = readLinuxBootId();
+  if (!kernelBootId) return null;
+  return PID1_START_TICKS != null ? `${kernelBootId}:${PID1_START_TICKS}` : kernelBootId;
 }
 
 /**

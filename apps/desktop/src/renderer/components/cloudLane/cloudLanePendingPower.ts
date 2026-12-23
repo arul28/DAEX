@@ -42,7 +42,7 @@ function subscribe(listener: () => void): () => void {
 function stateNow(instanceId: string): string {
   const computer = adeCloudLaneComputersNow().find((entry) => entry.instanceId === instanceId)
     ?? adeCloudRunnersNow().find((entry) => entry.instanceId === instanceId);
-  return computer ? `${computer.state}\u0001${computer.macPhase ?? ""}` : "";
+  return computer ? `${computer.state}\u0001${computer.macPhase ?? ""}\u0001${computer.signedOut ? 1 : 0}` : "";
 }
 
 export function cloudLanePendingPower(instanceId: string): CloudLanePendingPower | null {

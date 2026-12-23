@@ -106,6 +106,8 @@ struct CloudServerInstance: Decodable, Equatable {
   let backups: Backups?
   /// What it used this billing period (`usedMilli`), in thousandths of a credit. Nil from an older server.
   let usedMilli: Int?
+  /// It lost its DAEX sign-in, so nothing reaches it until it signs in again (`signedOut`). False from an older server.
+  let signedOut: Bool
 
   struct StatusReason: Decodable, Equatable {
     let code: String?
@@ -141,7 +143,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut
   }
 
   init(id: String, name: String?, status: String, pastDue: Bool, idleSaving: Bool = false, metadata: [String: String], laneWork: CloudPhoneMachine.LaneWork? = nil) {
@@ -167,6 +169,7 @@ struct CloudServerInstance: Decodable, Equatable {
     statusReason = nil
     backups = nil
     usedMilli = nil
+    signedOut = false
   }
 
   init(from decoder: Decoder) throws {
@@ -193,6 +196,7 @@ struct CloudServerInstance: Decodable, Equatable {
     statusReason = c.lenient(StatusReason.self, forKey: .statusReason)
     backups = c.lenient(Backups.self, forKey: .backups)
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
+    signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
   }
 
   var isMac: Bool { os == "mac" }
@@ -753,6 +757,15 @@ struct CloudServerClient {
     case server(Int, message: String?)
     case transport
     case unreadable
+
+    /// No answer or a server fault, not a refusal: the same request can work a moment later.
+    var isLostAnswer: Bool {
+      switch self {
+      case .transport: true
+      case .server(let status, _): status >= 500
+      default: false
+      }
+    }
   }
 
   var baseURL: URL
@@ -1577,6 +1590,8 @@ struct CloudExecResult: Decodable {
 struct CloudComputerOutcome {
   let ok: Bool
   let message: String
+  /// "Sign in again": the page where the person approves the computer.
+  var approvalUrl: URL? = nil
 }
 
 /// Commits and pushes every project's lanes on the computer (`ade cloud
@@ -1647,6 +1662,48 @@ extension CloudServerClient {
         try await Task.sleep(for: .milliseconds(500))
       }
     }
+  }
+
+  /// How often "Sign in again" asks how far the computer is, and how long
+  /// (`signInCloudComputer`, `shared/cloudMachineActions.ts`).
+  static let signInAskEvery: Duration = .seconds(4)
+  static let signInWait: TimeInterval = 8 * 60
+  /// Asks in a row that may get no answer before it gives up: the computer signs in without them.
+  static let signInLostAsks = 5
+
+  /// "Sign in again" (`POST /cloud/instances/:id/sign-in`): the same request,
+  /// asked again until it is in, wakes the computer, hands it a new sign-in
+  /// and says how far it is. DAEX on it restarts. Only the first ask wakes it
+  /// (`started` on the others), so one that is put to sleep meanwhile stays so.
+  func signInComputer(instanceId: String) async throws -> CloudComputerOutcome {
+    struct Answer: Decodable {
+      let state: String
+      let approvalUrl: String?
+    }
+    var lost = 0
+    let deadline = Date().addingTimeInterval(Self.signInWait)
+    var started = false
+    while Date() < deadline {
+      if started { try await Task.sleep(for: Self.signInAskEvery) }
+      let ask = Data((started ? "{\"started\":true}" : "{}").utf8)
+      let data: Data
+      do {
+        data = try await send("POST", "cloud/instances/\(segment(instanceId))/sign-in", body: ask, timeout: 180)
+        lost = 0
+        started = true
+      } catch let failure as Failure where started && lost < Self.signInLostAsks && failure.isLostAnswer {
+        lost += 1
+        continue
+      }
+      guard let answer = try? JSONDecoder().decode(Answer.self, from: data) else { throw Failure.unreadable }
+      if answer.state == "done" {
+        return CloudComputerOutcome(ok: true, message: "Signed in to \(Brand.name) again.")
+      }
+      if answer.state == "needs_approval", let url = answer.approvalUrl.flatMap(URL.init(string:)) {
+        return CloudComputerOutcome(ok: true, message: "Approve its sign-in on the page, and it signs in on its own.", approvalUrl: url)
+      }
+    }
+    return CloudComputerOutcome(ok: false, message: "It hasn't signed in yet. Try again in a few minutes.")
   }
 
   /// How long a command waits for a DAEX Cloud Mac it just started, and how

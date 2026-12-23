@@ -86,6 +86,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
           storage={false}
           restart={lane.machine ? cloudComputerRestartOf(lane.machine) : null}
           unavailable={lane.unavailable != null}
+          signedOut={lane.machine?.signedOut === true}
           deleting={lane.machine?.state === "deleting"}
         />
       ) : null}

@@ -56,7 +56,6 @@ export type AndroidDeviceRemoteService = AndroidEmulatorServiceApi;
 export type AndroidStatusPayload = {
   laneId: string;
   unavailable: string | null;
-  sdkFound: boolean;
   canSetupSdkRemotely: boolean;
   device: {
     avdName: string;
@@ -111,7 +110,6 @@ function requireFiniteNumber(value: unknown, field: string): number {
 /** `AndroidEmulatorStatus` reduced to what a viewer draws: no SDK paths, no tool list. */
 export function buildAndroidStatusPayload(laneId: string, status: unknown, liveView = false): AndroidStatusPayload {
   const source = isRecord(status) ? status : {};
-  const sdk = isRecord(source.sdk) ? source.sdk : {};
   const lane = isRecord(source.lane) ? source.lane : null;
   const device = lane && isRecord(lane.device) ? lane.device : null;
   const avd = lane && isRecord(lane.avd) ? lane.avd : null;
@@ -125,7 +123,6 @@ export function buildAndroidStatusPayload(laneId: string, status: unknown, liveV
     unavailable: source.platformSupported === false
       ? asString(source.unsupportedReason) ?? "This machine cannot run the Android emulator."
       : null,
-    sdkFound: sdk.found === true,
     canSetupSdkRemotely: isAdeCloudComputer(),
     device: avdName
       ? {
@@ -154,7 +151,7 @@ async function readAndroidActivity(
   resolveChatTitle: ((chatSessionId: string) => Promise<string | null>) | undefined,
 ): Promise<Pick<AndroidStatusPayload, "recording" | "owner">> {
   const [records, lease] = await Promise.all([
-    service.recordList({ laneId }).catch(() => null),
+    service.recordList({ laneId, activeOnly: true }).catch(() => null),
     service.deviceLeaseStatus({ laneId }).catch(() => null),
   ]);
   const active = records?.recordings.find((recording) => recording.active) ?? null;
@@ -252,7 +249,11 @@ export function createAndroidRemoteCommandHandlers(deps: {
       policy: { viewerAllowed: true },
       handler: async (payload) => {
         const laneId = laneOf(payload, "android.status");
-        const raw = await service.getStatus({ laneId });
+        // Only `full` (the web client's Android pane) shows the SDK. A phone asks
+        // every few seconds for its chips and its viewer, from the lane alone.
+        const raw = payload.full === true && payload.known !== true
+          ? await service.getStatus({ laneId })
+          : await service.getStatus({ laneId, known: true });
         const base = buildAndroidStatusPayload(laneId, raw, streamRelay !== null);
         // The recording dot and the owner ribbon, as on the simulator viewer.
         const status = base.device?.state === "booted"
@@ -270,7 +271,7 @@ export function createAndroidRemoteCommandHandlers(deps: {
         // The relay starts the stream when the viewer's socket attaches; a
         // start here would mark a viewer on this machine and keep the stream
         // up after the phone leaves. Watching never boots the emulator.
-        const status = await service.getStatus({ laneId });
+        const status = await service.getStatus({ laneId, known: true });
         const lane = isRecord(status.lane) ? status.lane : null;
         const state = asString(lane?.state) ?? "none";
         if (state !== "booted") {

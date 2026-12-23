@@ -235,6 +235,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
       update: (id) => api.update(id),
+      signIn: (id, ask) => api.signInComputer(id, ask),
     }, instanceId, args);
     return result ?? { ok: false, blocker: null, message: `${BRAND.NAME} can't do that to a computer.` };
   } catch (error) {
@@ -646,7 +647,9 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
+            ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
           });
         case "freeLane":
           return await life.freeLane({ instanceId: needInstance() });

@@ -117,7 +117,8 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `forkCapsules.ts`, `prProof.ts`,
 `projectOverview.ts`, `seal.ts`, `launches.ts`, `launchMessages.ts`,
 `launchFiles.ts`, `moves.ts`, `laneBackups.ts`, `repoSnapshots.ts`, `repoSnapshotJob.ts`, `repoSnapshotScrub.ts`, `computerDeleteAfter.ts`, `idleCleanup.ts`,
-`planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
+`planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `computerSignIn.ts`,
+`computerCommands.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
 `gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, and the `sponsored*.ts` files.
@@ -130,7 +131,8 @@ account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
 
 UI: `renderer/components/settings/cloudDashboard/*`,
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
-`CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `CloudLaneSavedWork.tsx`),
+`CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `cloudSignInAgain.ts`,
+`CloudLaneSavedWork.tsx`),
 `renderer/components/chat/composerCloudChip.ts`, `CloudChipSegmentMenu.tsx`,
 `renderer/components/chat/sponsored/*` (`SponsoredReplySlot.tsx`,
 `SponsoredRoutedSlot.tsx`, `SponsoredSidebarCard.tsx`, `SponsoredCards.tsx`,
@@ -735,6 +737,31 @@ lane's work missing from the origin (unpushed commits plus a snapshot of uncommi
 a private index) is saved as a `git bundle` (exact restore) and a binary patch
 (download). Nothing is pushed. `readGithubBase` asks `git ls-remote --heads origin`
 for the current branch tips.
+
+- **What counts as work.** Everything git would show, in `.ade` and `.daex`
+  too: only DAEX's live files there (databases, sockets, secrets, chats) are left
+  out. An edit to a file the repository tracks in a live folder is saved
+  (`readHandoffWorkingTreeSha`).
+  DAEX itself never edits a file there that the repository tracks when it opens
+  a project (`trackedDataFiles.ts`), so a change there is a person's. The one
+  exception is a data folder `.gitignore` whose rules would show the person's
+  keys to git: DAEX puts its own in its place. The lean
+  main folder is read with its hidden files revealed (`revealLeanPrimaryWork`),
+  and a lane whose folder is gone is saved from its branch.
+- **A failed call is tried once more after 2 s**, except a refusal: the backup
+  list, the look at GitHub, an upload, a prune and the report. A lane that still
+  fails keeps the computer, with its reason, and the next rest saves again.
+- **A lane whose folder is gone keeps a saved copy that holds uncommitted
+  files.** Newer commits on its branch don't replace that copy: the lane is
+  refused until the branch is pushed.
+- **Archive & Reclaim** removes the folder and sets its uncommitted files aside
+  in the repository (`listFreedLaneSaves`). They are the lane's work: the
+  backup saves them, and they count as not on GitHub (`readUnsavedWork`,
+  `setAside`) until the lane gets them back or the 30 days end.
+- **A lane whose folder left its branch** is clean only when the branch and the
+  folder's commit are both on GitHub.
+- **A new file staged past the ignore rules** (`git add -f`) stays staged after a
+  restore, so the next save still sees it.
 
 - After each save, `POST /cloud/backups/report` names every lane; it is `current`
   only when every lane is clean or saved. The sleep request names the report,
@@ -2282,6 +2309,14 @@ phase lines on stderr, reports the brain before and after, maps a refused wake
 into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
 
+A computer that lost its DAEX sign-in reads as `signed_out` in both reports. It
+cannot answer, so `--wait` stops at once, before it wakes one at rest, and names
+the next command.
+`daex cloud sign-in <machine>` signs in a cloud computer that `daex cloud status`
+shows as "signed out"
+([A computer that lost its sign-in](#a-computer-that-lost-its-sign-in)). It
+refuses one that is not signed out, because the sign-in restarts DAEX there.
+
 ### Borrowed DAEX Cloud runners (local agent + cloud tools)
 
 A local chat can keep its agent running on the person's own machine while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a private DAEX Cloud runner owned by that chat (at most one Linux runner and one Mac runner per chat):
@@ -2529,7 +2564,8 @@ before scouts is read as that project's CTO scout from its metadata.
   ([Event filters before a wake](../automations/README.md#event-filters-before-a-wake)).
   A cloud scout takes no signed webhooks.
 
-Other account routes: `POST /cloud/instances/:id/sign-ins` (remote provider
+Other account routes: `POST /cloud/instances/:id/sign-in` (the computer's own
+DAEX sign-in, again), `POST /cloud/instances/:id/sign-ins` (remote provider
 sign-in, `CLOUD_REMOTE_SIGN_IN`), `POST /cloud/projects/computers/delete` (a
 project's computers, `saveBeforeDelete`). The typed client is
 `apps/desktop/src/shared/cloudApiClient.ts`; `/cloud/*` answers a browser only on
@@ -2575,7 +2611,18 @@ never a pin.
   with the row selected).
 - **Move this lane to** one of the person's computers (`components/laneMove/`,
   iOS `LaneMoveSheet`): awake -> a batch move, then the computer is deleted after
-  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`);
+  the source proves nothing changed (`chat.crossMachineBatchSourceChanged`:
+  every lane of every project, and no agent at work; new work is refused from
+  before that read until the delete, `readComputerWorkForDelete`). Which busy
+  reasons count as work there is one table, `MOVE_DELETE_WAITS_FOR`
+  (`cloudKeepAwake.ts`): a new hold's name picks its side, and an unknown one
+  counts as work. The moved lane counts too: a file edited inside a submodule,
+  a commit on its branch, files set aside, or a lane that could not be read.
+  The computer takes work again 5 minutes after the check
+  (`CLOUD_MOVE_DELETE_FREEZE_MS`), so the app deletes only on an answer under
+  4 minutes old and else asks again (`checkSource`, `onlyBefore`; iOS
+  `LaneMoveRuns.checkSource`). Only the saved copies of the chats that moved
+  are deleted (`onlyChats`), on the desktop and on the web;
   asleep with every lane saved -> no wake: the destination deletes the computer
   with `keepLane: { onlyIfSaved: true }` and restores from the backup and saved
   copies (`keptLaneRestore.ts`); not saved -> **Wake and move**; deleted -> the
@@ -2659,7 +2706,10 @@ Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
 Each brain start posts `POST /cloud/instances/:id/booted` directly via
 `cloudServerFor` (bypassing `/cloud/access` failure backoff) and retries
 failures on a dedicated exponential backoff timer starting at 5 s (capped at
-30 min); no report in 15 minutes rolls back once to `previous_template`. A wake update whose
+30 min); no report in 15 minutes rolls back once to `previous_template`. Before
+the rollback the server asks an awake computer whether it is signed in: one that
+runs but is signed out has not failed its update
+([A computer that lost its sign-in](#a-computer-that-lost-its-sign-in)). A wake update whose
 computer is put to sleep before it could report has not failed: it is put off
 (`update_state = 'deferred'`, shown to no client), and the next wake tries it
 again or any healthy boot settles it. It fails, with an alert, once the computer
@@ -2677,6 +2727,75 @@ begins), never billing credits for the update itself; wake-updates count as
 real use and stay awake after boot (`sleepWhenIdle: false`). Clients show
 "Updates itself when idle", "Updating..." (or "Updating and waking the computer..."),
 or "Update failed" with Retry.
+
+### A computer that lost its sign-in
+
+A cloud computer can run and still be signed out of DAEX. The server then
+refuses everything it sends: its check-ins and its boot report. Without a
+special case it reads as "offline", and its update as one that did not start.
+
+- **How the server knows** (`computerSignIn.ts`). It runs `daex auth status
+  --json` on the computer through the provider and reads `signedIn`
+  (`computerCommands.ts`). Only a running brain answers, so no answer says
+  nothing about the sign-in. The command wakes a computer at rest, so the server
+  first reads its live status from the provider and asks only one that runs:
+  when it has said nothing for 2 minutes, because the provider puts an idle one
+  to sleep after 4 to 5, and before its sleep for no check-in (`cron.ts`); before an
+  update is rolled back (`updates.ts`); and when the person chooses "Sign in
+  again". A `sessionState` of `unreadable` says nothing: a file that can't be
+  read for a moment reads so too, with the sign-in still good. When a store
+  stays broken, the brain sets the file aside the next time it saves any key,
+  and then reads as signed out. A damaged sign-in record in a good store stays
+  `unreadable`, so that computer reads as offline.
+- **When an answer counts.** The person sees "Signed out" at the first answer.
+  For an update, only an answer from 3 minutes or more after its start is about
+  its new image (`foundSignedOut`). A command
+  that fails says nothing about the version, so the rollback waits at most 5
+  more minutes. A sign-in that is open, or ended in the last 5 minutes, holds
+  the rollback too: its boot report is on its way. An older answer never
+  replaces a newer sign-in.
+- **What it does with the answer.** An update of a signed-out computer is put
+  off (`deferred`), not rolled back: the sign-in restarts the brain, and that
+  boot report settles the update or, when the database does not open, rolls it
+  back. A rollback that is found signed out ends as it is. Both happen at once
+  when the computer already rests, and nothing starts it to finish them. The
+  fact is `signed_out_at` in the side table
+  `cloud_computer_sign_ins` (migration `0146_cloud_computer_sign_ins.sql`), and
+  clients read it as `signedOut` on the instance. The next accepted check-in or
+  a finished "Sign in again" clears it.
+- **What the person sees.** "Signed out" in place of "offline", with **Sign in
+  again**: the lane header menu, the resting lane, the chat's banner, the tool
+  panes, a scout's page and its settings, the CTO page, the computer list in
+  Settings, the phone's lane and computer screens, and `daex cloud status`. An
+  agent uses `daex cloud sign-in <machine>` (`cloud.computer_sign_in`). Only the
+  person can say yes, each time: no saved rule covers it.
+- **A wake of a signed-out computer.** A wake alone never brings the sign-in
+  back, and it uses credits. So the server refuses a wake that only brings DAEX
+  up on a computer at rest that is signed out (`wakesForNothing` in
+  `routes.ts`): a person's start, a timer, a webhook, an agent.
+  `POST /cloud/instances/:id/start` answers `computer_unavailable` with a
+  sentence that names **Sign in again**, which an older app shows as it is.
+  `daex chat message` and an outside agent (DAEX MCP) wake first, so they get
+  that sentence and send nothing. A person's message stays queued, with the
+  banner on the chat, and goes out when its brain starts after the sign-in;
+  after 24 hours it fails and says so. A scout's or an agent's ask
+  (`origin: "bot"`) is refused with the same code before it is stored, because
+  nobody would see it wait. What works without the sign-in still wakes it: a resize, an update, a
+  command, Free computer. The apps stop a connect early with the same reason
+  (`machineConnect.ts`, `wakeCloudMachineIfNeeded` on the phone).
+- **Sign in again** is `POST /cloud/instances/:id/sign-in`. It wakes a resting
+  computer first. Then it hands the computer a one-time code through the
+  provider, as a copy gets its first sign-in, removes a lock that a dead brain
+  left on the sign-in file (`handCopyJoinCommand`: a DAEX from before 1.2.153
+  can wait for it for ever), and restarts its brain, which ends
+  the work that runs there. The brain joins with that code
+  (`POST /cloud/launches/:id/join`). The answer is `waking`, `signing_in`,
+  `needs_approval` (with an approval link) or `done`; a client asks again every
+  4 s for at most 8 minutes. Only the first request wakes the computer. The
+  later ones carry `started`, so one that the person put to sleep meanwhile
+  stays asleep and the request answers `computer_asleep`. The code is never
+  logged or stored, only its hash. It is never a `cloud_launches` row, because a launch that does not join
+  deletes its computer.
 
 ### The status menu
 

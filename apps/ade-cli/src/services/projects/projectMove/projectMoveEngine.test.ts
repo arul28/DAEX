@@ -834,12 +834,12 @@ describe("isMoveProcessAlive", () => {
   const boot = currentBootMinute();
 
   it.each([
-    ["this process, running that move", { moveId: "move_here", pid: process.pid, bootMinute: boot }, true],
-    ["this process, not running that move (a reused pid)", { moveId: "move_other", pid: process.pid, bootMinute: boot }, false],
-    ["another live process", { moveId: "move_a", pid: process.ppid, bootMinute: boot }, true],
-    ["a live pid recorded before a reboot", { moveId: "move_b", pid: process.ppid, bootMinute: boot - 600 }, false],
-    ["a process that exited", { moveId: "move_c", pid: exited, bootMinute: boot }, false],
-    ["no pid", { moveId: "move_d", pid: 0, bootMinute: boot }, false],
+    ["this process, running that move", { moveId: "move_here", pid: process.pid, bootMinute: boot, startedAt: Date.now() }, true],
+    ["this process, not running that move (a reused pid)", { moveId: "move_other", pid: process.pid, bootMinute: boot, startedAt: Date.now() }, false],
+    ["another live process", { moveId: "move_a", pid: process.ppid, bootMinute: boot, startedAt: Date.now() }, true],
+    ["a live pid recorded before a reboot", { moveId: "move_b", pid: process.ppid, bootMinute: boot - 600, startedAt: Date.now() }, false],
+    ["a process that exited", { moveId: "move_c", pid: exited, bootMinute: boot, startedAt: Date.now() }, false],
+    ["no pid", { moveId: "move_d", pid: 0, bootMinute: boot, startedAt: Date.now() }, false],
   ])("%s", (_label, record, alive) => {
     markMoveActive("move_here", true);
     try {
@@ -851,7 +851,7 @@ describe("isMoveProcessAlive", () => {
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("counts a process owned by another user as alive", () => {
     // launchd / init: signalling it is refused (EPERM), which means it exists.
-    expect(isMoveProcessAlive({ moveId: "move_e", pid: 1, bootMinute: boot })).toBe(true);
+    expect(isMoveProcessAlive({ moveId: "move_e", pid: 1, bootMinute: boot, startedAt: Date.now() })).toBe(true);
   });
 });
 

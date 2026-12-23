@@ -731,6 +731,11 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
         return;
       }
       const performRefresh = async (tokenToRefresh: string): Promise<void> => {
+        // The exchange spends the stored refresh token, so it waits for a free store before and after.
+        if (credentialStore?.waitUntilWritable && !(await credentialStore.waitUntilWritable(MACHINE_REFRESH_TOKEN_KEY))) {
+          args.logger?.warn("linear_sync.oauth_refresh_store_busy", {});
+          return;
+        }
         const result = await refreshLinearOAuthAccessToken({
           refreshToken: tokenToRefresh,
           clientId: client.clientId,
@@ -746,6 +751,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
             // The exchange with this client went through: the grant is proven to be its.
             clientId: client.clientId,
           };
+          await credentialStore?.waitUntilWritable?.(MACHINE_REFRESH_TOKEN_KEY);
           persistToken(renewed, undefined, undefined, { publish: false });
           invalidateCache();
           // The owner publishes each turn before the lock opens, so a sibling

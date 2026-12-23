@@ -1,6 +1,6 @@
-import { Package, SunHorizon, Trash } from "@phosphor-icons/react";
+import { Package, SignIn, SunHorizon, Trash } from "@phosphor-icons/react";
 import type { CloudComputerRestart } from "../../../shared/cloudComputerChange";
-import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
+import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
@@ -14,6 +14,7 @@ import type { LaneMenuAction } from "../lanes/laneContextMenuItems";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { cloudLaneComputerOfLane, cloudLaneLifeAvailable } from "./cloudLaneActions";
 import { useCloudLanePendingPower } from "./cloudLanePendingPower";
+import { signInCloudComputerAgain } from "./cloudSignInAgain";
 import { cloudLanePower, type CloudLanePower } from "./cloudLaneStatus";
 import { useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import {
@@ -32,7 +33,7 @@ export type CloudLaneMenu = {
   label: string;
   /** Whether Manage lane works now: an asleep lane's size, free and delete are the account's. */
   canManage: boolean;
-  /** Wakes (or starts) the computer; null when it is not resting, or already on its way. */
+  /** Wakes (or starts) the computer, or signs in one that lost its sign-in; null when it is not resting, or already on its way. */
   wake: LaneMenuAction | null;
   /** Free computer and Delete lane, as the account lets this window do them. */
   life: LaneMenuAction[];
@@ -111,6 +112,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
     unavailable: computer?.unavailable === true,
   });
   const startable = power === "asleep" || (mac && macPhase === "start_failed" && power === "trouble" && computer?.unavailable !== true);
+  const signedOut = computer?.signedOut === true;
   const life: LaneMenuAction[] = [];
   if (computer && cloudLaneLifeAvailable()) {
     const { instanceId } = computer;
@@ -136,9 +138,13 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
   }
   return {
     rest: atRest ? "asleep" : null,
-    label: restLabel(power, mac, computer?.restart),
+    label: signedOut && power === "asleep" ? `${mac ? "Mac" : "Computer"} is signed out` : restLabel(power, mac, computer?.restart),
     canManage: computer != null,
-    wake: atRest && startable
+    wake: atRest && startable && computer && signedOut
+      ? action("cloud-sign-in", CLOUD_COMPUTER_SIGN_IN_LABEL, SignIn, () => {
+        void signInCloudComputerAgain(computer.instanceId, `${name}'s ${mac ? "Mac" : "computer"}`);
+      })
+      : atRest && startable
       ? action("cloud-wake", mac ? `Start ${CLOUD_MAC_NAME}` : "Wake computer", SunHorizon, () => {
         // The person's own Wake: Pricing v3 counts it as use. A failed wake says why in its own toast.
         void noteCloudPersonStart(computer?.instanceId).then(() => { wakeAdeCloudLane(pin); });

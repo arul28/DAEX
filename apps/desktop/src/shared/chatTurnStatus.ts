@@ -42,6 +42,8 @@ export type ChatTurnStatusSubagent = {
   parentAgentId?: string | null;
   description: string;
   status: "running" | "completed" | "failed" | "stopped";
+  /** Running, but parked until a message comes for it. */
+  standby?: boolean;
   background?: boolean;
   spawnDepth?: number;
   startTimestamp?: string;
@@ -302,7 +304,7 @@ export function formatChatTurnStatus(
     for (const { node, tree } of annotated) {
       const indent = tree.prefix;
       const name = node.description.trim() || node.agentId || node.taskId;
-      const statusLabel = node.status === "running" ? "running" : node.status === "failed" ? "failed" : node.status === "stopped" ? "stopped" : "done";
+      const statusLabel = node.status === "running" ? node.standby ? "standby" : "running" : node.status === "failed" ? "failed" : node.status === "stopped" ? "stopped" : "done";
       const duration = node.durationMs != null ? formatCompactDuration(node.durationMs) : "";
       const bg = node.background ? "● bg" : "";
       const fileCount = resourceLinkCopyPaths(node.resourceLinks ?? []).length;

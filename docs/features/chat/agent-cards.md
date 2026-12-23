@@ -320,7 +320,10 @@ text and share its width. It draws two things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
   provider, plus Codex's Send nudge and Retry same server. The quiet watch
-  (`chatQuietTurn.ts`) posts it.
+  (`chatQuietTurn.ts`) posts it. It says how long nothing came ("Quiet for
+  6 min"), or, when the provider's own log shows it, "Stopped responding.
+  Antigravity is retrying" (`providerRetry`; "Could not answer." when the
+  request failed instead of going silent).
 - **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
   failed or lost its worker after Cursor started its run. Not offered after an
   auth or usage-limit failure.

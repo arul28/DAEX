@@ -60,12 +60,33 @@ function base64Of(text: string): string {
 /* ---- Sleep holds ---- */
 
 /** Shell: keeps the computer awake for `reason` (`holdCloudBusy` in cloudKeepAwake.ts); expires by itself. */
-export function cloudHoldCommand(reason: string, ttlMs: number): string {
+export function cloudHoldCommand(reason: "move" | "copy", ttlMs: number): string {
   return `d="$ADE_HOME/cloud/holds"; mkdir -p "$d"; printf '{"reason":"${reason}","until":%s}' "$(( $(date +%s%3N) + ${Math.round(ttlMs)} ))" > "$d/${reason}.json"`;
 }
 
-export function cloudReleaseHoldCommand(reason: string): string {
+export function cloudReleaseHoldCommand(reason: "move" | "copy"): string {
   return `rm -f "$ADE_HOME/cloud/holds/${reason}.json"`;
+}
+
+/* ---- Its DAEX sign-in ---- */
+
+/** Whether its brain is signed in. Only a running brain answers. */
+export const SIGN_IN_STATUS_COMMAND = 'export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade auth status --json 2>/dev/null';
+
+/**
+ * `SIGN_IN_STATUS_COMMAND`'s output read; null when no brain answered, or one that can't read its saved sign-in
+ * (`unreadable`). That can pass by itself with the sign-in still good, so it never asks for a new one. When it
+ * stays, DAEX there sets the file aside as it saves any other key, and reads as signed out from then on.
+ */
+export function readSignInAnswer(stdout: string): "signed_in" | "signed_out" | null {
+  try {
+    const status = JSON.parse(stdout.trim()) as { signedIn?: unknown; sessionState?: unknown } | null;
+    if (typeof status?.signedIn !== "boolean") return null;
+    if (status.signedIn) return "signed_in";
+    return status.sessionState === "unreadable" ? null : "signed_out";
+  } catch {
+    return null;
+  }
 }
 
 /* ---- The agent's work and the chats' saved copy ---- */
@@ -653,6 +674,9 @@ export function copiedComputerMetadata(source: Record<string, string>, extra: Re
  * restarts (the entrypoint loop starts it again), so the new brain reads the
  * file, deletes it, and signs in. pkill's pattern is expanded and the
  * command's own shell holds it unexpanded, so pkill never matches itself.
+ * A lock a killed brain left on the sign-in file goes too: a DAEX from before
+ * 1.2.153 waits for the process number in it for ever, and saves no sign-in.
+ * A save takes no minute, so a younger lock is one in use and stays.
  * Prints `handed`. The command holds the code: never logged, never kept.
  */
 export function handCopyJoinCommand(launchId: string, joinCode: string): string {
@@ -664,6 +688,7 @@ export function handCopyJoinCommand(launchId: string, joinCode: string): string 
     'rm -f "$ADE_HOME/logs/cloud-sign-in.log" "$ADE_HOME/logs/cloud-sign-in.pid" "$ADE_HOME/brain.paused"',
     cloudReleaseHoldCommand("copy"),
     'pkill -f "serve --socket $ADE_HOME/sock/ade.sock" || true',
+    'find "$ADE_HOME/secrets" -maxdepth 1 -name credentials.json.enc.lock -mmin +1 -delete 2>/dev/null || true',
     "echo handed",
   ].join("\n");
 }

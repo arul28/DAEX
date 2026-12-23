@@ -90,7 +90,7 @@ export function CloudComputerChangeStrip({ change, turnCut, connected }: {
       testId="cloud-computer-change-note"
       announce
     >
-      {change.late && !connected && !machine.gone ? (
+      {change.late && !connected && !machine.gone && !machine.signedOutInstanceId ? (
         <button
           type="button"
           className="kit-btn ade-psi-button"

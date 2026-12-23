@@ -31,6 +31,8 @@ export type LaneComputer = CloudMachineLaneFacts & {
   macPhase?: CloudMacPhase;
   /** The server can't wake it or send to it now (`CloudMachine.unavailable`). */
   unavailable?: true;
+  /** It lost its DAEX sign-in, so nothing reaches it (`CloudMachine.signedOut`). */
+  signedOut?: true;
   /** The computer restarts, and why: for a new image (also while it wakes), or for a size or disk change. */
   restart?: CloudComputerRestart;
   /** The computer's last image update failed (`update.state === "failed"`). */
@@ -68,6 +70,7 @@ export type LaneComputerSource = Pick<CloudLaneMachine, "instanceId" | "machineK
   update?: { state?: string; error?: string | null } | null;
   unsupported?: CloudLaneMachine["unsupported"];
   unavailable?: CloudLaneMachine["unavailable"];
+  signedOut?: CloudLaneMachine["signedOut"];
 };
 
 /**
@@ -91,6 +94,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
       ...(machine.os === "mac" ? { os: "mac" as const, macPhase: cloudMacPhaseOf(machine.mac, machine.status) } : {}),
       ...(machine.unsupported?.length ? { unsupported: [...machine.unsupported] } : {}),
       ...(machine.unavailable ? { unavailable: true as const } : {}),
+      ...(machine.signedOut ? { signedOut: true as const } : {}),
       ...(restart ? { restart } : {}),
       ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
     };

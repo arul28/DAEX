@@ -22,11 +22,9 @@ vi.mock("electron", () => ({
 
 // The one `ps` probe the pool uses to bind a pid to a process. Mocked at the
 // module so the tests state a start time instead of depending on this machine.
-vi.mock("../processes/processStartTime", () => ({
+vi.mock("../processes/processStartTime", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../processes/processStartTime")>(),
   readProcessStartTimeMs: vi.fn((): number | null => null),
-  // The CLI's exclusive lock imports these through the pool's module graph.
-  processStartTimeReader: () => () => null,
-  computerBootedAtMs: () => Date.now() - 60_000,
 }));
 
 import {

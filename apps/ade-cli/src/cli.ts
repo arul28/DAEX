@@ -964,6 +964,7 @@ import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState }
 import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
+import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -6090,6 +6091,8 @@ ${ASC_HELP}`,
     $ daex cloud wake <machine> --wait [--timeout 5m]
                                                     Wake and wait until the computer accepts work. Shows
                                                     resumed memory or cold boot. Exit 1 if it doesn't in time
+    $ daex cloud sign-in <machine>                For a computer that shows "signed out": sign it in to ${BRAND.NAME}
+                                                    again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
     $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
@@ -6116,7 +6119,7 @@ ${ASC_HELP}`,
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
   daex cloud alone is daex cloud status. status, list, hours, limits (reading
-  them), invite, sleep, wake, the reads of lanes, chats, sessions, backups,
+  them), invite, sleep, wake, sign-in, the reads of lanes, chats, sessions, backups,
   jobs and project, and lanes keep are the account's and work from any folder;
   the rest run in this folder's project. A new lane is refused at
   once when status says no new lane can start, with the same sentence.
@@ -26001,6 +26004,10 @@ function buildCloudPlan(args: string[]): CliPlan {
       if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
       return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
     }
+    // A computer that lost its DAEX sign-in: a new one, asked for until it is in (a few minutes).
+    case "sign-in":
+    case "signin":
+      return cloudStep("sign-in", "computer_sign_in", { machine: target() }, "cloud-result", true);
     case "health":
     case "doctor":
       return machineHealthPlan(target(), "cloud-health");
@@ -26221,7 +26228,7 @@ function formatCloudList(value: unknown): string {
     const sleep = cloudListSleepNote(box);
     const rate = typeof box.hoursRate === "number" ? formatCloudHoursRate(box.hoursRate, words) : "—";
     const spent = cloudListSpentNote(box, words);
-    lines.push([String(box.name ?? box.instanceId), String(box.state), String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
+    lines.push([String(box.name ?? box.instanceId), String(box.state), box.signedOut === true ? "signed out" : "", String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
   }
   if (account) lines.push(formatCloudAccount(account));
   return lines.join("\n");
@@ -26361,7 +26368,8 @@ ${change}`;
 
 function formatCloudResult(value: unknown): string {
   const job = unwrapActionEnvelope(value);
-  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+  // A lane's job, or a computer's sign-in (it has no stage), that waits for the person on a page.
+  if (isRecord(job) && typeof job.approvalUrl === "string" && (job.stage === undefined || job.stage === "approve_elsewhere")) {
     return `${job.message}\n${job.approvalUrl}`;
   }
   const raw = isRecord(job) && isRecord(job.result) ? job.result : job;
@@ -36992,7 +37000,7 @@ async function runServe(
   const cloudWorkRunning = new Map<string, number>();
   const holdCloudWork = cloudKeepAwake && cloudKeepAwakeModule
     ? async <T>(
-        reason: string,
+        reason: CloudBusyReason,
         ttlMs: number,
         run: () => Promise<T>,
         options?: { noteUse?: boolean | ((result: T) => boolean) },
@@ -38076,6 +38084,20 @@ async function runServe(
   const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
     ? await import("./services/cloudChats/cloudRestSave")
     : null;
+  /** Reads (`check`) or pushes the work of every project on this computer. A project added meanwhile, or open but missing from the list, was not read: it counts as failed. */
+  const pushEveryProject = async (args: Omit<Parameters<typeof import("./services/power/cloudPushWork").pushCloudComputerWork>[0], "projects" | "logger">) => {
+    const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
+    const read = new Set(projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId));
+    const tally = await pushCloudComputerWork({
+      ...args,
+      projects: [...read].map((projectId) => async () => (await scopeRegistry.get(projectId)).runtime),
+      logger: headlessProjectLogger,
+    });
+    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady().map((scope) => scope.registryProjectId)];
+    const unread = new Set(here.filter((projectId) => !read.has(projectId))).size;
+    if (unread) headlessProjectLogger.warn("cloud.push_work_projects_unread", { unread });
+    return { ...tally, failed: tally.failed + unread };
+  };
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -38113,6 +38135,18 @@ async function runServe(
     // An embedded guest can't reach other machines, so it owns no moves (and
     // its chat services never sweep any).
     ...(embedded ? {} : { crossMachineHandoffTransport: () => crossMachineHandoffTransport }),
+    ...(embedded ? {} : {
+      readComputerWork: async () => {
+        const readWork = () => pushEveryProject({ check: true });
+        if (!cloudKeepAwake) return await readWork();
+        const { readComputerWorkForDelete } = await import("./services/power/cloudPushWork");
+        return await readComputerWorkForDelete({
+          // A write from another machine counts from its first moment; its hold comes only after ten seconds.
+          readBusy: async () => ({ reasons: restartWouldCut((await cloudKeepAwake.readBusyState()).reasons) }),
+          readWork,
+        });
+      },
+    }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),
     ...(embedded ? {} : { releaseRemoteWorkOfEndedChat: (event: RemoteWorkChatEnded) => releaseRemoteWorkOfEndedChat?.(event) }),
     syncRuntime: {
@@ -39564,6 +39598,7 @@ async function runServe(
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
         projects: () => projectRegistry.list().map((record) => ({
           projectId: record.projectId,
+          rootPath: record.rootPath,
           booted: () => bootedProjectRuntime(record.projectId),
           open: async () => (await scopeRegistry.get(record.projectId)).runtime,
         })),
@@ -39907,18 +39942,15 @@ async function runServe(
       remoteProviderSignIn,
       pushCloudWork: holdCloudWork
         ? async ({ check, message }: { check: boolean; message?: string | null }) => {
-            const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
             return await holdCloudWork(
               "push_work",
               10 * 60_000,
-              () => pushCloudComputerWork({
+              () => pushEveryProject({
                 check,
                 message,
                 ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
-                logger: headlessProjectLogger,
               }),
               { noteUse: !check },
             );
@@ -49605,7 +49637,19 @@ async function runAccountLogin(
       );
     }
 
-    const finishSignedIn = (authStatus: JsonObject): { output: string; exitCode: number } => {
+    const finishSignedIn = async (authStatus: JsonObject): Promise<{ output: string; exitCode: number }> => {
+      // "Signed in" is what the next command will find, not what this sign-in
+      // said about itself: an older brain can answer that without a saved session.
+      const saved = await runAccountAction("status");
+      const isAnotherAccount = asString(saved.userId) !== null
+        && asString(authStatus.userId) !== null
+        && asString(saved.userId) !== asString(authStatus.userId);
+      if (saved.signedIn !== true || isAnotherAccount) {
+        process.stderr.write(
+          `${BRAND.NAME} could not save your sign-in on this computer${isAnotherAccount ? ", so the earlier account is still signed in" : ", so you are not signed in"}. Run \`daex login\` again.\n`,
+        );
+        return { output: formatOutput(saved, options, "account-auth"), exitCode: 1 };
+      }
       const identity = asString(authStatus.email)
         ?? asString(authStatus.name)
         ?? asString(authStatus.userId)
@@ -49633,7 +49677,7 @@ async function runAccountLogin(
       const finalPoll = await runAccountAction(pollAction, { sessionId });
       const finalPollStatus = asString(finalPoll.status);
       const authStatus = isRecord(finalPoll.authStatus) ? finalPoll.authStatus : finalPoll;
-      if (finalPollStatus === "signed_in") return finishSignedIn(authStatus);
+      if (finalPollStatus === "signed_in") return await finishSignedIn(authStatus);
       process.stderr.write(`${BRAND.NAME} account sign-in timed out.\n`);
       return {
         output: formatOutput({ signedIn: false }, options, "account-auth"),
@@ -49679,7 +49723,7 @@ async function runAccountLogin(
         const poll = readDeviceSignInPoll(
           await runAccountAction("pollDeviceLogin", { sessionId: device.sessionId }),
         );
-        if (poll.kind === "signed_in") return finishSignedIn(poll.authStatus);
+        if (poll.kind === "signed_in") return await finishSignedIn(poll.authStatus);
         if (poll.kind === "waiting") {
           intervalSec = poll.intervalSec ?? intervalSec;
           if (Number.isFinite(deadlineMs) && Date.now() >= deadlineMs) {
@@ -49774,7 +49818,7 @@ async function runAccountLogin(
       sleep,
       write: (text) => process.stderr.write(text),
     });
-    if (result.winner === "browser") return finishSignedIn(result.authStatus);
+    if (result.winner === "browser") return await finishSignedIn(result.authStatus);
     if (result.winner === "device") {
       // The other device won. Close this machine's listener first, so the
       // browser tab that is still open here cannot complete a second time.
@@ -49784,7 +49828,7 @@ async function runAccountLogin(
         // The listener expires on its own.
       }
       otherDeviceSessionId = null;
-      return finishSignedIn(result.authStatus);
+      return await finishSignedIn(result.authStatus);
     }
     // The browser sign-in was still open at the deadline: one last look at it.
     if (!result.browserStatus) return timedOut("pollLogin", sessionId);

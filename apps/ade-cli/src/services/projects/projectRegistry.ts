@@ -1339,8 +1339,7 @@ export class ProjectRegistry {
    * read, a change and a rename: without the lock, two writers that overlap
    * each keep their own copy, and the second rename erases what the first one
    * added. Re-entrant in this process (a write that finds a changed id
-   * updates the aliases under the same lock). A lock older than 15 s is
-   * abandoned, since a holder only reads and writes one file.
+   * updates the aliases under the same lock).
    */
   private withRegistryLock<T>(op: string, task: (lockWaitMs: number | null) => T): T {
     const lockPath = `${this.layout.projectsPath}.lock`;
@@ -1354,7 +1353,7 @@ export class ProjectRegistry {
         } finally {
           heldRegistryLocks.delete(lockPath);
         }
-      }, { waitMs: REGISTRY_LOCK_WAIT_MS, staleAfterMs: REGISTRY_LOCK_STALE_MS, label: `the ${BRAND.NAME} project list` });
+      }, { waitMs: REGISTRY_LOCK_WAIT_MS, label: `the ${BRAND.NAME} project list` });
     } catch (error) {
       if (!(error instanceof ExclusiveFileLockTimeoutError)) throw error;
       // A holder that never lets go must not stop ADE from opening projects:
@@ -1410,7 +1409,6 @@ export class ProjectRegistry {
 }
 
 const REGISTRY_LOCK_WAIT_MS = 2_000;
-const REGISTRY_LOCK_STALE_MS = 15_000;
 const heldRegistryLocks = new Set<string>();
 
 export function assertLocalProjectDataAvailable(projectRoot: string): void {

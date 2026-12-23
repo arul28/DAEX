@@ -16,6 +16,7 @@ import {
   warnDevelopmentClerkIgnored,
 } from "../../../../desktop/src/shared/accountDirectory";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
+import { createUnsavedSessionSpare } from "./accountUnsavedSession";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { createSyncCloudRelayStore } from "../sync/syncCloudRelayStore";
 import {
@@ -419,6 +420,13 @@ export function getSharedAccountAuthService(args: {
 
   const service = createAccountAuthService({
     credentialStore: new EncryptedFileCredentialStore({ secretsDir }),
+    unsavedSessionSpare: createUnsavedSessionSpare(new EncryptedFileCredentialStore({
+      secretsDir,
+      credentialsPath: path.join(secretsDir, "account-unsaved-session.v1.enc"),
+      cacheSettledReads: false,
+    }), (op, error) => {
+      args.logger?.warn("account.unsaved_session_failed", { op, error: error instanceof Error ? error.message : String(error) });
+    }),
     getOAuthConfig: () => resolveAccountOAuthConfig({
       env: args.env ?? process.env,
       projectRoots: rootsFor(secretsDir),

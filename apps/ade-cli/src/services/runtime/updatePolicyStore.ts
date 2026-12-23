@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +12,7 @@ import {
   writeFileAtomic,
 } from "../../../../desktop/src/main/services/state/durableFile";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
+import { withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { DEFAULT_ADE_RELEASE_REPO, releaseTagForVersion } from "../../lib/releaseAssets";
 import { isMachineAdeHome, resolveMachineAdeDir } from "../projects/machineLayout";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -221,10 +221,7 @@ function normalizeRawPolicy(raw: Record<string, unknown>): UpdatePolicy {
   };
 }
 
-const POLICY_LOCK_STALE_MS = 15_000;
 const POLICY_LOCK_TIMEOUT_MS = 2_000;
-const POLICY_LOCK_POLL_MS = 15;
-const POLICY_LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export class UpdatePolicyUnrecoverableError extends Error {
   readonly filePath: string;
@@ -237,131 +234,15 @@ export class UpdatePolicyUnrecoverableError extends Error {
   }
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
-function isLockStale(lockPath: string): { stale: boolean; missing: boolean } {
-  try {
-    const stat = fs.statSync(lockPath);
-    const ageMs = Date.now() - stat.mtimeMs;
-    let ownerDead = false;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: unknown };
-      if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid !== process.pid) {
-        ownerDead = !isProcessAlive(parsed.pid);
-      }
-    } catch {
-      // Lock file may be mid-write or corrupt; fall back to mtime age.
-    }
-    return { stale: ageMs >= POLICY_LOCK_STALE_MS || ownerDead, missing: false };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { stale: false, missing: true };
-    }
-    return { stale: false, missing: false };
-  }
-}
-
-/**
- * Reclaims an abandoned lock without deleting a fresh replacement lock created
- * by another writer: reclamation itself is serialized by `<lockPath>.reclaim`,
- * and `lockPath` is re-verified as stale after acquiring `.reclaim`.
- */
-function tryBreakStalePolicyLock(lockPath: string): boolean {
-  const initial = isLockStale(lockPath);
-  if (initial.missing) return true;
-  if (!initial.stale) return false;
-
-  const reclaimPath = `${lockPath}.reclaim`;
-  let reclaimFd: number | null = null;
-  try {
-    reclaimFd = fs.openSync(reclaimPath, "wx", 0o600);
-    fs.closeSync(reclaimFd);
-    reclaimFd = null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
-      try {
-        const stat = fs.statSync(reclaimPath);
-        if (Date.now() - stat.mtimeMs >= POLICY_LOCK_STALE_MS) {
-          fs.unlinkSync(reclaimPath);
-        }
-      } catch {
-        // Reclaimer already finished.
-      }
-    }
-    return false;
-  }
-
-  try {
-    const recheck = isLockStale(lockPath);
-    if (recheck.missing) return true;
-    if (!recheck.stale) return false;
-    try {
-      fs.unlinkSync(lockPath);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException)?.code === "ENOENT";
-    }
-  } finally {
-    try {
-      fs.unlinkSync(reclaimPath);
-    } catch {
-      // Best-effort cleanup.
-    }
-  }
-}
-
 /**
  * Serializes cross-process read-modify-write operations on `<ADE_HOME>/update-policy.json`
  * so concurrent updaters never drop skipped versions or lower `minCompatLevel`.
  */
 function withUpdatePolicyLock<T>(env: NodeJS.ProcessEnv | undefined, fn: () => T): T {
-  const filePath = updatePolicyFilePath(env);
-  const lockPath = `${filePath}.lock`;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + POLICY_LOCK_TIMEOUT_MS;
-  const token = `${process.pid}-${crypto.randomUUID()}`;
-  let acquired = false;
-  while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
-      if (tryBreakStalePolicyLock(lockPath)) continue;
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for machine update policy lock (${lockPath}).`);
-      }
-      Atomics.wait(POLICY_LOCK_WAIT_BUFFER, 0, 0, POLICY_LOCK_POLL_MS);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    if (acquired) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { token?: unknown };
-        if (parsed.token === token) {
-          fs.unlinkSync(lockPath);
-        }
-      } catch {
-        // Lock was already released or replaced.
-      }
-    }
-  }
+  return withExclusiveFileLockSync(`${updatePolicyFilePath(env)}.lock`, fn, {
+    waitMs: POLICY_LOCK_TIMEOUT_MS,
+    label: "the machine update policy lock",
+  });
 }
 
 /**
