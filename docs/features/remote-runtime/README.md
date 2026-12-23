@@ -643,7 +643,9 @@ Each machine connection measures itself; nothing is global.
   it in about 22 s. One check per link runs at a time. The ping uses the open
   connection only (`pingOpenLink`) and never dials.
 - **One dial per machine, staggered across routes.** The 30 s maintenance, a
-  host-return redial and a person's Connect join the dial in flight. Paired
+  host-return redial and a person's Connect join the dial in flight. When a
+  person joined a background dial and it fails, one more dial goes out as
+  theirs (not after a refused SSH key or host key). Paired
   bootstrap (`pairedRuntimeBootstrap.ts`) uses staggered Happy Eyeballs across
   LAN, tailnet and Relay so a blackholed LAN route falls back without waiting
   out its full connect timeout, aborting and closing losing transports before
