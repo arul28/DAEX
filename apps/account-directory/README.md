@@ -1618,6 +1618,8 @@ that can hibernate. A timer, a pending promise or `socket.accept()` in that
 class makes each wait billed again. The number to look at is the object
 duration (GB-seconds) of `ade-account-directory-production`. The Worker reads
 the cursor again after its socket opens, so a change in that gap is not lost.
+There is a limit on open waits for each account (`MAX_WAITS`). Past it, and
+when the object goes away, the answer is a 503 and the app asks again later.
 
 ## GitHub App sign-in
 
