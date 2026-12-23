@@ -603,6 +603,7 @@ import {
   type PermissionLevel,
   type SessionPermissionFields,
 } from "../../../shared/permissionLadder";
+import { PURCHASE_CARD_METADATA_KEY } from "../../../shared/purchaseGuard";
 import {
   compactChatEventForStorage,
   compactRunningCommandOutput,
@@ -5953,12 +5954,13 @@ function hasLivePendingInput(managed: ManagedChatSession | null | undefined): bo
 
 /**
  * A card that stays open after the turn that raised it completes: an Apple
- * plan card (`daex apple plan --ask`) waits for the person while the agent
- * ends its turn, and the person's answer arrives as a message that wakes it.
+ * plan card (`daex apple plan --ask`) or a scout's "Buy this?" card waits for
+ * the person while the agent ends its turn, and the person's answer arrives as
+ * a message that wakes it.
  */
 function cardOutlivesTurn(request: PendingInputRequest | null | undefined): boolean {
   const card = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
-  return Boolean(card && typeof card === "object");
+  return Boolean(card && typeof card === "object") || request?.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true;
 }
 
 function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): boolean {
@@ -7710,9 +7712,9 @@ type ManagedChatSession = {
    * (`ctoReactionFeedbackSinceLastTurn`).
    */
   ctoReactionFeedback?: CtoReactionFeedbackQueue;
-  /** CTO only: debounced silent reaction wake timer, reset on each reaction and cancelled on net no-op or new person message. */
   /** A hand-back note a scout has not read yet, whose turn starts once it is idle (`startHandBackWake`). */
   handBackWakeNote?: string | null;
+  /** CTO only: debounced silent reaction wake timer, reset on each reaction and cancelled on net no-op or new person message. */
   ctoReactionActionPending?: {
     timer: ReturnType<typeof setTimeout>;
     token: number;
@@ -38655,7 +38657,13 @@ export function createAgentChatService(args: {
       if (!note || managed.session.status === "active" || runtimeMidTurn(managed)) return;
       managed.handBackWakeNote = null;
       if (managedSessions.get(sessionId) !== managed || managed.deleted || managed.closed || managed.session.archivedAt
-        || !managed.pendingRestartNote?.includes(note) || hasLivePendingInput(managed)) return;
+        || !managed.pendingRestartNote?.includes(note)) return;
+      // "Buy this?" was about the page before the person took over: the scout
+      // looks at it again, and asks again if it still has to buy.
+      for (const [itemId, pending] of [...managed.localPendingInputs]) {
+        if (pending.request.providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true) cancelLocalPendingInput(managed, itemId);
+      }
+      if (hasLivePendingInput(managed)) return;
       void messageSession({
         sessionId,
         kind: "wake",
@@ -109776,7 +109784,7 @@ ${schedule.prompt}`
     deleteThreadComment,
     listMentionSuggestions,
     listMentionSnapshotRows,
-    messageSession: (messageArgs: AgentChatMessageSessionArgs, options?: { trustedSpawnCompletion?: boolean }) => {
+    messageSession: (messageArgs: AgentChatMessageSessionArgs, options?: Pick<MessageSessionHostOptions, "trustedSpawnCompletion" | "wakeChain">) => {
       noteCliChildSelfReport(messageArgs);
       // A tracked agent CLI takes the text in its terminal (`agentCliSessionActions.ts`).
       return ((cli) => cli

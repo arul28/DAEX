@@ -3410,6 +3410,7 @@ export function ChatBuiltInBrowserPanel({
             pin={remotePin}
             machineName={remoteMachineName}
             tabId={remoteViewTabId}
+            laneId={remoteLaneId}
             yours={remoteTabs.watchedIsYours}
             onClose={() => watchRemoteTab(null)}
             onOpenHere={(url) => {

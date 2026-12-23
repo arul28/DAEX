@@ -33,13 +33,12 @@ import {
 } from "../../../shared/composioConnections";
 import { MAC_APPS_META, type MacAppId } from "../../../shared/types/macAppsIntegration";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { ComposioAppIcon, MacAppIcon } from "../settings/integrations/appIcons";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardHeading, CardReceipt, cardEscapeHandler, useCardAskerName } from "./composerCardParts";
+import { CardBannerButtons, CardError, CardHeading, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 
 const BATCH_COLLAPSE_PREVIEW = 3;
 
@@ -146,8 +145,7 @@ export function ConnectionApprovalComposer({
   const hiddenCount = Math.max(0, card.actions.length - BATCH_COLLAPSE_PREVIEW);
   const visibleActions = expanded ? card.actions : card.actions.slice(0, BATCH_COLLAPSE_PREVIEW);
 
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const askerName = useCardAskerName(askerFamily);
+  const { family: askerFamily, name: askerName } = useCardAsker(request.source, chatProvider);
   const asker = card.askedBy?.trim() || askerName;
   const bgBadge = triggerLabel(card.trigger);
   const accent = hasDelete ? "#DC2626" : visual.accent;
@@ -338,8 +336,7 @@ export function ComposioConnectComposer({
   const scope = useChatRuntimeScope();
   const [opened, setOpened] = useState(false);
   const visual = resolveAppVisual(card.toolkitSlug, "composio");
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = useCardAskerName(askerFamily);
+  const { family: askerFamily, name: asker } = useCardAsker(request.source, chatProvider);
 
   const openSettings = () => {
     navigateToAppTarget({ kind: "settings", entryId: "integrations.apps", machineId: chatSettingsMachineId(scope) });

@@ -28,7 +28,7 @@ type HandoffSessionServices = {
   } | null;
   agentChatService: {
     emitAdeCard: (args: { sessionId: string; card: AdeCardPayload }) => Promise<void>;
-    noteHandBack?: (args: { sessionId: string; note: string; onlyIfIdle?: boolean }) => void;
+    noteHandBack: (args: { sessionId: string; note: string; onlyIfIdle?: boolean }) => void;
   } | null;
 };
 
@@ -157,6 +157,8 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
         failure = error;
       }
     }
+    // Asked again at the next start, but not for ever: the chat can be gone.
+    if (!(Date.parse(event.handoff.startedAt) > Date.now() - FORGET_HANDOFF_AFTER_MS)) forget(event);
     throw failure;
   };
   return (event) => {
@@ -254,7 +256,7 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
     // `daex browser handoff` any more. A running turn has that command's answer.
     if (event.endedBy !== "human" && event.endedBy !== "auto-offer") return;
     try {
-      services.agentChatService?.noteHandBack?.({
+      services.agentChatService?.noteHandBack({
         sessionId: chatSessionId,
         note: `The person handed the browser tab back (tab ${event.tabId}). You asked them: "${event.handoff.reason}". Look at the page before you act.`,
         onlyIfIdle: true,
@@ -272,6 +274,7 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
 export type OpenBrowserHandoff = Pick<BuiltInBrowserHandoffLifecycleEvent, "tabId" | "handoff">;
 export type OpenBrowserHandoffStore = { read: () => OpenBrowserHandoff[]; write: (next: OpenBrowserHandoff[]) => void };
 
+const FORGET_HANDOFF_AFTER_MS = 3 * 24 * 60 * 60_000;
 const BRAIN_SEND_WAITS_MS = [0, 3_000, 15_000, 60_000];
 
 function withoutHandoff(open: OpenBrowserHandoff[], event: OpenBrowserHandoff): OpenBrowserHandoff[] {

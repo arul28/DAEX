@@ -287,6 +287,12 @@ export function botsSnapshot(): Snapshot {
   return snapshot;
 }
 
+/** The scout whose own chat this is, as the list has it now. */
+export function scoutOfChat(sessionId: string): BotId | null {
+  for (const bot of snapshot.byId.values()) if (bot.status?.sessionId === sessionId) return bot.id;
+  return null;
+}
+
 /** An account request can stall with no end of its own, and a chat waits on this one to open. */
 const FIRST_READ_WAIT_MS = 3_000;
 

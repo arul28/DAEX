@@ -14,7 +14,7 @@ import { artifactOwnerChatId } from "../cto/ctoNavigation";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { ToolLogo } from "../terminals/ToolLogos";
 import { sessionToolUseLabel, ToolGlyph } from "../terminals/SessionToolUseMarks";
-import { WorkToolsMaximizeContext } from "../terminals/workToolsMaximize";
+import { ToolRowsAboveContext, WorkToolsMaximizeContext } from "../terminals/workToolsMaximize";
 import { useBrowserSignInWaiting } from "../../state/toolHoldStore";
 import { compareSessionToolUse, sessionToolUseKey } from "../../../shared/sessionToolUse";
 import { CtoOpenWorkList } from "../cto/CtoOpenWorkList";
@@ -246,7 +246,7 @@ export function BotSidePanel({
   const [maximized, setMaximized] = useState(false);
   // A sheet fills its window already, and only a tool can fill the page.
   const canMaximize = !sheet && openTool != null;
-  const maximize = useMemo(() => ({ maximized, setMaximized, canMaximize, previewCard: false, screenTakeOver: false }), [canMaximize, maximized]);
+  const maximize = useMemo(() => (canMaximize ? { maximized, setMaximized } : null), [canMaximize, maximized]);
   useEffect(() => {
     if (!canMaximize) setMaximized(false);
   }, [canMaximize]);
@@ -275,6 +275,7 @@ export function BotSidePanel({
   );
   return (
     <WorkToolsMaximizeContext.Provider value={maximize}>
+      <ToolRowsAboveContext.Provider value>
       <aside
         className="ade-cto-panel"
         data-sheet={sheet ? "true" : undefined}
@@ -331,6 +332,7 @@ export function BotSidePanel({
         </div>
       </aside>
       {moving ? <BotMoveSheet bot={bot} onClose={() => setMoving(false)} /> : null}
+      </ToolRowsAboveContext.Provider>
     </WorkToolsMaximizeContext.Provider>
   );
 }

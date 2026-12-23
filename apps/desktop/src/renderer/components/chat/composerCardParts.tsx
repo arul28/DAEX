@@ -17,7 +17,7 @@ import { ProviderLogo } from "../shared/ProviderLogos";
 import { Banner } from "../ui/notice";
 import { ApprovalText } from "./ApprovalText";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
-import { providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { useChatPaneScope } from "./agentChatApi";
 import { ChatCard, ChatCardRow, ChatCardSub, ChatCardTitle } from "./chatCardPrimitives";
 import "./integrationConnectCard.css";
@@ -108,10 +108,17 @@ export function CardFieldInput({
   );
 }
 
-/** Who a card says asks: in a scout's chat the scout by its name, else the agent. */
-export function useCardAskerName(askerFamily: string): string {
-  const scoutName = useChatPaneScope()?.scoutName;
-  return scoutName || providerDisplayName(askerFamily);
+/**
+ * Who a card says asks: in a scout's chat the scout by its name, else the
+ * agent. `family` is the agent's provider, for its logo.
+ */
+export function useCardAsker(
+  source: string | null | undefined,
+  chatProvider: string | null | undefined,
+): { family: string; name: string; scoutName: string | null } {
+  const scoutName = useChatPaneScope()?.scoutName || null;
+  const family = cardAskerFamily(source, chatProvider);
+  return { family, name: scoutName ?? providerDisplayName(family), scoutName };
 }
 
 /** "Claude asks to connect GitHub", with the asking agent's logo. */

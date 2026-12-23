@@ -166,7 +166,6 @@ struct WorkApplePlanCard: View {
   private let pickKey: String
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
-  @Environment(\.ctoLiveModel) private var scoutLive
   @Environment(\.horizontalSizeClass) private var sizeClass
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -435,7 +434,7 @@ struct WorkApplePlanCard: View {
 
   private var head: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if scoutAvatar != nil, let name = scoutLive?.name, !name.isEmpty {
+      if let name = scoutAvatar?.name, !name.isEmpty {
         Text("\(name) is asking")
           .font(font(12.5))
           .foregroundStyle(WorkApplePlanInk.ink3)

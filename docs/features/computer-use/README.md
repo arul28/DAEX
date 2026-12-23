@@ -414,7 +414,7 @@ client or the phone, and an agent can hand one to them (`daex ui handoff <tool>
 - **Surfaces.** The chat gets a `tool_handoff` card (`ToolHandoffCard.tsx`,
   also drawn for `browser_login_handoff`). The tool's pane shows `ToolHoldBar`
   ("You're in control", elapsed time, note, Done — hand back) in Work
-  (`WorkToolPanelBar`), scouts (`BotComputerPanel`) and Chats
+  (`WorkToolPanelBar`), scouts (`ChatToolHoldStrip` in `BotComputerTools.tsx`) and Chats
   (`ChatToolHoldStrip`). The renderer copy is `state/toolHoldStore.ts`: one
   `listHolds` read when a pane opens, then `tool_hold_changed` events and the
   cards; nothing polls, and a resting DAEX Cloud scout is never asked. The

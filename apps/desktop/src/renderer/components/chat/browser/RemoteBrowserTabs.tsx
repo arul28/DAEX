@@ -75,7 +75,7 @@ type RemoteTabsList = {
 };
 
 /** `desktop`: it answers, but its app (which holds the browser) is not open. `machine`: it does not answer. */
-export type RemoteBrowserSilence = "desktop" | "machine";
+type RemoteBrowserSilence = "desktop" | "machine";
 
 const UNSETTLED_REMOTE_TABS: RemoteTabsList = { tabs: [], presence: [], settled: false, silence: null };
 
@@ -378,6 +378,7 @@ export function RemoteBrowserTabViewer({
   pin,
   machineName,
   tabId,
+  laneId,
   yours = false,
   takeOverAbove = false,
   onClose,
@@ -386,6 +387,8 @@ export function RemoteBrowserTabViewer({
   pin: RemotePin;
   machineName: string;
   tabId: string;
+  /** Whose tab it is: the lane, or the scout. */
+  laneId: string | null;
   /** The tab is the person's (`watchedIsYours`): it starts in control, until the hand back. */
   yours?: boolean;
   /** The row above has a Take over for this tab now, so the picture needs none of its own. */
@@ -489,6 +492,7 @@ export function RemoteBrowserTabViewer({
           const next = await read(
             {
               tabId,
+              laneId,
               maxWidth: 1_440,
               ...(viewport ? { viewport } : {}),
               ...(ifNoneMatch ? { ifNoneMatchCapturedAt: ifNoneMatch } : {}),
@@ -581,7 +585,7 @@ export function RemoteBrowserTabViewer({
       stopUnpark();
       clearTimer();
     };
-  }, [pin.key, tabId]);
+  }, [laneId, pin.key, tabId]);
 
   useEffect(() => {
     // Control that starts with a hand-off never takes the caret from a message being typed.
@@ -617,20 +621,20 @@ export function RemoteBrowserTabViewer({
       ? { type: "httpAuth", challengeId: challenge.id, username: credentials.username, password: credentials.password }
       : { type: "httpAuth", challengeId: challenge.id, cancel: true };
     try {
-      const result = await sendInput({ tabId, event }, pinRef.current);
+      const result = await sendInput({ tabId, laneId, event }, pinRef.current);
       if (!result?.ok) return false;
       setAnsweredAuthId(challenge.id);
       return true;
     } catch {
       return false;
     }
-  }, [tabId]);
+  }, [laneId, tabId]);
 
   const send = useCallback((event: BuiltInBrowserRemoteInputEvent) => {
-    void window.ade?.workTools?.sendBrowserTabInput?.({ tabId, event }, pinRef.current).catch(() => {
+    void window.ade?.workTools?.sendBrowserTabInput?.({ tabId, laneId, event }, pinRef.current).catch(() => {
       // The next frame read decides whether the link is lost.
     });
-  }, [tabId]);
+  }, [laneId, tabId]);
 
   /** Where in the picture (0–1 each way) the pointer is; null outside it. */
   const fractionAt = (event: { clientX: number; clientY: number }): { x: number; y: number } | null => {

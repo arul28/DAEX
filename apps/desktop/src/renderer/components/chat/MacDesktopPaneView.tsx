@@ -64,7 +64,7 @@ import {
 import { MacDesktopFullscreenView } from "./MacDesktopFullscreenView";
 import { CloudMacEmbedView } from "./CloudMacEmbedView";
 import { ScreenStopQuestion } from "./ScreenStopQuestion";
-import { useScreenRowTakeOver } from "../terminals/workToolsMaximize";
+import { useToolRowsAbove } from "../terminals/workToolsMaximize";
 import { ScreenControlButton, ScreenTakeOverLayer } from "./ScreenTakeOver";
 import { WindowsDesktopStateCard } from "./WindowsDesktopStateCard";
 import { LinuxDesktopSetupCard, linuxScreenSetupNeeded } from "./LinuxDesktopSetupCard";
@@ -161,7 +161,7 @@ const MacDesktopWindowCard = memo(function MacDesktopWindowCard({
 
 export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanelController }) {
   // A scout's panel has Take over and Done — hand back in its own rows. Full screen covers those, so it keeps the button.
-  const rowTakeOver = useScreenRowTakeOver();
+  const rowsAbove = useToolRowsAbove();
   const {
     laneId, laneName, sessionId, runtimePin, machineFacts, status, statusError, setStatusError, readError,
     unconfirmed, stopDisplay, stopping, start, starting, gaveUp, notParked, dismissNotParked,
@@ -554,7 +554,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
               onReturn={cloudMacEmbed.watchOnly}
               suffix={suffix}
             />
-          ) : null) : !rowTakeOver && scope === "pane" ? null : (
+          ) : null) : rowsAbove && scope === "pane" ? null : (
             <ScreenControlButton
               driving={iHaveControl}
               busy={busy}

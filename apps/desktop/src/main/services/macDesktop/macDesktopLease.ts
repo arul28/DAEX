@@ -22,9 +22,9 @@ import {
 } from "../../../shared/types/macDesktop";
 import { BRAND } from "../../../shared/brand";
 
-/** Who holds the screen, as a sentence for an agent names them. The app's own label for its person is "You". */
-export function leaseHolderName(label: string | null | undefined): string {
-  return label === "You" ? "The person" : label ?? "Someone";
+/** Who holds the screen, as a sentence for an agent names them: a person's label is for the app ("You", "Your iPhone"). */
+export function leaseHolderName(lease: { holder: MacDesktopLeaseHolderKind; holderLabel: string | null }): string {
+  return lease.holder === "user" ? "The person" : lease.holderLabel ?? "Someone";
 }
 
 export type MacDesktopLeaseGrant = {
@@ -142,7 +142,7 @@ export function createMacDesktopLeaseRegistry(options: { now?: () => number } = 
             ok: false,
             code: MAC_DESKTOP_USER_HAS_CONTROL_CODE,
             lease: toState(current),
-            message: `${leaseHolderName(current.holderLabel)} is driving this display right now. ${BRAND.NAME} will wait for control to come back.`,
+            message: `${leaseHolderName(current)} is driving this display right now. ${BRAND.NAME} will wait for control to come back.`,
           };
         }
         return {
@@ -257,7 +257,7 @@ export function createMacDesktopLeaseRegistry(options: { now?: () => number } = 
             ok: false,
             code: MAC_DESKTOP_USER_HAS_CONTROL_CODE,
             lease: toState(current),
-            message: `${leaseHolderName(current.holderLabel)} is driving this display right now. ${BRAND.NAME} will wait for control to come back.`,
+            message: `${leaseHolderName(current)} is driving this display right now. ${BRAND.NAME} will wait for control to come back.`,
           }
           : {
             ok: false,

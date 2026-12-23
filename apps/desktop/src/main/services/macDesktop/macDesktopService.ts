@@ -2497,7 +2497,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     personControlling(laneId: string): string | null {
       const lease = leases.get(laneId.trim());
       if (lease?.holder !== "user") return null;
-      return `${leaseHolderName(lease.holderLabel)} is driving this lane's screen right now. Try again once they hand control back; observe works meanwhile.`;
+      return `${leaseHolderName(lease)} is driving this lane's screen right now. Try again once they hand control back; observe works meanwhile.`;
     },
     /** The sync half of `getDisplay`, for the prompt gate and the lane marker. */
     hasDisplaySync(laneId: string | null | undefined): boolean {

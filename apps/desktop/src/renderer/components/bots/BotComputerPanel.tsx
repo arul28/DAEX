@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRight, CheckCircle, Globe, Monitor, WarningCircle } from "@phosphor-icons/react";
+import { ArrowRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
 import { cloudAccountComputers } from "../../../shared/cloudComputerLimit";
@@ -48,6 +48,7 @@ type BotComputerView = {
 
 /** While it works, what it has open is read again once its steps pause this long. */
 const WORKING_READ_MS = 1_500;
+const WINDOWS_READ_MS = 700;
 
 /** Its tools' owner; an older home's from what it does say. */
 function seatOwnerOf(view: BotComputerView | null, homePin: OpenProjectBinding | null): BotComputerSeat | null {
@@ -59,7 +60,7 @@ function seatOwnerOf(view: BotComputerView | null, homePin: OpenProjectBinding |
 }
 
 /** What the panel knows about a scout's tools: read once here, shown by its tabs and by the open tool. */
-export type BotComputer = {
+type BotComputer = {
   seat: BotToolSeat;
   /** Its other open tools (a phone, an app, a tool on another machine). */
   uses: SessionToolUse[];
@@ -112,15 +113,22 @@ export function useBotComputer({ bot, home, turnsFinished, turnActive, liveStep,
     void window.ade.bots.call<BotComputerView>({ botId: bot.id, method: "computerView" }, target)
       .then((next) => { if (!cancelled) setView(next ?? null); })
       .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); });
-    // The machines it drives through a work copy (`--machine`) are on its chat's summary.
-    void window.ade.bots.call<AgentChatSessionSummary | null>({ botId: bot.id, method: "chat.getSummary" }, target)
-      .then((summary) => { if (!cancelled) setRemoteWork(Array.isArray(summary?.remoteWork) ? summary.remoteWork : []); })
-      .catch(() => {});
     return () => { cancelled = true; };
     // Keyed on the home's key: a rebuilt target for the same home reads nothing again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bot.id, home.key, turnsFinished, attempt]);
   const watching = openTool != null;
+  // The machines it drives through a work copy (`--machine`) are on its chat's
+  // summary. Only an open tool shows them.
+  useEffect(() => {
+    if (!target || !watching) return undefined;
+    let cancelled = false;
+    void window.ade.bots.call<AgentChatSessionSummary | null>({ botId: bot.id, method: "chat.getSummary" }, target)
+      .then((summary) => { if (!cancelled) setRemoteWork(Array.isArray(summary?.remoteWork) ? summary.remoteWork : []); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bot.id, home.key, turnsFinished, attempt, watching]);
   useEffect(() => {
     if (!turnActive || !watching) return undefined;
     const timer = setTimeout(readAgain, WORKING_READ_MS);
@@ -147,10 +155,19 @@ export function useBotComputer({ bot, home, turnsFinished, turnActive, liveStep,
   useEffect(() => {
     const api = window.ade.macDesktop;
     if (!api || !pin || !ownerId) return undefined;
-    return api.onEvent((event) => {
-      if (event.type === "display-created" ? event.display.laneId === ownerId
-        : (event.type === "display-destroyed" || event.type === "windows-changed") && event.laneId === ownerId) readAgain();
+    // An app that starts moves its windows many times: one read for the burst.
+    let timer: number | null = null;
+    const stop = api.onEvent((event) => {
+      const own = event.type === "display-created" ? event.display.laneId === ownerId
+        : (event.type === "display-destroyed" || event.type === "windows-changed") && event.laneId === ownerId;
+      if (!own) return;
+      if (timer != null) window.clearTimeout(timer);
+      timer = window.setTimeout(readAgain, event.type === "windows-changed" ? WINDOWS_READ_MS : 0);
     }, pin);
+    return () => {
+      stop();
+      if (timer != null) window.clearTimeout(timer);
+    };
     // Keyed on the pin's key: a rebuilt pin for the same copy subscribes nothing again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerId, pin?.key, readAgain]);
@@ -178,19 +195,20 @@ export function useBotComputer({ bot, home, turnsFinished, turnActive, liveStep,
   }, [onOpenTool, openGone]);
   // While a tool is on screen, the one the scout hands over (or the person takes from a card) comes
   // up in its place. On another tab only its mark shows: the person's reading is not taken away.
-  const heldTool = useMemo(() => {
+  const held = useMemo(() => {
     for (const [kind, hold] of holds) {
-      if (kind === "browser" || kind === "screen") return `${kind}\n${hold.holdId}`;
+      if (kind === "browser" || kind === "screen") return { tool: kind as string, holdId: hold.holdId };
       const use = uses.find((entry) => entry.tool === HELD_USE_TOOL[kind] && !entry.machineKey?.trim());
-      if (use) return `${sessionToolUseKey(use)}\n${hold.holdId}`;
+      if (use) return { tool: sessionToolUseKey(use), holdId: hold.holdId };
     }
     return null;
   }, [holds, uses]);
+  const heldTool = held?.tool ?? null;
   useEffect(() => {
-    if (heldTool && watching) onOpenTool(heldTool.slice(0, heldTool.lastIndexOf("\n")));
+    if (heldTool && watching) onOpenTool(heldTool);
     // Keyed on the hold: coming to the tools later keeps the tab the person pressed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [heldTool, onOpenTool]);
+  }, [heldTool, held?.holdId, onOpenTool]);
 
   return {
     seat: {
@@ -234,23 +252,22 @@ export function BotToolPage({ computer, tool, takeOverSlot, onMove }: {
   const { seat, uses, remoteWork, homePin, laneId } = computer;
   const { bot, home } = seat;
   const own = isBotComputerTool(tool) ? tool : null;
-  const icon = own === "browser" ? <Globe size={22} weight="duotone" /> : <Monitor size={22} weight="duotone" />;
   const name = own === "browser" ? "browser" : "screen";
   if (home.kind === "none") {
     return (
-      <BotToolEmpty icon={icon} title={`${bot.name} has no computer yet`} hint="Give it one, and its browser and screen open here.">
+      <BotToolEmpty tool={tool} title={`${bot.name} has no computer yet`} hint="Give it one, and its browser and screen open here.">
         <button type="button" className="kit-btn" data-size="sm" onClick={onMove}>Choose a computer</button>
       </BotToolEmpty>
     );
   }
-  if (home.offline) return <BotToolEmpty icon={icon} title={`${home.label} isn't connected`} hint={`Its ${name} opens here when that computer is back.`} />;
+  if (home.offline) return <BotToolEmpty tool={tool} title={`${home.label} isn't connected`} hint={`Its ${name} opens here when that computer is back.`} />;
   if (home.resting) {
-    return <BotToolEmpty icon={icon} title={`Its ${name} opens while it works`} hint={`Send ${bot.name} a message to start its ${BRAND.CLOUD_NAME} computer.`} />;
+    return <BotToolEmpty tool={tool} title={`Its ${name} opens while it works`} hint={`Send ${bot.name} a message to start its ${BRAND.CLOUD_NAME} computer.`} />;
   }
   // A failed re-read keeps the view it had, so a take-over shown in it stays put.
   if (computer.error) {
     return (
-      <BotToolEmpty icon={icon} title={`Couldn't load what ${bot.name} has open`} hint={computer.error}>
+      <BotToolEmpty tool={tool} title={`Couldn't load what ${bot.name} has open`} hint={computer.error}>
         <button type="button" className="kit-btn" data-size="sm" onClick={computer.retry} data-testid="bot-computer-read-failed">Try again</button>
       </BotToolEmpty>
     );
@@ -268,7 +285,7 @@ export function BotToolPage({ computer, tool, takeOverSlot, onMove }: {
     );
   }
   const use = uses.find((entry) => sessionToolUseKey(entry) === tool) ?? null;
-  if (!use) return <BotToolEmpty icon={icon} title="Connecting…" />;
+  if (!use) return <BotToolEmpty tool={tool} title="Connecting…" />;
   return (
     <BotToolViewer
       key={sessionToolUseKey(use)}
@@ -385,7 +402,7 @@ function BotToolViewer({
     cannot = `It has no live view here. Ask ${bot.name} for a screenshot.`;
   }
   if (!props || !mapped) {
-    return <BotToolEmpty icon={<Monitor size={22} weight="duotone" />} title={sessionToolUseLabel(use)} hint={cannot ?? "It has no live view here."} />;
+    return <BotToolEmpty tool={use.tool} title={sessionToolUseLabel(use)} hint={cannot ?? "It has no live view here."} />;
   }
   const Panel = WORK_TOOL_COMPONENTS[mapped.tool];
   return (

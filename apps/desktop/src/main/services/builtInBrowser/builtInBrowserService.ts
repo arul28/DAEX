@@ -17,6 +17,7 @@ import { applyOsSpellCheckerLanguages } from "../window/spellCheckerLanguages";
 import { fillNewLogin, fillSavedLogin as fillSavedLoginInPage, type PasswordFillPage } from "../passwords/passwordPageFill";
 import {
   keyMayBuy,
+  probeStoppedAtFrame,
   purchaseProbeExpression,
   purchaseStepOfProbe,
   withPurchaseGuard,
@@ -8598,7 +8599,7 @@ function createBuiltInBrowserWindowService(args: {
     `The screenshot is blank: tab ${tab.id} is hidden (opened with --no-panel, or not shown in the browser pane), `
     + `and it painted nothing in the ${Math.round(HIDDEN_TAB_PAINT_BUDGET_MS / 1000)} s ${BRAND.NAME} drew it for this capture. `
     + `A slow app may still be starting. `
-    + `Keep the ${BRAND.NAME} window on screen, or show the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
+    + `${standIn.supported ? "Show" : `Keep the ${BRAND.NAME} window on screen, or show`} the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
 
   /**
    * Emulating tabs go through CDP first: `capturePage` reads the view's
@@ -8816,11 +8817,28 @@ function createBuiltInBrowserWindowService(args: {
     point: { x: number; y: number } | null,
     key: string | null,
     element: BuiltInBrowserElementSnapshot | null,
-  ): Promise<PurchaseStep | null> =>
-    purchaseStepOfProbe(
-      await evaluateInTab(cdpEvaluateDeps, tab.webContents, purchaseProbeExpression(point, key), "Purchase check failed.").catch(() => null),
-      demoElementLabel(element),
-    );
+  ): Promise<PurchaseStep | null> => {
+    const wc = tab.webContents;
+    // A check that fails still reads the element's own name; the press is not held back.
+    const failed = (error: unknown): null => {
+      logger()?.warn("built_in_browser.purchase_check_failed", { tabId: tab.id, error: error instanceof Error ? error.message : String(error) });
+      return null;
+    };
+    const probe = await evaluateInTab(cdpEvaluateDeps, wc, purchaseProbeExpression(point, key), "Purchase check failed.").catch(failed);
+    const readInFrame = async (sessionId: string | undefined, at: { x: number; y: number } | null): Promise<unknown> => {
+      if (!sessionId) return null;
+      const read = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate", {
+        expression: purchaseProbeExpression(at, key),
+        returnByValue: true,
+        silent: true,
+      }, sessionId);
+      return read.result?.value ?? null;
+    };
+    const inFrame = !probeStoppedAtFrame(probe) ? null : await withTemporaryDebugger(wc, () => (point
+      ? pointFrameInput.withPointSession(wc, point, async (target) => await readInFrame(target?.sessionId, target?.point ?? null), true)
+      : focusedFrameInput.withInputSession(wc, (sessionId) => readInFrame(sessionId, null), true))).catch(failed);
+    return purchaseStepOfProbe(probe, demoElementLabel(element), inFrame);
+  };
 
   async function click(input: BuiltInBrowserClickArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before clicking.");

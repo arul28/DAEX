@@ -225,6 +225,11 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
     const value = optionalString(args, "chatSessionId");
     return value ? { chatSessionId: value } : {};
   };
+  /** The brain's own stamp on a scout's press; the RPC server drops a caller's copy. */
+  const purchaseGuard = (args: unknown): { purchaseGuard?: PurchaseGuard } => {
+    const guard = readPurchaseGuard(args);
+    return guard ? { purchaseGuard: guard } : {};
+  };
   /**
    * Who is asking, when it is not a chat.
    *
@@ -233,11 +238,6 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
    * has to be able to say which holder it is. It authorizes nothing by itself —
    * the service still refuses an id that does not hold the lease.
    */
-  /** The brain's own stamp on a scout's press; the RPC server drops a caller's copy. */
-  const purchaseGuard = (args: unknown): { purchaseGuard?: PurchaseGuard } => {
-    const guard = readPurchaseGuard(args);
-    return guard ? { purchaseGuard: guard } : {};
-  };
   const controllerId = (args: unknown): { controllerId?: string; holderId?: string } => {
     const value = optionalString(args, "controllerId");
     return { ...(value ? { controllerId: value } : {}), ...trustedHolderId(args) };

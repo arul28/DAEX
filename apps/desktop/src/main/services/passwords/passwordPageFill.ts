@@ -211,7 +211,7 @@ export async function fillSavedLogin(
   }
   if (filled.length === 0) {
     throw new AdeExpectedError(fields?.code
-      ? `${site} asks for a code, and the saved login has no authenticator. Read the code from Messages or email (\`ade code wait\`), then type it.`
+      ? `${site} asks for a code, and the saved login has no authenticator. Read the code from Messages or email (\`${BRAND.CLI} code wait\`), then type it.`
       : `No sign-in fields were found on ${site}.`, "user");
   }
   return { site, username: picked.username ?? values.username, filled, itemId: picked.itemId };
@@ -242,7 +242,7 @@ export async function fillNewLogin(
   }
   const username = stringOrNull(input.username) ?? fields.username;
   if (username && (await passwords.loginsForPage(pageUrl, { exactOrigin: true })).some((login) => login.username === username)) {
-    throw new AdeExpectedError(`Passwords already has a login for ${username} on ${site}. Sign in with \`ade browser signin\`; the person can change it in Settings › Passwords & Secrets.`, "user");
+    throw new AdeExpectedError(`Passwords already has a login for ${username} on ${site}. Sign in with \`${BRAND.CLI} browser signin\`; the person can change it in Settings › Passwords & Secrets.`, "user");
   }
   const password = generateSitePassword(fields.maxLength >= 12 ? Math.min(20, fields.maxLength) : 20);
   const fieldSelector = (index: number) => `[data-ade-fill-target="new-password-${index}"]`;

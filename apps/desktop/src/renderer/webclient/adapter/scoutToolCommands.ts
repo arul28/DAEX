@@ -8,19 +8,19 @@
  * take-overs (`BOT_TOOL_ACTIONS`). This stands in for the command caller there,
  * so a namespace is written once and never asks whose tool it is.
  *
- * The pane names a scout by passing its id as the `laneId`. A call that names
- * only a tab or a chat goes to the scout that tab or chat was last seen with,
- * and one about the computer itself (a screen's one-time setup) to any scout
- * who lives there.
+ * The pane names a scout by passing its id as the `laneId`; a call that names
+ * only a chat is that scout's own chat. One about the computer itself (a
+ * screen's one-time setup, "someone watches") goes to any scout who lives there.
  */
 import { BOTS_SCOPE_PROJECT_ID, isBotToolAction } from "../../../shared/botScreen";
 import { isBotId } from "../../../shared/types/bots";
+import { scoutOfChat } from "../../state/botsStore";
 import { UnsupportedRemoteCommandError, type CommandCaller } from "./infra/commandCaller";
 import type { AdapterInfra } from "./types";
 
-export const BOT_TOOL_CALL = "bots.toolCall";
+const BOT_TOOL_CALL = "bots.toolCall";
 
-export type ToolCommands = Pick<CommandCaller, "call" | "hasAction">;
+type ToolCommands = Pick<CommandCaller, "call" | "hasAction">;
 
 export function inBotsScope(infra: Pick<AdapterInfra, "state">): boolean {
   return infra.state.getProjectId() === BOTS_SCOPE_PROJECT_ID;
@@ -30,31 +30,14 @@ const text = (value: unknown): string | null => (typeof value === "string" && va
 
 export function scoutAwareToolCommands(infra: Pick<AdapterInfra, "commands" | "state">): ToolCommands {
   const { commands } = infra;
-  /** The scout each tab and chat belongs to, from the calls that named both. */
-  const scoutOf = new Map<string, string>();
   let lastScout: string | null = null;
 
   const scoutFor = (args: Record<string, unknown>): string | null => {
-    const named = text(args.laneId);
-    if (named && isBotId(named)) {
-      const chat = text(args.chatSessionId);
-      if (chat) scoutOf.set(chat, named);
-      lastScout = named;
-      return named;
-    }
-    const tabId = text(args.tabId);
+    const lane = text(args.laneId);
     const chat = text(args.chatSessionId);
-    if (tabId) return scoutOf.get(tabId) ?? null;
-    return chat ? scoutOf.get(chat) ?? null : lastScout;
-  };
-
-  const rememberTabs = (botId: string, answer: unknown): void => {
-    const tabs = (answer as { browser?: { tabs?: Array<{ id?: unknown }> } | null } | null)?.browser?.tabs;
-    if (!Array.isArray(tabs)) return;
-    for (const tab of tabs) {
-      const id = text(tab?.id);
-      if (id) scoutOf.set(id, botId);
-    }
+    const scout = lane && isBotId(lane) ? lane : chat ? scoutOfChat(chat) : null;
+    if (scout) lastScout = scout;
+    return scout ?? (lane || chat || text(args.tabId) ? null : lastScout);
   };
 
   const call = (async (action: string, args: Record<string, unknown> | undefined, options: Parameters<CommandCaller["call"]>[2]) => {
@@ -64,9 +47,7 @@ export function scoutAwareToolCommands(infra: Pick<AdapterInfra, "commands" | "s
       if (!("fallback" in options) || options.authoritative) throw new UnsupportedRemoteCommandError(action);
       return typeof options.fallback === "function" ? await options.fallback() : options.fallback;
     }
-    const answer = await commands.call(BOT_TOOL_CALL, { botId, action, args: args ?? {} }, options as never);
-    if (action === "workTools.getLaneState") rememberTabs(botId, answer);
-    return answer;
+    return await commands.call(BOT_TOOL_CALL, { botId, action, args: args ?? {} }, options as never);
   }) as CommandCaller["call"];
 
   return {

@@ -1291,8 +1291,7 @@ final class AccessibilityDriver {
     /// One key, by name, to one process.
     func press(pid: pid_t, key: String, modifiers: [String]) throws {
         guard let keyCode = KeyCodes.code(for: key) else {
-            // `_`, `?`, `é`: a character with no key of its own here is typed.
-            if key.count == 1, KeyCodes.flags(for: modifiers).subtracting(.maskShift).isEmpty {
+            if KeyCodes.isTyped(key, modifiers: modifiers) {
                 return try postText(pid: pid, text: key)
             }
             throw DriverError(
@@ -1445,6 +1444,11 @@ final class AccessibilityDriver {
 /// ANSI layout codes, which is what `CGEvent(keyboardEventSource:virtualKey:)`
 /// wants regardless of the user's layout — the layout is applied downstream.
 enum KeyCodes {
+    /// `_`, `?`, `é`: a character with no key of its own here is typed as text.
+    static func isTyped(_ key: String, modifiers: [String]) -> Bool {
+        key.count == 1 && flags(for: modifiers).subtracting(.maskShift).isEmpty
+    }
+
     static let table: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
         "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,

@@ -321,11 +321,11 @@ struct MacDesktopViewer: View {
       // NoMac's picture needs no connection to the lane's machine; only control does.
       cloudMacStage(display)
     } else if !syncService.supportsMacDesktopStream(laneId: laneId) {
-      stageMessage(syncService.isLaneMachineConnected(laneId: laneId)
+      MacDesktopStageMessage(text: syncService.isLaneMachineConnected(laneId: laneId)
         ? "Live video isn't available from \(syncService.laneMachineName(laneId: laneId))."
         : "Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
     } else if desktop?.supported == false {
-      stageMessage("A lane screen can't run on \(syncService.laneMachineName(laneId: laneId)).")
+      MacDesktopStageMessage(text: "A lane screen can't run on \(syncService.laneMachineName(laneId: laneId)).")
     } else if let display = desktop?.display {
       if let session {
         ZStack {
@@ -348,7 +348,7 @@ struct MacDesktopViewer: View {
           )
         }
       } else if !syncService.isLaneMachineConnected(laneId: laneId) {
-        stageMessage("Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
+        MacDesktopStageMessage(text: "Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
       } else {
         ProgressView().tint(.white)
       }
@@ -397,7 +397,7 @@ struct MacDesktopViewer: View {
       }
     case .error(let message):
       VStack(spacing: 12) {
-        stageMessage(message)
+        MacDesktopStageMessage(text: message)
         Button {
           ADEHaptics.light()
           cloudMac.retry()
@@ -415,7 +415,7 @@ struct MacDesktopViewer: View {
     default:
       VStack(spacing: 10) {
         ProgressView().tint(.white)
-        stageMessage("Opening the Mac's screen…")
+        MacDesktopStageMessage(text: "Opening the Mac's screen…")
       }
     }
   }
@@ -461,46 +461,23 @@ struct MacDesktopViewer: View {
   }
   #endif
 
-  /// "The macOS desktop is off." and Start, like the Apple Off card. The poll brings
-  /// the display in once the host has made it.
+  /// "The macOS desktop is off." and Start. The poll brings the display in once the host has made it.
   private var offCard: some View {
-    VStack(spacing: 12) {
-      if starting {
-        ProgressView().tint(.white)
-      }
-      stageMessage(macDesktopOffCardMessage(
+    let canStart = syncService.laneCommandDescriptor("macDesktop.start", laneId: laneId)?.policy.allowsPhone == true
+    return MacDesktopOffCard(
+      message: macDesktopOffCardMessage(
         starting: starting,
         error: startError,
-        canStart: syncService.laneCommandDescriptor("macDesktop.start", laneId: laneId)?.policy.allowsPhone == true,
+        canStart: canStart,
         hostIsWindows: desktop?.windowsDesktop != nil,
         hostIsLinux: desktop?.linuxDesktop != nil,
         pcOperation: desktop?.windowsDesktop?.operation?.kind
-      ))
-      if !starting && syncService.laneCommandDescriptor("macDesktop.start", laneId: laneId)?.policy.allowsPhone == true && desktop?.windowsDesktop?.operation == nil {
-        Button {
-          ADEHaptics.light()
-          startDesktop()
-        } label: {
-          Text("Start")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 9)
-            .background(Color.white.opacity(0.16), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!syncService.isLaneMachineConnected(laneId: laneId))
-        .accessibilityHint("Starts this lane's screen on its machine")
-      }
-    }
-  }
-
-  private func stageMessage(_ text: String) -> some View {
-    Text(text)
-      .font(.footnote)
-      .foregroundStyle(.white.opacity(0.85))
-      .multilineTextAlignment(.center)
-      .padding(.horizontal, 32)
+      ),
+      starting: starting,
+      offersStart: canStart && desktop?.windowsDesktop?.operation == nil,
+      connected: syncService.isLaneMachineConnected(laneId: laneId),
+      onStart: startDesktop
+    )
   }
 
   // MARK: - Menu
@@ -1004,57 +981,5 @@ struct MacDesktopViewer: View {
           syncService.isLaneMachineConnected(laneId: laneId)
     else { return }
     Task { await current.start(using: syncService) }
-  }
-}
-
-/// Reconnect in the menu, shown only when the status card offers one. Its own
-/// view so it observes the session's phase.
-private struct MacDesktopViewerReconnectRow: View {
-  @ObservedObject var session: MacDesktopLiveSession
-  let onReconnect: () -> Void
-
-  var body: some View {
-    if macDesktopViewerOverlay(phase: session.phase, hasFrame: session.hasFrame, hostError: nil)?.offersReconnect == true {
-      LiveStageMenuRow(title: "Reconnect", systemImage: "arrow.clockwise", action: onReconnect)
-    }
-  }
-}
-
-/// The status card over the picture: connecting, stopped, or failed.
-struct MacDesktopViewerStatusOverlay: View {
-  @ObservedObject var session: MacDesktopLiveSession
-  let hostError: String?
-  let onReconnect: () -> Void
-
-  var body: some View {
-    if let overlay = macDesktopViewerOverlay(phase: session.phase, hasFrame: session.hasFrame, hostError: hostError, hostName: session.hostName) {
-      VStack(spacing: 12) {
-        if overlay.busy {
-          ProgressView().tint(.white)
-        }
-        Text(overlay.message)
-          .font(.footnote)
-          .foregroundStyle(.white.opacity(0.85))
-          .multilineTextAlignment(.center)
-          .padding(.horizontal, 32)
-        if overlay.offersReconnect {
-          Button {
-            ADEHaptics.light()
-            onReconnect()
-          } label: {
-            Text("Reconnect")
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 18)
-              .padding(.vertical, 9)
-              .background(Color.white.opacity(0.16), in: Capsule())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.vertical, 18)
-      .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-      .padding(.horizontal, 24)
-    }
   }
 }

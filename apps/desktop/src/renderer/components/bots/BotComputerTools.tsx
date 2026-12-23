@@ -24,7 +24,7 @@ const ChatBuiltInBrowserPanel = lazy(() => import("../chat/ChatBuiltInBrowserPan
 const PIN_WAIT_MS = 4_000;
 
 /** The two tools every scout has, open or not. */
-export type BotComputerTool = "browser" | "screen";
+type BotComputerTool = "browser" | "screen";
 
 export function isBotComputerTool(tool: string | null): tool is BotComputerTool {
   return tool === "browser" || tool === "screen";
@@ -91,8 +91,9 @@ export function botToolTabTitle(tool: BotComputerTool, seat: Pick<BotToolSeat, "
 }
 
 /** The whole pane with nothing to show: what it is, the one next step, and its button when there is one. */
-export function BotToolEmpty({ icon, title, hint, children, testId }: {
-  icon: React.ReactNode;
+export function BotToolEmpty({ tool, title, hint, children, testId }: {
+  /** Its browser; anything else shows a screen. */
+  tool: string;
   title: string;
   hint?: string | null;
   children?: React.ReactNode;
@@ -100,7 +101,7 @@ export function BotToolEmpty({ icon, title, hint, children, testId }: {
 }) {
   return (
     <div className="ade-bot-pane-empty" data-testid={testId ?? "bot-tool-empty"}>
-      <span aria-hidden>{icon}</span>
+      <span aria-hidden>{tool === "browser" ? <Globe size={22} weight="duotone" /> : <Monitor size={22} weight="duotone" />}</span>
       <p>{title}</p>
       {hint ? <p className="ade-bot-pane-hint">{hint}</p> : null}
       {children}
@@ -120,10 +121,9 @@ export function BotToolPane({ seat, tool, remoteWork, loading, takeOverSlot }: {
 }) {
   const { bot, home, owner, pin, sessionId, browserUse } = seat;
   if (!owner || !pin) {
-    const icon = tool === "browser" ? <Globe size={22} weight="duotone" /> : <Monitor size={22} weight="duotone" />;
-    if (loading) return <BotToolEmpty icon={icon} title="Connecting…" />;
-    if (!owner) return <BotToolEmpty icon={icon} title={`${home.label} needs an update`} hint={`Update ${BRAND.NAME} there to open ${bot.name}'s ${tool} here.`} />;
-    return <NoPinLine icon={icon} title={`${bot.project?.name ?? "Its project"} isn't open`} hint={`Open it in ${BRAND.NAME} on ${home.kind === "this" ? "this computer" : home.label}, then try again.`} />;
+    if (loading) return <BotToolEmpty tool={tool} title="Connecting…" />;
+    if (!owner) return <BotToolEmpty tool={tool} title={`${home.label} needs an update`} hint={`Update ${BRAND.NAME} there to open ${bot.name}'s ${tool} here.`} />;
+    return <NoPinLine tool={tool} title={`${bot.project?.name ?? "Its project"} isn't open`} hint={`Open it in ${BRAND.NAME} on ${home.kind === "this" ? "this computer" : home.label}, then try again.`} />;
   }
   const onScreen = tool === "screen" || browsesOnItsScreen(seat);
   const workTool = onScreen ? screenToolOf(seat) : "browser";
@@ -149,13 +149,13 @@ export function BotToolPane({ seat, tool, remoteWork, loading, takeOverSlot }: {
 }
 
 /** The home's project is still being found; one that is not there says what to do. */
-function NoPinLine({ icon, title, hint }: { icon: React.ReactNode; title: string; hint: string }) {
+function NoPinLine({ tool, title, hint }: { tool: BotComputerTool; title: string; hint: string }) {
   const [late, setLate] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setLate(true), PIN_WAIT_MS);
     return () => clearTimeout(timer);
   }, []);
-  return <BotToolEmpty icon={icon} title={late ? title : "Connecting…"} hint={late ? hint : null} />;
+  return <BotToolEmpty tool={tool} title={late ? title : "Connecting…"} hint={late ? hint : null} />;
 }
 
 type PaneProps = { seat: BotToolSeat; owner: BotComputerSeat; pin: OpenProjectBinding; remoteWork: AgentChatRemoteWorkUse[] };
@@ -185,7 +185,7 @@ function BotBrowserPane({ seat, owner, pin, remoteWork }: PaneProps) {
     return <Browser {...botToolPanelProps({ laneId: owner.ownerId, runtimePin: pin, sessionId: seat.sessionId, remoteWork, hostPlatform: seat.platform })} />;
   }
   if (pin.kind === "remote") return <BotRemoteBrowser seat={seat} owner={owner} pin={pin} />;
-  if (!seat.browserRoot) return <BotToolEmpty icon={<Globe size={22} weight="duotone" />} title={`Restart ${BRAND.NAME} to open its browser here`} />;
+  if (!seat.browserRoot) return <BotToolEmpty tool="browser" title={`Restart ${BRAND.NAME} to open its browser here`} />;
   return (
     <Suspense fallback={null}>
       <ChatBuiltInBrowserPanel
@@ -217,7 +217,7 @@ function BotRemoteBrowser({ seat, owner, pin }: { seat: BotToolSeat; owner: BotC
       : silence === "machine" ? [`${home.label} isn't answering`, "Trying again. Its pages show here when it answers."]
       : silence === "desktop" ? [`${BRAND.NAME} isn't open on ${home.label}`, `${bot.name}'s browser is part of the ${BRAND.NAME} app. Open the app there to see its pages.`]
       : ["No pages open", `Ask ${bot.name} to open a website. It shows here, and you can take over to sign in.`];
-    return <BotToolEmpty icon={<Globe size={22} weight="duotone" />} title={line!} hint={hint} testId="bot-remote-browser-empty" />;
+    return <BotToolEmpty tool="browser" title={line!} hint={hint} testId="bot-remote-browser-empty" />;
   }
   const busy = new Set(presence.map((entry) => entry.tabId).filter(Boolean));
   return (
@@ -240,12 +240,13 @@ function BotRemoteBrowser({ seat, owner, pin }: { seat: BotToolSeat; owner: BotC
             pin={pin}
             machineName={home.label}
             tabId={watchedTabId}
+            laneId={owner.ownerId}
             yours={watchedIsYours}
             takeOverAbove={!heldByPerson && tabs.some((tab) => tab.id === watchedTabId && tab.ownerChatSessionId === sessionId)}
             onClose={() => watch(null)}
             onOpenHere={(url) => openUrlInAdeBrowser(url, { runtimePin: pin })}
           />
-        ) : <BotToolEmpty icon={<Globe size={22} weight="duotone" />} title="Pick a page to watch it" />}
+        ) : <BotToolEmpty tool="browser" title="Pick a page to watch it" />}
       </div>
     </div>
   );

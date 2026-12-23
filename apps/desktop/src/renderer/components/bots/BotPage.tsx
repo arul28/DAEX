@@ -395,7 +395,7 @@ function BotPageBody({
   const queued = useBotSendQueued(botId);
   const working = live.turnActive || (home.resting && bot.status?.working === true);
   const needsYou = live.awaitingInput || bot.status?.needsYou === true;
-  useJoinBusyCloudHome(home, queued || working || needsYou);
+  useJoinBusyCloudHome(home, { busy: queued || working, waiting: needsYou, statusAt: bot.status?.updatedAt ?? null });
   // A home this window is not connected to can still be on: the account's list says so.
   const { machines: accountMachines } = useAccountMachines(home.offline);
   const homeAwake = awakeHomeMachine(bot, home, accountMachines);

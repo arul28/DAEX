@@ -2069,7 +2069,7 @@ declare global {
          * dropped), or `unsupported` with why (`older_home`: keep the buffer
          * read).
          */
-        onChatEvent?: (
+        onChatEvent: (
           botId: BotId,
           target: BotMachineTarget,
           cb: (payload: BotChatPushPayload) => void,
@@ -6423,11 +6423,13 @@ declare global {
         /**
          * A browser tab's newest frame on the pinned machine; renews a short
          * watch there. `viewport`: lay the page out at the viewer's size while
-         * it watches (an older machine ignores it).
+         * it watches (an older machine ignores it). `laneId`: whose tab it is
+         * (a scout's id for a scout's), which a scout's home needs over sync.
          */
         readBrowserTabFrame: (
           args: {
             tabId: string;
+            laneId?: string | null;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
@@ -6436,7 +6438,7 @@ declare global {
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
-          args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+          args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
           pin?: OpenProjectBinding | null,
         ) => Promise<{ ok: boolean }>;
         /** Dev servers on the lane's machine, for the Browser on any machine. */

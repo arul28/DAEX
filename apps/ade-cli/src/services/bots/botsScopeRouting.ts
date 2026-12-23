@@ -87,6 +87,22 @@ export function botsScopeProjectCommandRefusal(method: string, params: Record<st
 }
 
 /**
+ * Whose screen and browser tabs a chat acts on: its lane's on a project
+ * runtime; in the bots scope its scout's (`seatOwnerOfChat`), never the one
+ * lane every scout's chat shares there.
+ */
+export function chatSeatOwnerId(
+  runtime: {
+    seatOwnerOfChat?: ((chatSessionId: string) => string | null) | null;
+    sessionService: { get(sessionId: string): { laneId?: string | null } | null | undefined };
+  },
+  chatSessionId: string,
+): string | null {
+  if (runtime.seatOwnerOfChat) return runtime.seatOwnerOfChat(chatSessionId);
+  return runtime.sessionService.get(chatSessionId)?.laneId?.trim() || null;
+}
+
+/**
  * What the person's own client (no chat, the trusted role; this computer's
  * DAEX or another of their computers over its paired link) may do in the bots
  * scope: use a scout's tools as it uses a project chat's. That is the scout's

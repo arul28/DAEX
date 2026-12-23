@@ -874,8 +874,13 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     point: { x: number; y: number } | null,
     key: string | null,
     element: AppControlElementSnapshot | null,
-  ): Promise<PurchaseStep | null> =>
-    purchaseStepOfProbe(await evaluatePage(client)(purchaseProbeExpression(point, key)).catch(() => null), demoElementLabel(element));
+  ): Promise<PurchaseStep | null> => {
+    const probe = await evaluatePage(client)(purchaseProbeExpression(point, key)).catch((error: unknown) => {
+      deps.logger.warn("app_control.purchase_check_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    return purchaseStepOfProbe(probe, demoElementLabel(element));
+  };
 
   const agentClick = async (input: AppControlAgentClickArgs): Promise<AppControlAgentActionResult> =>
     withPurchaseGuard(input, (checkPurchase) => runAgentAction("dragPath" in input ? "drag" : "click", input, async (client, session, tracker) => {
@@ -1018,7 +1023,9 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       } else {
         await captureActionBaseline(client, input, tracker);
       }
-      if (keyMayBuy(key)) await checkPurchase(() => purchaseAt(client, null, key, null));
+      // The name of a button in a frame the page check cannot read; a text field's name presses nothing.
+      const pressed = element && !/^(?:input|textarea|select)$/i.test(element.tagName ?? "") ? element : null;
+      if (keyMayBuy(key)) await checkPurchase(() => purchaseAt(client, null, key, pressed));
       await noteDemoAction(client, session, "key", { element, label: key });
       await deps.enablePageDomain(client);
       await checkDispatch(client, input);

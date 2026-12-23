@@ -18,6 +18,12 @@ export const PURCHASE_GUARD_PARAM = "purchaseGuard";
 /** `approved`: the purchases the person said yes to, by key. */
 export type PurchaseGuard = { approved: string[] };
 
+/**
+ * Marks the "Buy this?" card in its `providerMetadata`: only the person may
+ * answer it (`isUserOnlyConsentCard`), and it waits after the scout's turn ends.
+ */
+export const PURCHASE_CARD_METADATA_KEY = "purchaseCard";
+
 export type PurchaseStep = {
   /** The site, the button and the total: a total that changed is a new question. */
   key: string;
@@ -48,10 +54,19 @@ const BUYS = new RegExp([
   String.raw`\b(?:place|submit|complete|confirm|finish|send) (?:and pay |(?:my|your|the|this) )?(?:order|purchase|payment|booking|reservation|donation|bid|transaction|transfer)\b`,
   String.raw`\border now\b`, String.raw`^purchase\b`, String.raw`\bpurchase now\b`,
   String.raw`^pay$`, String.raw`^pay (?:now|with|securely|in full|by|\p{Sc}|\d)`, String.raw`(?:\band\b|&|\+) pay\b`, String.raw`^donate now\b`,
-  String.raw`\b(?:buy|pay|purchase|order|subscribe|donate|book|reserve|renew|upgrade|rent|send)\b.*${MONEY}`,
+  // "Send $20", "Upgrade to Pro - $20/month": the word starts the label. In a
+  // listing's link it is part of a title ("The Book Thief $12.99"), a date
+  // ("Order by 5pm") or a lowest price ("Rent from $900").
+  String.raw`^\P{L}*(?:buy|pay|purchase|order|subscribe|donate|book|reserve|renew|upgrade|rent|send)\b(?! (?:by|before|within|in|of|from)\b)(?!.*\bfrom\s?${MONEY}).*${MONEY}`,
+  // The usual buy buttons of German, French, Spanish, Portuguese, Italian, Dutch and Japanese shops.
+  String.raw`\bjetzt (?:kaufen|bezahlen|bestellen)\b`, String.raw`\b(?:zahlungs|kosten)pflichtig\b`, String.raw`^acheter(?: maintenant)?$`,
+  String.raw`\b(?:passer|confirmer|valider) (?:la|ma|votre|le) (?:commande|paiement)\b`, String.raw`\b(?:comprar|pagar|compra|paga) (?:ahora|agora|ya|ora)\b`,
+  String.raw`\b(?:realizar|confirmar|finalizar) (?:el |la |o |a )?(?:pedido|compra|pago|pagamento)\b`, String.raw`\bacquista ora\b`,
+  String.raw`\b(?:conferma|completa|invia) (?:il |l['’])?(?:ordine|acquisto|pagamento)\b`, String.raw`\bnu (?:kopen|betalen)\b`, String.raw`\bbestelling plaatsen\b`,
+  "今すぐ買う", "注文を確定", "購入を確定", "購入する",
 ].join("|"), "iu");
 /** Words that commit money only on a page that takes a payment. */
-const BUYS_ON_PAYMENT_PAGE = /^(?:confirm|submit|finish|complete|subscribe|book|reserve|upgrade|renew|order|rent|agree|authorize|authorise|join|donate|place|start (?:my |your )?(?:free )?(?:trial|membership|subscription|plan))\b/iu;
+const BUYS_ON_PAYMENT_PAGE = /^(?:confirm|submit|finish|complete|subscribe|book|reserve|upgrade|renew|order|rent|agree|authorize|authorise|join|donate|place|check ?out|kaufen|bestellen|bezahlen|acheter|payer|commander|comprar|pagar|acquista|paga|ordina|kopen|betalen|afrekenen|start (?:my |your )?(?:free )?(?:trial|membership|subscription|plan))\b/iu;
 /** A link that only shows or changes something, or goes to the next step. */
 const ONLY_LOOKS = /\b(?:history|details|status|track|tracking|cancel|returns?|edit|change|view|learn|how to|guide|later|terms|policy|again|coupon|promo|gift card|add to|proceed to|continue to|go to|review)\b/iu;
 
@@ -59,7 +74,7 @@ const words = (value: string | null | undefined, max: number): string =>
   (value ?? "").normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim().slice(0, max);
 
 /** Does a press on a control with this name commit money? */
-export function soundsLikePurchase(label: string, onPaymentPage: boolean): boolean {
+function soundsLikePurchase(label: string, onPaymentPage: boolean): boolean {
   const name = words(label, 160);
   if (!name || ONLY_LOOKS.test(name)) return false;
   return BUYS.test(name) || (onPaymentPage && BUYS_ON_PAYMENT_PAGE.test(name));
@@ -74,7 +89,7 @@ export function takesPayment(text: string): boolean {
 }
 
 /** The amount a page or window names as its total; the most exact name wins, then the last one. */
-export function totalIn(text: string): string | null {
+function totalIn(text: string): string | null {
   let best: { exact: boolean; amount: string } | null = null;
   for (const match of text.matchAll(TOTAL)) {
     const exact = match[1]!.toLowerCase() !== "total";
@@ -145,17 +160,25 @@ export function purchaseProbeExpression(point: { x: number; y: number } | null, 
       }
       return el;
     };
+    // A frame from another site: the caller reads what is pressed inside it.
+    const foreign = (el) => { try { return /^I?FRAME$/.test(el.tagName) && !el.contentDocument; } catch { return true; } };
     const presses = (el) => el.matches('button, a[href], summary, [role="button"], [role="link"], [role="menuitem"], input[type="submit"], input[type="button"], input[type="image"]');
     let el = null;
     if (point) {
-      el = control(inner(document, point.x, point.y));
+      el = inner(document, point.x, point.y);
+      if (el && !foreign(el)) el = control(el);
       if (el && el.tagName === "LABEL") el = el.control || el;
       if (el && /^(?:INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && !presses(el)) el = null;
     } else {
       let active = document.activeElement;
-      while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
-      if (active && active !== document.body) {
-        if (presses(active)) el = active;
+      for (let i = 0; active && i < 20; i += 1) {
+        let child = null;
+        try { child = /^I?FRAME$/.test(active.tagName) ? active.contentDocument : active.shadowRoot; } catch { child = null; }
+        if (!child || !child.activeElement) break;
+        active = child.activeElement;
+      }
+      if (active && active !== active.ownerDocument.body) {
+        if (presses(active) || foreign(active)) el = active;
         else if (!space && active.tagName === "INPUT" && active.form) {
           el = Array.from(active.form.elements).find((item) => /^(?:submit|image)$/i.test(item.type) && !item.disabled) || null;
         }
@@ -164,7 +187,8 @@ export function purchaseProbeExpression(point: { x: number; y: number } | null, 
     if (!el) return null;
     const fields = document.querySelector('input[autocomplete^="cc-"], input[name*="cardnumber" i], input[name*="card_number" i], iframe[src*="js.stripe.com/v3/elements"], iframe[src*="braintreegateway"], iframe[src*="adyen"], iframe[title*="card number" i], iframe[title*="payment input" i]');
     return {
-      label: name(el),
+      label: foreign(el) ? "" : name(el),
+      frame: foreign(el),
       host: location.host,
       paymentFields: Boolean(fields),
       text: String(document.body ? document.body.innerText : "").slice(0, 120000),
@@ -172,16 +196,26 @@ export function purchaseProbeExpression(point: { x: number; y: number } | null, 
   })()`;
 }
 
-/** `purchaseProbeExpression`'s answer as a purchase, or null. */
-export function purchaseStepOfProbe(probe: unknown, elementLabel: string | null | undefined): PurchaseStep | null {
-  const page = probe && typeof probe === "object" ? probe as Record<string, unknown> : null;
+const probeAnswer = (probe: unknown): Record<string, unknown> | null =>
+  (probe && typeof probe === "object" ? probe as Record<string, unknown> : null);
+
+/** Did the probe stop at a frame from another site (an embedded payment form)? */
+export function probeStoppedAtFrame(probe: unknown): boolean {
+  return probeAnswer(probe)?.frame === true;
+}
+
+/** `purchaseProbeExpression`'s answer as a purchase, or null. `frameProbe`: the same question asked inside that frame. */
+export function purchaseStepOfProbe(probe: unknown, elementLabel: string | null | undefined, frameProbe?: unknown): PurchaseStep | null {
+  const page = probeAnswer(probe);
+  const frame = probeAnswer(frameProbe);
   const text = (value: unknown) => (typeof value === "string" ? value : "");
   if (isLoopbackHost(text(page?.host).replace(/:\d+$/, ""))) return null;
   return purchaseStepFor({
-    labels: [elementLabel, text(page?.label)],
+    labels: [elementLabel, text(page?.label), text(frame?.label)],
     where: text(page?.host) || null,
-    text: text(page?.text),
-    paymentFields: page?.paymentFields === true,
+    // The frame's text first: the page's own total is the last one read.
+    text: [text(frame?.text), text(page?.text)].filter(Boolean).join("\n"),
+    paymentFields: page?.paymentFields === true || frame?.paymentFields === true,
   });
 }
 

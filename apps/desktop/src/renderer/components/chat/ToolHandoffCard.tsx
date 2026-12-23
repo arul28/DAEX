@@ -330,7 +330,7 @@ async function handBackBrowserSignIn(
     const send = window.ade?.workTools?.sendBrowserTabInput;
     if (send) {
       const event = { type: "handBack", startedAt, chatSessionId } as const;
-      type TabInput = Parameters<typeof send>[0] | { tabId: string; event: typeof event };
+      type TabInput = Parameters<typeof send>[0] | { tabId: string; chatSessionId: string; event: typeof event };
       const sendInput = send as (input: TabInput, target: OpenProjectBinding | null) => Promise<{ ok: boolean }>;
       // The chat's machine can be headless. Locate the specific tab in
       // connected project browsers, without broadcasting the release.
@@ -347,7 +347,7 @@ async function handBackBrowserSignIn(
         }));
         pin = matches.find((binding) => binding != null) ?? pin;
       }
-      if ((await sendInput({ tabId, event }, pin)).ok) return true;
+      if ((await sendInput({ tabId, chatSessionId, event }, pin)).ok) return true;
     }
     throw new Error("Open the browser pane on the computer with this tab to hand it back.");
   } catch (error) {

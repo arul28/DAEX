@@ -5,7 +5,6 @@ import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import { PublishProjectCard } from "./PublishProjectCard";
-import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
@@ -18,7 +17,7 @@ import {
   CardLinkAction,
   cardEscapeHandler,
   type CardAction,
-  useCardAskerName,
+  useCardAsker,
 } from "./composerCardParts";
 
 /**
@@ -131,8 +130,7 @@ function AgentCardComposerBody({
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const askerName = useCardAskerName(askerFamily);
+  const { family: askerFamily, name: askerName } = useCardAsker(request.source, chatProvider);
   const serverName = card.asker?.serverName ?? null;
   const via = [request.subagent?.name, serverName].filter((name): name is string => Boolean(name));
   const catalogue = mcpCatalogueEntry(serverName);

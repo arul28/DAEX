@@ -31,10 +31,10 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/ade-cli/src/services/bots/` | The brain: `botRegistryStore.ts`, `botHostRouter.ts` (resolve, call, route by home, `chat.cancelStart`), `botScope.ts` (the bots scope runtime), `botMigration.ts` (each project's CTO becomes a scout; the computer whose open makes it is its home, unless the repository already named one in `cto.homeMachine`), `cloudBootBot.ts`, `botDeferredQueue.ts` (asks kept on disk for a resting cloud home until its queue takes them), `botStatusThrottle.ts` (status rows and notices, paced), `botAdoptChat.ts` ("Make this a scout"), `botTranscriptTransfer.ts` (full conversation transfer on moves and pre-release safety proof), `botComputerRelease.ts`, `botPush.ts`. |
 | `apps/push-relay/src/accountSettings.ts` | The account settings rows the registry lives in; the 50-scout cap held in each write's own statement (`LIVE_SCOUT_GUARD_SQL`), and tombstones no client may remove. |
 | `apps/desktop/src/main/services/analytics/ctoHomeProductAnalytics.ts` | Content-free product facts `scout_hosted` and `scout_ask` ([logging](../../logging.md)). |
-| `apps/ade-cli/src/services/bots/botsScopeRouting.ts` | A scout's own `daex` commands reach the bots scope (`isBotsScopeRoot`); lane, Git, PR and test commands refused there; what the person's client may do there (`botsScopePersonScreenRefusal`); `BotSeatOwners` (a scout as the owner of its screen). |
+| `apps/ade-cli/src/services/bots/botsScopeRouting.ts` | A scout's own `daex` commands reach the bots scope (`isBotsScopeRoot`); lane, Git, PR and test commands refused there; what the person's client may do there (`botsScopePersonToolRefusal`); `BotSeatOwners` (a scout as the owner of its screen). |
 | `apps/desktop/src/shared/botScreen.ts` | `BotComputerScreen`, the screen `computerView` names; `BOTS_SCOPE_PROJECT_ID`; `botScreenPin(home)`, the pin a client watches a scout's screen through. |
 | `apps/desktop/src/shared/botBrain.ts` | Which models a scout runs on (`botMayRunOnProvider`), and the sentence when it can't: `botBrainRefusal`. |
-| `apps/ade-cli/src/services/sync/botRemoteCommands.ts` | Sync commands `bots.list`, `bots.call`, `bots.registryWrite` and `bots.screenSubscribe` / `screenUnsubscribe` / `screenStop` for the web client, the iPhone and other machines. |
+| `apps/ade-cli/src/services/sync/botRemoteCommands.ts` | Sync commands `bots.list`, `bots.call`, `bots.registryWrite`, `bots.toolCall` (take over, hand back, input to its browser and screen) and `bots.screenSubscribe` / `screenUnsubscribe` / `screenStop` for the web client, the iPhone and other machines. |
 | `apps/ade-cli/src/cliBots.ts` | `daex scouts` (alias `daex bots`). |
 | `apps/ade-cli/src/services/remoteMcp/remoteMcpTools.ts` | DAEX MCP tools `bots_list` and `bots_ask`. |
 | `apps/account-directory/src/cloud/botComputers.ts`, `botComputerRelease.ts`, `ctoCopy.ts` | A scout's DAEX Cloud computer (`kind: "bot"` launches; only that launch names a computer's scout, a client's `ade_bot_id` metadata is dropped); freeing a deleted scout's computer; the account copy and shelf reads that wake nothing. |
@@ -376,8 +376,9 @@ scope's runtime only while it is up: a computer that hosts no scout answers
 "No scout lives on this computer", never boots it. Only a chat that lives in
 that runtime (a scout's chat, its child chats, the shells they start) reaches
 it; the person's own client (trusted role, no chat: this computer's DAEX or
-another of their computers over its paired link) may watch and stop the screen
-of a scout that lives there and nothing else; another machine's agents and
+another of their computers over its paired link) may watch, take over, hand
+back and stop the browser and the screen of a scout that lives there and
+nothing else; another machine's agents and
 brains and every other caller are refused. Inside, the ordinary request handler and action policy
 decide. Lane, Git, PR and test commands are refused with the scout's way (start
 a lane in the project with `createLane`).
@@ -504,12 +505,19 @@ commits money, or a vaguer one ("Confirm") on a page that takes a payment. It
 presses nothing and answers `purchase`, and the person gets a card in the
 scout's chat with the button, the site and the total.
 
-- Only a person's answer in the DAEX app is a yes (`byPerson`). One yes is one
+- Only the person can answer the card, and only in the DAEX app
+  (`isUserOnlyConsentCard`, `byPerson`). One yes is one
   press of that button at that total; a changed total asks again.
 - The command waits 100 s. After that it ends with "run it again", the card
-  stays open 12 hours, and the answer wakes the scout. A late yes is good for 15
-  minutes.
+  stays open 12 hours (also after the turn ends: `cardOutlivesTurn`), and the
+  answer wakes the scout. A late yes is good for 15 minutes.
+- A card that DAEX closes is no "no": after a Stop, a hand back or a closed
+  runtime, the scout looks at the page and asks again if it still has to buy.
 - Local pages (`localhost`) never ask in a browser.
+- It reads buy words in English and the usual buttons in German, French,
+  Spanish, Portuguese, Italian, Dutch and Japanese. In the person's own attached
+  browser, a click by coordinates into a payment frame from another site is not
+  checked; a click on a named element is.
 - It stops a scout's mistake. It is no wall: a page can name its button "Next",
   and a script the scout writes itself does not pass here.
 

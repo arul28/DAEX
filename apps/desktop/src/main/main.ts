@@ -3736,10 +3736,10 @@ app.whenReady().then(async () => {
       }
     },
   });
+  endBrowserHandoffsOfLastRun(openBrowserHandoffs.read(), browserHandoffListener);
   // Every desktop report says which brain it talked to and which project id
   // it held per folder; a report about an unknown project id also gets the
   // machine's project list and its journal (`shared/sentry/diagnostics.ts`).
-  endBrowserHandoffsOfLastRun(openBrowserHandoffs.read(), browserHandoffListener);
   registerSentryDiagnosticContext("brain_connection", () => localRuntimePool.diagnosticSnapshot());
   markMainBoot("runtimePoolMs");
   // A failure on another machine's brain is about that machine's list.

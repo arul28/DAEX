@@ -39,7 +39,7 @@ export function isBotsScopeRootPath(rootPath: string | null | undefined): boolea
  * command `bots.toolCall { botId, action, args }`. A home with no project open
  * serves them too, and each runs the lane's own handler on the scout's screen,
  * browser tabs and take-overs. The live picture is `bots.screenSubscribe`.
- * The iPhone's `BotToolAction` names the ones it sends.
+ * The iPhone's `botToolCallActions` names the ones it sends.
  */
 export const BOT_TOOL_ACTIONS = [
   "macDesktop.getStatus",

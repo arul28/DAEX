@@ -11992,6 +11992,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             }
           }
         },
+        // The page reads the chat's buffer, as with a home that cannot push.
+        onChatEvent: (_botId: BotId, _target: BotMachineTarget, _cb: unknown, onState?: (state: "unsupported", reason: "older_home") => void) => {
+          onState?.("unsupported", "older_home");
+          return () => {};
+        },
         onEvent: (cb: (event: BotEvent) => void) => {
           listeners.add(cb);
           return () => listeners.delete(cb);

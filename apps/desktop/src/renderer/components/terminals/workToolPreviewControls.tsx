@@ -7,7 +7,7 @@ import {
   useChatCompanionUiState,
 } from "../chat/chatCompanionUiState";
 import { WorkToolChromeButton } from "./workToolChrome";
-import { useWorkToolPreviewCard, useWorkToolsMaximize } from "./workToolsMaximize";
+import { useToolRowsAbove, useWorkToolsMaximize } from "./workToolsMaximize";
 
 /**
  * The two controls every screen tool's own chrome row carries.
@@ -47,10 +47,10 @@ export function WorkToolPreviewControls({
   const companionUi = useChatCompanionUiState(chatSessionId);
   const previewEnabled = isWorkLivePreviewEnabled(companionUi, tool);
   const maximize = useWorkToolsMaximize();
-  const hasPreviewCard = useWorkToolPreviewCard();
+  const rowsAbove = useToolRowsAbove();
   return (
     <>
-      {hasPreviewCard ? (
+      {!rowsAbove ? (
         <WorkToolChromeButton
           label={WORK_TOOL_PREVIEW_TOGGLE_LABEL}
           onClick={() => setWorkLivePreviewEnabledForChat(chatSessionId, tool, !previewEnabled)}

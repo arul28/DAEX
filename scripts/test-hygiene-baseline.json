@@ -181,9 +181,6 @@
     "apps/ade-cli/src/services/sync/appleRemoteCommands.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/sync/botRemoteCommands.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/sync/brainChatSubscriptions.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -403,9 +400,6 @@
     },
     "apps/desktop/src/main/services/chat/crossMachineHandoffOrchestrator.test.ts": {
       "no-kitchen-sink-test": 1
-    },
-    "apps/desktop/src/main/services/chat/ctoThreadSettle.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/chat/cursorSdkPool.test.ts": {
       "no-wall-clock-sleep": 3

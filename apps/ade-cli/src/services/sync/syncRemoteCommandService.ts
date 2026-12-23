@@ -4554,8 +4554,9 @@ type RemoteCommandRegistrar = (
   scope?: SyncRemoteCommandDescriptor["scope"],
 ) => void;
 
-type RemoteCommandRegistrationDeps = {
-  args: SyncRemoteCommandServiceArgs;
+/** What a group of commands registers with: the services it names (`K`), or all of them. */
+type RemoteCommandRegistrationDeps<K extends keyof SyncRemoteCommandServiceArgs = keyof SyncRemoteCommandServiceArgs> = {
+  args: Pick<SyncRemoteCommandServiceArgs, K>;
   register: RemoteCommandRegistrar;
 };
 
@@ -6990,7 +6991,7 @@ function registerSyncRemoteCommands({ args, register }: RemoteCommandRegistratio
  * cannot close another lane's tab by guessing its id; the page to open must be
  * one of the lane's own dev servers on this machine's loopback.
  */
-function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"workToolsStateService" | "builtInBrowserService">): void {
   const workToolsStateService = args.workToolsStateService;
   if (!workToolsStateService) return;
   const subscribe = workToolsStateService.subscribeShowRequests;
@@ -7152,9 +7153,9 @@ export function createChatToolCommands(
   const handlers = new Map<string, Parameters<RemoteCommandRegistrar>[2]>();
   const register: RemoteCommandRegistrar = (action, _policy, handler) => { handlers.set(action, handler); };
   const connectionLeases: MacDesktopConnectionLeases = new Map();
-  const deps = { args: args as SyncRemoteCommandServiceArgs, register };
-  registerWorkToolsRemoteCommands(deps);
-  registerMacDesktopRemoteCommands({ ...deps, connectionLeases });
+  registerWorkToolsRemoteCommands({ args, register });
+  // The live picture has its own command here (`bots.screenSubscribe`).
+  registerMacDesktopRemoteCommands({ args: { macDesktopService: args.macDesktopService, logger: args.logger }, register, connectionLeases });
   return {
     async run(action, payload, context) {
       const handler = handlers.get(action);
@@ -7486,7 +7487,7 @@ function registerMacDesktopRemoteCommands({
   args,
   register,
   connectionLeases,
-}: RemoteCommandRegistrationDeps & { connectionLeases: MacDesktopConnectionLeases }): void {
+}: RemoteCommandRegistrationDeps<"macDesktopService" | "macDesktopSyncStream" | "logger"> & { connectionLeases: MacDesktopConnectionLeases }): void {
   const macDesktopService = args.macDesktopService;
   const macDesktopSyncStream = args.macDesktopSyncStream;
   if (macDesktopService) {

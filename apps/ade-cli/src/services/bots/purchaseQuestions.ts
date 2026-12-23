@@ -12,7 +12,7 @@
 import type { CardRequestChatInput } from "../../../../desktop/src/main/services/chat/chatCardRequest";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
-import { readPurchaseStep, type PurchaseGuard, type PurchaseStep } from "../../../../desktop/src/shared/purchaseGuard";
+import { PURCHASE_CARD_METADATA_KEY, PURCHASE_GUARD_PARAM, readPurchaseStep, type PurchaseGuard, type PurchaseStep } from "../../../../desktop/src/shared/purchaseGuard";
 
 /** Under an agent shell's usual two-minute limit, so the scout reads the answer and not a killed command. */
 const WAIT_MS = 100_000;
@@ -68,6 +68,7 @@ export function createPurchaseQuestions(deps: PurchaseQuestionsDeps) {
           body: question,
           timeoutMs: CARD_MS,
           allowsFreeform: true,
+          providerMetadata: { [PURCHASE_CARD_METADATA_KEY]: true },
           eventDescription: `Buy this${place(step)}?`,
           questions: [{
             id: "buy",
@@ -80,12 +81,12 @@ export function createPurchaseQuestions(deps: PurchaseQuestionsDeps) {
             ],
           }],
         });
-        if (response.timedOut) return { kind: "unanswered" };
+        // Stop, a hand back or a closed runtime ends a card too: that is no "no".
+        if (response.timedOut || (response.decision === "cancel" && response.byPerson !== true)) return { kind: "unanswered" };
+        // A card an agent answered is no answer from the person.
+        if (response.byPerson !== true) return { kind: "no", words: null, byAgent: true };
         const answer = response.answers.buy?.[0] ?? "";
-        if (response.decision !== "decline" && response.decision !== "cancel" && answer === "yes") {
-          // A card an agent answered is no yes from the person.
-          return response.byPerson === true ? { kind: "yes" } : { kind: "no", words: null, byAgent: true };
-        }
+        if (response.decision !== "decline" && response.decision !== "cancel" && answer === "yes") return { kind: "yes" };
         const said = (answer && answer !== "no" && answer !== "yes" ? answer : response.responseText ?? "").trim();
         return { kind: "no", words: said || null };
       })().then((answer) => {
@@ -145,8 +146,11 @@ export function createPurchaseQuestions(deps: PurchaseQuestionsDeps) {
 
       const answer = await wait(ask(chat, step), signal);
       if (answer === "waiting" || answer.kind === "unanswered") {
+        const asked = `${BRAND.NAME} asked the person: press “${step.label}”${place(step)}?${step.total ? ` Total ${step.total}.` : ""}`;
         throw new AdeExpectedError(
-          `${BRAND.NAME} asked the person: press “${step.label}”${place(step)}?${step.total ? ` Total ${step.total}.` : ""} They have not answered yet, and nothing was pressed. Run the same command again to wait more, or end your turn: ${BRAND.NAME} tells you when they answer. Do not buy it another way.`,
+          answer === "waiting"
+            ? `${asked} They have not answered yet, and nothing was pressed. Run the same command again to wait more, or end your turn: ${BRAND.NAME} tells you when they answer. Do not buy it another way.`
+            : `${asked} The question closed without an answer, and nothing was pressed. Look at the page. If you still have to buy it, run the same command again to ask again. Do not buy it another way.`,
           "user",
         );
       }
@@ -182,14 +186,66 @@ function wakeText(step: PurchaseStep, answer: Exclude<Answer, { kind: "unanswere
     : noText(step, answer);
 }
 
-export type PurchaseQuestions = ReturnType<typeof createPurchaseQuestions>;
+type PurchaseQuestions = ReturnType<typeof createPurchaseQuestions>;
 
+/** What the guard needs of a runtime's chats. */
+type ScoutPressChats = {
+  requestChatInput?: PurchaseQuestionsDeps["requestChatInput"];
+  messageSession: (input: { sessionId: string; text: string; kind: "wake" }, options: { wakeChain: "person" }) => Promise<unknown>;
+};
+
+/** One per runtime's chats: its open purchase cards and the person's unused yes answers. */
+const questionsByChats = new WeakMap<object, PurchaseQuestions>();
+function questionsOf(chats: ScoutPressChats | null | undefined, logger: PurchaseQuestionsDeps["logger"]): PurchaseQuestions | null {
+  if (!chats?.requestChatInput) return null;
+  let questions = questionsByChats.get(chats);
+  if (!questions) {
+    questions = createPurchaseQuestions({
+      requestChatInput: (input) => chats.requestChatInput!(input),
+      // The person's own answer: never held back as one wake too many.
+      wakeChat: (input) => chats.messageSession({ ...input, kind: "wake" }, { wakeChain: "person" }),
+      logger,
+    });
+    questionsByChats.set(chats, questions);
+  }
+  return questions;
+}
+
+/** The actions that can press a buy button. */
 const PURCHASE_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   built_in_browser: new Set(["click", "dispatchKey"]),
   mac_desktop: new Set(["click", "press", "type"]),
 };
 
-/** An action that can press a buy button. */
-export function canPressPurchase(domain: string, action: string): boolean {
-  return Object.hasOwn(PURCHASE_ACTIONS, domain) && PURCHASE_ACTIONS[domain]!.has(action);
+/**
+ * Runs one action, and asks the person first when it is a scout's press that
+ * buys something. The guard is the brain's alone: a caller's own copy is dropped.
+ */
+export async function guardScoutPress(args: {
+  domain: string;
+  action: string;
+  /** The object the action is called with: the guard is stamped on it. */
+  input: unknown;
+  /** The calling chat when it is a scout's. */
+  scoutChat: () => Promise<string | null>;
+  chats: ScoutPressChats | null | undefined;
+  logger: PurchaseQuestionsDeps["logger"];
+  signal?: AbortSignal | null;
+  invoke: () => Promise<unknown>;
+}): Promise<unknown> {
+  const input = args.input && typeof args.input === "object" ? args.input as Record<string, unknown> : null;
+  const canPress = Object.hasOwn(PURCHASE_ACTIONS, args.domain) && PURCHASE_ACTIONS[args.domain]!.has(args.action);
+  if (!canPress || !input) return await args.invoke();
+  delete input[PURCHASE_GUARD_PARAM];
+  const chatSessionId = await args.scoutChat();
+  const questions = chatSessionId ? questionsOf(args.chats, args.logger) : null;
+  if (!chatSessionId || !questions) return await args.invoke();
+  return await questions.run({
+    chatSessionId,
+    signal: args.signal,
+    press: async (guard) => {
+      input[PURCHASE_GUARD_PARAM] = guard;
+      return await args.invoke();
+    },
+  });
 }

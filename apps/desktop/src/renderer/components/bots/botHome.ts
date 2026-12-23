@@ -124,17 +124,20 @@ export function awakeHomeMachine(
   return machines.find((machine) => machine.online && machine.deviceId?.trim() === deviceId) ?? null;
 }
 
-/** Waits between tries to join a cloud home on its way up; the last one repeats. */
+/** Waits between tries to join a cloud home on its way up; the last one repeats while the scout is at work. */
 const JOIN_HOME_WAITS_MS = [3_000, 5_000, 8_000, 15_000, 30_000, 60_000];
 
 /**
  * Joins a scout's cloud computer while the scout is at work or a message is on
  * its way to it: until this window is connected, the page has only the saved
  * copy of the chat, with no cards and no screen. Nothing here wakes the
- * computer (`background`): the queued message does.
+ * computer (`background`): the queued message does. A scout that only waits for
+ * the person can wait for days while its computer sleeps: those tries end, and
+ * its next status (`statusAt`) starts them again.
  */
-export function useJoinBusyCloudHome(home: BotHomeView, busy: boolean): void {
-  const machineKey = home.resting && busy ? home.machineKey : null;
+export function useJoinBusyCloudHome(home: BotHomeView, { busy, waiting, statusAt }: { busy: boolean; waiting: boolean; statusAt: string | null }): void {
+  const machineKey = home.resting && (busy || waiting) ? home.machineKey : null;
+  const againAt = busy ? null : statusAt;
   useEffect(() => {
     if (!machineKey) return undefined;
     let stopped = false;
@@ -143,7 +146,7 @@ export function useJoinBusyCloudHome(home: BotHomeView, busy: boolean): void {
     const join = async () => {
       // A connect that worked turns the home live, which ends this effect.
       await connectMachine(machineKey, { background: true }).catch(() => undefined);
-      if (stopped) return;
+      if (stopped || (!busy && tries >= JOIN_HOME_WAITS_MS.length)) return;
       timer = window.setTimeout(() => void join(), JOIN_HOME_WAITS_MS[Math.min(tries, JOIN_HOME_WAITS_MS.length - 1)]);
       tries += 1;
     };
@@ -152,7 +155,7 @@ export function useJoinBusyCloudHome(home: BotHomeView, busy: boolean): void {
       stopped = true;
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [machineKey]);
+  }, [againAt, busy, machineKey]);
 }
 
 /**

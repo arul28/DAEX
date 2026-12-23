@@ -2132,7 +2132,8 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
-  private var currentHeldTools: WorkHeldTools {
+  /// Points the hand-off cards at this chat's tools: its lane now, and how a tool opens here.
+  private func setHeldTools() -> WorkHeldTools {
     heldTools.laneId = { duoToolLaneId }
     heldTools.open = { facts in
       switch facts.kind {
@@ -3904,8 +3905,8 @@ struct WorkSessionDestinationContent: View {
         // A "Watch on this iPhone" card opens its lane's live simulator.
         .environment(\.workWatchSimulator, canUseWorkTools ? { openWatchedSimulator(laneId: $0) } : nil)
         // A hand-off card opens the tool it is about.
-        .environment(\.workHeldTools, pageHeldTools ?? (canUseWorkTools ? currentHeldTools : nil))
-        .onAppear { _ = currentHeldTools }
+        .environment(\.workHeldTools, pageHeldTools ?? (canUseWorkTools ? setHeldTools() : nil))
+        .onAppear { _ = setHeldTools() }
         .onDisappear { heldTools.clear() }
         .id("main-\(session.id)-\(threadModel.key.description)")
     } else {

@@ -290,15 +290,10 @@ function createBotChatPush(
     }, wait);
   };
   const start = () => {
-    const onChatEvent = window.ade.bots.onChatEvent;
-    if (!onChatEvent) {
-      startDrain();
-      return;
-    }
     const home = target();
     if (!home) return;
     const run = ++generation;
-    stopPush = onChatEvent(botId, home, (payload) => {
+    stopPush = window.ade.bots.onChatEvent(botId, home, (payload) => {
       if (run === generation) take(payload);
     }, (state, reason) => {
       if (run !== generation) return;

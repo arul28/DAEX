@@ -144,9 +144,8 @@ import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desk
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
 import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
-import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
-import { canPressPurchase, createPurchaseQuestions, type PurchaseQuestions } from "./services/bots/purchaseQuestions";
-import { PURCHASE_GUARD_PARAM } from "../../desktop/src/shared/purchaseGuard";
+import { BOTS_SCOPE_PROJECT_ID, chatSeatOwnerId } from "./services/bots/botsScopeRouting";
+import { guardScoutPress } from "./services/bots/purchaseQuestions";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
@@ -3183,15 +3182,10 @@ function resolveChatSessionLaneId(runtime: AdeRuntime, session: SessionState): s
   return laneId.length ? laneId : null;
 }
 
-/**
- * Whose screen a bound caller's chat acts on: its lane's on a project runtime;
- * in the bots scope its scout's (`seatOwnerOfChat`), never the one lane every
- * scout's chat shares there.
- */
+/** Whose screen a bound caller's chat acts on (`chatSeatOwnerId`). */
 function resolveChatSeatOwnerId(runtime: AdeRuntime, session: SessionState): string | null {
-  if (!runtime.seatOwnerOfChat) return resolveChatSessionLaneId(runtime, session);
   const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
-  return chatSessionId ? runtime.seatOwnerOfChat(chatSessionId) : null;
+  return chatSessionId ? chatSeatOwnerId(runtime, chatSessionId) : null;
 }
 
 function resolveLaneWorktreePath(runtime: AdeRuntime, laneId: string | null | undefined): string | null {
@@ -6998,22 +6992,6 @@ async function scoutChatOf(runtime: AdeRuntime, session: SessionState): Promise<
   return runtime.seatOwnerOfChat?.(chatSessionId) || await chatIsTrustedCtoThread(runtime, chatSessionId) ? chatSessionId : null;
 }
 
-/** One per runtime: its open purchase cards and the person's unused yes answers. */
-const purchaseQuestionsByRuntime = new WeakMap<object, PurchaseQuestions>();
-function purchaseQuestionsFor(runtime: AdeRuntime): PurchaseQuestions | null {
-  const chats = runtime.agentChatService;
-  if (!chats?.requestChatInput) return null;
-  const known = purchaseQuestionsByRuntime.get(chats);
-  if (known) return known;
-  const questions = createPurchaseQuestions({
-    requestChatInput: (input) => chats.requestChatInput(input),
-    wakeChat: (input) => chats.messageSession({ ...input, kind: "wake" }),
-    logger: runtime.logger,
-  });
-  purchaseQuestionsByRuntime.set(chats, questions);
-  return questions;
-}
-
 /**
  * Who the runtime says is calling, the one definition every chat stamp and CLI
  * launch reads: null for one of the user's own clients (nothing is stamped),
@@ -9390,24 +9368,18 @@ async function runTool(args: {
             Object.keys(scopedObjectArgs).length > 0 ? scopedObjectArgs : undefined,
           );
         };
-        // A scout asks before it buys anything (`purchaseQuestions.ts`). The
-        // guard is the brain's alone: a caller's own copy is dropped.
-        const scoutChat = canPressPurchase(domain, action) ? await scoutChatOf(runtime, session) : null;
-        const dispatchedInput = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
-        if (canPressPurchase(domain, action) && isRecord(dispatchedInput)) delete dispatchedInput[PURCHASE_GUARD_PARAM];
-        const purchaseQuestions = scoutChat && isRecord(dispatchedInput) ? purchaseQuestionsFor(runtime) : null;
         result = domain === "cloud"
           ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
-          : purchaseQuestions
-            ? await purchaseQuestions.run({
-              chatSessionId: scoutChat!,
-              signal: session.connectionSignal,
-              press: async (guard) => {
-                (dispatchedInput as Record<string, unknown>)[PURCHASE_GUARD_PARAM] = guard;
-                return await invokeAction();
-              },
-            })
-            : await invokeAction();
+          : await guardScoutPress({
+            domain,
+            action,
+            input: dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs,
+            scoutChat: () => scoutChatOf(runtime, session),
+            chats: runtime.agentChatService,
+            logger: runtime.logger,
+            signal: session.connectionSignal,
+            invoke: invokeAction,
+          });
       }
       if (
         laneCreateAdmission

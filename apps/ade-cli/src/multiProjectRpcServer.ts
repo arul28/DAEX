@@ -4,7 +4,7 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
-import { BOTS_SCOPE_PROJECT_ID, PERSON_TOOL_EVENT_TYPES, botsScopePersonToolRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
+import { BOTS_SCOPE_PROJECT_ID, PERSON_TOOL_EVENT_TYPES, chatSeatOwnerId, botsScopePersonToolRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
 import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
@@ -5583,9 +5583,7 @@ export function createMultiProjectRpcRequestHandler(
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
       if (callerChat && toolCall) {
-        const laneId = located?.runtime.seatOwnerOfChat
-          ? located.runtime.seatOwnerOfChat(callerChat)
-          : located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
+        const laneId = located ? chatSeatOwnerId(located.runtime, callerChat) : null;
         const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
         if (hold) {
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
@@ -5873,7 +5871,9 @@ export function createMultiProjectRpcRequestHandler(
     // the card and the raised hand in the chat that asked. Never boots a
     // project: the chat that asked is running.
     if (method === "chats.browserHandoff") {
-      if (!callerHasRoleAtLeast(callerRole(), "cto") || callerIdentityIsAgent(callerIdentity())) {
+      // By client name too: a shell with no chat can be an agent's.
+      if (!callerHasRoleAtLeast(callerRole(), "cto") || callerIdentityIsAgent(callerIdentity())
+        || !isDesktopClientName(callerClientName()) || options.peerDeviceId) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "Only the DAEX app reports a browser hand-off.");
       }
       const { createBuiltInBrowserHandoffSessionListener, readBuiltInBrowserHandoffEvent } =

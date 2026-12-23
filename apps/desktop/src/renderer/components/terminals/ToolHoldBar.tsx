@@ -172,11 +172,6 @@ function TakeOverChip({ noun, agentIdle, onTakeOver, testIdPrefix }: {
   );
 }
 
-/**
- * The hold row and frame for one open tool of a chat, outside the Work
- * sidebar (a scout's panel, a personal chat's browser): the same presses, on
- * the brain `pin` names.
- */
 type StripTakeOver = {
   chatSessionId: string;
   kind: ToolHoldKind;
@@ -195,6 +190,11 @@ function letGoStripTakeOver(taken: StripTakeOver): void {
   });
 }
 
+/**
+ * The hold row and frame for one open tool of a chat, outside the Work
+ * sidebar (a scout's panel, a personal chat's browser): the same presses, on
+ * the brain `pin` names.
+ */
 export function ChatToolHoldStrip({
   chatSessionId,
   tool,

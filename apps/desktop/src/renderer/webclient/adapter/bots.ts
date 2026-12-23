@@ -403,7 +403,7 @@ export function createWebBots(
     return readFeed(feed, cursor, limit);
   };
 
-  const onChatEvent: NonNullable<Window["ade"]["bots"]["onChatEvent"]> = (botId, target, cb, onState) => {
+  const onChatEvent: Window["ade"]["bots"]["onChatEvent"] = (botId, target, cb, onState) => {
     let stopped = false;
     let followed: LiveFeed | null = null;
     let offClientsHere: (() => void) | null = null;

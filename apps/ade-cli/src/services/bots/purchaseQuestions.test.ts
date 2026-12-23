@@ -71,6 +71,11 @@ describe("a scout asks before it buys", () => {
     await h.reply(answered("yes"));
     await expect(priceChanged).rejects.toThrow(/page changed/);
     expect(page.bought).toEqual([]);
+
+    // A card DAEX closed (Stop, a runtime that ended) is no "no" from the person.
+    const closed = h.questions.run({ chatSessionId: "scout", press });
+    await h.reply({ decision: "cancel", answers: {}, responseText: null } as CardAnswer);
+    await expect(closed).rejects.toThrow(/closed without an answer/);
   });
 
   it("never presses for a command that stopped, and keeps the yes a short time for the next one", async () => {

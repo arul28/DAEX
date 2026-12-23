@@ -198,8 +198,8 @@ export function useToolHoldTakenHere(
   );
 }
 
-/** The brain each chat's holds are read from, while a surface that shows its tools is open. */
-const brainPinByChat = new Map<string, OpenProjectBinding | null>();
+/** The brain each chat's holds were last read from. Absent until something that shows its tools opened. */
+let brainPinByChat: ReadonlyMap<string, OpenProjectBinding | null> = new Map();
 
 /** The agent's open request for a person on this tool of the chat, with the brain it is on. */
 export function useToolHoldWaiting(
@@ -208,11 +208,12 @@ export function useToolHoldWaiting(
   kind: ToolHoldKind,
 ): { hold: ToolHold; pin: OpenProjectBinding | null } | null {
   const hold = useChatToolHolds(chatSessionId, laneId).get(kind);
+  const pins = useSyncExternalStore(subscribe, () => brainPinByChat, () => brainPinByChat);
   return useMemo(
-    () => (chatSessionId && hold?.phase === "waiting" && brainPinByChat.has(chatSessionId)
-      ? { hold, pin: brainPinByChat.get(chatSessionId) ?? null }
+    () => (chatSessionId && hold?.phase === "waiting" && pins.has(chatSessionId)
+      ? { hold, pin: pins.get(chatSessionId) ?? null }
       : null),
-    [chatSessionId, hold],
+    [chatSessionId, hold, pins],
   );
 }
 
@@ -242,7 +243,10 @@ export function useToolHoldFeed(
     // No pin: the chat runs on this window's own brain.
     if (!enabled || !chatSessionId) return undefined;
     const pin = pinRef.current;
-    brainPinByChat.set(chatSessionId, pin);
+    if (!brainPinByChat.has(chatSessionId) || brainPinByChat.get(chatSessionId)?.key !== pin?.key) {
+      brainPinByChat = new Map(brainPinByChat).set(chatSessionId, pin);
+      emit();
+    }
     const api = window.ade?.workTools;
     if (!api?.listHolds) return undefined;
     let cancelled = false;

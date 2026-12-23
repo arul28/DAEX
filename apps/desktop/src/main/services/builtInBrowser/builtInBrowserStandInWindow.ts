@@ -11,7 +11,7 @@ import type { BrowserWindow, WebContentsView } from "electron";
  * The window is fully transparent, takes no clicks and no focus, and has no taskbar entry. It exists only while it
  * holds a page: an open window would keep the app from quitting with its last real window (`window-all-closed`).
  */
-export type StandInWindow = {
+type StandInWindow = {
   /** False on Linux: `opacity` does nothing there, so the person would see this window. */
   supported: boolean;
   /** Move `view` from its window in here, at this size. False when that failed: the page is then still where it was. */

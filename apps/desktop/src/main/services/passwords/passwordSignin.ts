@@ -1,4 +1,5 @@
 import type { BuiltInBrowserAgentActionResult } from "../../../shared/types/builtInBrowser";
+import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { captureError } from "../../../shared/sentry/capture";
 import type { PasswordLoginRequestResult } from "../../../shared/passwordLoginRequest";
@@ -64,14 +65,14 @@ export async function signInWithPasswords(
   const site = first.signin.site;
   const pageUrl = first.signin.pageUrl ?? "";
   if (!deps.requestLogin || typeof chatSessionId !== "string" || !chatSessionId) {
-    throw new Error(`No saved login for ${site}. Ask the person to add one in Settings › Passwords & Secrets, or hand the page to them with \`ade browser handoff\`.`);
+    throw new Error(`No saved login for ${site}. Ask the person to add one in Settings › Passwords & Secrets, or hand the page to them with \`${BRAND.CLI} browser handoff\`.`);
   }
   const answer = await deps.requestLogin({ chatSessionId, pageUrl, reason, timeoutMs });
   if (answer.saved) {
     await deps.passwords.sync();
     const filled = await deps.browser.signin({ ...browserArgs, itemId: answer.itemId });
     if (filled.signin?.needsLogin) {
-      throw new Error(`The login for ${site} was saved, but this computer could not open it yet. Run \`ade browser signin\` again in a moment.`);
+      throw new Error(`The login for ${site} was saved, but this computer could not open it yet. Run \`${BRAND.CLI} browser signin\` again in a moment.`);
     }
     return await noted(filled);
   }
