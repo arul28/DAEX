@@ -409,8 +409,15 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
       const recovered = await reconcile(lane, remoteExists);
       if (recovered?.kind === "pendingFinish") {
         const { targetBranch, mergeCommitSha, parentMainSha, laneSha } = recovered.record;
+        const primary = await tryFastForwardPrimary(projectRoot, targetBranch, mergeCommitSha);
+        await Promise.resolve(deps.notifyLaneMerged?.({
+          laneId: lane.id,
+          laneName: lane.name,
+          branch: (lane.branchRef ?? "").replace(/^refs\/heads\//, "") || lane.name,
+          mergeCommitSha,
+        })).catch(() => logger?.warn("lane_finish.notify_failed", { laneId: lane.id }));
         return { status: "merged", laneId: lane.id, targetBranch, mergeCommitSha, parentMainSha, laneSha,
-          skippedSecretFiles: recovered.skippedSecretFiles, ...await tryFastForwardPrimary(projectRoot, targetBranch, mergeCommitSha) };
+          skippedSecretFiles: recovered.skippedSecretFiles, ...primary };
       }
       const statusRes = await runGit(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], {
         cwd: lane.worktreePath,

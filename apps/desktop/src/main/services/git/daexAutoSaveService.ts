@@ -491,8 +491,8 @@ export function createDaexAutoSaveService(deps: {
             snapshotCommitSha = joined.stdout.trim();
           } else if (included.exitCode !== 0) return localOnly(false);
         }
-        // Include unsent snapshots, even those whose files have since been deleted.
-        await checkGitHistory(cwd, "autosave", [snapshotCommitSha, ...(headSha ? [headSha] : []), ...(tip ? ["^" + tip] : [])]);
+        // Include unsent snapshots (and HEAD when it is actually pushed), even those whose files have since been deleted.
+        await checkGitHistory(cwd, "autosave", [snapshotCommitSha, ...(headSha && !headOversized ? [headSha] : []), ...(tip ? ["^" + tip] : [])]);
         if (originUrl !== await privateSaveDestination(cwd)) return localOnly(false);
         pushRes = await runGitWithGithubAuthFallback(
           [...pushArgs, "--force-with-lease=" + saveRef + ":" + tip, originUrl, snapshotCommitSha + ":" + saveRef],
