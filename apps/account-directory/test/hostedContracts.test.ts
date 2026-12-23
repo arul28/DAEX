@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
 import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
 import { afterEach, expect, it, vi } from "vitest";
@@ -6,7 +10,7 @@ import { handleAccountProjectRequest } from "../src/accountProjects/routes";
 import { meter } from "../src/artifacts/usage";
 import { gitProxy } from "../src/artifacts/gitProxy";
 import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
-import type { HostedCreateResponse, GitTokenResponse } from "../src/artifacts/contract";
+import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
 import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
@@ -192,6 +196,31 @@ it("retains failed and interrupted creation intents for physical cleanup without
   expect(remove.mock.calls.flat().sort()).toEqual([slug, unseeded, "old"].sort());
   expect(rows("select slug from daex_hosted_repos where state <> 'deleted'")).toEqual([{ slug: "new" }]);
   expect((await call("projects/hosted", input)).status).toBe(201);
+});
+
+it("gives a new project the one first commit that every computer makes, and Git takes it", async () => {
+  const { call, env } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const repo = mkdtempSync(join(tmpdir(), "daex-first-commit-"));
+  try {
+    const git = (args: string[], input?: Uint8Array) => execFileSync("git", args, { cwd: repo, input });
+    git(["init", "-q", "--bare"]);
+    const storage = "http://127.0.0.1:9/git/test/";
+    const listRefs = async () => ({ head: null, refs: git(["for-each-ref", "--format=%(refname) %(objectname)"]).toString().trim().split("\n").filter(Boolean)
+      .map((line) => ({ name: line.split(" ")[0]!, hash: line.split(" ")[1]! })) });
+    env.ARTIFACTS.get = (async (slug: string) => ({ remote: storage + slug + ".git", listRefs, createToken: async () => ({ plaintext: "storage" }) })) as unknown as typeof env.ARTIFACTS.get;
+    const network = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).startsWith(storage)) return network(input, init);
+      return new Response(new Uint8Array(git(["receive-pack", "--stateless-rpc", "."], new Uint8Array(await (init!.body as Blob).arrayBuffer()))));
+    });
+    expect((await call("projects/hosted", { name: "New", initialSeed: true })).status).toBe(201);
+    expect((await listRefs()).refs).toEqual([{ name: main, hash: FIRST_COMMIT.oid }]);
+    expect(git(["cat-file", "commit", "main"]).toString()).toBe(FIRST_COMMIT.text);
+    git(["fsck", "--strict"]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 it("closes the gate across midnight, meters only unverified spend and groups an IPv6 /64", async () => {

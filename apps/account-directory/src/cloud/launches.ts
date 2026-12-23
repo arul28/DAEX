@@ -76,7 +76,6 @@ import {
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
 export { githubOriginOf, launchOriginOf };
-import { emptyProjectRefusal } from "../artifacts/hostedRepos";
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
@@ -502,7 +501,6 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     // A Mac has one size: nothing may move it.
     ...(os ? { sizeChoice: "picked" as const } : sizeChoice ? { sizeChoice } : {}),
     project: { origin },
-    ...(typeof body.startEmpty === "boolean" ? { startEmpty: body.startEmpty } : {}),
     ...(checkoutMode ? { checkoutMode } : {}),
     lane: {
       id: laneId,
@@ -1230,11 +1228,6 @@ export async function startServerLaunch(
   const guard = hostedRepoGuard(env, userId, parsed.project.origin);
   if (GIT_ORIGIN.test(parsed.project.origin)) {
     if (!await env.DB.prepare(`select 1 where ${guard.sql}`).bind(...guard.binds).first()) return notFound();
-    // A new lane needs a commit to start from. The main checkout does not, and a lane on a branch may come from its backup.
-    if (parsed.checkoutMode !== "primary" && !parsed.lane.existingBranch) {
-      const empty = await emptyProjectRefusal(env, userId, parsed.project.origin, parsed.startEmpty, now);
-      if (empty) return empty;
-    }
   } else if (deps.gitCheck) {
     const git = await deps.gitCheck(parsed.project.origin);
     if (!git.ok) {

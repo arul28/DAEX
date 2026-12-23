@@ -285,39 +285,6 @@ it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => 
   expect(await result.json()).toMatchObject({ error: { code: "unverified_ip_rate_limited" } });
 });
 
-it("starts a new lane on a DAEX project with no commit only when the person says to start empty", async () => {
-  const { env, exec, project, starts, send } = await setup();
-  env.ARTIFACTS_NAMESPACE = "test";
-  const refs: { name: string; hash: string }[] = [];
-  const remote = "http://127.0.0.1:9/git/test/" + project.origin.split("/p/")[1] + ".git";
-  env.ARTIFACTS = { get: async () => ({
-    remote, listRefs: async () => ({ head: null, refs }), createToken: async () => ({ plaintext: "storage" }),
-  }) } as unknown as CloudEnv["ARTIFACTS"];
-  const network = globalThis.fetch;
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (!String(input).startsWith(remote)) return network(input, init);
-    const [, hash, name] = (await (init!.body as Blob).text()).split("\0")[0]!.split(" ");
-    refs.push({ name: name!, hash: hash! });
-    return new Response("");
-  });
-  const launch = (startEmpty?: boolean) => send("POST", "/cloud/launches", {
-    launchId: crypto.randomUUID(), kind: "lane", os: "linux", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, startEmpty,
-  });
-  for (const [answer, lastPush] of [[undefined, null], [false, "0".repeat(40)]] as const) {
-    // The zero commit stays after a first push that was refused.
-    exec("update daex_hosted_repos set last_known_main_oid = ?", lastPush);
-    const refused = await launch(answer);
-    expect(refused.status).toBe(409);
-    expect(await refused.json()).toMatchObject({ error: { code: "project_empty" } });
-  }
-  // The person's files may still be on their computer: nothing was written over them.
-  expect({ refs, starts }).toEqual({ refs: [], starts: [] });
-  expect((await launch(true)).status).toBe(201);
-  expect(refs).toEqual([{ name: "refs/heads/main", hash: expect.stringMatching(/^[0-9a-f]{40}$/) }]);
-  expect((await launch()).status).toBe(201);
-  expect(refs).toHaveLength(1);
-});
-
 it("ignores invalid micros without writing a spend bucket", async () => {
   const { env, rows } = await unverifiedProject();
   const now = Date.now();

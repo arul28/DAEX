@@ -38,11 +38,8 @@ Local-only folders have no cloud clone source.
   `gitProxy.ts` caps each push at 64 MiB.
 - A creation goes on when the app stops listening, and a retry with the same
   request id waits a few seconds for it, so it gets the same project.
-- A new lane needs a commit. A start on a project with none is refused
-  before a computer is made (`project_empty`): the files may still be on the
-  computer where the project was made, and a first commit from the server
-  would block their push. `startEmpty: true` is the person's yes, and the
-  server makes the empty commit then (`emptyProjectRefusal`).
+- A project with `initialSeed` starts with one empty commit, `FIRST_COMMIT`
+  (`artifacts/contract.ts`): the same bytes and id wherever it is made.
 - Automatic saves can include uncommitted work under
   `refs/daex/save/<laneId>/<machineKey>`. The save service skips files
   of 31 MiB or more and suspected secrets. A failed push can leave a

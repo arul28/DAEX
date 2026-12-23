@@ -6,13 +6,12 @@ import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
 import { fail, json } from "../cloud/http";
-import { CLOUD_PROJECT_EMPTY_CODE, cloudProjectEmptyMessage } from "../cloud/contract";
 import { utcDay } from "../cloud/plans";
 import { readCloudSettings } from "../cloud/settings";
 import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
-import { CREATION_GRACE_MS, GIT_ORIGIN, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
+import { CREATION_GRACE_MS, FIRST_COMMIT, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
 import { publishDirect } from "./publishDirect";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
@@ -107,7 +106,7 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   try {
     const result = await storage.create(slug, { setDefaultBranch: branch }) as { remote?: string } | undefined;
     created = true;
-    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, now, result?.remote);
+    if (body.initialSeed) await seedEmptyBranch(env, slug, branch, result?.remote);
     await createHostedProject(env.DB, userId, { host: "daex", stableId: slug, repoKey, name, owner: "p",
       defaultBranch: branch, canonicalRepoKey: null, repoId: null }, id, now);
   } catch (error) {
@@ -204,63 +203,15 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   return response;
 }
 
-/** A start waits this long to learn whether its project is empty. */
-const EMPTY_CHECK_MS = 3_000;
-
-/**
- * The refusal of a new lane on a project with no commit, or null to go on.
- * `startEmpty` true is the person's yes: the first commit is made here. Not
- * knowing whether it is empty never stops a start.
- */
-export async function emptyProjectRefusal(env: CloudEnv, userId: string, origin: string, startEmpty: boolean | undefined, now: number): Promise<Response | null> {
-  // A first push that was refused leaves the zero commit behind (`gitProxy.ts`): that says nothing about the project.
-  const row = await env.DB.prepare(`select r.slug, p.default_branch from daex_hosted_repos r
-    join account_projects p on p.id = r.project_id and p.user_id = r.user_id
-    where r.user_id = ? and r.slug = ? and r.state = 'active' and coalesce(ltrim(r.last_known_main_oid, '0'), '') = ''`)
-    .bind(userId, GIT_ORIGIN.exec(origin)?.[1] ?? "").first<{ slug: string; default_branch: string }>();
-  if (!row) return null;
-  const readEmpty = async (): Promise<boolean> => {
-    const repo = await artifacts(env)?.get(row.slug);
-    try {
-      return repo?.listRefs != null && (await repo.listRefs()).refs.length === 0;
-    } finally { repo?.[Symbol.dispose]?.(); }
-  };
-  const isEmpty = (): Promise<boolean> => {
-    let timer: ReturnType<typeof setTimeout>;
-    const late = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new DOMException("The project's storage is slow.", "TimeoutError")), EMPTY_CHECK_MS);
-    });
-    return Promise.race([readEmpty(), late]).finally(() => clearTimeout(timer));
-  };
-  const failed = (step: string) => (error: unknown) => {
-    reportCloudFailure("artifacts.empty_project_check_failed", { step, error: error instanceof Error ? error.name : "unknown" }, "artifacts");
-    return null;
-  };
-  if (!await isEmpty().catch(failed("read"))) return null;
-  if (!startEmpty) return fail(CLOUD_PROJECT_EMPTY_CODE, cloudProjectEmptyMessage(startEmpty === false), 409);
-  try {
-    await seedEmptyBranch(env, row.slug, row.default_branch, now);
-  } catch (error) {
-    // The person's own push, or another start, can come first: then there is something to start from.
-    if (await isEmpty().catch(() => true)) {
-      failed("seed")(error);
-      return fail("unavailable", "DAEX couldn't prepare the empty project. Try again soon.", 503);
-    }
-  }
-  return null;
-}
-
-// A new project without a computer can start with one empty commit. Git's
-// object and pack checksums use SHA-1. Only these two tiny objects are local.
-async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, now: number, remote?: string) {
+// A new project without a computer starts with one empty commit (`FIRST_COMMIT`).
+// Git's pack checksum uses SHA-1. Only the commit and its empty tree are in it.
+async function seedEmptyBranch(env: CloudEnv, slug: string, branch: string, remote?: string) {
   const repo = await artifacts(env)!.get(slug);
   try {
+    const { oid } = FIRST_COMMIT;
     const enc = new TextEncoder();
-    const author = "DAEX <noreply@ade-app.dev> " + Math.floor(now / 1000) + " +0000";
-    const commit = enc.encode("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor " + author + "\ncommitter " + author + "\n\nInitial commit\n");
+    const commit = enc.encode(FIRST_COMMIT.text);
     const hash = async (data: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.digest("SHA-1", data));
-    const oid = Array.from(await hash(new Uint8Array([...enc.encode("commit " + commit.length + "\0"), ...commit])),
-      (b) => b.toString(16).padStart(2, "0")).join("");
     const deflate = async (data: Uint8Array<ArrayBuffer>) => {
       const compressed = new Blob([data]).stream().pipeThrough(new CompressionStream("deflate"));
       return new Uint8Array(await new Response(compressed).arrayBuffer());

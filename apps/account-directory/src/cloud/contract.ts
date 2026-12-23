@@ -2056,18 +2056,6 @@ export function computerLimitSentence(detail: Pick<CloudComputerLimitDetail, "li
 export const CLOUD_OUTSIDE_AGENT_FREE_CODE = "outside_agent_free_plan";
 export const CLOUD_OUTSIDE_AGENT_FREE_MESSAGE = "DAEX Cloud can't be started by outside agents on the Free plan. To let outside agents use DAEX Cloud, move to a paid plan.";
 
-/* ---- A project DAEX keeps, with no commit yet ---- */
-
-/**
- * A new lane can't start on it. The files may still be on the computer where the project was made, and a first
- * commit made by the server would block their push, so the person decides (`CloudServerLaunchRequest.startEmpty`).
- */
-export const CLOUD_PROJECT_EMPTY_CODE = "project_empty";
-const PROJECT_EMPTY = "This project has no files yet. If they are on one of your computers, open the project there and push it first.";
-/** `canAsk`: the app offers to start with an empty project. */
-export const cloudProjectEmptyMessage = (canAsk: boolean): string =>
-  `${PROJECT_EMPTY} ${canAsk ? "Or start with an empty project." : "To start with an empty project, update DAEX or use it on the web."}`;
-
 /** Largest part of a chat the server accepts, in bytes of its text. */
 export const CLOUD_CHAT_MAX_PART_BYTES = 8 * 1024 * 1024;
 /** Most stored bytes one account's saved chats may take. Past it, saves are refused (and logged). */
@@ -3722,12 +3710,6 @@ export type CloudServerLaunchRequest = {
   sizeChoice?: CloudLaunchSizeChoice;
   /** Canonical GitHub or DAEX origin. Keep the account id across a rename or publish. */
   project: { origin: string; accountProjectId?: string };
-  /**
-   * The person's answer when a project that DAEX keeps has no commit yet
-   * (`CLOUD_PROJECT_EMPTY_CODE`): true makes the first, empty commit and starts.
-   * An app that can ask sends false until then; left out is an app that can't.
-   */
-  startEmpty?: boolean;
   /**
    * `from` is the branch a new lane starts from (its pushed copy); `existingBranch` works on that branch instead.
    * `autoName`: `name` is only the name from the prompt; the computer's brain renames the lane and its branch with
