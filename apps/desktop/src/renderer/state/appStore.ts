@@ -2356,6 +2356,11 @@ export type AppState = {
     options?: {
       carryWorkView?: boolean;
       adeCloudProject?: AdeCloudBindingProject;
+      /**
+       * A move the app makes by itself, with no press behind it. If it fails,
+       * the tab in front stays as it was and no banner shows.
+       */
+      automatic?: boolean;
     },
   ) => Promise<OpenProjectBinding>;
   /**
@@ -4695,7 +4700,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
           set({
             projectTransition: null,
             lanesLoading: false,
-            projectTransitionError: formatProjectTransitionError("switching", error),
+            projectTransitionError: options?.automatic ? null : formatProjectTransitionError("switching", error),
           });
         }
       } else if (typeof error === "object" && error !== null) {
