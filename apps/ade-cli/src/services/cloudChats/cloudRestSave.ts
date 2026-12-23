@@ -142,6 +142,8 @@ export type CloudRestSaveDeps = {
   flushChats: (timeoutMs: number) => Promise<CloudChatUploadPendingResult>;
   /** The signed-in account's user id: an account topic names it. */
   accountUserId: () => string | null;
+  /** The relay hook the person's texts to a scout here wait on, or null: one wakes this computer. */
+  textsHookId?: () => string | null;
   /**
    * One native subagent's saved copy, as a chat row under its parent
    * (`uploadSubagentCloudCopy`). Left out, no subagent is saved.
@@ -535,6 +537,8 @@ export function eventWakeSubscriptions(
   runtimes: readonly AdeRuntime[],
   userId: string | null,
   logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null,
+  /** The hook a texted scout's texts wait on, when that scout lives here (`botTexting.ts`). */
+  textsHookId?: string | null,
 ): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean } {
   const topics = new Set<string>();
   const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
@@ -634,6 +638,12 @@ export function eventWakeSubscriptions(
         // No webhook table yet: no hook to wake for.
       }
     }
+  }
+
+  if (ownUser && textsHookId) {
+    const hookTopic = `hooks-account:${ownUser}`;
+    topics.add(hookTopic);
+    recordFilters(hookTopic, [{ type: "webhook", webhook: { hookId: textsHookId } }]);
   }
 
   const sortedTopics = [...topics].sort().slice(0, MAX_EVENT_WAKE_TOPICS);
@@ -1163,7 +1173,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) {
-      const { topics, filters, rulesReadFailed } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
+      const { topics, filters, rulesReadFailed } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger, deps.textsHookId?.());
       const digest = JSON.stringify({ topics, filters });
       const same = state.eventWakesDigest === digest;
       // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.

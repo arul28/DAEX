@@ -5024,8 +5024,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
   /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
   var userMessageProvenance: WorkChatProvenance?
-  /// An app sent it through DAEX MCP (`metadata.remoteMcp`): its sender note is stripped too.
-  var userMessageSentThroughMcp = false
+  /// An app sent it through DAEX MCP (`metadata.remoteMcp`), or the person by text
+  /// (`metadata.phoneText`): its sender note is stripped too.
+  var userMessageCarriesSenderNote = false
   /// True for the hand-off ADE sends a rebuilt provider thread
   /// (`metadata.kind == "continuity_recovery"`). Never a bubble: the user did
   /// not write it. Same rule as desktop `foldContinuityRecovery`.
@@ -5148,7 +5149,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
     var metadataProvenance: WorkChatProvenance?
-    var metadataSentThroughMcp = false
+    var metadataCarriesSenderNote = false
     var clientSendId: String?
     var messageId: String?
     var steerId: String?
@@ -5284,7 +5285,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
            let botId = nonEmptyTrimmed(reply.botId) {
           metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
         }
-        metadataSentThroughMcp = metadata.contains(MetadataKey("remoteMcp"))
+        metadataCarriesSenderNote = metadata.contains(MetadataKey("remoteMcp")) || metadata.contains(MetadataKey("phoneText"))
         // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
         let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
         if botReplyMissingOrNull {
@@ -5374,7 +5375,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
     userMessageProvenance = rawEvent?.type == "user_message" ? rawEvent?.metadataProvenance : nil
-    userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
+    userMessageCarriesSenderNote = rawEvent?.type == "user_message" && rawEvent?.metadataCarriesSenderNote == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
     userMessageIsCardAnswer = rawEvent?.type == "user_message" && rawEvent?.metadataMarksCardAnswer == true

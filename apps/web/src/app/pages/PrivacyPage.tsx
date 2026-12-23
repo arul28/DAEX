@@ -180,6 +180,14 @@ const sections: Section[] = [
     ],
   },
   {
+    id: "texting",
+    title: "Texting a scout",
+    body: [
+      "Where it is offered, you can text one of your scouts from the Messages app. It is off until you enter your phone number and send the first text yourself. Photon provides the scout's number. Photon and Apple's iMessage carry the texts, so Photon gets your phone number, the scout's name and picture, and everything you and the scout text each other, including pictures and files. Don't text passwords or keys; the scout sends you to DAEX for those.",
+      "DAEX's account server keeps your number encrypted, the scout's number and when you last texted. It passes each text to the computer your scout runs on and does not keep it; your scout's chat does. DAEX never sells your number or uses it for marketing, and only your scout texts it. DAEX deletes the number when you turn texting off, reply STOP, go 15 days without a text (after two warning emails), or delete your account.",
+    ],
+  },
+  {
     id: "analytics",
     title: "Product analytics (PostHog)",
     body: [
@@ -282,6 +290,7 @@ const sections: Section[] = [
           "Clerk \u2014 sign-in and account profiles.",
           "Stripe \u2014 payments and billing.",
           "Resend \u2014 DAEX's emails.",
+          "Photon \u2014 texts between you and a scout, when you turn on texting.",
           "Cloudflare \u2014 this website, DAEX's servers, databases and storage (including Git repositories in Cloudflare Artifacts), the connection relay, the vault and key service, and diagnostic reports.",
           "Product Hunt \u2014 the featured badge on this website.",
           "X (Twitter) \u2014 ad conversion measurement for website visits, download clicks and web sign-ups.",
@@ -372,6 +381,7 @@ const sections: Section[] = [
       "When DAEX makes a material change, it updates this page and the date at the top, adds an entry below, and shows a one-time notice in the desktop app, DAEX on the web and the iPhone app. If you keep using DAEX after a change, you accept the changed policy.",
       {
         list: [
+          `${LAST_UPDATED} \u2014 Texting a scout: if you turn it on, your phone number and your texts with that scout go through Photon and Apple's iMessage. DAEX's server keeps your number encrypted until you turn texting off.`,
           `${LAST_UPDATED} \u2014 Private Git storage: explained that the 30-day period after you publish to GitHub is the same on Desktop, the web and your phone, and when DAEX keeps the old copy longer to protect your work. Blocked accounts: a block keeps a hash of the account's email address after the account is deleted, and the hash of the network address is cleared. Surveys: explained that submitted survey answers (including typed text, scrubbed for secrets, email addresses and absolute paths and cut at 2,000 characters) are sent to PostHog on desktop and the web, and are not stored on DAEX's account server.`,
           `December 21, 2026 - Explained private Git storage for unpublished projects, local-only folders, deletion and the move to GitHub. Added Free plan network checks and optional surveys on desktop and the web.`,
           `December 18, 2026 \u2014 Gravity's pixel on this website: it now also reports clicks on the download buttons, and the site turns off its options to read what you type into forms, to copy other ad tags and analytics data, and to read your browser's Topics interests. Also described the browser fingerprint the pixel sends to recognise the same browser again.`,

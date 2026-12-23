@@ -80,8 +80,10 @@ struct BotProfileSheet: View {
   private func load(_ tab: BotProfileTab) async {
     switch tab {
     case .activity:
+      async let texting: Void = readTexting()
       await model.loadActivity(bot, sync: syncService)
       await model.loadMemory(bot, sync: syncService)
+      await texting
     case .memory:
       await model.loadMemory(bot, sync: syncService)
     case .computer:
@@ -89,6 +91,11 @@ struct BotProfileSheet: View {
     case .apps:
       break
     }
+  }
+
+  /// For the note alone: once closed it asks nothing.
+  private func readTexting() async {
+    if !UserDefaults.standard.bool(forKey: BotTextingNote.dismissedKey) { await model.texting.read() }
   }
 
   /// One sentence for a part the home has to answer while it can't.
@@ -103,6 +110,7 @@ struct BotProfileSheet: View {
     if let unreachableLine, home.offline {
       ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine offline", message: unreachableLine, tint: bot.look.tintColor)
     } else {
+      BotTextingNote(bot: bot, texts: model.texting.texts)
       CtoSectionTitle(title: "Now")
       let open = model.children.filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
       if working {

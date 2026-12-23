@@ -548,7 +548,7 @@ struct WorkChatMessageFold {
       // its sender's note in the text (desktop `hasMessageSource`).
       let fromSender = envelope.userMessageProvenance != nil
         || envelope.userMessageBotAuthor != nil
-        || envelope.userMessageSentThroughMcp
+        || envelope.userMessageCarriesSenderNote
         || envelope.userMessageAdeReason == "chat_wait"
         || envelope.userMessageAdeReason == "automation_message"
       let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
@@ -1733,7 +1733,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
-  envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
+  envelope.userMessageCarriesSenderNote = entry.userMessageCarriesSenderNote
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
   envelope.userMessageIsCardAnswer = entry.userMessageIsCardAnswer
@@ -2558,7 +2558,8 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
-      applePlanCard: workReadApplePlanCard(request)
+      applePlanCard: workReadApplePlanCard(request),
+      scoutTextingCard: workReadScoutTextingCard(request)
     )
   }
 

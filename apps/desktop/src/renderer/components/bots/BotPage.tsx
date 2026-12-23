@@ -24,6 +24,7 @@ import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin } from "./useBotHomeProjectPin";
 import { useBotHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
+import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
@@ -534,6 +535,10 @@ function BotPageBody({
     );
   })();
 
+  // Texting is set up in the chat: the panel's note and Settings both ask there.
+  const openChat = useCallback(() => navigate(botPath(botId)), [botId, navigate]);
+  const textingAsk = useScoutTextingAsk(bot, home, sessionId, agentChat.send, openChat);
+
   const panel = (sheet: boolean) => (
     <BotSidePanel
       bot={bot}
@@ -553,6 +558,7 @@ function BotPageBody({
   );
 
   return (
+    <ScoutTextingAskContext.Provider value={textingAsk}>
     <CtoHomeBridgeProvider bridge={bridge}>
       <CtoLookProvider look={DEFAULT_CTO_AVATAR_LOOK} botLook={bot.look} cloudHome={home.kind === "cloud"} homeOffline={home.offline}>
         <div ref={pageRef} className="ade-cto-page" style={{ "--cto-accent": accent } as React.CSSProperties} data-testid="bot-page" data-bot-id={botId} data-tone={frame ? scoutWindow.tone : undefined}>
@@ -623,6 +629,7 @@ function BotPageBody({
         </div>
       </CtoLookProvider>
     </CtoHomeBridgeProvider>
+    </ScoutTextingAskContext.Provider>
   );
 }
 
