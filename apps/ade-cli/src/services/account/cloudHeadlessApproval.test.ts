@@ -82,4 +82,69 @@ describe("approveSignInLink", () => {
     expect(result).toBe("closed");
     expect(requested.some((url) => url.startsWith("https://evil.example"))).toBe(false);
   });
+
+  it("retries transient 522 on /oauth/authorize using the existing Clerk session and completes sign-in", async () => {
+    let authorizeCalls = 0;
+    const seenCookies: string[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.origin === good.clerk && url.pathname === "/v1/client/sign_ins") {
+        return new Response(JSON.stringify({ response: { status: "complete" } }), {
+          status: 200,
+          headers: [["content-type", "application/json"], ["set-cookie", "__client=session; Path=/"]],
+        });
+      }
+      if (url.origin === good.clerk && url.pathname === "/oauth/authorize") {
+        authorizeCalls += 1;
+        seenCookies.push(String((init?.headers as Record<string, string> | undefined)?.cookie ?? ""));
+        if (authorizeCalls === 1) return new Response("origin timeout", { status: 522 });
+        return new Response(null, { status: 302, headers: { location: `${good.callback}?code=code&state=state` } });
+      }
+      if (`${url.origin}${url.pathname}` === good.callback) {
+        return new Response("<html><head><title>You're signed in</title></head></html>", { status: 200 });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    const result = await approveSignInLink({
+      url: signInLink(good),
+      signal: new AbortController().signal,
+      binary: null,
+      trust: () => PROD,
+      sleep: async () => undefined,
+    });
+
+    expect(result).toBe("signed_in");
+    expect(authorizeCalls).toBe(2);
+    expect(seenCookies).toEqual(["__client=session", "__client=session"]);
+  });
+
+  it("returns timed_out rather than closed when /oauth/authorize persistently returns 522", async () => {
+    let authorizeCalls = 0;
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      const url = new URL(String(input));
+      if (url.origin === good.clerk && url.pathname === "/v1/client/sign_ins") {
+        return new Response(JSON.stringify({ response: { status: "complete" } }), {
+          status: 200,
+          headers: [["content-type", "application/json"], ["set-cookie", "__client=session; Path=/"]],
+        });
+      }
+      if (url.origin === good.clerk && url.pathname === "/oauth/authorize") {
+        authorizeCalls += 1;
+        return new Response("origin timeout", { status: 522 });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    const result = await approveSignInLink({
+      url: signInLink(good),
+      signal: new AbortController().signal,
+      binary: null,
+      trust: () => PROD,
+      sleep: async () => undefined,
+    });
+
+    expect(result).toBe("timed_out");
+    expect(authorizeCalls).toBe(3);
+  });
 });

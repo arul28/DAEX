@@ -570,6 +570,60 @@ describe("runCloudBootLaunch: a join that needs a person's approval", () => {
     expect(claimed.has(approvalCodes[0])).toBe(false);
     expect(signedIn).toBe(true);
   });
+
+  it("retries automatic join with a fresh code on transient approval timeout without asking a person", async () => {
+    const minted: string[] = [];
+    const joinCalls: Array<{ needsApproval?: boolean; userCode?: string }> = [];
+    let approvalCalls = 0;
+    let approvedCode: string | null = null;
+    let signedIn = false;
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const api = {
+      joinLaunch: async (_launchId: string, _instanceId: string, join: { needsApproval?: boolean; userCode?: string }) => {
+        joinCalls.push(join);
+        return { url: `https://accounts.example/sign-in?__clerk_ticket=t-${joinCalls.length}`, joinExpiresAt: Date.now() + 30 * 60_000 };
+      },
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "machine", state: "joined", request: null, stages: [] }),
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: "join-code-1234567890abcdef",
+      instanceId: "macfresh1234",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => signedIn,
+        startDeviceLogin: async () => {
+          const userCode = `CODE-${minted.length + 1}`;
+          minted.push(userCode);
+          return { sessionId: userCode, userCode, intervalSec: 2, expiresAt };
+        },
+        pollDeviceLogin: async (sessionId: string) => {
+          if (approvedCode === sessionId) {
+            signedIn = true;
+            return { status: "signed_in" };
+          }
+          return { status: "pending" };
+        },
+      },
+      approveHeadless: async () => {
+        approvalCalls += 1;
+        if (approvalCalls === 1) return "timed_out";
+        approvedCode = minted[minted.length - 1] ?? null;
+        return "signed_in";
+      },
+      setUpProject: async () => { throw new Error("a machine launch has no project"); },
+      launches: async () => { throw new Error("a machine launch starts no chat"); },
+      sleep: async () => {},
+    } as unknown as CloudBootLaunchDeps);
+
+    expect(signedIn).toBe(true);
+    expect(approvalCalls).toBe(2);
+    expect(joinCalls).toEqual([{ nonce: "join-code-1234567890abcdef", userCode: "CODE-1" }, { nonce: "join-code-1234567890abcdef", userCode: "CODE-2" }]);
+  });
 });
 
 /**

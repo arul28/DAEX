@@ -567,7 +567,7 @@ export function LaneSetupCard({
   const visibleStages = pendingStageCount > 0 && !showPendingInCompact
     ? snapshot.stages.filter((stage) => stage.status !== "pending")
     : snapshot.stages;
-  const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen) || Boolean(approvalUrl)
+  const showActions = hasDetails || (envStage?.steps?.length ?? 0) > 0 || Boolean(onOpen)
     || actions.startNow || actions.retry || actions.startAnyway || actions.delete || actions.cancel;
 
   return (
@@ -675,6 +675,27 @@ export function LaneSetupCard({
         />
       ) : null}
 
+      {approvalUrl ? (
+        <Banner
+          layout="inline"
+          testId="lane-setup-approve"
+          style={{ marginTop: 6 }}
+          model={{
+            id: "lane-setup-approval",
+            tone: "warning",
+            title: "Confirm this computer joining your account",
+            detail: `${BRAND.CLOUD_NAME} couldn't sign this computer in automatically. Confirm it in your browser to continue.`,
+            actions: [
+              {
+                label: "Confirm sign-in",
+                // The approval is the account's, not a machine's: this computer's ADE browser, where the person is signed in.
+                onClick: () => openUrlInAdeBrowser(approvalUrl, { keepChatVisible: true }),
+              },
+            ],
+          }}
+        />
+      ) : null}
+
       {cloudLaunch && !refused && !failed && snapshot.phase !== "cancelled" && shouldShowFirstLaunchSnapshotNotice(snapshot.cloud?.snapshot) ? (
         <p
           data-testid="lane-setup-snapshot-notice"
@@ -742,17 +763,6 @@ export function LaneSetupCard({
             <TextAction tone="primary" onClick={onOpen} testId="lane-setup-open">
               <ArrowSquareOut size={11} weight="bold" aria-hidden />
               Open
-            </TextAction>
-          ) : null}
-          {approvalUrl ? (
-            <TextAction
-              tone="primary"
-              // The approval is the account's, not a machine's: this computer's ADE browser, where the person is signed in.
-              onClick={() => openUrlInAdeBrowser(approvalUrl)}
-              testId="lane-setup-approve"
-            >
-              <UserCirclePlus size={11} weight="bold" aria-hidden />
-              Approve
             </TextAction>
           ) : null}
           {actions.startNow ? (

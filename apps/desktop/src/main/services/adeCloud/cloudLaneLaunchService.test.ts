@@ -714,3 +714,137 @@ describe("renamed repository canonicalization on desktop cloud launch", () => {
     }
   });
 });
+
+describe("desktop auto-approval for needs_approval cloud launches", () => {
+  it("silently approves via /device/approve and hidden ticket window without surfacing a manual approvalUrl", async () => {
+    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-approve-"));
+    try {
+      const launchId = "44444444-5555-4666-8777-888888888888";
+      const laneId = "55555555-6666-4777-8888-999999999999";
+      const instanceId = "macapprove1234";
+      const machineKey = "mk-mac-approve";
+      const userCode = "L5LK-KCY2";
+      let approved = false;
+      const approveBodies: unknown[] = [];
+      const fetch = vi.fn(async (input: string, init?: { method?: string; body?: string }) => {
+        const url = new URL(input);
+        if (url.pathname === "/device/approve" && init?.method === "POST") {
+          approveBodies.push(JSON.parse(init.body ?? "{}"));
+          return new Response(JSON.stringify({ url: "https://accounts.ade-app.dev/sign-in?__clerk_ticket=desktop-ticket" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          launchId,
+          state: approved ? "done" : "needs_approval",
+          kind: "lane",
+          os: "mac",
+          sizeId: "small",
+          projectOrigin: "github.com/acme/app",
+          laneId,
+          laneName: "Auto Approve Test",
+          instanceId,
+          request: null,
+          approval: approved ? null : { url: `https://ade-app.dev/device?user_code=${userCode}`, userCode },
+          sessionId: null,
+          error: null,
+          createdAt: 1,
+          updatedAt: approved ? 2 : 1,
+          expiresAt: 0,
+          stages: approved
+            ? [{ id: "computer", status: "done" }, { id: "join", status: "done" }, { id: "clone", status: "done", detail: "acme/app" }]
+            : [{ id: "computer", status: "done" }],
+        }), { status: 200 });
+      });
+
+      const windowCalls: Array<{ url: string; mode: string }> = [];
+      const seenApprovalUrls: Array<string | null> = [];
+      let handedOff!: () => void;
+      const done = new Promise<void>((resolve) => { handedOff = resolve; });
+      const service = createCloudLaneLaunchService({
+        recordsDir,
+        logger: quiet,
+        emit: (event: { type: string; launch?: { cloud?: { approvalUrl?: string | null; handedOff?: boolean } } }) => {
+          if (event.type === "launch-updated") {
+            if (event.launch?.cloud?.approvalUrl) seenApprovalUrls.push(event.launch.cloud.approvalUrl);
+            if (event.launch?.cloud?.handedOff) handedOff();
+          }
+        },
+        creator: {
+          client: async () => ({
+            getAccount: async () => ({ plan: { id: "max" }, catalog: { sizes: [] } }),
+            getInstance: async () => ({ id: instanceId, name: "Auto Approve Test", status: "running", metadata: { ade_machine_key: machineKey, ade_launch_id: launchId } }),
+            listInstances: async () => [{ id: instanceId, name: "Auto Approve Test", status: "running", metadata: { ade_machine_key: machineKey, ade_launch_id: launchId } }],
+            exec: async () => ({ stdout: `${machineKey}\n`, stderr: "", exitCode: 0 }),
+            updateMetadata: async () => undefined,
+            deleteInstance: async () => undefined,
+          }),
+          listAccountMachines: async () => ({
+            machines: [{
+              machineKey,
+              name: "Auto Approve Test",
+              online: true,
+              reachableEndpoints: [{ kind: "relay", url: `https://ade-tunnel-relay.arulsharma1028.workers.dev/connect/${machineKey}` }],
+            }],
+          }),
+          renameMachine: async () => undefined,
+          approveInWindow: async (windowArgs: { url: string; mode: string }) => {
+            windowCalls.push({ url: windowArgs.url, mode: windowArgs.mode });
+            approved = true;
+            return "signed_in" as const;
+          },
+          sleep: async () => undefined,
+          directoryBaseUrl: () => "https://account.test",
+          getAccountToken: async () => "token",
+          fetch,
+        },
+        removeAccountMachine: async () => undefined,
+        forgetMachineConnections: () => undefined,
+        pairMachine: async (mk: string) => ({ targetId: mk }),
+        connect: async () => true,
+        listProjects: async () => [{
+          projectId: "proj-app",
+          rootPath: "/home/node/Projects/app",
+          displayName: "app",
+          gitOriginUrl: "https://github.com/acme/app.git",
+          exists: true,
+        }],
+        resolveBinding: async (targetId: string, projectId: string, rootPath: string) => ({
+          kind: "remote",
+          key: `remote:${targetId}:${projectId}`,
+          targetId,
+          runtimeName: "Auto Approve Test",
+          transport: "paired",
+          hostname: "relay.test",
+          projectId,
+          rootPath,
+          displayName: "app",
+          gitOriginUrl: "https://github.com/acme/app.git",
+        }),
+        callChatAction: async () => ({ ...HANDED_OFF_RECORD.snapshot, launchId, laneId, phase: "completed" }),
+        subscribeChatLaunchEvents: async () => () => undefined,
+        sleep: async () => undefined,
+        resumeDelayMs: 0,
+      } as unknown as CloudLaneLaunchDeps);
+      services.push(service);
+
+      await service.start({
+        originUrl: "https://github.com/acme/app.git",
+        args: {
+          launchId,
+          laneId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small", os: "mac" },
+        },
+      } as never);
+
+      await done;
+
+      expect(approveBodies).toEqual([{ user_code: userCode }]);
+      expect(windowCalls).toEqual([{ url: "https://accounts.ade-app.dev/sign-in?__clerk_ticket=desktop-ticket", mode: "ticket" }]);
+      expect(seenApprovalUrls).toEqual([]);
+    } finally {
+      fs.rmSync(recordsDir, { recursive: true, force: true });
+    }
+  });
+});

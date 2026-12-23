@@ -131,6 +131,19 @@ export class CloudCreateCancelled extends Error {
   }
 }
 
+/** Structured refusal or transport failure from `POST /device/approve`. */
+export class CloudApprovalTicketError extends Error {
+  readonly status: number | null;
+  readonly code: string | null;
+
+  constructor(message: string, status: number | null, code: string | null) {
+    super(message);
+    this.name = "CloudApprovalTicketError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 const CLOUD_CANT_MAKE_COMPUTER_MESSAGE = `${BRAND.CLOUD_NAME} can't make a computer right now. Try again soon.`;
 
 const BRAIN_READY_TIMEOUT_MS = 3 * 60_000;
@@ -247,8 +260,10 @@ export async function requestCloudApprovalTicket(args: {
     }) as Record<string, unknown> | null;
   } catch (error) {
     if (args.signal?.aborted) throw new CloudCreateCancelled();
-    if (controller.signal.aborted) throw new Error(`${BRAND.NAME}'s account service didn't answer in time to approve the machine's sign-in. Try again.`);
-    throw new Error(`${BRAND.NAME} couldn't reach its account service to approve the machine's sign-in: ${error instanceof Error ? error.message : String(error)}`);
+    if (controller.signal.aborted) {
+      throw new CloudApprovalTicketError(`${BRAND.NAME}'s account service didn't answer in time to approve the machine's sign-in. Try again.`, null, "timeout");
+    }
+    throw new CloudApprovalTicketError(`${BRAND.NAME} couldn't reach its account service to approve the machine's sign-in: ${error instanceof Error ? error.message : String(error)}`, null, "network");
   } finally {
     clearTimeout(timer);
     args.signal?.removeEventListener("abort", onCancel);
@@ -263,7 +278,7 @@ export async function requestCloudApprovalTicket(args: {
   if (response.status === 503 && refusal === "unavailable") {
     return { url: `${directory}/device?user_code=${encodeURIComponent(args.userCode)}`, mode: "browser" };
   }
-  throw new Error(approvalErrorMessage(response.status, refusal));
+  throw new CloudApprovalTicketError(approvalErrorMessage(response.status, refusal), response.status, refusal);
 }
 
 /** `/device/approve`'s refusals, in words. */

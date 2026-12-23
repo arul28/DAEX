@@ -286,8 +286,8 @@ type PendingContinue = {
   settings?: CloudChatMessageSettings;
 };
 
-/** A just-booted computer's device sign-in is tried this many times (each one retries the network itself). */
-const JOIN_ATTEMPTS = 3;
+/** A just-booted computer's device sign-in is tried this many times (each one retries the network itself; stays within server MAX_REJOINS = 5). */
+const JOIN_ATTEMPTS = 4;
 /** A device sign-in a person still has to approve: asked again this often, each a fresh 10-minute code, never past the join window. */
 const APPROVAL_ROUNDS = 6;
 /** The join's refusals a fresh device sign-in can get past (the code was given back, or the server was busy). */
@@ -1010,14 +1010,35 @@ async function join(deps: CloudBootLaunchDeps, sleep: (ms: number) => Promise<vo
     }
     pending = null;
     const controller = new AbortController();
+    let approveThrew = false;
     const opened: HeadlessApprovalResult = deps.approveHeadless
       ? await deps.approveHeadless(url, controller.signal).catch((error: unknown) => {
+          approveThrew = true;
           logger.warn("cloud_boot_launch.headless_approval_failed", { launchId, error: errorText(error) });
-          return "closed" as const;
+          return "timed_out" as const;
         })
       : "closed";
     logger.info("cloud_boot_launch.headless_approval", { launchId, result: opened });
     if (opened === "signed_in" && await waitSignedIn(deps, login, joinEnds, sleep, true)) return true;
+    // A callback that succeeded right before its response dropped leaves `login` approved on the server:
+    // poll once before retrying or falling back so we never throw away a completed sign-in.
+    if (opened !== "signed_in" && opened !== "cancelled") {
+      try {
+        const polled = await deps.account.pollDeviceLogin(login.sessionId);
+        if (polled.status === "signed_in" || deps.account.isSignedIn()) return true;
+      } catch (error) {
+        logger.warn("cloud_boot_launch.poll_failed", { launchId, error: errorText(error) });
+      }
+    }
+    // Transient approval errors (e.g. Cloudflare 522, 5xx, network timeout) or an approved link whose session
+    // wasn't collected retry automatic join with a fresh device code before ever asking a person to approve.
+    const retryAutomatic = opened === "timed_out" || opened === "signed_in" || approveThrew;
+    if (retryAutomatic && attempt < JOIN_ATTEMPTS && windowOpen()) {
+      const delayMs = Math.min(attempt * 3_000, 15_000);
+      logger.info("cloud_boot_launch.headless_approval_retrying", { launchId, attempt, result: opened, delayMs });
+      await sleep(delayMs);
+      continue;
+    }
     // A person has to confirm: one tap in their own browser, a fresh code each 10 minutes, inside the join window.
     // The join's own sign-in link claimed the first code, and an approval page refuses a claimed code ("Sign-in
     // already started"), so the person gets a fresh one from the first round on.

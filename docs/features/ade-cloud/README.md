@@ -2357,8 +2357,13 @@ and cloud automations send it with no computer. Routes:
 - **Join**: the computer's env carries `ADE_LAUNCH_ID` and a one-time
   `ADE_LAUNCH_JOIN` code (HMAC under `CLOUD_LAUNCH_JOIN_KEY`, valid 30 minutes);
   `cloudBootLaunch.ts` calls `POST /cloud/launches/:id/join` and completes the
-  returned Clerk ticket with no browser (`approveSignInLinkDirectly`), headless
-  Chromium as fallback, else `needs_approval` with one Approve tap. The join
+  returned Clerk ticket with no browser (`approveSignInLinkDirectly`, retrying
+  transient 5xx/429/network errors on each step), headless Chromium as fallback,
+  and automatic rejoin retries on transient failure before ever reporting
+  `needs_approval`. When `needs_approval` does occur on a desktop launch,
+  `cloudLaneComputerStages.ts` approves the code silently through `/device/approve`
+  and the hidden ticket window (`openCloudApprovalWindow`), falling back to an
+  inline confirmation banner only when the ticket path is unavailable. The join
   first notes the address it came from, so Clerk's new-device email is not sent
   for the computer's own sign-in (`apps/account-directory/src/newDeviceEmail.ts`:
   the account server sends that email itself).
