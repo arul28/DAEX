@@ -244,6 +244,9 @@ function setAccessCache(next: { key: string; enabled: boolean; at: number } | nu
   const switchedOrSignedOut = accessCache !== null && next?.key !== accessCache.key;
   const changed = next?.key !== accessCache?.key || next?.enabled !== accessCache?.enabled;
   accessCache = next;
+  if (switchedOrSignedOut || next === null) {
+    cachedDefaultProviders.clear();
+  }
   if (switchedOrSignedOut) clearCloudApiEtagCache();
   if (!changed) return;
   for (const listener of [...accessAnswerListeners]) {
@@ -427,18 +430,68 @@ async function askCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadOp
   return enabled ? { state: "ready", provider } : { state: "no_access" };
 }
 
+type CachedServerProvider = {
+  deps: CloudAccessDeps;
+  provider: CloudProvider;
+};
+
+/**
+ * Reuses one `CloudServerProvider` (and its `InFlightGetCoalescer`) per
+ * `(directoryBaseUrl, accountId)` so concurrent `GET /cloud/instances` and
+ * `GET /cloud/account` calls across separate `savedClient()` lookups coalesce
+ * into a single HTTP request. Custom `deps.fetch` callers (unit tests) get
+ * their own WeakMap bucket so isolated mocks never collide.
+ */
+const MAX_CACHED_DEFAULT_PROVIDERS = 4;
+const cachedDefaultProviders = new Map<string, CachedServerProvider>();
+const cachedCustomFetchProviders = new WeakMap<FetchLike, Map<string, CachedServerProvider>>();
+
+function serverProviderCacheFor(fetchImpl: FetchLike | undefined): Map<string, CachedServerProvider> {
+  if (!fetchImpl) return cachedDefaultProviders;
+  let bucket = cachedCustomFetchProviders.get(fetchImpl);
+  if (!bucket) {
+    bucket = new Map<string, CachedServerProvider>();
+    cachedCustomFetchProviders.set(fetchImpl, bucket);
+  }
+  return bucket;
+}
+
 function serverProviderFor(deps: CloudAccessDeps): CloudProvider {
-  return createCloudServerProvider({
-    accessToken: deps.accessToken,
-    baseUrl: deps.directoryBaseUrl,
-    deviceName: deps.deviceName,
-    updateChannel: deps.updateChannel,
-    computer: deps.computer,
+  const key = accessKey(deps);
+  const cache = serverProviderCacheFor(deps.fetch);
+  const existing = cache.get(key);
+  if (existing) {
+    // Preserve optional hooks registered by richer callers if a later
+    // lightweight caller (e.g. cloudServerFor) omits them.
+    existing.deps = {
+      ...deps,
+      deviceName: deps.deviceName ?? existing.deps.deviceName,
+      updateChannel: deps.updateChannel ?? existing.deps.updateChannel,
+      computer: deps.computer ?? existing.deps.computer,
+      logger: deps.logger ?? existing.deps.logger,
+    };
+    return existing.provider;
+  }
+  if (cache === cachedDefaultProviders && cache.size >= MAX_CACHED_DEFAULT_PROVIDERS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  const entry: CachedServerProvider = { deps, provider: null as unknown as CloudProvider };
+  entry.provider = createCloudServerProvider({
+    accessToken: () => entry.deps.accessToken(),
+    baseUrl: () => entry.deps.directoryBaseUrl(),
+    deviceName: () => entry.deps.deviceName?.() ?? null,
+    updateChannel: () => entry.deps.updateChannel?.() ?? null,
+    computer: () => (entry.deps.computer ? entry.deps.computer() : Promise.resolve(null)),
     fetch: deps.fetch,
-    logger: deps.logger,
-    account: accessKey(deps),
-    signedInAccount: () => accessKey(deps),
+    logger: {
+      warn: (event, meta) => entry.deps.logger?.warn(event, meta),
+    },
+    account: key,
+    signedInAccount: () => accessKey(entry.deps),
   });
+  cache.set(key, entry);
+  return entry.provider;
 }
 
 /** ADE Cloud for this account, or null when it can't be used from here right now. */

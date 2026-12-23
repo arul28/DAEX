@@ -1981,6 +1981,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const includeAiStatus = record.includeAiStatus === true;
       const includeProjectConfig = record.includeProjectConfig === true;
       const includeSlashCommands = record.includeSlashCommands === true;
+      const includeThreadComments = record.includeThreadComments === true;
       const rawProvider = typeof record.provider === "string" && record.provider.trim() ? record.provider.trim() : undefined;
       const provider = rawProvider && isProfileProvider(rawProvider) ? rawProvider : undefined;
 
@@ -2014,14 +2015,18 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
             }),
           ).catch(() => undefined)
         : Promise.resolve(undefined);
+      const threadCommentsPromise = includeThreadComments && typeof agentChatService.listThreadComments === "function"
+        ? Promise.resolve().then(() => agentChatService.listThreadComments({ sessionId })).catch(() => undefined)
+        : Promise.resolve(undefined);
 
-      const [history, summary, sessions, aiStatus, projectConfig, slashCommands] = await Promise.all([
+      const [history, summary, sessions, aiStatus, projectConfig, slashCommands, threadComments] = await Promise.all([
         historyPromise,
         summaryPromise,
         sessionsPromise,
         aiStatusPromise,
         projectConfigPromise,
         slashCommandsPromise,
+        threadCommentsPromise,
       ]);
       return {
         history,
@@ -2030,6 +2035,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         ...(aiStatus !== undefined ? { aiStatus } : {}),
         ...(projectConfig !== undefined ? { projectConfig } : {}),
         ...(slashCommands !== undefined ? { slashCommands } : {}),
+        ...(threadComments !== undefined ? { threadComments } : {}),
       };
     };
   }
@@ -6166,6 +6172,45 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
           },
         }
       : {}),
+    chatResumedSince: async (chatSessionId: string, requestId: string) => {
+      const holder = await chatHolding(chatSessionId);
+      if (!holder) return false;
+      const summary = await holder.chat.getSessionSummary(chatSessionId).catch(() => null);
+      if (summary?.status === "active" || Boolean(summary?.turnAcceptedAt)) return true;
+      if (typeof holder.chat.getChatEventHistory !== "function") return false;
+      // Host-local clock & transcript sequence only (zero cross-machine clock skew):
+      // check for any non-host human `user_message` written AFTER both the size-request
+      // card and this host process's boot time (after a resize/move reboot).
+      const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch(() => null);
+      const events = history?.events ?? [];
+      if (!events.length) return false;
+      const targetCardId = `cloud_tier_request:${requestId}`;
+      let cardIndex = -1;
+      let cardTs = Number.NEGATIVE_INFINITY;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const entry = events[i]!;
+        if (entry.event.type === "ade_card" && entry.event.cardId === targetCardId) {
+          cardIndex = i;
+          const parsed = Date.parse(entry.timestamp);
+          if (Number.isFinite(parsed)) cardTs = parsed;
+          break;
+        }
+      }
+      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
+      const anchorMs = Math.max(cardTs, hostBootMs);
+      const tail = cardIndex >= 0 ? events.slice(cardIndex + 1) : events;
+      return tail.some((entry) => {
+        const ts = Date.parse(entry.timestamp);
+        if (!Number.isFinite(ts) || ts < anchorMs) return false;
+        if (entry.event.type === "user_message") {
+          const meta = (entry.event as { metadata?: { hostContinuation?: unknown } }).metadata;
+          return !meta?.hostContinuation;
+        }
+        // If >250 events occurred since the card so the card scrolled out of the tail,
+        // a completed turn after this container booted also proves the chat already resumed.
+        return cardIndex === -1 && entry.event.type === "done";
+      });
+    },
     notice: (chatSessionId, message) => {
       void chatHolding(chatSessionId)
         .then((holder) => holder?.chat.recordSystemNotice?.({ sessionId: chatSessionId, message }))

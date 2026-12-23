@@ -231,7 +231,7 @@ export function createAntigravityBackgroundWork(args: {
   });
 
   const emitSwarmStandby = (taskId: string, events: AcpBackgroundEvent[]) => {
-    events.push({ kind: "subagent_progress", taskId, summary: SWARM_STANDBY_SUMMARY, lastToolName: null });
+    events.push({ kind: "subagent_progress", taskId, summary: SWARM_STANDBY_SUMMARY, standby: true, lastToolName: null });
   };
 
   /** Count of children currently running work (excludes swarm workers parked/asleep on the board). */
@@ -350,7 +350,11 @@ export function createAntigravityBackgroundWork(args: {
         continue;
       }
       if (member.state === "stopped") {
-        settle(childId, "stopped", "Swarm worker stopped.", events);
+        if (existing.swarmState === "parked") {
+          settle(childId, "completed", "Swarm worker standing by.", events);
+        } else {
+          settle(childId, "stopped", "Swarm worker stopped.", events);
+        }
         continue;
       }
       const previousState = existing.swarmState;
@@ -399,8 +403,9 @@ export function createAntigravityBackgroundWork(args: {
    * a read failed (a locked log): the caller keeps the old signature so the
    * next tick reads again from the cursor.
    */
-  const readParent = (events: AcpBackgroundEvent[]): boolean => {
+  const readParent = (events: AcpBackgroundEvent[], options: { trackCommands?: boolean } = {}): boolean => {
     if (!parentFile) return true;
+    const trackCommands = options.trackCommands ?? true;
     let ok = true;
     // Every unread step, a batch at a time: a long turn can add more than
     // one batch, and a launch past the first must not be missed.
@@ -429,8 +434,17 @@ export function createAntigravityBackgroundWork(args: {
         else if (step.toolCall.name === "swarm" && parseArgs(step.toolCall.args).action === "add" && step.toolCall.id) {
           lastSwarmAddCallId = step.toolCall.id;
         }
-        // Read outside a turn, a running tool is a daemon command (or work a wake-up started).
-        else if (step.status === "running" && !commands.has(step.idx)) commands.set(step.idx, now());
+        // Only `run_command` can outlive a turn as a daemon command (agy 1.5.19).
+        // Ignore other tool steps (e.g. `view_file`, `edit_file`) so an orphaned
+        // non-command step can never pin `hasOpenWork()` for 3 hours.
+        else if (
+          trackCommands
+          && step.toolCall.name === "run_command"
+          && step.status === "running"
+          && !commands.has(step.idx)
+        ) {
+          commands.set(step.idx, now());
+        }
         continue;
       }
       if (step.kind === "message" && step.senderId) workflows.observeMessage(step, events);
@@ -551,9 +565,24 @@ export function createAntigravityBackgroundWork(args: {
         continue;
       }
       const step = read[0];
-      if (!step || step.idx !== idx || step.kind !== "tool" || step.status !== "running") commands.delete(idx);
+      if (
+        !step
+        || step.idx !== idx
+        || step.kind !== "tool"
+        || step.toolCall.name !== "run_command"
+        || step.status !== "running"
+      ) {
+        commands.delete(idx);
+      }
     }
     return ok;
+  };
+
+  const pruneStaleCommands = (): void => {
+    const at = now();
+    for (const [idx, since] of commands) {
+      if (at - since > COMMAND_MAX_MS) commands.delete(idx);
+    }
   };
 
   function tick(): void {
@@ -567,10 +596,7 @@ export function createAntigravityBackgroundWork(args: {
     if (commands.size) {
       // A command's step changes status in place, so it is re-read, not found past the cursor.
       if (signature !== commandSignature && readCommands()) commandSignature = signature;
-      const at = now();
-      for (const [idx, since] of commands) {
-        if (at - since > COMMAND_MAX_MS) commands.delete(idx);
-      }
+      pruneStaleCommands();
     }
     if (!inTurn) {
       if (signature !== parentSignature) {
@@ -592,8 +618,10 @@ export function createAntigravityBackgroundWork(args: {
     turnStarting() {
       if (disposed) return;
       // A launch or result written while idle is reported before the turn's own stream.
+      // Do not register in-flight commands here — the turn is starting now and
+      // `turnEnded()` will check what actually outlived the turn.
       const events: AcpBackgroundEvent[] = [];
-      readParent(events);
+      readParent(events, { trackCommands: false });
       readSwarmRoster(events);
       if (events.length) args.emit(events);
       inTurn = true;
@@ -604,7 +632,14 @@ export function createAntigravityBackgroundWork(args: {
       const events: AcpBackgroundEvent[] = [];
       const settledBefore = lastSettledAt;
       const signature = logSignature(parentFile);
-      const read = readParent(events);
+      const read = readParent(events, { trackCommands: true });
+      // Re-verify any previously tracked commands right when the turn ends so
+      // a command that settled during the turn clears immediately instead of
+      // keeping `hasOpenWork()` pinned until a later poll.
+      if (commands.size) {
+        if (readCommands()) commandSignature = signature;
+        pruneStaleCommands();
+      }
       readSwarmRoster(events);
       workflows.poll(events, { inTurn: false });
       // A failed read leaves the signature stale, so the timer's tick reads again.

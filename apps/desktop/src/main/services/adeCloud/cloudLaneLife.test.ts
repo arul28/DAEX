@@ -250,4 +250,208 @@ describe("cloud lane life: the work check", () => {
     expect(forgetMachineConnections).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();
   });
+
+  it("promotes a waiting resize job immediately via promoteJobNow, forces reconnect and retries RPC liveness on reboot", async () => {
+    const sleepCalls: number[] = [];
+    let releaseSleep!: () => void;
+    const sleep = vi.fn((ms: number) => {
+      sleepCalls.push(ms);
+      return new Promise<void>((resolve) => {
+        if (sleepCalls.length === 1) releaseSleep = resolve;
+        else resolve();
+      });
+    });
+    const busyExec = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify({ busy: true, reasons: ["agent_turn"] }), stderr: "" }));
+    const connectMachine = vi.fn(async () => ({ targetId: "t-resized" }));
+    let listCalls = 0;
+    const listProjects = vi.fn(async () => {
+      listCalls += 1;
+      if (listCalls === 1) throw new Error("Socket closed while container rebooted");
+      return [];
+    });
+    const client = {
+      getInstance: vi.fn(async () => instance()),
+      exec: busyExec,
+      listLanesWithoutComputer: vi.fn(async () => []),
+      listSavedChats,
+      deleteSavedChat,
+    } as unknown as CloudProvider;
+    const lane = createCloudLaneLife({
+      recordsDir,
+      machines: {
+        run,
+        runPushWork: vi.fn((_id: string, options: { check: boolean }) => pushWork(options)),
+        account: vi.fn(async () => ({})),
+      },
+      client: async () => client,
+      copyDeps: {} as CloudLaneLifeDeps["copyDeps"],
+      forgetMachineConnections,
+      connectMachine,
+      listProjects,
+      emit: vi.fn(),
+      changed,
+      logger: {},
+      laneBackups,
+      now: () => 0,
+      sleep,
+    } as unknown as CloudLaneLifeDeps);
+
+    const started = await lane.changeTier({ instanceId: INSTANCE, sizeId: "medium", timing: "idle" });
+    await vi.waitFor(() => expect(sleepCalls).toEqual([2_000]));
+    expect(lane.listJobs().find((j) => j.jobId === started.jobId)?.phase).toBe("waiting");
+
+    // Promote wakes the idle sleep at 0 ms without waiting for `releaseSleep`.
+    const promoted = await lane.promoteJobNow({ jobId: started.jobId });
+    expect(promoted?.timing).toBe("now");
+    expect(promoted?.phase).toBe("running");
+
+    await vi.waitFor(() => {
+      expect(lane.listJobs().find((j) => j.jobId === started.jobId)?.phase).toBe("online");
+    });
+    releaseSleep?.();
+    expect(connectMachine).toHaveBeenCalledWith("mk_1", { forceReconnect: true });
+    expect(listProjects).toHaveBeenCalledTimes(2);
+  });
+
+  it("marks running save stage skipped on cancelJob and resets save on retryJob after a failed compute resize", async () => {
+    const busyExec = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify({ busy: true, reasons: ["agent_turn"] }), stderr: "" }));
+    let resizeFailedOnce = false;
+    run = vi.fn(async (args: { action: string }) => {
+      if (args.action === "resize" && !resizeFailedOnce) {
+        resizeFailedOnce = true;
+        return { ok: false, blocker: null, message: "resize failed", retryLater: false };
+      }
+      return { ok: true, message: null };
+    });
+    const client = {
+      getInstance: vi.fn(async () => instance()),
+      exec: busyExec,
+      listLanesWithoutComputer: vi.fn(async () => []),
+      listSavedChats,
+      deleteSavedChat,
+    } as unknown as CloudProvider;
+    const lane = createCloudLaneLife({
+      recordsDir,
+      machines: {
+        run,
+        runPushWork: vi.fn((_id: string, options: { check: boolean }) => pushWork(options)),
+        account: vi.fn(async () => ({})),
+      },
+      client: async () => client,
+      copyDeps: {} as CloudLaneLifeDeps["copyDeps"],
+      forgetMachineConnections,
+      connectMachine: vi.fn(async () => ({ targetId: "t" })),
+      listProjects: vi.fn(async () => []),
+      emit: vi.fn(),
+      changed,
+      logger: {},
+      laneBackups,
+      now: () => 0,
+      sleep: () => new Promise<void>(() => {}),
+    } as unknown as CloudLaneLifeDeps);
+
+    // Cancel while waiting marks the running save stage skipped with endedAt.
+    const waitingJob = await lane.changeTier({ instanceId: INSTANCE, sizeId: "medium", timing: "idle" });
+    await vi.waitFor(() => expect(lane.listJobs().find((j) => j.jobId === waitingJob.jobId)?.phase).toBe("waiting"));
+    const cancelled = await lane.cancelJob({ jobId: waitingJob.jobId });
+    expect(cancelled?.phase).toBe("cancelled");
+    expect(cancelled?.stages.find((s) => s.id === "save")?.status).toBe("skipped");
+    expect(cancelled?.stages.find((s) => s.id === "save")?.endedAt).not.toBeNull();
+
+    // Retry after failed compute resize resets save so prepare-stop runs fresh.
+    const failedJob = await lane.changeTier({ instanceId: INSTANCE, sizeId: "medium", timing: "now" });
+    await vi.waitFor(() => expect(lane.listJobs().find((j) => j.jobId === failedJob.jobId)?.phase).toBe("failed"));
+    const execCountBeforeRetry = busyExec.mock.calls.length;
+    await lane.retryJob({ jobId: failedJob.jobId });
+    await vi.waitFor(() => expect(lane.listJobs().find((j) => j.jobId === failedJob.jobId)?.phase).toBe("online"));
+    expect(busyExec.mock.calls.length).toBeGreaterThan(execCountBeforeRetry);
+  });
+
+  it("routes post-move tier_request_answer to the new computer even after gone-target redirection", async () => {
+    const { cloudTierRequestChatMachineKey } = await import("../../../shared/cloudTierRequest");
+    const oldPin = {
+      kind: "remote" as const,
+      key: "target-old:proj-1",
+      targetId: "target-old",
+      runtimeName: "Lane one",
+      transport: "paired" as const,
+      hostname: "inst_old",
+      projectId: "proj-1",
+      rootPath: "/home/node/repo",
+      displayName: "repo",
+    };
+
+    // Case 1: goneTargets already redirected oldTargetId -> mk_new before tellRequestingChat runs.
+    expect(cloudTierRequestChatMachineKey({
+      pin: oldPin,
+      pinMachineKey: "mk_new",
+      job: { kind: "move", machineKey: "mk_new" },
+      fromMachineKey: "mk_old",
+    })).toBe("mk_new");
+
+    // Case 2: oldTargetId was forgotten (pinMachineKey is null), rescued by requestedFromLaneComputer.
+    expect(cloudTierRequestChatMachineKey({
+      pin: oldPin,
+      pinMachineKey: null,
+      job: { kind: "move", machineKey: "mk_new" },
+      fromMachineKey: "mk_old",
+      requestedFromLaneComputer: true,
+    })).toBe("mk_new");
+
+    // Case 3: chat lived on a DIFFERENT remote computer (not the moved lane) -> stays null (uses pin directly).
+    expect(cloudTierRequestChatMachineKey({
+      pin: oldPin,
+      pinMachineKey: "mk_other_mac",
+      job: { kind: "move", machineKey: "mk_new" },
+      fromMachineKey: "mk_old",
+      requestedFromLaneComputer: false,
+    })).toBeNull();
+  });
+
+  it("never resurrects a job cancelled while agentIdle is in flight and resolves idle", async () => {
+    let finishIdleCheck!: (val: { exitCode: number; stdout: string; stderr: string }) => void;
+    const execPending = vi.fn(() => new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+      finishIdleCheck = resolve;
+    }));
+    const client = {
+      getInstance: vi.fn(async () => instance()),
+      exec: execPending,
+      listLanesWithoutComputer: vi.fn(async () => []),
+      listSavedChats,
+      deleteSavedChat,
+    } as unknown as CloudProvider;
+    const lane = createCloudLaneLife({
+      recordsDir,
+      machines: {
+        run,
+        runPushWork: vi.fn((_id: string, options: { check: boolean }) => pushWork(options)),
+        account: vi.fn(async () => ({})),
+      },
+      client: async () => client,
+      copyDeps: {} as CloudLaneLifeDeps["copyDeps"],
+      forgetMachineConnections,
+      connectMachine: vi.fn(async () => ({ targetId: "t" })),
+      listProjects: vi.fn(async () => []),
+      emit: vi.fn(),
+      changed,
+      logger: {},
+      laneBackups,
+      now: () => 0,
+      sleep: async () => undefined,
+    } as unknown as CloudLaneLifeDeps);
+
+    const started = await lane.changeTier({ instanceId: INSTANCE, sizeId: "medium", timing: "idle" });
+    await vi.waitFor(() => expect(execPending).toHaveBeenCalledTimes(1));
+
+    // Cancel while the idle check is still in flight, then resolve the check as idle.
+    const cancelled = await lane.cancelJob({ jobId: started.jobId });
+    expect(cancelled?.phase).toBe("cancelled");
+    finishIdleCheck(IDLE_STATE);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const after = lane.listJobs().find((j) => j.jobId === started.jobId);
+    expect(after?.phase).toBe("cancelled");
+    expect(run).not.toHaveBeenCalled();
+  });
 });

@@ -14,6 +14,7 @@ import {
   recordAgentChatLiveAppend,
 } from "../../../shared/chatHistoryMerge";
 import { retainUnresolvedApprovalRequests } from "../../../shared/chatPendingInputRetention";
+import { messageAlignedSnapshotStart } from "../../../shared/chatSnapshotBoundary";
 import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import { isParentVisibleTranscriptEnvelope, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
@@ -257,7 +258,20 @@ export function trimChatEventHistory(
     }
     keptBytesAtByteStart = estimatedBytes;
   }
-  const start = Math.max(countStart, byteStart);
+  let start = Math.max(countStart, byteStart);
+  if (start <= 0) return events;
+  // Never slice mid-assistant-message (or mid-scene fence) when trimming a
+  // background or oversized window: extend backward to the start of the
+  // leading reply within a bounded extra budget.
+  const alignBudget = Number.isFinite(maxBytes)
+    ? Math.max(64 * 1024, Math.floor(maxBytes / 2))
+    : 512 * 1024;
+  start = messageAlignedSnapshotStart(
+    events,
+    start,
+    alignBudget,
+    (index) => estimatedChatEventResidentBytes(events[index]!),
+  );
   if (start <= 0) return events;
   const sliced = events.slice(start);
   const retained = retainUnresolvedApprovalRequests(events, sliced);

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdeAccountStatus, AgentChatEventEnvelope } from "../../shared/types";
+import { hasClippedLeadingAssistantMessage } from "../../shared/chatSnapshotBoundary";
 
 type DiskCacheModule = typeof import("./cloudTranscriptDiskCache");
 
@@ -399,5 +400,90 @@ describe("cloudTranscriptDiskCache", () => {
     expect(transient.store.has("retry-1")).toBe(false);
     await retrying.cache.flushCloudTranscriptDiskWrites();
     expect(transient.store.has("retry-1")).toBe(true);
+  });
+
+  it("aligns event-count trims to assistant message boundaries so streamed scenes are never cached mid-fence, and persists delta resume metadata", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const first = await freshWindow("user-a");
+    first.cache.configureCloudTranscriptDiskCacheForTests({
+      maxEvents: 4,
+      maxBytesPerSession: 256 * 1024,
+    });
+
+    const sceneChunks = [
+      "Intro paragraph.\n\n```scene\n<div class=\"grid\">\n",
+      "<button data-reply=\"A\">Build shape A</button>\n",
+      "<button data-reply=\"B\">Build shape B</button>\n",
+      "</div>\n<style>.grid{display:grid}</style>\n",
+      "<script>ade.ready();</script>\n```\n\n",
+      "Three ways out.",
+    ];
+    const events: AgentChatEventEnvelope[] = [
+      {
+        sessionId: "scene-chat",
+        timestamp: "2026-12-07T12:00:00.000Z",
+        sequence: 1,
+        event: { type: "user_message", text: "Older question", turnId: "t1" },
+      },
+      {
+        sessionId: "scene-chat",
+        timestamp: "2026-12-07T12:00:01.000Z",
+        sequence: 2,
+        event: { type: "text", text: "Older answer", turnId: "t1", messageId: "m-old" },
+      },
+      {
+        sessionId: "scene-chat",
+        timestamp: "2026-12-07T12:00:02.000Z",
+        sequence: 3,
+        event: { type: "user_message", text: "Show the scene", turnId: "t2" },
+      },
+      ...sceneChunks.map((chunk, index): AgentChatEventEnvelope => ({
+        sessionId: "scene-chat",
+        timestamp: `2026-12-07T12:00:0${index + 3}.000Z`,
+        sequence: index + 4,
+        event: { type: "text", text: chunk, turnId: "t2", messageId: "m-scene" },
+      })),
+    ];
+
+    first.cache.writeCloudTranscriptDiskCache("scene-chat", {
+      events,
+      historyCursor: 0,
+      tailEndOffset: 12_345,
+      historyGeneration: 3,
+      routeKey: "remote:t1:p1",
+      source: "live",
+    });
+    await first.cache.flushCloudTranscriptDiskWrites();
+
+    const reloaded = await freshWindow("user-a");
+    await reloaded.cache.hydrateCloudTranscriptDiskCache();
+    const hit = reloaded.cache.peekCloudTranscriptDiskCache("scene-chat");
+    expect(hit).not.toBeNull();
+    // All 6 deltas of `m-scene` survived despite `maxEvents: 4` so the opening ```scene fence is intact.
+    expect(hit!.events).toHaveLength(6);
+    expect((hit!.events[0]!.event as { text: string }).text).toContain("```scene");
+    expect(hasClippedLeadingAssistantMessage(hit!.events)).toBe(false);
+    expect(hit!.tailEndOffset).toBe(12_345);
+    expect(hit!.historyGeneration).toBe(3);
+    expect(hit!.routeKey).toBe("remote:t1:p1");
+    expect(hit!.source).toBe("live");
+
+    // Subsequent writes that omit delta-resume fields preserve them; explicit null clears them.
+    reloaded.cache.writeCloudTranscriptDiskCache("scene-chat", {
+      events: hit!.events,
+      historyCursor: 0,
+    });
+    expect(reloaded.cache.peekCloudTranscriptDiskCache("scene-chat")?.tailEndOffset).toBe(12_345);
+    expect(reloaded.cache.peekCloudTranscriptDiskCache("scene-chat")?.historyGeneration).toBe(3);
+
+    reloaded.cache.writeCloudTranscriptDiskCache("scene-chat", {
+      events: hit!.events,
+      historyCursor: 0,
+      tailEndOffset: null,
+      historyGeneration: null,
+      routeKey: null,
+    });
+    expect(reloaded.cache.peekCloudTranscriptDiskCache("scene-chat")?.tailEndOffset).toBeUndefined();
   });
 });

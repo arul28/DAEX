@@ -368,7 +368,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tier_request_answer: {
       description: "The person's answer to an agent's tier_request card, from their own client on the chat's machine, and how the change they said yes to ended, from the DAEX that ran it (person only; an agent never answers its own card). Reads the card from the chat, marks it answered for every surface and tells the agent once in DAEX's words: at once when the person keeps the size (answer dismiss), a note for its next turn at a yes, and when the change ends (outcome online, failed or cancelled). Answers { answered, toldAgent }.",
-      input: "object { chatSessionId: string, requestId: string (the card's request), answer: \"idle\" | \"now\" | \"dismiss\", outcome?: \"online\" | \"failed\" | \"cancelled\", error?: string }",
+      input: "object { chatSessionId: string, requestId: string (the card's request), answer: \"idle\" | \"now\" | \"dismiss\", outcome?: \"online\" | \"failed\" | \"cancelled\", error?: string, jobEndedAt?: string }",
       example: "The chat's tier request card in DAEX (Keep the size, Change size)",
     },
     runner_status: {
@@ -1007,8 +1007,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.getChatEventHistoryPage --input-json '{\"sessionId\":\"chat-123\",\"beforeOffset\":4096,\"maxBytes\":65536}' --json",
     },
     openBundle: {
-      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, and slash commands in one round trip.",
-      input: "object { sessionId: string, laneId?: string, maxEvents?: number, maxBytes?: number, afterOffset?: number, historyGeneration?: number, includeSummary?: boolean, includeSessions?: boolean, includeAiStatus?: boolean, includeProjectConfig?: boolean, includeSlashCommands?: boolean, provider?: string }",
+      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, slash commands, and pending thread comments in one round trip.",
+      input: "object { sessionId: string, laneId?: string, includeLeadingMessage?: boolean, maxEvents?: number, maxBytes?: number, afterOffset?: number, historyGeneration?: number, includeSummary?: boolean, includeSessions?: boolean, includeAiStatus?: boolean, includeProjectConfig?: boolean, includeSlashCommands?: boolean, includeThreadComments?: boolean, provider?: string }",
       example: "daex actions run chat.openBundle --input-json '{\"sessionId\":\"chat-123\",\"maxEvents\":1000,\"includeAiStatus\":true}' --json",
     },
     sendMessage: {

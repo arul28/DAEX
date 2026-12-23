@@ -54,6 +54,12 @@ export type CloudLaneAccountDeps = {
   changed: () => void;
   /** A change this app runs on the computer (a tier change): a delete or a free waits for it. */
   busy?: (instanceId: string) => boolean;
+  /**
+   * Live in-memory agent work probe over the paired brain link (`cloud.busyState`).
+   * Tried before provider `getInstance` / `exec` when available (0 ms staleness,
+   * zero exec overhead); falls back when disconnected or `"unknown"`.
+   */
+  readLiveAgentWork?: ((machineKey: string) => Promise<"idle" | "busy" | "setup" | "unknown">) | null;
   /** This app is quitting: a long free stops following the server. */
   disposed?: () => boolean;
   logger: CloudLogger;
@@ -88,6 +94,17 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const busy = (instanceId: string) => deps.busy?.(instanceId) === true;
   const disposed = () => deps.disposed?.() === true;
+  /** Last known account machine key per instance id, so repeat `agentWork(instanceId)` polls can hit live RPC without a provider `getInstance` call. */
+  const machineKeyByInstance = new Map<string, string>();
+  const rememberMachineKey = (instanceId: string, machineKey: string | null | undefined): string | null => {
+    const trimmed = machineKey?.trim() || null;
+    if (!trimmed) return null;
+    if (!machineKeyByInstance.has(instanceId) && machineKeyByInstance.size >= 200) {
+      machineKeyByInstance.delete(machineKeyByInstance.keys().next().value!);
+    }
+    machineKeyByInstance.set(instanceId, trimmed);
+    return trimmed;
+  };
 
   const readInstance = async (instanceId: string): Promise<CloudInstance | null> => {
     const client = await deps.client();
@@ -132,13 +149,41 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   };
 
   /**
-   * Whether the agent's work keeps the computer busy, from its keep-awake
-   * facts: `idle` (asleep counts), `busy`, or `unknown` when they can't be read.
+   * Whether the agent's work keeps the computer busy: tries the live in-memory
+   * paired brain probe (`readLiveAgentWork`) first when available (0 ms
+   * staleness, zero exec overhead), then falls back to provider `getInstance`
+   * + `keep-awake.json` over `exec`. Transient errors return `"unknown"`
+   * instead of aborting the caller's wait loop.
    */
-  const agentWork = async (instanceId: string): Promise<"idle" | "busy" | "setup" | "unknown"> => {
-    const client = await deps.client();
-    const instance = await client.getInstance(instanceId);
+  const agentWork = async (instanceId: string, machineKey?: string | null): Promise<"idle" | "busy" | "setup" | "unknown"> => {
+    const liveReader = deps.readLiveAgentWork ?? null;
+    const knownKey = rememberMachineKey(instanceId, machineKey) ?? machineKeyByInstance.get(instanceId) ?? null;
+    if (liveReader && knownKey) {
+      const live = await liveReader(knownKey).catch((error: unknown) => {
+        logger.warn?.("cloud.lane_live_agent_work_failed", { instanceId, error: getErrorMessage(error) });
+        return "unknown" as const;
+      });
+      if (live !== "unknown") return live;
+    }
+    const client = await deps.client().catch((error: unknown) => {
+      logger.warn?.("cloud.lane_keep_awake_client_failed", { instanceId, error: getErrorMessage(error) });
+      return null;
+    });
+    if (!client) return "unknown";
+    const instance = await client.getInstance(instanceId).catch((error: unknown) => {
+      logger.warn?.("cloud.lane_keep_awake_instance_failed", { instanceId, error: getErrorMessage(error) });
+      return null;
+    });
+    if (!instance) return "unknown";
+    const discoveredKey = rememberMachineKey(instanceId, instance.metadata[CLOUD_MACHINE_KEY_METADATA]);
     if (instance.status !== "running") return "idle";
+    if (liveReader && discoveredKey && discoveredKey !== knownKey) {
+      const live = await liveReader(discoveredKey).catch((error: unknown) => {
+        logger.warn?.("cloud.lane_live_agent_work_failed", { instanceId, error: getErrorMessage(error) });
+        return "unknown" as const;
+      });
+      if (live !== "unknown") return live;
+    }
     const read = await client.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, { timeoutMs: 30_000, onlyIfRunning: true }).catch((error: unknown) => {
       logger.warn?.("cloud.lane_keep_awake_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
@@ -150,6 +195,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   };
 
   const forgetConnections = (machineKey: string | null, instanceId: string): void => {
+    machineKeyByInstance.delete(instanceId);
     try {
       deps.forgetMachineConnections({ machineKey, instanceId });
     } catch (error) {

@@ -1,5 +1,12 @@
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../shared/types/chat";
-import { residentChatEventBytes } from "../components/chat/chatHistoryWindow";
+import {
+  hasClippedLeadingAssistantMessage,
+  messageAlignedSnapshotStart,
+} from "../../shared/chatSnapshotBoundary";
+import {
+  estimatedChatEventResidentBytes,
+  residentChatEventBytes,
+} from "../components/chat/chatHistoryWindow";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { accountScope, onAccountScope, type AccountScope } from "./accountScopedStorage";
 
@@ -34,7 +41,7 @@ import { accountScope, onAccountScope, type AccountScope } from "./accountScoped
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_SESSIONS = 60;
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_TOTAL = 12 * 1024 * 1024;
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_PER_SESSION = 2 * 1024 * 1024;
-export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_EVENTS = 80;
+export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_EVENTS = 250;
 export const CLOUD_TRANSCRIPT_DISK_WRITE_COALESCE_MS = 450;
 const CLOUD_TRANSCRIPT_DISK_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -64,6 +71,12 @@ export type CloudTranscriptDiskCacheEntry = {
   turnActive: boolean;
   historyCursor: number | null;
   headTrimmed: boolean;
+  /** Tail byte offset & generation from the host snapshot so reopen can delta-resume via `afterOffset`. */
+  tailEndOffset?: number | null;
+  historyGeneration?: number | null;
+  routeKey?: string | null;
+  /** Origin of this cached tail (`live`, hover `prefetch`, or resting `saved`). */
+  source?: "live" | "prefetch" | "saved";
   model: CloudTranscriptCachedModel | null;
   updatedAtMs: number;
   lastAccessedAtMs: number;
@@ -75,6 +88,10 @@ export type CloudTranscriptDiskCacheWriteInput = {
   turnActive?: boolean;
   historyCursor?: number | null;
   headTrimmed?: boolean;
+  tailEndOffset?: number | null;
+  historyGeneration?: number | null;
+  routeKey?: string | null;
+  source?: "live" | "prefetch" | "saved";
   model?: CloudTranscriptCachedModel | null;
   updatedAtMs?: number;
 };
@@ -432,15 +449,64 @@ function fitEventsToCaps(
   historyCursor: number | null,
   headTrimmed: boolean,
 ): { events: AgentChatEventEnvelope[]; historyCursor: number | null; headTrimmed: boolean; estimatedBytes: number } {
-  let sliced = rawEvents.length > limits.maxEvents
-    ? rawEvents.slice(-limits.maxEvents)
-    : rawEvents.slice();
+  let start = rawEvents.length > limits.maxEvents
+    ? rawEvents.length - limits.maxEvents
+    : 0;
+  if (start > 0) {
+    // Align count cuts back to the start of the leading assistant reply so
+    // persisting a long streamed response never stores a mid-message or
+    // mid-scene slice that paints raw HTML/JS on reopen.
+    const alignBudget = Math.max(0, Math.floor(limits.maxBytesPerSession / 2));
+    start = messageAlignedSnapshotStart(
+      rawEvents,
+      start,
+      alignBudget,
+      (index) => estimatedChatEventResidentBytes(rawEvents[index]!),
+    );
+  }
+  let sliced = start > 0 ? rawEvents.slice(start) : rawEvents.slice();
   let trimmed = headTrimmed || sliced.length < rawEvents.length;
   sliced = sanitizeEventsForDisk(sliced);
   let bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   // If a single session exceeds the per-session byte ceiling (e.g. giant tool
-  // output in an older event), keep the newest tail that fits so we still paint
-  // recent messages instantly instead of dropping the whole chat.
+  // output in an older event), keep the newest message-aligned tail that fits
+  // so we still paint recent messages instantly without chopping a reply.
+  if (sliced.length > 1 && bytes > limits.maxBytesPerSession) {
+    const budgetForEvents = Math.max(0, limits.maxBytesPerSession - MODEL_METADATA_OVERHEAD_BYTES);
+    let keptBytes = 0;
+    let byteStart = sliced.length;
+    for (let index = sliced.length - 1; index >= 0; index -= 1) {
+      const envBytes = estimateSanitizedEventsBytes([sliced[index]!]);
+      if (byteStart < sliced.length && keptBytes + envBytes > budgetForEvents) break;
+      keptBytes += envBytes;
+      byteStart = index;
+    }
+    if (byteStart > 0) {
+      // First try aligning backward within the remaining byte headroom.
+      const remainingHeadroom = Math.max(0, budgetForEvents - keptBytes);
+      let aligned = messageAlignedSnapshotStart(
+        sliced,
+        byteStart,
+        remainingHeadroom,
+        (index) => estimateSanitizedEventsBytes([sliced[index]!]),
+      );
+      // If aligning backward didn't fit (e.g. huge reply exceeded the byte
+      // ceiling), drop the clipped leading reply prefix rather than persisting
+      // a broken mid-fence fragment — unless dropping it would leave nothing.
+      if (aligned > 0 && hasClippedLeadingAssistantMessage(sliced.slice(aligned), { allowStreamingUnclosedTail: true })) {
+        let nextBoundary = aligned + 1;
+        while (nextBoundary < sliced.length) {
+          const ev = sliced[nextBoundary]!.event;
+          if (ev.type === "user_message" || (ev.type === "status" && ev.turnStatus === "started")) break;
+          nextBoundary += 1;
+        }
+        if (nextBoundary < sliced.length) aligned = nextBoundary;
+      }
+      sliced = sliced.slice(aligned);
+      trimmed = true;
+      bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+    }
+  }
   while (sliced.length > 1 && bytes > limits.maxBytesPerSession) {
     sliced = sliced.slice(Math.max(1, Math.floor(sliced.length / 2)));
     trimmed = true;
@@ -807,6 +873,18 @@ export function writeCloudTranscriptDiskCache(
 
   const now = Date.now();
   const mergedModel = normalizeModel(input.model ?? existing?.model ?? null);
+  const rawTailEndOffset = input.tailEndOffset === undefined ? existing?.tailEndOffset : input.tailEndOffset;
+  const rawHistoryGeneration = input.historyGeneration === undefined ? existing?.historyGeneration : input.historyGeneration;
+  const rawRouteKey = input.routeKey === undefined ? existing?.routeKey : input.routeKey;
+  const tailEndOffset = typeof rawTailEndOffset === "number" && Number.isSafeInteger(rawTailEndOffset) && rawTailEndOffset >= 0
+    ? rawTailEndOffset
+    : null;
+  const historyGeneration = typeof rawHistoryGeneration === "number" && Number.isSafeInteger(rawHistoryGeneration)
+    ? rawHistoryGeneration
+    : null;
+  const routeKey = typeof rawRouteKey === "string" && rawRouteKey.trim()
+    ? rawRouteKey.trim()
+    : null;
   const entry: CloudTranscriptDiskCacheEntry = {
     sessionId,
     accountId: owner.kind === "user" ? owner.userId : null,
@@ -814,6 +892,10 @@ export function writeCloudTranscriptDiskCache(
     turnActive: input.turnActive === true,
     historyCursor: fitted.historyCursor,
     headTrimmed: fitted.headTrimmed,
+    ...(tailEndOffset != null && historyGeneration != null
+      ? { tailEndOffset, historyGeneration, ...(routeKey ? { routeKey } : {}) }
+      : {}),
+    ...(input.source ? { source: input.source } : {}),
     model: mergedModel,
     updatedAtMs: input.updatedAtMs ?? now,
     lastAccessedAtMs: now,

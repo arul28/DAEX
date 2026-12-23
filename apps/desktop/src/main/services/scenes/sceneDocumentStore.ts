@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 import { SCENE_CONTENT_SECURITY_POLICY } from "../../../shared/chatScene";
+import { isWoff2, SCENE_FONT_FACES, type SceneFontFace } from "../../../shared/sceneFontFaces";
 
 /**
  * Backing store for the `ade-scene:` scheme.
@@ -22,6 +25,8 @@ export const SCENE_PROTOCOL_SCHEME = "ade-scene";
 export const SCENE_VIEW_HOST = "view";
 /** `ade-scene://app/<id>`: an MCP App's page, each with a policy of its own. */
 export const MCP_APP_VIEW_HOST = "app";
+/** `ade-scene://font/<slug>`: static bundled variable fonts (strict allowlist only). */
+export const SCENE_FONT_HOST = "font";
 
 /**
  * A long chat can prepare a scene per streamed revision, so the map has to be
@@ -42,8 +47,13 @@ export const SCENE_STORE_BUDGET_CHARS = 25_000_000;
 /** What the protocol handler should send. Plain data so tests never need `Response`. */
 export type SceneResponseDescriptor = {
   status: number;
-  body: string;
+  body: string | Uint8Array<ArrayBuffer>;
   headers: Record<string, string>;
+};
+
+export type SceneFontRoots = {
+  appPath: string;
+  rendererDir: string;
 };
 
 export type PreparedScene = {
@@ -215,8 +225,89 @@ export function prepareMcpAppDocument(html: string, policy: string): PreparedSce
   return mcpAppDocumentStore.put(html, policy);
 }
 
+const SCENE_FONT_FACES_BY_SLUG = new Map<string, SceneFontFace>(
+  SCENE_FONT_FACES.map((face) => [face.slug, face]),
+);
+
+const fontBytesByRootCache = new Map<string, Map<string, Uint8Array<ArrayBuffer> | null>>();
+
+function readBundledSceneFontBytes(face: SceneFontFace, roots: SceneFontRoots): Uint8Array<ArrayBuffer> | null {
+  const rootKey = `${roots.appPath}\0${roots.rendererDir}`;
+  let perRoot = fontBytesByRootCache.get(rootKey);
+  if (!perRoot) {
+    perRoot = new Map();
+    fontBytesByRootCache.set(rootKey, perRoot);
+  }
+  const cached = perRoot.get(face.slug);
+  if (cached !== undefined) return cached;
+
+  const assetsDir = path.join(roots.rendererDir, "assets");
+  let assets: string[] = [];
+  try {
+    assets = fs.readdirSync(assetsDir);
+  } catch {
+    assets = [];
+  }
+  const asset = assets.find((name) => face.assetPattern.test(name));
+  const candidate = asset
+    ? path.join(assetsDir, asset)
+    : path.join(roots.appPath, "node_modules", ...face.packageFile.split("/"));
+
+  let loaded: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    const raw = fs.readFileSync(candidate);
+    if (isWoff2(raw)) {
+      const copy = new Uint8Array(raw.byteLength);
+      copy.set(raw);
+      loaded = copy;
+    }
+  } catch {
+    loaded = null;
+  }
+  perRoot.set(face.slug, loaded);
+  return loaded;
+}
+
+/**
+ * Serve one of the bundled static variable fonts under `ade-scene://font/<slug>`.
+ *
+ * Strictly allowlisted by `SCENE_FONT_FACES` slugs — no caller input ever
+ * reaches a filesystem path. Returns immutable cache + CORS headers so opaque
+ * sandboxed scene iframes (`sandbox="allow-scripts"`) can load `@font-face`
+ * cleanly without inlining ~150-210 KB of base64 into every scene document.
+ */
+export function respondToSceneFontRequest(
+  requestUrl: string,
+  roots?: SceneFontRoots,
+): SceneResponseDescriptor {
+  if (!roots) return NOT_FOUND;
+  const slug = parseSceneRequestId(requestUrl, SCENE_FONT_HOST);
+  if (!slug) return NOT_FOUND;
+  const face = SCENE_FONT_FACES_BY_SLUG.get(slug);
+  if (!face) return NOT_FOUND;
+  const bytes = readBundledSceneFontBytes(face, roots);
+  if (!bytes) return NOT_FOUND;
+  return {
+    status: 200,
+    body: bytes,
+    headers: {
+      "Content-Type": "font/woff2",
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "Access-Control-Allow-Origin": "*",
+      "Referrer-Policy": "no-referrer",
+    },
+  };
+}
+
 /** Answer an `ade-scene:` request from whichever store its host names. */
-export function respondToSceneProtocolRequest(requestUrl: string): SceneResponseDescriptor {
+export function respondToSceneProtocolRequest(
+  requestUrl: string,
+  fontRoots?: SceneFontRoots,
+): SceneResponseDescriptor {
+  if (fontRoots) {
+    const font = respondToSceneFontRequest(requestUrl, fontRoots);
+    if (font.status === 200) return font;
+  }
   const app = mcpAppDocumentStore.respond(requestUrl);
   return app.status === 200 ? app : sceneDocumentStore.respond(requestUrl);
 }

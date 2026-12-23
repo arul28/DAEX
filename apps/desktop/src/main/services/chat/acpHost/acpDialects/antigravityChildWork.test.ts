@@ -380,6 +380,40 @@ describe("antigravityChildWork", () => {
     expect(events).toContainEqual(expect.objectContaining({ kind: "subagent_result", taskId: grandchildId, status: "completed", summary: "Approved" }));
     expect(work.runningCount()).toBe(0);
   });
+
+  it("fails closed on unknown step status, ignores non-command running tools, and clears settled daemon commands on turnEnded", () => {
+    const sessionId = crypto.randomUUID();
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
+    fs.mkdirSync(path.join(dir, "conversations"));
+    const parent = openLog(path.join(dir, "conversations", `${sessionId}.db`));
+    parent.insert(0, 14, DONE, utf8("earlier turn"));
+
+    const work = createAntigravityBackgroundWork({ sessionId, emit: () => {}, cliDir: dir });
+    disposeWork = () => work.dispose();
+
+    // Unknown status code (e.g. 99) on run_command + non-command tool left at RUNNING must NOT pin hasOpenWork().
+    work.turnStarting();
+    parent.insert(1, RUN_COMMAND, 99, toolPayload("call-unknown", "run_command", { CommandLine: "echo hi" }));
+    parent.insert(2, VIEW_FILE, RUNNING, toolPayload("call-view", "view_file", { AbsolutePath: "/repo/a.ts" }));
+    work.turnEnded();
+    expect(work.hasOpenWork()).toBe(false);
+    expect(work.runningCount()).toBe(0);
+
+    // Documented active QUEUED (11) and RUNNING (2) daemon run_commands pin open work, then clear immediately on turnEnded once settled.
+    work.turnStarting();
+    parent.insert(3, RUN_COMMAND, 11, toolPayload("call-queued", "run_command", { CommandLine: "sleep 30" }));
+    parent.touch();
+    work.turnEnded();
+    expect(work.hasOpenWork()).toBe(true);
+    expect(work.runningCount()).toBe(1);
+
+    work.turnStarting();
+    parent.db.prepare("UPDATE steps SET status = ? WHERE idx = 3").run(DONE);
+    parent.touch();
+    work.turnEnded();
+    expect(work.hasOpenWork()).toBe(false);
+    expect(work.runningCount()).toBe(0);
+  });
 });
 
 /** A conversation log in the test's folder, closed after the test. `errorDetails`: agy 1.5.20's column. */

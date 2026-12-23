@@ -2038,10 +2038,11 @@ protocol.registerSchemesAsPrivileged([
   {
     // Agent-authored scenes. Non-standard on purpose: a non-standard scheme
     // gives the frame an opaque origin, which is exactly what a document ADE
-    // did not write should get. It never streams because a scene is a single
-    // in-memory string, and it never touches the filesystem at all.
+    // did not write should get. `corsEnabled` lets opaque scene frames load
+    // static bundled fonts from `ade-scene://font/<slug>` (`Access-Control-Allow-Origin: *`)
+    // while HTML responses omit CORS headers so no other page can read them.
     scheme: "ade-scene",
-    privileges: { standard: false, supportFetchAPI: true, stream: false },
+    privileges: { standard: false, supportFetchAPI: true, stream: false, corsEnabled: true },
   },
 ]);
 
@@ -2530,12 +2531,16 @@ app.whenReady().then(async () => {
     }
   }
 
-  // Handle ade-scene:// requests — serves agent-authored scenes from memory.
-  // The id in `ade-scene://view/<id>` is a key into `sceneDocumentStore`, never
-  // a path: this scheme has no filesystem reach by construction, so there is no
-  // jail here to widen and none of `ade-artifact`'s allow-root applies to it.
+  // Handle ade-scene:// requests — serves agent-authored scenes from memory
+  // plus the two allowlisted bundled variable fonts under `ade-scene://font/*`.
+  // Scene ids in `ade-scene://view/<id>` are memory keys, and font slugs come
+  // from a fixed two-entry allowlist: no caller input ever forms a path.
+  const sceneFontRoots = {
+    appPath: app.getAppPath(),
+    rendererDir: path.join(__dirname, "../renderer"),
+  };
   protocol.handle("ade-scene", (request) => {
-    const { status, body, headers } = respondToSceneProtocolRequest(request.url);
+    const { status, body, headers } = respondToSceneProtocolRequest(request.url, sceneFontRoots);
     return new Response(body, { status, headers });
   });
 

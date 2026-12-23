@@ -50,7 +50,7 @@ daex_channel_newest() {
     stable) url="$DAEX_STABLE_FEED_URL" ;;
     *) case "$1" in *-beta*) url="$DAEX_BETA_FEED_URL" ;; esac ;;
   esac
-  tag=$(curl -fsSL --max-time 20 "$url" 2>/dev/null | daex_json_string tag)
+  tag=$(curl -fsSL --connect-timeout 5 --max-time 10 "$url" 2>/dev/null | daex_json_string tag)
   tag=${tag#v}
   printf '%s\n' "$tag" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 }

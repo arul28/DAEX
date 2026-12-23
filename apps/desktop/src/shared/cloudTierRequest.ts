@@ -154,6 +154,8 @@ export type CloudTierRequestAnswerArgs = {
   outcome?: CloudTierRequestOutcome | null;
   /** A failed change's reason. */
   error?: string | null;
+  /** When the change ended (ISO), used to avoid waking a chat the person already resumed since then. */
+  jobEndedAt?: string | null;
 };
 
 export function isCloudTierRequestAnswer(value: unknown): value is CloudTierRequestAnswer {
@@ -176,17 +178,19 @@ export function cloudTierRequestOutcomeOfJob(job: Pick<CloudLaneJobSnapshot, "ph
  * marked told.
  */
 export function cloudTierRequestEndArgs(
-  job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error">,
+  job: Pick<CloudLaneJobSnapshot, "phase" | "timing" | "error"> & { endedAt?: string | null; updatedAt?: string | null },
   request: { requestId: string; chatSessionId: string },
 ): CloudTierRequestAnswerArgs {
   const outcome = cloudTierRequestOutcomeOfJob(job);
   if (!outcome) throw new Error("This change hasn't ended, so there is nothing to tell the chat yet.");
+  const jobEndedAt = job.endedAt ?? job.updatedAt ?? null;
   return {
     chatSessionId: request.chatSessionId,
     requestId: request.requestId,
     answer: job.timing,
     outcome,
     error: outcome === "failed" ? job.error : null,
+    ...(jobEndedAt ? { jobEndedAt } : {}),
   };
 }
 
@@ -209,12 +213,19 @@ export function cloudTierRequestChatMachineKey(input: {
   job: Pick<CloudLaneJobSnapshot, "kind" | "machineKey">;
   /** The machine the job started on: a move's old computer. */
   fromMachineKey: string | null;
+  /** True when the request was confirmed from a chat living on the lane's own computer. */
+  requestedFromLaneComputer?: boolean;
 }): string | null {
   const { pin, job, fromMachineKey } = input;
   if (pin.kind !== "remote") return null;
   const pinKey = isAdeCloudTargetId(pin.targetId) ? job.machineKey : input.pinMachineKey ?? savedChatsMachineKey(pin.targetId);
-  const movedWithLane = job.kind === "move" && job.machineKey != null && fromMachineKey != null
-    && !sameMachineKey(job.machineKey, fromMachineKey) && sameMachineKey(pinKey, fromMachineKey);
+  // A chat on the lane's own computer moved with it even if gone-target redirection
+  // already mapped `pin.targetId` to `job.machineKey` (or forgot the old target).
+  const movedWithLane = job.kind === "move"
+    && job.machineKey != null
+    && fromMachineKey != null
+    && !sameMachineKey(job.machineKey, fromMachineKey)
+    && (input.requestedFromLaneComputer === true || sameMachineKey(pinKey, fromMachineKey) || sameMachineKey(pinKey, job.machineKey));
   if (movedWithLane) return job.machineKey;
   if (!isAccountAnsweredPin(pin)) return null;
   if (!pinKey) throw new Error(`${BRAND.NAME} doesn't know which computer this chat is on, so it can't tell the agent.`);

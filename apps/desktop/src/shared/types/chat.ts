@@ -2532,6 +2532,13 @@ export type AgentChatEvent =
       parentToolUseId?: string | null;
       description?: string;
       summary: string;
+      /**
+       * True when a persistent worker (e.g. Antigravity `/swarm`, Claude team
+       * teammate) has finished its current assignment and parked idle waiting
+       * for future messages. Surfaces show it as standing by (no ticking clock,
+       * excluded from active `running` counts).
+       */
+      standby?: boolean;
       usage?: AgentChatSubagentUsage;
       lastToolName?: string;
       taskType?: "subagent" | "background" | "local_workflow" | "cron" | "other";
@@ -8879,6 +8886,7 @@ export type AgentChatOpenBundleArgs = {
   includeAiStatus?: boolean;
   includeProjectConfig?: boolean;
   includeSlashCommands?: boolean;
+  includeThreadComments?: boolean;
   provider?: AgentChatProvider;
 };
 
@@ -8889,4 +8897,5 @@ export type AgentChatOpenBundleResult = {
   aiStatus?: AiSettingsStatus;
   projectConfig?: ProjectConfigSnapshot;
   slashCommands?: AgentChatSlashCommand[];
+  threadComments?: ChatThreadComment[];
 };

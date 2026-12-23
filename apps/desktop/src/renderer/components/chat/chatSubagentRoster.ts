@@ -359,22 +359,31 @@ export function useChatSubagentRows(
     runtimeChildStatuses,
     parentLaneId,
   );
+  const scope = useChatRuntimeScope();
   const rows = useMemo(
     () => settleChildRowsLikeCards(
-      selfHealSubagentSnapshots(withRoster, { runtimeAlive, childChatStatuses: childStatuses }),
+      selfHealSubagentSnapshots(withRoster, {
+        runtimeAlive,
+        computerGone: scope.computerGone,
+        childChatStatuses: childStatuses,
+      }),
       childById,
       childStatuses,
     ),
-    [withRoster, runtimeAlive, childStatuses, childById],
+    [withRoster, runtimeAlive, scope.computerGone, childStatuses, childById],
   );
   return { rows, childById, managedChildIds };
 }
 
-/** How many of those rows are running now: the toolbar badge's number. */
-export function runningSubagentRowCount(rows: readonly ChatSubagentSnapshot[]): number {
+/** How many of those rows are actively running now: the toolbar badge's number. */
+export function runningSubagentRowCount(
+  rows: readonly ChatSubagentSnapshot[],
+  options?: { machineRests?: boolean },
+): number {
+  if (options?.machineRests) return 0;
   let count = 0;
   for (const row of rows) {
-    if (row.status !== "running") continue;
+    if (row.status !== "running" || row.standby === true) continue;
     if (isBackgroundShellCommand({ taskType: row.taskType, agentType: row.agentType, description: row.description })) continue;
     count += 1;
   }

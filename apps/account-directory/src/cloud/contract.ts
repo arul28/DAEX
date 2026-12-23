@@ -4142,6 +4142,8 @@ export type CloudMoveRecord = {
   /** The new computer's size; null when it isn't one of the four sizes. */
   sizeId: CloudTierId | null;
   state: CloudMoveState;
+  /** The server job's current step (e.g. `wait_idle`, `make`, `copy`, `register`). Left out by an older server. */
+  step?: string;
   /** One plain sentence for the UI. */
   message: string;
   approvalUrl: string | null;

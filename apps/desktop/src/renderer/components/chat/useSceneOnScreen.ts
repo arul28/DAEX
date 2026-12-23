@@ -1,23 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 
+import { isInParkedSurface } from "../../lib/parkedSurface";
+
 /**
- * When a scene's frame should be up: on (or about to come on) screen, held for
- * a beat, and only once the reader stops scrolling it.
+ * When a scene's frame should be up: on (or about to come on) screen, without
+ * delaying at-rest chat opens, while still gating mounts (and `scene.prepare` /
+ * Three.js prefetch) during active user scroll — including for virtualized rows
+ * that mount mid-scroll.
  */
 
-/** On screen this long before a frame mounts: a fast scroll past mounts nothing. */
-const SCENE_ACTIVATE_DWELL_MS = 120;
-/** Off screen this long before a frame unmounts back to its still. */
-const SCENE_DEACTIVATE_LINGER_MS = 4_000;
+/** Dwell before mounting while the user is actively scrolling: a fast scroll past mounts nothing. */
+export const SCENE_ACTIVATE_DWELL_MS = 120;
+/** Off screen this long in a visible chat before a frame unmounts back to its still. */
+export const SCENE_DEACTIVATE_LINGER_MS = 15_000;
+/** Faster teardown when the chat surface is parked (`content-visibility: hidden`) or window is hidden. */
+export const SCENE_HIDDEN_DEACTIVATE_LINGER_MS = 4_000;
 /** How far outside the transcript's viewport counts as "about to be on screen". */
 const SCENE_ACTIVATE_MARGIN = "240px 0px";
 /**
- * Scrolling must have paused this long before a frame mounts. A reader moving
- * through a transcript sees stills; frames load where they stop. Measured: a
- * steady scroll through six scenes cost the scene process 12% of a core in
- * mounts when frames loaded as they passed.
+ * User-initiated scrolling must have paused this long before a frame mounts. A
+ * reader moving through a transcript sees stills; frames load where they stop.
+ * Measured: a steady scroll through six scenes cost the scene process 12% of a
+ * core in mounts when frames loaded as they passed.
  */
-const SCENE_SCROLL_QUIET_MS = 150;
+export const SCENE_SCROLL_QUIET_MS = 150;
+/** Window connecting a `scroll` event to a recent user scroll gesture (covers touch inertia). */
+const USER_SCROLL_CONTINUATION_MS = 250;
+
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
 
 /** The nearest ancestor that scrolls, or null for the viewport. */
 function scrollParentOf(element: HTMLElement): HTMLElement | null {
@@ -28,67 +45,297 @@ function scrollParentOf(element: HTMLElement): HTMLElement | null {
   return null;
 }
 
+/* ───────────── shared module-level user-scroll activity tracker ───────────── */
+
+type ScrollerActivity = {
+  lastUserScrollAt: number | null;
+  pointerDown: boolean;
+};
+
 /**
- * True while the element is on screen or about to be, with a dwell before it
- * turns true and a linger before it turns false. A parked surface
- * (`content-visibility: hidden`) reads as off screen.
+ * Shared across all mounted (and freshly mounting virtualized) scene frames so
+ * a row entering a virtualized transcript mid-scroll immediately sees ongoing
+ * user scrolling instead of starting with cold per-hook state.
+ *
+ * WeakMap holds no strong references to detached scrollers, and a single
+ * module-level passive listener set avoids attaching N×8 window listeners.
+ */
+let scrollerActivity = new WeakMap<EventTarget, ScrollerActivity>();
+let lastUserGesture: { at: number; target: EventTarget | null } | null = null;
+let pointerDownTarget: EventTarget | null = null;
+let listenersInstalled = false;
+
+function elapsedSince(timestamp: number | null, now: number): number {
+  if (timestamp === null) return Number.POSITIVE_INFINITY;
+  const delta = now - timestamp;
+  // Guard against clock rewind (e.g. test fake-timer teardown).
+  return delta >= 0 ? delta : Number.POSITIVE_INFINITY;
+}
+
+function getOrCreateActivity(target: EventTarget): ScrollerActivity {
+  let state = scrollerActivity.get(target);
+  if (!state) {
+    state = { lastUserScrollAt: null, pointerDown: false };
+    scrollerActivity.set(target, state);
+  }
+  return state;
+}
+
+function normalizeScrollTarget(target: EventTarget | null): EventTarget | null {
+  if (!target) return null;
+  if (
+    target === window
+    || target === document
+    || target === document.defaultView
+    || target === document.documentElement
+    || target === document.body
+  ) {
+    return document;
+  }
+  return target instanceof Node ? target : null;
+}
+
+function gestureMatchesScroller(scrollerKey: EventTarget, gestureTarget: EventTarget | null): boolean {
+  if (!gestureTarget) return false;
+  if (
+    gestureTarget === document
+    || gestureTarget === window
+    || gestureTarget === document.defaultView
+    || gestureTarget === document.documentElement
+    || gestureTarget === document.body
+  ) {
+    return true;
+  }
+  if (!(gestureTarget instanceof Node) || !gestureTarget.isConnected) return false;
+  if (scrollerKey === document) return true;
+  if (!(scrollerKey instanceof Node)) return false;
+  return gestureTarget === scrollerKey
+    || scrollerKey.contains(gestureTarget)
+    || gestureTarget.contains(scrollerKey);
+}
+
+function clearPointerDown(): void {
+  if (pointerDownTarget) {
+    const state = scrollerActivity.get(pointerDownTarget);
+    if (state) state.pointerDown = false;
+    pointerDownTarget = null;
+  }
+}
+
+function onGlobalUserScrollGesture(event: Event): void {
+  lastUserGesture = { at: performance.now(), target: event.target };
+}
+
+function onGlobalKeyDown(event: KeyboardEvent): void {
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!SCROLL_KEYS.has(event.key) || isEditableTarget(event.target)) return;
+  lastUserGesture = { at: performance.now(), target: event.target };
+}
+
+function onGlobalPointerDown(event: PointerEvent): void {
+  const target = normalizeScrollTarget(event.target);
+  if (!target) return;
+  clearPointerDown();
+  pointerDownTarget = target;
+  getOrCreateActivity(target).pointerDown = true;
+}
+
+function onGlobalPointerMove(event: PointerEvent): void {
+  if (!pointerDownTarget) return;
+  if (event.buttons === 0) {
+    clearPointerDown();
+    return;
+  }
+  const state = scrollerActivity.get(pointerDownTarget);
+  if (state?.pointerDown && state.lastUserScrollAt !== null) {
+    state.lastUserScrollAt = performance.now();
+  }
+}
+
+function onGlobalScroll(event: Event): void {
+  const scrollerKey = normalizeScrollTarget(event.target);
+  if (!scrollerKey) return;
+  const now = performance.now();
+  const state = getOrCreateActivity(scrollerKey);
+  const gestureActive = lastUserGesture !== null
+    && elapsedSince(lastUserGesture.at, now) <= USER_SCROLL_CONTINUATION_MS
+    && gestureMatchesScroller(scrollerKey, lastUserGesture.target);
+  const inertiaActive = elapsedSince(state.lastUserScrollAt, now) <= USER_SCROLL_CONTINUATION_MS;
+  if (state.pointerDown || gestureActive || inertiaActive) {
+    state.lastUserScrollAt = now;
+  }
+}
+
+function ensureScrollTrackerInstalled(): void {
+  if (listenersInstalled || typeof window === "undefined") return;
+  listenersInstalled = true;
+  window.addEventListener("wheel", onGlobalUserScrollGesture, { capture: true, passive: true });
+  window.addEventListener("touchmove", onGlobalUserScrollGesture, { capture: true, passive: true });
+  window.addEventListener("keydown", onGlobalKeyDown, { capture: true, passive: true });
+  window.addEventListener("pointerdown", onGlobalPointerDown, { capture: true, passive: true });
+  window.addEventListener("pointermove", onGlobalPointerMove, { capture: true, passive: true });
+  window.addEventListener("pointerup", clearPointerDown, { capture: true, passive: true });
+  window.addEventListener("pointercancel", clearPointerDown, { capture: true, passive: true });
+  window.addEventListener("blur", clearPointerDown);
+  window.addEventListener("scroll", onGlobalScroll, { capture: true, passive: true });
+}
+
+// Install once at module load so even the very first virtualized scene mounting
+// mid-scroll already sees ongoing user scrolling.
+ensureScrollTrackerInstalled();
+
+/**
+ * How many milliseconds remain before `scroller` is quiet from user scrolling.
+ * Returns `0` when the scroller is at rest (or only saw programmatic scrolls).
+ */
+function userScrollQuietRemainingMs(scroller: HTMLElement | null): number {
+  const scrollerKey: EventTarget = scroller ?? document;
+  const state = scrollerActivity.get(scrollerKey);
+  if (state?.pointerDown) return SCENE_SCROLL_QUIET_MS;
+  const now = performance.now();
+  let remaining = 0;
+  if (state) {
+    const sinceScroll = elapsedSince(state.lastUserScrollAt, now);
+    if (sinceScroll < SCENE_SCROLL_QUIET_MS) {
+      remaining = Math.max(remaining, SCENE_SCROLL_QUIET_MS - sinceScroll);
+    }
+  }
+  if (lastUserGesture !== null && gestureMatchesScroller(scrollerKey, lastUserGesture.target)) {
+    const sinceGesture = elapsedSince(lastUserGesture.at, now);
+    if (sinceGesture < SCENE_SCROLL_QUIET_MS) {
+      remaining = Math.max(remaining, SCENE_SCROLL_QUIET_MS - sinceGesture);
+    }
+  }
+  return remaining;
+}
+
+/** Test-only seam to clear shared scroll-tracker state between isolated tests. */
+export function resetSceneScrollTrackerForTests(): void {
+  scrollerActivity = new WeakMap<EventTarget, ScrollerActivity>();
+  lastUserGesture = null;
+  pointerDownTarget = null;
+}
+
+export type SceneViewportState = {
+  /** True when the iframe itself should be mounted (0 ms at rest; gated during active user scroll). */
+  onScreen: boolean;
+  /** True when ready to prepare `doc`/`scene.prepare`/Three.js (gated off during active fast scroll). */
+  nearScreen: boolean;
+};
+
+/**
+ * Tracks whether a scene is near the viewport (for eager document preparation)
+ * and ready to mount its live iframe (`onScreen`).
+ *
+ * Uses one shared module-level scroll tracker so newly mounted virtualized rows
+ * immediately respect ongoing user scrolling (`wheel`, `touchmove`, scrollbar
+ * drag, scroll keys), while programmatic `scrollTop` writes (chat open,
+ * pin-to-bottom, virtualizer scroll restore) activate at **0 ms dwell**:
+ * - At rest (chat just opened, programmatic pin-to-bottom): **0 ms dwell**.
+ * - During active user scroll: holds `nearScreen` and `onScreen` behind the
+ *   120 ms dwell + 150 ms quiet gate so fast scrolling through a transcript
+ *   mounts zero frames and fires zero passing `scene.prepare` / Three.js loads.
+ * - Off screen: lingers 15 s in a visible chat (avoids thrashing on small
+ *   up/down glances) and tears down after 4 s when parked or hidden.
+ */
+export function useSceneViewportState(
+  target: React.RefObject<HTMLElement | null>,
+  enabled: boolean,
+  options: { ignoreScroll?: boolean } = {},
+): SceneViewportState {
+  const [onScreen, setOnScreen] = useState(false);
+  const [nearScreen, setNearScreen] = useState(false);
+  const ignoreScrollRef = useRef(Boolean(options.ignoreScroll));
+  ignoreScrollRef.current = Boolean(options.ignoreScroll);
+
+  useEffect(() => {
+    const element = target.current;
+    if (!enabled || !element) return;
+    if (typeof IntersectionObserver !== "function") {
+      // No way to tell (an old test host): behave as if always visible.
+      setNearScreen(true);
+      setOnScreen(true);
+      return;
+    }
+
+    ensureScrollTrackerInstalled();
+    const scroller = scrollParentOf(element);
+    let timer: number | null = null;
+    const clear = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    let intersecting = false;
+
+    // Mount only once user scrolling has paused; keep checking until it has.
+    const activateWhenQuiet = () => {
+      if (!intersecting) {
+        timer = null;
+        return;
+      }
+      if (!ignoreScrollRef.current) {
+        const remaining = userScrollQuietRemainingMs(scroller);
+        if (remaining > 0) {
+          timer = window.setTimeout(activateWhenQuiet, remaining);
+          return;
+        }
+      }
+      timer = null;
+      setNearScreen(true);
+      setOnScreen(true);
+    };
+
+    // Rooted at the transcript's own scroller: a margin on the viewport root
+    // is clipped by that scroller and would prefetch nothing.
+    const observer = new IntersectionObserver((entries) => {
+      const visible = entries.some((entry) => entry.isIntersecting);
+      intersecting = visible;
+      clear();
+      if (visible) {
+        if (ignoreScrollRef.current || userScrollQuietRemainingMs(scroller) === 0) {
+          // Already visible at rest (or programmatic open/pin-to-bottom): 0 ms dwell.
+          setNearScreen(true);
+          setOnScreen(true);
+        } else {
+          timer = window.setTimeout(activateWhenQuiet, SCENE_ACTIVATE_DWELL_MS);
+        }
+        return;
+      }
+      const lingerMs = document.hidden || isInParkedSurface(element)
+        ? SCENE_HIDDEN_DEACTIVATE_LINGER_MS
+        : SCENE_DEACTIVATE_LINGER_MS;
+      timer = window.setTimeout(() => {
+        timer = null;
+        setOnScreen(false);
+        setNearScreen(false);
+      }, lingerMs);
+    }, { root: scroller, rootMargin: SCENE_ACTIVATE_MARGIN, threshold: 0 });
+    observer.observe(element);
+
+    return () => {
+      clear();
+      observer.disconnect();
+    };
+  }, [target, enabled]);
+
+  return { onScreen, nearScreen };
+}
+
+/**
+ * True while the element is on screen or about to be, with 0 ms activation at
+ * rest, dwell/quiet gating during active user scroll, and linger before off-screen
+ * teardown. A parked surface (`content-visibility: hidden`) reads as off screen.
  *
  * `ignoreScroll` drops the scroll-pause gate: while a turn streams, the
- * transcript pins itself to the bottom on every delta, so "the reader stopped
- * scrolling" never comes, and the scene the agent just drew must still appear.
+ * transcript pins itself to the bottom on every delta, so the scene the agent
+ * just drew must appear without waiting.
  */
 export function useSceneOnScreen(
   target: React.RefObject<HTMLElement | null>,
   enabled: boolean,
   options: { ignoreScroll?: boolean } = {},
 ): boolean {
-  const [onScreen, setOnScreen] = useState(false);
-  const ignoreScrollRef = useRef(Boolean(options.ignoreScroll));
-  ignoreScrollRef.current = Boolean(options.ignoreScroll);
-  useEffect(() => {
-    const element = target.current;
-    if (!enabled || !element) return;
-    if (typeof IntersectionObserver !== "function") {
-      // No way to tell (an old test host): behave as if always visible.
-      setOnScreen(true);
-      return;
-    }
-    let timer: number | null = null;
-    const clear = () => { if (timer !== null) { window.clearTimeout(timer); timer = null; } };
-    // Only scrolling that moves THIS element counts: a terminal streaming
-    // output elsewhere in the window scrolls constantly and must not hold
-    // scenes back.
-    let lastScrollAt = 0;
-    const onScroll = (event: Event) => {
-      const scrolled = event.target;
-      if (scrolled === document || (scrolled instanceof Node && scrolled.contains(element))) lastScrollAt = performance.now();
-    };
-    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    // Mount only once scrolling has paused; keep checking until it has.
-    const activateWhenQuiet = () => {
-      const sinceScroll = performance.now() - lastScrollAt;
-      if (!ignoreScrollRef.current && sinceScroll < SCENE_SCROLL_QUIET_MS) {
-        timer = window.setTimeout(activateWhenQuiet, SCENE_SCROLL_QUIET_MS - sinceScroll);
-        return;
-      }
-      timer = null;
-      setOnScreen(true);
-    };
-    // Rooted at the transcript's own scroller: a margin on the viewport root
-    // is clipped by that scroller and would prefetch nothing.
-    const observer = new IntersectionObserver((entries) => {
-      const visible = entries.some((entry) => entry.isIntersecting);
-      clear();
-      timer = visible
-        ? window.setTimeout(activateWhenQuiet, SCENE_ACTIVATE_DWELL_MS)
-        : window.setTimeout(() => { timer = null; setOnScreen(false); }, SCENE_DEACTIVATE_LINGER_MS);
-    }, { root: scrollParentOf(element), rootMargin: SCENE_ACTIVATE_MARGIN, threshold: 0 });
-    observer.observe(element);
-    return () => {
-      clear();
-      window.removeEventListener("scroll", onScroll, true);
-      observer.disconnect();
-    };
-  }, [target, enabled]);
-  return onScreen;
+  return useSceneViewportState(target, enabled, options).onScreen;
 }

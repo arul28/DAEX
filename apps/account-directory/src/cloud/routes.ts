@@ -2525,8 +2525,8 @@ async function buildInstancesPayload(
   };
 }
 
-async function handleList(env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
-  return json(await buildInstancesPayload(env, userId, provider));
+async function handleList(request: Request, env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
+  return await jsonWithEtag(request, await buildInstancesPayload(env, userId, provider));
 }
 
 async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
@@ -3660,7 +3660,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   return providerCall(async () => {
     if (path === CLOUD_PATHS.instances) {
-      if (request.method === "GET") return handleList(env, caller.userId, provider);
+      if (request.method === "GET") return handleList(request, env, caller.userId, provider);
       if (request.method === "POST") return handleCreate(request, env, caller.userId, provider, ctx);
       return notFound();
     }

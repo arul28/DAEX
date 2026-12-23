@@ -34,6 +34,8 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import { createRelayOutageReporter } from "./relayOutageReport";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { prewarmClerkAccountAttestationJwks } from "../account/accountAttestationVerifier";
+import { getSharedAccountAttestationConfig } from "../account/sharedAccountAuthService";
 
 declare const __ADE_VERSION__: string | undefined;
 
@@ -1396,6 +1398,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         };
         probeControl = socketProbe;
         sendExpoMetroTokens(socket);
+        if (process.env.VITEST !== "true") {
+          void prewarmClerkAccountAttestationJwks(getSharedAccountAttestationConfig());
+        }
         log.info?.("sync_tunnel.control_open", {
           machineKey: id.machineKey,
           openedAt: lastControlOpenAt,
@@ -2653,6 +2658,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
 
   const notifyHostResumed = (): void => {
     if (!started || stopped || pausedForSleep != null) return;
+    if (process.env.VITEST !== "true") {
+      void prewarmClerkAccountAttestationJwks(getSharedAccountAttestationConfig());
+    }
     if (probeControl) {
       log.info?.("sync_tunnel.resume_probe", { deadlineMs: CONTROL_RESUME_PONG_DEADLINE_MS });
       probeControl(CONTROL_RESUME_PONG_DEADLINE_MS);

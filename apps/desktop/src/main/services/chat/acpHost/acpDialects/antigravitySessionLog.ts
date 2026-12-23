@@ -89,6 +89,13 @@ export type AntigravityStepStatus = "done" | "cancelled" | "failed" | "waiting" 
 
 function stepStatus(value: unknown): AntigravityStepStatus {
   switch (value) {
+    // Known active statuses (PENDING=1, RUNNING=2, GENERATING=8, QUEUED=11).
+    case 1:
+    case 2:
+    case 8:
+    case 11:
+      return "running";
+    case 9: return "waiting";
     case 3: return "done";
     // CLEARED: finished, then dropped from the agent's context.
     case 5: return "done";
@@ -96,8 +103,9 @@ function stepStatus(value: unknown): AntigravityStepStatus {
     // INTERRUPTED: stopped mid-run and never resumed.
     case 12: return "cancelled";
     case 7: return "failed";
-    case 9: return "waiting";
-    default: return "running";
+    // Fail closed on unknown/future enum values so an unrecognized terminal
+    // status never pins a chat as busy for hours.
+    default: return "done";
   }
 }
 

@@ -50,8 +50,20 @@ const isLive = (record: CloudMoveRecord) => record.state !== "done" && record.st
 const moveRequestFields = (request: WebTierRequest | null) =>
   (request ? { requestId: request.requestId, requestedByChat: request.chatSessionId, requestedByChatPin: request.pin } : {});
 
+/** True while a server move is parked waiting for the agent on the old computer to finish its turn. */
+function isWaitingForIdle(record: CloudMoveRecord): boolean {
+  if (!isLive(record)) return false;
+  const step = (record as CloudMoveRecord & { step?: unknown }).step;
+  if (step === "wait_idle") return true;
+  return record.state === "making"
+    && record.timing === "idle"
+    && typeof record.message === "string"
+    && /waiting for the agent to finish/i.test(record.message);
+}
+
 /** The step a move is on, as the desktop's move steps name it. */
 function activeStageOf(record: CloudMoveRecord): CloudLaneJobStageId {
+  if (isWaitingForIdle(record)) return "save";
   switch (record.state) {
     case "making":
     case "joining":
@@ -68,13 +80,26 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
   const ids = cloudLaneJobStageIds("move");
   const at = new Date(record.updatedAt).toISOString();
   const finished = record.state === "done";
+  const waitingIdle = isWaitingForIdle(record);
   const active = ids.indexOf(activeStageOf(record));
   // `copying` reads from the new computer's sign-in on; the copy itself waits for the save (`copyStarted`).
   const waitingOnSave = record.state === "copying" && record.copyStarted === false;
   return ids.map((id, index) => {
-    // The server saves the chats while it makes the new computer (`saveState`). An older server
-    // says nothing of its save, which runs right before the copy: not a step this card follows.
+    // While waiting for the agent to finish, the `save` stage owns the wait so
+    // the card shows "Waiting for the agent to finish" instead of "Make computer".
     if (id === "save") {
+      if (waitingIdle) {
+        return {
+          id,
+          status: "running",
+          detail: record.message || "Waiting for the agent to finish",
+          error: null,
+          startedAt: iso(record.createdAt),
+          endedAt: null,
+        };
+      }
+      // The server saves the chats while it makes the new computer (`saveState`). An older server
+      // says nothing of its save, which runs right before the copy: not a step this card follows.
       const status: CloudLaneJobStage["status"] = record.saveState ?? "skipped";
       return { id, status, detail: status === "warning" ? CLOUD_LANE_SAVE_WARNING_DETAIL : null, error: null, startedAt: null, endedAt: null };
     }
@@ -97,6 +122,7 @@ function phaseOf(record: CloudMoveRecord): CloudLaneJobPhase {
   if (record.state === "done") return "online";
   if (record.state === "failed") return "failed";
   if (record.state === "cancelled") return "cancelled";
+  if (isWaitingForIdle(record)) return "waiting";
   return "running";
 }
 

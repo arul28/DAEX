@@ -172,14 +172,27 @@ export async function wakeCloudMachineForUse(
      * provider says "running" minutes before its DAEX answers.
      */
     notConnected?: boolean;
+    /** Optional coalesced list reader (e.g. `cloudMachines.readInstances`) that also records the read. */
+    listInstances?: () => Promise<CloudInstance[] | null>;
   } = {},
 ): Promise<CloudWakeForUseResult> {
   const now = options.now ?? (() => Date.now());
   // Bounded: this sits in front of a connect, which must not wait on a slow provider.
-  const instances = await Promise.race([
-    client.listInstances(),
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), WAKE_LOOKUP_TIMEOUT_MS).unref?.()),
-  ]);
+  const listPromise = options.listInstances ? options.listInstances() : client.listInstances();
+  void listPromise.catch(() => undefined);
+  let lookupTimer: ReturnType<typeof setTimeout> | null = null;
+  let instances: CloudInstance[] | null;
+  try {
+    instances = await Promise.race([
+      listPromise,
+      new Promise<null>((resolve) => {
+        lookupTimer = setTimeout(() => resolve(null), WAKE_LOOKUP_TIMEOUT_MS);
+        lookupTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (lookupTimer) clearTimeout(lookupTimer);
+  }
   if (!instances) {
     options.logger?.warn?.("cloud.wake_lookup_timed_out", { timeoutMs: WAKE_LOOKUP_TIMEOUT_MS });
     return { state: "not_cloud" };

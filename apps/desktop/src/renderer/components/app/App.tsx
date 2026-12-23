@@ -1911,16 +1911,24 @@ function AppNavigationBridge() {
     // "cannot find" modal. A project-switch retry does not wait for them: it
     // already retries on its own.
     const mayWaitForOtherMachines = !options.forceLocal && !options.suppressUnresolved;
-    const onOtherMachines = <T,>(find: (other: OtherMachines) => T | null) =>
+    const onOtherMachines = <T,>(
+      find: (other: OtherMachines) => T | null,
+      allowedMachineIds?: readonly string[] | null,
+    ) =>
       mayWaitForOtherMachines
-        ? findOnOtherMachines(readOtherMachinesNow, find, onOtherMachineWait)
+        ? findOnOtherMachines(readOtherMachinesNow, find, onOtherMachineWait, { allowedMachineIds })
         : Promise.resolve(find(readOtherMachinesNow()));
     const otherMachineIdForLane = (
       laneId: string | null | undefined,
       machineId: string | null | undefined,
       allowedMachineIds?: readonly string[] | null,
     ) =>
-      laneId ? onOtherMachines((other) => other.machineIdForLane(laneId, machineId, allowedMachineIds)) : Promise.resolve(null);
+      laneId
+        ? onOtherMachines(
+            (other) => other.machineIdForLane(laneId, machineId, allowedMachineIds),
+            allowedMachineIds ?? (machineId ? [machineId] : null),
+          )
+        : Promise.resolve(null);
     // A saved chat that did not open: one sentence that stays until it is
     // closed, and a Retry that runs this same open again.
     const showSavedCopyFailure = (sessionId: string) => {
@@ -2019,8 +2027,10 @@ function AppNavigationBridge() {
       isCancelled: () => boolean,
     ) => {
       for (let attempt = 0; attempt < 6 && !isCancelled(); attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 150 : 500));
-        if (isCancelled()) return null;
+        if (attempt > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, attempt === 1 ? 150 : 500));
+          if (isCancelled()) return null;
+        }
         const session = await window.ade?.sessions?.get?.(sessionId, pin).catch(() => null);
         // A late answer is not this request's anymore.
         if (isCancelled()) return null;
@@ -2094,7 +2104,10 @@ function AppNavigationBridge() {
                 .then((session) => (session ? finish(true) : miss()));
             }
             if (mayWaitForOtherMachines) {
-              void onOtherMachines((other) => (other.hasSession(sessionId, allowedOwnerMachines) ? true : null))
+              void onOtherMachines(
+                (other) => (other.hasSession(sessionId, allowedOwnerMachines) ? true : null),
+                allowedOwnerMachines,
+              )
                 .then((hit) => (hit === true ? finish(true) : miss()));
             }
           });
@@ -2103,6 +2116,31 @@ function AppNavigationBridge() {
         // window no longer owns the request, so nothing opens and nothing says
         // the chat is missing.
         if (abandoned()) return true;
+        // When `hasSession` matched ONLY a `cloud-saved:` entry for an explicit
+        // owner machine (no live connection yet), navigate immediately for 0 ms
+        // paint AND trigger a non-blocking zero-wake background connect so an
+        // awake cloud box upgrades live right away instead of waiting on 15 s
+        // background retry timers.
+        if (
+          found
+          && mayWaitForOtherMachines
+          && ownerMachineKey
+          && !readOtherMachinesNow().hasLiveSession(sessionId, allowedOwnerMachines)
+        ) {
+          const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
+            ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
+            : null;
+          void (async () => {
+            const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo().catch(() => null);
+            const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
+            await connectOnlineUnconnectedMachinesForTarget({
+              sessionId,
+              laneId: target.laneId ?? null,
+              accountMachineKey: ownerMachineKey,
+              repoOrigin: activeOrigin,
+            });
+          })().catch(() => undefined);
+        }
         if (!found && mayWaitForOtherMachines) {
           const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
             ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
@@ -2130,7 +2168,10 @@ function AppNavigationBridge() {
             const allowedMachines = autoConnect.targetIds.length > 0
               ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
               : autoConnect.machineKeys;
-            const hit = await onOtherMachines((other) => (other.hasSession(sessionId, allowedMachines) ? true : null));
+            const hit = await onOtherMachines(
+              (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
+              allowedMachines,
+            );
             if (abandoned()) return true;
             if (hit === true) {
               found = true;

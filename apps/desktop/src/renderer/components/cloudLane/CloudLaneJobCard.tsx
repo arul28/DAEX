@@ -23,6 +23,7 @@ import {
 } from "../../../shared/cloudLaneLife";
 import type { CloudAccountState } from "../../../shared/adeCloud";
 import { ipcErrorMessage } from "../../lib/format";
+import { isWebClientMode } from "../../lib/webClientMode";
 import {
   Chip,
   StageErrorCallout,
@@ -39,7 +40,7 @@ import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { LaneIcon } from "../ui/vcsIcons";
 import { Banner } from "../ui/notice";
 import { cn } from "../ui/cn";
-import { cancelCloudLaneJob, dismissCloudLaneJob, retryCloudLaneJob } from "./cloudLaneActions";
+import { cancelCloudLaneJob, dismissCloudLaneJob, promoteCloudLaneJobNow, retryCloudLaneJob } from "./cloudLaneActions";
 import { cloudLaneJobPresentation, cloudLaneJobTitle, cloudSizeLabel } from "./cloudLaneJobPresentation";
 import { setCloudLaneJobBar, useCloudLaneJobBar } from "./cloudLaneStores";
 import "./cloudLane.css";
@@ -88,6 +89,11 @@ function canCancel(job: CloudLaneJobSnapshot): boolean {
   return job.stages.every((stage) => stage.id === "save" || stage.status === "pending");
 }
 
+/** "Change now" promotes waiting jobs locally in desktop, and in-place resizes on ADE Web (server moves wait server-side). */
+function canPromoteNow(job: CloudLaneJobSnapshot): boolean {
+  return job.phase === "waiting" && !(job.kind === "move" && isWebClientMode());
+}
+
 /**
  * One card per job speaks its state to a screen reader: the same job can show
  * in the chat, on the dashboard and in the size dialog at once, and each
@@ -128,9 +134,9 @@ export function JobElapsed({ job, className }: { job: CloudLaneJobSnapshot; clas
   return <span className={cn("shrink-0 tabular-nums", className)}>{text}</span>;
 }
 
-/** A finished job's bar: true a moment after the finish (one timer, only while a finished bar shows). */
+/** A finished job's bar: true a moment after the finish (stays visible while post-resize resume is still delivering). */
 function useFinishedBarExpired(job: CloudLaneJobSnapshot): boolean {
-  const finished = job.phase === "online" || job.phase === "cancelled";
+  const finished = (job.phase === "online" && !job.requestResumePending) || job.phase === "cancelled";
   const endedAt = job.endedAt ?? job.updatedAt;
   const [expired, setExpired] = useState(false);
   useEffect(() => {
@@ -172,7 +178,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
   headless?: boolean;
   className?: string;
 }) {
-  const [busy, setBusy] = useState<"retry" | "cancel" | "dismiss" | null>(null);
+  const [busy, setBusy] = useState<"retry" | "promote" | "cancel" | "dismiss" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const compact = variant === "panel";
   const failed = job.phase === "failed";
@@ -196,11 +202,12 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
   const fromLabel = cloudSizeLabel(account, job.fromSizeId);
   const toLabel = cloudSizeLabel(account, job.toSizeId);
 
-  const run = async (kind: "retry" | "cancel" | "dismiss") => {
+  const run = async (kind: "retry" | "promote" | "cancel" | "dismiss") => {
     setBusy(kind);
     setError(null);
     try {
       if (kind === "retry") await retryCloudLaneJob(job.jobId);
+      else if (kind === "promote") await promoteCloudLaneJobNow(job.jobId);
       else if (kind === "dismiss") await dismissCloudLaneJob(job.jobId);
       else await cancelCloudLaneJob(job.jobId);
     } catch (runError) {
@@ -347,6 +354,12 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
               Copy details
             </TextAction>
           ) : null}
+          {canPromoteNow(job) ? (
+            <TextAction tone="primary" disabled={busy != null} onClick={() => void run("promote")}>
+              <Play size={10} weight="fill" aria-hidden />
+              {busy === "promote" ? "Starting…" : "Change now"}
+            </TextAction>
+          ) : null}
           {canCancel(job) ? (
             <TextAction disabled={busy != null} onClick={() => void run("cancel")}>
               <X size={10} weight="bold" aria-hidden />
@@ -386,7 +399,9 @@ export const CloudLaneJobBar = React.memo(function CloudLaneJobBar({
   className?: string;
 }) {
   const [closing, setClosing] = useState(false);
+  const [promoting, setPromoting] = useState(false);
   const failed = job.phase === "failed";
+  const promotable = canPromoteNow(job);
   const live = cloudLaneJobIsLive(job);
   const announces = useAnnouncesJob(job.jobId);
   const { open, hidden } = useCloudLaneJobBar(job.jobId);
@@ -412,6 +427,18 @@ export const CloudLaneJobBar = React.memo(function CloudLaneJobBar({
     } finally {
       setClosing(false);
       setCloudLaneJobBar(job.jobId, { hidden: true });
+    }
+  };
+
+  const promoteNow = async () => {
+    if (promoting) return;
+    setPromoting(true);
+    try {
+      await promoteCloudLaneJobNow(job.jobId);
+    } catch (promoteError) {
+      console.warn("[cloud] promoting a waiting lane job failed", ipcErrorMessage(promoteError));
+    } finally {
+      setPromoting(false);
     }
   };
 
@@ -443,6 +470,14 @@ export const CloudLaneJobBar = React.memo(function CloudLaneJobBar({
           <JobElapsed job={job} className="adecl-jobbar-time" />
           <CaretDown size={11} weight="bold" aria-hidden data-open={open ? "1" : "0"} className="adecl-jobbar-caret" />
         </button>
+        {promotable ? (
+          <span className="shrink-0">
+            <TextAction tone="primary" disabled={promoting} onClick={() => void promoteNow()}>
+              <Play size={10} weight="fill" aria-hidden />
+              {promoting ? "Starting…" : "Change now"}
+            </TextAction>
+          </span>
+        ) : null}
         <button
           type="button"
           className="adecl-job-dismiss"

@@ -27,8 +27,10 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
 import { CloudTierChangeDialog, type CloudSizeDialogMode } from "./CloudTierChangeDialog";
 import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneMovesAvailable } from "./cloudLaneActions";
+import { cloudSizeLabel } from "./cloudLaneJobPresentation";
 import { cloudLaneJobFor, openCloudLaneJobBar, useCloudLaneJobs } from "./cloudLaneStores";
 import { cloudLanePower, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
+import { cloudLaneJobGrowsDiskOnly, cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import { useLaneSetupStatusLine } from "../../state/chatLaunchStore";
 import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction } from "../../../shared/cloudMac";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
@@ -118,7 +120,15 @@ function CloudComputerHeaderPill({
   const menu = useAnchoredActionMenu();
   const [sizing, setSizing] = useState<CloudSizeDialogMode | null>(null);
   const [deletingRunner, setDeletingRunner] = useState(false);
+  // A stop or start asked for here (or in the lane's panel) shows from the click.
   const pendingPower = useCloudLanePendingPower(computer.instanceId);
+  const laneJobs = useCloudLaneJobs(!isRunner);
+  const activeJob = !isRunner
+    ? cloudLaneJobFor(laneJobs, { instanceId: computer.instanceId, laneId: subject.computer.laneId })
+    : null;
+  const jobTransitioning = activeJob != null
+    && (cloudLaneJobIsLive(activeJob) || (activeJob.phase === "online" && activeJob.requestResumePending === true));
+  const jobToLabel = activeJob ? cloudSizeLabel(account, activeJob.toSizeId) : null;
   const os = computer.os === "mac" ? "mac" : "linux";
   const cardHeading = isRunner ? "Borrowed runner" : subject.displayName;
   const targetPhrase = isRunner
@@ -126,7 +136,7 @@ function CloudComputerHeaderPill({
     : `${subject.displayName}'s ${os === "mac" ? "Mac" : "computer"}`;
   const idle = account?.dueForDeletion?.find((entry) => entry.instanceId === computer.instanceId) ?? null;
   const held = heldIdleEntry(idle);
-  const power: CloudLanePower = deletingRunner
+  const basePower: CloudLanePower = deletingRunner
     ? "stopping"
     : (pendingPower ?? cloudLanePower({
         state: computer.state,
@@ -136,10 +146,25 @@ function CloudComputerHeaderPill({
         macPhase: computer.macPhase ?? null,
         unavailable: computer.unavailable === true,
       }));
+  const power: CloudLanePower = !deletingRunner && jobTransitioning ? "waking" : basePower;
+  // While it moves between states, the account's list reads again until it rests (bounded in `useCloudMachines`).
   const settling = power === "waking" || power === "stopping";
-  const stateWord = deletingRunner
+  const baseStateWord = deletingRunner
     ? "Deleting…"
-    : cloudPillStateWord({ os, power, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true });
+    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true });
+  const stateWord = !deletingRunner && jobTransitioning && activeJob
+    ? activeJob.phase === "waiting"
+      ? "Changes when idle"
+      : activeJob.phase === "online" && activeJob.requestResumePending
+        ? "Resuming…"
+        : cloudLaneJobGrowsDiskOnly(activeJob)
+          ? "Growing disk…"
+          : activeJob.kind === "move"
+            ? (jobToLabel ? `Moving to ${jobToLabel}…` : "Moving…")
+            : (jobToLabel ? `Resizing to ${jobToLabel}…` : "Resizing…")
+    : !deletingRunner && activeJob?.phase === "online" && !activeJob.requestResumePending && power === "awake" && jobToLabel
+      ? `${baseStateWord} · ${jobToLabel}`
+      : baseStateWord;
   const noun = os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
   const alert = idle ? (held ? "crit" : "warn") : undefined;
   const title = [
