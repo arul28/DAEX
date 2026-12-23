@@ -13215,7 +13215,11 @@ function AgentChatPaneContent({
   // A pin can resolve after the selection. Treat it as part of the open,
   // so pin resolution and the connection effect cannot force separate reads.
   const historyPinRef = useRef({ sessionId: readableSessionId, pinKey: chatRuntimePinKey });
+  // True until the pane has read this chat since it was last hidden, or showed
+  // another chat or computer. Rows and approvals from then reach it only by a read.
+  const historyReadDueRef = useRef(true);
   useEffect(() => {
+    if (!isTileVisible || !readableSessionId) historyReadDueRef.current = true;
     if (!isTileVisible && !preloadHistory) return;
     // Null while there is no chat to read (or a launching chat has no
     // transcript yet); this re-runs, and loads it, the moment it has one.
@@ -13231,9 +13235,10 @@ function AgentChatPaneContent({
     // the visible pane to reconcile against the destination machine.
     if (isTileVisible) historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
     const adopted = isTileVisible && adoptRetainedSession(readableSessionId);
+    if (moved || previous.sessionId !== readableSessionId) historyReadDueRef.current = true;
     // Someone reading far up keeps their place when only the focus or the summary changed.
     // The way back to the latest messages reads them again.
-    if (previous.sessionId === readableSessionId && !moved && detachedHistorySessionsRef.current.has(readableSessionId)) return;
+    if (!historyReadDueRef.current && detachedHistorySessionsRef.current.has(readableSessionId)) return;
     const restoredFromCache = applyCachedSessionView(readableSessionId);
     // A hidden scout needs at most the first transcript read. Leave a retained
     // stream in place until the pane is visible and can take over its events.
@@ -13249,6 +13254,7 @@ function AgentChatPaneContent({
       );
       const freshMs = remaining();
       if (freshMs > 0) {
+        historyReadDueRef.current = false;
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
@@ -13277,14 +13283,15 @@ function AgentChatPaneContent({
         refreshHandle = null;
       }
     };
+    const onHistoryRead = (freshReadSucceeded: boolean) => {
+      if (cancelled || !freshReadSucceeded) return;
+      // Skip the 650ms forced re-read when the initial read on this mount
+      // already fetched a fresh snapshot / resumed delta.
+      cancelDeferredReconcile();
+      if (isTileVisible) historyReadDueRef.current = false;
+    };
     const runInitialHistoryRead = () => {
-      void loadHistory(readableSessionId, initialRefreshOptions).then((freshReadSucceeded) => {
-        // Skip the 650ms forced re-read when the initial read on this mount
-        // already fetched a fresh snapshot / resumed delta.
-        if (!cancelled && freshReadSucceeded) {
-          cancelDeferredReconcile();
-        }
-      });
+      void loadHistory(readableSessionId, initialRefreshOptions).then(onHistoryRead);
     };
     if (!lockedSingleSessionMode) {
       // Re-read the selected transcript on every tab switch so the selected
@@ -13298,7 +13305,7 @@ function AgentChatPaneContent({
       }
       refreshHandle = window.setTimeout(() => {
         refreshHandle = null;
-        void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+        void loadHistory(readableSessionId, { force: true, skipIfInFlight: true }).then(onHistoryRead);
       }, reconcileDelayMs);
       return () => {
         cancelled = true;
@@ -13327,7 +13334,7 @@ function AgentChatPaneContent({
     if (restoredFromCache && !singleForceReconcile) {
       refreshHandle = window.setTimeout(() => {
         refreshHandle = null;
-        void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+        void loadHistory(readableSessionId, { force: true, skipIfInFlight: true }).then(onHistoryRead);
       }, hydrateDelayMs + reconcileDelayMs);
     }
     return () => {

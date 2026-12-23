@@ -288,7 +288,7 @@ async function adHocSignIfNeeded(binaryPath, identifier) {
   await run("codesign", args);
 }
 
-async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target, { packagesBeside }) {
+async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   if (!canExecuteTarget(target)) return;
   // Run it as a person does: a V8 flag in NODE_OPTIONS decides if the code cache fits.
   const env = { ...process.env, NODE_OPTIONS: "" };
@@ -307,15 +307,15 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target, {
   }
   // The agent SDKs load through `import()`, which Node's docs say does not work
   // next to the code cache. It does in the Node 24 we build with (tried on 24.22
-  // and 24.24). This command loads an SDK, then stops at the unknown name before any network call.
+  // and 24.24). This command loads an SDK, then stops at the unknown name before
+  // any network call. import() searches from the build folder, so it finds the
+  // repository's SDK: this checks import(), not the packaged files.
   const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
     cwd: packageRoot,
     env: { ...env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
   }).catch((error) => error);
   const answer = `${probe.stdout}${probe.stderr}`;
-  // Without the packages beside the binary, a failed load is an answer too.
-  const loaded = packagesBeside ? /subcommand 'import-probe'/ : /subcommand 'import-probe'|@cursor\/sdk/;
-  if (/dynamic import callback/i.test(answer) || !loaded.test(answer)) {
+  if (!/subcommand 'import-probe'/.test(answer)) {
     throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${answer}`);
   }
 }
@@ -784,7 +784,7 @@ async function main() {
           nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
         }
 
-        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target, { packagesBeside: !args.skipNativeDeps });
+        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target);
       },
     }));
   } finally {
