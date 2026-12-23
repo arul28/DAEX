@@ -32,6 +32,9 @@ export const PROVIDER_COLOR_TABLE = {
     devin: { light: "#1F1F1F", dark: "#A1A1AA" },
     muse: { light: "#0866FF", dark: "#4A9BFF" },
     antigravity: { light: "#2563EB", dark: "#4F8EF7" },
+    pi: { light: "#C2570C", dark: "#F97316" },
+    qwen: { light: "#5B3DE0", dark: "#8B74FF" },
+    kimi: { light: "#1D4F94", dark: "#6FA0E8" },
   },
   usageFallback: [
     { light: "#2563EB", dark: "#60A5FA" },

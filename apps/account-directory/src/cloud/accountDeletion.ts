@@ -276,6 +276,7 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     // A deleted computer's bot/runner links go: they hold the account ID, and only live computers' count.
     env.DB.prepare("delete from cloud_bot_computers where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     env.DB.prepare("delete from cloud_chat_runners where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
+    env.DB.prepare("delete from cloud_computer_sign_ins where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     // Last: the day rows above tell the live computers by the account ID.
     env.DB.prepare(`
       update cloud_computers set user_id = ?, name = null, machine_key = null, request_id = null, moving_from = null,

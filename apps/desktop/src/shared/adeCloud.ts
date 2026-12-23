@@ -189,7 +189,7 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
  * always-allow rules / agent limits) inside the cloud domain itself.
  */
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
-  "resize", "update", "delete", "set_limits", "wake",
+  "resize", "update", "delete", "set_limits", "wake", "computer_sign_in",
   "lane_launch", "lane_start", "lane_delete", "lane_free",
   "runner_ensure", "runner_stop",
   "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
@@ -686,6 +686,11 @@ export type CloudMachine = {
    * longer reaches). It reads as stopped; every wake and send is refused.
    */
   unavailable?: string;
+  /**
+   * It runs, but lost its DAEX sign-in (`CloudInstance.signedOut`), so nothing
+   * reaches it: the `sign-in` action signs it in again.
+   */
+  signedOut?: true;
   /** The box's ADE machine (account row), when ADE recorded it on the box. */
   machineKey: string | null;
   /**
@@ -1536,7 +1541,7 @@ export type CloudMachinesResult = {
   computersUnread?: boolean;
 };
 
-export type CloudMachineActionKind = "sleep" | "wake" | "resize" | "backup" | "delete" | "update";
+export type CloudMachineActionKind = "sleep" | "wake" | "resize" | "backup" | "delete" | "update" | "sign-in";
 
 export type CloudMachineActionArgs = {
   instanceId: string;
@@ -1593,6 +1598,8 @@ export type CloudMachineActionResult = {
    * saving its drive): a notice to wait, not a failure to report.
    */
   retryLater?: boolean;
+  /** For `sign-in`: the page where the person approves the computer's sign-in. It signs in on its own after that. */
+  approvalUrl?: string;
 };
 
 /**

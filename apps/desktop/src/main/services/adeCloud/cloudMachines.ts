@@ -561,6 +561,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         resize: (id, resources, computerIdle, origin) => client.resizeInstance(id, resources, computerIdle || origin ? { ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) } : undefined),
         backup: (id) => client.createBackup(id),
         update: (id) => client.updateInstance(id),
+        signIn: (id, ask) => client.signInInstance(id, ask),
       }, instanceId, args);
       if (lifecycle) return lifecycle;
       switch (action) {

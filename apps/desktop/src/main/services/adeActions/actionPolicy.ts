@@ -595,7 +595,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's lanes, saved chats, copies, backups and jobs are read from any folder
   // (`ade cloud lanes|chats|sessions|backups|jobs|project`); `lane_keep` only restarts an idle clock.
   cloud: [
-    "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
+    "access", "status", "list", "hours", "limits", "sleep", "wake", "computer_sign_in", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
     "pending_approvals", "respond_approval",
     "runner_status", "runner_ensure", "runner_stop",
@@ -1596,7 +1596,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   cloud: [
     // `status` is the whole account in one read (plan, hours, disk, lanes,
     // sizes, agent limits, canStartLane); no key, no wake, no spend.
-    "access", "status", "list", "hours", "sleep", "wake", "resize", "update",
+    "access", "status", "list", "hours", "sleep", "wake", "computer_sign_in", "resize", "update",
     "delete", "limits", "set_limits",
     // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.
     "health",

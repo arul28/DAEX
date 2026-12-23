@@ -449,6 +449,9 @@
 		B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000008 /* BotRoutinesPage.swift */; };
 		B07A5C0000000000000000F1 /* BotTextingPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F2 /* BotTextingPage.swift */; };
 		B07A5C0000000000000000F3 /* WorkScoutTextingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */; };
+		B07A5C0000000000000001D1 /* WorkQuestionOptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001D2 /* WorkQuestionOptions.swift */; };
+		B07A5C0000000000000001D3 /* WorkQuestionAnswers.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001D4 /* WorkQuestionAnswers.swift */; };
+		B07A5C0000000000000001D5 /* WorkQuestionOptionPicture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001D6 /* WorkQuestionOptionPicture.swift */; };
 		B07A5C0000000000000001C1 /* WorkPromptCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001C2 /* WorkPromptCard.swift */; };
 		B07A5C0000000000000000F5 /* TextingScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F6 /* TextingScene.swift */; };
 		B07A5C000000000000000009 /* BotInstructionsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000A /* BotInstructionsPage.swift */; };
@@ -510,6 +513,7 @@
 		AC2200000000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8943C47805A871A4E4A4BF68 /* Assets.xcassets */; };
 		6BDC22C6450AF0B3CBDB2650 /* FilesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EBFB65019F4C3F8A89428CE /* FilesTabView.swift */; };
 		6E32ED1BF961DFEFCA12EF52 /* DatabaseBootstrap.sql in Resources */ = {isa = PBXBuildFile; fileRef = 2856F8D2F2D630DD985B870A /* DatabaseBootstrap.sql */; };
+		B07A5C0000000000000001D7 /* toolLogos.json in Resources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001D8 /* toolLogos.json */; };
 		CF71F8756A9A432A433D5E33 /* VoiceGlossary.json in Resources */ = {isa = PBXBuildFile; fileRef = 781DE0B3C61717AE3057B82D /* VoiceGlossary.json */; };
 		E7C4AFA1DEBFC844E11CC907 /* SpeechDictationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5762445C5F7386370D09CB /* SpeechDictationService.swift */; };
 		01FE6A4E9FAB343B48940038 /* DictationCleanup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34B81E6D9F3ADFF19197A5A6 /* DictationCleanup.swift */; };
@@ -1197,6 +1201,9 @@
 		B07A5C000000000000000008 /* BotRoutinesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotRoutinesPage.swift; path = ADE/Views/Bots/BotRoutinesPage.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000000F2 /* BotTextingPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotTextingPage.swift; path = ADE/Views/Bots/BotTextingPage.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkScoutTextingCard.swift; path = ADE/Views/Work/WorkScoutTextingCard.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000001D2 /* WorkQuestionOptions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQuestionOptions.swift; path = ADE/Views/Work/WorkQuestionOptions.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000001D4 /* WorkQuestionAnswers.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQuestionAnswers.swift; path = ADE/Views/Work/WorkQuestionAnswers.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000001D6 /* WorkQuestionOptionPicture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQuestionOptionPicture.swift; path = ADE/Views/Work/WorkQuestionOptionPicture.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000001C2 /* WorkPromptCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkPromptCard.swift; path = ADE/Views/Work/WorkPromptCard.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000000F6 /* TextingScene.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TextingScene.swift; path = ADE/Views/Bots/TextingScene.swift; sourceTree = "<group>"; };
 		B07A5C00000000000000000A /* BotInstructionsPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotInstructionsPage.swift; path = ADE/Views/Bots/BotInstructionsPage.swift; sourceTree = "<group>"; };
@@ -1273,6 +1280,7 @@
 		FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionCanonicalStateTests.swift; path = ADETests/WorkSessionCanonicalStateTests.swift; sourceTree = "<group>"; };
 		27A125DE2C17BA32F9291513 /* ADE.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ADE.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2856F8D2F2D630DD985B870A /* DatabaseBootstrap.sql */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; name = DatabaseBootstrap.sql; path = ADE/Resources/DatabaseBootstrap.sql; sourceTree = "<group>"; };
+		B07A5C0000000000000001D8 /* toolLogos.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; name = toolLogos.json; path = ../desktop/src/shared/toolLogos.json; sourceTree = "<group>"; };
 		781DE0B3C61717AE3057B82D /* VoiceGlossary.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; name = VoiceGlossary.json; path = ADE/Resources/VoiceGlossary.json; sourceTree = "<group>"; };
 		FB5762445C5F7386370D09CB /* SpeechDictationService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SpeechDictationService.swift; path = ADE/Services/Dictation/SpeechDictationService.swift; sourceTree = "<group>"; };
 		34B81E6D9F3ADFF19197A5A6 /* DictationCleanup.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DictationCleanup.swift; path = ADE/Services/Dictation/DictationCleanup.swift; sourceTree = "<group>"; };
@@ -1942,6 +1950,9 @@
 				B07A5C000000000000000008 /* BotRoutinesPage.swift */,
 				B07A5C0000000000000000F2 /* BotTextingPage.swift */,
 				B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */,
+				B07A5C0000000000000001D2 /* WorkQuestionOptions.swift */,
+				B07A5C0000000000000001D4 /* WorkQuestionAnswers.swift */,
+				B07A5C0000000000000001D6 /* WorkQuestionOptionPicture.swift */,
 				B07A5C0000000000000001C2 /* WorkPromptCard.swift */,
 				B07A5C0000000000000000F6 /* TextingScene.swift */,
 				B07A5C00000000000000000A /* BotInstructionsPage.swift */,
@@ -2542,6 +2553,7 @@
 			children = (
 				A90100000000000000000011 /* PrivacyInfo.xcprivacy */,
 				2856F8D2F2D630DD985B870A /* DatabaseBootstrap.sql */,
+				B07A5C0000000000000001D8 /* toolLogos.json */,
 				781DE0B3C61717AE3057B82D /* VoiceGlossary.json */,
 				D20000000000000000005CE3 /* SceneShell.html */,
 				D20000000000000000005CE4 /* SceneThree.js */,
@@ -2864,6 +2876,7 @@
 				A90100000000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
 				63A9C60B0E0F0E2707634B2E /* Assets.xcassets in Resources */,
 				6E32ED1BF961DFEFCA12EF52 /* DatabaseBootstrap.sql in Resources */,
+				B07A5C0000000000000001D7 /* toolLogos.json in Resources */,
 				CF71F8756A9A432A433D5E33 /* VoiceGlossary.json in Resources */,
 				E20000000000000000005CE3 /* SceneShell.html in Resources */,
 				E20000000000000000005CE4 /* SceneThree.js in Resources */,
@@ -3561,6 +3574,9 @@
 				B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */,
 				B07A5C0000000000000000F1 /* BotTextingPage.swift in Sources */,
 				B07A5C0000000000000000F3 /* WorkScoutTextingCard.swift in Sources */,
+				B07A5C0000000000000001D1 /* WorkQuestionOptions.swift in Sources */,
+				B07A5C0000000000000001D3 /* WorkQuestionAnswers.swift in Sources */,
+				B07A5C0000000000000001D5 /* WorkQuestionOptionPicture.swift in Sources */,
 				B07A5C0000000000000001C1 /* WorkPromptCard.swift in Sources */,
 				B07A5C0000000000000000F5 /* TextingScene.swift in Sources */,
 				B07A5C000000000000000009 /* BotInstructionsPage.swift in Sources */,

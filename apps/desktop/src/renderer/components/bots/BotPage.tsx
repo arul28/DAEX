@@ -23,12 +23,13 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin, useBotsScopePin } from "./useBotHomeProjectPin";
-import { awakeHomeMachine, useBotHome, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
+import { awakeHomeMachine, useBotHome, useBotSignedOutComputer, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
+import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
 import { showCallNotStarted } from "../app/callLinkNotice";
@@ -273,6 +274,7 @@ function BotPageBody({
   const navigate = useNavigate();
   const botId = bot.id;
   const home = useBotHome(bot);
+  const signedOutId = useBotSignedOutComputer(home);
   const statusSessionId = bot.status?.sessionId ?? null;
 
   // Opening the scout reads its replies, and so does every reply while it is open.
@@ -683,6 +685,7 @@ function BotPageBody({
               </div>
             ) : null}
             {!settings && !frame ? <BotCloudLaunchStrip bot={bot} home={home} /> : null}
+            {!settings && signedOutId ? <CloudSignedOutBanner instanceId={signedOutId} phrase={`${bot.name}'s computer`} style={{ margin: "8px 12px 0", flexShrink: 0 }} /> : null}
             <div className="ade-cto-stage" hidden={settings}>
               <ToolHoldPinContext.Provider value={chatPin}>
                 <ChatHostContext.Provider value={scoutWindow.host}>{stage}</ChatHostContext.Provider>

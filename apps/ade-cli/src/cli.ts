@@ -6094,6 +6094,8 @@ ${ASC_HELP}`,
     $ daex cloud wake <machine> --wait [--timeout 5m]
                                                     Wake and wait until the computer accepts work. Shows
                                                     resumed memory or cold boot. Exit 1 if it doesn't in time
+    $ daex cloud sign-in <machine>                For a computer that shows "signed out": sign it in to ${BRAND.NAME}
+                                                    again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
     $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
@@ -6120,7 +6122,7 @@ ${ASC_HELP}`,
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
   daex cloud alone is daex cloud status. status, list, hours, limits (reading
-  them), invite, sleep, wake, the reads of lanes, chats, sessions, backups,
+  them), invite, sleep, wake, sign-in, the reads of lanes, chats, sessions, backups,
   jobs and project, and lanes keep are the account's and work from any folder;
   the rest run in this folder's project. A new lane is refused at
   once when status says no new lane can start, with the same sentence.
@@ -26005,6 +26007,10 @@ function buildCloudPlan(args: string[]): CliPlan {
       if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
       return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
     }
+    // A computer that lost its DAEX sign-in: a new one, asked for until it is in (a few minutes).
+    case "sign-in":
+    case "signin":
+      return cloudStep("sign-in", "computer_sign_in", { machine: target() }, "cloud-result", true);
     case "health":
     case "doctor":
       return machineHealthPlan(target(), "cloud-health");
@@ -26225,7 +26231,7 @@ function formatCloudList(value: unknown): string {
     const sleep = cloudListSleepNote(box);
     const rate = typeof box.hoursRate === "number" ? formatCloudHoursRate(box.hoursRate, words) : "—";
     const spent = cloudListSpentNote(box, words);
-    lines.push([String(box.name ?? box.instanceId), String(box.state), String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
+    lines.push([String(box.name ?? box.instanceId), String(box.state), box.signedOut === true ? "signed out" : "", String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
   }
   if (account) lines.push(formatCloudAccount(account));
   return lines.join("\n");
@@ -26365,7 +26371,8 @@ ${change}`;
 
 function formatCloudResult(value: unknown): string {
   const job = unwrapActionEnvelope(value);
-  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+  // A lane's job, or a computer's sign-in (it has no stage), that waits for the person on a page.
+  if (isRecord(job) && typeof job.approvalUrl === "string" && (job.stage === undefined || job.stage === "approve_elsewhere")) {
     return `${job.message}\n${job.approvalUrl}`;
   }
   const raw = isRecord(job) && isRecord(job.result) ? job.result : job;
@@ -36967,7 +36974,9 @@ async function runServe(
   /**
    * A phone's command or terminal typing over the sync channel: the same rule
    * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard.
+   * typing, counted only within the keep-awake's guard. A live screen a person
+   * drives is told to the server too, which waits for it in a launch's sign-in
+   * wait: nothing else reports it. A chat or a terminal is in the activity report.
    */
   const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
     if (use === "terminal_input") {
@@ -36978,10 +36987,12 @@ async function runServe(
     if (!cloudKeepAwakeModule) return;
     const dot = use.action.indexOf(".");
     if (dot <= 0) return;
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(use.action.slice(0, dot), use.action.slice(dot + 1), use.args);
+    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
+    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
     if (kind === "work") {
       noteRemoteInteraction();
       if (cloudKeepAwake) void cloudKeepAwake.noteUse();
+      if (cloudKeepAwakeModule.isStillWatchingCall(domain, action)) void cloudRest?.noteRemoteWork();
     } else if (kind === "typing") {
       noteRemoteInteraction();
       if (cloudKeepAwake) cloudKeepAwake.noteTyping();

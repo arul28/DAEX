@@ -12,19 +12,66 @@ enum WorkPromptCard {
   static let cornerRadius: CGFloat = 22
   static let padding: CGFloat = 14
   static let sceneHeight: CGFloat = 92
-  /// A row to pick or type in: dark in dark, barely tinted in light, where a
-  /// grey fill reads as switched off.
+  /// A row to type in: a small step up from the card. Darker than the card, it
+  /// was a black hole; in light a grey fill reads as switched off.
   static let field = Color(uiColor: UIColor { traits in
-    traits.userInterfaceStyle == .dark
-      ? UIColor(ADEColor.recessedBackground).resolvedColor(with: traits)
-      : UIColor.black.withAlphaComponent(0.03)
+    traits.userInterfaceStyle == .dark ? UIColor.white.withAlphaComponent(0.045) : UIColor.black.withAlphaComponent(0.03)
+  })
+
+  /// A choice to tap: one step further.
+  static let choice = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark ? UIColor.white.withAlphaComponent(0.075) : UIColor.black.withAlphaComponent(0.03)
   })
 
   /// The card's main button: white on the light theme's green, dark ink on the
-  /// dark theme's pale violet, as on desktop.
-  static func mainInk(_ scheme: ColorScheme) -> (fill: Color, label: Color) {
-    (ADEColor.accent, scheme == .dark ? settingsProviderHexColor(0x17122A) : .white)
+  /// dark theme's pale violet, as on desktop; an agent's card, its own color.
+  static func mainInk(_ scheme: ColorScheme, agent: WorkAgentCardColor? = nil) -> (fill: Color, label: Color) {
+    if let agent { return (agent.fill(scheme), agent.ink(scheme)) }
+    return (ADEColor.accent, scheme == .dark ? settingsProviderHexColor(0x17122A) : .white)
   }
+}
+
+/// The asking agent's own color, on its card's buttons, picks and sky (desktop
+/// `agentCardColors`, from `shared/providerColors.ts`). Claude's light one is a
+/// shade deeper, as on desktop, so white words on it read at 4.5:1.
+struct WorkAgentCardColor: Equatable {
+  let light: UInt32
+  let dark: UInt32
+
+  static func of(_ provider: String?) -> WorkAgentCardColor {
+    switch ADESharedTheme.providerFamilyKey(for: provider ?? "") {
+    case "claude", "anthropic": return .init(light: 0xB95B3A, dark: 0xD97757)
+    case "codex", "openai": return .init(light: 0x0F9E8E, dark: 0x2DD4BF)
+    case "copilot": return .init(light: 0x2DA44E, dark: 0x3FB950)
+    case "gemini", "google": return .init(light: 0x2C6FE0, dark: 0x5B93F5)
+    case "droid": return .init(light: 0xB45309, dark: 0xE0A82E)
+    case "opencode": return .init(light: 0x7C5CE0, dark: 0xA78BFA)
+    case "grok", "xai": return .init(light: 0x3F3F46, dark: 0xB4B4BD)
+    case "devin": return .init(light: 0x1F1F1F, dark: 0xA1A1AA)
+    case "muse": return .init(light: 0x0866FF, dark: 0x4A9BFF)
+    case "antigravity": return .init(light: 0x2563EB, dark: 0x4F8EF7)
+    case "pi": return .init(light: 0xC2570C, dark: 0xF97316)
+    case "qwen": return .init(light: 0x5B3DE0, dark: 0x8B74FF)
+    case "kimi": return .init(light: 0x1D4F94, dark: 0x6FA0E8)
+    default: return .init(light: 0x52627A, dark: 0x93A6C4)
+    }
+  }
+
+  func fill(_ scheme: ColorScheme) -> Color { settingsProviderHexColor(scheme == .dark ? dark : light) }
+
+  /// White or near-black words, whichever reads better on it.
+  func ink(_ scheme: ColorScheme) -> Color {
+    WorkCardContrast.ratio(0xFFFFFF, scheme == .dark ? dark : light) >= 4.5 ? .white : settingsProviderHexColor(0x1B1512)
+  }
+
+  /// The sky the question is written on. The clouds lighten it, so the color
+  /// under them leaves white words more room than they need, as on desktop.
+  var sky: Color { settingsProviderHexColor(WorkCardContrast.deepened(light, whiteAt: 6.4)) }
+}
+
+extension EnvironmentValues {
+  /// Set by an agent's own card; a scout's card and DAEX's own keep DAEX's color.
+  @Entry var workAgentCardColor: WorkAgentCardColor?
 }
 
 extension View {
@@ -46,16 +93,12 @@ struct WorkPromptAsker: View {
   let line: String
   let provider: String?
   var onSky = false
-  /// False where the picture already is the asker's face or logo.
-  var showsMark = true
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
 
   var body: some View {
     HStack(spacing: 6) {
-      if !showsMark {
-        EmptyView()
-      } else if let scoutAvatar {
+      if let scoutAvatar {
         BotAvatarView(look: scoutAvatar.look, size: 22, state: .still)
       } else {
         WorkProviderBareLogo(
@@ -83,15 +126,15 @@ struct WorkPromptAsker: View {
 struct WorkPromptScene<Art: View>: View {
   let asker: String
   let provider: String?
-  var showsMark = true
   /// Closes the card without an answer ("Not now"); absent, no button.
   var closeLabel = "Not now"
   var busy = false
   var onClose: (() -> Void)?
   @ViewBuilder let art: Art
+  @Environment(\.workAgentCardColor) private var agentColor
 
   var body: some View {
-    TextingSky()
+    TextingSky(tint: agentColor.map { settingsProviderHexColor($0.dark) })
       .frame(height: WorkPromptCard.sceneHeight)
       .overlay(alignment: .trailing) {
         art
@@ -100,7 +143,7 @@ struct WorkPromptScene<Art: View>: View {
           .accessibilityHidden(true)
       }
       .overlay(alignment: .bottomLeading) {
-        WorkPromptAsker(line: asker, provider: provider, onSky: true, showsMark: showsMark)
+        WorkPromptAsker(line: asker, provider: provider, onSky: true)
           .padding(.leading, 12)
           .padding(.bottom, 10)
           .padding(.trailing, onClose == nil ? 144 : 170)
@@ -127,9 +170,10 @@ struct WorkPromptButtonStyle: ButtonStyle {
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.workAgentCardColor) private var agentColor
 
   func makeBody(configuration: Configuration) -> some View {
-    let main = WorkPromptCard.mainInk(colorScheme)
+    let main = WorkPromptCard.mainInk(colorScheme, agent: agentColor)
     let ink = kind == .primary ? main.label : kind == .danger ? ADEColor.danger : ADEColor.textPrimary
     return configuration.label
       .font(.subheadline.weight(.semibold))
@@ -140,7 +184,7 @@ struct WorkPromptButtonStyle: ButtonStyle {
       .padding(.horizontal, 17)
       .padding(.vertical, 6)
       .frame(minHeight: 44)
-      .background(kind != .primary ? .clear : isEnabled ? main.fill : WorkApplePlanInk.offFill, in: Capsule())
+      .background(kind != .primary ? .clear : main.fill.opacity(isEnabled ? 1 : 0.28), in: Capsule())
       .overlay { if kind != .primary { Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1) } }
       .contentShape(Capsule())
       .opacity(configuration.isPressed ? 0.7 : 1)
@@ -327,34 +371,6 @@ struct WorkCloudComputerArt: View {
   }
 }
 
-/// Whoever asks: the scout looking up over the card, else the provider's logo
-/// as an app icon.
-struct WorkAskerArt: View {
-  let provider: String?
-  @Environment(\.ctoBotAvatar) private var scoutAvatar
-
-  var body: some View {
-    if let scoutAvatar {
-      BotAvatarView(look: scoutAvatar.look, size: 104, state: .idle, offline: scoutAvatar.homeOffline)
-        .offset(y: 14)
-    } else {
-      RoundedRectangle(cornerRadius: 15, style: .continuous)
-        .fill(.white)
-        .overlay {
-          WorkProviderBareLogo(
-            provider: provider,
-            fallbackSymbol: providerIcon(provider ?? ""),
-            tint: ADEColor.providerChatAccent(for: provider),
-            size: 36
-          )
-          .environment(\.colorScheme, .light)
-        }
-        .frame(width: 60, height: 60)
-        .shadow(color: ink(0x0C0832).opacity(0.5), radius: 6, y: 5)
-    }
-  }
-}
-
 /// The person's iPhone coming up over the card, with what goes on it: Apple's
 /// logo, or the TestFlight icon for a build on its way there.
 struct WorkIphoneArt: View {
@@ -520,7 +536,7 @@ private struct WorkPointerShape: Shape {
 
 #if DEBUG
 /// `-adePreviewScreen duo-cloud-cards-<cloud|ask|multi|agent>`: the cards on
-/// one page, in a scout's chat (`agent`: another agent's). `cloud-short` and
+/// one page, in a scout's chat (`agent-…`, as `agent-mockups`: another agent's). `cloud-short` and
 /// `cloud-tiny`: with a keyboard up, and on a phone on its side. Names are made up.
 struct WorkPromptCardsFixture: View {
   let set: String
@@ -541,11 +557,90 @@ struct WorkPromptCardsFixture: View {
     )
   }
 
-  private func option(_ label: String, _ description: String? = nil, value: String? = nil, recommended: Bool = false) -> WorkPendingQuestionOption {
-    WorkPendingQuestionOption(label: label, value: value ?? label, description: description, recommended: recommended)
+  private func option(_ label: String, _ description: String? = nil, value: String? = nil, recommended: Bool = false, preview: String? = nil) -> WorkPendingQuestionOption {
+    WorkPendingQuestionOption(label: label, value: value ?? label, description: description, recommended: recommended, preview: preview).readingPickMark()
+  }
+
+  /// What each agent really sends: Claude a page, a sketch or code for a
+  /// choice, Codex a line of text.
+  private static let markdown = [
+    "## New table\n\nA `saved_searches` table, one row a search.\n\n- Follows people to every device\n- Can be shared later\n  - with a team\n  - by link\n\n| Part   | Size  |\n| ------ | ----- |\n| Work   | 1 day |\n| Risk   | Low   |\n\n```sql\ncreate table saved_searches (\n  id uuid primary key,\n  query text not null\n);\n```",
+    "## User settings\n\nAdds one field to the settings we already sync.\n\n1. No migration\n2. Gets slow past **about 200** searches\n\n> Good for a first version.",
+    "| Part     | What changes |\n| :------- | :----------- |\n| API      | 4 new routes |\n| Database | Its own      |\n| Deploy   | A new job    |\n\n**About a week**, and one more thing to keep running.",
+  ]
+
+  private var agentCards: [WorkPendingQuestionModel]? {
+    func ask(_ id: String, _ source: String, blocking: Bool = true, _ questions: [WorkPendingQuestion]) -> WorkPendingQuestionModel {
+      WorkPendingQuestionModel(id: "fixture-\(set)-\(id)", questions: questions, source: source, blocking: blocking, dismissible: !blocking)
+    }
+    func question(_ id: String, _ header: String?, _ words: String, multi: Bool = false, _ options: [WorkPendingQuestionOption] = []) -> WorkPendingQuestion {
+      WorkPendingQuestion(questionId: id, question: words, options: options, allowsFreeform: true, header: header, multiSelect: multi)
+    }
+    let layout = "Which layout should the billing settings page use?"
+    switch set {
+    case "agent-mockups":
+      return [ask("a", "claude", [question("q", "Layout", layout, [
+        option("Stacked cards (Recommended)", "One scrolling column with plan, payment method, and invoices as separate cards.", preview: Self.mockups[0]),
+        option("Sidebar sections", "Left navigation switches between billing sections.", preview: Self.mockups[1]),
+      ])]), ask("b", "claude", [question("q", "Layout", layout, [
+        option("Stacked cards (Recommended)", "One scrolling column.", preview: Self.mockups[0]),
+        option("Sidebar sections", "Left navigation switches between billing sections.", preview: Self.mockups[1]),
+        option("Summary + history", "Everything at a glance.", preview: Self.mockups[2]),
+      ]), question("r", "Invoices", "Which page should the invoice list copy, so moving between the two still feels like one place?", [
+        option("The history table", "Rows with a status.", preview: Self.mockups[2]),
+        option("The stacked cards", "One card for each month.", preview: Self.mockups[0]),
+      ])])]
+    case "agent-markdown":
+      let store = "How should the app keep its saved searches?"
+      return [ask("a", "claude", [question("q", "Storage", store, [
+        option("New table (Recommended)", "One small table in the database the project already has.", preview: Self.markdown[0]),
+        option("User settings", "A list inside the settings everyone already has.", preview: Self.markdown[1]),
+        option("Search service", "Its own small service with an API other apps can call.", preview: Self.markdown[2]),
+        option("In the browser", "Fast, works offline, and stays on one device.", preview: Self.code[0]),
+        option("A file in the project", "People can read it, edit it and check it in.", preview: Self.sketches[0]),
+        option("Don’t save them", "Keep only the last ten in memory."),
+      ])]), ask("b", "codex", [question("q", "Storage", store, [
+        option("New table (Recommended)", "One small table in the database the project already has.", preview: Self.markdown[0]),
+        option("Search service", "Its own small service with an API other apps can call.", preview: Self.markdown[2]),
+      ])])]
+    case "agent-sketch":
+      return [ask("a", "claude", [question("q", "Layout", layout, [
+        option("Stacked cards (Recommended)", "One scrolling column.", preview: Self.sketches[0]),
+        option("Tabbed sections", "Tabs for Plan, Payment and Invoices.", preview: Self.sketches[1]),
+      ])]), ask("b", "claude", [question("q", "Retry helper", "How should the retry helper be written?", [
+        option("Async loop (Recommended)", "A plain function. Simple to read and debug.", preview: Self.code[0]),
+        option("Wrapper", "Wraps a function once and returns a retrying version.", preview: Self.code[1]),
+        option("A library", "Less code here, one more dependency."),
+      ])])]
+    case "agent-tools", "tools":
+      return [ask("a", "claude", [question("q", "Database", "Where should the saved searches live?", [
+        option("Postgres (Recommended)", "Already in the project. One new table and a small migration."),
+        option("Redis", "Fast to read, but it needs its own server and a backup plan."),
+        option("SQLite in the app", "Works offline. Searches stay on that one computer."),
+      ])]), ask("b", "claude", [question("q", "Model", "Which model should answer the search box?", [
+        option("Claude Haiku 5.5"), option("GPT-6 Luna"), option("Gemini 4 Flash"),
+      ])]), ask("c", "claude", [question("q", "Tests", "The checkout test is flaky. Fix it in this pull request?", [option("Yes, fix it here"), option("No, leave it")])])]
+    case "agent-codex":
+      return ["codex", "opencode"].map { ask($0, $0, blocking: false, [
+        question("a", "Question", "Which accent color should the dashboard use?", [option("Indigo #4F46E5"), option("Teal #0D9488"), option("Amber #D97706")]),
+        question("b", "Question", "Should the sidebar start open?", [option("Yes"), option("No")]),
+        question("c", "Question", "What should the empty state say?"),
+      ]) } + [ask("open", "gemini", [question("q", nil, "What should the empty state say?")])]
+    case "agent-many":
+      let names = ["Release order", "Fixes", "Notes", "Audience", "Pricing", "Docs", "Tests", "Rollout"]
+      return [ask("a", "claude", names.map { question($0, $0, "Is this one right: \($0.lowercased())?", [option("Yes"), option("No")]) }),
+              ask("b", "claude", [question("q", "Checks", "Which checks should I run before I merge?", multi: true, [
+                option("Unit tests"), option("Browser tests", "About 6 minutes."), option("Type check"),
+              ])]),
+              ask("c", "claude", [question("q", "Storage", "The saved searches have to live somewhere people can reach from every device they own, and the choice is hard to change once the first release is out. Where should they live?", [
+                option("In the browser"), option("In the account"),
+              ])])]
+    default: return nil
+    }
   }
 
   private var cards: [WorkPendingQuestionModel] {
+    if let agentCards { return agentCards }
     switch set {
     case "cloud", "cloud-short", "cloud-tiny":
       return [
@@ -562,6 +657,16 @@ struct WorkPromptCardsFixture: View {
           option("Deny", value: "deny", recommended: true),
         ], allowsFreeform: false, impact: "Account: sam@acme.com"),
       ], source: "claude")]
+    case "agent-multi":
+      return ["claude", "codex"].map { (source: String) in
+        WorkPendingQuestionModel(id: "fixture-agent-multi-\(source)", questions: [
+          WorkPendingQuestion(questionId: "a", question: "Which one should ship first on Friday?", options: [
+            option("New checkout", "Ready now, and every test passes.", recommended: true), option("Dark mode", "One bug left on the settings page."),
+          ], allowsFreeform: true, header: "Release order"),
+          WorkPendingQuestion(questionId: "b", question: "Which fixes should go in with it?", options: [option("Sign-in"), option("Search")], allowsFreeform: true, header: "Code fixes", multiSelect: true),
+          WorkPendingQuestion(questionId: "c", question: "Anything you want in the release notes?", options: [], allowsFreeform: true, header: "Release notes"),
+        ], cardHeadline: "Questions from Claude", source: source)
+      }
     case "multi":
       return [WorkPendingQuestionModel(id: "fixture-multi", questions: [
         WorkPendingQuestion(questionId: "a", question: "Which release goes out first?", options: [
@@ -585,6 +690,90 @@ struct WorkPromptCardsFixture: View {
     }
   }
 
+  private static let mockups = [
+          #"""
+          <div style="font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222"><div style="font-weight:bold;margin-bottom:10px">Billing</div><div style="background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px"><b>Pro plan</b><br>$20 / month <span style="float:right;color:#2563eb">Change plan</span></div><div style="background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px"><b>Payment method</b><br>Visa •••• 4242 <span style="float:right;color:#2563eb">Update</span></div><div style="background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px"><b>Invoices</b><br>Dec 2026 · $20 · Paid<br>Nov 2026 · $20 · Paid</div></div>
+          """#,
+          #"""
+          <div style="font-family:sans-serif;width:360px;display:flex;border:1px solid #ddd;background:#fff;color:#222"><div style="width:110px;background:#f4f5f7;padding:10px;line-height:2"><b>Billing</b><br><span style="color:#2563eb;font-weight:bold">Plan</span><br>Payment<br>Invoices<br>Tax info</div><div style="flex:1;padding:12px"><b>Your plan</b><p>Pro, $20 / month<br>Renews Jan 1, 2027</p><div style="display:inline-block;background:#2563eb;color:#fff;border-radius:4px;padding:5px 10px">Change plan</div></div></div>
+          """#,
+          #"""
+          <div style="font-family:sans-serif;width:360px;padding:12px;background:#f4f5f7;color:#222"><div style="font-weight:bold;margin-bottom:10px">Billing</div><div style="display:flex;gap:8px;margin-bottom:8px"><div style="flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px"><b>Pro</b><br>$20 / month<br><span style="color:#2563eb">Change</span></div><div style="flex:1;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px"><b>Card</b><br>Visa •••• 4242<br><span style="color:#2563eb">Update</span></div></div><table style="width:100%;background:#fff;border:1px solid #ddd;border-collapse:collapse;text-align:left"><tr style="border-bottom:1px solid #ddd"><th style="padding:6px">Date</th><th>Amount</th><th>Status</th></tr><tr><td style="padding:6px">Dec 2026</td><td>$20</td><td>Paid</td></tr><tr><td style="padding:6px">Nov 2026</td><td>$20</td><td>Paid</td></tr></table></div>
+          """#,
+  ]
+
+  private static let sketches = [
+          #"""
+          ```
+          +------------------------------------+
+          | Billing                            |
+          +------------------------------------+
+          | +--------------------------------+ |
+          | | Plan: Pro   $20/mo    [Change] | |
+          | +--------------------------------+ |
+          | +--------------------------------+ |
+          | | Visa •••• 4242        [Update] | |
+          | +--------------------------------+ |
+          | +--------------------------------+ |
+          | | Invoices                       | |
+          | | Dec 2026     $20.00      [PDF] | |
+          | | Nov 2026     $20.00      [PDF] | |
+          | +--------------------------------+ |
+          +------------------------------------+
+          ```
+          """#,
+          #"""
+          ```
+          +------------------------------------+
+          | Billing                            |
+          +------------------------------------+
+          | [Plan]   Payment    Invoices       |
+          | ------                             |
+          |                                    |
+          |  Current plan: Pro                 |
+          |  $20 per month                     |
+          |  Renews Jan 1, 2027                |
+          |                                    |
+          |  [Change plan]   [Cancel]          |
+          |                                    |
+          +------------------------------------+
+          ```
+          """#,
+  ]
+
+  private static let code = [
+          #"""
+          ```ts
+          export async function retry<T>(
+            fn: () => Promise<T>,
+            attempts = 3,
+          ): Promise<T> {
+            for (let i = 1; ; i++) {
+              try {
+                return await fn();
+              } catch (err) {
+                if (i >= attempts) throw err;
+                await sleep(200 * 2 ** (i - 1));
+              }
+            }
+          }
+          ```
+          """#,
+          #"""
+          ```ts
+          export const withRetry =
+            <A extends unknown[], T>(
+              fn: (...args: A) => Promise<T>,
+              attempts = 3,
+            ) =>
+            (...args: A) =>
+              retry(() => fn(...args), attempts);
+
+          const getUser = withRetry(fetchUser);
+          ```
+          """#,
+  ]
+
   var body: some View {
     ScrollView {
       VStack(spacing: 18) {
@@ -592,7 +781,7 @@ struct WorkPromptCardsFixture: View {
           WorkStructuredQuestionCard(
             question: card, busy: false,
             onSelectOption: { _, _ in true }, onSubmitAll: { _, _ in true }, onDecline: { true },
-            fallbackProvider: set == "agent" ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
+            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
           )
         }
       }
@@ -600,7 +789,7 @@ struct WorkPromptCardsFixture: View {
       .padding(.vertical, 8)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .environment(\.ctoBotAvatar, set == "agent" ? nil : CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
+    .environment(\.ctoBotAvatar, set.hasPrefix("agent") ? nil : CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
   }
 }
 #endif

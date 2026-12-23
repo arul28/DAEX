@@ -288,6 +288,7 @@ import { LinearMark, LINEAR_BRAND } from "../lanes/linearBrand";
 import { LinearPaneModal } from "../app/LinearPaneModal";
 import { Banner } from "../ui/notice";
 import { AskQuestionComposer } from "./AskQuestionComposer";
+import { PromptCardStopProvider } from "./PromptCard";
 import {
   peekClosingPendingInputs,
   restoredPendingInputDraft,
@@ -2289,6 +2290,7 @@ function ActiveTurnStopButton({
       <SmartTooltip forceEnabled content={{ label: "Stop active turn", description: "Interrupt only the current model turn for this chat.", shortcut: `${modifierKeyLabel}+.` }}>
         <button
           type="button"
+          data-stop-shell=""
           className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/[0.08] text-red-400/80 transition-all hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400"
           aria-label="Stop active turn"
           onClick={onStop}
@@ -2301,7 +2303,7 @@ function ActiveTurnStopButton({
 
   return (
     <div className="relative inline-flex items-center">
-      <div className="inline-flex items-center overflow-hidden rounded-lg border border-red-500/25 bg-red-500/[0.08]">
+      <div data-stop-shell="" className="inline-flex items-center overflow-hidden rounded-lg border border-red-500/25 bg-red-500/[0.08]">
         <SmartTooltip forceEnabled content={{ label: selectedCopy.label, description: selectedCopy.description, shortcut: `${modifierKeyLabel}+.` }}>
           <button
             type="button"
@@ -10576,6 +10578,26 @@ function AgentChatComposerImpl({
     />
   ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
 
+  /* Hiding the model / permission / effort row while a question blocks is the
+     point; hiding the whole footer took the interrupt with it. A question always
+     arrives mid-turn, and handleKeyDown (which owns Cmd+.) is bound to the
+     textarea that is no longer rendered, so without this the user's only exit
+     from a running turn is Decline. */
+  const nativeCard = askQuestionRequest ? readNativeInputCard(askQuestionRequest) : null;
+  // Every card carries Stop itself but the texting one, which has its own frame.
+  const stopInFooter = nativeCard?.kind === "scout-texting";
+  const cardStopButton = askQuestionRequest && turnActive ? (
+    <ActiveTurnStopButton
+      mode={effectiveStopMode}
+      allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
+      backgroundJobCount={backgroundJobCount}
+      childChatCount={childChatCount}
+      provider={sessionProvider}
+      onModeChange={updateActiveTurnStopMode}
+      onStop={() => onInterrupt(effectiveStopMode)}
+    />
+  ) : null;
+
   const composerShell = (
       <ChatComposerShell
       mode={surfaceMode}
@@ -11072,23 +11094,8 @@ function AgentChatComposerImpl({
         </>
       }
       footer={askQuestionRequest ? (
-        /* Hiding the model / permission / effort row while a question blocks is
-           the point; hiding the whole footer took the interrupt with it. A
-           question always arrives mid-turn, and handleKeyDown (which owns
-           Cmd+.) is bound to the textarea that is no longer rendered — so
-           without this the user's only exit from a running turn is Decline. */
-        turnActive ? (
-          <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">
-            <ActiveTurnStopButton
-              mode={effectiveStopMode}
-              allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
-              backgroundJobCount={backgroundJobCount}
-              childChatCount={childChatCount}
-              provider={sessionProvider}
-              onModeChange={updateActiveTurnStopMode}
-              onStop={() => onInterrupt(effectiveStopMode)}
-            />
-          </div>
+        cardStopButton && stopInFooter ? (
+          <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">{cardStopButton}</div>
         ) : undefined
       ) : (
         <div className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
@@ -11157,6 +11164,7 @@ function AgentChatComposerImpl({
         </div>
       )}
     >
+      <PromptCardStopProvider value={stopInFooter ? null : cardStopButton}>
       {(() => {
         /*
          * One editor, two homes.
@@ -11565,7 +11573,6 @@ function AgentChatComposerImpl({
         </div>
         );
 
-        const nativeCard = readNativeInputCard(askQuestionRequest);
         if (askQuestionRequest && nativeCard?.kind === "secret") {
           const secretRequestCard = nativeCard.card;
           // The private secret card. Its value travels only as the answer to
@@ -11864,6 +11871,7 @@ function AgentChatComposerImpl({
           </>
         );
       })()}
+      </PromptCardStopProvider>
       </ChatComposerShell>
   );
 
