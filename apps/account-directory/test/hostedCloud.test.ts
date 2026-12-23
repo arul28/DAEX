@@ -296,6 +296,18 @@ it.each([
   expect(starts).toHaveLength(1);
 });
 
+it("a Retry of a main-folder launch says that the folder is busy when another launch has it now", async () => {
+  const { exec, rows, project, launch, send } = await setup();
+  const { launchId } = await (await launch(project.origin, "primary")).json() as CloudLaunchRecord;
+  exec("update cloud_launches set state = 'failed', error = 'It failed.' where launch_id = ?", launchId);
+  expect((await launch(project.origin, "primary")).status).toBe(201);
+  const retried = await send("POST", "/cloud/launches", {
+    launchId, kind: "lane", os: "linux", checkoutMode: "primary", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
+  });
+  expect(await retried.json()).toMatchObject({ error: { code: "primary_busy" } });
+  expect(rows("select state, error from cloud_launches where launch_id = ?", launchId)).toEqual([{ state: "failed", error: "It failed." }]);
+});
+
 it("makes no computer for a launch that a second, refused Retry ended a moment before", async () => {
   const { exec, rows, project, starts, launch } = await setup();
   // The other Retry's refusal lands between this start's claim and its reservation.

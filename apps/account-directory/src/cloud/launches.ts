@@ -1086,6 +1086,9 @@ async function endRefusedRetry(env: CloudEnv, userId: string, launchId: string, 
   `).bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId, userId).run();
 }
 
+/** One launch at a time works in a project's main folder. */
+const primaryBusy = (): Response => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
+
 /** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
 function agentStartedIn(row: LaunchRow): boolean {
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
@@ -1144,7 +1147,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
     claimed = await claim();
   } catch (error) {
     // A send started the other launch between the read above and this claim (`cloud_launches_continue`).
-    if (row.continue_chat_id && error instanceof Error && /UNIQUE/i.test(error.message)) return continuing();
+    // Or another launch holds the project's main folder since this one failed (`cloud_launch_primary`).
+    if (error instanceof Error && /UNIQUE/i.test(error.message)) return row.continue_chat_id ? continuing() : primaryBusy();
     throw error;
   }
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
@@ -1280,7 +1284,6 @@ export async function startServerLaunch(
 
   // The unique index protects an exact origin. A primary launch that started
   // before publication or a rename still holds this project's checkout.
-  const primaryBusy = () => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
   if (parsed.checkoutMode === "primary") {
     const addresses = await projectKeysOf(env.DB, userId, parsed.project.origin);
     if (addresses.length > 1 && await env.DB.prepare(`
