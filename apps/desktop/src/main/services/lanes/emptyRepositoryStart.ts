@@ -26,7 +26,8 @@ type Remote = "none" | "empty" | "has_work" | "not_reached";
 async function lookAtRemote(cwd: string): Promise<Remote> {
   const origin = await runGit(["config", "--get", "remote.origin.url"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
   if (origin.exitCode !== 0 || !origin.stdout.trim()) return "none";
-  const refs = await runGitWithGithubAuthFallback(["ls-remote", "origin"], { cwd, timeoutMs: REMOTE_LOOK_TIMEOUT_MS });
+  // Branches and tags only: DAEX's own saves of a lane (`refs/daex/save`) are nothing to start from.
+  const refs = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "--tags", "origin"], { cwd, timeoutMs: REMOTE_LOOK_TIMEOUT_MS });
   if (refs.exitCode !== 0) return "not_reached";
   return refs.stdout.trim() ? "has_work" : "empty";
 }

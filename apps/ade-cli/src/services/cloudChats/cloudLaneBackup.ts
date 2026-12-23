@@ -62,6 +62,8 @@ import {
   type CloudLaneBackupFacts,
 } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
+import { hasNoCommitYet, startBranchAtFirstCommit, writeFirstCommit } from "../../../../desktop/src/main/services/git/firstCommit";
 import { runGit } from "../../../../desktop/src/main/services/git/git";
 import { changesAlreadyIn, hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
 import { listFreedLaneSaves } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
@@ -218,6 +220,8 @@ async function refuseWorkOutsideTheFiles(cwd: string, workingTree: string, tipTr
 const revsNotOnGithub = (head: string, base: GithubBase): string => `${[head, ...base.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
 
 async function countNotOnGithub(cwd: string, tip: string, base: GithubBase): Promise<number> {
+  // The first commit DAEX makes in an empty project holds no work. The pack still carries it.
+  if (tip === FIRST_COMMIT.oid) return 0;
   const ahead = Number.parseInt(await git(cwd, ["rev-list", "--count", "--stdin"], undefined, undefined, revsNotOnGithub(tip, base)), 10);
   if (!Number.isSafeInteger(ahead) || ahead < 0) throw new Error(`${BRAND.NAME} couldn't count this lane's commits.`);
   return ahead;
@@ -245,7 +249,9 @@ async function readFolderWork(lane: BackupLane, githubBase: GithubBase): Promise
   // A lane folder that lost its link to git sits inside the main checkout, and git would answer for that one.
   if (!lane.isProjectFolder && await git(lane.worktreePath, ["rev-parse", "--show-prefix"])) throw new LaneBackupRefused(FOLDER_NOT_A_WORKTREE_SENTENCE, "failed");
   const cwd = await git(lane.worktreePath, ["rev-parse", "--show-toplevel"]);
-  const tip = await resolveCommit(cwd, "HEAD");
+  // A main folder with no commit yet is read as if it were on the first one, which every computer can make. Its branch stays as it is.
+  const tip = (await resolveCommit(cwd, "HEAD"))
+    ?? (lane.isProjectFolder && await hasNoCommitYet(cwd) && await writeFirstCommit(cwd) ? FIRST_COMMIT.oid : null);
   if (!tip) throw new LaneBackupRefused(CLOUD_BACKUP_NO_COMMIT_SENTENCE, "failed");
   const [branchRead, tipTree, ahead] = await Promise.all([
     runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV }),
@@ -254,7 +260,7 @@ async function readFolderWork(lane: BackupLane, githubBase: GithubBase): Promise
     precheckBackupUntrackedSize(cwd),
   ]);
   const branch = branchRead.exitCode === 0 ? branchRead.stdout.trim() || null : null;
-  const workingTree = await readHandoffWorkingTreeSha({ worktreePath: cwd });
+  const workingTree = await readHandoffWorkingTreeSha({ worktreePath: cwd, head: tip });
   await refuseWorkOutsideTheFiles(cwd, workingTree, tipTree);
   return { fingerprint: fingerprintOf(tip, workingTree, branch, githubBase), clean: ahead === 0 && workingTree === tipTree, cwd, tip, workingTree, tipTree, branch, ahead, base: githubBase };
 }
@@ -677,7 +683,9 @@ export async function restoreLaneBackupIfNeeded(args: {
   // Every part, checked against the size the server committed.
   const content = await readBackupBundleParts(api, backup.machineKey, laneId, backup.bundleParts);
   if (content.byteLength !== backup.bundleBytes) throw new Error("This lane's saved work arrived damaged.");
-  const current = await resolveCommit(cwd, "HEAD");
+  // Saved from a project with no commit, for a project that has none here either.
+  const current = (await resolveCommit(cwd, "HEAD"))
+    ?? (tip === FIRST_COMMIT.oid && await hasNoCommitYet(cwd) && await startBranchAtFirstCommit(cwd, branch) ? tip : null);
   if (!current) return "failed";
   const dirty = Boolean(await git(cwd, ["status", "--porcelain=v1"]));
   // The objects first, so the checks below can read them (`applyHandoffGitBundle` fetches again from the same file).

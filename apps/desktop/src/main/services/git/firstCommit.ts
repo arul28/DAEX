@@ -1,4 +1,5 @@
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
+import { hasLocalBranch } from "./branchSafety";
 import { runGit } from "./git";
 
 const LOCAL_TIMEOUT_MS = 15_000;
@@ -16,6 +17,21 @@ export async function writeFirstCommit(cwd: string): Promise<boolean> {
   if (tree.exitCode !== 0) return false;
   const commit = await runGit(["hash-object", "-t", "commit", "-w", "--stdin"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS, stdin: FIRST_COMMIT.text });
   return commit.exitCode === 0 && commit.stdout.trim() === FIRST_COMMIT.oid;
+}
+
+/**
+ * Whether the repository at `cwd` holds no commit of anybody: HEAD names a
+ * branch that is not there yet, and no other local branch has a commit that
+ * the remotes lack (`git switch --orphan` leaves one behind). DAEX's own first
+ * commit is nobody's work. False or an error whenever Git can't tell, so a
+ * damaged branch is never taken for an empty project.
+ */
+export async function hasNoCommitYet(cwd: string, timeoutMs = LOCAL_TIMEOUT_MS): Promise<boolean> {
+  const head = await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd, timeoutMs });
+  const ref = head.exitCode === 0 ? head.stdout.trim() : "";
+  if (!ref.startsWith("refs/heads/") || await hasLocalBranch(cwd, ref.slice("refs/heads/".length))) return false;
+  const commits = await runGit(["rev-list", "--max-count=2", "--branches", "--not", "--remotes"], { cwd, timeoutMs });
+  return commits.exitCode === 0 && commits.stdout.split(/\r?\n/).every((sha) => !sha || sha === FIRST_COMMIT.oid);
 }
 
 /**

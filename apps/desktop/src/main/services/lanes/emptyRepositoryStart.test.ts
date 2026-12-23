@@ -94,6 +94,19 @@ it("brings files that were never committed to the first lane, and leaves the per
   expect(online()).toBe("");
 });
 
+it("brings files that were never committed also when a cloud computer started the project first", async () => {
+  const mine = folder("mine", "init");
+  write(mine, "new.txt", "new");
+  vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcdefghij");
+  await startIn(folder("cloud", "clone"));
+  const start = await startIn(mine);
+  expect(start).toMatchObject({ startSha: FIRST_COMMIT.oid, startRef: "origin/trunk", copyFrom: { worktreePath: mine } });
+  const lane = path.join(root, "lane");
+  git(mine, "worktree", "add", "-q", "-b", "work", lane, start.startSha);
+  expect(await copyUncommittedChanges({ fromPath: mine, toPath: lane })).toBe(1);
+  expect(fs.readFileSync(path.join(lane, "new.txt"), "utf8")).toBe("new");
+});
+
 it("pushes a folder that never uploaded although a cloud computer put the empty first commit online", async () => {
   const mine = folder("mine", "init");
   write(mine, "work.txt", "work");

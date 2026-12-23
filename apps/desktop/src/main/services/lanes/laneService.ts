@@ -54,6 +54,8 @@ import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
 import { changesAlreadyIn, hasLocalBranch } from "../git/branchSafety";
+import { hasNoCommitYet } from "../git/firstCommit";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
 import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
@@ -10490,7 +10492,13 @@ export function createLaneService({
       if (hasFolder) await revealLeanPrimaryWork(row.worktree_path, logger);
       const notOnRemotes = async (ref: string, cwd: string): Promise<number> => {
         const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-        if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
+        if (result.exitCode === 0) {
+          const count = Number.parseInt(result.stdout.trim(), 10) || 0;
+          // The first commit DAEX makes in an empty project holds no work.
+          return count === 1 && (await runGit(["rev-parse", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS })).stdout.trim() === FIRST_COMMIT.oid ? 0 : count;
+        }
+        // A main folder with no commit yet: its files, if any, show as uncommitted work.
+        if (ref === "HEAD" && row.lane_type === "primary" && await hasNoCommitYet(cwd, UNSAVED_WORK_GIT_TIMEOUT_MS)) return 0;
         // A branch that no longer exists holds no commits; any other failure is unreadable.
         if (ref.startsWith("refs/heads/") && !(await hasLocalBranch(cwd, ref.slice("refs/heads/".length)))) return 0;
         const reason = result.timedOut ? "timed out" : result.stderr.trim().split(/\r?\n/, 1)[0] || `exit ${result.exitCode}`;

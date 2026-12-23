@@ -785,7 +785,10 @@ export function createGitOperationsService({
    */
   const joinOnlineFirstCommit = async (lane: LaneInfo, online: { sha: string }): Promise<boolean> => {
     if (online.sha !== FIRST_COMMIT.oid) return false;
-    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    // DAEX makes this commit, so it carries DAEX's name: a computer with no Git name set can make it too.
+    const [name, email] = [BRAND.NAME, "noreply@ade-app.dev"];
+    const env = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000, env });
     const head = (await git(["rev-parse", "--verify", "HEAD"])).stdout.trim();
     const joined = await git([
       "-c", "commit.gpgsign=false", "commit-tree", `${head}^{tree}`, "-p", head, "-p", FIRST_COMMIT.oid, "-m", "Join the project's first commit",
@@ -1904,18 +1907,16 @@ export function createGitOperationsService({
           metadata: { mode },
           fn: async (lane) => {
             const branch = localBranchNameForConfig(lane.branchRef);
-            const origin: string[] = [];
+            const command = [...commandByMode[mode]];
             if (branch && !await hasUpstream(lane)) {
               // Never uploaded from here: Pull means origin's branch of the same name, when there is one.
               await runGitWithGithubAuthFallbackOrThrow(["fetch", "--prune", "origin"], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
-              if (mode !== "rebase" && await otherWorkOnline(lane)) {
-                await maybeFetchAndSync(lane, "merge", branch);
-                return;
-              }
               const online = await runGit(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], { cwd: lane.worktreePath, timeoutMs: 5_000 });
-              if (online.exitCode === 0) origin.push("origin", branch);
+              // A plain Pull (the phone's button) takes work that shares no commit too. A Pull that was asked to fast-forward or rebase does just that.
+              if ((args.mode ?? "merge") === "merge" && await otherWorkOnline(lane)) command.splice(0, command.length, ...commandByMode.merge, "--allow-unrelated-histories");
+              if (online.exitCode === 0) command.push("origin", branch);
             }
-            await runGitWithGithubAuthFallbackOrThrow([...commandByMode[mode], ...origin], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
+            await runGitWithGithubAuthFallbackOrThrow(command, { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
           }
         });
         return action;
@@ -1990,9 +1991,9 @@ export function createGitOperationsService({
           if (forceWithLease) cmd.push("--force-with-lease");
           const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
           const output = await push().catch(async (error: unknown) => {
-            if (uploaded) throw error;
-            await runGitWithGithubAuthFallback(["fetch", "origin"], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
-            const online = await otherWorkOnline(lane);
+            if (uploaded || forceWithLease) throw error;
+            const fetched = await runGitWithGithubAuthFallback(["fetch", "origin"], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
+            const online = fetched.exitCode === 0 ? await otherWorkOnline(lane) : null;
             if (!online) throw error;
             if (await joinOnlineFirstCommit(lane, online)) return await push();
             throw new AdeExpectedError(EMPTY_PROJECT_WORDS.otherWorkOnline, "user");

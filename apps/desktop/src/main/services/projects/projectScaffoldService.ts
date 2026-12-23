@@ -437,6 +437,7 @@ export function createProjectScaffoldService({
           });
           // A lost connection or a sign-in that is a moment late: once more before anybody hears of it.
           if (tries > 1 || refusal?.code === "signed_out") throw codedError(EMPTY_PROJECT_WORDS.firstUploadFailed, "initial_push_failed");
+          daexDriver.invalidateCredential(daexRef, "write");
           await new Promise((resolve) => setTimeout(resolve, FIRST_UPLOAD_RETRY_MS));
         }
       }

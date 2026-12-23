@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import {
   formatGitExecutionError,
@@ -10,6 +11,7 @@ import {
   type GitRunResult,
 } from "../git/git";
 import { isGitObjectId } from "../git/gitHeadFs";
+import { EMPTY_TREE, hasNoCommitYet } from "../git/firstCommit";
 import { snapshotFolderTree } from "../git/folderSnapshot";
 import type { Logger } from "../logging/logger";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
@@ -136,6 +138,13 @@ export async function resolveLaneStart(args: {
     return { start, sourceBranch: empty.branch, startRef: empty.startRef, startSha: empty.sha, copyFrom: empty.copyFrom, notes: empty.notes };
   };
 
+  /** The project is online with its first commit only, and the main folder here holds files that were never committed: they come along, as they do when that commit is made here. */
+  const neverCommitted = async (sha: string): Promise<LaneStartFolder | null> => {
+    if (sha !== FIRST_COMMIT.oid || !args.primary || !await hasNoCommitYet(args.primary.worktreePath).catch(() => false)) return null;
+    const files = await snapshotFolderTree(args.primary.worktreePath).catch(() => EMPTY_TREE);
+    return files === EMPTY_TREE ? null : args.primary;
+  };
+
   if (start.on === "remote") {
     if (!args.skipFetch) {
       const fetched = await fetchRemoteTrackingBranch({ projectRoot, targetBranch: sourceBranch }).catch(() => false);
@@ -146,7 +155,7 @@ export async function resolveLaneStart(args: {
       : null;
     const remoteSha = known ?? await verifyCommit(`refs/remotes/${remoteRef}`, projectRoot);
     if (remoteSha) {
-      return { start, sourceBranch, startRef: remoteRef, startSha: remoteSha, copyFrom: null, notes };
+      return { start, sourceBranch, startRef: remoteRef, startSha: remoteSha, copyFrom: await neverCommitted(remoteSha), notes };
     }
     const localSha = await verifyCommit(`refs/heads/${sourceBranch}`, projectRoot);
     if (localSha) {
@@ -179,9 +188,9 @@ export async function resolveLaneStart(args: {
     notes.push(`There's no local ${sourceBranch}; started from ${remoteRef}.`);
   }
 
-  let copyFrom: LaneStartFolder | null = null;
+  let copyFrom = await neverCommitted(startSha);
   if (start.on === "uncommitted") {
-    copyFrom = args.folders.find((folder) => plainLaneStartBranch(folder.branchRef) === sourceBranch) ?? null;
+    copyFrom = args.folders.find((folder) => plainLaneStartBranch(folder.branchRef) === sourceBranch) ?? copyFrom;
     if (!copyFrom) {
       notes.push(`${sourceBranch} isn't open in any lane, so there were no uncommitted changes to copy.`);
     }
@@ -201,18 +210,20 @@ export async function copyUncommittedChanges(args: {
   toPath: string;
 }): Promise<number> {
   const treeSha = await snapshotFolderTree(args.fromPath);
+  // Every file is new in a folder with no commit yet.
+  const base = await hasNoCommitYet(args.fromPath) ? EMPTY_TREE : "HEAD";
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ade-lane-copy-"));
   try {
     const patchPath = path.join(tmpDir, "changes.patch");
     const diff = await runGit(
-      ["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", `--output=${patchPath}`, "HEAD", treeSha],
+      ["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", `--output=${patchPath}`, base, treeSha],
       { cwd: args.fromPath, timeoutMs: 120_000 },
     );
     if (diff.exitCode !== 0) throw new Error(diff.stderr.trim() || "Couldn't read the uncommitted changes.");
     const patchSize = (await fs.promises.stat(patchPath).catch(() => null))?.size ?? 0;
     if (patchSize === 0) return 0;
 
-    const names = await runGit(["diff", "--name-only", "HEAD", treeSha], { cwd: args.fromPath, timeoutMs: 60_000 });
+    const names = await runGit(["diff", "--name-only", base, treeSha], { cwd: args.fromPath, timeoutMs: 60_000 });
     const fileCount = names.stdout.split("\n").filter((line) => line.trim()).length;
 
     const apply = await runGit(["apply", "--binary", "--whitespace=nowarn", patchPath], { cwd: args.toPath, timeoutMs: 120_000 });
