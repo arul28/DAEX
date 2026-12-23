@@ -31,7 +31,9 @@ is a 404, and no app shows an entry.
   computers get a limited sign-in that the server enforces.
 - **GitHub is read behind the reply.** Kept answers are served at once and
   renewed after it; one caller asks at a time, and a refused read waits. With
-  no `UPSTREAM_GITHUB_CLIENT_SECRET` GitHub allows 60 reads an hour.
+  no `UPSTREAM_GITHUB_CLIENT_SECRET` GitHub allows 60 reads an hour. The list
+  of issues brings each issue's whole text along, so an issue's page opens at
+  once and also while GitHub refuses. Only its comments are a read of their own.
 - **Use DAEX's own parts.** The list and the issue are the GitHub Issues pane's
   (`GitHubIssueRowContent`, `IssueFilterSelect`, `IssueViewerFrame`,
   `GitHubIssueView`), the start page's widgets are the Home page's

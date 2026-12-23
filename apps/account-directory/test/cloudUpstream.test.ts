@@ -88,6 +88,10 @@ it("offers only issues by people who already work on the project, and says which
   // A stranger's issue is not there by its address either, and nobody can start it.
   expect((await get("user_a", "/cloud/upstream/issue?repo=kite-ui/kite&number=2")).status).toBe(404);
   expect((await take("user_a", 1, 2)).status).toBe(404);
+  // GitHub refuses from here on: the list brought each issue's text along.
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 403 })));
+  const kept = await send("user_a", "/cloud/upstream/issue?repo=kite-ui/kite&number=1", NOW + HOUR);
+  expect(await kept.json()).toMatchObject({ issue: { number: 1 }, body: "Text" });
 });
 
 it("shows only projects the owner approved, and refuses one that is private or takes no pull requests from strangers", async () => {
