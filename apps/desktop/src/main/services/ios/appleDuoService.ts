@@ -647,6 +647,7 @@ export function createAppleDuoService<Runtime extends { key: string | null }>(de
       const ackTimer = setTimeout(() => {
         if (acked) return;
         pendingRenders.delete(requestId);
+        clearTimeout(doneTimer);
         reject(new Error(
           // Nothing here can draw: renders come from a desktop window's 3D
           // view, and the service never opens a window or a pane unasked.
