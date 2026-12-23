@@ -18,7 +18,9 @@ import { CHAT_LAUNCH_KINDS } from "../../desktop/src/shared/types/chatLaunch";
 import { MACHINE_SCOPE_DOMAINS, MACHINE_SCOPE_PROJECT_ID, machineScopeActionAllowed, machineScopeRefusalMessage } from "../../desktop/src/shared/machineScope";
 import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/deletedChats";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
-import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathCompare";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { COPY_ACTIONS, projectSyncOptions } from "../../desktop/src/shared/projectCopyPlan";
 import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
@@ -86,6 +88,8 @@ import {
 import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
+import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
 import { setAccountProjectMainCheckout } from "./services/projects/accountProjectMain";
 import { peekSharedUsageTrackingService } from "../../desktop/src/main/services/usage/sharedUsageTracking";
@@ -563,6 +567,7 @@ export type MultiProjectRpcHandlerOptions = {
   productAnalyticsService?: AccountAnalyticsIdentity & {
     /** Present on the real service; records the account sign-in funnel. */
     capture?(input: ProductAnalyticsCapture): unknown;
+    captureInternal?(input: ProductAnalyticsCapture): unknown;
   };
   getAccountDirectoryHealth?: () => SyncAccountDirectoryHealth;
   /** Truthful sync status for a brain hosting (or not hosting) sync with no project scope. */
@@ -1104,7 +1109,9 @@ const RUNTIME_METHODS = new Set([
   "projects.getDetail",
   "projects.getWorkSummary",
   "projects.inspectPath",
+  ...COPY_ACTIONS,
   "projects.getDefaultParentDir",
+  "projects.validateDestination",
   "projects.getHandoffStoragePreflight",
   "projects.create",
   "projects.clone",
@@ -1256,7 +1263,11 @@ function readCreateProjectInput(
       "projects.create requires parentDir.",
     );
   // Raw: createLocalProject reads it (absent is blank, unknown is refused).
-  return { name, parentDir, template: params.template as CreateProjectInput["template"] };
+  try {
+    return { name, parentDir, template: params.template as CreateProjectInput["template"], ...projectSyncOptions(params) };
+  } catch (error) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, (error as Error).message);
+  }
 }
 
 /** What a clone says about its account add: the project, or why it is not on the account. */
@@ -1271,7 +1282,7 @@ async function readCloneProjectInput(
   fallbackParentDir: () => Promise<string>,
 ): Promise<CloneProjectInput> {
   const url = readOptionalString(params.url);
-  // No folder named (`ade projects clone`, ADE MCP's projects_clone): beside the other projects.
+  // A missing parent uses the target's default Projects folder.
   const parentDir = readOptionalString(params.parentDir) ?? await fallbackParentDir();
   const name = readOptionalString(params.name);
   const githubAuthHeader = readOptionalString(params.githubAuthHeader);
@@ -1398,7 +1409,7 @@ function withLentMachineServices(runtime: AdeRuntime, lend: (runtime: AdeRuntime
   return scoped;
 }
 
-async function createMachineProjectScaffoldService() {
+async function createMachineProjectScaffoldService(cloneUrl?: string) {
   const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
   const account = getMachineAccountStores(machineProjectLogger);
   const githubService = createHeadlessGitHubService(
@@ -1410,7 +1421,7 @@ async function createMachineProjectScaffoldService() {
     },
   );
   const userId = account.accountUserId();
-  if (userId) {
+  if (userId && !isDaexHostedRemote(cloneUrl)) {
     // Recorded before the awaits, so a sign-in as another account meanwhile purges it.
     machineGithubTokenUserId = userId;
     await account.vault.sync({ maxAgeMs: MACHINE_GITHUB_VAULT_MAX_AGE_MS }).catch((err) => {
@@ -1429,6 +1440,7 @@ async function createMachineProjectScaffoldService() {
   return createProjectScaffoldService({
     logger: machineProjectLogger,
     githubService: githubService as never,
+    getDaexGitTokenClient: () => cliGitTokenClient(getSharedAccountAuthService({ logger: machineProjectLogger }), machineProjectLogger),
   });
 }
 
@@ -1784,15 +1796,14 @@ async function decorateProjectWithIcon<T extends { rootPath: string; gitOriginUr
   const name = projectRecords?.name(record) ?? null;
   const named = name && typeof record.displayName === "string" ? { ...record, displayName: name } : record;
   if (decision?.use === "record") return { ...named, icon: decision.icon };
-  return {
-    ...named,
-    icon: await resolveIconBeforeDeadline(
-      resolveRemoteProjectIconInWorker,
-      record.rootPath,
-      SINGLE_ICON_RESOLVE_BUDGET_MS,
-      projectIconRecordRequest(record, decision, projectRecords),
-    ),
-  };
+  const icon = await resolveIconBeforeDeadline(
+    resolveRemoteProjectIconInWorker,
+    record.rootPath,
+    SINGLE_ICON_RESOLVE_BUDGET_MS,
+    projectIconRecordRequest(record, decision, projectRecords),
+  );
+  projectRecords?.detect(record, icon.dataUrl);
+  return { ...named, icon };
 }
 
 /** The worker mode for a project whose record did not settle its icon. */
@@ -1854,7 +1865,8 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
       projectIconRecordRequest(record, decisions.get(index) ?? null, projectRecords),
     )));
     for (const [offset, icon] of resolved.entries()) {
-      const { index } = pending[offset];
+      const { index, record } = pending[offset];
+      projectRecords?.detect(record, icon.dataUrl);
       const iconBytes = icon.dataUrl
         ? Buffer.byteLength(icon.dataUrl, "utf8")
         : 0;
@@ -1875,22 +1887,8 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
   }));
 }
 
-/**
- * Where a new project goes by default: beside the most recently opened
- * project whose folder still exists, outside the temp folder (a registry
- * keeps deleted test projects there), else `~/Projects`.
- */
-async function defaultParentDir(projectRegistry: ProjectRegistry): Promise<string> {
-  const recent = [...projectRegistry.list()].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-  // Only a project whose own folder is there (so its parent is too): a
-  // deleted project's parent may be a folder nobody uses any more. Checked
-  // off the event loop, under the same budget as the project list.
-  const states = await readProjectFolderStates(recent);
-  const beside = recent
-    .filter((_record, index) => states[index] === "present")
-    .map((record) => path.dirname(record.rootPath))
-    .find((parent) => !isInsideTempFolder(parent));
-  return beside ?? path.join(os.homedir(), "Projects");
+function defaultParentDir(projectRegistry: ProjectRegistry): Promise<string> {
+  return getDefaultFolder(path.dirname(projectRegistry.path));
 }
 
 async function inspectHandoffStorage(params: Record<string, unknown>) {
@@ -2162,14 +2160,6 @@ function omitProjectId(
 
 
 /**
- * Set a repository up on this machine for another machine's agent
- * (`ade chat create --machine <here> --clone`). The same rules as a
- * cross-machine handoff's destination: GitHub only (cloned from its canonical
- * URL, never the caller's, so no credential travels), the default projects
- * folder, the storage preflight, this machine's own Git credentials, and the
- * clone service's rollback on failure. An already registered checkout wins.
- */
-/**
  * A registry record as an RPC answer (`services/projects/publicProjectRecord`).
  * The signed-in account is read only for a linked record, unless the caller
  * passes it (a list reads it once).
@@ -2198,48 +2188,32 @@ async function sameRepositoryCheckout(records: readonly ProjectRecord[], identit
   return records.find((record) => record.projectId === picked?.projectId);
 }
 
+function readCloneDir(params: Record<string, unknown>): string | undefined {
+  if (params.cloneDir === undefined) return undefined;
+  const dir = readOptionalString(params.cloneDir);
+  if (!dir || dir.includes("\0")) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "cloneDir needs a folder on the target machine.");
+  return dir;
+}
+
+/** Only the target plans the folder and authenticates the canonical GitHub or DAEX URL. */
 async function cloneRepositoryForRemoteAgent(
   projectRegistry: ProjectRegistry,
   originUrl: string | undefined,
   cloneIntoFolder: (input: CloneProjectInput, beforeClone?: () => Promise<void>) => Promise<CloneProjectResult>,
+  cloneDir?: string,
+  name?: string,
 ): Promise<ProjectRecord> {
-  // The origin comes from another machine: never start ssh for its host.
   const identity = peerGitRemoteIdentity(originUrl);
-  const match = identity ? /^github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(identity) : null;
-  if (!identity || !match) {
-    throw new JsonRpcError(
-      JsonRpcErrorCode.invalidParams,
-      "Only GitHub repositories can be set up automatically on another machine. Clone it there by hand.",
-    );
-  }
-  // A person's agent asked for this repository here, so it is listed with the
-  // machine's projects (the web and phone catalogs show only those), as a clone
-  // from the desktop is. An earlier agent clone was registered hidden.
+  if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
   const asked: ProjectRegistrationIntent = { catalogVisibility: "recent", registrationSource: "cli-explicit" };
-  // Its main folder first, under any address the account's project list joins
-  // to it (a rename), so a renamed repository is never cloned a second time
-  // beside the checkout already here. Signed out: the same address only.
-  const records = projectRegistry.list();
-  const existing = await sameRepositoryCheckout(records, identity)
-    ?? records.find((record) => gitRemoteIdentity(record.gitOriginUrl ?? null) === identity);
-  if (existing) {
-    return existing.catalogVisibility === "recent"
-      ? existing
-      : projectRegistry.setCatalogVisibilityByRootPath(existing.rootPath, asked.catalogVisibility, asked.registrationSource) ?? existing;
-  }
-  const repoName = match[2]!;
-  const parentDir = await defaultParentDir(projectRegistry);
-  fs.mkdirSync(parentDir, { recursive: true });
-  const result = await cloneIntoFolder(
-    { url: `https://github.com/${match[1]}/${repoName}.git`, parentDir, name: repoName },
-    // Only a real clone needs the preflight: it refuses any folder already there.
-    async () => {
-      const preflight = await inspectHandoffStorage({ parentDir, repoName });
-      if (preflight.blockingErrors.length) {
-        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, `Can't set up ${identity} here: ${preflight.blockingErrors.join(" ")}`);
-      }
-    },
-  );
+  const service = createProjectCopyService({
+    registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(), logger: machineProjectLogger,
+    clone: (input) => cloneIntoFolder(input, async () => {
+      const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
+      if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
+    }),
+  });
+  const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
 }
 
@@ -2267,7 +2241,7 @@ function machineCloneIntoFolder(
     return result;
   };
   return async (input: CloneProjectInput, beforeClone?: () => Promise<void>): Promise<CloneProjectResult> =>
-    await (await createMachineProjectScaffoldService()).cloneRepository(input, {
+    await (await createMachineProjectScaffoldService(input.url)).cloneRepository(input, {
       reuseExistingCheckout: true,
       beforeClone,
       wrapClone: whileFirstCloneHeld,
@@ -2280,7 +2254,7 @@ function machineCloneIntoFolder(
 /**
  * `machines.cloneForAgent`'s work, for this machine's own brain: a new cloud
  * computer of a server launch sets its lane's repository up at boot, with the
- * same rules (GitHub only, its canonical URL, this machine's own Git
+ * same rules (GitHub or DAEX, its canonical URL, this machine's own Git
  * sign-in, an existing checkout wins). That launch asks for a partial clone
  * (`partialClone`), which only a DAEX Cloud computer makes. `freshClone`:
  * this call ran the clone (not a checkout that was here already).
@@ -2346,6 +2320,15 @@ export function createMultiProjectRpcRequestHandler(
   };
   registerAccountProjects();
   const cloneIntoFolder = machineCloneIntoFolder(options.holdCloudWork ?? null);
+  const copyAnalytics = options.productAnalyticsService?.captureInternal
+    ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.captureInternal?.(input); } }
+    : options.productAnalyticsService?.capture
+      ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.capture?.(input); } }
+      : null;
+  const copies = createProjectCopyService({
+    registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(),
+    clone: cloneIntoFolder, analytics: copyAnalytics, logger: machineProjectLogger,
+  });
   const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService({
     projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
   });
@@ -3986,6 +3969,7 @@ export function createMultiProjectRpcRequestHandler(
           // (`REMOTE_CALLER_PARAM`). A caller must not send them to a runtime
           // that would silently ignore the claim.
           agentRemoteCallers: true,
+          agentCloneDestination: true,
           // `machines.deliverWake` reads `wake.notice` ("the child waits on
           // the user") as a notice, not as a finished turn. A sender skips
           // notices to a runtime without this.
@@ -5439,7 +5423,7 @@ export function createMultiProjectRpcRequestHandler(
         throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "machines.cloneForAgent is for another machine's agents.");
       }
       return publicProjectRecord(await decorateProjectWithIcon(
-        await cloneRepositoryForRemoteAgent(projectRegistry, readOptionalString(params.originUrl), cloneIntoFolder),
+        await cloneRepositoryForRemoteAgent(projectRegistry, readOptionalString(params.originUrl), cloneIntoFolder, readCloneDir(params), readOptionalString(params.name)),
         projectRecords,
       ));
     }
@@ -5650,6 +5634,7 @@ export function createMultiProjectRpcRequestHandler(
           },
           timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
           clone: params.clone === true,
+          cloneDir: readCloneDir(params),
           // `--no-wake`: a sleeping cloud computer stays asleep. True: a lookup of a command that does
           // work there (`commandStartsComputer`) may start it too. Unset: only work starts one.
           ...(typeof params.wake === "boolean" ? { wake: params.wake } : {}),
@@ -5869,10 +5854,10 @@ export function createMultiProjectRpcRequestHandler(
      * (`project.name` in the account settings store), so every machine of the
      * account shows it; with none, it is this machine's only.
      */
-    const withRequestedDisplayName = (record: ProjectRecord, name: ProjectRecordNamedValue | null): ProjectRecord => {
+    const withRequestedDisplayName = async (record: ProjectRecord, name: ProjectRecordNamedValue | null): Promise<ProjectRecord> => {
       if (!name) return record;
       const renamed = projectRegistry.setDisplayName(record.projectId, name.name);
-      projectRecords?.writeName(renamed ?? record, name);
+      await projectRecords?.saveName(renamed ?? record, name);
       // No registry row left to rename: the answer still names what was asked.
       return renamed ? { ...record, ...renamed } : { ...record, displayName: name.name };
     };
@@ -5930,7 +5915,7 @@ export function createMultiProjectRpcRequestHandler(
         );
       }
       const requestedName = readRequestedProjectDisplayName(params);
-      const added = withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
+      const added = await withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
       // A caller that only needs the project id (the desktop opening a project)
       // asks for no icon: resolving one starts a worker process, and a cold one
       // held every project open for up to its 750 ms budget. Every other
@@ -6141,6 +6126,11 @@ export function createMultiProjectRpcRequestHandler(
           `Could not set the project icon: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      if (projectRecords?.linked(project)) {
+        const icon = await resolveIconBeforeDeadline(resolveRemoteProjectIconInWorker, project.rootPath, ICON_WRITE_RESOLVE_BUDGET_MS);
+        await projectRecords.saveIcon(project, icon.dataUrl);
+        return icon;
+      }
       if (projectRecords?.isShared(project)) {
         // The worker shrinks the new icon for the shared record (off this
         // event loop); every machine of the account shows it next.
@@ -6172,7 +6162,7 @@ export function createMultiProjectRpcRequestHandler(
       if (projectRecords?.isShared(project)) {
         // Every machine goes back to the icon it detects and drops its own
         // override; the "no icon" value stops one bringing its old one back.
-        projectRecords.writeNoIcon(project);
+        await projectRecords.removeIcon(project);
         clearProjectIconOverride(project.rootPath);
         forgetProjectIconAnswer(project.rootPath);
         return await resolveIconBeforeDeadline(
@@ -6191,6 +6181,7 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
 
+    if (COPY_ACTIONS.some((action) => action === method)) return copies.command(method, params);
     if (method === "projects.browseDirectories") {
       return await browseProjectDirectories(readProjectBrowseInput(params));
     }
@@ -6241,6 +6232,11 @@ export function createMultiProjectRpcRequestHandler(
       return await inspectHandoffStorage(params);
     }
 
+    if (method === "projects.validateDestination") {
+      const { validateProjectDestination } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
+      return validateProjectDestination(readCreateProjectInput(params));
+    }
+
     if (method === "projects.create") {
       const result =
         await (await createMachineProjectScaffoldService()).createLocalProject(
@@ -6259,9 +6255,9 @@ export function createMultiProjectRpcRequestHandler(
       const input = await readCloneProjectInput(params, () => defaultParentDir(projectRegistry));
       // Checked before the clone: a bad name must not leave a clone behind.
       const requestedName = readRequestedProjectDisplayName(params);
-      const result = await cloneIntoFolder(input);
+      const result = await copies.legacy({ ...input, parentDir: readOptionalString(params.parentDir) ? input.parentDir : "" });
       const record = publicProjectRecord(await decorateProjectWithIcon(
-        withRequestedDisplayName(projectRegistry.add(
+        await withRequestedDisplayName(projectRegistry.add(
           result.rootPath,
           readProjectRegistrationIntent(params),
         ), requestedName),

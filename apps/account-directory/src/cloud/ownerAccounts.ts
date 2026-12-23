@@ -1,3 +1,4 @@
+import { unverifiedSummary } from "./unverifiedBackstop";
 import { captureCloudAction, type CloudWaitUntil } from "./analytics";
 import { isCloudBlocked } from "./blocks";
 import { sendCloudEmail } from "./email";
@@ -736,6 +737,7 @@ export async function handleOwnerSettings(env: GravityEnv, body: Record<string, 
   return json({
     ok: true,
     settings,
+    unverified24h: await unverifiedSummary(env, now),
     ceilings: {
       gravity_ads: env.GRAVITY_ADS?.trim() || "off",
       gravity_live: env.GRAVITY_LIVE?.trim() === "1" ? "on" : "off",

@@ -963,7 +963,6 @@ private struct DuoHomeFixtureScreen: View {
         ForEach(presentations.compactMap { hubProjectPresentation($0, matching: duo.isWide ? .all : rosterFilter) }) { presentation in
           HubProjectTile(
             presentation: presentation,
-            machineLabel: DuoHomeFixture.machineLabel(for: presentation.project),
             canChangeIcon: true,
             onOpenProject: {},
             onChangeIcon: { _ in },
@@ -996,17 +995,6 @@ private enum DuoHomeFixture {
     DuoHomeMachine(id: "fixture-machine-mini", name: "Build Mac mini", statusWord: "Paused", tone: .neutral),
     DuoHomeMachine(id: "fixture-machine-linux", name: "linux-gpu-box", statusWord: "Offline", tone: .crit),
   ]
-
-  /// Realistic machine chips: most projects on the Mac Studio, some on two
-  /// machines, a few only on the MacBook Pro.
-  static func machineLabel(for project: MobileProjectSummary) -> String? {
-    let index = Int(project.id.split(separator: "-").last ?? "") ?? 0
-    switch index % 5 {
-    case 1: return "2 computers"
-    case 3: return "Arul’s MacBook Pro"
-    default: return "Arul’s Mac Studio"
-    }
-  }
 
   static func stamp(minutesAgo: Int) -> String {
     ISO8601DateFormatter().string(from: Date().addingTimeInterval(-Double(minutesAgo) * 60))

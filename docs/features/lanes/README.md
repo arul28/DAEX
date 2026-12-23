@@ -26,12 +26,12 @@ uses them only where no runtime is bound.
 | File | Owns |
 |---|---|
 | `laneService.ts` | Lane CRUD, worktree lifecycle, status, rebase, branch switching, drift, issue links, archive, delete, the worktree reconcile. |
-| `laneStartResolver.ts`, `laneCompareBase.ts` | Start choice → ref and commit; the compare base. |
+| `laneStartResolver.ts`, `laneCompareBase.ts` | Start choice -> ref and commit; the compare base. |
 | `laneBranchNaming.ts`, `laneBranchVarResolver.ts` | Branch pattern, custom branch-variable planning & AI/MCP directives, typed-name clash checks, auto-create placeholder and rename, Rename branch. |
 | `laneBranchDrift.ts`, `laneBranchHistory.ts` | Drift detection; HEAD-reflog branch history for PR matching. |
 | `laneBuiltOnMerged.ts` | Replay boundary for a lane built on squash-merged work. |
 | `defaultBranchAutoPull.ts` | Fast-forwards the main checkout's default branch. |
-| `laneFolderRemoval.ts`, `worktreeResidualCleanup.ts`, `laneWorktreeNaming.ts`, `../processes/laneFolderProcessReaper.ts` | Safe folder removal (reaps processes inside the lane folder on archive/delete/reclaim and trash sweep, move-aside on delete everywhere and reclaim on Windows), residual retries, managed folder names (`<slug≤40>-<laneId[0:8]>`). |
+| `laneFolderRemoval.ts`, `worktreeResidualCleanup.ts`, `laneWorktreeNaming.ts`, `../processes/laneFolderProcessReaper.ts` | Safe folder removal (reaps processes inside the lane folder on archive/delete/reclaim and trash sweep, move-aside on delete everywhere and reclaim on Windows), residual retries, managed folder names (`<slug<=40>-<laneId[0:8]>`). |
 | `hotSparePool.ts`, `hotSpareFs.ts`, `hotSpareMaintenance.ts`, `hotSpareEligibility.ts`, `gitIndexStatPatcher.ts`, `depTreeManifest.ts` | Local hot-spare worktree pool (`.ade/worktrees/.spare-pool/`), cross-platform FS/lock/CoW helpers, recovery & eviction, fail-closed repo eligibility detector, strict binary `.git/index` v2/v3/v4 stat patcher, dependency safety scanner & recursive integrity manifest for safe lane recycling. |
 | `laneUpstreamPush.ts` | A new lane's best-effort `git push -u`, in the background; delete stops it, rename and reclaim wait for it. |
 | `laneWorktreeLockService.ts` | Database lease for worktree-mutating operations. |
@@ -42,11 +42,12 @@ uses them only where no runtime is bound.
 | `portAllocationService.ts`, `laneProxyService.ts`, `oauthRedirectService.ts`, `runtimeDiagnosticsService.ts` | Ports, `*.localhost` proxy, OAuth, health ([runtime.md](./runtime.md)). |
 | `laneLaunchContext.ts` | Launch cwd/env for terminals and tools, kept inside the worktree. |
 | `laneListSnapshotService.ts` | Lane snapshots with presence, conflict status, session counts. |
+| `laneFinishService.ts`, `primaryCheckoutSync.ts` | Off-worktree Finish / Undo merge to the default branch for non-GitHub projects, crash-safe pending finish/undo journal, and main checkout fast-forward sync. |
 | `laneShareRightsStore.ts` | Host-side rights and guest counters of lane shares. |
 
 Elsewhere: `adeActions/registry.ts` (`lane.*` actions),
 `adeCloud/cloudComputerLaneHold.ts` + `cloudComputerRules.ts` (one lane per
-cloud computer), `git/` ([Shared git engine](#shared-git-engine)),
+cloud computer), `git/` (`daexAutoSaveService.ts`, `gitHistorySafety.ts`, `branchSafety.ts`, `projectMutationLock.ts`, [Shared git engine](#shared-git-engine)),
 `prs/pullRequestRowCleanup.ts`, `config/laneOverlayMatcher.ts`,
 `shared/removeTreeOffProcess.ts`. Shared: `apps/desktop/src/shared/laneStart.ts`,
 `laneBranchName.ts`, `laneBaseResolution.ts`, `laneDisplayName.ts`,
@@ -60,7 +61,7 @@ Renderer (`apps/desktop/src/renderer/`):
 | `components/lanes/LanesPage.tsx` | Page, selection, deep links, branch switch dialog. |
 | `components/lanes/useLanesPageMachines.ts`, `state/laneMachineRouting.ts`, `state/projectMachines.ts` | One lane list across machines; fail-closed routing (`resolveLaneTarget`). |
 | `state/crossMachineLanes.ts` | The cross-machine union: other machines' lanes, sessions and PRs; reachability, the "reconnecting" set. |
-| `state/crossMachineLaneMemory.ts` | Other machines' slices kept in memory per repository (a project switch back) and saved per account for the next launch; the "Reconnecting… · updated N min ago" line. |
+| `state/crossMachineLaneMemory.ts` | Other machines' slices kept in memory per repository (a project switch back) and saved per account for the next launch; the "Reconnecting... - updated N min ago" line. |
 | `state/crossMachineSessionFeeds.ts` | Other machines' session and chat events, the narrow session reads they trigger, and feed health. |
 | `state/persistedLaneCache.ts` | Each tab's lane list saved for the next launch; another machine's list carries its account. None on the web client. |
 | `components/lanes/lanePinKeyedState.ts`, `laneAgents.ts`, `overview/useLaneOverviewData.ts`, `laneGitListCache.ts` | Per-copy caches (by pin key) for PR chips, the agent roster, lane detail and the Git pane's lists, so a remount paints at once. |
@@ -93,7 +94,7 @@ recently deleted, `LaneDeeplinkHelpers` minting `daex://lane/<id>`).
 - **Worktree paths stay absolute.**
 - **Every lane action carries the lane's pin.** Unroutable lanes fail closed; lane ids can repeat across machines, so selection uses machine id plus lane id.
 - **Open in is one inventory** (`buildLaneMenuGroups`); do not add a second editor picker.
-- **The Lanes page stays mounted while its project is parked, and must be inert then.** No call, timer, poll, subscription, key handler or portal while another project is in front. A new read goes through `useGatedReadEffect`, a new key handler through `usePageKeydown`, and a new menu or dialog reads `useProjectPageShown()`. See [Architecture › Kept project pages](../../ARCHITECTURE.md#kept-project-pages).
+- **The Lanes page stays mounted while its project is parked, and must be inert then.** No call, timer, poll, subscription, key handler or portal while another project is in front. A new read goes through `useGatedReadEffect`, a new key handler through `usePageKeydown`, and a new menu or dialog reads `useProjectPageShown()`. See [Architecture > Kept project pages](../../ARCHITECTURE.md#kept-project-pages).
 - **A cache of another machine's data registers for account drops.** A new per-copy cache (keyed by pin key) calls `registerAccountOwnedCache` and keeps an answer only while `isReadStillOwned(copyKey, stamp)`; a mounted view clears with `useOnAccountOwnedDrop`. Otherwise one account's lanes show after a sign-in as another.
 
 ## Starting a lane
@@ -108,7 +109,7 @@ in one folder at a time.
 
 ### Branch names
 
-The pattern (Settings › Lanes › New lanes › Branch names) defaults to
+The pattern (Settings > Lanes > New lanes > Branch names) defaults to
 `daex/{slug}` (`DEFAULT_LANE_BRANCH_PATTERN`). Only the default changed at the
 rename: a project with a saved pattern keeps it (`ade/{slug}` stays a preset,
 `LEGACY_LANE_BRANCH_PATTERN`), and existing branches are never renamed. Code
@@ -177,7 +178,7 @@ brains, which rename by that exact name), then the AI rename gives
 `<prefix><title slug>` only while the branch is unpushed and has no PR. With
 custom variables the placeholder's prefix is the fixed folder in front of the
 first variable (`feature/<8 hex>`), else `daex/`.
-**Rename branch…** (`lane.renameBranch`) has the same limits.
+**Rename branch...** (`lane.renameBranch`) has the same limits.
 
 ### New-lane defaults
 
@@ -206,6 +207,22 @@ its upstream. **Catch up** (`LaneCatchUpMenu.tsx`, rules in
 A lane on another machine has no conflict scan, so both direct ways undo
 themselves on conflict. Every read and write goes to the lane's machine.
 
+### Merge to main and Undo
+
+DAEX hides the PRs tab for non-GitHub projects. In a child lane,
+**Merge to main** targets the project's default branch. The owner can
+review changes and choose **Commit and merge** for uncommitted work.
+`FinishLaneReview.tsx` calls `ade.lanes.finish` on the lane's machine.
+GitHub projects keep their pull request workflow.
+
+`laneFinishService.ts` computes the merge outside the primary worktree.
+Conflicts leave the main checkout alone and offer **Let the agent fix it**
+in the lane. With an origin, DAEX pushes without force and retries if the
+branch moves. Without one, it updates the local branch. A primary checkout
+that cannot safely advance is flagged for update. **Undo**
+(`ade.lanes.undoFinish`) creates a new commit reversing the recorded merge
+and preserves subsequent history. Neither operation creates a PR.
+
 ## Where this runs
 
 Lane lifecycle runs in the project's brain. `window.ade.lanes.*` goes through
@@ -224,7 +241,7 @@ processes live on the remote host.
 - **A project switch keeps the page.** The Lanes page of a parked project stays mounted (see [Kept project pages](../../ARCHITECTURE.md#kept-project-pages)): same rows, scroll and selection on return. A return within 5 s (`PARKED_FRESH_MS`) reads nothing; a later return reads again behind the rows on screen.
 - **Lane detail paints from per-copy caches.** PR chips, the agent roster, the lane overview and the Git pane's lists keep the last value per pin key, so a remount shows them at once and the next read replaces them. A value of one copy is never shown for another.
 - **Other machines' and DAEX Cloud lanes survive a switch and a launch.** The union keeps each repository's slices in memory, and saves the lane lists (not PRs or sessions) per account for the next launch. A slice filled from a kept copy starts offline and is "not confirmed" until its machine's lanes are read again.
-- **Reconnecting is not offline.** A machine whose live link dropped and is being redialled (phase `held` or `redialing` in `shared/remoteConnectionPhase.ts`) keeps its rows for the 3-minute fast redial window. After 40 s the rows dim, and the first row says "Reconnecting… · updated N min ago"; actions on them wait until the machine is back. Offline means anything else: a first connect that never went live, a deliberate Disconnect, a machine past the window or waiting for the person. Offline own computers stay hidden, as above.
+- **Reconnecting is not offline.** A machine whose live link dropped and is being redialled (phase `held` or `redialing` in `shared/remoteConnectionPhase.ts`) keeps its rows for the 3-minute fast redial window. After 40 s the rows dim, and the first row says "Reconnecting... - updated N min ago"; actions on them wait until the machine is back. Offline means anything else: a first connect that never went live, a deliberate Disconnect, a machine past the window or waiting for the person. Offline own computers stay hidden, as above.
 - **Session changes on another machine arrive by event.** That machine's `terminal_session_changed` (created, deleted, meta-updated, which includes every session end) triggers a narrow read of the named sessions (`crossMachineSessionFeeds.ts`). A narrow read never adds a chat: `session.get` also answers for the chats `session.list` hides (a scout's own chat, side chats), so a chat the slice does not list yet is left to that machine's list, and once that list leaves one out, its later events read only that chat, and the list again only when its settled state moves. While the feed is healthy, the 10 s tick reads only the running rows and the full session list once a minute; a reconnect or a missed event makes the feed unhealthy and the full list is read at once.
 
 ### An asleep DAEX Cloud lane
@@ -286,7 +303,7 @@ A caller that must see a lane for a new path awaits
 `# branch.head` gives drift for free) and one `git log -1`; `git ls-files` runs
 only for a new tree hash. A full refresh can spawn ~130 git processes on 14
 lanes, bounded by the 12-process ceiling and repo cache
-([Architecture › Process budget](../../ARCHITECTURE.md#92-process-budget-concurrency-ceiling-and-the-repo-scoped-cache)).
+([Architecture > Process budget](../../ARCHITECTURE.md#92-process-budget-concurrency-ceiling-and-the-repo-scoped-cache)).
 The renderer re-reads status older than 30 s.
 
 `LaneSummary` adds `branchDrift`, `tags`, `color`, `icon` (the emoji),
@@ -300,7 +317,7 @@ The renderer re-reads status older than 30 s.
 3. **Archive and free up space** (`archiveAndReclaim`): removes only the managed worktree and pack data after verifying git's registry; refuses the main checkout, paths outside `.ade/worktrees`, symlinks, and dirty work without override. See [Storage and recovery](../storage-and-recovery/README.md).
 4. **Unarchive**: restores in place, or recreates the worktree from the kept branch.
 5. **Folder vanished on an active lane**: `recreateMissingWorktree` before the next chat turn, from the local branch only, with a path-scoped `git worktree remove --force`, never a repo-wide prune.
-6. **Delete** (`delete({ laneId, deleteBranch?, deleteRemoteBranch?, force? })`): steps `git_status` → `stop_ptys` → `stop_watchers` → `cleanup_env` → `git_worktree_remove` → `git_branch_delete` → `git_remote_branch_delete` → `pack_dir_remove` → `database_cleanup`, each emitted on `lanes.delete.event`. `database_cleanup` is one transaction that detaches PR rows (before session deletes, because it counts them) and removes lane-owned proof. `getDeleteRisk` is the preflight.
+6. **Delete** (`delete({ laneId, deleteBranch?, deleteRemoteBranch?, force? })`): steps `git_status` -> `stop_ptys` -> `stop_watchers` -> `cleanup_env` -> `git_worktree_remove` -> `git_branch_delete` -> `git_remote_branch_delete` -> `pack_dir_remove` -> `database_cleanup`, each emitted on `lanes.delete.event`. `database_cleanup` is one transaction that detaches PR rows (before session deletes, because it counts them) and removes lane-owned proof. `getDeleteRisk` is the preflight.
 
 ### Reserved ids, checkout progress, cancellation
 
@@ -311,7 +328,7 @@ abort `signal`. An abort mid-checkout removes the worktree and new branch.
 never returned.
 
 - A checkout silent for 2 minutes is stopped (`GIT_TREE_WRITE_IDLE_TIMEOUT_MS`), under a 15-minute bound.
-- `git worktree add` checks files out in parallel (`-c checkout.workers=0`, added by `runGit` unless the user set `checkout.workers` themselves; git 2.32+, older git ignores it): 5.85 s → 1.4-1.7 s on macOS and 5.6 s → 2.7 s on Windows for this repository.
+- `git worktree add` checks files out in parallel (`-c checkout.workers=0`, added by `runGit` unless the user set `checkout.workers` themselves; git 2.32+, older git ignores it): 5.85 s -> 1.4-1.7 s on macOS and 5.6 s -> 2.7 s on Windows for this repository.
 - The new lane's status is not read from disk: a fresh checkout is clean at its start commit, and its index is still "racily clean", so `git status` would re-read every file. Ahead/behind and the upstream are still read. A create that copies uncommitted changes reads the real status after the copy. `refreshNewWorktreeIndexSoon` refreshes the index once the checkout's second has passed (`update-index --really-refresh`); on Windows it also keeps an untracked-file cache in that worktree's index (not in any config; a user's `core.untrackedCache=false` wins), once `update-index --test-untracked-cache` passed for that worktrees folder. A post-checkout hook (husky, Git LFS) means the status is read for real.
 - The chat launch's fetch stage first asks the remote for the start branch's tip (`git ls-remote origin refs/heads/<b>`, 4 s, no repo lock; `chatLaunchStartFetch.ts`). The same sha as `origin/<b>`: no fetch runs. A different one: the launch waits the fetch's whole budget, never starting a lane from the old tip. No answer (offline, sign-in, no `origin`): the age rule decides, inside the same 4 s for a fresh base. It then fetches only the start branch (`git fetch --no-tags origin +refs/heads/<b>:refs/remotes/origin/<b>`), finds the main checkout from its row (not a lane list), and hands the commit it read from `refs/remotes/origin/<b>` to the create (`fetchedStart`). A branch gone from the remote falls back to the full `fetch --prune`. FETCH_HEAD's time counts toward a branch's freshness only when FETCH_HEAD lists that branch.
 - **Hot-spare pool and safe recycling:** When eligible (no submodules/gitlinks, `reftable`, `sha256`, split/sparse index, repo-local clean/smudge filters, active `.gitattributes` `filter=` rules, or executable `post-checkout` hook), the brain maintains up to 1 detached, locked spare worktree under `.ade/worktrees/.spare-pool/` (auto-evicted after 7 days idle or when free disk drops below 10 GB; disable with `DAEX_HOT_SPARES=0` or `laneHotSpares.enabled: false` in `.ade/local.yaml`). `createWorktreeLane` atomically claims a ready spare via an `O_CREAT|O_EXCL`/`CREATE_NEW` lock, renames and rewires `.git/worktrees/<id>` (using `r+` + `ftruncate` for Windows Hidden `.git` files and exponential-backoff `fs.renameSync` retries), advances to the start commit, and refreshes any racy index; any failure at any step rolls back cleanly and falls back to stock `git worktree add`. Claimed spares carrying lockfile-matching verified `node_modules` let `laneEnvironmentService` skip redundant `copy-paths` and pure lockfile installs. On delete, after rename-aside returns immediately, the background worker recycles the folder back into `.spare-pool/` only when a 100% recursive integrity manifest check passes (`size`, `mtimeNs`, `ctimeNs`, `mode`, `ino`, symlink targets) and `reset --hard` + `clean -ffdx` (excluding only manifest-verified dep roots) leaves a completely clean tree; otherwise it hands the folder to off-process deletion. Inspect with `daex lanes pool status --text` (`lane.getHotSparePoolStatus`).
@@ -341,7 +358,7 @@ text, paths or names. `tombstoneMode` is `deleted`, `absorbed` (dedupe) or
 
 `color` comes from `laneColorPalette.ts`; `updateAppearance` rejects a color
 another active lane uses. One emoji per lane in the `lanes.icon` column
-(validated as one grapheme); `daex lanes appearance <lane> --emoji 🐛`. Manual
+(validated as one grapheme); `daex lanes appearance <lane> --emoji <emoji>`. Manual
 creation may suggest one via Jev.
 
 ## Who made a lane
@@ -349,7 +366,7 @@ creation may suggest one via Jev.
 Each lane records who made it (`LaneSummary.createdBy`, a `LaneCreator` in the
 `lanes.created_by_json` column): `person`, `agent` (with its chat, provider and
 title), `automation` (with the rule's name) or `cli` (`daex` with no chat). The
-lane overview shows it after "created …" (`LaneCreatorMark` in
+lane overview shows it after "created ..." (`LaneCreatorMark` in
 `overview/LaneIdentity.tsx`), and `daex lanes show --text` prints it as "made by".
 
 - **The runtime decides, never the caller.** The RPC server replaces any
@@ -411,4 +428,4 @@ Every lane service reaches git through `apps/desktop/src/main/services/git/`:
 
 - `git.ts`: `runGit` adds `gitReadEnv.ts` overrides (so personal config cannot change what DAEX reads) and `GIT_TERMINAL_PROMPT=0`, uses `-z` paths and full refs, holds the 12-slot read semaphore, and invalidates the repo cache after ref-changing commands. Timeouts in `gitTimeouts.ts` (checkouts 15 min, lane fetches 5).
 - `gitRepoCache.ts`: keyed by common git dir; 1.5 s for ref SHAs, 5 minutes for config answers.
-- `gitTransportAuth.ts`: GitHub sign-in for push/fetch; see [PRs › GitHub connectivity model](../pull-requests/README.md#github-connectivity-model).
+- `gitTransportAuth.ts` routes push and fetch by [Git host](../../ARCHITECTURE.md#91-strategy). For GitHub credentials, see [PRs > GitHub connectivity model](../pull-requests/README.md#github-connectivity-model).

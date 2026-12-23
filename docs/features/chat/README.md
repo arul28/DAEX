@@ -1818,6 +1818,24 @@ The lane gets a deterministic name, then `generateAutoLaneIdentity` renames it.
 - Records persist under `.ade/cache/chat-launches/`; a brain restart turns a
   running launch into `failed` with Retry.
 
+#### A computer without the project
+
+A pick in **Run on** only selects the computer: nothing opens and nothing is
+copied. Send opens `CopyDestinationDialog`, which shows the folder
+(`useDraftMachineSetup`, `projects.planCopy`): "Copies to <path>" or "Uses
+<path>", and **Change**. When that computer has several folders of the project,
+the person picks one there. **Cancel** keeps the draft.
+
+- **Copy and send** (or **Use folder and send**) opens the chat at once. The
+  window runs the copy as the first step of
+  `LaneSetupCard` (`ChatLaunchLocalRecord.copyFirst`, stage `clone`). Then it
+  sends `chatLaunch.start` to that computer with the finished step in
+  `priorStages`.
+- The launch stays listed in the tab it started in. `chatLaunchHostKey` names
+  the computer that hosts it.
+- **Cancel** stops the copy. **Retry** asks for a new plan and copies again.
+- The copy needs this window: if it closes before the hand-off, the launch ends.
+
 ### DAEX Cloud lanes
 
 <a id="ade-cloud-lanes"></a>

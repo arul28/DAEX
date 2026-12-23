@@ -392,6 +392,9 @@ const noGithubDay1: LifecycleCampaign = {
   candidates: (db, now, limit) =>
     day1Candidates(db, "no_github_day1", `${missingGithubSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName, githubLinked }) {
+    if (await db.prepare("select 1 from cloud_settings where key = 'free_github_gate' and value = 'open'").first()) {
+      return { kind: "skip", reason: "github_settled" };
+    }
     const state = await day1State(db, "no_github_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };

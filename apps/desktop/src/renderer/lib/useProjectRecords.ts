@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useAccountProjectList } from "../state/accountProjectListStore";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { logRendererDebugEvent } from "./debugLog";
 import { isAdeAvailable } from "./adeAvailability";
 
@@ -74,7 +75,15 @@ export function useProjectRecords(
   onIconChanged: ((scope: string) => void) | null,
   roots: readonly string[] = [],
 ): ProjectRecordNames {
-  const scopesKey = [...new Set(scopes)].sort().join("\n");
+  const { projects } = useAccountProjectList();
+  const linked = useMemo(() => {
+    const result = new Map<string, typeof projects[number]>();
+    for (const project of projects) {
+      for (const key of [project.id, project.repoKey, ...project.aliases]) result.set(key, project);
+    }
+    return result;
+  }, [projects]);
+  const scopesKey = [...new Set(scopes)].filter((scope) => !linked.has(scope)).sort().join("\n");
   const rootsKey = [...new Set(roots)].sort().join("\n");
   const [names, setNames] = useState<ProjectRecordNames>(EMPTY);
   const onIconChangedRef = useRef(onIconChanged);
@@ -171,5 +180,18 @@ export function useProjectRecords(
     };
   }, [scopesKey, rootsKey, watchIcons]);
 
-  return names;
+  return useMemo(() => {
+    if (!linked.size) return names;
+    const byScope = new Map(names.byScope);
+    const iconsByScope = new Map(names.iconsByScope);
+    const clearedIcons = new Set(names.clearedIcons);
+    for (const [scope, project] of linked) {
+      byScope.set(scope, project.displayName ?? project.name);
+      if (project.iconDataUrl) iconsByScope.set(scope, project.iconDataUrl);
+      else iconsByScope.delete(scope);
+      if (project.iconSource === "none") clearedIcons.add(scope);
+      else clearedIcons.delete(scope);
+    }
+    return { ...names, byScope, iconsByScope, clearedIcons };
+  }, [names, linked]);
 }

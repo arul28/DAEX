@@ -295,6 +295,8 @@ export function CloudSetupCardList({
   entries,
   onOpenChat,
   openingLaunchId = null,
+  followingLaunchId = null,
+  timedOutLaunchId = null,
   onHide,
   compact = false,
   chatStateOf,
@@ -306,6 +308,10 @@ export function CloudSetupCardList({
   compact?: boolean;
   onOpenChat?: (record: CloudLaunchRecord) => void;
   openingLaunchId?: string | null;
+  /** Launch currently auto-following into its chat (hides the manual Open chat button). */
+  followingLaunchId?: string | null;
+  /** Launch whose auto-follow timed out waiting for machine listing. */
+  timedOutLaunchId?: string | null;
   onHide?: (launchId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -326,6 +332,8 @@ export function CloudSetupCardList({
           entry={entry}
           onOpenChat={onOpenChat}
           openingChat={openingLaunchId === entry.launchId}
+          autoFollowing={followingLaunchId === entry.launchId}
+          followTimedOut={timedOutLaunchId === entry.launchId}
           onHide={onHide ? () => onHide(entry.launchId) : undefined}
           compact={compact}
           chatState={entry.record && chatStateOf ? chatStateOf(entry.record) : null}
@@ -485,6 +493,8 @@ export function CloudSetupCard({
   entry,
   onOpenChat,
   openingChat = false,
+  autoFollowing = false,
+  followTimedOut = false,
   onHide,
   compact = false,
   chatState = null,
@@ -498,6 +508,10 @@ export function CloudSetupCard({
   onOpenChat?: (record: CloudLaunchRecord) => void;
   /** "Open chat" waits for the computer's copy to be listed. */
   openingChat?: boolean;
+  /** Auto-following into the chat; hide the manual Open chat button while connecting. */
+  autoFollowing?: boolean;
+  /** Auto-follow timed out waiting for the machine to list; show recovery CTA. */
+  followTimedOut?: boolean;
   /** Takes a card whose chat started off the screen ("Hide"). */
   onHide?: () => void;
 }) {
@@ -669,11 +683,15 @@ export function CloudSetupCard({
         {ready && record ? (
           <div className="flex items-center gap-2">
             <span className="min-w-0 flex-1 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-              {readyLine(record.laneName, chatState)}
+              {autoFollowing
+                ? "Opening chat..."
+                : followTimedOut
+                  ? "Chat is still connecting."
+                  : readyLine(record.laneName, chatState)}
             </span>
-            {onOpenChat ? (
+            {onOpenChat && !autoFollowing ? (
               <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={openingChat} onClick={() => onOpenChat(record)}>
-                {openingChat ? "Opening…" : "Open chat"}
+                {openingChat ? "Opening..." : followTimedOut ? "Retry open" : "Open chat"}
               </button>
             ) : null}
           </div>

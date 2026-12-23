@@ -1075,15 +1075,16 @@ final class DeepLinkRouter {
   /// the chat's account project, as Activity's kept-lane open does.
   /// Minimal read-only project summary for opening a resting cloud scope when
   /// the account project list hasn't mapped this repository yet.
+  /// Only a GitHub address names the project: the address of a project DAEX
+  /// hosts is a private code, not a name and not a repository on GitHub.
   private static func restingCloudProjectSummary(id: String, origin: String?, fallbackName: String) -> MobileProjectSummary {
-    let parts = origin?.split(separator: "/").map(String.init) ?? []
-    let name = parts.last ?? fallbackName
+    let repo = gitHubRepo(fromOrigin: origin)
     return MobileProjectSummary(
       id: id,
-      displayName: name,
+      displayName: repo?.name ?? fallbackName,
       rootPath: nil,
-      repoOwner: parts.count >= 3 ? parts[parts.count - 2] : nil,
-      repoName: parts.count >= 3 ? parts[parts.count - 1] : nil,
+      repoOwner: repo?.owner,
+      repoName: repo?.name,
       defaultBaseRef: nil,
       laneCount: 0,
       isAvailable: true,

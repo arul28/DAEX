@@ -32,7 +32,7 @@ import { machineCopiesGoneStatements } from "../accountProjects/store";
  * tick writes only when something changed.
  */
 
-export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
+export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerTokenEnv & CloudEmailEnv & {
   DB: D1Database;
   AGENT37_API_KEY?: string;
   /**
@@ -379,6 +379,7 @@ export type AccountRow = {
   free_github_hold: string | null;
   /** 1: used ADE Cloud before the GitHub rules shipped, so they don't apply. */
   free_github_exempt: number;
+  unverified_admitted_at?: number | null;
   /** When a card saved with no charge unlocked the free hours for a GitHub account younger than 30 days. */
   free_card_unlocked_at: number | null;
   /** Unused since migration 0032 (the grace design's due time and warned list); always null. */
@@ -720,7 +721,7 @@ export async function readForTick<T>(env: CloudDb, event: string, now: number, r
 const FAILURE_CODE_TAGS: ReadonlyArray<readonly [string, string]> = [
   ["code", "failure_code"], ["kind", "failure_kind"], ["step", "failure_step"], ["reason", "failure_reason"],
   ["look", "failure_kind"], ["job", "failure_kind"], ["alert", "failure_kind"], ["signal", "failure_kind"], ["abuse", "failure_kind"], ["emailKind", "failure_kind"],
-  ["provider", "provider"],
+  ["provider", "provider"], ["component", "component"], ["surface", "surface"],
 ];
 const FAILURE_CODE_VALUE = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
 
@@ -739,10 +740,21 @@ function failureCodeTags(meta: Record<string, unknown>): Record<string, string> 
  * `cloud_abuse_events` row for the account. `detail` holds counts and closed
  * codes, never a secret. Never throws: a failed write is reported and the caller goes on.
  */
-export async function reportCloudAbuse(env: CloudDb, kind: string, userId: string | null, detail: Record<string, unknown> = {}, now = Date.now()): Promise<void> {
+export async function reportCloudAbuse(
+  env: CloudDb,
+  kind: string,
+  userId: string | null,
+  detail: Record<string, unknown> = {},
+  now = Date.now(),
+  extraTags?: Record<string, string>,
+): Promise<void> {
   logCloud(`cloud.abuse.${kind}`, { userId, ...detail });
   // Only the kind: the account id stays in the log line and the row.
-  Sentry.captureMessage(`cloud.abuse.${kind}`, { level: "error", fingerprint: ["cloud.abuse", kind], tags: { area: "cloud-abuse" } });
+  Sentry.captureMessage(`cloud.abuse.${kind}`, {
+    level: "error",
+    fingerprint: ["cloud.abuse", kind],
+    tags: { area: "cloud-abuse", ...extraTags },
+  });
   try {
     await env.DB.prepare("insert into cloud_abuse_events (user_id, kind, detail_json, created_at) values (?, ?, ?, ?)")
       .bind(userId, kind, JSON.stringify(detail), now).run();
@@ -1018,6 +1030,8 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
         free_cost_micros = free_cost_micros + excluded.free_cost_micros
     `).bind(computer.instance_id, day, computer.user_id, ms, milli, computer.multiplier_milli, costMicros, adMs, adDiscount, computer.user_id, costMicros, ...(guard?.binds ?? [])));
   }
+  statements.push(...spendStatements(env, computer.user_id, "compute", computeCostMicrosFor(upTo - start, shape),
+    upTo, computer.instance_id + ":" + start, guard));
   if (chargedMilli > 0) {
     statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
       .bind(chargedMilli, upTo, computer.user_id, ...(guard?.binds ?? [])));
@@ -2679,5 +2693,36 @@ export async function applyCloudCompChange(
   }
   const latest = await loadAccount(env, userId, now);
   return { before: latest, after: latest, applied: false, retryExhausted: true };
+}
+
+
+export function unverifiedSql() {
+  return `deleted_at is null and not ${PAID_RULES_SQL} and free_card_unlocked_at is null
+    and stripe_subscription_id is null and free_github_exempt = 0
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = cloud_accounts.user_id)`;
+}
+
+// Keep the rollups and the high-water mark in the same batch as the provider charge.
+// A stale tick, duplicate stop or already-settled hold contributes zero.
+export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" | "compute" | "free_models" | "revyl" | "nomac", micros: number, now: number,
+  source?: string, guard?: { sql: string; binds: unknown[] }): D1PreparedStatement[] {
+  if (!Number.isSafeInteger(micros) || micros <= 0) return [];
+  const hour = Math.floor(now / 3_600_000);
+  const delta = source ? "(? - coalesce((select micros from cloud_unverified_meters where user_id = ? and kind = ? and source = ?), 0))" : "?";
+  const values = source ? [micros, userId, kind, source] : [micros];
+  const only = `exists (select 1 from cloud_accounts where user_id = ? and ${unverifiedSql()}
+    and not exists (select 1 from account_erasures e where e.user_id = cloud_accounts.user_id)) and (${guard?.sql ?? "1"})`;
+  const binds = [userId, ...(guard?.binds ?? [])];
+  const update = "on conflict do update set micros = micros + excluded.micros";
+  const statements = [
+    env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,max(0,${delta}),? where ${only} ${update}, updated_at = excluded.updated_at`)
+      .bind(hour, kind, ...values, now, ...binds),
+    env.DB.prepare(`insert into cloud_unverified_account_spend select ?,?,max(0,${delta}) where ${only} ${update}`)
+      .bind(hour, userId, ...values, ...binds),
+  ];
+  if (source) statements.push(env.DB.prepare(`insert into cloud_unverified_meters select ?,?,?,?,? where ${only}
+    on conflict do update set micros = max(micros,excluded.micros), updated_at = excluded.updated_at`)
+    .bind(userId, kind, source, micros, now, ...binds));
+  return statements;
 }
 

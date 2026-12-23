@@ -109,6 +109,8 @@ function githubBranchUrl(remoteUrl: string | null, branch: string | null): strin
 export function buildHistoryLaneActions(args: {
   hasLane: boolean;
   conflictState?: GitConflictState | null;
+  /** False when the project has no GitHub remote (hides dead-end GitHub links). */
+  hasGithubOrigin?: boolean;
 }): HistoryLaneAction[] {
   const disabled = !args.hasLane;
   const disabledReason = disabled ? "Select a lane first" : undefined;
@@ -216,30 +218,34 @@ export function buildHistoryLaneActions(args: {
       label: "Copy branch name",
       description: "Copy the current lane branch ref",
     }),
-    laneAction({
-      id: "open_branch",
-      label: "Open branch on GitHub",
-      description: "Open the current lane branch in the remote repo",
-      external: true,
-    }),
-    laneAction({
-      id: "copy_branch_link",
-      label: "Copy branch link",
-      description: "Copy a GitHub link for this lane branch",
-      external: true,
-    }),
-    laneAction({
-      id: "open_pr",
-      label: "Open branch PR",
-      description: "Open the pull request for this lane",
-      external: true,
-    }),
-    laneAction({
-      id: "copy_pr_link",
-      label: "Copy PR link",
-      description: "Copy the lane pull request URL",
-      external: true,
-    }),
+    ...(args.hasGithubOrigin === false
+      ? []
+      : [
+          laneAction({
+            id: "open_branch",
+            label: "Open branch on GitHub",
+            description: "Open the current lane branch in the remote repo",
+            external: true,
+          }),
+          laneAction({
+            id: "copy_branch_link",
+            label: "Copy branch link",
+            description: "Copy a GitHub link for this lane branch",
+            external: true,
+          }),
+          laneAction({
+            id: "open_pr",
+            label: "Open branch PR",
+            description: "Open the pull request for this lane",
+            external: true,
+          }),
+          laneAction({
+            id: "copy_pr_link",
+            label: "Copy PR link",
+            description: "Copy the lane pull request URL",
+            external: true,
+          }),
+        ]),
     laneAction({
       id: "rename_lane",
       label: "Rename lane",

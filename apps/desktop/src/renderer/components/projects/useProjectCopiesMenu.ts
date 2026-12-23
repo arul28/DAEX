@@ -10,6 +10,7 @@ import type { CopiesMenuRow } from "./ProjectCopiesMenu";
 import type { RemovalCopy, RemoveProjectTarget } from "./RemoveProjectDialog";
 import { copyMachines, existingCopiesForRepo, repoKeyForOriginIdentity, repoKeyForUrl, type CopyMachine } from "./projectCopies";
 import { startCopyJob } from "./projectCopyJobs";
+import { hostedPublishTargetFor } from "./hostedPublishTarget";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { buildRepositoryCopies, copyComputers, repositoryTabFromAccountProject, type RepositoryCopy } from "../../../shared/repositoryTab";
 import { useAccountProjectList, useRepositoryCopySources, useThisMachineKey } from "../../state/useRepositoryCopies";
@@ -150,6 +151,13 @@ export function useProjectCopiesMenu(args: {
     [handleClonedLocally, startCopyForRepo],
   );
 
+  const accountProjectList = useAccountProjectList();
+  /** On the web the account publishes a DAEX-hosted project itself, with every computer off. */
+  const accountCanPublish = useCallback(
+    (projectId: string) => webMode && hostedPublishTargetFor(projectId, accountProjectList.projects) != null,
+    [accountProjectList, webMode],
+  );
+
   /** The copies of one tab's repository, one row per machine: what the copies menu and the remove dialog show. */
   const copiesModelFor = useCallback((groupId: string) => {
     const group = tabGroups.find((entry) => entry.id === groupId);
@@ -167,11 +175,12 @@ export function useProjectCopiesMenu(args: {
       const machine = active.isLocal
         ? (machines.find((entry) => entry.isLocal) ?? machineFor(active.machineId, active.machineName))
         : machineFor(active.machineId, active.machineName);
-      const canPublish =
+      const canPublish = accountCanPublish(group.id) || (
         active.isLocal
         && workspaceProjectOpen
         && projectRootPath === active.rootPath
-        && hasOrigin === false;
+        && hasOrigin === false
+      );
       return {
         group,
         projectName,
@@ -207,8 +216,9 @@ export function useProjectCopiesMenu(args: {
         inUse: true,
       });
     }
-    return { group, projectName, repoKey, rows, onlyOneMachine: null, canPublish: false };
+    return { group, projectName, repoKey, rows, onlyOneMachine: null, canPublish: accountCanPublish(group.id) };
   }, [
+    accountCanPublish,
     hasOrigin,
     projectRootPath,
     recentProjects,
@@ -289,7 +299,6 @@ export function useProjectCopiesMenu(args: {
   // (`copyComputers`), and lists the same ones. The
   // sources are the snapshot and recents the top bar already holds (the
   // sources add this computer's catalog): no new read.
-  const accountProjectList = useAccountProjectList();
   const thisMachineKey = useThisMachineKey(!webMode && accountProjectList.state === "ready");
   const copySources = useRepositoryCopySources(true, {
     snapshot: remoteSnapshot,
@@ -328,9 +337,9 @@ export function useProjectCopiesMenu(args: {
       repoKey: accountProject.repoKey.startsWith("repo:") ? accountProject.repoKey.slice("repo:".length) : accountProject.repoKey,
       rows: machines.map((machine): CopiesMenuRow => ({ machine, copy: null, inUse: false })),
       onlyOneMachine: null,
-      canPublish: false,
+      canPublish: accountCanPublish(accountProject.id),
     };
-  }, [accountProjectList, copiesMenu, copiesMenuModel, remoteSnapshot, webMode]);
+  }, [accountCanPublish, accountProjectList, copiesMenu, copiesMenuModel, remoteSnapshot, webMode]);
   const copiesMenuCopies = useMemo(
     () => (copiesMenu ? sharedCopiesFor(copiesMenu.groupId) : null),
     [copiesMenu, sharedCopiesFor],

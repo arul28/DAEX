@@ -3,16 +3,79 @@ import { useNavigate } from "react-router-dom";
 import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { peekHomePromptHandoff, queueHomePromptHandoff, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
+import { notePendingHomeOperation, peekHomePromptHandoff, queueHomePromptHandoff, readPendingHomeOperation, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
 import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
-import type { HomePickerSelection } from "../home/homeProjectPickerModel";
+import type { HomePickerNewItem, HomePickerSelection } from "../home/homeProjectPickerModel";
+import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
+import { fetchAccountStatus } from "../../lib/account";
+import { extractCodeFromMessage } from "../../lib/codedError";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
+import {
+  getDefaultProjectsFolder,
+  resolveHomeProjectName,
+} from "../../lib/projectActions";
+import { accountProjectListUserId } from "../../state/accountProjectListClient";
+import { readAccountProjectList } from "../../state/accountProjectListStore";
 import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import type { NoticeAction } from "../ui/notice";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
+import { createHostedProjectTracked } from "./hostedProjectCreate";
+
+/** How many numbered folders a name DAEX chose tries before it gives up. */
+const FOLDER_NAME_TRIES = 20;
+
+/**
+ * Creates the project's folder, or with `validateOnly` finds the name it can
+ * have. A name DAEX chose from the prompt can meet a folder of an earlier
+ * project: it takes the next free number ("notes-2"). A name the person typed
+ * is theirs, so a taken one is an error to read.
+ */
+async function createLocalProject(input: CreateProjectInput, autoNamed: boolean): Promise<CreateProjectResult & { name: string }> {
+  for (let attempt = 1; ; attempt += 1) {
+    const name = attempt === 1 ? input.name : `${input.name}-${attempt}`;
+    try {
+      return { ...(await window.ade.project.createLocal({ ...input, name })), name };
+    } catch (error) {
+      if (!autoNamed || attempt >= FOLDER_NAME_TRIES || extractCodeFromMessage(error) !== "target_exists") throw error;
+    }
+  }
+}
+
+/**
+ * The synced project a send needs, made once: a retry of the same send takes
+ * the one an earlier try made.
+ */
+async function hostedProjectForSend(args: {
+  operationId: string | undefined;
+  name: string;
+  initialSeed: boolean;
+}): Promise<{ id: string; name: string; remoteUrl: string }> {
+  const userId = accountProjectListUserId();
+  const open = readPendingHomeOperation(userId);
+  const operation = args.operationId && open?.requestId === args.operationId ? open : null;
+  if (operation?.createdProject) {
+    const { createdProject } = operation;
+    const list = readAccountProjectList();
+    // Deleted since: make a new one, under a new id.
+    if (list.state !== "ready" || list.projects.some((project) => project.id === createdProject.id)) return createdProject;
+    notePendingHomeOperation(userId, args.operationId, { createdProject: undefined, rootPath: undefined, createRequestId: crypto.randomUUID() });
+  }
+  notePendingHomeOperation(userId, args.operationId, { phase: "creating", projectName: args.name });
+  const current = readPendingHomeOperation(userId);
+  const requestId = args.operationId && current?.requestId === args.operationId ? current.createRequestId : args.operationId;
+  const created = await createHostedProjectTracked({
+    name: args.name,
+    initialSeed: args.initialSeed,
+    ...(requestId ? { requestId } : {}),
+  });
+  const project = { id: created.project.id, name: created.project.name || args.name, remoteUrl: created.remoteUrl };
+  notePendingHomeOperation(userId, args.operationId, { phase: "created", createdProject: project });
+  return project;
+}
 
 type WebMachine = ReturnType<typeof useWebMachines>[number];
 
@@ -37,7 +100,9 @@ export function useHomeComposerSend(args: {
   webMachineByKey: ReadonlyMap<string, WebMachine>;
   webMachineByAccountKey: ReadonlyMap<string, WebMachine>;
   projectRootPath: string | null;
-  setRowError: (message: string | null) => void;
+  setRowError: (message: string | null, action?: NoticeAction) => void;
+  /** The synced project couldn't be made: keep the prompt and work on this computer alone. */
+  onContinueLocally: (target: HomePickerNewItem) => void;
   /** A send held for a worktree prompt went out: clear Home's box. */
   onWorktreeSendConsumed: () => void;
 }): {
@@ -53,6 +118,7 @@ export function useHomeComposerSend(args: {
     webMachineByAccountKey,
     projectRootPath,
     setRowError,
+    onContinueLocally,
     onWorktreeSendConsumed,
   } = args;
   const navigate = useNavigate();
@@ -74,11 +140,20 @@ export function useHomeComposerSend(args: {
     setRowError(null);
     setSubmitting(true);
     const store = useAppStore.getState();
-    const { target, text, modelId, attachments, launch, laneId } = payload;
+    const { target, text, modelId, attachments, launch, laneId, onLaunchAccepted, onLaunchRejected } = payload;
     const { pick } = launch;
     // Seed Work with the exact machine too. A null machine would first mount
     // the user's saved "Start on" copy and hydrate its draft and lane list.
-    const prompt = { text, modelId, attachments, launch, laneId, ...(payload.action ? { action: payload.action } : {}) };
+    const prompt = {
+      text,
+      modelId,
+      attachments,
+      launch,
+      laneId,
+      ...(payload.action ? { action: payload.action } : {}),
+      ...(onLaunchAccepted ? { onLaunchAccepted } : {}),
+      ...(onLaunchRejected ? { onLaunchRejected } : {}),
+    };
 
     try {
       if (target.kind === "personal") {
@@ -119,6 +194,92 @@ export function useHomeComposerSend(args: {
         navigate("/work");
         return true;
       };
+
+      if (target.kind === "new") {
+        try {
+          const operationId = launch.operationId?.trim() || undefined;
+          const userId = accountProjectListUserId();
+          const open = readPendingHomeOperation(userId);
+          const earlier = operationId && open?.requestId === operationId ? open : null;
+          const resolvedName = target.name.trim()
+            || earlier?.projectName
+            || await resolveHomeProjectName({ prompt: text, modelId });
+          if (!webMode && (target.keepLocalOnly || launch.executionDestination !== "cloud")) {
+            if (earlier?.rootPath) {
+              // An earlier try made the folder and stopped later: open that one.
+              try {
+                await switchProjectToPath(earlier.rootPath);
+                return finishLocalOpen(earlier.rootPath);
+              } catch (error) {
+                notePendingHomeOperation(userId, operationId, { rootPath: undefined });
+                throw error;
+              }
+            }
+            const parentDir = (await getDefaultProjectsFolder())
+              ?? (await window.ade.project.getDefaultParentDir().catch(() => ""));
+            if (!parentDir) {
+              setRowError("Choose a folder for this new project first.");
+              return false;
+            }
+            const autoNamed = !target.name.trim();
+            // The folder first: a name or a place that can't work must not leave a synced project behind.
+            const { name } = await createLocalProject({ name: resolvedName, parentDir, validateOnly: true }, autoNamed);
+            let daexRemoteUrl: string | undefined;
+            // Signed out, the project has no account to sync with: it stays on this computer.
+            const { signedIn } = await fetchAccountStatus();
+            if (signedIn && !target.keepLocalOnly) {
+              try {
+                daexRemoteUrl = (await hostedProjectForSend({ operationId, name, initialSeed: false })).remoteUrl;
+              } catch (hostedError) {
+                setRowError(
+                  `${plainErrorText(hostedError, `${BRAND.NAME} couldn't sync the new project.`)} You can still work on this computer and sync it later.`,
+                  { label: "Continue locally", onClick: () => onContinueLocally(target) },
+                );
+                return false;
+              }
+            }
+            const createdLocal = await createLocalProject({
+              name,
+              parentDir,
+              initialCommit: true,
+              ...(daexRemoteUrl ? { daexRemoteUrl } : {}),
+            }, autoNamed);
+            notePendingHomeOperation(userId, operationId, { phase: "opened", projectName: createdLocal.name, rootPath: createdLocal.rootPath });
+            await switchProjectToPath(createdLocal.rootPath);
+            return finishLocalOpen(createdLocal.rootPath);
+          }
+          const created = await hostedProjectForSend({ operationId, name: resolvedName, initialSeed: true });
+          const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
+            accountProjectId: created.id,
+            displayName: created.name,
+            gitOriginUrl: created.remoteUrl,
+            iconDataUrl: null,
+          });
+          const { key } = adeCloudBinding(requested);
+          await store.openAdeCloudProject(requested);
+          notePendingHomeOperation(userId, operationId, { phase: "opened" });
+          const latest = useAppStore.getState();
+          const activeBinding = latest.projectBinding;
+          if (!isAdeCloudBinding(activeBinding) || activeBinding.key !== key) return false;
+          if (!openHomeWorkDraft("", activeBinding.targetId, key)) return false;
+          queueHomePromptHandoff({
+            ...prompt,
+            launch: {
+              ...prompt.launch,
+              pick: { kind: "cloud", binding: activeBinding },
+              laneMode: prompt.launch.laneMode ?? "primary",
+              cloudSizeId: prompt.launch.cloudSizeId ?? "small",
+              cloudOs: prompt.launch.cloudOs ?? "linux",
+            },
+            target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
+          });
+          navigate("/work");
+          return true;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`));
+          return false;
+        }
+      }
 
       if (!pick) return false;
       if (pick.kind === "cloud") {
@@ -250,6 +411,7 @@ export function useHomeComposerSend(args: {
     activeWebMachine,
     cancelNewTab,
     navigate,
+    onContinueLocally,
     onWorktreeSendConsumed,
     projectRootPath,
     setRowError,

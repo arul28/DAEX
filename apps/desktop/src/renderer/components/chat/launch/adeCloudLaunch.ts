@@ -146,6 +146,8 @@ export function startAdeCloudLaunch(input: {
   sizeChoice?: "default" | "picked";
   /** `mac` only when the person picked a Mac for this start (`cloudLaunchOs`). */
   os?: "linux" | "mac";
+  /** Checkout mode ("primary" for Main checkout or "new-lane"). */
+  checkoutMode?: "primary" | "new-lane";
   originUrl: string | null;
   binding: OpenProjectBinding;
   /** Machine that owns any attachments staged before DAEX Cloud was picked. */
@@ -155,8 +157,9 @@ export function startAdeCloudLaunch(input: {
   newDraftMarkAtSend?: ChatLaunchLocalRecord["newDraftMarkAtSend"];
   onUnsupported?: (() => void) | null;
 }): Promise<StartChatLaunchOutcome> {
-  const args: ChatLaunchArgs & { laneId: string; laneName: string } = {
+  const args: ChatLaunchArgs & { laneId: string; laneName: string; checkoutMode?: "primary" | "new-lane" } = {
     ...input.args,
+    ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
     originClientId: getChatLaunchOriginClientId(),
     // The origin the caller checked before Send goes with the launch: main
     // clones that repository, so the two never disagree about it.

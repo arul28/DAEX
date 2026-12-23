@@ -1,3 +1,4 @@
+import { CopyDestinationChangedError } from "./copyDestination";
 import { pickLiveCheckout } from "../../../shared/crossMachineHandoff";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
@@ -362,6 +363,8 @@ export type CopyFailureKind =
   | "unsupported"
   | "git_missing"
   | "web"
+  /** Another folder than the one the person agreed to. */
+  | "destination_changed"
   | "unknown";
 
 export type CopyFailure = {
@@ -384,6 +387,7 @@ function errorText(error: unknown): string {
  */
 export function describeCopyFailure(error: unknown, online: boolean): CopyFailure {
   const detail = errorText(error);
+  if (error instanceof CopyDestinationChangedError) return { kind: "destination_changed", reason: detail, detail };
   const text = detail.toLowerCase();
   const failure = (kind: CopyFailureKind, reason: string): CopyFailure => ({ kind, reason, detail });
   if (text.startsWith("copy_web_unsupported")) return failure("web", "Needs the desktop app");
@@ -447,9 +451,9 @@ export function isUserFixableCopyFailure(kind: CopyFailureKind): boolean {
  */
 export async function readMachineDefaultParentDir(targetId: string | null): Promise<string | null> {
   try {
-    const value = targetId
-      ? await window.ade?.remoteRuntime?.getDefaultParentDir?.(targetId)
-      : await window.ade?.project?.getDefaultParentDir?.();
+    const getDefaultFolder = window.ade?.projects?.getDefaultFolder;
+    if (!getDefaultFolder) return null;
+    const value = await getDefaultFolder(targetId);
     return typeof value === "string" && value.trim() ? value.trim() : null;
   } catch (error) {
     forwardSignalToSentry("renderer.default_parent_dir_failed", { remote: targetId != null, message: error instanceof Error ? error.message : String(error) }, "default_parent_dir_failed", "info");

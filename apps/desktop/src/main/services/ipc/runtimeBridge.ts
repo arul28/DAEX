@@ -2114,8 +2114,11 @@ export function registerRuntimeBridge({
     async (
       _event,
       arg: { id: string; input?: CreateProjectInput },
-    ): Promise<RemoteRuntimeProjectRecord> => {
+    ): Promise<RemoteRuntimeProjectRecord | { rootPath: string }> => {
       const id = typeof arg?.id === "string" ? arg.id.trim() : "";
+      if (arg.input && "validateOnly" in arg.input && arg.input.validateOnly === true) {
+        return remoteConnectionService.validateProjectDestination(id, arg.input);
+      }
       return await remoteConnectionService.createProject(
         id,
         arg?.input ?? { name: "", parentDir: "" },

@@ -408,6 +408,8 @@ struct WorkComposerControlsRow: View {
   /// False when the access mode is not known yet (a chat on another machine
   /// before its summary arrives): no dot beats a wrong one.
   var showsAccessControl: Bool = true
+  /// A new chat's Chat / CLI / Shell / Import menu, after the model.
+  var startMode: WorkStartModeMenu? = nil
 
   /// The model pill's small marks (effort, Fast, the chevron) grow with its
   /// name, up to the composer's cap.
@@ -416,11 +418,26 @@ struct WorkComposerControlsRow: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
-    HStack(spacing: 8) {
+    if let startMode {
+      // Beside Send on a narrow phone the mode's word goes first, then the
+      // effort; the model's name is cut last.
+      ViewThatFits(in: .horizontal) {
+        controls(startMode: startMode)
+        controls(startMode: startMode.iconOnly)
+        controls(startMode: startMode.iconOnly, tight: true)
+      }
+    } else {
+      controls(startMode: nil)
+    }
+  }
+
+  private func controls(startMode: WorkStartModeMenu?, tight: Bool = false) -> some View {
+    HStack(spacing: tight ? 4 : 8) {
       if showsAccessControl {
         accessControl
       }
-      modelPill
+      modelPill(tight: tight)
+      startMode
     }
   }
 
@@ -492,9 +509,9 @@ struct WorkComposerControlsRow: View {
   }
 
   @ViewBuilder
-  private var modelPill: some View {
+  private func modelPill(tight: Bool) -> some View {
     let reasoning = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-    let reasoningLabel = workReasoningChipLabel(reasoning)
+    let reasoningLabel = tight ? nil : workReasoningChipLabel(reasoning)
     // The largest text sizes: the name wraps instead of being cut, and the
     // capsule becomes a rounded box around its lines.
     let large = dynamicTypeSize.isAccessibilitySize
@@ -517,6 +534,7 @@ struct WorkComposerControlsRow: View {
           .font(.caption.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(large ? 3 : 1)
+          .minimumScaleFactor(tight ? 0.85 : 1)
           .truncationMode(.tail)
           .fixedSize(horizontal: false, vertical: large)
         if let reasoningLabel {

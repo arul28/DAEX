@@ -202,8 +202,10 @@ export function buildCommitContextActions(args: {
    * copy-from-the-row actions stay enabled.
    */
   remoteMachineName?: string | null;
+  /** False when the project has no GitHub remote (hides dead-end GitHub links). */
+  hasGithubOrigin?: boolean;
 }): HistoryGitAction[] {
-  const { commit, isHead, hasWorktree, commitOnLaneHistory = true, remoteMachineName = null } = args;
+  const { commit, isHead, hasWorktree, commitOnLaneHistory = true, remoteMachineName = null, hasGithubOrigin = true } = args;
   if (remoteMachineName) {
     const reason = `This lane is on ${remoteMachineName}; open it in Lanes to act on it`;
     return buildCommitContextActions({ commit, isHead, hasWorktree: false }).map((action) =>
@@ -279,8 +281,12 @@ export function buildCommitContextActions(args: {
     { id: "compare_parent", label: "Compare with parent", disabled: commit.parents.length === 0 },
     { id: "view_files", label: "View changed files", disabled: baseDisabled, disabledReason: baseReason },
     { id: "open_lane_git", label: "Open in Lanes git pane" },
-    { id: "open_commit", label: "Open commit on GitHub" },
-    { id: "copy_commit_link", label: "Copy commit link" },
+    ...(hasGithubOrigin
+      ? [
+          { id: "open_commit" as const, label: "Open commit on GitHub" },
+          { id: "copy_commit_link" as const, label: "Copy commit link" },
+        ]
+      : []),
     { id: "copy_patch", label: "Copy patch", disabled: baseDisabled, disabledReason: baseReason },
     { id: "copy_sha", label: "Copy full SHA" },
     { id: "copy_subject", label: "Copy subject" },

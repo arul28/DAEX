@@ -26,19 +26,27 @@
 import { useEffect } from "react";
 import { coerceAccountProjectView, type AccountProjectView } from "../../shared/accountProject";
 import { captureError } from "../../shared/sentry/capture";
+import { readThisMachineKey } from "./accountProjectListStore";
+import { publishProjectIcon } from "../lib/projectIconCache";
 import { isWebClientMode } from "../lib/webClientMode";
 import { publishAccountProjectList, type AccountProjectListState } from "./useRepositoryCopies";
 
-export const ACCOUNT_PROJECT_LIST_CACHE_KEY = "ade.accountProjects.cache.v1";
+export const ACCOUNT_PROJECT_LIST_CACHE_KEY = "ade.accountProjects.cache.v2";
+/** Written by older builds and read by none now: deleted at start and with every clear. */
+const RETIRED_CACHE_KEYS = ["ade.accountProjects.cache.v1"];
 const FOCUS_READ_MIN_MS = 15_000;
 /** The web reads the account directory, a server call: at most once a minute on focus. */
 const WEB_FOCUS_READ_MIN_MS = 60_000;
 const MACHINE_NAMES_MIN_MS = 10 * 60_000;
+/** Tries after a first read that failed, then nothing until a focus or a Retry press asks. */
+const FIRST_READ_RETRY_MS = [1_500, 4_000, 10_000, 30_000];
+/** One failed read can be a blip: views hear about it from the second one. */
+const FIRST_READ_FAILURES_SHOWN = 2;
 /** One account heartbeat of a brain (60 s) and a margin: by then this computer's brain has read the change too. */
 const CHANGE_NOTICE_FOLLOW_UP_MS = 65_000;
 
 type CachedList = {
-  v: 1;
+  v: 2;
   userId: string | null;
   projects: AccountProjectView[];
   machineNames: Record<string, string>;
@@ -51,7 +59,7 @@ function readCache(): CachedList | null {
     const parsed: unknown = JSON.parse(window.localStorage.getItem(ACCOUNT_PROJECT_LIST_CACHE_KEY) ?? "null");
     if (!parsed || typeof parsed !== "object") return null;
     const row = parsed as Record<string, unknown>;
-    if (row.v !== 1 || !Array.isArray(row.projects)) return null;
+    if (row.v !== 2 || !Array.isArray(row.projects)) return null;
     const projects = row.projects.map(coerceAccountProjectView).filter((project): project is AccountProjectView => project !== null);
     const names: Record<string, string> = {};
     if (row.machineNames && typeof row.machineNames === "object") {
@@ -59,13 +67,22 @@ function readCache(): CachedList | null {
         if (typeof value === "string" && value.trim()) names[key] = value;
       }
     }
-    return { v: 1, userId: typeof row.userId === "string" ? row.userId : null, projects, machineNames: names };
+    return { v: 2, userId: typeof row.userId === "string" ? row.userId : null, projects, machineNames: names };
   } catch {
     return null;
   }
 }
 
+function dropRetiredCaches(): void {
+  try {
+    for (const key of RETIRED_CACHE_KEYS) window.localStorage.removeItem(key);
+  } catch {
+    // Storage unavailable: nothing is kept there.
+  }
+}
+
 function writeCache(next: CachedList | null): void {
+  if (!next) dropRetiredCaches();
   try {
     // ADE Web keeps no copy; it also drops one an older build left.
     if (next && !isWebClientMode()) window.localStorage.setItem(ACCOUNT_PROJECT_LIST_CACHE_KEY, JSON.stringify(next));
@@ -103,7 +120,26 @@ function withPendingChanges(projects: readonly AccountProjectView[]): AccountPro
   const now = Date.now();
   let next = [...projects];
   for (const [id, change] of pendingChanges) {
-    const listed = next.some((project) => project.id === id);
+    const old = next.find((project) => project.id === id);
+    const listed = Boolean(old);
+    if (old && change.project && now - change.at <= PENDING_CHANGE_MS) {
+      const saved = change.project;
+      const staleIcon = (saved.iconUpdatedAt ?? 0) > (old.iconUpdatedAt ?? 0);
+      const staleName = (saved.displayNameUpdatedAt ?? 0) > (old.displayNameUpdatedAt ?? 0);
+      if (staleIcon || staleName) {
+        next = next.map((row) => row.id !== id ? row : {
+          ...row,
+          ...(staleIcon ? { iconSource: saved.iconSource, iconUpdatedAt: saved.iconUpdatedAt, iconDataUrl: saved.iconDataUrl } : {}),
+          ...(staleName ? { displayName: saved.displayName, displayNameUpdatedAt: saved.displayNameUpdatedAt } : {}),
+        });
+        continue;
+      }
+    }
+    if (old && change.project && old.repoKey !== change.project.repoKey && !old.aliases.includes(change.project.repoKey)
+      && now - change.at <= PENDING_CHANGE_MS) {
+      next = next.map((project) => project.id === id ? change.project! : project);
+      continue;
+    }
     const agrees = change.project ? listed : !listed;
     if (agrees || now - change.at > PENDING_CHANGE_MS) {
       pendingChanges.delete(id);
@@ -126,19 +162,33 @@ export function noteAccountProjectChange(change: { added: AccountProjectView } |
   // Lay the change over the shown list directly. `withPendingChanges` would
   // read the edited list as the brain's agreement and drop the pending
   // change; only a fresh answer from the brain may clear it.
-  const others = current.projects.filter((project) => project.id !== id);
-  const projects = added ? [...others, added] : others;
+  const projects = added
+    ? current.projects.some((row) => row.id === id) ? current.projects.map((row) => row.id === id ? added : row) : [...current.projects, added]
+    : current.projects.filter((row) => row.id !== id);
   publish({ ...current, projects });
-  writeCache({ v: 1, userId: currentUserId, projects, machineNames: { ...(current.machineNames ?? {}) } });
+  writeCache({ v: 2, userId: currentUserId, projects, machineNames: { ...(current.machineNames ?? {}) } });
 }
 
 function publish(next: AccountProjectListState): void {
   const unchanged = next.state === current.state
+    && next.loadFailed === current.loadFailed
     && sameProjects(next.projects, current.projects)
     && sameNames(next.machineNames ?? {}, current.machineNames ?? {});
   if (unchanged) return;
   current = next;
   publishAccountProjectList(next);
+  if (next.state !== "ready" || isWebClientMode()) return;
+  void readThisMachineKey().then((key) => {
+    if (!key || current !== next) return;
+    for (const row of next.projects) {
+      if (!row.iconSource) continue;
+      for (const copy of row.copies) {
+        if (copy.machineKey === key) publishProjectIcon(copy.rootPath, {
+          dataUrl: row.iconDataUrl ?? null, sourcePath: null, mimeType: row.iconDataUrl ? "image/png" : null,
+        });
+      }
+    }
+  });
 }
 
 async function readMachineNames(projects: readonly AccountProjectView[], known: Readonly<Record<string, string>>): Promise<void> {
@@ -161,7 +211,7 @@ async function readMachineNames(projects: readonly AccountProjectView[], known: 
   if (sameNames(names, current.machineNames ?? {})) return;
   if (current.state !== "ready") return;
   publish({ ...current, machineNames: names });
-  writeCache({ v: 1, userId: currentUserId, projects: [...current.projects], machineNames: names });
+  writeCache({ v: 2, userId: currentUserId, projects: [...current.projects], machineNames: names });
 }
 
 const accountChangeListeners = new Set<() => void>();
@@ -203,9 +253,35 @@ function noteAccountChanged(): void {
 function forgetOtherAccount(userId: string | null): void {
   if (!userId || !currentUserId || currentUserId === userId) return;
   currentUserId = userId;
+  firstReadFailures = 0;
   pendingChanges.clear();
   writeCache(null);
   publish({ state: "unknown", projects: [] });
+}
+
+let firstReadFailures = 0;
+let firstReadRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Follows a read while no list was ever loaded. A failure is tried again a
+ * few times, and from the second one the state says so (`loadFailed`):
+ * "unknown" alone would hold Home's composer for good.
+ */
+function settleFirstRead(): void {
+  if (firstReadRetryTimer) clearTimeout(firstReadRetryTimer);
+  firstReadRetryTimer = null;
+  if (current.state !== "unknown") {
+    firstReadFailures = 0;
+    return;
+  }
+  firstReadFailures += 1;
+  if (firstReadFailures >= FIRST_READ_FAILURES_SHOWN) publish({ ...current, loadFailed: true });
+  const delay = FIRST_READ_RETRY_MS[firstReadFailures - 1];
+  if (delay == null || starts === 0) return;
+  firstReadRetryTimer = setTimeout(() => {
+    firstReadRetryTimer = null;
+    if (starts > 0 && current.state === "unknown") void refreshAccountProjectList({ force: true });
+  }, delay);
 }
 
 async function readList(): Promise<void> {
@@ -244,7 +320,7 @@ async function readList(): Promise<void> {
   const machineNames = current.machineNames ?? {};
   const projects = withPendingChanges(answer.projects);
   publish({ state: "ready", projects, machineNames });
-  writeCache({ v: 1, userId, projects, machineNames: { ...machineNames } });
+  writeCache({ v: 2, userId, projects, machineNames: { ...machineNames } });
   await readMachineNames(projects, machineNames);
 }
 
@@ -255,6 +331,7 @@ export function refreshAccountProjectList(options?: { force?: boolean }): Promis
   if (!options?.force && Date.now() - lastReadAt < minGap) return Promise.resolve();
   readInFlight = readList().finally(() => {
     readInFlight = null;
+    settleFirstRead();
   });
   return readInFlight;
 }
@@ -278,6 +355,7 @@ function onChangeNotice(): void {
 function start(): () => void {
   starts += 1;
   if (starts === 1) {
+    dropRetiredCaches();
     // ADE Web keeps no copy: drop one an older build left, before any read.
     if (isWebClientMode()) writeCache(null);
     const cached = readCache();
@@ -294,9 +372,11 @@ function start(): () => void {
     starts -= 1;
     window.removeEventListener("focus", onFocus);
     offChanged?.();
-    if (starts === 0 && followUpTimer) {
-      clearTimeout(followUpTimer);
+    if (starts === 0) {
+      if (followUpTimer) clearTimeout(followUpTimer);
+      if (firstReadRetryTimer) clearTimeout(firstReadRetryTimer);
       followUpTimer = null;
+      firstReadRetryTimer = null;
     }
   };
 }

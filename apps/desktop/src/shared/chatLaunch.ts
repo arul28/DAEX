@@ -285,6 +285,20 @@ export function chatLaunchStageLabel(
   }
 }
 
+/**
+ * The words of a project copy to one of the person's own computers ("Copying
+ * acme-web to Studio Mac..."), or null for any other stage. A DAEX Cloud
+ * launch's `clone` always follows its `computer` or `join` step and keeps the
+ * plain label.
+ */
+export function chatLaunchCopyText(
+  stage: Pick<ChatLaunchStage, "id" | "detail">,
+  stages: readonly Pick<ChatLaunchStage, "id">[],
+): string | null {
+  if (stage.id !== "clone" || stages.some((other) => other.id === "computer" || other.id === "join")) return null;
+  return stage.detail?.trim() || null;
+}
+
 /** Present-tense label for the stage currently running ("Checking out files"). */
 function chatLaunchStageActiveLabel(
   id: ChatLaunchStageId,
@@ -399,6 +413,8 @@ export function chatLaunchStatusLine(launch: ChatLaunchSnapshot): string {
   if (launch.cloud?.signIn) return "Waiting for sign-in";
   const active = chatLaunchActiveStage(launch);
   if (!active) return "Setting up lane";
+  const copyText = chatLaunchCopyText(active, launch.stages);
+  if (copyText) return copyText;
   const label = chatLaunchStageActiveLabel(active.id, context);
   // A stale base names what it is waiting on. The generic label does not.
   if (active.id === "fetch" && active.detail?.trim()) return active.detail.trim();
@@ -517,16 +533,17 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   const rows: AdeCardRow[] = snapshot.stages.map((stage) => {
     const duration = formatChatLaunchDuration(chatLaunchStageDurationMs(stage, nowMs));
     // A warning keeps its detail ("Fetch timed out; using …") and adds why it warns.
+    const copyText = chatLaunchCopyText(stage, snapshot.stages);
     const text = stage.status === "warning" && stage.error && stage.detail
       ? `${stage.detail} — ${stage.error}`
-      : stage.error ?? stage.detail;
+      : stage.error ?? (copyText ? null : stage.detail);
     const detail = [text, stage.status === "running" ? null : duration || null]
       .filter((part): part is string => Boolean(part))
       .join(" · ");
     return {
       key: stage.id,
       icon: laneSetupRowIcon(stage.status),
-      text: chatLaunchStageLabel(stage.id, context),
+      text: copyText ?? chatLaunchStageLabel(stage.id, context),
       detail: detail || null,
       ...(stage.status === "failed" || stage.status === "warning" ? { tone: "warning" as const } : {}),
     };

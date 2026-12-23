@@ -1,3 +1,5 @@
+import { createProjectCopyService } from "../projects/projectCopyService";
+import { COPY_ACTIONS, hostedCreateInput, projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
 import { checkPerson } from "../passwords/personCheck";
 import { showMacPasswordAutofillMenu } from "../passwords/macPasswordAutofill";
@@ -1091,6 +1093,8 @@ import {
   readBotRegistryChange,
 } from "../bots/botRegistryWrites";
 import { startBotEventStream, type BotEventStream } from "../bots/botEventStream";
+import { accountProjectStatePath, createAccountProjectMetadata } from "../projects/accountProjectMetadata";
+import { resolveMobileProjectIconDataUrl } from "../projects/projectIconThumbnail";
 import { createDesktopProjectRecords } from "../projects/desktopProjectRecords";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
 import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -1109,7 +1113,7 @@ import {
   FAST_MODE_SETTING_SCOPE,
 } from "../../../shared/fastModePolicy";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { coerceAccountProjectListResult, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
+import { coerceAccountProjectListResult, type AccountProjectMetadata, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import { PROVIDER_LOGINS_CLOUD_SETTING } from "../../../shared/providerLoginsCloudSetting";
 import type { createPrService } from "../prs/prService";
 import type { createPrPollingService } from "../prs/prPollingService";
@@ -1254,7 +1258,7 @@ import {
 } from "../lanes/laneListSnapshotService";
 import type { AdeProjectService } from "../projects/adeProjectService";
 import type { ConfigReloadService } from "../projects/configReloadService";
-import { projectCloneFailureKind, type createProjectScaffoldService, type ProjectCloneFailureKind } from "../projects/projectScaffoldService";
+import { validateProjectDestination, projectCloneFailureKind, type createProjectScaffoldService, type ProjectCloneFailureKind } from "../projects/projectScaffoldService";
 import type { createAdeCliService } from "../cli/adeCliService";
 import { getErrorMessage, isPathEscapeError, isRecord, nowIso, resolvePathWithinRoot } from "../shared/utils";
 import { withDeadline, withTimeout } from "../shared/withTimeout";
@@ -2026,6 +2030,7 @@ export function registerIpc({
   globalStatePath,
   releaseRepository = DEFAULT_RELEASE_REPOSITORY,
   builtInBrowserService,
+  surveyService,
   productAnalyticsService,
   autoDiagnosticsService,
   onDiagnosticsRemoteReadersReady,
@@ -2116,6 +2121,7 @@ export function registerIpc({
   globalStatePath: string;
   releaseRepository?: string;
   builtInBrowserService?: ReturnType<typeof createBuiltInBrowserService> | null;
+  surveyService?: import("../analytics/surveyService").SurveyService;
   productAnalyticsService?: ProductAnalyticsService;
   /**
    * Owns the auto-send setting, the budget and the send itself. Absent only in
@@ -4690,7 +4696,17 @@ export function registerIpc({
 
   // A repository's icon is shared by every machine of the account (the
   // project record); this machine's own files are the fallback.
+  const metadata = createAccountProjectMetadata({
+    adeDir: resolveMachineAdeLayout().adeDir,
+    userId: resolveCurrentAttentionAccountOwnerId,
+    token: () => accountBridge.getAccessToken(),
+    baseUrl: () => accountBridge.directoryBaseUrl(),
+    warn: (event) => getCtx().logger.warn(event),
+  });
+  const linked = (root: string) => metadata.linked(new ProjectRegistry().findAtRootPath(root));
   const desktopProjectRecords = createDesktopProjectRecords({
+    metadata, linked,
+    thumbnail: (root) => resolveMobileProjectIconDataUrl(root, { nativeImage }),
     accountSettings: {
       get: (scope, key) => accountSettingsSyncService.get(scope, key),
       set: (scope, key, value) => accountSettingsSyncService.set(scope, key, value),
@@ -4703,6 +4719,7 @@ export function registerIpc({
   // Display names: the account's for a repository (through the addresses this
   // computer proved), this computer's project list for a folder with none.
   const desktopProjectNames = createDesktopProjectNames({
+    metadata, linked,
     accountSettings: {
       get: (scope, key) => accountSettingsSyncService.get(scope, key),
       set: (scope, key, value) => accountSettingsSyncService.set(scope, key, value),
@@ -4788,9 +4805,7 @@ export function registerIpc({
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`Failed to set project icon: ${message}`);
       }
-      // The icon is set here either way; the shared copy is best effort.
-      await desktopProjectRecords.shareLocalIcon(validatedRoot);
-      return icon;
+      return await desktopProjectRecords.shareLocalIcon(validatedRoot) ?? icon;
     },
   );
 
@@ -5019,6 +5034,35 @@ export function registerIpc({
   // The account's project list as a machine last read it: this computer's
   // brain, or a connected machine (`targetId`) for a client with no brain of
   // its own. A read of a JSON file on that machine; no server call.
+  const copyOperation = async (method: string, args: Record<string, unknown>, targetId?: string | null) => {
+    if (!COPY_ACTIONS.some((name) => name === method)) throw new Error("Unknown project request.");
+    if (targetId) return runtimeBridge.callMachineMethod(targetId, method, args, { timeoutMs: 30_000 });
+    if (localRuntimeConnectionPool) return localRuntimeConnectionPool.callSync(method, args, { timeoutMs: 30_000 });
+    return createProjectCopyService({ registry: new ProjectRegistry(), user: () => accountBridge.status().userId ?? null,
+        clone: (input) => getCtx().projectScaffoldService.cloneRepository(input), analytics: productAnalyticsService, analyticsSurface: "desktop", logger: getCtx().logger }).command(method, args);
+  };
+  handle(IPC.projectsCopyOperation, (_event, { method, args, targetId }) => copyOperation(method, args, targetId));
+  // Home can be open without a runtime event stream. Watch the parent
+  // directory because the brain replaces the snapshot atomically.
+  if (localRuntimeConnectionPool) {
+    const file = accountProjectStatePath(resolveMachineAdeLayout().adeDir);
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const watcher = fs.watch(path.dirname(file), { persistent: false }, (_event, name) => {
+        if (name !== path.basename(file) || timer) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          for (const win of BrowserWindow.getAllWindows()) {
+            if (!win.isDestroyed()) win.webContents.send(IPC.projectAccountListChanged);
+          }
+        }, 50);
+      });
+      watcher.on("error", () => watcher.close());
+      app.once("will-quit", () => { watcher.close(); clearTimeout(timer); });
+    } catch {
+      getCtx().logger.warn("project.account_list_watch_failed");
+    }
+  }
   handle(IPC.projectAccountList, async (_event, arg?: { targetId?: unknown }): Promise<AccountProjectListResult> => {
     const targetId = typeof arg?.targetId === "string" ? arg.targetId.trim() : "";
     if (targetId) {
@@ -5265,7 +5309,8 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template });
+        if ("validateOnly" in arg && arg.validateOnly === true) return validateProjectDestination(arg);
+        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template, ...projectSyncOptions(arg) });
       } catch (error) {
         return surfaceCodedError(error);
       }
@@ -5301,20 +5346,15 @@ export function registerIpc({
       const url = typeof arg?.url === "string" ? arg.url.trim() : "";
       const name = typeof arg?.name === "string" ? arg.name.trim() : undefined;
       if (!url) throw new Error("Repository URL is required.");
-      const ctx = getCtx();
-      // No folder: the default one, as a clone on another machine does.
-      const parentDir = (typeof arg?.parentDir === "string" ? arg.parentDir.trim() : "")
-        || ctx.projectScaffoldService.getDefaultParentDir(listLocalRecentProjectSummaries());
       let result: CloneProjectResult;
       try {
-        // A folder that already holds a complete checkout of this repository is
-        // the answer, as for a clone on another machine; any other folder there
-        // is still refused.
-        result = await ctx.projectScaffoldService.cloneRepository({
-          url,
-          parentDir,
-          ...(name ? { name } : {}),
-        }, { reuseExistingCheckout: true });
+        if (localRuntimeConnectionPool) {
+          result = await localRuntimeConnectionPool.callSync<CloneProjectResult>("projects.clone",
+            { url, name, parentDir: arg.parentDir, catalogVisibility: "recent", registrationSource: "desktop" }, { timeoutMs: 600_000 });
+        } else {
+          result = await createProjectCopyService({ registry: new ProjectRegistry(), user: () => accountBridge.status().userId ?? null,
+        clone: getCtx().projectScaffoldService.cloneRepository, analytics: productAnalyticsService, analyticsSurface: "desktop", logger: getCtx().logger }).legacy({ url, name, parentDir: arg.parentDir });
+        }
       } catch (error) {
         captureProjectClone("failed", projectCloneFailureKind(error));
         return surfaceCodedError(error);
@@ -5341,8 +5381,7 @@ export function registerIpc({
   );
 
   handle(IPC.projectGetDefaultParentDir, async (): Promise<string> => {
-    const ctx = getCtx();
-    return ctx.projectScaffoldService.getDefaultParentDir(listLocalRecentProjectSummaries());
+    return await copyOperation("projects.getDefaultFolder", {}) as string;
   });
 
   handle(IPC.projectCloseCurrent, async (): Promise<void> => {
@@ -5827,7 +5866,7 @@ export function registerIpc({
       execFile(
         "/usr/bin/osascript",
         ["-l", "JavaScript", "-e", "ObjC.import('ServiceManagement'); $.SMAppService.openSystemSettingsLoginItems(); 'ok'"],
-        { timeout: 5_000 },
+        { timeout: 5_000, windowsHide: true },
         (error) => resolve(!error),
       );
     });
@@ -8409,6 +8448,15 @@ export function registerIpc({
     );
   });
 
+  const laneFinish = async () => {
+    const ctx = getCtx();
+    const { buildLaneFinishServiceForRuntime } = await import("../adeActions/registry");
+    if (!ctx.laneService) throw new Error("Open the project before merging.");
+    return buildLaneFinishServiceForRuntime({ projectRoot: ctx.project.rootPath, logger: ctx.logger,
+      laneService: ctx.laneService, agentChatService: ctx.agentChatService, automationService: ctx.automationService });
+  };
+  handle(IPC.lanesFinish, async (_event, args) => (await laneFinish()).finishLane(args));
+  handle(IPC.lanesUndoFinish, async (_event, args) => (await laneFinish()).undoLaneFinish(args));
   handle(IPC.lanesCreate, async (_event, arg: CreateLaneArgs): Promise<LaneSummary> => {
     const ctx = ensureLaneContext();
     const lane = await ctx.laneService.create({
@@ -13560,6 +13608,17 @@ export function registerIpc({
       warn: (message, meta) => getCtx().logger.warn(message, meta),
     },
   });
+  surveyService?.connectAccount(accountBridge);
+  handle(IPC.projectsReadHosted, async (_event, input) => {
+    const { readHostedProject } = await import("../../../shared/adeCloud/accountReader");
+    const list = await localRuntimeConnectionPool?.callSync<unknown>("projects.accountList", {});
+    return readHostedProject(input, coerceAccountProjectListResult(list), accountBridge.directoryBaseUrl(), await accountBridge.getAccessToken() ?? "");
+  });
+  handle(IPC.projectsCreateHosted, (_event, input) => accountBridge.projectRequest("/account/projects/hosted", hostedCreateInput(input)));
+  handle(IPC.projectsNameFromPrompt, async (_event, input: { prompt: string; modelId?: string | null }) => {
+    const { resolveProjectNameFromPrompt } = await import("../projects/projectNaming");
+    return resolveProjectNameFromPrompt({ prompt: input.prompt, sessionModelId: input.modelId });
+  });
   try {
     const initialAccountStatus = accountBridge.status();
     setActiveAccountSettingsCacheOwner(
@@ -14695,6 +14754,8 @@ export function registerIpc({
 
   // The account's project list (S13): account calls with this computer's own
   // token. No machine pin: the list belongs to the account, not to a machine.
+  handle(IPC.projectAccountMetadata, (_event, arg: { id: string; patch: AccountProjectMetadata }) =>
+    metadata.update({ id: arg.id }, arg.patch));
   handle(IPC.projectAccountAdd, async (_event, arg: { origin?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
   handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>

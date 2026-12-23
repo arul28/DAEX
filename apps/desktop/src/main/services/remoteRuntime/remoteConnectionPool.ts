@@ -431,6 +431,7 @@ const MACHINE_PROJECT_METHOD_CAPABILITY = new Map<string, RemoteRuntimeMachinePr
   ["projects.getWorkSummary", "getWorkSummary"],
   ["projects.getDefaultParentDir", "getDefaultParentDir"],
   ["projects.getHandoffStoragePreflight", "handoffStoragePreflight"],
+  ["projects.validateDestination", "create"],
   ["projects.create", "create"],
   ["projects.clone", "clone"],
   ["projects.listMyGitHubRepos", "listMyGitHubRepos"],

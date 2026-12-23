@@ -11,6 +11,7 @@ import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTie
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectUrl, projectCloneUrl } from "./services/projects/accountProjectSelector";
 import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import {
   asIsCodeReport,
@@ -44,6 +45,7 @@ import {
   stopFolderFollower,
   syncFolderToMachine,
 } from "./cliRemoteFolder";
+import { MACHINE_PROJECT_ALIAS_PRIMARIES } from "./lib/cliRequest";
 import { JsonRpcError } from "./jsonrpc";
 import { commandAsPlanned } from "./cliFlagValueVerbs";
 import { THIS_MACHINE_NAME } from "../../desktop/src/shared/machineIdentity";
@@ -234,15 +236,10 @@ function assertMachineOnlyVerb(primary: string, typed: string, command: readonly
  * `ade machines` acts on). They keep the flag.
  */
 const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help", "doctor"]);
-/**
- * Where `--clone` sets this repository up on that machine first (GitHub only,
- * `machines.cloneForAgent` there): a chat there, or a command, device or file
- * copy in this chat's work copy there.
- */
-const MACHINE_CLONE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "shell", "apple", "android", "files"]);
+/** Project-scoped calls can ask the target to set up a GitHub or DAEX checkout. */
+const MACHINE_CLONE_PRIMARIES = new Set([...MACHINE_TARGETABLE_PRIMARIES].filter((name) =>
+  !["projects", "usage", "providers"].includes(name)));
 const CLOUD_LANE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link"]);
-/** Where `--project` means "the project on that machine" (apple uses it for an Xcode project). */
-const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set([...CLOUD_LANE_PRIMARIES, "shell", "terminal", "files"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
 
@@ -422,6 +419,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   let machineProject: string | null = null;
   let projectAlias: string | null = null;
   let machineClone = false;
+  let cloneDir: string | undefined;
   let machineNoWake = false;
   let cloudSize: string | null = null;
   let cloudOs: string | null = null;
@@ -492,6 +490,11 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (flag === "--machine-project") { machineProject = takeValue(); continue; }
     if (flag === "--all-machines" && inline == null) { allMachines = true; continue; }
     if (flag === "--clone" && inline == null && MACHINE_CLONE_PRIMARIES.has(primary)) { machineClone = true; continue; }
+    if ((flag === "--clone-dir" || flag === "--clone-path") && primary !== "projects") {
+      if (cloneDir) throw new CliUsageError("Choose one --clone-dir.");
+      cloneDir = takeValue();
+      continue;
+    }
     // A sleeping cloud computer stays asleep: the command fails instead of starting it.
     if (flag === "--no-wake" && inline == null) { machineNoWake = true; continue; }
     // A one-off command that needs no code: no copy of it, no repository there.
@@ -570,6 +573,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       throw new CliUsageError(`${BRAND.CLI} asc runs on one machine: use --machine <name>.`);
     }
   }
+  if (cloneDir && !machineClone) throw new CliUsageError("--clone-dir requires --clone and --machine <name>.");
   if (machineClone && !machine) throw new CliUsageError("--clone sets the repository up on another machine; add --machine <name>.");
   if (machineNoWake && !machine) throw new CliUsageError("--no-wake keeps a sleeping cloud computer asleep for a --machine command; add --machine <name>.");
   const keptFlags = flagNamesOutsideFreeText(kept);
@@ -626,6 +630,12 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     throw new CliUsageError("--wait is for a command on another machine: add --machine <name>. Here, run the command in your own shell.");
   }
   if (!machine && !allMachines) return parsed;
+  let projectSelector = machineProject ?? projectAlias;
+  if (projectSelector && isProjectUrl(projectSelector)) {
+    // Never repeat the typed address in a message: it can hold a password.
+    projectSelector = projectCloneUrl(projectSelector);
+    if (!projectSelector) throw new CliUsageError(`--project takes the address of a GitHub or ${BRAND.NAME} project, a name, a path or an id.`);
+  }
   return {
     command: kept,
     options: {
@@ -634,8 +644,9 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       ...(leadingAppFolder ? { workspaceRoot: path.resolve(leadingRoot), projectRoot: null } : {}),
       machine,
       allMachines,
-      machineProject: machineProject ?? projectAlias,
+      machineProject: projectSelector,
       machineClone,
+      ...(machineClone ? { cloneDir, cloneDestinations: new Map<string, string>() } : {}),
       ...(machineNoWake ? { machineNoWake: true } : {}),
       // No --size stays null: the brain picks the person's saved size for new lanes.
       ...(cloudLane ? { cloudSize: sizeId, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}) } : {}),
@@ -669,7 +680,10 @@ function machineCallScopeFor(
   if (method.startsWith("personalChats.")) return { kind: "personal" };
   if (method.startsWith("projects.")) return { kind: "machine" };
   const selector = options.machineProject?.trim();
-  if (selector) return { kind: "project", selector };
+  if (selector) {
+    const cloneUrl = projectCloneUrl(selector);
+    return cloneUrl ? { kind: "repo", originUrl: cloneUrl } : { kind: "project", selector };
+  }
   if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)
     || remoteWorkCopyDeleteRequest(method, params ?? {})) {
     // A scratch command needs no code, so any project there can run it.
@@ -972,7 +986,7 @@ export async function createMachineRemoteConnection(
     if (options.machineNoWake) return { wake: false, mayWake: false };
     // No `wake` sent: the brain answers a sleeping computer as it does any read.
     if (isTerminalPollCall(method, params)) return { mayWake: false };
-    if (options.machineCommandWakes) return { wake: true, mayWake: true };
+    if (options.machineCommandWakes || options.machineClone) return { wake: true, mayWake: true };
     return { mayWake: rules.machineCallStartsComputer(method, params) };
   };
 
@@ -989,7 +1003,7 @@ export async function createMachineRemoteConnection(
     const rules = await import("./services/account/agentMachineBridge");
     const { wake, mayWake } = wakeFor(method, params, rules);
     // Every budget the brain spends on the call (a start, the connects, a clone, the command), and a margin.
-    const outerMs = rules.machineCallOuterBudgetMs({ timeoutMs: options.timeoutMs, label, mayWake, clone: options.machineClone === true });
+    const outerMs = rules.machineCallOuterBudgetMs({ timeoutMs: options.timeoutMs, label, mayWake, clone: options.machineClone === true || method === "projects.clone" });
     const asFolder = folderInUse && isFolderCall(method, params);
     const scope = asFolder ? await folderScope() : machineCallScopeFor(method, params, options, localOriginUrl);
     try {
@@ -998,12 +1012,19 @@ export async function createMachineRemoteConnection(
         scope,
         request: { method, params: withoutLocalPaths(params) },
         timeoutMs: options.timeoutMs,
-        ...(options.machineClone ? { clone: true } : {}),
+        ...(options.machineClone ? { clone: true, cloneDir: options.cloneDir } : {}),
         ...(wake !== undefined ? { wake } : {}),
       }, { timeoutMs: Math.max(options.timeoutMs, outerMs) });
       const machineName = isRecord(answer) && isRecord(answer.machine) ? asString(answer.machine.name) : null;
       if (machineName) targetName = machineName;
       const projectThere = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.projectId) : null;
+      const rootPath = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.rootPath) : null;
+      if (rootPath && options.cloneDestinations && (scope.kind === "repo" || scope.kind === "project")) {
+        if (!options.json && options.cloneDestinations.get(targetName) !== rootPath) {
+          process.stderr.write("daex: " + targetName + " project folder: " + rootPath + "\n");
+        }
+        options.cloneDestinations.set(targetName, rootPath);
+      }
       if (asFolder && scope.kind === "anyProject" && projectThere) {
         folderRoute = projectThere;
         rememberFolderRouteProject(await folderMachine(), folderId!, projectThere);
@@ -2567,7 +2588,7 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
   const roots = resolveRoots(options);
   const originUrl = getGitRemote(roots.projectRoot);
   if (!originUrl) {
-    throw new CliUsageError(`--machine cloud needs a project with a GitHub origin: ${BRAND.CLOUD_NAME} gets the repository from there.`);
+    throw new CliUsageError(`--machine cloud needs a GitHub or DAEX private repository.`);
   }
   const launchId = asString(launchArgs.launchId) ?? randomUUID();
   // No --size: the brain uses the size the person saved for new lanes (Small when none).

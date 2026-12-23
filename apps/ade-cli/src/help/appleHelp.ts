@@ -141,9 +141,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   and warns on stderr when they differ or either side has uncommitted or
   untracked changes. --code fresh throws away changes made there. A cold build waits as long
   as it would here and prints "still running" lines to stderr meanwhile.
-  --clone sets this repo up there first. The simulator session there is let
-  go when this chat's turn ends (the device stays on). daex devices use
-  ios@<name> sends every apple command there with no flag.
+  --clone reuses or copies a GitHub or DAEX private repo on the target Mac.
+  Use --clone-dir <path> for a parent there or omit it for the default Projects
+  folder. --machine-project <name|id> picks the repo. --project picks the Xcode project.
+  The simulator session ends with this chat's turn (the device stays on).
+  daex devices use ios@<name> sends every apple command there with no flag.
 
   Flags:
     --device, --udid <id>       Simulator device.

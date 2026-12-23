@@ -97,13 +97,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "detachGitHubIssueFromSession", "diagnosticsActivateFallback",
       "detachJiraIssueFromSession",
       "diagnosticsDeactivateFallback", "diagnosticsRunFullCheck", "diagnosticsRunHealthCheck",
-      "importBranch", "initEnv",
+      "finish", "importBranch", "initEnv",
       "removeDeletedLane", "restoreDeletedLane",
       "linkLinearIssues", "oauthEncodeState", "oauthUpdateConfig", "portAcquire", "portGetLease",
       "portRecoverOrphans", "portRelease", "proxyAddRoute", "proxyRemoveRoute", "proxyStart",
       "proxyStop", "refreshSnapshots", "rebaseAbort", "rebasePush", "rebaseRollback",
       "rebaseStart", "rename", "renameBranch", "resolveBranchDrift", "applyTemplate", "saveTemplate",
-      "setDefaultTemplate", "setNewLaneDefaults", "setComputerBranchNames", "switchBranch", "unarchive", "unlinkLinearIssues",
+      "setDefaultTemplate", "setNewLaneDefaults", "setComputerBranchNames", "switchBranch", "unarchive", "undoFinish", "unlinkLinearIssues",
       "updateAppearance",
     ],
   },
@@ -406,6 +406,11 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   integration_connect: {
     live: ["request"],
     read: ["status"],
+    write: ["request"],
+  },
+  project_publish: {
+    live: ["request"],
+    read: [],
     write: ["request"],
   },
   cloud: {

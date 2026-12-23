@@ -1736,6 +1736,10 @@ import {
   buildAdeRuntimeSocketEnv,
   type AdeSessionActivityTarget,
 } from "../../../shared/adeCliGuidance";
+import { resolveCodeHostKindForCwd } from "../ai/tools/systemPrompt";
+import { getPathEnvValue } from "../ai/cliExecutableResolver";
+import { createDaexAutoSaveService } from "../git/daexAutoSaveService";
+import { hostname } from "node:os";
 import {
   adePromptAgentSkillRoots,
   agentSkillSlashCommands,
@@ -13787,7 +13791,9 @@ function buildAdeGuidanceForLane(
   session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind">,
   opts?: SpawnSelfReportGuidanceOpts,
 ): string {
-  const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }));
+  const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }), {
+    codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
+  });
   return [base, describeAdeCloudComputer(), buildAdeSessionLineageGuidance(session, opts)].filter(Boolean).join("\n");
 }
 
@@ -14947,7 +14953,7 @@ export function createAgentChatService(args: {
   botHost?: BotHostPort | null;
   linearIssueTracker?: IssueTracker | null;
   /** `detectRepo` and `apiRequest` list the repository's people for the @ menu. */
-  githubService?: (Pick<GithubService, "getIssue" | "getStatus"> & Partial<Pick<GithubService, "detectRepo" | "apiRequest">>) | null;
+  githubService?: (Pick<GithubService, "getIssue" | "getStatus"> & Partial<Pick<GithubService, "detectRepo" | "apiRequest" | "setOnPublishedToGithub">>) | null;
   jiraService?: Pick<ReturnType<typeof createJiraService>, "getConnectionStatus" | "getIssue"> | null;
   /** The brain's one tracker layer; built from the three services above when absent. */
   issueTrackerService?: Pick<IssueTrackerService, "isConnected" | "get"> | null;
@@ -17462,6 +17468,66 @@ export function createAgentChatService(args: {
   let computerUseArtifactBrokerRef = computerUseArtifactBrokerService ?? null;
 
   const layout = resolveAdeLayout(projectRoot);
+  const activeAutoSaveSessions = new Map<string, Set<string>>();
+  const lastAutoSaveNotes = new Map<string, string>();
+  const autoSaveNote = (laneId: string, note: string, kind: string) => {
+    const key = laneId + ":" + kind;
+    if (lastAutoSaveNotes.get(key) === note) return;
+    for (const managed of managedSessions.values()) {
+      if (managed.closed || managed.deleted || managed.session.archivedAt || managed.session.surface === "personal"
+        || managed.session.laneId !== laneId) continue;
+      emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: note });
+      lastAutoSaveNotes.set(key, note);
+    }
+  };
+  const daexAutoSave = createDaexAutoSaveService({
+    logger, analytics: args.analytics ?? null,
+    onSkippedFilesNote: ({ laneId, note, kind }) => autoSaveNote(laneId, note, kind),
+  });
+  const stopAutoSaveSession = (sessionId: string) => {
+    for (const [laneId, sessions] of activeAutoSaveSessions) {
+      if (!sessions.delete(sessionId) || sessions.size) continue;
+      activeAutoSaveSessions.delete(laneId);
+      daexAutoSave.stopPeriodicAutoSave(laneId);
+    }
+  };
+  const triggerDaexAutoSaveForLane = (laneId: string, reason: string): void => {
+    void Promise.resolve().then(async () => {
+      const worktreePath = laneService.getLaneWorktreePath?.(laneId);
+      if (!worktreePath) return;
+      let branchName: string | null = null;
+      try {
+        branchName = laneService.getLaneBaseAndBranch?.(laneId)?.branchRef ?? null;
+      } catch {
+        logger.warn("agent_chat.auto_save_lane_metadata_failed", { laneId });
+      }
+      const machineKey = args.getLocalMachineKey?.()?.trim() || process.env.ADE_MACHINE_KEY?.trim()
+        || hostname().replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 64) || "local";
+      const result = await daexAutoSave.saveLaneSnapshot({
+        worktreePath, laneId, machineKey, branchName, defaultBranch: laneService.getDefaultBranch?.() || "main", reason,
+      });
+      if (result.status === "failed") {
+        logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: result.reason });
+        autoSaveNote(laneId, result.error, "local");
+      } else if (result.status === "saved_local") {
+        autoSaveNote(laneId, result.error, "local");
+      } else if (result.status === "saved" || result.status === "noop") {
+        lastAutoSaveNotes.delete(laneId + ":local");
+        if (result.status === "saved" && result.branchPushed) lastAutoSaveNotes.delete(laneId + ":branch");
+        if (!result.skippedLargeFiles.length && !result.skippedSecretFiles.length) lastAutoSaveNotes.delete(laneId + ":files");
+      }
+    }).catch(() => {
+      logger.warn("agent_chat.auto_save_failed", { laneId, reason });
+      autoSaveNote(laneId, "DAEX could not finish the automatic save. Check this lane's Git status.", "local");
+    });
+  };
+  githubService?.setOnPublishedToGithub?.((published) => {
+    const note = `This project is now on GitHub at ${published.fullName}. Earlier storage instructions no longer apply; you can now use \`daex prs create\`.`;
+    for (const managed of managedSessions.values()) {
+      if (managed.session.surface === "personal" || managed.session.archivedAt) continue;
+      queueNoteForNextTurn(managed, note);
+    }
+  });
   const ctoProofScratchDir = path.join(layout.tmpDir, "cto-proof");
   const chatSessionsDir = layout.chatSessionsDir;
   const chatTranscriptsDir = layout.chatTranscriptsDir;
@@ -32672,6 +32738,18 @@ export function createAgentChatService(args: {
       else if (liveEvent.type === "text") chatSendTiming.mark(managed.session.id, "firstTextCommitted");
       else if (liveEvent.type === "done") chatSendTiming.finishTurn(managed.session.id);
     }
+    if (managed.session.surface !== "personal" && managed.session.laneId) {
+      if (liveEvent.type === "status" && liveEvent.turnStatus === "started") {
+        const laneId = managed.session.laneId;
+        const sessions = activeAutoSaveSessions.get(laneId) ?? new Set<string>();
+        if (!sessions.size) daexAutoSave.startPeriodicAutoSave(laneId, () => triggerDaexAutoSaveForLane(laneId, "periodic_10m"));
+        sessions.add(managed.session.id);
+        activeAutoSaveSessions.set(laneId, sessions);
+      } else if (liveEvent.type === "done" || liveEvent.type === "error") {
+        stopAutoSaveSession(managed.session.id);
+        triggerDaexAutoSaveForLane(managed.session.laneId, liveEvent.type === "done" ? "turn_end" : "turn_error");
+      }
+    }
 
     const collector = sessionTurnCollectors.get(managed.session.id);
     if (!collector) return;
@@ -39241,6 +39319,7 @@ export function createAgentChatService(args: {
       // ignore callback failures
     }
 
+    stopAutoSaveSession(managed.session.id);
     managedSessions.delete(managed.session.id);
     mcpSignInHitsBySession.delete(managed.session.id);
     quietTurnHandler.forget(managed.session.id);
@@ -58944,7 +59023,7 @@ export function createAgentChatService(args: {
       sessionId: managed.session.id,
       cwd: managed.laneWorktreePath,
       shellPath: process.env.SHELL ?? "",
-      path: process.env.PATH ?? "",
+      path: getPathEnvValue(process.env) ?? "",
     });
     const spawnEnv = buildAgentRuntimeEnv(managed);
     let codexExecutable: string;
@@ -59257,7 +59336,7 @@ export function createAgentChatService(args: {
       logger.warn("agent_chat.codex_spawn_failed", {
         sessionId: managed.session.id,
         cwd: managed.laneWorktreePath,
-        path: process.env.PATH ?? "",
+        path: getPathEnvValue(process.env) ?? "",
         shellPath: process.env.SHELL ?? "",
         error: redactedError,
       });
@@ -89893,6 +89972,7 @@ export function createAgentChatService(args: {
       const canonicalLaneId = await resolvePrimaryIdentityLane();
       if (canonicalLaneId && managed.session.laneId !== canonicalLaneId) {
         sessionService.updateMeta({ sessionId, laneId: canonicalLaneId });
+        stopAutoSaveSession(sessionId);
         managedSessions.delete(sessionId);
         managed = ensureManagedSession(sessionId);
       }
@@ -95007,6 +95087,7 @@ export function createAgentChatService(args: {
     teardownRuntime(managed, "ended_session");
     managed.deleted = true;
     flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${sessionId}.jsonl`));
+    stopAutoSaveSession(sessionId);
     managedSessions.delete(sessionId);
     quietTurnHandler.forget(sessionId);
     chatFallbackChains.forgetFailureRetry(sessionId);
@@ -95024,6 +95105,15 @@ export function createAgentChatService(args: {
     resolvedTranscriptPathBySession.delete(sessionId);
     forgetCursorCloudHydrationState(sessionId);
     forgetDevinCloudAttentionState(sessionId);
+  };
+
+  const hasRunningTurnForLane = (laneId: string): boolean => {
+    for (const managed of managedSessions.values()) {
+      if (managed.closed || managed.deleted || !managedSessionBelongsToLane(managed, laneId)) continue;
+      if (sessionTurnRunning(managed) || managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)
+        || activeAutoSaveSessions.get(laneId)?.has(managed.session.id)) return true;
+    }
+    return false;
   };
 
   const countActiveForLane = (laneId: string): number => {
@@ -95104,6 +95194,7 @@ export function createAgentChatService(args: {
     let released = 0;
     for (const [sessionId, tombstone] of held) {
       if (managedSessions.get(sessionId) !== tombstone) continue;
+      stopAutoSaveSession(sessionId);
       managedSessions.delete(sessionId);
       released += 1;
     }
@@ -100182,6 +100273,7 @@ export function createAgentChatService(args: {
       const flushed = await awaitDeleteStep(trimmedSessionId, "transcript_flush", transcriptFlush, DELETE_TRANSCRIPT_FLUSH_TIMEOUT_MS);
       if (!flushed.finished) lateTranscriptFlush = transcriptFlush;
       teardownRuntime(managed, "ended_session");
+      stopAutoSaveSession(trimmedSessionId);
       managedSessions.delete(trimmedSessionId);
       clearAcceptedStartWatch(trimmedSessionId);
       claudePluginUi.end(trimmedSessionId);
@@ -100422,6 +100514,9 @@ export function createAgentChatService(args: {
     if (crossMachineHandoffSweepTimer) clearTimeout(crossMachineHandoffSweepTimer);
     crossMachineHandoffSweepTimer = null;
     hostSleepChips.dispose();
+    daexAutoSave.stopAllPeriodicAutoSaves();
+    activeAutoSaveSessions.clear();
+    lastAutoSaveNotes.clear();
     clearInterval(sessionCleanupTimer);
     releaseAllDraftWarmups("shutdown");
     quietTurnHandler.dispose();
@@ -108801,7 +108896,9 @@ ${schedule.prompt}`
     const preview = { session, laneWorktreePath };
     const cwd = laneWorktreePath;
     const skillRoots = adePromptAgentSkillRoots({ cwd });
-    const cliGuidance = buildAdeCliAgentGuidance(skillRoots);
+    const cliGuidance = buildAdeCliAgentGuidance(skillRoots, {
+      codeHostKind: resolveCodeHostKindForCwd(cwd),
+    });
     const lineage = buildAdeSessionLineageGuidance(session, spawnSelfReportOpts(session));
     const harnessArgs = {
       cwd,
@@ -109863,6 +109960,7 @@ ${schedule.prompt}`
       for (const envelope of envelopes) recordChatEventInHistory(envelope);
     },
     countActiveForLane,
+    hasRunningTurnForLane,
     listArchivedWorkingChats,
     persistChatRecordsForLane,
     disposeForLane,

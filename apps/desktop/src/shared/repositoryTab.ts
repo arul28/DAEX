@@ -488,19 +488,6 @@ export function computerCountLabel(count: number): string {
   return `${count} ${count === 1 ? "computer" : "computers"}`;
 }
 
-/**
- * The chip's spoken label: "On 3 computers, reachable now" only when every one
- * is, else how many are ("On 3 computers, 2 reachable now"), or "none".
- */
-export function computerReachLabel(computers: Pick<CopyComputers, "count" | "reachableCount">): string {
-  const reach = computers.reachableCount >= computers.count
-    ? "reachable now"
-    : computers.reachableCount > 0
-      ? `${computers.reachableCount} reachable now`
-      : "none reachable now";
-  return `On ${computerCountLabel(computers.count)}, ${reach}`;
-}
-
 function folderName(rootPath: string): string {
   const trimmed = rootPath.replace(/[\\/]+$/, "");
   const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
