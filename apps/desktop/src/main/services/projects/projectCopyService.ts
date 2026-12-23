@@ -80,7 +80,7 @@ async function stat(file: string) {
 async function isCopyOfEmptyProject(folder: string): Promise<boolean> {
   if (await stat(path.join(folder, ".git", "index.lock"))) return false;
   const read = (args: string[]) => runGit(args, { cwd: folder, timeoutMs: 10_000 });
-  const branch = (await read(["symbolic-ref", "--quiet", "--short", "HEAD"])).stdout.trim();
+  const branch = /^refs\/heads\/(.+)$/.exec((await read(["symbolic-ref", "--quiet", "HEAD"])).stdout.trim())?.[1];
   // A damaged branch throws, and is no finished copy.
   if (!branch || await hasLocalBranch(folder, branch).catch(() => true)) return false;
   return (await read(["config", "--local", "--get", `branch.${branch}.merge`])).exitCode === 0;

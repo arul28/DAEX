@@ -132,7 +132,11 @@ it("pushes a folder that never uploaded although a cloud computer put the empty 
   expect(git(mine, "status", "--porcelain")).toBe("A  open.txt");
 });
 
-it.each(["on its own root", "on the first commit"])("a folder %s that never uploaded gets the project's work with Pull, a file on both sides included, and then pushes", async (made) => {
+it.each(["on its own root", "on the first commit", "in a clone of the empty project"])("a folder %s that never uploaded gets the project's work with Pull, a file on both sides included, and then pushes", async (made) => {
+  const cloned = made === "in a clone of the empty project";
+  const mine = folder("mine", cloned ? "clone" : "init");
+  // A person's own clone brings every branch.
+  if (cloned) git(mine, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
   vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcdefghij");
   const theirs = folder("theirs", "clone");
   await startIn(theirs);
@@ -142,7 +146,6 @@ it.each(["on its own root", "on the first commit"])("a folder %s that never uplo
   git(theirs, "add", ".");
   git(theirs, "commit", "-qm", "theirs");
   git(theirs, "push", "-q", "-u", "origin", "trunk");
-  const mine = folder("mine", "init");
   // As today's app makes a project; an older one makes a root of its own.
   if (made === "on the first commit") await startBranchAtFirstCommit(mine, "trunk");
   const commits = () => git(mine, "log", "--format=%H");
@@ -154,6 +157,8 @@ it.each(["on its own root", "on the first commit"])("a folder %s that never uplo
   const own = commits();
   await expect(service.push({ laneId: "main" })).rejects.toThrow();
   expect(commits()).toBe(own);
+  // Nothing was fetched, so a force push still finds that somebody else's work is there.
+  expect(git(mine, "for-each-ref", "refs/remotes")).toBe("");
   // What the desktop's Pull button runs. The file on both sides stops it as any conflict does.
   await service.sync({ laneId: "main", mode: "merge", baseRef: "trunk" });
   expect(await service.getConflictState({ laneId: "main" })).toMatchObject({ kind: "merge", conflictedFiles: ["both.txt"] });
