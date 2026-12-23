@@ -276,10 +276,3 @@ export function canonicalCloneUrl(ref: CodeHostRef): string | null {
   const cleanPath = ref.path.replace(/^\/+/, "").replace(/\.git$/i, "");
   return `${base}/${cleanPath}.git`;
 }
-
-/** Map an origin URL (or missing origin) to a `CodeHostKind`, defaulting to `"local"`. */
-export function codeHostKindFromOrigin(
-  origin: string | null | undefined,
-): CodeHostKind {
-  return parseCodeHostRemote(origin)?.kind ?? "local";
-}

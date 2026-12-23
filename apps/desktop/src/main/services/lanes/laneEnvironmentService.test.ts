@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary } from "../../../shared/types";
+import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary, TestEvent } from "../../../shared/types";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
+import { createTestService } from "../tests/testService";
 import { createLaneEnvironmentService, lowerSetupChildPriority } from "./laneEnvironmentService";
 import { laneSetupGroupConcurrency } from "./laneSetupSteps";
 
@@ -298,6 +299,50 @@ describe("a setup command that leaves a process running", () => {
     service.abortLaneEnvironment(LANE_ID, f.worktreePath);
     await until("the end of the run", () => service.getProgress(LANE_ID)?.overallStatus !== "running");
     expect((await run).steps.map((step) => step.status)).toEqual(["skipped", "skipped"]);
+  });
+
+  // The same rule (`watchCommandEnd`) for a test suite, which can have no time limit.
+  it("does not hold a test run open either, and Stop also reaches what the runner left", async () => {
+    const shell = process.platform === "win32" ? ["cmd.exe", "/d", "/c", "start", "/b"] : ["/bin/sh", "-c"];
+    const suites = [
+      { id: "ends", name: "ends", cwd: ".", command: ["node", "leave.mjs", "suite", "7"] },
+      { id: "stops", name: "stops", cwd: ".", command: process.platform === "win32" ? [...shell, "node", "job.mjs", "stopped"] : [...shell, shellLeavesJob("stopped")] },
+    ];
+    const config = { testSuites: suites, laneOverlayPolicies: [] };
+    const events: TestEvent[] = [];
+    const rows = new Map<unknown, unknown[]>();
+    const tests = createTestService({
+      db: { run: (sql: string, values: unknown[]) => { if (sql.startsWith("update")) rows.set(values[4], [values[1], values[2]]); }, get: () => null } as never,
+      projectId: "project",
+      testLogsDir: path.join(f.worktreePath, "logs"),
+      logger: { info() {}, warn() {} } as never,
+      laneService: { getLaneWorktreePath: () => f.worktreePath, list: async () => [f.lane] } as never,
+      projectConfigService: { getEffective: () => config } as never,
+      broadcastEvent: (event) => { events.push(event); },
+    });
+    const runnerLeft = async (suiteId: string, name: string) => {
+      const { id } = await tests.run({ laneId: LANE_ID, suiteId });
+      const runner = spawned.find((child) => child.spawnargs?.some((arg) => arg.includes(name)))!;
+      if (runner.exitCode === null) await once(runner, "exit");
+      await until(`"up ${name}"`, () => events.some((event) => event.type === "log" && event.chunk.includes(`up ${name}`)));
+      return id;
+    };
+
+    const ended = await runnerLeft("ends", "suite");
+    vi.advanceTimersByTime(2_000);
+    expect(rows.get(ended)).toEqual(["failed", 7]);
+    say("suite", "again");
+    await until("the print after the end", () => fs.existsSync(file("suite.said")));
+
+    const stopped = await runnerLeft("stops", "stopped");
+    tests.stop({ runId: stopped });
+    expect(rows.get(stopped)).toEqual(["canceled", 0]);
+    expect(tests.hasActiveRuns()).toBe(false);
+    // Windows finds a process tree only through a live runner.
+    if (process.platform !== "win32") {
+      const pid = Number(fs.readFileSync(file("stopped.pid"), "utf8"));
+      await until("the end of what the runner left", () => { try { return !process.kill(pid, 0); } catch { return true; } });
+    }
   });
 });
 

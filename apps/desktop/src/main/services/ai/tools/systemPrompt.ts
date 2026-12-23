@@ -1,19 +1,23 @@
 import { buildAdeCliAgentGuidance } from "../../../../shared/adeCliGuidance";
-import { codeHostKindFromOrigin, type CodeHostKind } from "../../../../shared/codeHost";
+import { parseCodeHostRemote, type CodeHostKind } from "../../../../shared/codeHost";
 import { describeAdeCloudComputer, laneWriteScopeSentence } from "../../adeCloud/cloudComputerRules";
-import { readGitOriginUrl } from "../../projects/recentProjectSummary";
+import { checkoutConfigRulesOutOrigin, readGitOriginUrl } from "../../projects/recentProjectSummary";
 import { resolveGitMetadataDirectory } from "../../projects/worktreeParent";
 import { adePromptAgentSkillRoots } from "../../skills/agentSkillRuntimeService";
 
 /**
  * Resolve the active project's code host kind from `.git/config` when `cwd` is a
- * real Git checkout on disk; returns undefined for non-git or synthetic test paths.
+ * real Git checkout on disk. `"local"` only when that file rules an origin out;
+ * undefined when it cannot tell (an included or per-worktree config, an address
+ * it cannot place) and for non-git paths. Runs as a chat starts: never starts git.
  */
 export function resolveCodeHostKindForCwd(cwd: string | null | undefined): CodeHostKind | undefined {
   if (!cwd) return undefined;
   try {
     if (!resolveGitMetadataDirectory(cwd)) return undefined;
-    return codeHostKindFromOrigin(readGitOriginUrl(cwd));
+    const origin = readGitOriginUrl(cwd);
+    if (origin) return parseCodeHostRemote(origin)?.kind;
+    return checkoutConfigRulesOutOrigin(cwd) ? "local" : undefined;
   } catch {
     return undefined;
   }

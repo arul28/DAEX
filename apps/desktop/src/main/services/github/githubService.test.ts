@@ -2922,7 +2922,7 @@ describe("githubService.publishCurrentProject", () => {
     { label: "the owner is a user", users: () => Promise.resolve(jsonResponse(200, { login: "bob", type: "User" })) },
     { label: "the owner lookup fails too", users: () => Promise.reject(new TypeError("fetch failed")) },
   ])("creates nothing and asks for a retry when the login can't be read and $label", async ({ users }) => {
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    runGitMock.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" }); // get-url origin
     mockFetch.mockImplementation((rawUrl: string) => {
       const url = new URL(rawUrl);
       if (url.pathname === "/user") return Promise.reject(new TypeError("fetch failed"));
@@ -2963,7 +2963,7 @@ describe("githubService.publishCurrentProject", () => {
         private: true,
       }));
     });
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    runGitMock.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" }); // get-url origin
     const service = makeService({
       ghAuthTokenProvider: () => ({ token: "gho_cli_token", ghCliPath: "/opt/homebrew/bin/gh", ghAuthError: null }),
     });

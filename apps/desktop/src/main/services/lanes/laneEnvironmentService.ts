@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import type { Socket } from "node:net";
 import type {
   LaneEnvInitCommandTiming,
   LaneEnvInitConfig,
@@ -85,6 +84,7 @@ function commandFailure(result: { stdout: string; stderr: string; tail: string }
   const enospc = all.split(/\r?\n/).find((entry) => /\bENOSPC\b/.test(entry))?.trim().slice(0, 300);
   return { diskFull: false, text: enospc || failureExcerpt(result) };
 }
+import { watchCommandEnd, type CommandEnd } from "../shared/commandEnd";
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
 import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 
@@ -302,10 +302,6 @@ const SETUP_SCRIPT_TIMEOUT_MS = LANE_ENV_COMMAND_TIMEOUT_MS;
  * lives, so this long without a new line also ends the command.
  */
 const LEFT_OUTPUT_QUIET_MS = 60_000;
-/** The same after a kill (the limit, a teardown, any signal): the killed processes close their output within moments. */
-const KILLED_OUTPUT_WAIT_MS = 2_000;
-/** For a child nobody waits for any more. Outside every closure, so it holds nothing in memory. */
-const ignoreLateError = (): void => {};
 
 export type LaneEnvInitOptions = {
   /**
@@ -572,10 +568,9 @@ export function createLaneEnvironmentService({
   }
 
   /**
-   * Runs one command to its end: its output closed, or, once the command
-   * itself (its shell) has exited, a quiet minute or `timeoutMs` in total. A
-   * process it leaves running keeps running, and both pipes stay open and read
-   * after the end, because a closed one can stop that process at its next print.
+   * Runs one command to its end (`watchCommandEnd`): its output closed, or,
+   * once the command itself (its shell) has exited, a quiet minute or
+   * `timeoutMs` in total. A process it leaves running keeps running.
    *
    * `guardMemory`: a setup or install command that could take a cloud
    * computer's last memory. Never a teardown (it frees memory) or Docker (its
@@ -615,38 +610,19 @@ export function createLaneEnvironmentService({
       let stderr = "";
       // Both streams' last 64 KB together, so a reason said past the 10 MB cap is still read.
       let tail = "";
-      let exit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
       let timedOut = false;
-      // By the limit, a teardown or any signal: what outlives the kill is not waited for.
-      let killed = false;
-      let outputTimer: NodeJS.Timeout | undefined;
       const maxBuffer = 10 * 1024 * 1024;
       const settle = (result: SpawnResult) => {
         memoryGuard?.dispose();
         resolve(result);
       };
-      /**
-       * Nothing is waited for or recorded after it. The child and its pipes live
-       * as long as a process the command left running, so none of our listeners
-       * stays on them: they would keep this whole service in memory.
-       */
-      const stopWaiting = () => {
+      /** Nothing is waited for or recorded after it. */
+      const stopTracking = () => {
         clearTimeout(limitTimer);
-        clearTimeout(outputTimer);
         processes.untrackChild(child);
-        child.off("error", onError).off("exit", onExit).off("close", onClose).on("error", ignoreLateError);
-        child.stdout?.off("data", onStdout);
-        child.stderr?.off("data", onStderr);
-        for (const pipe of [child.stdout, child.stderr] as Array<Socket | null>) {
-          // Still read, and dropped. An open pipe must not keep a one-shot CLI process alive.
-          pipe?.resume();
-          pipe?.unref();
-        }
       };
-      const finish = (leftRunning: boolean) => {
-        if (!exit) return;
-        stopWaiting();
-        const { code, signal } = exit;
+      const onEnd = ({ code, signal, leftRunning }: CommandEnd) => {
+        stopTracking();
         const end = () => {
           const stoppedForMemory = memoryGuard?.stopped() ?? null;
           // Killed by a signal, or a shell that exited 128 + HUP/INT/TERM: and not our timeout's or the memory guard's kill.
@@ -665,20 +641,6 @@ export function createLaneEnvironmentService({
         if (memoryGuard && (signal === "SIGKILL" || code === 137)) void memoryGuard.settled(2_000).then(end);
         else end();
       };
-      const waitForOutput = () => {
-        clearTimeout(outputTimer);
-        outputTimer = setTimeout(() => finish(true), killed ? KILLED_OUTPUT_WAIT_MS : LEFT_OUTPUT_QUIET_MS);
-      };
-      const limitTimer = setTimeout(() => {
-        if (exit) return finish(true);
-        timedOut = true;
-        killed = true;
-        signalChildProcessTree(child, "SIGKILL");
-      }, timeoutMs);
-      processes.trackChild(child, cwd, () => {
-        killed = true;
-        finish(true);
-      });
       const append = (current: string, chunk: Buffer): string =>
         current.length >= maxBuffer
           ? current
@@ -686,32 +648,32 @@ export function createLaneEnvironmentService({
       const noteOutput = (chunk: Buffer) => {
         tail += chunk.toString("utf8");
         if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
-        if (exit && !killed) waitForOutput();
         // The last line said, for a status reader (a field write, no event).
         const line = onLine ? lastOutputLine(chunk.toString("utf8")) : null;
         if (line) onLine?.(line);
       };
-      const onStdout = (chunk: Buffer) => {
-        stdout = append(stdout, chunk);
-        noteOutput(chunk);
-      };
-      const onStderr = (chunk: Buffer) => {
-        stderr = append(stderr, chunk);
-        noteOutput(chunk);
-      };
-      const onError = (error: Error) => {
-        stopWaiting();
-        settle({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
-      };
-      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        exit = { code, signal };
-        if (signal) killed = true;
-        waitForOutput();
-      };
-      const onClose = () => finish(false);
-      child.stdout?.on("data", onStdout);
-      child.stderr?.on("data", onStderr);
-      child.on("error", onError).on("exit", onExit).on("close", onClose);
+      const watch = watchCommandEnd(child, {
+        quietMs: LEFT_OUTPUT_QUIET_MS,
+        onStdout: (chunk) => {
+          stdout = append(stdout, chunk);
+          noteOutput(chunk);
+        },
+        onStderr: (chunk) => {
+          stderr = append(stderr, chunk);
+          noteOutput(chunk);
+        },
+        onError: (error) => {
+          stopTracking();
+          settle({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
+        },
+        onEnd,
+      });
+      const limitTimer = setTimeout(() => {
+        if (watch.stopWaiting()) return;
+        timedOut = true;
+        signalChildProcessTree(child, "SIGKILL");
+      }, timeoutMs);
+      processes.trackChild(child, cwd, () => void watch.stopWaiting());
     });
   }
 

@@ -72,7 +72,7 @@ import { appleEndpointReader, createAppleDeviceNamespace } from "./appleDevice";
 import { createAndroidDeviceNamespace } from "./androidDevice";
 import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
-import { createGithubNamespace, githubDisconnectedStatus } from "./githubStub";
+import { createGithubNamespace, githubUnknownStatus } from "./githubStub";
 import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
@@ -325,7 +325,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       if (!events.hasListeners("githubStatusChanged")) return;
       // A computer that is reconnecting, or a project switch, ends the read;
       // the status shown stays until the next invalidation reads it again.
-      const status = await call("github.getStatus", {}, githubDisconnectedStatus()).catch((error: unknown) => {
+      const status = await call("github.getStatus", {}, githubUnknownStatus()).catch((error: unknown) => {
         forwardLogToSentry("warn", "web.github_status_reread_failed", {
           message: error instanceof Error ? error.message : String(error),
         });

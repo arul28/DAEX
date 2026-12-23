@@ -76,6 +76,7 @@ export function githubDisconnectedStatus(): GitHubStatus {
 export function githubUnknownStatus(): GitHubStatus {
   return {
     ...githubDisconnectedStatus(),
+    originUnknown: true,
     authFailure: {
       kind: "network",
       message: "GitHub status is still loading.",
@@ -92,7 +93,7 @@ export function createGithubNamespace(deps: {
   const { call } = deps;
   return {
     getStatus: (opts?: unknown) => call("github.getStatus", opts, githubUnknownStatus()),
-    getRemoteStatus: (opts?: unknown) => call("github.getRemoteStatus", opts, { repo: null, hasOrigin: false }),
+    getRemoteStatus: (opts?: unknown) => call("github.getRemoteStatus", opts, { repo: null, hasOrigin: false, originUnknown: true }),
     setToken: async () => githubDisconnectedStatus(),
     clearToken: async () => githubDisconnectedStatus(),
     // No `setGhAccountSharing`: it is user-only, which the brain grants the
