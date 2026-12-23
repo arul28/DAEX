@@ -77,7 +77,14 @@ type Viewer = {
   notify: ((note: SurfaceControlNote) => void) | null;
 };
 type Queued = { event: SurfaceInputEvent; viewer: Viewer; target: string; picture: SurfacePicture | null };
-type Surface = { queue: Queued[]; sending: boolean; controller: Viewer | null; endedTarget: string | null };
+type Surface = {
+  queue: Queued[];
+  sending: boolean;
+  /** The last batch did not arrive, and the log says so. */
+  failing: boolean;
+  controller: Viewer | null;
+  endedTarget: string | null;
+};
 
 /** A button comes up. It is never dropped, whatever else is. */
 function isLift(event: SurfaceInputEvent): boolean {
@@ -108,7 +115,7 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
   const surfaceFor = (key: string): Surface => {
     let surface = surfaces.get(key);
     if (!surface) {
-      surface = { queue: [], sending: false, controller: null, endedTarget: null };
+      surface = { queue: [], sending: false, failing: false, controller: null, endedTarget: null };
       surfaces.set(key, surface);
     }
     return surface;
@@ -131,8 +138,12 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
     surface.sending = true;
     void Promise.resolve()
       .then(() => deps.send(key, first.target, batch.map((queued) => queued.event), first.picture))
-      .catch((error: unknown) => {
-        deps.warn("surface_stream.live_input_failed", { key, error: messageOf(error) });
+      .then(() => {
+        surface.failing = false;
+      }, (error: unknown) => {
+        // Once for each outage: a moving pointer sends dozens of batches a second.
+        if (!surface.failing) deps.warn("surface_stream.live_input_failed", { key, error: messageOf(error) });
+        surface.failing = true;
       })
       .then(() => {
         surface.sending = false;

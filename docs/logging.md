@@ -443,6 +443,15 @@ SDK. One event per outcome per installation per UTC day, under the existing
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
 
+**Live view of an app or a browser tab.** `ade_feature_used` with `feature:
+"work"`, `action: "app_control"` or `"browser_live_view"`, and one of
+`viewed_video`, `viewed_pictures` (this machine had no video encoder) or
+`took_control` (`captureLiveSurfaceAnalytics`, called by the brain for every
+client). One event per outcome per installation per UTC day, six at most. Never
+the app, the page, the lane or the viewer. `live_video.stream_closed` in the
+desktop log carries each stream's fps and kbps; `surface_stream.live_input_failed`
+is one warning for each outage and not for each input.
+
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
 `outcome` `started` (opened), `delivered` or `failed` (a message it sent to its
