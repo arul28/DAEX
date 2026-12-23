@@ -846,11 +846,11 @@ describe("createAdeWebAdapter", () => {
     const opened = adapter.ade.agentChat.openBundle!({ sessionId: "chat-1" } as never, TEST_PIN);
     expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-1", opts: small }]);
     const row = (sessionId: string, sequence: number) => ({
-      sessionId, sequence, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "text", text: `row ${sequence}` },
+      sessionId, sequence, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "text" as const, text: `row ${sequence}` },
     });
-    const snapshot = (sessionId: string, first: number) => fake.chatHandlers.get(sessionId)!.snapshot!({
+    const snapshot = (sessionId: string, first: number) => fake.emitChatSnapshot(sessionId, {
       sessionId, capturedAt: "2026-01-01T00:00:01.000Z", truncated: true, events: [row(sessionId, first)],
-    } as never);
+    });
     release({ history: { sessionId: "chat-1", events: [row("chat-1", 10)], truncated: false } });
     await opened;
     snapshot("chat-1", 11);
