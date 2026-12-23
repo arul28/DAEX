@@ -42,7 +42,7 @@ import { getSharedExpoMetroTunnelHost } from "./expoMetroTunnelHost";
 
 /** The slice of the simulator service these commands need. */
 export type AppleDeviceRemoteService = {
-  getStatus(args: { laneId?: string | null }): Promise<unknown>;
+  getStatus(args: { laneId?: string | null; known?: boolean }): Promise<unknown>;
   /** The claiming chat, from memory: the guard reads it on every gesture. */
   getControlOwner(args: { laneId?: string | null }): string | null;
   /** The lane's own device (its claim), never a fallback to another booted one. */
@@ -132,7 +132,7 @@ export type AppleDeviceRemoteService = {
   }): Promise<unknown>;
   deviceCreate(args: { laneId: string; from?: string | null; runtime?: string | null; deviceType?: string | null; name?: string | null }): Promise<unknown>;
   deviceAttach(args: { laneId: string; simulator: string }): Promise<unknown>;
-  deviceList(args: { laneId?: string | null; installed?: boolean; disk?: boolean; runtimes?: boolean }): Promise<unknown>;
+  deviceList(args: { laneId?: string | null; installed?: boolean; known?: boolean; disk?: boolean; runtimes?: boolean }): Promise<unknown>;
   recordStart(args: { laneId?: string | null; chatSessionId?: string | null; label?: string | null }): Promise<unknown>;
   recordStop(args: { laneId?: string | null; chatSessionId?: string | null; keep?: boolean }): Promise<unknown>;
   recordList(args: { laneId?: string | null }): Promise<unknown>;
@@ -613,7 +613,13 @@ export function createAppleRemoteCommandHandlers(deps: {
       policy: { viewerAllowed: true },
       handler: async (payload) => {
         const laneId = laneOf(payload, "apple.status");
-        const [raw, runningExpo] = await Promise.all([service.getStatus({ laneId }), newestRunningExpo(service, laneId)]);
+        // Only `full` (the web client's Apple pane) shows what the machine has. A
+        // phone asks every few seconds, for the lane's own device.
+        const known = payload.full !== true || payload.known === true;
+        const [raw, runningExpo] = await Promise.all([
+          service.getStatus({ laneId, ...(known ? { known } : {}) }),
+          newestRunningExpo(service, laneId),
+        ]);
         const status = await withOwnerTitle(buildAppleStatusPayload(laneId, raw, runningExpo));
         return payload.full === true ? { ...status, raw } : status;
       },
@@ -890,6 +896,7 @@ export function createAppleRemoteCommandHandlers(deps: {
       handler: async (payload) => service.deviceList({
         laneId: asString(payload.laneId),
         installed: payload.installed !== false,
+        ...(payload.known === true ? { known: true } : {}),
         // Opt-in, so the phone's list paints before the `du` and the web
         // picker reports disk the same way the desktop one does.
         disk: payload.disk === true,

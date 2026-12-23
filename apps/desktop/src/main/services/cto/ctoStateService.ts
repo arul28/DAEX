@@ -46,6 +46,7 @@ import {
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import type { AdeDb } from "../state/kvDb";
 import { nowIso, safeJsonParse, uniqueStrings, writeTextAtomic } from "../shared/utils";
+import { gitWouldShow } from "../projects/trackedDataFiles";
 import { buildCtoCapabilityManifest } from "./ctoPromptContent";
 import { BRAND } from "../../../shared/brand";
 import { isKnownTimeZone } from "../../../shared/timeZones";
@@ -1853,8 +1854,10 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
   const fileRecord = readIdentityFromFile();
   // A missing file, or one strictly behind the row (a synced change), is
   // written from the row. Any other difference is left alone and reported on
-  // read: someone edited the file.
-  if (!fileRecord || Date.parse(fileRecord.updatedAt) < Date.parse(seededRecord.updatedAt)) {
+  // read: someone edited the file. A copy git would show is left as it is: this
+  // write is DAEX's own, at every open, and not a change the person made.
+  if ((!fileRecord || Date.parse(fileRecord.updatedAt) < Date.parse(seededRecord.updatedAt))
+    && !gitWouldShow(path.dirname(args.adeDir), identityPath)) {
     writeIdentityToFile(seededRecord);
   }
 

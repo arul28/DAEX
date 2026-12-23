@@ -22,6 +22,7 @@ import { phoneCreditMilliOf } from "../src/cloud/credits";
 import { smallCloudLookAlarms, syncAllSmallRates } from "../src/cloud/sponsoredSmall";
 import { expireAccountTests } from "../src/cloud/ownerAccounts";
 import { sweepStaleBackupUploads } from "../src/cloud/laneBackups";
+import { sweepLeftovers } from "../src/cloud/storageSweeps";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { runBotComputerReleases } from "../src/cloud/botComputerRelease";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
@@ -7840,6 +7841,16 @@ describe("ADE Cloud lane backups", () => {
     expect(await sweepStaleBackupUploads(harness.env, clock + 29 * 60_000)).toBe(0);
     expect(await sweepStaleBackupUploads(harness.env, clock + 31 * 60_000)).toBe(1);
     expect([(await objects()).some((entry) => entry.includes(stale)), await readPart(OWNER, "bundle")]).toEqual([false, "BNDL2"]);
+
+    // The file store fails during a delete: no row is left that names missing parts, and the tick finishes the parts.
+    const bucket = harness.env.CLOUD_CHATS!;
+    const realDelete = bucket.delete;
+    bucket.delete = async () => { throw new Error("the file store is away"); };
+    expect((await harness.send(OWNER, "DELETE", base, { instanceId: INSTANCE })).status).toBe(200);
+    bucket.delete = realDelete;
+    const left = async () => (await objects()).filter((entry) => entry.includes(`/${LANE}/`)).length;
+    expect([harness.rows("select lane_id from cloud_lane_backups where lane_id = ?", LANE), await left()]).toEqual([[], 1]);
+    expect([await sweepLeftovers(harness.env, clock + 11 * 60_000), await left()]).toEqual([1, 0]);
   });
 
   it.each<[string, () => Promise<Response>, string]>([
@@ -15458,29 +15469,18 @@ describe("Pricing v3's ad price", () => {
         await sweep();
         expect(computer(harness, MAC).deleted_at).toBeNull();
         expect(saved().backups).toHaveLength(2);
-        // NoMac lets it go: deleted. The saved work goes with it, after the delete: storage is down at that
-        // sweep, so it stays for the next one, which takes it, once.
+        // NoMac lets it go: deleted, and the saved work with it, once. File storage being down keeps no backup's
+        // row (its files are recorded to go later); the @ menu's failed delete leaves the menu for the next sweep.
         label = { status: 204 };
-        const storage = memoryBucket();
-        let storageDown = true;
-        harness.env.CLOUD_CHATS = new Proxy(storage, {
-          get: (bucket, key) => {
-            if (key === "list" && storageDown) return async () => { throw new Error("storage down"); };
-            const value = Reflect.get(bucket, key) as unknown;
-            return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(bucket) : value;
-          },
-        });
-        await tickAt(clock + MINUTE);
-        await sweep();
-        const deletedAt = clock;
-        expect(computer(harness, MAC).deleted_at).toBe(deletedAt);
-        expect(saved().backups).toHaveLength(2);
-        // Storage is back but the @ menu's delete fails: the backups go, the menu stays for the next sweep.
-        storageDown = false;
+        const list = harness.env.CLOUD_CHATS.list;
+        harness.env.CLOUD_CHATS.list = async () => { throw new Error("storage down"); };
         harness.injectFault((sql) => /delete from cloud_mention_snapshots/.test(sql));
         await tickAt(clock + MINUTE);
         await sweep();
+        const deletedAt = clock;
         harness.injectFault(null);
+        harness.env.CLOUD_CHATS.list = list;
+        expect(computer(harness, MAC).deleted_at).toBe(deletedAt);
         expect(saved()).toEqual({ backups: [], menus: [{ machine_key: "mk-mac" }] });
         await tickAt(clock + MINUTE);
         await sweep();

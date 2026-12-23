@@ -230,7 +230,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     expect((line?.[1] as { skippedCount: number }).skippedCount).toBeGreaterThanOrEqual(5);
   });
 
-  it("deletes the committed ade.yaml after carrying it over", () => {
+  it("deletes an ade.yaml the repository does not track after carrying it over", () => {
     const { root, adeDir } = makeProjectFixture("config-carryover-delete-");
     writeLegacySharedConfig(adeDir);
 

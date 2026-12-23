@@ -184,8 +184,8 @@ export function createAndroidDeviceInventory<S extends AndroidInventoryLaneState
     const look = options.look ?? null;
     const asExtra = options.asExtra === true;
     const ready = await requireSdk({ emulator: true });
-    const images = listAndroidSystemImages(ready.root);
-    const definitions = definitionsFor(ready.root, images);
+    const images = await listAndroidSystemImages(ready.root);
+    const definitions = await definitionsFor(ready.root, images);
     if (definitions.length === 0) {
       // The profiles come from the SDK's Command-line Tools (or Android
       // Studio). An SDK made of zips has neither, and then nothing can be made.
@@ -319,8 +319,8 @@ export function createAndroidDeviceInventory<S extends AndroidInventoryLaneState
       if (args?.measureSizes === true) {
         await Promise.all(avds.map(async (avd) => { avd.sizeBytes = await measureAndroidAvdBytes(avd.path); }));
       }
-      const images = listAndroidSystemImages(sdk.root);
-      const profiles = definitionsFor(sdk.root, images).map((definition) => definition.profile);
+      const images = await listAndroidSystemImages(sdk.root);
+      const profiles = (await definitionsFor(sdk.root, images)).map((definition) => definition.profile);
       const inventory: AndroidDeviceInventory = { avds, profiles, images };
       return inventory;
     },
