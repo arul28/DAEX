@@ -401,7 +401,8 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   log ("API error (attempt 1): … stream idle timeout (5m0s)…", 1.5.32).
   `quietEvidence` reads that step (`readAntigravityRetry`) and the newest step
   of each helper when the quiet watch fires, so the quiet card says "Antigravity
-  is retrying" only when agy's log does. DAEX retries nothing itself.
+  is retrying" only when agy's log does: a failed try of this turn, with no
+  words after it. DAEX retries nothing itself.
 - **Dynamic workflows (`run_workflow`).** `antigravityWorkflowWork.ts` reads
   `run_workflow` `CortexStepGeneric` (`step_type` 132) steps from the parent
   conversation log (waking its 2 s poll during an open turn as soon as ACP
@@ -434,7 +435,9 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
     `antigravitySwarmWorkerState` is the one rule, for the cards, the counts,
     keep-awake and the Team panel: a log that ends in `swarm_wait` or a closing
     reply waits; one that ends mid-work works only when its newest step is from
-    this process and under 30 min old. The roster only says who is on the swarm
+    this process and under 30 min old. While the chat's agent runs, the Team
+    panel asks it (`swarmWorkerState`), which also leaves out the time the
+    computer slept. The roster only says who is on the swarm
     and who was taken off (and `wake_mode` while a worker has no log yet).
   - Working workers keep `hasOpenWork()` true, so DAEX never idle-kills an
     active swarm; parked ones show as standing by and hold nothing open.

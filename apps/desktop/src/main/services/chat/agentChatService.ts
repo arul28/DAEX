@@ -80807,7 +80807,9 @@ export function createAgentChatService(args: {
       }
 
       // The run ended, seen for the first time: a helper it never reported on ended with it.
-      if (latestRun && !isCloudRunStillLive(latestRun.status) && !hydratedBefore.has(latestRun.runId) && hydrated.has(latestRun.runId)) {
+      // Not while a newer run goes on here: the open helpers are that run's.
+      const newerRun = managed.runtime?.kind === "cursor" && (managed.runtime.busy || managed.runtime.cloudRuns.size > 0);
+      if (!newerRun && latestRun && !isCloudRunStillLive(latestRun.status) && !hydratedBefore.has(latestRun.runId) && hydrated.has(latestRun.runId)) {
         staleRunSweep.terminalizeStaleRowsForSession(managed, { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED });
       }
 
