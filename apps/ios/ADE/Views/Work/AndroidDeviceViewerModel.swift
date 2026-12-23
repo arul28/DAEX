@@ -19,7 +19,9 @@ private let androidViewerLog = Logger(subsystem: "com.ade.ios", category: "andro
 ///   only when the screen changes, so a quiet stream is not a stalled one.
 ///   Only the first-frame timeout runs; a dead socket reports itself.
 /// - **The finger is the device's.** Every touch goes out live (down, moves,
-///   up) in device pixels, and Android reads the gesture itself.
+///   up), and Android reads the gesture itself: on the video socket with the
+///   time of each sample, or as commands in device pixels where the host does
+///   not take it there (`DeviceLiveInput`).
 /// - **Watching never boots.** A ticket for an emulator that is off is refused
 ///   (`ANDROID_NOT_RUNNING`), and the viewer offers Start instead.
 @MainActor
@@ -29,8 +31,12 @@ final class AndroidDeviceViewerModel: ObservableObject {
     didSet {
       guard mode != oldValue, let syncService else { return }
       agentHold.set(mode == .controlling, chatSessionId: chatSessionId, noun: "emulator", using: syncService)
+      if mode == .controlling { startLiveInput() } else { live.end() }
     }
   }
+  /// Whether touches and the hinge go out on the video socket. An older host
+  /// does not take them there and gets commands, as before.
+  @Published private(set) var liveInput: AppleLiveInput = .unavailable
   private let agentHold = DeviceAgentHold()
   /// A sentence the view flashes once (control ended, an input refused).
   @Published private(set) var notice: String?
@@ -71,11 +77,46 @@ final class AndroidDeviceViewerModel: ObservableObject {
   }
   /// The last angle sent.
   private var lastFoldAngle: Double?
-  private lazy var liveTouch = AppleLiveTouchSender { [weak self] phase, point, _ in
-    await self?.sendTouchNow(phase, at: point)
+  /// The last angle that went out on the video socket.
+  private var liveHingeAngle: Double?
+  /// The second finger of the gesture that goes out as commands, while it is down.
+  private var commandSecond: CGPoint?
+  /// Touches and the phone's hinge on the video socket, else as commands.
+  private(set) lazy var live = DeviceLiveInput(
+    socket: { [weak self] in self?.stream.socket },
+    commands: AppleLiveTouchSender { [weak self] phase, point, second in
+      await self?.sendTouchNow(phase, at: point, second: second)
+    },
+    hinge: .init(
+      // The emulator has no tent: a phone propped on its cover screen shows
+      // the emulator's cover too, which is the emulator shut.
+      send: { [weak self] angle, panel, _, pose in self?.sendHinge(pose == "tent" ? 0 : angle, panel: panel) },
+      commit: { [weak self] target in self?.sendHinge(target.angle, panel: target.expectedScreen ?? "inner") },
+      shownPanel: { [weak self] in self?.hingePanel },
+      moved: { [weak self] in self?.noteControlActivity() }
+    ),
+    grant: { [weak self] viewerId, revoke in
+      guard let self, let syncService else { return nil }
+      let (lane, avdName, chat) = (self.laneId, self.status?.device?.avdName, self.inputChatSessionId)
+      return {
+        await syncService.grantDeviceControl(
+          .android, laneId: lane, viewerId: viewerId, deviceUdid: avdName, chatSessionId: chat, revoke: revoke
+        )
+      }
+    },
+    onChange: { [weak self] state in self?.liveInput = state }
+  )
+  /// The chat id the lease carries: the chat's own, or the id its calls on
+  /// another machine hold the emulator under.
+  private var inputChatSessionId: String? {
+    if let holder = status?.owner?.chatSessionId, deviceClaimIsViewerChat(holder, viewerChatSessionId: chatSessionId) { return holder }
+    return chatSessionId
   }
 
   var health: AppleStreamHealth { stream.health }
+  /// True when a decoded frame is live, or kept across a short reconnect, and
+  /// the emulator runs.
+  var hasRenderedPicture: Bool { (stream.health.sawFrame || stream.retainedPicture) && !deviceOff }
   var speedStore: AppleStreamSpeedStore { stream.speedStore }
   /// The decoded picture's pixel size, published only when it changes.
   var contentPixelSize: CGSize { stream.contentPixelSize }
@@ -83,7 +124,9 @@ final class AndroidDeviceViewerModel: ObservableObject {
 
   init() {
     stream.onWillChange = { [weak self] in self?.objectWillChange.send() }
-    stream.dial = { [weak self] _ in await self?.connect() }
+    stream.dial = { [weak self] keepPicture in await self?.connect(keepPicture: keepPicture) }
+    // The host knows this socket by a new id, which holds no lease yet.
+    stream.onSocketOpen = { [weak self] in self?.startLiveInput() }
   }
 
   #if DEBUG
@@ -114,15 +157,21 @@ final class AndroidDeviceViewerModel: ObservableObject {
     }
     stream.socket.onError = { [weak self] failure in
       guard let self else { return }
-      self.endControl()
       // The stream ended because the emulator went down: the card with
       // Start, not a failure. The status poll connects when it is back.
       if failure.message.contains(androidNotRunningCode) {
+        self.endControl()
         self.deviceOff = true
+        self.stream.retainedPicture = false
         self.stream.health.reset()
         return
       }
-      if self.stream.scheduleAutoRetry(transient: failure.transient) { return }
+      self.live.suspend()
+      // A short drop keeps the last picture and Control through the recovery
+      // grace, as the simulator's viewer does.
+      if self.stream.scheduleAutoRetry(transient: failure.transient, keepPicture: self.hasRenderedPicture) { return }
+      self.endControl()
+      self.stream.retainedPicture = false
       self.stream.health.fail(androidStreamMessage(failure.message))
     }
   }
@@ -159,7 +208,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
     let now = Date()
     // Only the first-frame timeout (the session's `watchesFrameStalls`).
     if stream.tickHealth(now: now) {
-      _ = stream.scheduleAutoRetry(transient: true)
+      _ = stream.scheduleAutoRetry(transient: true, keepPicture: hasRenderedPicture)
     }
     if mode == .controlling,
        let notice = stream.controlEndNotice(now: now, lastControlActivity: lastControlActivity, idleTimeout: Self.controlIdleTimeout) {
@@ -320,6 +369,11 @@ final class AndroidDeviceViewerModel: ObservableObject {
     lastControlActivity = Date()
   }
 
+  /// Asks the host to take this viewer's touches and hinge on the video socket.
+  private func startLiveInput() {
+    live.start(ticket: mode == .controlling && syncService != nil ? stream.ticket : nil)
+  }
+
   func beginControl() {
     if let blocker = controlBlocker {
       notice = blocker
@@ -329,6 +383,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
     mode = .controlling
     // The first fold after taking control is always sent.
     lastFoldAngle = nil
+    liveHingeAngle = nil
     Task { [weak self] in await self?.loadPosture() }
     androidViewerLog.notice("control on lane=\(self.laneId, privacy: .public)")
   }
@@ -358,10 +413,35 @@ final class AndroidDeviceViewerModel: ObservableObject {
 
   /// Folds the emulator to match the phone, while controlling a foldable.
   /// One fold at a time; only the newest waiting angle is kept, so a hinge
-  /// swung quickly sends where it is, not every step it passed.
+  /// swung quickly sends where it is, not every step it passed. Only for a
+  /// host without live input: elsewhere the hinge itself is on the socket.
   func mirrorFold(angle: Double) {
-    guard mode == .controlling, deviceFolds, syncService != nil else { return }
+    guard mode == .controlling, deviceFolds, syncService != nil, liveInput == .unavailable else { return }
     folds.push(angle)
+  }
+
+  /// The hinge, on the video socket.
+  private func sendHinge(_ angle: Double?, panel: String) {
+    guard let angle else { return }
+    stream.socket.sendLiveHinge(angle: angle, panel: panel, orientation: nil, pose: nil)
+    liveHingeAngle = angle
+    // The commanded folds start again from wherever this leaves the hinge.
+    lastFoldAngle = nil
+    // The menu marks a pose, not degrees: publish only when that changes.
+    let pose = AndroidHingePose.allCases.first { $0.matches(angle) }
+    if posture?.angle.map({ pose?.matches($0) == true }) != true {
+      posture = AndroidDevicePosture(supported: true, angle: angle, state: posture?.state)
+    }
+  }
+
+  /// The panel the emulator shows at the last live angle. Android moves to the
+  /// other one somewhere between shut and `androidFoldAngle`'s least open
+  /// angle, and each device has its own place for it: there it is neither, and
+  /// a hinge that rests is folded all the way to the phone's side.
+  private var hingePanel: String? {
+    guard let angle = liveHingeAngle else { return nil }
+    if angle <= 0 { return "cover" }
+    return angle >= 70 ? "inner" : "between"
   }
 
   /// Sends one fold angle; false stops the sender.
@@ -386,6 +466,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
   func setHinge(_ pose: AndroidHingePose) {
     guard mode == .controlling, deviceFolds, let syncService else { return }
     lastControlActivity = Date()
+    live.keepPickedPose()
     Task { [weak self] in
       guard let self else { return }
       do {
@@ -401,29 +482,10 @@ final class AndroidDeviceViewerModel: ObservableObject {
   func endControl(notice: String? = nil) {
     guard mode == .controlling else { return }
     folds.cancel()
+    // Also gives the live input lease back.
     mode = .watching
     if let notice { self.notice = notice }
     androidViewerLog.notice("control off lane=\(self.laneId, privacy: .public)")
-  }
-
-  /// A location on the stage, as device pixels, or nil when there is nothing
-  /// to map against yet. The video arrives the right way up, so only the
-  /// person's own turn is undone.
-  func devicePoint(for location: CGPoint, in picture: CGRect, rotation: AppleDisplayRotation) -> CGPoint? {
-    guard let size = devicePixelSize,
-          let fraction = AppleDeviceTouchMapping.frameFraction(of: location, in: picture, rotation: rotation)
-    else { return nil }
-    return AppleDeviceTouchMapping.devicePoint(frameFraction: fraction, metrics: size)
-  }
-
-  /// A live finger on the picture. An `end` always goes out, so a finger is
-  /// never left down.
-  func touch(_ phase: AppleTouchPhase, at point: CGPoint) {
-    guard mode == .controlling || phase == .end else { return }
-    let now = Date()
-    lastControlActivity = now
-    if phase == .begin { stream.latency.gestureSent(at: now) }
-    liveTouch.push(phase, at: point)
   }
 
   func type(_ text: String) {
@@ -461,10 +523,21 @@ final class AndroidDeviceViewerModel: ObservableObject {
     }
   }
 
-  private func sendTouchNow(_ phase: AppleTouchPhase, at point: CGPoint) async {
+  private func sendTouchNow(_ phase: AppleTouchPhase, at point: CGPoint, second: CGPoint?) async {
     guard let syncService else { return }
+    var events = [AndroidTouchEvent(phase: phase, at: point)]
+    if let at = second ?? commandSecond {
+      let lifts = phase == .end || second == nil
+      if lifts {
+        // A pair that began in this very call never went down.
+        if commandSecond != nil { events.append(AndroidTouchEvent(phase: .end, at: at, pointerId: 1)) }
+      } else {
+        events.append(AndroidTouchEvent(phase: commandSecond == nil ? .begin : .move, at: at, pointerId: 1))
+      }
+      commandSecond = lifts ? nil : at
+    }
     do {
-      try await syncService.sendAndroidTouch(laneId: laneId, events: [AndroidTouchEvent(phase: phase, at: point)])
+      try await syncService.sendAndroidTouch(laneId: laneId, events: events)
     } catch {
       inputFailed(error)
     }
@@ -495,28 +568,38 @@ final class AndroidDeviceViewerModel: ObservableObject {
     return CGSize(width: min(lcd.width, lcd.height), height: max(lcd.width, lcd.height))
   }
 
-  private func connect() async {
+  private func connect(keepPicture: Bool = false) async {
     guard stream.started, let syncService else { return }
+    live.suspend()
     guard syncService.supportsAndroidDeviceStream(laneId: laneId) else {
+      stream.retainedPicture = false
       stream.health.markUnsupported()
       return
     }
     // A brain with no stream relay says so in the status: no ticket to ask for.
     if status?.liveView == false {
       liveViewMissing = true
+      stream.retainedPicture = false
       stream.health.markUnsupported()
       return
     }
     liveViewMissing = false
-    stream.health.requestTicket()
+    // The kept picture says enough; no words over it for a short reconnect.
+    if !keepPicture { stream.health.requestTicket() }
     let ticket: AppleStreamTicket
     do {
       ticket = try await syncService.requestAndroidStreamTicket(laneId: laneId)
     } catch {
       guard stream.started else { return }
-      if androidErrorCode(error) == androidNotRunningCode {
+      let off = androidErrorCode(error) == androidNotRunningCode
+      // The sync link often drops together with the video, and comes back a
+      // moment later: the picture stays for the tries that are left.
+      if !off, keepPicture, stream.scheduleAutoRetry(transient: true, keepPicture: true) { return }
+      stream.retainedPicture = false
+      if off {
         // Watching never boots the emulator: the view offers Start. The
         // status poll connects once the emulator reads booted.
+        endControl(notice: "The emulator stopped. You're watching.")
         deviceOff = true
         stream.health.reset()
         return
@@ -529,14 +612,28 @@ final class AndroidDeviceViewerModel: ObservableObject {
     guard stream.started, !Task.isCancelled else { return }
     deviceOff = false
     stream.ticket = ticket
-    if let size = Self.initialPixelSize(status: status, ticket: ticket) {
+    if !keepPicture, let size = Self.initialPixelSize(status: status, ticket: ticket) {
       stream.contentPixelSize = size
     }
     // The machine that minted the ticket is the one to dial.
     stream.openSocket(
       ticket,
       endpoint: syncService.appleStreamEndpoint(laneId: laneId),
-      unreachableMessage: "The computer sent an address this phone can't reach."
+      unreachableMessage: "The computer sent an address this phone can't reach.",
+      keepPicture: keepPicture
     )
+  }
+}
+
+extension AndroidDeviceViewerModel: DeviceTouchModel {
+  var commandSize: CGSize? { devicePixelSize }
+  /// The picture has one panel at a time, and its size says which.
+  var touchScreenID: Int? { nil }
+  var usesMultiTouch: Bool { stream.ticket?.multiTouch == true }
+
+  func noteTouch(begins: Bool) {
+    let now = Date()
+    lastControlActivity = now
+    if begins { stream.latency.gestureSent(at: now) }
   }
 }

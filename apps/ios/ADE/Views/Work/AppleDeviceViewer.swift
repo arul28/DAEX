@@ -210,9 +210,9 @@ struct AppleDeviceViewer: View {
   /// held, and the window that follows the guest.
   private func phoneModifiers<Content: View>(_ content: Content) -> some View {
     content
-      .duoRawHinge(isEnabled: mirrorsPhone) { [model] angle in model.phoneHinge(angle) }
+      .duoRawHinge(isEnabled: mirrorsPhone) { [model] angle in model.live.phoneHinge(angle) }
       .onChange(of: phoneState, initial: true) { _, next in
-        model.phoneHeld(
+        model.live.phoneHeld(
           inner: next.inner,
           orientation: next.orientation,
           roundedAngle: duo.hingeAngle,
@@ -540,7 +540,7 @@ struct AppleDeviceViewer: View {
     .gesture(stageGesture(picture: rect, rotation: turn), isEnabled: !(controlling && model.usesTouchSurface))
     .overlay {
       if controlling, model.usesTouchSurface, let rect {
-        SimulatorTouchSurface(
+        DeviceTouchSurface(
           model: model,
           rect: rect,
           rotation: turn,
@@ -1124,118 +1124,3 @@ struct AppleViewerPreviewPicture: View {
   }
 }
 #endif
-
-/// Contacts keep their original identities. Adding a second finger upgrades
-/// the held gesture in place. Lifting either ends the pair, so the remaining
-/// finger cannot become an accidental tap or drag.
-///
-/// Each sample keeps the time that the screen took it, the lift's included: a
-/// flick is the speed of its last few samples.
-private struct SimulatorTouchSurface: View {
-  let model: AppleDeviceViewerModel
-  let rect: CGRect
-  let rotation: AppleDisplayRotation
-  /// The simulator's display that is on. A gesture stays on the one it began on.
-  let panel: String?
-  let mark: (CGPoint) -> Void
-  @Environment(\.scenePhase) private var scenePhase
-  @State private var contacts = Contacts()
-
-  /// How far beside the picture a finger may land and still count as on its
-  /// edge: a swipe from the edge of the glass starts on the bezel.
-  private static let edgeReach: CGFloat = 22
-
-  private final class Contacts {
-    var ids: [Int] = []
-    /// Where each finger is, as a fraction of the raw frame.
-    var points: [Int: CGPoint] = [:]
-    var blocked: Set<Int> = []
-  }
-
-  var body: some View {
-    MacDesktopTimedTouchSurface { phase, touches in
-      switch phase {
-      case .began: began(touches)
-      case .moved: model.moveTouch(track(touches))
-      case .ended: ended(touches)
-      case .cancelled:
-        finish()
-        contacts.blocked.removeAll()
-      }
-    }
-    .onChange(of: panel) { _, _ in finish() }
-    .onChange(of: scenePhase) { _, phase in
-      if phase != .active {
-        finish()
-        contacts.blocked.removeAll()
-      }
-    }
-    .onDisappear { finish() }
-  }
-
-  private func began(_ touches: [MacDesktopTimedTouch]) {
-    for touch in touches {
-      if contacts.ids.contains(touch.id) {
-        model.moveTouch(track([touch]))
-        continue
-      }
-      guard contacts.blocked.isEmpty, contacts.ids.count < (model.usesMultiTouch ? 2 : 1),
-            rect.insetBy(dx: -Self.edgeReach, dy: -Self.edgeReach).contains(touch.location)
-      else {
-        contacts.blocked.insert(touch.id)
-        continue
-      }
-      contacts.ids.append(touch.id)
-      let samples = track([touch])
-      if contacts.ids.count == 1, let first = samples.first {
-        model.beginTouch(first)
-      } else {
-        model.moveTouch(samples)
-      }
-      mark(touch.location)
-    }
-  }
-
-  private func ended(_ touches: [MacDesktopTimedTouch]) {
-    let lifted = Set(touches.map(\.id))
-    if !lifted.isDisjoint(with: contacts.ids) {
-      model.endTouch(track(touches), cancelled: false)
-      forget()
-    }
-    contacts.blocked.subtract(lifted)
-  }
-
-  /// Ends the gesture where it is, without a tap or a flick.
-  private func finish() {
-    if let sample = sample(at: ProcessInfo.processInfo.systemUptime) {
-      model.endTouch([sample], cancelled: true)
-    }
-    forget()
-  }
-
-  private func forget() {
-    contacts.blocked.formUnion(contacts.ids)
-    contacts.ids.removeAll()
-    contacts.points.removeAll()
-  }
-
-  /// Moves the fingers through `touches`, oldest first. Two fingers that the
-  /// screen took at the same moment make one sample.
-  private func track(_ touches: [MacDesktopTimedTouch]) -> [AppleLiveTouchSample] {
-    var samples: [AppleLiveTouchSample] = []
-    for touch in touches where contacts.ids.contains(touch.id) {
-      guard let point = AppleDeviceTouchMapping.frameFraction(of: touch.location, in: rect, rotation: rotation) else { continue }
-      contacts.points[touch.id] = point
-      guard let next = sample(at: touch.timestamp) else { continue }
-      if samples.last?.at == next.at { samples.removeLast() }
-      samples.append(next)
-    }
-    return samples
-  }
-
-  private func sample(at time: TimeInterval) -> AppleLiveTouchSample? {
-    let points = contacts.ids.compactMap { contacts.points[$0] }
-    guard let first = points.first else { return nil }
-    return AppleLiveTouchSample(at: time, first: first, second: points.count == 2 ? points[1] : nil)
-  }
-}

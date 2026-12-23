@@ -15,16 +15,6 @@ struct AppleViewerSpeed: Equatable {
   var skipped: Int?
 }
 
-/// How this viewer's touches and folds reach the simulator.
-enum AppleLiveInput {
-  /// As sync commands: an older host, or one that refused.
-  case unavailable
-  /// The host was asked and has not answered. Touches are commands until then.
-  case asking
-  /// On the video socket.
-  case active
-}
-
 // MARK: - Model
 
 /// Owns the ticket, the socket, the decoder, the health clock and the mode.
@@ -38,20 +28,12 @@ final class AppleDeviceViewerModel: ObservableObject {
     didSet {
       guard mode != oldValue, let syncService else { return }
       agentHold.set(mode == .controlling, chatSessionId: chatSessionId, noun: "simulator", using: syncService)
-      if mode == .controlling { startLease() } else { endLease() }
+      if mode == .controlling { startLiveInput() } else { live.end() }
     }
   }
   /// Whether touches and the hinge go out on the video socket. An older host
   /// does not take them there and gets commands, as before.
-  @Published private(set) var liveInput: AppleLiveInput = .unavailable {
-    didSet { followPhone() }
-  }
-  private var leaseTask: Task<Void, Never>?
-  /// Fires at the host lease's hard deadline so a hung renewal RPC cannot leave
-  /// `liveInput == .active` after the host has already expired the grant.
-  private var leaseExpiryTask: Task<Void, Never>?
-  /// Whose lease `leaseTask` asks for. The host names each socket anew.
-  private var leaseViewerId: String?
+  @Published private(set) var liveInput: AppleLiveInput = .unavailable
   private let agentHold = DeviceAgentHold()
   /// A sentence the view flashes once (control ended, a gesture refused).
   @Published private(set) var notice: String?
@@ -85,36 +67,38 @@ final class AppleDeviceViewerModel: ObservableObject {
   }
   /// When the person last touched the picture while controlling.
   private var lastControlActivity = Date()
-  /// A few moves at once: the host takes input in arrival order, and one that
-  /// waited for each answer moved the finger once per round trip.
-  private lazy var liveTouch = AppleLiveTouchSender(movesInFlight: 4) { [weak self] phase, point, second in
-    await self?.sendNow(.touch(phase: phase, at: point, second: second))
-  }
-  private lazy var liveGesture = AppleLiveGestureSender { [weak self] gestureId, phase, screenId, samples in
-    self?.stream.socket.sendLiveTouch(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples)
-  }
-  /// The gesture under the finger went out on the socket. It ends the way it
-  /// began, whatever happens to the lease meanwhile.
-  private var gestureIsLive = false
-  /// The phone's own fold. Not published: it changes with every sensor reading
-  /// and nothing on screen draws it.
-  private var phoneHold = ApplePhoneHold()
-  private var mirrorsPhone = false
-  /// `phoneHold.angle` came from the sensor since the phone began to lead.
-  private var readHinge = false
-  private lazy var hingeMirror = AppleLiveHingeMirror(output: .init(
-    send: { [weak self] angle, panel, orientation, pose in
-      self?.stream.socket.sendLiveHinge(angle: angle, panel: panel, orientation: orientation, pose: pose)
+  /// Touches and the phone's hinge on the video socket, else as commands.
+  private(set) lazy var live = DeviceLiveInput(
+    socket: { [weak self] in self?.stream.socket },
+    // A few moves at once: the host takes input in arrival order, and one that
+    // waited for each answer moved the finger once per round trip.
+    commands: AppleLiveTouchSender(movesInFlight: 4) { [weak self] phase, point, second in
+      await self?.sendNow(.touch(phase: phase, at: point, second: second))
     },
-    commit: { [weak self] target in
-      // The last commanded fold is not where the simulator is any more: the
-      // socket moved it since.
-      self?.lastFold = nil
-      self?.mirrorFold(target)
+    hinge: .init(
+      send: { [weak self] angle, panel, orientation, pose in
+        self?.stream.socket.sendLiveHinge(angle: angle, panel: panel, orientation: orientation, pose: pose)
+      },
+      commit: { [weak self] target in
+        // The last commanded fold is not where the simulator is any more: the
+        // socket moved it since.
+        self?.lastFold = nil
+        self?.mirrorFold(target)
+      },
+      shownPanel: { [weak self] in self?.activeScreenName },
+      moved: { [weak self] in self?.noteControlActivity() }
+    ),
+    grant: { [weak self] viewerId, revoke in
+      guard let self, let syncService else { return nil }
+      let (lane, udid, chat) = (self.laneId, self.status?.device?.udid, self.inputChatSessionId)
+      return {
+        await syncService.grantDeviceControl(
+          .apple, laneId: lane, viewerId: viewerId, deviceUdid: udid, chatSessionId: chat, revoke: revoke
+        )
+      }
     },
-    shownPanel: { [weak self] in self?.activeScreenName },
-    moved: { [weak self] in self?.noteControlActivity() }
-  ))
+    onChange: { [weak self] state in self?.liveInput = state }
+  )
   /// Fold mirroring: one fold in flight, the newest target waiting behind it.
   private lazy var folds = LatestOnlySender<AppleFoldTarget> { [weak self] target in
     await self?.sendFold(target) ?? false
@@ -140,7 +124,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     stream.onWillChange = { [weak self] in self?.objectWillChange.send() }
     stream.dial = { [weak self] keepPicture in await self?.connect(keepPicture: keepPicture) }
     // The host knows this socket by a new id, which holds no lease yet.
-    stream.onSocketOpen = { [weak self] in self?.startLease() }
+    stream.onSocketOpen = { [weak self] in self?.startLiveInput() }
   }
 
   #if DEBUG
@@ -191,7 +175,7 @@ final class AppleDeviceViewerModel: ObservableObject {
         self.stream.health.reset()
         return
       }
-      self.suspendLease()
+      self.live.suspend()
       // A transient drop while streaming keeps the last picture and Control mode
       // alive through the soft recovery grace window instead of kicking the user out.
       if self.stream.scheduleAutoRetry(
@@ -442,123 +426,9 @@ final class AppleDeviceViewerModel: ObservableObject {
     lastControlActivity = Date()
   }
 
-  // MARK: Live input
-
-  /// Asks the host to take this viewer's touches and folds on the video
-  /// socket, and asks again every `leaseRenewal` while the person controls.
-  private func startLease() {
-    leaseTask?.cancel()
-    leaseTask = nil
-    leaseExpiryTask?.cancel()
-    leaseExpiryTask = nil
-    guard mode == .controlling, let syncService, let ticket = stream.ticket,
-          ticket.liveInput == true, let viewerId = ticket.viewerId, !viewerId.isEmpty
-    else {
-      dropLiveInput(to: .unavailable)
-      return
-    }
-    if leaseViewerId != viewerId || liveInput != .active { dropLiveInput(to: .asking) }
-    leaseViewerId = viewerId
-    leaseTask = Task { [weak self] in
-      let clock = ContinuousClock()
-      var ends: ContinuousClock.Instant?
-      while !Task.isCancelled {
-        // Counted from before the question, so the phone's idea of the end is
-        // never later than the host's.
-        let asked = clock.now
-        let granted = await self?.askLease(viewerId, using: syncService) ?? false
-        guard !Task.isCancelled, let self else { return }
-        if granted {
-          let deadline = asked + Self.leaseLength
-          ends = deadline
-          self.armLeaseExpiry(at: deadline, clock: clock)
-          if liveInput != .active { liveInput = .active }
-        } else if ends.map({ clock.now + Self.leaseRetry >= $0 }) ?? true {
-          ends = nil
-          dropLiveInput(to: .unavailable)
-        }
-        try? await Task.sleep(for: granted || ends == nil ? Self.leaseRenewal : Self.leaseRetry)
-      }
-    }
-  }
-
-  private func armLeaseExpiry(at deadline: ContinuousClock.Instant, clock: ContinuousClock) {
-    leaseExpiryTask?.cancel()
-    leaseExpiryTask = Task { [weak self] in
-      try? await clock.sleep(until: deadline)
-      guard !Task.isCancelled, let self else { return }
-      if self.liveInput == .active { self.dropLiveInput(to: .unavailable) }
-    }
-  }
-
-  /// The socket is gone, and the lease with it. The next one asks again.
-  private func suspendLease() {
-    leaseTask?.cancel()
-    leaseTask = nil
-    leaseExpiryTask?.cancel()
-    leaseExpiryTask = nil
-    if liveInput == .active { dropLiveInput(to: .asking) }
-  }
-
-  /// Gives the lease back: the host lifts a finger that is still down.
-  private func endLease() {
-    leaseTask?.cancel()
-    leaseTask = nil
-    leaseExpiryTask?.cancel()
-    leaseExpiryTask = nil
-    dropLiveInput(to: .unavailable)
-    guard let viewerId = leaseViewerId, let syncService else { return }
-    leaseViewerId = nil
-    Task { _ = await askLease(viewerId, revoke: true, using: syncService) }
-  }
-
-  private func askLease(_ viewerId: String, revoke: Bool = false, using syncService: SyncService) async -> Bool {
-    await syncService.grantAppleControl(
-      laneId: laneId,
-      viewerId: viewerId,
-      deviceUdid: status?.device?.udid,
-      chatSessionId: inputChatSessionId,
-      revoke: revoke
-    )
-  }
-
-  private func dropLiveInput(to next: AppleLiveInput) {
-    if next != .active {
-      leaseExpiryTask?.cancel()
-      leaseExpiryTask = nil
-    }
-    liveGesture.cancel()
-    // Also stops the hinge.
-    if liveInput != next { liveInput = next }
-  }
-
-  /// The host forgets a lease after `leaseLength`. Two renewals fit in it.
-  private static let leaseLength: Duration = .seconds(30)
-  private static let leaseRenewal: Duration = .seconds(15)
-  private static let leaseRetry: Duration = .seconds(3)
-
-  /// The phone's hinge at the sensor's own rate. Publishes nothing.
-  func phoneHinge(_ angle: Double?) {
-    readHinge = true
-    phoneHold.angle = angle
-    hingeMirror.update(phoneHold)
-  }
-
-  /// Which display of the phone is on and how it is held, and whether the
-  /// simulator follows it live. The sensor reports changes only, so
-  /// `roundedAngle` stands in for the hinge until its first reading.
-  func phoneHeld(inner: Bool, orientation: String?, roundedAngle: Double?, mirrors: Bool) {
-    if !mirrors { readHinge = false }
-    if !readHinge { phoneHold.angle = roundedAngle }
-    phoneHold.inner = inner
-    phoneHold.orientation = orientation
-    mirrorsPhone = mirrors
-    hingeMirror.update(phoneHold)
-    followPhone()
-  }
-
-  private func followPhone() {
-    if mirrorsPhone, liveInput == .active { hingeMirror.start() } else { hingeMirror.stop() }
+  /// Asks the host to take this viewer's touches and folds on the video socket.
+  private func startLiveInput() {
+    live.start(ticket: mode == .controlling && syncService != nil ? stream.ticket : nil)
   }
 
   func beginControl() {
@@ -580,7 +450,7 @@ final class AppleDeviceViewerModel: ObservableObject {
   func endControl(notice: String? = nil) {
     guard mode == .controlling else { return }
     folds.cancel()
-    // Also gives the lease back.
+    // Also gives the live input lease back.
     mode = .watching
     if let notice { self.notice = notice }
     appleViewerLog.notice("control off lane=\(self.laneId, privacy: .public)")
@@ -603,62 +473,6 @@ final class AppleDeviceViewerModel: ObservableObject {
   /// Whether the picture takes raw touches: for a second finger, or for the
   /// time of each sample.
   var usesTouchSurface: Bool { usesMultiTouch || (usesLiveTouch && stream.ticket?.liveInput == true) }
-
-  /// A finger, or a pair, lands on the picture.
-  func beginTouch(_ sample: AppleLiveTouchSample) {
-    guard mode == .controlling else { return }
-    gestureIsLive = liveInput == .active
-    guard gestureIsLive else { return command(.begin, sample) }
-    let now = Date()
-    lastControlActivity = now
-    stream.latency.gestureSent(at: now)
-    liveGesture.begin(sample, screenID: stream.frameScreenID.map(Int.init))
-  }
-
-  /// Every point that the screen took since the last call, oldest first.
-  func moveTouch(_ samples: [AppleLiveTouchSample]) {
-    guard mode == .controlling, let last = samples.last else { return }
-    guard gestureIsLive else { return command(.move, last) }
-    lastControlActivity = Date()
-    liveGesture.move(samples)
-  }
-
-  /// The finger lifts. `samples` end where it did; a gesture the phone took
-  /// back (`cancelled`) lifts without a tap or a flick.
-  func endTouch(_ samples: [AppleLiveTouchSample], cancelled: Bool) {
-    guard gestureIsLive else {
-      if let last = samples.last {
-        command(.end, last)
-      } else {
-        liveTouch.liftIfHeld()
-      }
-      return
-    }
-    if cancelled { liveGesture.cancel() } else { liveGesture.end(samples) }
-  }
-
-  /// The same finger as an `apple.input` command, in device points.
-  private func command(_ phase: AppleTouchPhase, _ sample: AppleLiveTouchSample) {
-    guard let metrics = pointMetrics else {
-      if phase == .end { liveTouch.liftIfHeld() }
-      return
-    }
-    touch(
-      phase,
-      at: AppleDeviceTouchMapping.devicePoint(frameFraction: sample.first, metrics: metrics),
-      second: sample.second.map { AppleDeviceTouchMapping.devicePoint(frameFraction: $0, metrics: metrics) }
-    )
-  }
-
-  /// A live finger on the picture. The latency clock starts when it lands.
-  /// An `end` always goes out, so a finger is never left down.
-  func touch(_ phase: AppleTouchPhase, at point: CGPoint, second: CGPoint? = nil) {
-    guard mode == .controlling || phase == .end else { return }
-    let now = Date()
-    lastControlActivity = now
-    if phase == .begin { stream.latency.gestureSent(at: now) }
-    liveTouch.push(phase, at: point, second: second)
-  }
 
   func send(gesture: AppleDeviceGesture, endingAt end: CGPoint) {
     let now = Date()
@@ -775,7 +589,7 @@ final class AppleDeviceViewerModel: ObservableObject {
   private func connect(keepPicture requestedKeepPicture: Bool = false) async {
     guard stream.started else { return }
     guard let syncService else { return }
-    suspendLease()
+    live.suspend()
     guard syncService.supportsAppleDeviceStream(laneId: laneId) else {
       stream.retainedPicture = false
       stream.health.markUnsupported()
@@ -945,5 +759,16 @@ final class DeviceAgentHold {
     guard modes.contains(.inline) else { return false }
     _ = try await service.steerChatSession(sessionId: sessionId, text: text, dispatchMode: "inline")
     return true
+  }
+}
+
+extension AppleDeviceViewerModel: DeviceTouchModel {
+  var commandSize: CGSize? { pointMetrics }
+  var touchScreenID: Int? { stream.frameScreenID.map(Int.init) }
+
+  func noteTouch(begins: Bool) {
+    let now = Date()
+    lastControlActivity = now
+    if begins { stream.latency.gestureSent(at: now) }
   }
 }

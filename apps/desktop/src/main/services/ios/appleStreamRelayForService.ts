@@ -66,7 +66,13 @@ export type AppleStreamOwningService = {
   liftStreamBitrateCap?: (args: { laneId: string }) => Promise<unknown>;
   /** Re-cap the capture that is running now, and never start one. Pacing uses it. */
   capLiveStream?: (args: { laneId: string; bitrateKbps: number; profile?: "local" | "remote" }) => Promise<unknown>;
-  /** Ask the helper's active encoder for an immediate IDR without tearing down VTCompressionSession. */
+  /**
+   * Set when each cap change restarts the encoder (Android), at most once in
+   * this time. The relay then takes no small steps, waits this long between
+   * two steps down, and lets the restart bring the keyframe.
+   */
+  capRestartIntervalMs?: number;
+  /** Ask the running encoder for a keyframe now, without ending the stream. */
   requestStreamKeyframe?: (args: { laneId: string; profile?: "local" | "remote" }) => Promise<{ applied: boolean }>;
   /** A foldable's pose now, read when the relay opens its capture. */
   getPosture?: (args: { laneId: string }) => Promise<AppleDevicePosture>;
@@ -147,9 +153,10 @@ export function createAppleStreamRelayForService(deps: {
     requestKeyframe: requestStreamKeyframe
       ? ({ laneId }) => requestStreamKeyframe({ laneId, profile: openedProfiles.get(laneId) ?? "remote" })
       : undefined,
-    // A service with no keyframe command (Android) restarts its encoder for
-    // each cap, so a small step would cost more than the lag it removes.
-    softBitrateSteps: requestStreamKeyframe != null,
+    // A service that restarts its encoder for each cap would lose more to a
+    // small step than the lag it removes.
+    softBitrateSteps: requestStreamKeyframe != null && deps.service.capRestartIntervalMs == null,
+    capRestartIntervalMs: deps.service.capRestartIntervalMs,
     // Live input drives only the device the lane holds now, and only while no
     // other chat claimed it: what `apple.input` checks, on every message.
     liveInputAllowed: ({ laneId, deviceUdid, chatSessionId }) => {

@@ -168,7 +168,8 @@ struct AndroidTouchEvent: Equatable {
   }
 
   /// The event for one phase of a finger at a device point.
-  init(phase: AppleTouchPhase, at point: CGPoint) {
+  init(phase: AppleTouchPhase, at point: CGPoint, pointerId: Int = 0) {
+    self.pointerId = pointerId
     switch phase {
     case .begin: action = .down
     case .move: action = .move

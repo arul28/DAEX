@@ -175,6 +175,7 @@ export type AppleStreamTicketIssuer = {
   resolveRemoteCodec?(laneId: string, requestedCodec?: "h264" | "hevc" | null): "h264" | "hevc";
   /** Live input on the stream socket. Absent from relays that predate it. */
   liveInputAvailable?(): boolean;
+  controlAllowed?(args: { laneId: string; deviceUdid: string; chatSessionId: string | null }): boolean;
   grantControl?(args: {
     viewerId: string;
     laneId: string;

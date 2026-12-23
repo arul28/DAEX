@@ -8132,7 +8132,9 @@ function registerAndroidRemoteCommands({ args, register }: RemoteCommandRegistra
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, as in `registerAppleRemoteCommands`.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 

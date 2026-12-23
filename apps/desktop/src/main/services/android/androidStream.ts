@@ -107,6 +107,15 @@ export type AndroidStreamStartArgs = {
   logger?: Logger | null;
 };
 
+/** One finger of a live gesture. The point is a fraction of the video frame. */
+export type AndroidLiveFinger = { action: "down" | "move" | "up"; slot: 0 | 1; x: number; y: number };
+
+/**
+ * The live fingers' pointer ids. The server takes any id, so these stay clear
+ * of a browser's or a phone's own (0 and up) and of scrcpy's special ones.
+ */
+const LIVE_POINTER_IDS = [-101n, -102n] as const;
+
 const DECODER_IDLE_TIMEOUT_MS = 60_000;
 const HASH_FRAME_WIDTH = 160;
 const HASH_FRAME_HEIGHT = 320;
@@ -965,6 +974,45 @@ export function createAndroidStreamHub() {
           videoHeight: video.height,
         }),
       ]);
+    },
+
+    /** The size of the picture the viewers see now, in video pixels. */
+    videoSize(serial: string): { width: number; height: number } | null {
+      const device = devices.get(serial);
+      const config = device && !device.stopped ? device.builder.currentConfig() : null;
+      return config ? { width: config.width, height: config.height } : null;
+    },
+
+    /**
+     * Fingers of a live gesture, in one write. Fractions of the frame need no
+     * display size, so this never waits for one. False when the stream cannot
+     * take them now.
+     */
+    sendLiveFingers(serial: string, fingers: readonly AndroidLiveFinger[]): boolean {
+      const device = devices.get(serial);
+      const video = device?.builder.currentConfig();
+      const control = device?.session?.control;
+      if (!device || device.stopped || !video || !control?.isOpen()) return false;
+      if (fingers.some((finger) => finger.action !== "move")) markStreamInput(device);
+      void control.send(fingers.map((finger) => encodeInjectTouch({
+        action: finger.action,
+        pointerId: LIVE_POINTER_IDS[finger.slot],
+        x: Math.min(video.width - 1, finger.x * video.width),
+        y: Math.min(video.height - 1, finger.y * video.height),
+        videoWidth: video.width,
+        videoHeight: video.height,
+      }))).catch(() => undefined);
+      return true;
+    },
+
+    /**
+     * Asks for a keyframe now. scrcpy has no lighter way than restarting its
+     * encoder on the same session, so the stream server lets one run at a
+     * time. False when no stream runs.
+     */
+    requestKeyframe(serial: string): boolean {
+      const device = devices.get(serial);
+      return Boolean(device && !device.stopped && !device.failure && streamServer?.requestKeyframe(serial));
     },
 
     /** Presses and releases one hardware key. Back also wakes a dark screen. */

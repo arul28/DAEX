@@ -448,7 +448,10 @@ export function createAppleStreamBitrateAdapter(deps: {
   ceilingKbps: () => number | null;
   /** Re-cap the running capture. `kbps` is always a real cap. */
   apply: (kbps: number, generation: number) => void;
+  /** The shortest time between two steps down, when an encoder needs longer than the default to take one. */
+  lowerIntervalMs?: number;
 }): AppleStreamBitrateAdapter {
+  const lowerIntervalMs = Math.max(BITRATE_LOWER_INTERVAL_MS, deps.lowerIntervalMs ?? 0);
   /** Last cap confirmed by the helper below the configured ceiling; null when untouched. */
   let confirmedAdaptiveKbps: number | null = null;
   /** Single in-flight cap RPC awaiting helper settlement, or null when idle. */
@@ -540,7 +543,7 @@ export function createAppleStreamBitrateAdapter(deps: {
       const at = deps.now();
       noteOvershoot(at);
       lastStallAt = at;
-      if (lastChangeAt != null && !lastChangeWasSoft && at - lastChangeAt < BITRATE_LOWER_INTERVAL_MS) return;
+      if (lastChangeAt != null && !lastChangeWasSoft && at - lastChangeAt < lowerIntervalMs) return;
       const ceiling = deps.ceilingKbps();
       if (ceiling == null) return;
       const current = activeAdaptiveKbps() ?? ceiling;
