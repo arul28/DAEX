@@ -2294,6 +2294,8 @@ app.whenReady().then(async () => {
   // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
   // zero double-counting between JS layer strikes and native shell rollback.
   const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  // The version this process booted. A project or connection opened later reads
+  // `effectiveAppVersion` itself: a renderer-only layer can raise it without a relaunch.
   const runningAppVersion = effectiveAppVersion(app.getVersion());
   const runningShellVersion = shellAppVersion(app.getVersion());
   const runningLayerApplied = isLayerApplied();
@@ -6231,7 +6233,7 @@ app.whenReady().then(async () => {
     const db = await measureProjectInitStep("db_open", () =>
       openKvDb(adePaths.dbPath, logger, {
         hasSyncPeers,
-        appVersion: shippedVersionOrNull(runningAppVersion),
+        appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
       }),
     );
     recordLocalProjectDatabaseIdentity(projectRoot, logger);
@@ -7019,7 +7021,7 @@ app.whenReady().then(async () => {
         });
       },
       diskPressureMonitor,
-      appVersion: runningAppVersion,
+      appVersion: effectiveAppVersion(app.getVersion()),
       terminalShellPreferences: terminalShellPreferenceStoreFor(resolveMachineAdeDir(), logger),
       loadPty,
       disposePtyBackend: ptyBackend?.dispose,
@@ -7332,7 +7334,7 @@ app.whenReady().then(async () => {
       ctoStateService,
       ctoMemoryService,
       logger,
-      appVersion: runningAppVersion,
+      appVersion: effectiveAppVersion(app.getVersion()),
       getAdeCliAgentEnv: adeCliService.agentEnv,
       getSessionGithubEnv: (env) => githubService.peekSessionGithubEnv(env),
       getLocalGitHubToken: () => githubService.getGitTransportTokenOrThrowAsync(),
@@ -8407,7 +8409,7 @@ app.whenReady().then(async () => {
       projectRoot,
       projectId,
       runtimeProjectId: recentProjectInspectionForRoot(projectRoot)?.projectId ?? projectId,
-      appVersion: runningAppVersion,
+      appVersion: effectiveAppVersion(app.getVersion()),
       localDeviceIdPath: path.join(machineAdeLayout.secretsDir, "sync-device-id"),
       fileService,
       laneService,
@@ -9001,7 +9003,7 @@ app.whenReady().then(async () => {
         let stop: ReturnType<typeof startJsonRpcServer> | null = null;
         const rpcHandler = createAdeRpcRequestHandler({
           runtime: rpcRuntime,
-          serverVersion: runningAppVersion,
+          serverVersion: effectiveAppVersion(app.getVersion()),
         });
         stop = startJsonRpcServer(rpcHandler, transport, {
           nonFatal: true,
@@ -9276,7 +9278,7 @@ app.whenReady().then(async () => {
           // The machine runtime owns sync and the real storage doctor in this mode;
           // this dormant fallback has no authoritative local peer signal.
           hasSyncPeers: () => true,
-          appVersion: shippedVersionOrNull(runningAppVersion),
+          appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
         })),
       import("./services/storage/storageInsightsService"),
       import("./services/storage/diskPressure"),
