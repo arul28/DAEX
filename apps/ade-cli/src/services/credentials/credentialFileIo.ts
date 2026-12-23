@@ -7,7 +7,7 @@ import {
   tryClaimLockFile,
   type LockFileClaim,
 } from "../../../../desktop/src/main/services/shared/lockFile";
-import { throwUnlessFsyncUnsupported } from "../../../../desktop/src/main/services/shared/layers/layerFileIo";
+import { errorCodeOf, retryWindowsSyncLock, throwUnlessFsyncUnsupported } from "../../../../desktop/src/main/services/shared/layers/layerFileIo";
 
 /**
  * File-level plumbing shared by everything that reads or writes an ADE
@@ -42,17 +42,25 @@ export const CREDENTIAL_FILE_LOCK_TIMEOUT_MS = 15_000;
 export const CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS = 3_000;
 /**
  * After one full wait for a lock, synchronous ones try once and do not wait for
- * this long. Callers write several keys in a row (a sign-out writes five), often
- * right after `waitUntilWritable`, and each would otherwise stop the thread
- * again for the same holder.
+ * this long, while the same lock file is there. Callers write several keys in a
+ * row (a sign-out writes five), often right after `waitUntilWritable`, and each
+ * would otherwise stop the thread again for the same holder.
  */
 const SYNC_WAIT_PAUSE_MS = 30_000;
-const lastTimeouts = new Map<string, { atMs: number; waitedMs: number }>();
+const lastTimeouts = new Map<string, { atMs: number; waitedMs: number; lock: CredentialFileStatSnapshot }>();
 
-/** Whether a wait at least this long for the lock failed a moment ago. */
+/** Null also when it cannot be read: a folder that Windows refuses has no lock file, and gets the pause too. */
+const readLockStat = (lockPath: string): CredentialFileStatSnapshot => readCredentialFileStatSnapshot(lockPath) ?? null;
+
+function rememberTimeout(lockPath: string, waitedMs: number): void {
+  lastTimeouts.set(lockPath, { atMs: performance.now(), waitedMs, lock: readLockStat(lockPath) });
+}
+
+/** Whether a wait at least this long for this same lock file failed a moment ago. */
 function waitedInVain(lockPath: string, waitMs: number): boolean {
   const last = lastTimeouts.get(lockPath);
-  return last !== undefined && last.waitedMs >= waitMs && performance.now() - last.atMs < SYNC_WAIT_PAUSE_MS;
+  return last !== undefined && last.waitedMs >= waitMs && performance.now() - last.atMs < SYNC_WAIT_PAUSE_MS
+    && isSameCredentialFileStat(readLockStat(lockPath), last.lock);
 }
 const LOCK_RETRY_MS = 25;
 
@@ -154,6 +162,31 @@ async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
   }
 }
 
+/** Removes a file this process made. The error that led here is the one to report. */
+function removeQuietly(filePath: string): void {
+  try { retryWindowsSyncLock(() => fs.rmSync(filePath, { force: true })); } catch { /* see above */ }
+}
+
+/** Writes and flushes a file, or throws the first error and leaves no file. */
+function writeFlushed(filePath: string, contents: string | Buffer, flags: "w" | "wx"): void {
+  const fd = fs.openSync(filePath, flags, 0o600);
+  try {
+    fs.writeFileSync(fd, contents);
+    syncFileData(fd);
+  } catch (error) {
+    try { fs.closeSync(fd); } catch { /* preserve the write error */ }
+    removeQuietly(filePath);
+    throw error;
+  }
+  try {
+    fs.closeSync(fd);
+  } catch (error) {
+    removeQuietly(filePath);
+    throw error;
+  }
+  ensureMode600(filePath);
+}
+
 export function writeFileAtomic(
   filePath: string,
   contents: string | Buffer,
@@ -161,22 +194,7 @@ export function writeFileAtomic(
 ): void {
   ensureDirMode700(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const fd = fs.openSync(tmpPath, "w", 0o600);
-  try {
-    fs.writeFileSync(fd, contents);
-    syncFileData(fd);
-  } catch (error) {
-    try { fs.closeSync(fd); } catch { /* preserve the write error */ }
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* preserve the write error */ }
-    throw error;
-  }
-  try {
-    fs.closeSync(fd);
-  } catch (error) {
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* preserve the close error */ }
-    throw error;
-  }
-  ensureMode600(tmpPath);
+  writeFlushed(tmpPath, contents, "w");
   try {
     if (options.retryOnWindows === false) {
       fs.renameSync(tmpPath, filePath);
@@ -192,6 +210,12 @@ export function writeFileAtomic(
 }
 
 /**
+ * What a disk without hard links answers (exFAT, some network drives). Windows
+ * says EISDIR there: libuv gives that name to "invalid function".
+ */
+const NO_HARD_LINKS_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL", "EMLINK", "EISDIR"]);
+
+/**
  * Creates the file with `contents`, whole and on the disk, or throws EEXIST and
  * leaves the one that is there. A power cut never leaves an empty file: the
  * name is made only after the flush.
@@ -200,31 +224,16 @@ export function createFileDurable(filePath: string, contents: string): void {
   const dirPath = path.dirname(filePath);
   ensureDirMode700(dirPath);
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const writeNew = (target: string): void => {
-    const fd = fs.openSync(target, "wx", 0o600);
-    let written = false;
-    try {
-      fs.writeFileSync(fd, contents);
-      syncFileData(fd);
-      written = true;
-    } finally {
-      fs.closeSync(fd);
-      if (!written) fs.rmSync(target, { force: true });
-    }
-    ensureMode600(target);
-  };
+  writeFlushed(tmpPath, contents, "wx");
   try {
-    writeNew(tmpPath);
-    try {
-      // A rename would go over another process's file; a link never does.
-      fs.linkSync(tmpPath, filePath);
-    } catch (error) {
-      if (isEexist(error)) throw error;
-      // No hard links here (exFAT, some network drives). Still flushed, but not whole at once.
-      writeNew(filePath);
-    }
+    // A rename would go over another process's file; a link never does.
+    fs.linkSync(tmpPath, filePath);
+  } catch (error) {
+    if (!NO_HARD_LINKS_CODES.has(errorCodeOf(error))) throw error;
+    // Still flushed, but not whole at once.
+    writeFlushed(filePath, contents, "wx");
   } finally {
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* nothing reads it */ }
+    removeQuietly(tmpPath);
   }
   syncParentDirectory(dirPath);
 }
@@ -664,10 +673,7 @@ export function withCredentialFileLock<T>(
       claim = tryClaimCredentialLock(lockPath, deadline);
     }
   } catch (error) {
-    const atMs = performance.now();
-    if (error instanceof CredentialFileLockTimeoutError && !waitedAlready && atMs >= deadline) {
-      lastTimeouts.set(lockPath, { atMs, waitedMs: waitMs });
-    }
+    if (error instanceof CredentialFileLockTimeoutError && !waitedAlready) rememberTimeout(lockPath, waitMs);
     throw error;
   }
   lastTimeouts.delete(lockPath);
@@ -703,7 +709,7 @@ export async function withCredentialFileLockAsync<T>(
   } catch (error) {
     // A short wait does not take back what a longer one found.
     if (error instanceof CredentialFileLockTimeoutError && !waitedInVain(lockPath, waitMs + 1)) {
-      lastTimeouts.set(lockPath, { atMs: performance.now(), waitedMs: waitMs });
+      rememberTimeout(lockPath, waitMs);
     }
     throw error;
   }

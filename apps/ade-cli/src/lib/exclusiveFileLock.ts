@@ -68,7 +68,7 @@ function tryClaimExclusiveFileLock(
 ): LockFileClaim | null {
   const attempt = tryClaimLockFile(lockPath, isContention, options);
   if (!("heldError" in attempt)) return attempt;
-  if (Date.now() < deadline) return null;
+  if (performance.now() < deadline) return null;
   throw new ExclusiveFileLockTimeoutError(
     `Timed out waiting for ${options.label} at ${lockPath}.`,
     { cause: attempt.heldError },
@@ -86,7 +86,7 @@ export async function withExclusiveFileLock<T>(
   options: ExclusiveFileLockOptions,
 ): Promise<T> {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + options.waitMs;
+  const deadline = performance.now() + options.waitMs;
   const isContention = lockContention();
   let claim = tryClaimExclusiveFileLock(lockPath, deadline, isContention, options);
   while (claim == null) {
@@ -114,7 +114,7 @@ export function withExclusiveFileLockSync<T>(
   options: ExclusiveFileLockOptions,
 ): T {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + options.waitMs;
+  const deadline = performance.now() + options.waitMs;
   const isContention = lockContention();
   let claim = tryClaimExclusiveFileLock(lockPath, deadline, isContention, { ...options, heldBriefly: true });
   while (claim == null) {
