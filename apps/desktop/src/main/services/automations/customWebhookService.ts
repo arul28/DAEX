@@ -192,22 +192,45 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
   const getHookRow = (hookId: string): HookRow | null =>
     deps.db.get<HookRow>(
       `select hook_id, token, created_at, rotated_at, relay_registered_at, relay_error
-         from automation_webhook_hooks where project_id = ? and hook_id = ? limit 1`,
+         from automation_webhook_hooks where project_id = ? and hook_id = ? and token <> '' limit 1`,
       [deps.projectId, hookId],
     );
 
   const listHookIds = (): string[] =>
     deps.db.all<{ hook_id: string }>(
-      "select hook_id from automation_webhook_hooks where project_id = ? order by created_at",
+      "select hook_id from automation_webhook_hooks where project_id = ? and token <> '' order by created_at",
       [deps.projectId],
     ).map((row) => row.hook_id);
 
   const readAccountToken = async (): Promise<string | null> =>
     deps.getAccountAccessToken ? await deps.getAccountAccessToken().catch(() => null) : null;
 
+  const unregisterFromRelay = async (hookId: string): Promise<void> => {
+    const accountToken = await readAccountToken();
+    if (!accountToken) return;
+    try {
+      const response = await fetchImpl(`${relayBaseUrl()}/hooks/register`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json", [ACCOUNT_RELAY_TOKEN_HEADER]: accountToken },
+        body: JSON.stringify({ hookId }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) throw new Error(`Relay removal failed (HTTP ${response.status}).`);
+      deps.db.run("delete from automation_webhook_hooks where project_id = ? and hook_id = ? and token = ''", [deps.projectId, hookId]);
+    } catch (error) {
+      deps.logger.warn("automations.webhook_relay_unregister_failed", { hookId, error: errorMessage(error) });
+    }
+  };
+
   const registerWithRelay = async (hookId: string, token: string, label?: string | null): Promise<void> => {
     const accountToken = await readAccountToken();
+    // Retired or rotated since the caller read it: do not bring the old URL back.
+    const row = getHookRow(hookId);
+    if (row?.token !== token) return;
     if (!accountToken) {
+      // Leave a never-registered local URL unmarked. Keep any earlier
+      // registration error, since the relay may still hold that URL.
+      if (!row.relay_registered_at) return;
       deps.db.run(
         "update automation_webhook_hooks set relay_registered_at = null, relay_error = ? where project_id = ? and hook_id = ?",
         ["signed_out", deps.projectId, hookId],
@@ -224,17 +247,20 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       const payload = await response.json().catch(() => null) as { error?: string } | null;
       if (!response.ok) throw new Error(payload?.error ?? `${BRAND.NAME} relay answered HTTP ${response.status}.`);
       deps.db.run(
-        "update automation_webhook_hooks set relay_registered_at = ?, relay_error = null where project_id = ? and hook_id = ?",
-        [nowIso(), deps.projectId, hookId],
+        "update automation_webhook_hooks set relay_registered_at = ?, relay_error = null where project_id = ? and hook_id = ? and token = ?",
+        [nowIso(), deps.projectId, hookId, token],
       );
       relayDrain.ensureConnected();
     } catch (error) {
       deps.logger.warn("automations.webhook_relay_register_failed", { hookId, error: errorMessage(error) });
       deps.db.run(
-        "update automation_webhook_hooks set relay_registered_at = null, relay_error = ? where project_id = ? and hook_id = ?",
-        [errorMessage(error), deps.projectId, hookId],
+        "update automation_webhook_hooks set relay_registered_at = null, relay_error = ? where project_id = ? and hook_id = ? and token = ?",
+        [errorMessage(error), deps.projectId, hookId, token],
       );
     }
+    // Retired while this was in flight: the relay may have taken the
+    // registration after the removal, so remove it again.
+    if (!getHookRow(hookId)) await unregisterFromRelay(hookId);
   };
 
   const lastDeliveryAt = (hookId: string): string | null =>
@@ -329,7 +355,9 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     if (!row) throw new Error("This URL was created on another machine and can only be changed there.");
     const token = randomBytes(20).toString("hex");
     deps.db.run(
-      "update automation_webhook_hooks set token = ?, rotated_at = ?, relay_registered_at = null where project_id = ? and hook_id = ?",
+      `update automation_webhook_hooks set token = ?, rotated_at = ?,
+         relay_error = case when relay_registered_at is not null then 'signed_out' else relay_error end,
+         relay_registered_at = null where project_id = ? and hook_id = ?`,
       [token, nowIso(), deps.projectId, hookId],
     );
     await registerWithRelay(hookId, token);
@@ -337,29 +365,29 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
   };
 
   /**
-   * Stop a URL for good: the relay forgets it (and drops anything it held),
-   * and this machine forgets its token and its log. A retired URL answers 404.
+   * Stop a URL for good: this machine forgets its token and its log, and the
+   * relay forgets it (and drops anything it held). A retired URL answers 404.
+   * Returns false, and changes nothing, while a saved rule uses the URL.
    */
   const retireEndpoint = async (hookId: string): Promise<boolean> => {
     const row = getHookRow(hookId);
     if (!row) return false;
-    if (row.relay_registered_at) {
-      const accountToken = await readAccountToken();
-      if (accountToken) {
-        await fetchImpl(`${relayBaseUrl()}/hooks/register`, {
-          method: "DELETE",
-          headers: { "content-type": "application/json", [ACCOUNT_RELAY_TOKEN_HEADER]: accountToken },
-          body: JSON.stringify({ hookId }),
-          signal: AbortSignal.timeout(15_000),
-        }).catch((error: unknown) => {
-          // The local token is gone either way, so the URL can never run
-          // anything again; the relay's copy expires with its held requests.
-          deps.logger.warn("automations.webhook_relay_unregister_failed", { hookId, error: errorMessage(error) });
-        });
-      }
-    }
+    // A one-use callback's URL can also be in a saved rule. The rule owns it
+    // then: a wait that ends must not take the rule's URL and log with it.
+    if (findRuleForHook(hookId)) return false;
+    // Forget it here before the first await. A sender's retry during the relay
+    // call must read as unknown rather than be logged, and a restart must not
+    // register a used URL again.
     deps.db.run("delete from automation_webhook_deliveries where project_id = ? and hook_id = ?", [deps.projectId, hookId]);
-    deps.db.run("delete from automation_webhook_hooks where project_id = ? and hook_id = ?", [deps.projectId, hookId]);
+    // Refresh can fail even when the relay still has the old registration.
+    if (row.relay_registered_at || row.relay_error) {
+      // Retain only a deletion marker across a crash, sign-out or relay
+      // outage. An empty token is never served, listed or re-registered.
+      deps.db.run("update automation_webhook_hooks set token = '', relay_registered_at = null, relay_error = null where project_id = ? and hook_id = ?", [deps.projectId, hookId]);
+      await unregisterFromRelay(hookId);
+    } else {
+      deps.db.run("delete from automation_webhook_hooks where project_id = ? and hook_id = ?", [deps.projectId, hookId]);
+    }
     deps.logger.info("automations.webhook_retired", { hookId });
     return true;
   };
@@ -369,7 +397,14 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       "select hook_id, token from automation_webhook_hooks where project_id = ?",
       [deps.projectId],
     );
-    for (const row of rows) await registerWithRelay(row.hook_id, row.token);
+    for (const row of rows) {
+      if (row.token) await registerWithRelay(row.hook_id, row.token);
+    }
+    // No retry timer. Try pending removals once on the next start, after
+    // restoring live hooks so an unavailable relay cannot delay them.
+    for (const row of rows) {
+      if (!row.token) await unregisterFromRelay(row.hook_id);
+    }
   };
 
   const referencedHookIds = (): Set<string> => {
@@ -400,7 +435,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     const stillUsed = referencedHookIds();
     const cutoff = new Date(Date.now() - ORPHAN_GRACE_MS).toISOString();
     const candidates = deps.db.all<{ hook_id: string; created_at: string; rotated_at: string | null }>(
-      "select hook_id, created_at, rotated_at from automation_webhook_hooks where project_id = ?",
+      "select hook_id, created_at, rotated_at from automation_webhook_hooks where project_id = ? and token <> ''",
       [deps.projectId],
     );
     for (const row of candidates) {
@@ -799,7 +834,9 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     }
 
     if (!match) {
-      if (!isTest && !options.skipDedupe && deps.receiveWait?.(hookId, receivedAt)) {
+      // This computer's clock, not the relay's: the URL is newer than the
+      // wait, so a clock difference must not make the callback look older.
+      if (!isTest && !options.skipDedupe && deps.receiveWait?.(hookId, nowIso())) {
         // Only the fact of arrival reaches the waiting chat. Do not retain a
         // copy of an arbitrary callback body on behalf of a transient wait.
         return { status: 202, outcome: "ran", deliveryId: null };

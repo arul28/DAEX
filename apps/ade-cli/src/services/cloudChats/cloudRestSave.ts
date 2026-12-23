@@ -78,6 +78,7 @@ import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
 import type { AdeRuntime } from "../../bootstrap";
+import { canonicalGithubRepoHere } from "../projects/accountProjectAliases";
 import { restPrWakeWatches } from "../power/cloudRestWake";
 import { readRuntimePrWatchSnapshots } from "../runtime/runtimeWorkSummary";
 import {
@@ -136,8 +137,9 @@ export type CloudRestSaveDeps = {
   logger: Logger;
   api: () => Promise<CloudApiClient | null>;
   machineKey: () => string | null;
-  /** The runtimes open now, with the registry's project id; a project not open has nothing new to save. */
-  openRuntimes: () => Promise<Array<{ projectId: string; runtime: AdeRuntime }>>;
+  /** A null entry means a registered Cloud project did not open. Save the
+   * others but never replace machine-wide subscriptions with a partial list. */
+  openRuntimes: () => Promise<Array<{ projectId: string; runtime: AdeRuntime } | null>>;
   /** Every project's pending chat parts (`uploadPendingCloudChats`). */
   flushChats: (timeoutMs: number) => Promise<CloudChatUploadPendingResult>;
   /** The signed-in account's user id: an account topic names it. */
@@ -671,11 +673,14 @@ export function eventWakeSubscriptions(
           topicFilters.set(`linear-account:${ownUser}`, "unfiltered");
         }
       }
-    } catch {
-      // A Linear status that can't be read asks for no wake.
+    } catch (error) {
+      // Not "no Linear here": a new list without it would drop the wakes the server holds.
+      rulesReadFailed = true;
+      logger?.warn("cloud.rest_save_linear_read_failed", { projectId: runtime.projectId, error: errorText(error) });
     }
 
     const registeredHooks = new Set<string>();
+    let hooksReadFailed = false;
     if (ownUser) {
       try {
         const rows = runtime.db.all<{ hook_id: string }>(
@@ -701,7 +706,12 @@ export function eventWakeSubscriptions(
           }
         }
       } catch {
-        // No webhook table yet: no hook to wake for.
+        // It matters only to a rule or a wait on a webhook: the server then keeps its last list.
+        hooksReadFailed = true;
+        if (enabledLocalRules.some((rule) => rule.triggers?.some((trigger) => trigger?.type === "webhook" && trigger.webhook?.hookId))) {
+          rulesReadFailed = true;
+          logger?.warn("cloud.rest_save_hooks_read_failed", { projectId: runtime.projectId });
+        }
       }
     }
 
@@ -736,14 +746,17 @@ export function eventWakeSubscriptions(
           logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_github_repo", type: base.type });
           continue;
         }
-        base.repo = repo;
-        targetTopic = `github-repo:${repo}`;
+        const [owner, name] = repo.split("/");
+        const current = canonicalGithubRepoHere({ owner, name });
+        base.repo = `${current.owner}/${current.name}`.toLowerCase();
+        targetTopic = `github-repo:${base.repo}`;
       } else if (base.type.startsWith("linear.") && !base.type.startsWith("linear.agent_")) {
         if (!linearOrgId) { waitsUncovered = true; continue; }
         targetTopic = `linear-org:${linearOrgId}`;
       } else if (base.type === "webhook") {
         if (!ownUser || !base.webhook?.hookId || !registeredHooks.has(base.webhook.hookId)) {
           waitsUncovered = true;
+          if (hooksReadFailed) rulesReadFailed = true;
           continue;
         }
         targetTopic = `hooks-account:${ownUser}`;
@@ -907,11 +920,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const machineKey = deps.machineKey();
     if (!api || !machineKey || !instanceId) {
       const open = await deps.openRuntimes().catch(() => []);
-      setCoverageProblem(open.map(entry => entry.runtime), "Cloud could not register event wakes. Check this computer’s sign-in before it sleeps.");
+      setCoverageProblem(open.flatMap(entry => entry ? [entry.runtime] : []), "Cloud could not register event wakes. Check this computer’s sign-in before it sleeps.");
       return { ...report, ok: false, error: !api ? "not_signed_in" : "no_machine_key" };
     }
     const state = readState(machineKey);
-    const open = await deps.openRuntimes();
+    const projects = await deps.openRuntimes();
+    const open = projects.filter(entry => entry !== null);
+    const partial = open.length !== projects.length;
+    if (partial) logger.warn("cloud.rest_save_projects_unavailable", { missing: projects.length - open.length });
     const runtimes = open.map((entry) => entry.runtime);
     const registryIdOf = new Map(open.map((entry) => [entry.runtime, entry.projectId]));
 
@@ -1330,15 +1346,18 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (idle()) {
       const { topics, filters, rulesReadFailed, waitsUncovered } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
       if (waitsUncovered) logger.warn("cloud.rest_save_wait_capacity_changed", { topicCount: topics.length });
-      // A previous brain cached requests without checking the response.
-      const digest = JSON.stringify({ version: 2, topics, filters });
+      // A previous brain cached requests without checking the response. The computer's id is part of
+      // it: a move or a copy forks the disk with its machine key, and the new computer has no list yet.
+      const digest = JSON.stringify({ version: 2, instanceId, topics, filters });
       let confirmed = state.eventWakesDigest === digest;
       // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
-      if (!confirmed && !rulesReadFailed) {
+      if (!confirmed && !partial && !rulesReadFailed) {
         // One attempt per natural rest save. Failure never starts a timer,
         // keeps the computer awake, or falls back to an unfiltered topic.
         state.eventWakes = null;
         state.eventWakesDigest = null;
+        // On disk before the server changes: a brain stopped before this save ends must not trust the old list.
+        writeState(state);
         try {
           const response = await api.putEventWakes(instanceId, topics, filters);
           const installed = Array.isArray(response?.topics) ? response.topics : null;
@@ -1355,7 +1374,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           logger.warn("cloud.rest_save_event_wakes_failed");
         }
       }
-      setCoverageProblem(runtimes, waitsUncovered || rulesReadFailed || !confirmed
+      setCoverageProblem(runtimes, partial || waitsUncovered || rulesReadFailed || !confirmed
         ? "Cloud could not confirm all event wakes. Some waits may miss events while this computer sleeps. Check connections and active waits."
         : null);
     }
@@ -1368,7 +1387,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       const { watches, capped } = restPrWakeWatches(reads.flatMap((read) => read.watches));
       const timeLeft = () => deadline - Date.now();
       let serverWatched = false;
-      if (reads.some((read) => read.failed)) {
+      if (partial || reads.some((read) => read.failed)) {
         // A part of the list is unknown: sending the rest would drop the server's rows
         // for the PRs that could not be read. The server keeps its last list; the
         // computer wakes itself for what it can read until the next rest sends a whole one.
@@ -1436,7 +1455,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const machineKey = deps.machineKey();
     if (!api || !machineKey || !instanceId || chatIds.length === 0) return 0;
     const state = readState(machineKey);
-    const open = await deps.openRuntimes();
+    const open = (await deps.openRuntimes()).filter(entry => entry !== null);
     const proof = buildChatProofTasks({
       runtimes: open.map((entry) => entry.runtime),
       savedChats: deps.savedChats?.() ?? null,

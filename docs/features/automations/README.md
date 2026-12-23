@@ -78,7 +78,10 @@ on its new owner. A project needs its own connected event source.
 
 Cloud includes only pending numbers in rest subscriptions. Deploy the webhook
 relay first, then account-directory, before rolling out clients.
-Older workers that omit a fact can wake computers for unrelated events.
+Older relays can miss matching Linear waits or wake computers for unrelated
+PRs. A typed delivery eligible for a wait always checks the directory, even
+if a preceding event found no listeners. Raw events such as check runs still
+share the one-minute cache for topics without subscribers.
 
 ## Gotchas
 

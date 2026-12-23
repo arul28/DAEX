@@ -39230,7 +39230,7 @@ async function runServe(
       logger: headlessProjectLogger,
       api: accountCloudApi,
       machineKey: thisMachineKey,
-      // Only open projects: one nobody opened since boot has nothing new to save.
+      // A missing registered project makes subscription snapshots incomplete.
       openRuntimes: async () => {
         const booted = await Promise.all(projectRegistry.list().map(async (record) => {
           const runtime = await bootedProjectRuntime(record.projectId);
@@ -39239,7 +39239,7 @@ async function runServe(
         // The DAEX Scouts scope's chats too, when it is up.
         const botsRuntime = scouts ? await scouts.botsScope.bootedRuntime() : null;
         return [
-          ...booted.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry)),
+          ...booted,
           ...(scouts && botsRuntime ? [{ projectId: scouts.projectId, runtime: botsRuntime }] : []),
         ];
       },

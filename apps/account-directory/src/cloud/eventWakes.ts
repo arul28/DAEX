@@ -331,6 +331,7 @@ function factsOf(raw: unknown): RoutineEventFacts | null {
   if (number !== undefined) facts.number = number;
   if (source.linearAudience === "rule" || source.linearAudience === "wait") facts.linearAudience = source.linearAudience;
   if (source.bodyClipped === true) facts.bodyClipped = true;
+  if (typeof source.clippedHookId === "string") facts.clippedHookId = source.clippedHookId;
   if (source.draftState === "draft" || source.draftState === "ready" || source.draftState === null) facts.draftState = source.draftState;
   if (source.webhook === null) facts.webhook = null;
   else if (source.webhook && typeof source.webhook === "object" && !Array.isArray(source.webhook)) {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { githubEventFacts, linearEventFacts } from "../src/cloudEventWakes";
+import type { RelayEnv } from "../src/shared";
+import { customHookFacts, githubEventFacts, linearEventFacts, wakeCloudComputersForTopics } from "../src/cloudEventWakes";
 import {
   ROUTINE_EVENT_NUMBERS_MAX,
   clipRoutineEventFacts,
@@ -19,8 +20,45 @@ it("narrows sparse Linear updates and nested comments before waking a paid compu
   expect(matches({ ...filter, linearIssue: "ENG-9" })).toBe(false);
   expect(matches({ ...filter, linearState: "Open" })).toBe(false);
   expect(matches({ ...filter, waitUntil: "2020-01-01T00:00:00Z" })).toBe(false);
+  const hexTeam = linearEventFacts("Issue", "create", { data: { ...data, identifier: "DEADBEEF-8" } }, "created");
+  expect(hexTeam.some(fact => routineEventFiltersMatch([{
+    type: "linear.issue_created", linearIssue: "DEADBEEF-8", waitUntil: filter.waitUntil,
+  }], fact))).toBe(true);
   const comment = linearEventFacts("Comment", "create", { data: { user: { name: "person" }, issue: data } }, "comment");
   expect(comment[0]).toMatchObject({ type: "linear.comment_created", linearIdentifier: "ENG-8" });
+  // Removed issues still include the previous state and (possibly) assignee.
+  for (const assigneeId of [undefined, "person"]) {
+    const removed = linearEventFacts("Issue", "remove", { data: { ...data, assigneeId } }, "removed");
+    const type = assigneeId ? "linear.issue_assigned" : "linear.issue_updated";
+    expect(removed.some(fact => routineEventFiltersMatch([{ type, waitUntil: filter.waitUntil }], fact))).toBe(false);
+    expect(removed.some(fact => routineEventFiltersMatch([{ type }], fact))).toBe(true);
+  }
+});
+
+it("a new wait can wake during a quiet burst of raw GitHub activity", async () => {
+  const topic = "github-repo:acme/quiet";
+  const checks: string[] = [];
+  const env = {
+    CLOUD_EVENT_WAKE_SECRET: "test",
+    ACCOUNT_DIRECTORY: { fetch: async (_url: string, init: RequestInit) => {
+      checks.push(JSON.parse(String(init.body)).facts.type);
+      return Response.json({ subscribed: checks.length > 1 });
+    } },
+  } as unknown as RelayEnv;
+  const raw = { topic, facts: { type: "github-webhook", eventName: "check_run" } };
+  await wakeCloudComputersForTopics(env, [raw], 1000);
+  await wakeCloudComputersForTopics(env, [raw], 2000);
+  await wakeCloudComputersForTopics(env, [{ topic, facts: { type: "github.pr_merged", number: 12 } }], 3000);
+  expect(checks).toEqual(["github-webhook", "github.pr_merged"]);
+});
+
+it("routes only the owning callback after clipping oversized webhook metadata", () => {
+  const facts = clipRoutineEventFacts(customHookFacts("wh-a", { note: "x".repeat(20_000) }, "", "ok", "utf8"));
+  const wakes = (hookId: string) => routineEventFiltersMatch([{
+    type: "webhook", webhook: { hookId }, waitUntil: "2099-01-01T00:00:00Z",
+  }], facts);
+  expect(wakes("wh-a")).toBe(true);
+  expect(wakes("wh-b")).toBe(false);
 });
 
 describe("githubEventFacts + routineEventFiltersMatch number/targetBranch precision", () => {

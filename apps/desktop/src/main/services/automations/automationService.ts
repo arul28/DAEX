@@ -2546,7 +2546,7 @@ export function createAutomationService({
       const hookId = trigger.webhook?.hookId?.trim();
       if (hookId) {
         const known = db.get<{ hook_id: string }>(
-          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? limit 1",
+          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? and token <> '' limit 1",
           [projectId, hookId],
         );
         if (!known) gaps.push("Its webhook URL was made on another computer. Make a new URL here and give it to the service that calls it.");

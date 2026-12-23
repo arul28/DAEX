@@ -156,6 +156,8 @@ export type RoutineEventFacts = {
   assignee?: string | null;
   stateTransition?: string | null;
   changedFields?: string[] | null;
+  /** Routing identity when oversized headers or query fields displaced the webhook. */
+  clippedHookId?: string;
   webhook?: {
     hookId: string;
     body?: unknown;
@@ -220,10 +222,17 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   if (!type || type !== routineEventType(facts.type)) return false;
 
   if (facts.linearAudience && facts.linearAudience !== (filter.waitUntil ? "wait" : "rule")) return false;
-  if (filter.waitUntil && Date.parse(filter.waitUntil) <= Date.now()) return false;
+  if (filter.waitUntil) {
+    // A chat wait has exact conditions. Missing or ambiguous facts must not
+    // start a paid computer for a delivery its local inbox would ignore.
+    if (!(Date.parse(filter.waitUntil) > Date.now())) return false;
+    if (filter.targetBranch && facts.targetBranch !== filter.targetBranch) return false;
+    if (filter.numbers && facts.number == null) return false;
+    if (filter.webhook && (facts.webhook?.hookId ?? facts.clippedHookId) !== filter.webhook.hookId) return false;
+  }
   if (filter.linearIssue) {
     const issue = filter.linearIssue.toLowerCase();
-    const value = issue.includes("-") && !/^[0-9a-f]{8}-/.test(issue) ? facts.linearIdentifier : facts.linearIssueId;
+    const value = /^[a-z][a-z0-9_]*-\d+$/.test(issue) ? facts.linearIdentifier : facts.linearIssueId;
     // A chat only wakes for a positive match. A missing field cannot
     // satisfy the same condition in the host's registry.
     if ((value || filter.waitUntil) && value?.toLowerCase() !== issue) return false;
@@ -231,14 +240,11 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   if (filter.linearState && (facts.linearState || filter.waitUntil)
     && filter.linearState.toLowerCase() !== facts.linearState?.toLowerCase()) return false;
 
-  if (type === "github.pr_merged") {
+  if (!filter.waitUntil && type === "github.pr_merged") {
     const expected = (filter.targetBranch ?? filter.branch ?? "").trim();
     if (!globPasses(expected, facts.targetBranch)) return false;
   } else {
     if (!globPasses(filter.branch, facts.branch)) return false;
-    // Previously saved non-merge rules may still carry a target branch
-    // that the desktop ignores. Only one-shot waits narrow those events.
-    if (filter.waitUntil && !globPasses(filter.targetBranch, facts.targetBranch)) return false;
   }
 
   if (filter.event?.trim() && facts.eventName !== undefined && filter.event.trim() !== (facts.eventName ?? "").trim()) return false;
@@ -455,6 +461,9 @@ export function clipRoutineEventFacts(facts: RoutineEventFacts, maxChars = ROUTI
   // it fits. A fact left out passes every condition, so this only wakes more.
   for (const key of ["webhook", "body", "summary", "keywords", "labels", "changedFields", "title"] as const) {
     if (size() <= maxChars) break;
+    // Keep the routing key separate. A missing webhook still allows a
+    // saved rule to evaluate clipped conditions on its host.
+    if (key === "webhook" && out.webhook) out.clippedHookId = out.webhook.hookId.slice(0, TEXT_MAX);
     delete out[key];
     if (key === "body") delete out.bodyClipped;
   }

@@ -1,4 +1,5 @@
 import type { RelayEnv } from "./shared";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { clipRoutineEventFacts, type RoutineEventFacts } from "../../desktop/src/shared/routineEventFilter";
 import { buildLinearAutomationDispatches, linearWaitFacts } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 
@@ -34,9 +35,9 @@ const EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
 const EVENT_WAKE_URL = "https://account-directory.internal/cloud/internal/event-wake";
 const EVENT_WAKE_TIMEOUT_MS = 10_000;
 /**
- * A topic no computer listens to is not asked about again for this long in
- * this isolate. A computer subscribes as it goes to rest, so a minute of
- * delay costs at most one missed wake right after it fell asleep.
+ * Coalesce lookups for busy raw topics (push, checks, workflows). A typed
+ * event could be the only delivery for a wait registered since the last
+ * negative lookup. No later poll will wake a sleeping computer for it.
  */
 const QUIET_TOPIC_MS = 60_000;
 const QUIET_TOPIC_MAX = 5_000;
@@ -79,14 +80,16 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
   const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
   if (!secret || entries.length === 0) return;
   const calls: Promise<void>[] = [];
-  for (const name of DIRECTORIES) {
-    const binding = env[name];
-    if (!binding) continue;
-    for (const entry of entries) {
-      const topic = typeof entry === "string" ? entry : entry.topic;
-      const facts = typeof entry === "string" ? undefined : factsBody(entry.facts);
+  for (const entry of entries) {
+    const topic = typeof entry === "string" ? entry : entry.topic;
+    const facts = typeof entry === "string" ? undefined : factsBody(entry.facts);
+    const canMatchWait = facts && (Array.isArray(facts) ? facts : [facts]).some(fact =>
+      fact.linearAudience !== "rule" && CHAT_WAIT_EVENTS.some(type => type === fact.type));
+    for (const name of DIRECTORIES) {
+      const binding = env[name];
+      if (!binding) continue;
       const key = `${name}\n${topic}`;
-      if (isQuiet(key, now)) continue;
+      if (isQuiet(`unavailable:${key}`, now) || (!canMatchWait && isQuiet(key, now))) continue;
       calls.push((async () => {
         try {
           const response = await binding.fetch(EVENT_WAKE_URL, {
@@ -98,13 +101,14 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
           if (!response.ok) {
             await response.body?.cancel().catch(() => {});
             // A directory without the route or the secret: quiet too, so it is not asked every delivery.
-            if (response.status === 404 || response.status === 503) markQuiet(key, now);
+            if (response.status === 404 || response.status === 503) markQuiet(`unavailable:${key}`, now);
             console.warn(JSON.stringify({ kind: "cloud_event_wake_refused", directory: name, status: response.status }));
             return;
           }
           const body = await response.json().catch(() => null) as { subscribed?: unknown; woken?: unknown } | null;
-          if (body?.subscribed !== true) markQuiet(key, now);
-          else if (typeof body.woken === "number" && body.woken > 0) {
+          if (body?.subscribed === true) quietTopics.delete(key);
+          else markQuiet(key, now);
+          if (body?.subscribed === true && typeof body.woken === "number" && body.woken > 0) {
             console.log(JSON.stringify({ kind: "cloud_event_wake_sent", directory: name, topicKind: topic.slice(0, topic.indexOf(":")), woken: body.woken }));
           }
         } catch (error) {

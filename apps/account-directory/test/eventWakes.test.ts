@@ -71,13 +71,15 @@ describe("account-directory event wakes number/targetBranch filtering", () => {
       type: "github.pr_merged", targetBranch: `release-${i}`,
     }));
     const { db, put, deliver } = setupGithubRepoWake(rules, [
-      { type: "github.pr_merged", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" },
+      { type: "github.pr_merged", numbers: [42], targetBranch: "main", waitUntil: "2099-01-01T00:00:00Z" },
       { type: "github.pr_merged", numbers: [41], waitUntil: "2000-01-01T00:00:00Z" },
     ]);
     expect((await put()).status).toBe(200);
     const row = db.rows("select filter_json from cloud_event_wakes where instance_id = ?", INSTANCE)[0] as { filter_json: string };
     expect(normalizeRoutineEventFilters(JSON.parse(row.filter_json))).toEqual(rules);
     const event = { type: "github.pr_merged", targetBranch: "main" };
+    expect(await deliver(event)).toEqual({ subscribed: true, woken: 0 });
+    expect(await deliver({ ...event, number: 42, targetBranch: "Main" })).toEqual({ subscribed: true, woken: 0 });
     expect(await deliver({ ...event, number: 41 })).toEqual({ subscribed: true, woken: 0 });
     expect(await deliver({ ...event, number: 42 })).toEqual({ subscribed: true, woken: 1 });
     expect(await deliver({ ...event, targetBranch: "release-19", number: 43 }, NOW + 600_000)).toEqual({ subscribed: true, woken: 1 });

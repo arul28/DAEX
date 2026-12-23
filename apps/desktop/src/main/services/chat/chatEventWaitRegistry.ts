@@ -218,6 +218,9 @@ export function createChatEventWaitRegistry(deps: {
   }
 
   const signal = (event: WaitSignal) => {
+    // A false callback result permits logging the body and acknowledging the
+    // request. Throw instead on shutdown so the relay holds it for a retry.
+    if (stopped && event.event === "webhook") throw new Error("This project is closing.");
     if (stopped || !Number.isFinite(Date.parse(event.at))) return false;
     let changed = false;
     try {
@@ -226,6 +229,7 @@ export function createChatEventWaitRegistry(deps: {
       }
       if (changed) schedule(true);
     } catch (error) {
+      if (event.event === "webhook") throw error;
       // An inbox fault must not suppress existing saved rules on this relay.
       deps.logger.warn("chat.event_wait_signal_failed", { event: event.event, error: String(error) });
     }
