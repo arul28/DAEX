@@ -1,6 +1,6 @@
 import { canonicalCloneUrl, isDaexHostedRemote, type CodeHostRef } from "../../../shared/codeHost";
-import type { CodeHostGitCredential, CodeHostTransportDriver } from "./codeHostRegistry";
-import { getDefaultDaexGitTokenClient, type DaexGitTokenClient } from "./daexGitTokenClient";
+import type { CodeHostCredentialAnswer, CodeHostTransportDriver } from "./codeHostRegistry";
+import { daexGitTokenRefusal, getDefaultDaexGitTokenClient, type DaexGitTokenClient } from "./daexGitTokenClient";
 
 /**
  * DAEX-hosted Cloudflare Artifacts Git proxy transport driver (`https://git.ade-app.dev/p/<slug>.git`).
@@ -23,18 +23,21 @@ export function createDaexCodeHostDriver(
         return false;
       }
     },
-    async getGitCredential(ref: CodeHostRef, scope: "read" | "write"): Promise<CodeHostGitCredential | null> {
+    async getGitCredential(ref: CodeHostRef, scope: "read" | "write"): Promise<CodeHostCredentialAnswer> {
       const client = getClient();
       const slug = ref.stableId;
-      if (!client || !slug) return null;
-      const result = await client.getTokenForSlug(slug, scope);
-      if (!result) return null;
+      if (!client) return { credential: null, refusal: daexGitTokenRefusal("signed_out") };
+      if (!slug) return { credential: null, refusal: daexGitTokenRefusal("unknown_project") };
+      const answer = await client.requestTokenForSlug(slug, scope);
+      if (!answer.ok) return { credential: null, refusal: answer.refusal };
       const scopeUrl = canonicalCloneUrl(ref) ?? `${ref.baseUrl ?? "https://git.ade-app.dev"}/${ref.path}.git`;
       return {
-        username: "x",
-        password: result.token,
-        httpConfigScope: scopeUrl,
-        expiresAtMs: result.expiresAtMs,
+        credential: {
+          username: "x",
+          password: answer.token.token,
+          httpConfigScope: scopeUrl,
+          expiresAtMs: answer.token.expiresAtMs,
+        },
       };
     },
     invalidateCredential(ref: CodeHostRef, scope?: "read" | "write"): void {
