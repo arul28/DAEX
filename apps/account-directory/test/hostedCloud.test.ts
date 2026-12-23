@@ -273,6 +273,31 @@ it("counts registration and manual runs once and rechecks soft limits on the una
   expect(starts).toHaveLength(0);
 });
 
+it("makes no computer for a DAEX project only while the channel's image is known not to open one", async () => {
+  const { exec, project, starts, launch } = await setup();
+  const image = (template: string) => exec("update cloud_settings set value = ? where key = 'template_version'", template);
+  const report = (id: string, template: string, features: string, updated: number | null = null) => exec(`insert into cloud_computers
+    (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, status, status_changed_at, created_at, deleted_at, ade_version_at, ade_features, update_started_at)
+    values (?, ?, 'default', 1, 2, 8, 1000, ?, 'deleted', 1, 1, 1, 2, ?, ?)`, id, other, template, features, updated);
+  // Released before computers said so, but known to open one.
+  image("ade@274");
+  report("known", "ade@274", "chat_queue");
+  expect((await launch(project.origin)).status).toBe(201);
+  // Moved back to an image whose own computers say they can't.
+  image("ade@269");
+  report("moved-there", "ade@269", "chat_queue", 1);
+  expect((await launch(project.origin)).status).toBe(201);
+  report("made-there", "ade@269", "chat_queue");
+  const refused = await launch(project.origin);
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toMatchObject({ error: { code: "computer_image_too_old" } });
+  expect(starts).toHaveLength(2);
+  expect((await launch("github.com/acme/app")).status).toBe(201);
+  // An image nobody started yet, as after each release.
+  image("ade@270");
+  expect((await launch(project.origin)).status).toBe(201);
+});
+
 it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
   const { env, exec, send, token } = await unverifiedProject();
   env.CLOUD_PHONE_ACCESS = "all";
