@@ -13377,7 +13377,15 @@ function AgentChatPaneContent({
     // A changed pin is handled by the open effect, including its freshness check.
     if (!chatConnectionMark || previous.pinKey !== chatRuntimePinKey || previous.mark === chatConnectionMark) return;
     if (!isTileVisible || !readableSessionId) return;
-    void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+    // A read that fails stays due, so the open effect reads on its next run.
+    historyReadDueRef.current = true;
+    let cancelled = false;
+    void loadHistory(readableSessionId, { force: true, skipIfInFlight: true }).then((read) => {
+      if (read && !cancelled) historyReadDueRef.current = false;
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [chatConnectionMark, chatRuntimePinKey, isTileVisible, loadHistory, readableSessionId]);
   // The visible pane reads the chat's provider status (models, sign-ins)
   // again when it shows, on a turn's start and end, on the chat's machine's
