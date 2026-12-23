@@ -447,6 +447,11 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   chat. A picture quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
+- **Subagents of a saved chat** (`spawnKind: "native_subagent"`, id
+  `<chat>:sub:<agent>`): each transcript is a row of its own under its chat, read
+  only by the chat's subagent view. Every list, count and restore of chats skips
+  it (`isNativeSubagentCopy`; Swift `CloudSavedChatRow.isNativeSubagentCopy`). It
+  moves and is deleted with its chat.
 - **Settle with no computer** (`POST /cloud/chats/:machine/settle`): a resting
   or deleted computer's saved chats settle or unsettle on the server
   (`cloud_chat_copies.settled_at`, migration `0104`), so desktop, web and the
