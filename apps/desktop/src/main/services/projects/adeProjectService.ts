@@ -25,7 +25,7 @@ import type { Logger } from "../logging/logger";
 import { isWithinDir, resolvePathWithinRoot } from "../shared/utils";
 import { createLogIntegrityService, type LogIntegrityService } from "./logIntegrityService";
 import { BRAND } from "../../../shared/brand";
-import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME, ADE_DIR_NAMES, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs, lstatOrNull } from "../../../shared/adeDirNames";
 import { findCheckout } from "../config/dataFolderCheck";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
 
@@ -87,10 +87,10 @@ const SHARED_SCAFFOLD_FILES = [
 ];
 
 /**
- * The data folder's own `.gitignore` in a project that is not the top of a
- * checkout: the first "add everything" of a repository made there comes
- * before DAEX can write its local rules. It ignores itself too, so it shares
- * nothing.
+ * The data folder's own `.gitignore` in a project that shares nothing, where
+ * the local exclude file is not enough: other projects use it too (a linked
+ * worktree, a folder of a larger repository), there is none yet, or the
+ * repository's own `.gitignore` wins over it. It ignores itself too.
  */
 const IGNORE_ALL = "*\n";
 
@@ -119,8 +119,6 @@ function isAdeRootIgnoreRule(line: string): boolean {
   return isDataFolderIgnoreRule(line, ADE_DIR_NAME) || isDataFolderIgnoreRule(line, LEGACY_ADE_DIR_NAME);
 }
 
-const DATA_FOLDER_NAMES = [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME];
-
 /**
  * The local exclude line that hides a data folder name that is a link: `.ade`
  * to `.daex` (macOS and Linux list a symlink as a new file), or a folder a
@@ -130,14 +128,6 @@ const DATA_FOLDER_NAMES = [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME];
  * the top of the checkout.
  */
 const linkIgnoreRule = (prefix: string, name: string): string => `/${prefix.replace(/[\\*?[]/g, "\\$&")}[.]${name.slice(1)}`;
-
-function isLink(target: string): boolean {
-  try {
-    return fs.lstatSync(target).isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
 
 function normalizeAdeRelativePath(value: string): string {
   return value.replace(/\\/g, "/").replace(/^\.?\//, "");
@@ -191,8 +181,8 @@ function hasSharedAdeScaffold(paths: AdeLayoutPaths): boolean {
 /**
  * The local ignore rules git reads for this project: those of the checkout it
  * is in, which a linked worktree shares with its repository. `prefix`: the
- * project's folder from the top of the checkout. `own`: not the rules of a
- * checkout elsewhere, which can be a project too.
+ * project's folder from the top of the checkout. `own`: the rules are for this
+ * project alone.
  */
 function findLocalExclude(projectRoot: string): { file: string; prefix: string; own: boolean; inProject: boolean } | null {
   const checkout = findCheckout(projectRoot);
@@ -207,8 +197,7 @@ function findLocalExclude(projectRoot: string): { file: string; prefix: string; 
   return {
     file: path.join(common, "info", "exclude"),
     prefix,
-    // A bare repository has no checkout of its own.
-    own: !prefix && (common === gitDir || path.basename(common) !== ".git"),
+    own: !prefix && common === gitDir,
     inProject: isWithinDir(root, common),
   };
 }
@@ -247,21 +236,21 @@ function scrubAdeExcludeRule(projectRoot: string): AdeSyncAction | null {
 export function removeDataFolderIgnoreRules(projectRoot: string): boolean {
   const exclude = findLocalExclude(projectRoot);
   if (!exclude) return false;
-  const ours = DATA_FOLDER_NAMES.map((name) => linkIgnoreRule(exclude.prefix, name));
-  return dropExcludeLines(exclude.file, (line) => isAdeRootIgnoreRule(line) || ours.includes(line));
+  const ours = ADE_DIR_NAMES.map((name) => linkIgnoreRule(exclude.prefix, name));
+  return dropExcludeLines(exclude.file, (line) => (exclude.own && isAdeRootIgnoreRule(line)) || ours.includes(line));
 }
 
 /**
  * Keeps the data folder out of git, so that "commit all" leaves DAEX's private
- * files alone: in the local exclude file at the top of a checkout, by
- * `IGNORE_ALL` elsewhere, never in the committed `.gitignore`. In a project
+ * files alone: in the local exclude file when that is the project's own, by
+ * `IGNORE_ALL` otherwise, never in the committed `.gitignore`. In a project
  * that shares files under it (`shared`), the folder's own `.gitignore` does
  * that, and only a link is excluded here.
  */
 function ensureLocalIgnoreRules(projectRoot: string, adeDir: string, shared: boolean, actions: AdeSyncAction[]): void {
   const exclude = findLocalExclude(projectRoot);
-  const isTop = exclude?.prefix === "";
-  if (!shared && !isTop) ensureFileIfMissing(path.join(adeDir, ".gitignore"), IGNORE_ALL, ".gitignore", actions);
+  const hasOwn = exclude?.own ?? false;
+  if (!shared && !hasOwn) ensureFileIfMissing(path.join(adeDir, ".gitignore"), IGNORE_ALL, ".gitignore", actions);
   if (!exclude || /[\r\n]/.test(exclude.prefix)) return;
   const { file, prefix, inProject } = exclude;
   const name = path.basename(adeDir);
@@ -269,8 +258,8 @@ function ensureLocalIgnoreRules(projectRoot: string, adeDir: string, shared: boo
     const raw = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     const lines = raw.split(/\r?\n/).map((line) => line.trim());
     const missing = [
-      ...(shared || !isTop || lines.some((line) => isDataFolderIgnoreRule(line, name)) ? [] : [`${name}/`]),
-      ...DATA_FOLDER_NAMES.filter((entry) => isLink(path.join(projectRoot, entry))).map((entry) => linkIgnoreRule(prefix, entry)),
+      ...(shared || !hasOwn || lines.some((line) => isDataFolderIgnoreRule(line, name)) ? [] : [`${name}/`]),
+      ...ADE_DIR_NAMES.filter((entry) => lstatOrNull(path.join(projectRoot, entry))?.isSymbolicLink()).map((entry) => linkIgnoreRule(prefix, entry)),
     ].filter((rule) => !lines.includes(rule));
     if (missing.length === 0) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -283,10 +272,16 @@ function ensureLocalIgnoreRules(projectRoot: string, adeDir: string, shared: boo
   actions.push({ kind: "reconcile", relativePath: ".git/info/exclude", detail: `Ignored local-only ${BRAND.NAME} runtime state.` });
 }
 
-/** Git was set up in a project that is open: it has no ignore rules yet. */
-export function ignoreDataFolderInGit(projectRoot: string): void {
+/**
+ * For an open project whose rules are gone or no longer enough: git was set up
+ * in it, a pull brought another `.gitignore`, or the repository has a rule
+ * that shows the folder again.
+ */
+export function keepDataFolderOutOfGit(projectRoot: string): void {
   const paths = resolveAdeLayout(projectRoot);
-  ensureLocalIgnoreRules(projectRoot, paths.adeDir, hasSharedAdeScaffold(paths), []);
+  const shared = hasSharedAdeScaffold(paths);
+  ensureFile(path.join(paths.adeDir, ".gitignore"), shared ? buildAdeGitignore() : IGNORE_ALL, ".gitignore", []);
+  ensureLocalIgnoreRules(projectRoot, paths.adeDir, shared, []);
 }
 
 function scrubAdeRootGitignoreRule(projectRoot: string): AdeSyncAction | null {

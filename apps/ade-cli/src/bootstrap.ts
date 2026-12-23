@@ -67,8 +67,8 @@ import {
 import { detectDefaultBaseRef, toProjectInfo, upsertProjectRow } from "../../desktop/src/main/services/projects/projectService";
 import {
   createAdeProjectService,
-  ignoreDataFolderInGit,
   initializeOrRepairAdeProject,
+  keepDataFolderOutOfGit,
 } from "../../desktop/src/main/services/projects/adeProjectService";
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
 import { createOperationService } from "../../desktop/src/main/services/history/operationService";
@@ -86,9 +86,6 @@ import {
 import { createLateBoundSettle, createSettleWiring } from "../../desktop/src/main/services/sessions/settleWiring";
 import {
   assertDataFolderIsOwn,
-  isRepositorysFile,
-  LOCAL_SETTINGS_FILE,
-  SETTINGS_COPY,
   watchDataFolder,
 } from "../../desktop/src/main/services/config/dataFolderCheck";
 import { createProjectConfigService } from "../../desktop/src/main/services/config/projectConfigService";
@@ -217,10 +214,7 @@ import {
   isKnownApiKeyProvider,
   saveOfferedApiKey,
 } from "../../desktop/src/main/services/ai/apiKeyStore";
-import {
-  moveLocalYamlApiKeys,
-  moveLocalYamlApiKeysForProject,
-} from "../../desktop/src/main/services/config/localYamlApiKeys";
+import { moveLocalYamlApiKeysForProject } from "../../desktop/src/main/services/config/localYamlApiKeys";
 import type { createSyncService } from "./services/sync/syncService";
 import type { SharedSyncListener } from "./services/sync/sharedSyncListener";
 import { createSyncStatusEventPublisher } from "./services/sync/syncStatusEventPublisher";
@@ -1288,7 +1282,7 @@ export async function createAdeRuntime(args: {
   }
   // Before anything below moves, reads or writes in the data folder. Personal
   // chats and scouts live in folders of DAEX's own, which no repository fills.
-  if (!chatOnlyRuntime) await assertDataFolderIsOwn(projectRoot, () => localDatabaseUse(projectRoot));
+  if (!chatOnlyRuntime) await assertDataFolderIsOwn(projectRoot, localDatabaseUse);
   enterBootPhase("base_ref");
   // DAEX-WINDOW: `.ade` becomes `.daex` here, before anything below opens a
   // file in it, unless a brain on another home has the project open. An
@@ -1499,7 +1493,7 @@ export async function createAdeRuntime(args: {
   if (resolvedArgs.onDataFolderRefused) {
     teardown.push(watchDataFolder(projectRoot, {
       onRefused: resolvedArgs.onDataFolderRefused,
-      onNewGit: () => ignoreDataFolderInGit(projectRoot),
+      keepOutOfGit: () => keepDataFolderOutOfGit(projectRoot),
     }));
   }
   // Reads the `let` at drain time, so it clears whatever timer the reconcile
@@ -2016,24 +2010,17 @@ export async function createAdeRuntime(args: {
     // chats read and Settings writes, while the desktop's own store (Electron
     // safeStorage) is one this runtime cannot read. The project's file first,
     // now; then the copies in its lane worktrees, once the lane list is read.
-    for (const name of [LOCAL_SETTINGS_FILE, SETTINGS_COPY]) {
-      moveLocalYamlApiKeys({
-        localPath: path.join(paths.adeDir, name),
-        adopt: adoptPlaintextApiKey,
-        isKnownProvider: isKnownApiKeyProvider,
-        logger,
-        isRepositorys: () => isRepositorysFile(paths.adeDir, name),
-      });
-    }
+    const moveApiKeys = (worktreePaths: string[]): void => moveLocalYamlApiKeysForProject({
+      projectRoot,
+      worktreePaths,
+      adopt: adoptPlaintextApiKey,
+      isKnownProvider: isKnownApiKeyProvider,
+      logger,
+    });
+    moveApiKeys([]);
     void laneService
       .list({ includeArchived: true, includeStatus: false })
-      .then((lanes) => moveLocalYamlApiKeysForProject({
-        projectRoot,
-        worktreePaths: lanes.map((lane) => lane.worktreePath).filter((worktreePath) => worktreePath && worktreePath !== projectRoot),
-        adopt: adoptPlaintextApiKey,
-        isKnownProvider: isKnownApiKeyProvider,
-        logger,
-      }))
+      .then((lanes) => moveApiKeys(lanes.map((lane) => lane.worktreePath).filter((worktreePath) => worktreePath && worktreePath !== projectRoot)))
       .catch((error: unknown) => {
         logger.warn("projectConfig.api_keys_move_failed", {
           scope: "lane_worktrees",
@@ -4636,7 +4623,7 @@ export async function createAdeRuntime(args: {
     const ctoAccountCopy: CtoAccountCopyService | null = chatServiceForCtoCopy && accountVaultStore && !botsScopeArgs
       ? createCtoAccountCopyService({
           adeDir: paths.adeDir,
-          checkFolder: () => assertDataFolderIsOwn(projectRoot, () => localDatabaseUse(projectRoot)),
+          checkFolder: () => assertDataFolderIsOwn(projectRoot, localDatabaseUse),
           repoScope: ctoRepoScope,
           readScopes: () => ctoRepoKeys()?.read ?? [],
           vault: accountVaultStore,

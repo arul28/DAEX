@@ -4,7 +4,7 @@ import type { ProjectConfigFile } from "../../../shared/types";
 import { YAML } from "../shared/lazyPackages";
 import { isRecord } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
-import { gitStillWorking, isRepositorysFile, LOCAL_SETTINGS_FILE, ownerOfSettings, SETTINGS_COPY } from "./dataFolderCheck";
+import { gitStillWorking, isNewSinceLook, isRepositorysFile, LOCAL_SETTINGS_FILE, noteWritten, ownerOfSettings, SETTINGS_COPY } from "./dataFolderCheck";
 import { splitRepositoryConfig, type RefusedConfigPart } from "./projectConfigCarryOver";
 
 /**
@@ -73,31 +73,11 @@ export function localSettingsPath(adeDir: string): string {
   return isRepositorysFile(adeDir, LOCAL_SETTINGS_FILE) || fs.existsSync(copy) ? copy : path.join(adeDir, LOCAL_SETTINGS_FILE);
 }
 
-/** By file: what this process wrote there last. That is the person's, so git is not asked. */
-const written = new Map<string, string>();
-
-function stampOf(filePath: string): string | null {
-  try {
-    const { dev, ino, size, mtimeNs, ctimeNs } = fs.lstatSync(filePath, { bigint: true });
-    return [dev, ino, size, mtimeNs, ctimeNs].join(":");
-  } catch {
-    return null;
-  }
-}
-
-/** Whose the project's `local.yaml` is. `busy`: git is writing here, and the file may be one it just put there. */
-export function ownerOfLocalSettings(adeDir: string): "person" | "repository" | "busy" {
-  if (isRepositorysFile(adeDir, LOCAL_SETTINGS_FILE)) return "repository";
-  const own = path.join(adeDir, LOCAL_SETTINGS_FILE);
-  const stamp = stampOf(own);
-  return stamp === null || stamp === written.get(own) ? "person" : ownerOfSettings(adeDir);
-}
-
-/** `unsure`: git may be putting the file there right now, so it is read as the repository's. */
+/** `unsure`: git may be putting files there right now, so `local.yaml` is read as the repository's, and a new copy not at all. */
 export function readLocalSettings(adeDir: string, coerce: Coerce, unsure = false): LocalSettings {
   const own = path.join(adeDir, LOCAL_SETTINGS_FILE);
   const persons = unsure ? path.join(adeDir, SETTINGS_COPY) : localSettingsPath(adeDir);
-  const text = readText(persons);
+  const text = unsure && isNewSinceLook(adeDir, SETTINGS_COPY) ? "" : readText(persons);
   const read = { config: coerce(parse(text)), raw: text, path: persons };
   if (persons === own) return { ...read, repository: null, ignored: [] };
   const raw = parseRepository(own);
@@ -107,7 +87,7 @@ export function readLocalSettings(adeDir: string, coerce: Coerce, unsure = false
 
 /** Where a save of the person's settings goes. Throws while git may be putting a file of the repository's there. */
 export function localSettingsTarget(adeDir: string): string {
-  if (ownerOfLocalSettings(adeDir) === "busy") throw gitStillWorking();
+  if (ownerOfSettings(adeDir) === "busy") throw gitStillWorking();
   return localSettingsPath(adeDir);
 }
 
@@ -115,6 +95,5 @@ export function localSettingsTarget(adeDir: string): string {
 export function writeLocalSettings(target: string, text: string): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   writeFileAtomic(target, text, { mode: 0o600, fsync: true });
-  const stamp = stampOf(target);
-  if (stamp) written.set(target, stamp);
+  noteWritten(target);
 }

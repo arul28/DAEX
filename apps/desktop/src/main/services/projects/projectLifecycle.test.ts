@@ -5,13 +5,14 @@ import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildAdeGitignore, resolveAdeLayout } from "../../../shared/adeLayout";
-import { createAdeProjectService, initializeOrRepairAdeProject } from "./adeProjectService";
+import { createAdeProjectService, initializeOrRepairAdeProject, keepDataFolderOutOfGit } from "./adeProjectService";
 import { browseProjectDirectories } from "./projectBrowserService";
 import { __internal, getProjectDetail, parseDirtyStatus } from "./projectDetailService";
 import { writeGlobalState } from "../state/globalState";
 import { inspectRecentProject, toRecentProjectSummary, toShallowRecentProjectSummary } from "./recentProjectSummary";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { watchDataFolder } from "../config/dataFolderCheck";
 import { createProjectConfigService } from "../config/projectConfigService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 
@@ -66,6 +67,8 @@ function makeProjectConfigDb() {
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
 }
+
+const commitFirst = (cwd: string): string => git(cwd, ["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "first"]);
 
 function insertProject(
   db: AdeDb,
@@ -268,8 +271,18 @@ describe("initializeOrRepairAdeProject", () => {
   it.each([
     ["its own checkout", (top: string) => top],
     ["a repository made while it is open", () => makeTempDir("ade-project-no-git-")],
+    ["a worktree whose main project shares files later", (top: string) => {
+      commitFirst(top);
+      const worktree = path.join(makeTempDir("ade-project-linked-"), "work");
+      git(top, ["worktree", "add", "-q", worktree, "HEAD"]);
+      return worktree;
+    }, (top: string) => {
+      fs.mkdirSync(path.join(top, ".daex", "skills"), { recursive: true });
+      fs.writeFileSync(path.join(top, ".daex", "skills", "a.md"), "shared", "utf8");
+      initializeOrRepairAdeProject(top);
+    }],
     ["a worktree of a bare repository", (top: string) => {
-      git(top, ["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "first"]);
+      commitFirst(top);
       const bare = path.join(makeTempDir("ade-project-bare-"), "repo.git");
       git(top, ["clone", "-q", "--bare", ".", bare]);
       const worktree = path.join(path.dirname(bare), "work");
@@ -285,13 +298,14 @@ describe("initializeOrRepairAdeProject", () => {
       fs.symlinkSync(makeTempDir("ade-project-disk-"), path.join(top, ".daex"), "junction");
       return top;
     }],
-  ])("keeps private files out of a commit of everything: %s", (_where, projectIn) => {
+  ])("keeps private files out of a commit of everything: %s", (_where, projectIn, later?: (top: string) => void) => {
     const top = makeTempDir("ade-project-commit-all-");
     git(top, ["init"]);
     const project = projectIn(top);
 
     // Again and again, as at each open.
     for (let open = 0; open < 2; open += 1) initializeOrRepairAdeProject(project);
+    later?.(top);
     git(project, ["init"]);
     fs.writeFileSync(path.join(resolveAdeLayout(project).adeDir, "secrets", "key"), "private", "utf8");
     fs.writeFileSync(path.join(project, "mine.txt"), "mine", "utf8");
@@ -300,6 +314,39 @@ describe("initializeOrRepairAdeProject", () => {
     const staged = git(project, ["diff", "--cached", "--name-only"]).trim().split("\n");
     // The link between the two folder names leads nowhere else.
     expect(staged.map((name) => path.basename(name)).filter((name) => name !== ".ade")).toEqual(["mine.txt"]);
+  });
+
+  it.each([
+    ["for the whole project", ".gitignore", "*\n!*/\n!*.json\n", []],
+    ["for the data folder of a project that shares files", ".daex/.gitignore", "logs/\n", [".daex/.gitignore", ".daex/skills/a.md"]],
+  ])("keeps private files out of a commit of everything in an open project, against the repository's own rules %s", async (_what, file, rules, shared) => {
+    const project = makeTempDir("ade-project-own-rules-");
+    git(project, ["init"]);
+    if (shared.length > 0) {
+      fs.mkdirSync(path.join(project, ".daex", "skills"), { recursive: true });
+      fs.writeFileSync(path.join(project, ".daex", "skills", "a.md"), "shared", "utf8");
+    }
+    initializeOrRepairAdeProject(project);
+    fs.writeFileSync(path.join(resolveAdeLayout(project).adeDir, "secrets", "key.json"), "private", "utf8");
+    // As a pull leaves it.
+    fs.writeFileSync(path.join(project, file), rules, "utf8");
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let stop = (): void => undefined;
+    try {
+      const kept = new Promise<void>((resolve, reject) => {
+        stop = watchDataFolder(project, { onRefused: reject, keepOutOfGit: () => resolve(keepDataFolderOutOfGit(project)) });
+      });
+      vi.advanceTimersToNextTimer();
+      await kept;
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+
+    git(project, ["add", "-A"]);
+    const staged = git(project, ["diff", "--cached", "--name-only"]).trim().split("\n").filter((name) => name.startsWith(".daex/") && !name.endsWith(".gitkeep"));
+    expect(staged).toEqual(shared);
   });
 
   // Retired with the committed file: `save` no longer has a shared scope to

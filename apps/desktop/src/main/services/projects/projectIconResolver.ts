@@ -12,7 +12,7 @@ import {
 import type { ProjectConfigFile, ProjectIcon } from "../../../shared/types";
 import type { RemoteRuntimeProjectIconUpload } from "../../../shared/types/remoteRuntime";
 import { isRecord, isWithinDir, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
-import { LOCAL_SETTINGS_FILE, SETTINGS_COPY } from "../config/dataFolderCheck";
+import { assertDataFolderIsOwnNow, isDataFolderOwnNow, LOCAL_SETTINGS_FILE, SETTINGS_COPY, type UsedHere } from "../config/dataFolderCheck";
 import { localSettingsTarget, readLocalSettings, writeLocalSettings } from "../config/localSettingsFile";
 import { ensureSharedAdeProjectScaffold } from "./adeProjectService";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
@@ -901,7 +901,9 @@ function mimeTypeForIconPath(filePath: string): string | null {
 const settingsAsWritten = (raw: unknown): ProjectConfigFile => (isRecord(raw) ? { ...raw } : {}) as ProjectConfigFile;
 
 /** `undefined` deletes the setting, so the project's icon is detected again. */
-function writeProjectIconPathOverride(projectRoot: string, iconPath: string | null | undefined): void {
+function writeProjectIconPathOverride(projectRoot: string, iconPath: string | null | undefined, usedHere?: UsedHere): void {
+  // The project can be one that never opened here.
+  assertDataFolderIsOwnNow(projectRoot, usedHere);
   ensureSharedAdeProjectScaffold(projectRoot);
   const adeDir = resolveProjectAdeDir(projectRoot);
   const localConfigPath = localSettingsTarget(adeDir);
@@ -945,13 +947,13 @@ function removeReplacedImportedIcon(
   }
 }
 
-export function setProjectIconOverride(projectRoot: string, iconPath: string): ProjectIcon {
+export function setProjectIconOverride(projectRoot: string, iconPath: string, usedHere?: UsedHere): ProjectIcon {
   const root = canonicalProjectRoot(projectRoot);
   const resolvedIconPath = resolvePathWithinRoot(root, iconPath, { allowMissing: false });
   assertUsableProjectIconFile(resolvedIconPath);
 
   const relativeIconPath = toProjectRelative(root, resolvedIconPath);
-  writeProjectIconPathOverride(root, relativeIconPath);
+  writeProjectIconPathOverride(root, relativeIconPath, usedHere);
   clearProjectIconResultCache(root);
   return resolveProjectIcon(root, { iconPathOverride: relativeIconPath });
 }
@@ -983,7 +985,7 @@ function importedProjectIconRelativePath(root: string, sourcePath: string, data:
   return path.posix.join(importedProjectIconDir(root), `${safeBase}-${hash}${ext}`);
 }
 
-export function setProjectIconOverrideFromSelection(projectRoot: string, iconPath: string): ProjectIcon {
+export function setProjectIconOverrideFromSelection(projectRoot: string, iconPath: string, usedHere?: UsedHere): ProjectIcon {
   // Both sides are canonicalized with the same realpath, so the containment
   // check below compares like-for-like spellings.
   const root = canonicalProjectRoot(projectRoot);
@@ -991,11 +993,11 @@ export function setProjectIconOverrideFromSelection(projectRoot: string, iconPat
   assertUsableProjectIconFile(selectedPath);
 
   if (isWithinDir(root, selectedPath)) {
-    return setProjectIconOverride(root, selectedPath);
+    return setProjectIconOverride(root, selectedPath, usedHere);
   }
 
   const data = fs.readFileSync(selectedPath);
-  return importProjectIconBytes(root, selectedPath, data);
+  return importProjectIconBytes(root, selectedPath, data, usedHere);
 }
 
 /**
@@ -1008,7 +1010,7 @@ export function setProjectIconOverrideFromSelection(projectRoot: string, iconPat
  * directory part is dropped, so it can never steer the write outside the
  * import folder.
  */
-export function importProjectIconBytes(projectRoot: string, fileName: string, data: Buffer): ProjectIcon {
+export function importProjectIconBytes(projectRoot: string, fileName: string, data: Buffer, usedHere?: UsedHere): ProjectIcon {
   const root = canonicalProjectRoot(projectRoot);
   if (!isSupportedIconPath(fileName)) {
     throw new Error(PROJECT_ICON_TYPE_ERROR);
@@ -1021,6 +1023,7 @@ export function importProjectIconBytes(projectRoot: string, fileName: string, da
   if (data.length > ICON_MAX_BYTES) {
     throw new Error(`Project icon must be ${ICON_MAX_LABEL} or smaller.`);
   }
+  assertDataFolderIsOwnNow(root, usedHere);
   const relativeImportPath = importedProjectIconRelativePath(root, fileName, data);
   const importDir = resolvePathWithinRoot(root, importedProjectIconDir(root), { allowMissing: true });
   fs.mkdirSync(importDir, { recursive: true });
@@ -1034,7 +1037,7 @@ export function importProjectIconBytes(projectRoot: string, fileName: string, da
     if (code !== "EEXIST") throw error;
   }
 
-  return setProjectIconOverride(root, relativeImportPath);
+  return setProjectIconOverride(root, relativeImportPath, usedHere);
 }
 
 /**
@@ -1113,22 +1116,23 @@ export function resolveProjectIconOverridePath(projectRoot: string): string | nu
 
 /**
  * Drops this machine's own icon setting, so the icon is detected from the
- * project files again. Writes nothing when there is no setting. True when it
- * changed the file.
+ * project files again. Writes nothing when there is no setting, or in a
+ * project that DAEX does not open. True when it changed the file.
  */
-export function clearProjectIconOverride(projectRoot: string): boolean {
+export function clearProjectIconOverride(projectRoot: string, usedHere: UsedHere = () => null): boolean {
   const root = canonicalProjectRoot(projectRoot);
   if (readProjectIconOverride(createProjectTreeScan(root)) === undefined) return false;
   // One that the repository's file sets is not the person's to take out.
   if (iconPathSetting(readLocalSettings(resolveProjectAdeDir(root), settingsAsWritten).config) === undefined) return false;
-  writeProjectIconPathOverride(root, undefined);
+  if (!isDataFolderOwnNow(root, usedHere)) return false;
+  writeProjectIconPathOverride(root, undefined, usedHere);
   clearProjectIconResultCache(root);
   return true;
 }
 
-export function removeProjectIconOverride(projectRoot: string): ProjectIcon {
+export function removeProjectIconOverride(projectRoot: string, usedHere?: UsedHere): ProjectIcon {
   const root = canonicalProjectRoot(projectRoot);
-  writeProjectIconPathOverride(root, null);
+  writeProjectIconPathOverride(root, null, usedHere);
   clearProjectIconResultCache(root);
   return resolveProjectIcon(root, { iconPathOverride: null });
 }

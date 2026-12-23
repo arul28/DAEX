@@ -980,6 +980,7 @@ import {
   appendDiffTruncationNotice,
 } from "../diffs/diffService";
 import type { createFileService } from "../files/fileService";
+import type { UsedHere } from "../config/dataFolderCheck";
 import type { createProjectConfigService } from "../config/projectConfigService";
 import {
   addOpenCodeOAuthStatusListener,
@@ -2024,6 +2025,7 @@ export function registerIpc({
   createWindow,
   projectTabDrag,
   closeWindow,
+  databaseUse,
   switchProjectFromDialog,
   closeCurrentProject,
   closeProjectByPath,
@@ -2085,6 +2087,8 @@ export function registerIpc({
     remoteBinding?: RemoteOpenProjectBinding;
   }) => Promise<{ windowId: number | null; project: ProjectInfo | null }>;
   closeWindow?: (windowId: number | null) => Promise<{ closed: boolean }>;
+  /** What the list of projects knows of a project's database (`dataFolderCheck.ts`). */
+  databaseUse?: UsedHere;
   /** Chrome-style project tab drag between windows. Absent in headless hosts. */
   projectTabDrag?: ProjectTabDragService | null;
   switchProjectFromDialog: (
@@ -4798,7 +4802,7 @@ export function registerIpc({
       if (!selectedPath) return null;
       let icon: ProjectIcon;
       try {
-        icon = setProjectIconOverrideFromSelection(validatedRoot, selectedPath);
+        icon = setProjectIconOverrideFromSelection(validatedRoot, selectedPath, databaseUse);
       } catch (error) {
         // Surface validation/import failures so the renderer can display a
         // meaningful error instead of a silently rejected promise.
@@ -4822,7 +4826,7 @@ export function registerIpc({
       }
       return await desktopProjectRecords.removeIcon(
         validatedRoot,
-        () => removeProjectIconOverride(validatedRoot),
+        () => removeProjectIconOverride(validatedRoot, databaseUse),
         (options) => resolveLocalProjectTabIcon(validatedRoot, options),
       );
     },

@@ -53,6 +53,8 @@ export type CopyStatus = {
   sequence: number;
   displayPath: string;
   reason?: string;
+  /** Set when `reason` is written for the person (`PROJECT_PRIVATE_FILES_CODE`). */
+  code?: string;
   result?: CloneProjectResult & { projectId: string; displayName: string };
 };
 export type ProjectOperations = {

@@ -156,7 +156,7 @@ function isWritable(filePath: string): boolean {
  * Move the plain-text provider keys of one `local.yaml` into the key store.
  * Synchronous and quick: it runs once per file at runtime start.
  */
-export function moveLocalYamlApiKeys(args: {
+function moveLocalYamlApiKeys(args: {
   localPath: string;
   adopt: PlaintextApiKeyAdopter;
   isKnownProvider: KnownProviderCheck;

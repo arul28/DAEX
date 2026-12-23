@@ -88,12 +88,11 @@ import {
   hasConfigKeyValue,
   sanitizeCarryOverKey,
 } from "./projectConfigCarryOver";
-import { isRepositorysFile, keepPersonsSettings, LOCAL_SETTINGS_FILE, SETTINGS_COPY } from "./dataFolderCheck";
+import { isRepositorysFile, keepPersonsSettings, LOCAL_SETTINGS_FILE, ownerOfSettings, SETTINGS_COPY } from "./dataFolderCheck";
 import {
   configSets,
   localSettingsPath,
   localSettingsTarget,
-  ownerOfLocalSettings,
   readLocalSettings,
   writeLocalSettings,
   type LocalSettings,
@@ -3610,7 +3609,7 @@ export function createProjectConfigService({
 
   /** A pull put the repository's file where the person's was: theirs go on in their own copy. */
   const keepReplacedSettings = (): void => {
-    if (cachedLocalFile?.repository === null && cachedLocalFile.raw && ownerOfLocalSettings(adeDir) === "repository") {
+    if (cachedLocalFile?.repository === null && cachedLocalFile.raw && ownerOfSettings(adeDir) === "repository") {
       keepPersonsSettings(adeDir, cachedLocalFile.raw);
     }
   };
@@ -3623,7 +3622,7 @@ export function createProjectConfigService({
   const readLocalFile = (): CachedLocalFile => {
     if (cachedLocalFile?.key === localFileKey()) return cachedLocalFile;
     fs.mkdirSync(adeDir, { recursive: true });
-    waitsForGit = ownerOfLocalSettings(adeDir) === "busy";
+    waitsForGit = ownerOfSettings(adeDir) === "busy";
     // Not kept: what is there now is not the person's until git is done.
     if (waitsForGit) return cachedLocalFile ?? { ...readLocalSettings(adeDir, coerceConfigFile, true), key: "waits for git" };
     keepReplacedSettings();

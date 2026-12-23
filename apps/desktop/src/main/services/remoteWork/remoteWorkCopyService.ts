@@ -31,6 +31,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDataFolderOwn, type UsedHere } from "../config/dataFolderCheck";
+import { isGitObjectId } from "../git/gitHeadFs";
 import { runGit, type GitRunResult } from "../git/git";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
@@ -1463,7 +1464,7 @@ export function remoteWorkLaneDrivesDevice(laneId: string): boolean {
  */
 export async function sweepMachineRemoteWork(sweepOptions: {
   /** What the list of projects knows of a project's database. */
-  databaseUse: (projectRoot: string) => ReturnType<UsedHere>;
+  databaseUse: UsedHere;
   adeHome?: string;
   logger?: RemoteWorkLogger;
   ownerGone?: (owner: string) => Promise<{ gone: boolean; archived: boolean } | null>;
@@ -1471,7 +1472,7 @@ export async function sweepMachineRemoteWork(sweepOptions: {
   let released = 0;
   for (const entry of readMachineIndex(sweepOptions.adeHome ?? defaultAdeHome(), sweepOptions.logger).projects) {
     try {
-      if (!await isDataFolderOwn(entry.projectRoot, () => sweepOptions.databaseUse(entry.projectRoot))) continue;
+      if (!await isDataFolderOwn(entry.projectRoot, sweepOptions.databaseUse)) continue;
       released += await createRemoteWorkCopyService({ projectRoot: entry.projectRoot, adeHome: sweepOptions.adeHome, logger: sweepOptions.logger })
         .sweep({ ownerGone: sweepOptions.ownerGone });
     } catch (error) {
@@ -1481,8 +1482,6 @@ export async function sweepMachineRemoteWork(sweepOptions: {
   return released;
 }
 
-const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-
 function isCopy(value: unknown): value is RemoteWorkCopy {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
@@ -1490,8 +1489,8 @@ function isCopy(value: unknown): value is RemoteWorkCopy {
     && typeof record.path === "string"
     && typeof record.head === "string"
     // Both become arguments of a git command.
-    && GIT_OBJECT_ID.test(record.head)
-    && (record.syncedTree == null || (typeof record.syncedTree === "string" && GIT_OBJECT_ID.test(record.syncedTree)))
+    && isGitObjectId(record.head)
+    && (record.syncedTree == null || (typeof record.syncedTree === "string" && isGitObjectId(record.syncedTree)))
     && typeof record.createdAt === "string"
     && typeof record.lastUsedAt === "string";
 }

@@ -3068,7 +3068,7 @@ export function createMultiProjectRpcRequestHandler(
           if (source === "live") return null;
           await yieldToEventLoop();
           if (!scopeRegistry.isOpenBlocked(record.projectId)
-              && !await isDataFolderOwn(record.rootPath, () => localDatabaseUse(record.rootPath))) {
+              && !await isDataFolderOwn(record.rootPath, localDatabaseUse)) {
             unavailableProjects.push(`${record.displayName} (${BRAND.NAME} does not open it now; open this project to see why)`);
             return null;
           }
@@ -6206,7 +6206,7 @@ export function createMultiProjectRpcRequestHandler(
           "projects.touch requires projectId.",
         );
       }
-      return publicProjectRecord(await projectRegistry.touchAsync(projectId));
+      return publicProjectRecord(projectRegistry.touch(projectId));
     }
 
     if (method === "projects.checkOpen") {
@@ -6242,7 +6242,7 @@ export function createMultiProjectRpcRequestHandler(
       assertProjectFolderPresent(project.rootPath);
       const upload = readProjectIconUpload(params);
       try {
-        importProjectIconBytes(project.rootPath, upload.fileName, upload.data);
+        importProjectIconBytes(project.rootPath, upload.fileName, upload.data, localDatabaseUse);
         forgetProjectIconAnswer(project.rootPath);
       } catch (error) {
         throw new JsonRpcError(
@@ -6287,7 +6287,7 @@ export function createMultiProjectRpcRequestHandler(
         // Every machine goes back to the icon it detects and drops its own
         // override; the "no icon" value stops one bringing its old one back.
         await projectRecords.removeIcon(project);
-        clearProjectIconOverride(project.rootPath);
+        clearProjectIconOverride(project.rootPath, localDatabaseUse);
         forgetProjectIconAnswer(project.rootPath);
         return await resolveIconBeforeDeadline(
           resolveRemoteProjectIconInWorker,
@@ -6296,7 +6296,7 @@ export function createMultiProjectRpcRequestHandler(
           { mode: "detected" },
         );
       }
-      removeProjectIconOverride(project.rootPath);
+      removeProjectIconOverride(project.rootPath, localDatabaseUse);
       forgetProjectIconAnswer(project.rootPath);
       return await resolveIconBeforeDeadline(
         resolveRemoteProjectIconInWorker,

@@ -84,7 +84,8 @@ list of shared names is private to a computer.
   (`project_private_files`) names the files and the git commands to take them
   out. An open project closes when a pull or a checkout brings such a file. The
   same goes for a link or a submodule in place of a private folder, and for
-  private files that a stopped pull left on disk.
+  private files that a pull, merge or rebase left on disk when it stopped before
+  git's index names them.
 - **The person's own files in the repository** are fine. A project this computer
   used before the check existed keeps every name its repository has. The project
   list says so (`projectRegistry.databaseUse`: the database there is the one this
@@ -99,18 +100,22 @@ list of shared names is private to a computer.
   below.
 
 The check runs before DAEX makes, moves or reads anything in the folder: when a
-project is added, cloned and opened, and before a reader looks into a project
-that is not open. `watchDataFolder` keeps looking while it is open. With git's
-state unchanged it reads a few file times and does not start git. While git is
-at work, or gives no answer, a project that this computer did not use before
-does not open yet.
+project is added, cloned and opened, when it gets an icon, and before a reader
+looks into a project that is not open. `watchDataFolder` keeps looking while it
+is open. With git's state unchanged it reads a few file times and does not start
+git. While git is at work, or gives no answer, a project that this computer did
+not use before does not open yet.
 
 **Out of "commit all".** `ensureLocalIgnoreRules` keeps the folder out of git on
-the person's side: a rule in the repository's `info/exclude` at the top of a
-checkout, and the folder's own `.gitignore` with `*` in a project that is a
-subfolder of a checkout or has no git yet. A data folder that is a link gets a
-rule of its own there, as `.daex/` does not match a link. A repository made while
-the project is open gets the rules at the next look.
+the person's side: a rule in the repository's `info/exclude` at the top of its
+main checkout, and the folder's own `.gitignore` with `*` in a linked worktree
+(it shares `info/exclude` with the other checkouts), a subfolder of a checkout
+and a project with no git yet. A data folder that is a link gets a rule of its
+own in `info/exclude`, as `.daex/` does not match a link. A repository's
+`.gitignore` wins over `info/exclude`, so after the project opened and after each
+change in git the watcher asks git whether it would list private files. If so,
+`keepDataFolderOutOfGit` writes the folder's own `.gitignore`, which wins last. A
+repository made while the project is open gets the rules at the next look.
 
 ### A `local.yaml` that is part of the repository
 
@@ -130,9 +135,10 @@ the project is open gets the rules at the next look.
 - `snapshot.repositorySettings` names what is not used. Settings > Project >
   Lanes shows it in a banner the person can close, and `daex lanes create` in
   one line.
-- While git is writing the file, `get()` answers with the settings from before,
-  or with the person's copy and the keys above when there are none
-  (`waitsForGit()` says so), and a save is refused with "Try again in a moment".
+- While git is writing the file or the person's copy, `get()` answers with the
+  settings from before (`waitsForGit()` says so), and a save is refused with "Try
+  again in a moment". With none from before, it answers with the keys above and
+  the person's copy, but not with a copy that is as new as what git writes.
 
 ## Settings that follow the DAEX account
 

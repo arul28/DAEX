@@ -298,7 +298,7 @@ export function createProjectCopyService(deps: {
           result = { ...copied, rootPath: root };
         } catch (error) {
           // A refused clone stays, where the person asked for it: the reason says what to do in its folder.
-          if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE) && !(await stat(root))) {
+          if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE) && job.state.stage !== "cancelled" && !(await stat(root))) {
             await renameRetryingOnWindowsAsync(path.join(stage, path.basename(root)), root, async () => !(await stat(root))).catch(() => undefined);
           }
           throw error;
@@ -320,11 +320,9 @@ export function createProjectCopyService(deps: {
       job.error = error;
       if (job.state.stage !== "cancelled") {
         logger?.warn("project_copy.failed", { placement: plan.placement });
-        update("failed", {
-          reason: isCodedError(error, PROJECT_PRIVATE_FILES_CODE)
-            ? error.message
-            : "Couldn't copy the project. Check access, disk space and the destination.",
-        });
+        update("failed", isCodedError(error, PROJECT_PRIVATE_FILES_CODE)
+          ? { reason: error.message, code: PROJECT_PRIVATE_FILES_CODE }
+          : { reason: "Couldn't copy the project. Check access, disk space and the destination." });
         captureCopyOutcome("failed", Date.now() - startedAt);
       }
     }).finally(() => {

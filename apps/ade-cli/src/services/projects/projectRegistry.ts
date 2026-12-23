@@ -807,39 +807,15 @@ export class ProjectRegistry {
     return removed;
   }
 
-  private touchRecord(projectId: ProjectId): ProjectRecord {
-    return this.mutate("touch", { projectId }, (file) => {
+  /** Moves the project to the front of the list. Its database is recorded only once it opened: `recordDatabaseIdentity`. */
+  touch(projectId: ProjectId): ProjectRecord {
+    return withCanonicalOrigin(this.mutate("touch", { projectId }, (file) => {
       const index = file.projects.findIndex((record) => record.projectId === projectId);
       if (index < 0) throw new Error(`Unknown projectId: ${projectId}`);
       const touched: ProjectRecord = { ...file.projects[index]!, lastOpenedAt: Date.now() };
       file.projects[index] = touched;
       return { file, result: touched };
-    });
-  }
-
-  touch(
-    projectId: ProjectId,
-    options: { recordDatabase?: "sync" | "background" | "skip" } = {},
-  ): ProjectRecord {
-    const next = this.touchRecord(projectId);
-    const mode = options.recordDatabase ?? "sync";
-    if (mode === "sync") {
-      this.recordDatabaseIfPresent(projectId, next.rootPath);
-    } else if (mode === "background") {
-      this.scheduleRecordDatabaseIfPresent(projectId, next.rootPath);
-    }
-    return withCanonicalOrigin(next);
-  }
-
-  /**
-   * Async counterpart to {@link touch} for the brain event loop: records the
-   * database identity off the main loop so slow cloud volumes never stall the
-   * brain on `statSync`/`writeFileSync` (`ADE-BRAIN-B2`).
-   */
-  async touchAsync(projectId: ProjectId): Promise<ProjectRecord> {
-    const next = this.touchRecord(projectId);
-    await this.recordDatabaseIfPresentAsync(projectId, next.rootPath);
-    return withCanonicalOrigin(next);
+    }));
   }
 
   /**
@@ -847,12 +823,7 @@ export class ProjectRegistry {
    * (`ADE-BRAIN-B2`), for hot paths that must not block on cloud volume I/O.
    */
   scheduleRecordDatabaseIdentity(projectId: ProjectId): void {
-    const record = this.get(projectId);
-    if (record) this.scheduleRecordDatabaseIfPresent(projectId, record.rootPath);
-  }
-
-  private scheduleRecordDatabaseIfPresent(projectId: ProjectId, rootPath: string): void {
-    void this.recordDatabaseIfPresentAsync(projectId, rootPath).catch(() => undefined);
+    void this.recordDatabaseIdentityAsync(projectId).catch(() => undefined);
   }
 
   /**

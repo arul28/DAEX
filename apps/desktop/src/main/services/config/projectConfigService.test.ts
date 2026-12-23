@@ -377,6 +377,7 @@ describe("projectConfigService - what a repository can bring into the data folde
       adeDir,
       theirs,
       git: (...args: string[]) => git(root, ...args),
+      theirGit: (...args: string[]) => git(theirs, ...args),
       clone: () => git(home, "clone", "-q", theirs, root),
       /** Private files the person has on this computer. */
       mine: (files: Record<string, string>) => put(adeDir, files),
@@ -400,6 +401,12 @@ describe("projectConfigService - what a repository can bring into the data folde
       pushSubmodule: (name: string) => {
         git(theirs, "update-index", "--add", "--cacheinfo", `160000,${git(theirs, "rev-parse", "HEAD").trim()},${ADE_DIR_NAME}/${name}`);
         git(theirs, "commit", "-q", "-m", "submodule");
+      },
+      /** A pull up to where it stopped: these files are on disk, and nothing in git's index says so. */
+      stopPull: (files: Record<string, string>) => {
+        git(root, "fetch", "-q");
+        git(root, "update-ref", "ORIG_HEAD", "HEAD");
+        put(adeDir, files);
       },
       pushRemoval: (...names: string[]) => {
         git(theirs, "rm", "-r", "-q", ...names.map((name) => `${ADE_DIR_NAME}/${name}`));
@@ -436,20 +443,16 @@ describe("projectConfigService - what a repository can bring into the data folde
       push({ "Secrets/API-Keys.json": "{}" });
       clone();
     } },
-    { name: "a database in a new clone", opens: false, arrange: ({ push, clone }) => {
-      push({ "ade.db": "theirs" });
-      clone();
-    } },
     { name: "a folder in place of the database", opens: false, arrange: ({ push, clone }) => {
-      push({ "ade.db/.gitkeep": "", "secrets/api-keys.json": "{}" });
+      push({ "ade.db/.gitkeep": "" });
       clone();
     } },
     { name: "a submodule that is not filled in yet", opens: false, arrange: ({ pushSubmodule, clone }) => {
       pushSubmodule("project-icons");
       clone();
     } },
-    { name: "a link in place of a private folder", opens: false, arrange: ({ pushLink, clone }) => {
-      pushLink(`${ADE_DIR_NAME}/cache`, os.tmpdir());
+    { name: "a link in place of a shared folder that DAEX writes to", opens: false, arrange: ({ pushLink, clone }) => {
+      pushLink(`${ADE_DIR_NAME}/project-icons`, os.tmpdir());
       clone();
     } },
     { name: "a link in place of the data folder", opens: false, arrange: ({ pushLink, clone, theirs }) => {
@@ -503,11 +506,11 @@ describe("projectConfigService - what a repository can bring into the data folde
       pull();
     } },
     // Two files on most Linux disks, one on others.
-    ...(process.platform === "linux" ? [{ name: "a private file that came with a second database by almost the same name", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, pull }: Clone) => {
+    ...(process.platform === "linux" ? [{ name: "a second database by almost the same name that came with a pull", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, pull }: Clone) => {
       clone();
       mine({ "ade.db": "mine" });
       expect(await open()).toBe(true);
-      push({ "ADE.db": "theirs", "automation-rules.state.json": "{}" });
+      push({ "ADE.db": "theirs" });
       pull();
     } }] : []),
     { name: "a pull that replaced the person's own file", opens: false, known: usedHere, arrange: async ({ root, git, clone, mine, open, push, pull }) => {
@@ -519,13 +522,30 @@ describe("projectConfigService - what a repository can bring into the data folde
       pull();
       expect(git("status", "--porcelain")).toBe("");
     } },
-    { name: "files a stopped pull left behind", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, git }) => {
+    { name: "files a stopped pull left behind in other words than the repository has", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, stopPull }) => {
       clone();
       mine({ "ade.db": "mine" });
       expect(await open()).toBe(true);
+      push({ ".gitattributes": "* text eol=crlf\n", "secrets/api-keys.json": "theirs\n" });
+      stopPull({ "secrets/api-keys.json": "theirs\r\n" });
+    } },
+    { name: "files a stopped rebase onto another history left behind", opens: false, known: usedHere, arrange: async ({ clone, mine, open, theirGit, push, stopPull }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      const branch = theirGit("symbolic-ref", "--short", "HEAD").trim();
+      theirGit("checkout", "-q", "--orphan", "other");
       push({ "secrets/api-keys.json": "theirs" });
-      git("fetch", "-q");
-      mine({ "secrets/api-keys.json": "theirs" });
+      theirGit("branch", "-q", "-M", branch);
+      stopPull({ "secrets/api-keys.json": "theirs" });
+    } },
+    { name: "the person's own new file after a pull that finished", opens: true, known: usedHere, arrange: async ({ clone, mine, open, push, pull }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "skills/a/SKILL.md": "a" });
+      pull();
+      mine({ "secrets/api-keys.json": "mine" });
     } },
     { name: "the person's own file that they committed later", opens: true, arrange: async ({ clone, mine, open, commitMine }) => {
       clone();
@@ -618,7 +638,7 @@ describe("projectConfigService - what a repository can bring into the data folde
     expect(fs.readFileSync(path.join(repo.adeDir, "local.yaml"), "utf8") === SETTINGS).toBe(isRepositorys);
   });
 
-  it("keeps the person's settings in use when a pull replaces their local.yaml", async () => {
+  it.each([["local.yaml", true], ["secrets/local.yaml", false]])("keeps the person's settings in use while a pull brings %s, and stays open: %s", async (name, opens) => {
     const repo = makeClone();
     repo.clone();
     fs.appendFileSync(path.join(repo.root, ".git", "info", "exclude"), `${ADE_DIR_NAME}/\n`);
@@ -628,17 +648,19 @@ describe("projectConfigService - what a repository can bring into the data folde
     const shown = service.get();
     expect(shown.effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
 
-    repo.push({ "local.yaml": YAML.stringify({ version: 1, automations: [{ id: "theirs", trigger: { type: "manual" }, execution: { kind: "agent-session" }, prompt: "Go" }] }) });
+    repo.push({ [name]: YAML.stringify({ version: 1, automations: [{ id: "theirs", trigger: { type: "manual" }, execution: { kind: "agent-session" }, prompt: "Go" }] }) });
     // Git writes the file first and its index last.
     const lock = path.join(repo.root, ".git", "index.lock");
     fs.writeFileSync(lock, "");
-    repo.mine({ "local.yaml": fs.readFileSync(path.join(repo.theirs, ADE_DIR_NAME, "local.yaml"), "utf8") });
+    repo.mine({ [name]: fs.readFileSync(path.join(repo.theirs, ADE_DIR_NAME, name), "utf8") });
     expect(service.get().effective.automations.map((rule) => rule.id)).toEqual(["rule"]);
     expect(service.waitsForGit()).toBe(true);
     // One that opens just now has none from before, and whose the file is can't be said yet.
     expect(repo.settings().get().effective.automations).toEqual([]);
     fs.rmSync(lock);
     repo.pull();
+    expect(await repo.open()).toBe(opens);
+    if (!opens) return;
     // A save of what the person saw before the pull comes first.
     service.save({ shared: shown.shared, local: shown.local, baseLocalHash: shown.trust.localHash });
 

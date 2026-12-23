@@ -892,7 +892,12 @@ function MachineRow({
       } else {
         lead = glyph(<XCircle size={14} weight="fill" color={COLORS.danger} />);
         detail = (
-          <span className="ade-project-detail" style={{ color: COLORS.danger }} title={job.failure?.detail}>
+          <span
+            className="ade-project-detail"
+            data-wrap={job.failure?.kind === "private_files" || undefined}
+            style={{ color: COLORS.danger }}
+            title={job.failure?.detail}
+          >
             {job.failure?.reason ?? "Couldn't add the copy"}
             {folder.trim() && folder.trim() !== (job.parentDir ?? "") ? ` · Retry uses ${folder.trim()}` : null}
           </span>

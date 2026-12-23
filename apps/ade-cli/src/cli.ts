@@ -35484,7 +35484,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry, setMachineProjectReader },
+    { localDatabaseUse, ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -37267,7 +37267,7 @@ async function runServe(
     }
     try {
       const upload = decodeProjectIconUpload(input, "project_set_icon_request");
-      importProjectIconBytes(record.rootPath, upload.fileName, upload.data);
+      importProjectIconBytes(record.rootPath, upload.fileName, upload.data, localDatabaseUse);
     } catch (error) {
       return {
         ok: false,

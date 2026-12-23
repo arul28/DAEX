@@ -710,7 +710,7 @@ export class ProjectScopeRegistry {
       // Not before: a project that is refused is asked for again and again. An open project does not fail for this.
       if (options.touch ?? true) {
         try {
-          this.projectRegistry.touch(projectId, { recordDatabase: "skip" });
+          this.projectRegistry.touch(projectId);
         } catch (error) {
           this.options.logger?.warn("project_scope.touch_failed", { projectId, error: error instanceof Error ? error.message : String(error) });
         }

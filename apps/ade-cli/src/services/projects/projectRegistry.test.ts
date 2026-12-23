@@ -107,7 +107,7 @@ describe("ProjectRegistry", () => {
       vi.stubEnv("ADE_HOME", registryDir);
       recordLocalProjectDatabaseIdentity(projectRoot);
     } else {
-      registry.touch(record.projectId);
+      registry.recordDatabaseIdentity(record.projectId);
     }
     if (olderAdeRewrites) {
       const file = JSON.parse(fs.readFileSync(layout.projectsPath, "utf8"));

@@ -253,7 +253,7 @@ describe("machine state migration", () => {
       runMachineStateMigration({
         layout,
         recentProjects: [{ rootPath: projectRoot, displayName: "A", lastOpenedAt: "2026-05-10T00:00:00.000Z" }],
-        projectRegistry: { add: vi.fn() },
+        projectRegistry: { add: vi.fn(), databaseUse: () => null },
       })
     ).not.toThrow();
     expect(JSON.parse(fs.readFileSync(path.join(layout.secretsDir, "sync-paired-devices.json"), "utf8"))).toEqual({});

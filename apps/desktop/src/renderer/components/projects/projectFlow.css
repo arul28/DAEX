@@ -333,6 +333,8 @@ input.ade-project-match-dot:checked { box-shadow: inset 0 0 0 4.5px var(--projec
 }
 .ade-project-machine-name { display: flex; align-items: center; gap: 10px; font-weight: 500; }
 .ade-project-detail { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--kit-text-2); }
+/* The text says what to do, commands included. */
+.ade-project-detail[data-wrap] { white-space: normal; overflow-wrap: anywhere; user-select: text; }
 .ade-project-machine .font-mono { font-size: 11.5px; }
 .ade-project-machine .ade-project-well { width: 30px; height: 30px; border-radius: 8px; }
 .ade-project-well[data-online]::after {

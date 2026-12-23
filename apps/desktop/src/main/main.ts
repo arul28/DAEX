@@ -9261,7 +9261,7 @@ app.whenReady().then(async () => {
     // person gets the brain's message and Try again instead of a window that
     // freezes on the same drive.
     if (!refusalChecked) await localRuntimePool.assertProjectOpenable(projectRoot);
-    await assertDataFolderIsOwn(projectRoot, () => localDatabaseUse(projectRoot));
+    await assertDataFolderIsOwn(projectRoot, localDatabaseUse);
     assertLocalProjectDataAvailable(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
@@ -10413,7 +10413,7 @@ app.whenReady().then(async () => {
     }
     try {
       const upload = decodeProjectIconUpload(input, "project_set_icon_request");
-      importProjectIconBytes(root, upload.fileName, upload.data);
+      importProjectIconBytes(root, upload.fileName, upload.data, localDatabaseUse);
       const row = mobileAccountRow(root);
       if (row) {
         const iconDataUrl = mobileProjectIconDataUrl(root);
@@ -14030,6 +14030,7 @@ app.whenReady().then(async () => {
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
     surveyService,
+    databaseUse: localDatabaseUse,
     onScoutScreenControl: (event) => onScoutScreenControl?.(event),
     initialLaunchGateResolved: desktopLaunchGateResolved,
     onLaunchGateResolved: () => {

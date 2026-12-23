@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CopyPlan, CopyRequest, CopyStatus } from "../../../shared/projectCopyPlan";
 import { parseCodeHostRemote } from "../../../shared/codeHost";
+import { codedError } from "../../../shared/codedError";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { ipcErrorMessage } from "../../lib/format";
 
@@ -136,6 +137,9 @@ export async function ensurePlannedCopy(
     status = await projectsApi.copyStatus(status.jobId);
     stopIfCancelled(run);
   }
-  if (!status.result || status.stage !== "ready") throw new Error(status.reason || "Copy cancelled.");
+  if (!status.result || status.stage !== "ready") {
+    const reason = status.reason || "Copy cancelled.";
+    throw status.code ? codedError(reason, status.code) : new Error(reason);
+  }
   return status.result;
 }

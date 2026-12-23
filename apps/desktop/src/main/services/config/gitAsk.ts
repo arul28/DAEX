@@ -14,7 +14,7 @@ import {
  * generator: it yields what to ask and gets git's answer, or null when git
  * gave none in time.
  */
-export type Ask = { cwd: string; args: string[]; stdin?: string };
+export type Ask = { cwd: string; args: string[] };
 export type Answer = { status: number; stdout: string; stderr: string } | null;
 export type Asking<T> = Generator<Ask, T, Answer>;
 
@@ -39,7 +39,7 @@ export function answerNow<T>(asking: Asking<T>): T {
   const until = Date.now() + SYNC_LIMIT_MS;
   let step = asking.next();
   while (!step.done) {
-    const { cwd, args, stdin } = step.value;
+    const { cwd, args } = step.value;
     const left = until - Date.now();
     const git = knownGitExecutable();
     let answer: Answer = null;
@@ -50,7 +50,7 @@ export function answerNow<T>(asking: Asking<T>): T {
         cwd,
         env: { ...process.env, ...ASK_ENV },
         encoding: "utf8",
-        input: stdin ?? "",
+        input: "",
         timeout: left,
         maxBuffer: LIST_MAX_BYTES,
         windowsHide: true,
@@ -67,8 +67,8 @@ export function answerNow<T>(asking: Asking<T>): T {
 export async function answerLater<T>(asking: Asking<T>): Promise<T> {
   let step = asking.next();
   while (!step.done) {
-    const { cwd, args, stdin } = step.value;
-    const answer = await runGit(args, { cwd, stdin, env: ASK_ENV, timeoutMs: BACKGROUND_LIMIT_MS, maxOutputBytes: LIST_MAX_BYTES }).then(
+    const { cwd, args } = step.value;
+    const answer = await runGit(args, { cwd, env: ASK_ENV, timeoutMs: BACKGROUND_LIMIT_MS, maxOutputBytes: LIST_MAX_BYTES }).then(
       (result): Answer => (result.timedOut || result.cancelled || result.stdoutTruncated
         ? null
         : { status: result.exitCode, stdout: result.stdout, stderr: result.stderr }),

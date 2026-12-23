@@ -185,7 +185,7 @@ function readProjectSecret(projectRoot: string, name: string): string | null {
   // Not the settings of a project that is not opened because of what its
   // repository brought. Asked only here: few projects have one of these, and
   // the answer can take git.
-  if (value !== null && !isDataFolderOwnNow(projectRoot, () => localDatabaseUse(projectRoot))) {
+  if (value !== null && !isDataFolderOwnNow(projectRoot, localDatabaseUse)) {
     return (gate && REMEMBERED_ACCOUNT_SETTING_NAMES.has(name) && accountConfigMemo(gate).get(projectRoot)?.[name]) || null;
   }
   if (gate) rememberProjectSecret(gate, projectRoot, name, value);

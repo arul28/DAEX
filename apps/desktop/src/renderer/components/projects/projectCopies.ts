@@ -1,4 +1,5 @@
 import { CopyDestinationChangedError } from "./copyDestination";
+import { isCodedError, PROJECT_PRIVATE_FILES_CODE } from "../../../shared/codedError";
 import { pickLiveCheckout } from "../../../shared/crossMachineHandoff";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
@@ -363,6 +364,8 @@ export type CopyFailureKind =
   | "unsupported"
   | "git_missing"
   | "web"
+  /** The repository has files that DAEX keeps private on a computer. */
+  | "private_files"
   /** Another folder than the one the person agreed to. */
   | "destination_changed"
   | "unknown";
@@ -388,6 +391,8 @@ function errorText(error: unknown): string {
 export function describeCopyFailure(error: unknown, online: boolean): CopyFailure {
   const detail = errorText(error);
   if (error instanceof CopyDestinationChangedError) return { kind: "destination_changed", reason: detail, detail };
+  // Written for the person, with what to do.
+  if (isCodedError(error, PROJECT_PRIVATE_FILES_CODE)) return { kind: "private_files", reason: detail, detail };
   const text = detail.toLowerCase();
   const failure = (kind: CopyFailureKind, reason: string): CopyFailure => ({ kind, reason, detail });
   if (text.startsWith("copy_web_unsupported")) return failure("web", "Needs the desktop app");
