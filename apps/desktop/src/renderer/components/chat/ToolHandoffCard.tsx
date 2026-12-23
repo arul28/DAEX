@@ -6,7 +6,6 @@ import {
   DeviceMobile,
   Globe,
   HandGrabbing,
-  HandWaving,
   Monitor,
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
@@ -21,9 +20,14 @@ import { ipcErrorMessage } from "../../lib/format";
 import { noteToolHold, noteToolHoldCard, noteToolHoldEnded, useChatToolHolds } from "../../state/toolHoldStore";
 import { showToast } from "../app/toast/toastStore";
 import { HandBackNote, formatHoldDuration, holdElapsedText, useToolHoldPin } from "../terminals/toolHoldUi";
+import { CtoAvatar } from "../cto/avatar/CtoAvatar";
+import { useCtoLook } from "../cto/ctoLook";
 import { cn } from "../ui/cn";
-import { CHAT_CARD_BODY_TEXT, CHAT_CARD_MICRO_TEXT, CHAT_CARD_WIDTH_CLASS } from "./chatCardPrimitives";
+import { useChatPaneScope } from "./agentChatApi";
+import { CHAT_CARD_BODY_TEXT, CHAT_CARD_WIDTH_CLASS } from "./chatCardPrimitives";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { PromptCard, PromptCardChip, PromptCardFact, usePromptCardAsker } from "./PromptCard";
+import { HandOffArt } from "./promptCardArt";
 
 const KIND_ICON: Record<ToolHoldKind, PhosphorIcon> = {
   browser: Globe,
@@ -31,11 +35,6 @@ const KIND_ICON: Record<ToolHoldKind, PhosphorIcon> = {
   ios: DeviceMobile,
   android: AndroidLogo,
 };
-
-const WAITING_TILE_CLASS = "border-amber-300/35 bg-amber-300/[0.10] text-amber-200";
-const WAITING_FRAME_CLASS = "border-amber-300/30 bg-[linear-gradient(135deg,rgb(252_211_77/0.07),transparent_60%)]";
-const HELD_TILE_CLASS = "border-[color:color-mix(in_srgb,var(--chat-accent)_45%,transparent)] bg-[color:color-mix(in_srgb,var(--chat-accent)_14%,transparent)] text-[color:var(--chat-accent)]";
-const HELD_FRAME_CLASS = "border-[color:color-mix(in_srgb,var(--chat-accent)_40%,transparent)] bg-[linear-gradient(135deg,color-mix(in_srgb,var(--chat-accent)_9%,transparent),transparent_60%)] shadow-[0_0_0_3px_color-mix(in_srgb,var(--chat-accent)_8%,transparent)]";
 
 /** A live card's hold as the brain knows it now: gone (ended), moved on (its phase), or as the card says. */
 function effectiveHold(hold: AdeCardToolHold, goneHoldId: string | null, brainHold: { holdId: string; phase: "waiting" | "held"; takenAt: string | null; expiresAt: string } | undefined): AdeCardToolHold {
@@ -69,6 +68,9 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   const chatSessionId = sessionId ?? scope.sessionId;
   const liveHolds = useChatToolHolds(chatSessionId);
   const [busy, setBusy] = useState(false);
+  const asker = usePromptCardAsker(null);
+  const look = useCtoLook();
+  const scoutLook = useChatPaneScope()?.scoutName ? look : null;
   // A browser sign-in's tab is the desktop's own, not a hold in the brain's table.
   const isBrowserSignIn = hold?.tabId != null;
 
@@ -184,109 +186,58 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     );
   }
 
-  // Waiting: the agent's ask is the headline. Take over sits beside it, and
-  // under it where the chat is narrow (a phone browser), so no word is cut.
-  if (effective.phase === "waiting") {
-    const ask = effective.reason?.trim() || card.title;
-    return (
-      <div
-        className={cn("rounded-[12px] border py-2.5 pl-3 pr-2.5", CHAT_CARD_WIDTH_CLASS, WAITING_FRAME_CLASS)}
-        data-testid="tool-handoff-card"
-        data-hold-phase="waiting"
-        role="status"
-      >
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2.5">
-          <div className="flex min-w-0 flex-[9999_1_17rem] items-center gap-3">
-            <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border", WAITING_TILE_CLASS)} aria-hidden="true">
-              <Icon size={18} weight="duotone" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="font-sans text-[length:calc(var(--chat-font-size)*14/14)] font-semibold leading-snug text-fg [overflow-wrap:anywhere]">
-                {ask}
-              </div>
-              <div className={cn("mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 font-sans text-fg/55", CHAT_CARD_MICRO_TEXT)}>
-                <span>Waiting for you on the {noun}</span>
-                <span className="shrink-0 font-mono tabular-nums text-fg/45" title="How long the agent has waited">
-                  {holdElapsedText(elapsedSince, nowMs)}
-                </span>
-              </div>
-            </div>
-          </div>
-          {canAct ? (
-            <button
-              type="button"
-              onClick={takeOver}
-              disabled={busy}
-              title={`Opens the live ${noun}. The agent stays paused until you hand it back.`}
-              className="inline-flex h-9 flex-[1_0_auto] items-center justify-center gap-1.5 rounded-[9px] bg-amber-300 px-3.5 font-sans text-[13px] font-semibold text-black shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
-              data-testid="tool-handoff-take-over"
-            >
-              <HandGrabbing size={15} weight="fill" aria-hidden="true" />
-              Take over
-            </button>
-          ) : (
-            <span className={cn("flex shrink-0 items-center gap-1.5 text-fg/45", CHAT_CARD_MICRO_TEXT)}>
-              <HandWaving size={12} weight="fill" aria-hidden="true" />
-              Open this chat to take over
-            </span>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // Held: the person has it.
-  const subtitle = card.subtitle?.trim() || null;
+  // One card for both turns, so the pointers trade places when the person takes over.
+  const held = effective.phase === "held";
+  // What the person is asked to do. A tool they took by themselves has no ask.
+  const ask = isBrowserSignIn ? card.title : effective.reason?.trim() || null;
+  const waits = `${asker.name} waits until you hand it back.`;
   return (
-    <div
-      className={cn("rounded-[12px] border px-3.5 py-3", CHAT_CARD_WIDTH_CLASS, HELD_FRAME_CLASS)}
-      data-testid="tool-handoff-card"
-      data-hold-phase="held"
-      role="status"
+    <PromptCard
+      testId="tool-handoff-card"
+      label={held ? `You have the ${noun}` : `${asker.name} needs you on the ${noun}`}
+      className={cn("ade-pc-inline", CHAT_CARD_WIDTH_CLASS)}
+      rootProps={{ "data-hold-phase": effective.phase }}
+      asker={asker}
+      verb={held ? "is waiting" : "needs you"}
+      question={ask ?? (held ? `You have the ${noun}` : card.title)}
+      art={<HandOffArt kind={effective.kind} held={held} face={scoutLook ? <CtoAvatar look={scoutLook} state={held ? "idle" : "waiting"} size={34} /> : null} />}
+      sky="78% 62%"
+      chips={(
+        <PromptCardChip title={held ? "How long you've had it" : "How long the agent has waited"}>
+          <span className="tabular-nums">{holdElapsedText(elapsedSince, nowMs)}</span>
+        </PromptCardChip>
+      )}
     >
-      <div className="flex min-w-0 items-start gap-3">
-        <span className={cn("mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[9px] border", HELD_TILE_CLASS)} aria-hidden="true">
-          <Icon size={17} weight="duotone" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-baseline gap-3">
-            <div className="min-w-0 flex-1 font-sans text-[length:calc(var(--chat-font-size)*14/14)] font-semibold leading-snug text-fg [overflow-wrap:anywhere]">
-              {card.title}
-            </div>
-            <span className={cn("shrink-0 font-mono tabular-nums text-fg/50", CHAT_CARD_MICRO_TEXT)} title="How long you've had it">
-              {holdElapsedText(elapsedSince, nowMs)}
-            </span>
-          </div>
-          {subtitle ? <div className={cn("mt-0.5 leading-snug text-fg/55", CHAT_CARD_BODY_TEXT)}>{subtitle}</div> : null}
-          {canAct ? (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={open}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-fg/[0.10] bg-fg/[0.04] px-2.5 font-sans text-[12px] font-semibold text-fg/75 transition-colors hover:text-fg"
-                data-testid="tool-handoff-open"
-              >
-                <ArrowSquareOut size={13} weight="bold" aria-hidden="true" />
-                Open {noun}
-              </button>
-              <HandBackNote
-                onHandBack={handBack}
-                disabled={busy}
-                withNote={!isBrowserSignIn}
-                size="card"
-                accent="var(--chat-accent)"
-                testIdPrefix="tool-handoff-hand-back"
-              />
-            </div>
-          ) : (
-            <div className={cn("mt-2 flex items-center gap-1.5 text-fg/45", CHAT_CARD_MICRO_TEXT)}>
-              <HandWaving size={12} weight="fill" aria-hidden="true" />
-              Open this chat to hand it back.
-            </div>
-          )}
-        </div>
+      <div role="status">
+        <PromptCardFact>{held ? (ask ? `You have the ${noun}. ${waits}` : waits) : `Waiting for you on the ${noun}`}</PromptCardFact>
       </div>
-    </div>
+      {!canAct ? (
+        <PromptCardFact>{held ? "Open this chat to hand it back." : "Open this chat to take over."}</PromptCardFact>
+      ) : held ? (
+        <div className="ade-pc-actions">
+          <button type="button" className="ade-pc-btn" onClick={open} data-testid="tool-handoff-open">
+            <ArrowSquareOut size={14} weight="bold" aria-hidden="true" />
+            Open {noun}
+          </button>
+          <HandBackNote onHandBack={handBack} disabled={busy} withNote={!isBrowserSignIn} size="card" testIdPrefix="tool-handoff-hand-back" />
+        </div>
+      ) : (
+        <div className="ade-pc-actions">
+          <button
+            type="button"
+            className="ade-pc-btn"
+            data-kind="primary"
+            onClick={takeOver}
+            disabled={busy}
+            title={`Opens the live ${noun}. The agent stays paused until you hand it back.`}
+            data-testid="tool-handoff-take-over"
+          >
+            <HandGrabbing size={15} weight="fill" aria-hidden="true" />
+            Take over
+          </button>
+        </div>
+      )}
+    </PromptCard>
   );
 }
 

@@ -211,6 +211,8 @@ struct WorkToolHandoffCard: View {
   var canAct: Bool = true
   @ObservedObject private var runs = WorkToolHoldRuns.shared
   @Environment(\.workHeldTools) private var heldTools
+  @Environment(\.ctoBotAvatar) private var scoutAvatar
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State private var note = ""
   @State private var writesNote = false
   @FocusState private var noteFocused: Bool
@@ -307,12 +309,12 @@ struct WorkToolHandoffCard: View {
     let canPress = canAct && !facts.isBrowserSignIn && !sessionId.isEmpty
     return VStack(alignment: .leading, spacing: 14) {
       heading(
-        facts, tone: amber, title: facts.reason ?? "The agent needs you on the \(facts.noun)",
-        line: "Waiting for you", since: facts.startedAt, timeAfterLine: true
+        facts, held: false, title: facts.reason ?? "The agent needs you on the \(facts.noun)",
+        line: "Waiting for you on the \(facts.noun)", since: facts.startedAt
       )
       failure(facts)
       if canPress {
-        actionButton(working ? "Taking over…" : "Take over", fill: amber, ink: .black) {
+        actionButton(working ? "Taking over…" : "Take over", kind: .primary) {
           Task {
             await runs.takeOver(facts, sessionId: sessionId)
             if runs.tookOver(facts.holdId) { await open(facts) }
@@ -322,7 +324,9 @@ struct WorkToolHandoffCard: View {
         .accessibilityHint("Opens the live \(facts.noun). The agent stays paused until you hand it back.")
       }
     }
-    .modifier(WorkToolHandoffFrame())
+    .workPromptCard(raised: false)
+    .frame(maxWidth: 460, alignment: .leading)
+    .accessibilityElement(children: .contain)
   }
 
   /// Held: what the person has, then open it or hand it back.
@@ -331,7 +335,7 @@ struct WorkToolHandoffCard: View {
     let canHandBack = canAct && !sessionId.isEmpty && (!facts.isBrowserSignIn || opensHere(facts))
     return VStack(alignment: .leading, spacing: 14) {
       heading(
-        facts, tone: ADEColor.accent, title: "You have the \(facts.noun)",
+        facts, held: true, title: "You have the \(facts.noun)",
         line: heldLine(facts), since: facts.takenAt ?? facts.startedAt
       )
       failure(facts)
@@ -342,9 +346,7 @@ struct WorkToolHandoffCard: View {
               .font(.system(size: 15))
               .lineLimit(1...4)
               .focused($noteFocused)
-              .padding(.horizontal, 12)
-              .padding(.vertical, 11)
-              .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+              .workPromptField()
           }
           // Side by side where they fit: a large text size stacks them.
           ViewThatFits(in: .horizontal) {
@@ -365,43 +367,40 @@ struct WorkToolHandoffCard: View {
         }
       }
     }
-    .modifier(WorkToolHandoffFrame())
+    .workPromptCard(raised: false)
+    .frame(maxWidth: 460, alignment: .leading)
+    .accessibilityElement(children: .contain)
   }
 
-  /// The tool's icon, one headline and one quiet line. The time follows the
-  /// line that names it ("Waiting for you"), else it ends the headline's row.
-  private func heading(
-    _ facts: WorkToolHoldFacts, tone: Color, title: String, line: String, since: String?, timeAfterLine: Bool = false
-  ) -> some View {
-    HStack(alignment: .top, spacing: 12) {
-      Image(systemName: facts.symbol)
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(tone)
-        .frame(width: 36, height: 36)
-        .background(tone.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .accessibilityLabel(facts.title)
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Text(Self.breakable(title))
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel(title)
-          if !timeAfterLine {
-            Spacer(minLength: 0)
-            elapsed(since)
-          }
+  /// The tool with whose turn it is, one headline, and one quiet line with the
+  /// time. At accessibility text sizes the words take the picture's place.
+  @ViewBuilder
+  private func heading(_ facts: WorkToolHoldFacts, held: Bool, title: String, line: String, since: String?) -> some View {
+    let asker = "\(scoutAvatar?.name ?? "Your agent") \(held ? "is waiting" : "needs you")"
+    VStack(alignment: .leading, spacing: 12) {
+      if typeSize.isAccessibilitySize {
+        WorkPromptAsker(line: asker, provider: nil)
+      } else {
+        WorkPromptScene(asker: asker, provider: nil) {
+          WorkHandOffArt(kind: facts.kind, held: held)
         }
+      }
+      VStack(alignment: .leading, spacing: 3) {
+        Text(Self.breakable(title))
+          .font(.system(size: 17, weight: .semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityLabel(title)
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           Text(Self.breakable(line))
-            .font(.system(size: 13))
+            .font(.system(size: 14))
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel(line)
-          if timeAfterLine { elapsed(since) }
+          Spacer(minLength: 0)
+          elapsed(since)
         }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 
@@ -438,11 +437,11 @@ struct WorkToolHandoffCard: View {
   @ViewBuilder
   private func heldActions(_ facts: WorkToolHoldFacts, working: Bool) -> some View {
     if opensHere(facts) {
-      actionButton("Open \(facts.noun)", short: "Open", fill: ADEColor.textPrimary.opacity(0.08), ink: ADEColor.textPrimary) {
+      actionButton("Open \(facts.noun)", short: "Open", kind: .secondary) {
         Task { await open(facts) }
       }
     }
-    actionButton(working ? "Handing back…" : "Hand back", fill: ADEColor.accent, ink: ADEColor.pageBackground) {
+    actionButton(working ? "Handing back…" : "Hand back", kind: .primary) {
       Task { await handBack(facts) }
     }
     .disabled(working)
@@ -464,21 +463,14 @@ struct WorkToolHandoffCard: View {
   }
 
   /// `short`: what it says where the whole title would be cut (the card's title names the tool).
-  private func actionButton(_ title: String, short: String? = nil, fill: Color, ink: Color, action: @escaping () -> Void) -> some View {
+  private func actionButton(_ title: String, short: String? = nil, kind: WorkPromptButtonStyle.Kind, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       ViewThatFits(in: .horizontal) {
         Text(title)
         if let short { Text(short) }
       }
-        .font(.system(size: 15, weight: .semibold))
-        .foregroundStyle(ink)
-        .lineLimit(1)
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .background(fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(WorkPromptButtonStyle(kind: kind, wide: true))
     .accessibilityLabel(title)
   }
 
@@ -494,18 +486,6 @@ struct WorkToolHandoffCard: View {
     return hours > 0
       ? String(format: "%d:%02d:%02d", hours, minutes, seconds)
       : String(format: "%d:%02d", minutes, seconds)
-  }
-}
-
-/// The card's quiet frame: colour stays on the icon and the button.
-private struct WorkToolHandoffFrame: ViewModifier {
-  func body(content: Content) -> some View {
-    content
-      .padding(14)
-      .frame(maxWidth: 460, alignment: .leading)
-      .background(ADEColor.surfaceBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-      .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(ADEColor.glassBorder, lineWidth: 1))
-      .accessibilityElement(children: .contain)
   }
 }
 

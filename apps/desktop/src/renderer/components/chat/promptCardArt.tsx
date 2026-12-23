@@ -84,7 +84,7 @@ export function secretAppMark(name: string, size: number): ReactNode {
   return null;
 }
 
-const CLOUD = "M30 86C14 86 4 76 4 62.500 4 50 13 41 25 39.500 28 24 40.500 14 56 14c15 0 26.500 8.500 31 22 17.500 0 30 10.500 30 26 0 15-11.500 24-26 24Z";
+const CLOUD = "M30 86C14 86 4 76 4 62.5 4 50 13 41 25 39.5 28 24 40.5 14 56 14c15 0 26.5 8.5 31 22 17.5 0 30 10.5 30 26 0 15-11.5 24-26 24Z";
 
 function Cloud({ y = 0 }: { y?: number }) {
   const id = useId();
@@ -210,7 +210,7 @@ export function SlipArt({ app }: { app: ReactNode }) {
     <Thing width={104} height={104}>
       <span className="ade-pc-tilt">
         <svg width="104" height="104" viewBox="0 0 104 104" className="ade-pc-lift">
-          <path d="M18 6a6 6 0 0 1 6-6h56a6 6 0 0 1 6 6v98l-8.500-6-8.500 6-8.500-6-8.500 6-8.500-6-8.500 6-8.500-6-8.500 6Z" fill="#fbf8f1" />
+          <path d="M18 6a6 6 0 0 1 6-6h56a6 6 0 0 1 6 6v98l-8.5-6-8.5 6-8.5-6-8.5 6-8.5-6-8.5 6-8.5-6-8.5 6Z" fill="#fbf8f1" />
           <rect x="29" y="62" width="46" height="4" rx="2" fill="#d5cfc2" />
           <rect x="29" y="72" width="34" height="4" rx="2" fill="#d5cfc2" />
           <rect x="29" y="82" width="40" height="4" rx="2" fill="#d5cfc2" />
@@ -315,6 +315,69 @@ export function IphoneArt({ mark, app }: { mark: ReactNode; app: string | null }
           <rect x="27" y="134" width="30" height="2.6" rx="1.3" fill="#b9b4a8" />
         </svg>
         <On x={20} y={name ? 42 : 51} size={44} style={{ color: "#17161f" }}>{mark}</On>
+      </span>
+    </Thing>
+  );
+}
+
+const POINTER = "M0 0 0 19 5 14.6 8.6 22.6 12.3 21 8.8 13.2 15.4 13.200Z";
+
+function Pointer({ fill }: { fill: string }) {
+  return <svg className="ade-pc-pointer" width="18" height="25" viewBox="-1 -1 18 25"><path d={POINTER} fill={fill} stroke="#fff" strokeWidth="1.6" strokeLinejoin="round" /></svg>;
+}
+
+const HAND_OFF_TOOLS = {
+  browser: (
+    <>
+      <rect y="8" width="122" height="84" rx="10" fill="#fbf8f1" />
+      <path d="M0 18A10 10 0 0 1 10 8H112a10 10 0 0 1 10 10V26H0Z" fill="#e4dfd3" />
+      <g fill="#b9b2a3"><circle cx="10" cy="17" r="2.6" /><circle cx="18" cy="17" r="2.6" /><circle cx="26" cy="17" r="2.6" /></g>
+      <rect x="35" y="12.5" width="78" height="9" rx="4.5" fill="#fbf8f1" />
+      <g fill="#ddd7ca"><rect x="14" y="37" width="52" height="6" rx="3" /><rect x="14" y="49" width="94" height="12" rx="4" /><rect x="14" y="67" width="38" height="12" rx="4" /></g>
+    </>
+  ),
+  screen: (
+    <>
+      <path d="M50 78H72L76 96H46Z" fill="#a9aebd" />
+      <rect x="38" y="93" width="46" height="5" rx="2.5" fill="#cfd3dd" />
+      <rect y="6" width="122" height="76" rx="9" fill="#17161f" />
+      <rect x="4.5" y="10.5" width="113" height="67" rx="5.5" fill="#6e63d9" />
+      <rect x="16" y="22" width="62" height="42" rx="5" fill="#fbf8f1" />
+      <path d="M16 27a5 5 0 0 1 5-5H73a5 5 0 0 1 5 5V31H16Z" fill="#e4dfd3" />
+    </>
+  ),
+};
+
+function HandOffPhone({ brand }: { brand: "apple" | "android" }) {
+  const color = brand === "apple" ? "#17161f" : "#2f9e60";
+  return (
+    <g transform="translate(32 0)">
+      <rect width="58" height="102" rx="14" fill="#17161f" />
+      <rect x="3.5" y="3.5" width="51" height="95" rx="11" fill="#f6f4ef" />
+      {brand === "apple" ? <rect x="19" y="7.5" width="20" height="5.5" rx="2.750" fill="#17161f" /> : <circle cx="29" cy="10" r="2.5" fill="#17161f" />}
+      <g transform="translate(16 32)" style={{ color }}><BrandMark brand={brand} size={26} color={color} /></g>
+    </g>
+  );
+}
+
+/**
+ * Whose turn it is on one of the chat's tools: two pointers on the drawing.
+ * While the agent waits, its own is parked there and yours is on its way in;
+ * once you have the tool, yours is on it and the agent's face steps aside.
+ */
+export function HandOffArt({ kind, held, face }: { kind: "browser" | "screen" | "ios" | "android"; held: boolean; face: ReactNode }) {
+  return (
+    <Thing width={122} height={104}>
+      <svg width="122" height="104" viewBox="0 0 122 104" className="ade-pc-lift">
+        {kind === "ios" ? <HandOffPhone brand="apple" /> : kind === "android" ? <HandOffPhone brand="android" /> : HAND_OFF_TOOLS[kind]}
+      </svg>
+      <span className="ade-pc-turn" data-who="agent" data-held={held || undefined}>
+        <Pointer fill="#6e63d9" />
+        {face ? <span className="ade-pc-turn-face">{face}</span> : <span className="ade-pc-turn-tag">Agent</span>}
+      </span>
+      <span className="ade-pc-turn" data-who="you" data-held={held || undefined}>
+        <Pointer fill="#ffb93e" />
+        <span className="ade-pc-turn-tag">You</span>
       </span>
     </Thing>
   );

@@ -32,14 +32,16 @@ with the thing it is about.
 - **Desktop:** `PromptCard.tsx` is the frame and `promptCardArt.tsx` the
   drawings. Inside `ChatComposerShell` the prompt box itself becomes the card,
   so there is never a box in a box; elsewhere (`CliAgentPane`) it draws its own
-  edge. In a narrow pane the window becomes a strip on top. Used by the
-  connect card, questions, publish and `daex apple plan`.
+  edge. In a narrow pane the window becomes a strip on top. Every card in the
+  prompt box uses it, and so does the Take over card in the transcript
+  (`ade-pc-inline`: no float, no entrance).
 - **iPhone:** `WorkPromptCard.swift` holds both. The window is a strip on top.
-  Used by questions, DAEX Cloud computers and `daex apple plan`. The picture
-  never costs an answer its place: it is left out when the card would have to
-  scroll, while the person types, and at accessibility text sizes.
-- **A drawing says something true:** the price, the app, who asks. No price in
-  the card's words, no price tag.
+  Used by questions, DAEX Cloud computers, `daex apple plan` and the Take over
+  card. The picture never costs an answer its place: it is left out when the
+  card would have to scroll, while the person types, and at accessibility text
+  sizes.
+- **A drawing says something true:** the price, the app, who asks, whose turn it
+  is. No price in the card's words, no price tag.
 - **Real marks only.** An app, a computer's maker or a service wears its own
   logo, from the assets already in the app; with none, the object stays plain.
 - **No picture** on commands and plans, which people see all day, or on

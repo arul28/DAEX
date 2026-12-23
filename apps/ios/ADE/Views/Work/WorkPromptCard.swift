@@ -28,15 +28,16 @@ enum WorkPromptCard {
 }
 
 extension View {
-  /// The card itself: solid, with its own edge and a soft shadow.
-  func workPromptCard(padding: CGFloat = WorkPromptCard.padding) -> some View {
+  /// The card itself: solid, with its own edge and a soft shadow. One in the
+  /// transcript is not `raised`: it lies in the chat.
+  func workPromptCard(padding: CGFloat = WorkPromptCard.padding, raised: Bool = true) -> some View {
     let shape = RoundedRectangle(cornerRadius: WorkPromptCard.cornerRadius, style: .continuous)
     return self
       .padding(padding)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(ADEColor.cardBackground, in: shape)
       .overlay(shape.strokeBorder(ADEColor.glassBorder, lineWidth: 1))
-      .shadow(color: .black.opacity(0.18), radius: 14, y: 8)
+      .shadow(color: .black.opacity(raised ? 0.18 : 0), radius: raised ? 14 : 0, y: raised ? 8 : 0)
   }
 }
 
@@ -376,6 +377,141 @@ struct WorkIphoneArt: View {
       .rotationEffect(.degrees(-5))
       .shadow(color: ink(0x0C0832).opacity(0.5), radius: 7, y: 5)
       .offset(y: 30)
+  }
+}
+
+/// Whose turn it is on one of the chat's tools: two pointers on the drawing.
+/// While the agent waits, its own is parked there and yours is on its way in;
+/// once you have the tool, yours is on it and the agent steps aside.
+struct WorkHandOffArt: View {
+  /// `browser`, `screen`, `ios` or `android`.
+  let kind: String
+  let held: Bool
+
+  @Environment(\.ctoBotAvatar) private var scoutAvatar
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    ZStack(alignment: .topLeading) {
+      tool.shadow(color: ink(0x0C0832).opacity(0.45), radius: 6, y: 5)
+      turn(ink(0x6E63D9), showsPointer: !held) {
+        if let scoutAvatar {
+          BotAvatarView(look: scoutAvatar.look, size: 32, state: .idle, offline: scoutAvatar.homeOffline)
+        } else {
+          tag("Agent", ink(0x6E63D9), .white)
+        }
+      }
+      .offset(x: held ? -20 : 16, y: held ? 46 : 22)
+      turn(ink(0xFFB93E), showsPointer: true) { tag("You", ink(0xFFB93E), ink(0x2F2610)) }
+        .offset(x: held ? 52 : 74, y: held ? 30 : 48)
+    }
+    .frame(width: 120, height: 84, alignment: .topLeading)
+    .animation(reduceMotion ? nil : .spring(duration: 0.5, bounce: 0.18), value: held)
+  }
+
+  @ViewBuilder
+  private var tool: some View {
+    switch kind {
+    case "ios": phone(Image(systemName: "apple.logo"), ink(0x17161F), island: true)
+    case "android": phone(Image("AndroidLogo"), ink(0x2F9E60), island: false)
+    case "browser": browser
+    default: screen
+    }
+  }
+
+  private var browser: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 5) {
+        ForEach(0..<3, id: \.self) { _ in Circle().fill(ink(0xB9B2A3)).frame(width: 5, height: 5) }
+        Capsule().fill(ink(0xFBF8F1)).frame(height: 8)
+      }
+      .padding(.horizontal, 8)
+      .frame(height: 17)
+      .background(ink(0xE4DFD3))
+      VStack(alignment: .leading, spacing: 6) {
+        line(50, 6)
+        line(92, 12)
+        line(38, 12)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+      .padding(.leading, 13)
+    }
+    .background(ink(0xFBF8F1))
+    .frame(width: 120, height: 78)
+    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .offset(y: 3)
+  }
+
+  private func line(_ width: CGFloat, _ height: CGFloat) -> some View {
+    RoundedRectangle(cornerRadius: min(4, height / 2)).fill(ink(0xDDD7CA)).frame(width: width, height: height)
+  }
+
+  private var screen: some View {
+    VStack(spacing: 0) {
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .fill(ink(0x17161F))
+        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(ink(0x6E63D9)).padding(4))
+        .overlay(alignment: .topLeading) {
+          RoundedRectangle(cornerRadius: 5, style: .continuous)
+            .fill(ink(0xFBF8F1))
+            .frame(width: 56, height: 36)
+            .overlay(alignment: .top) {
+              UnevenRoundedRectangle(topLeadingRadius: 5, topTrailingRadius: 5, style: .continuous).fill(ink(0xE4DFD3)).frame(height: 8)
+            }
+            .padding(14)
+        }
+        .frame(width: 120, height: 68)
+      Rectangle().fill(ink(0xA9AEBD)).frame(width: 22, height: 10)
+      Capsule().fill(ink(0xCFD3DD)).frame(width: 44, height: 5)
+    }
+  }
+
+  /// Coming up over the card's edge, like the person's own iPhone (`WorkIphoneArt`).
+  private func phone(_ mark: Image, _ color: Color, island: Bool) -> some View {
+    RoundedRectangle(cornerRadius: 14, style: .continuous)
+      .fill(ink(0x17161F))
+      .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(ink(0xF6F4EF)).padding(3.5))
+      .overlay(alignment: .top) {
+        Capsule().fill(ink(0x17161F)).frame(width: island ? 19 : 5, height: 5).padding(.top, 7.5)
+      }
+      .overlay(alignment: .top) {
+        mark.resizable().scaledToFit().foregroundStyle(color).frame(width: 26, height: 28).padding(.top, 24)
+      }
+      .frame(width: 60, height: 106)
+      .offset(x: 30, y: 2)
+      .frame(width: 120, height: 84, alignment: .topLeading)
+  }
+
+  private func turn(_ color: Color, showsPointer: Bool, @ViewBuilder _ who: () -> some View) -> some View {
+    ZStack(alignment: .topLeading) {
+      WorkPointerShape()
+        .fill(color)
+        .stroke(.white, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+        .frame(width: 14, height: 21)
+        .opacity(showsPointer ? 1 : 0)
+      who().offset(x: 12, y: 15)
+    }
+    .shadow(color: ink(0x0C0832).opacity(0.4), radius: 2, y: 2)
+  }
+
+  private func tag(_ word: String, _ fill: Color, _ label: Color) -> some View {
+    Text(word)
+      .font(.system(size: 11.5, weight: .bold))
+      .foregroundStyle(label)
+      .fixedSize()
+      .padding(.horizontal, 8)
+      .padding(.vertical, 2.5)
+      .background(fill, in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 10, bottomTrailingRadius: 10, topTrailingRadius: 10, style: .continuous))
+  }
+}
+
+private struct WorkPointerShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let points: [(CGFloat, CGFloat)] = [(0, 0), (0, 0.84), (0.32, 0.65), (0.56, 1), (0.8, 0.93), (0.57, 0.58), (1, 0.58)]
+    return Path { path in
+      path.addLines(points.map { CGPoint(x: rect.minX + $0.0 * rect.width, y: rect.minY + $0.1 * rect.height) })
+      path.closeSubpath()
+    }
   }
 }
 

@@ -112,6 +112,28 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   plan: { request: { kind: "plan_approval", source: "claude", description: PLAN, questions: [] } },
 };
 
+/** The chat's own row, not a card at the prompt box: a tool handed to the person. */
+const handOff = (tool: string, phase: "waiting" | "held" | "ended", reason: string | null) => {
+  const at = new Date(Date.now() - 74_000).toISOString();
+  return {
+    type: "ade_card", cardId: `mock-hand-off-${tool}`, variant: "tool_handoff", state: phase === "ended" ? "terminal" : "live",
+    title: `You have the ${tool}`, fallbackText: "Example hand-off", ...(phase === "ended" ? { durationMs: 74_000 } : {}),
+    toolHold: {
+      holdId: "mock-hold", kind: tool, origin: reason ? "agent" : "person", phase, reason, laneId: null, startedAt: at,
+      takenAt: phase === "waiting" ? null : at, expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      endedBy: phase === "ended" ? "hand-back" : null, note: phase === "ended" ? "Signed in, the code was in my mail." : null,
+    },
+  };
+};
+const HAND_OFFS: Record<string, Record<string, unknown>> = {
+  "hand-browser": handOff("browser", "waiting", "Sign in to Vercel so I can read the deploy log"),
+  "hand-browser-held": handOff("browser", "held", "Sign in to Vercel so I can read the deploy log"),
+  "hand-screen": handOff("screen", "waiting", "Allow the microphone in System Settings"),
+  "hand-ios": handOff("ios", "waiting", "Enter the test card's code"),
+  "hand-android": handOff("android", "held", null),
+  "hand-ended": handOff("browser", "ended", "Sign in to Vercel"),
+};
+
 /**
  * Preview only: `window.adeMockCard("connect-github")` raises that card in the
  * example scout's chat, so every card can be looked at without its real cause.
@@ -119,7 +141,11 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
 export function installBrowserMockCards(raise: (kind: string, event: Record<string, unknown>) => void): void {
   (window as unknown as { adeMockCard?: (kind: string) => string[] }).adeMockCard = (kind) => {
     const card = CARDS[kind];
-    if (!card) return Object.keys(CARDS);
+    if (HAND_OFFS[kind]) {
+      raise(kind, HAND_OFFS[kind]);
+      return [];
+    }
+    if (!card) return [...Object.keys(CARDS), ...Object.keys(HAND_OFFS)];
     const itemId = `mock-card-${kind}`;
     const questions = card.questions ?? [{ id: "decision", question: "Example card", allowsFreeform: false, options: [option("OK", "yes")] }];
     raise(kind, {
