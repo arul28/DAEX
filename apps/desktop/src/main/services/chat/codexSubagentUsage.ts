@@ -232,6 +232,11 @@ export type CodexSubagentResultTarget = {
   liveUsage: CodexTokenUsageBreakdown | null | undefined;
 };
 
+export type CodexSubagentResultEmitter<Target> = ((target: Target, event: CodexSubagentResultEvent) => void) & {
+  drop: (sessionId: string, threadId: string) => void;
+  flush: (sessionId: string) => void;
+};
+
 /**
  * Emits each Codex subagent's one result event with the thread's token usage:
  * the live totals when any arrived, otherwise the sum read back once from the
@@ -240,6 +245,10 @@ export type CodexSubagentResultTarget = {
  * goes out without usage. A newer result for the same chat and thread replaces
  * a pending one, and a result whose thread resumed meanwhile (`isResumed`) is
  * stale and is dropped: the card is running again and its next result closes it.
+ *
+ * `drop` forgets a pending result that something newer said about the thread
+ * replaced. `flush` sends a chat's pending results now, without usage: its
+ * process is ending, and whoever closes its rows next must find them.
  */
 export function createCodexSubagentResultEmitter<Target extends CodexSubagentResultTarget>(deps: {
   emit: (target: Target, event: CodexSubagentResultEvent) => void;
@@ -247,14 +256,15 @@ export function createCodexSubagentResultEmitter<Target extends CodexSubagentRes
   /** The thread's rollout file, or null when there is none to read. */
   rolloutPathFor: (target: Target) => string | null;
   readRolloutUsage?: (filePath: string, threadId: string) => Promise<CodexSubagentUsage | null>;
-}): (target: Target, event: CodexSubagentResultEvent) => void {
+}): CodexSubagentResultEmitter<Target> {
   const readRolloutUsage = deps.readRolloutUsage ?? readCodexRolloutTokenUsageWithin;
-  /** The rollout read each result is waiting on, by chat and thread. */
-  const pending = new Map<string, symbol>();
-  return (target, event) => {
+  /** The results waiting on a rollout read, by chat and thread. */
+  const pending = new Map<string, { target: Target; event: CodexSubagentResultEvent }>();
+  const keyOf = (sessionId: string, threadId: string) => `${sessionId}\u0000${threadId}`;
+  const emitResult = (target: Target, event: CodexSubagentResultEvent): void => {
     const withUsage = (usage: CodexSubagentUsage | null): CodexSubagentResultEvent =>
       usage ? { ...event, usage: { ...event.usage, ...usage } } : event;
-    const key = `${target.sessionId}\u0000${target.threadId}`;
+    const key = keyOf(target.sessionId, target.threadId);
     const liveUsage = codexBreakdownToSubagentUsage(target.liveUsage);
     const rolloutPath = liveUsage ? null : deps.rolloutPathFor(target);
     if (!rolloutPath) {
@@ -262,13 +272,23 @@ export function createCodexSubagentResultEmitter<Target extends CodexSubagentRes
       deps.emit(target, withUsage(liveUsage));
       return;
     }
-    const token = Symbol(target.threadId);
-    pending.set(key, token);
+    const waiting = { target, event };
+    pending.set(key, waiting);
     void readRolloutUsage(rolloutPath, target.threadId).then((usage) => {
-      if (pending.get(key) !== token) return;
+      if (pending.get(key) !== waiting) return;
       pending.delete(key);
       if (deps.isResumed(target)) return;
       deps.emit(target, withUsage(usage));
     });
   };
+  return Object.assign(emitResult, {
+    drop: (sessionId: string, threadId: string) => void pending.delete(keyOf(sessionId, threadId)),
+    flush: (sessionId: string) => {
+      for (const [key, { target, event }] of [...pending]) {
+        if (target.sessionId !== sessionId) continue;
+        pending.delete(key);
+        deps.emit(target, event);
+      }
+    },
+  });
 }

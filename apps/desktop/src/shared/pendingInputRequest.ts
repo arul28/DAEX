@@ -61,6 +61,9 @@ function readPendingInputQuestion(value: unknown): PendingInputQuestion | null {
     ...(typeof record.impact === "string" && record.impact.trim().length
       ? { impact: record.impact.trim() }
       : {}),
+    ...(typeof record.placeholder === "string" && record.placeholder.trim().length
+      ? { placeholder: record.placeholder.trim() }
+      : {}),
     ...(Array.isArray(record.options)
       ? {
           options: record.options

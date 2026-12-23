@@ -58,6 +58,8 @@ export type MuseEventMapperState = {
   commandByItemId: Map<string, string>;
   /** Muse's narration-or-answer label per agent message (deltas carry only the id). */
   phaseByItemId: Map<string, NonNullable<TextEvent["phase"]>>;
+  /** Muse's own id for a helper, per item (deltas carry only the item's id). */
+  subagentByItemId: Map<string, string>;
   /** Items that already emitted their start event. */
   startedItemIds: Set<string>;
   /** Subagent items that already announced themselves. */
@@ -132,6 +134,7 @@ export function createMuseEventMapperState(): MuseEventMapperState {
     toolItemByCallId: new Map(),
     commandByItemId: new Map(),
     phaseByItemId: new Map(),
+    subagentByItemId: new Map(),
     startedItemIds: new Set(),
     announcedSubagents: new Set(),
     turnUsage: null,
@@ -324,6 +327,15 @@ function noteItemFacts(item: Item, state: MuseEventMapperState): void {
     const phase = museTextPhase(item.messagePhase);
     if (phase) state.phaseByItemId.set(item.itemId, phase);
   }
+  if ((item.kind === "subagent" || item.kind === "workflow") && item.subagentId) {
+    state.subagentByItemId.set(item.itemId, item.subagentId);
+  }
+}
+
+/** The helper's own id, on every event of its row: an event without it would open a second one. */
+function subagentIdOf(state: MuseEventMapperState, itemId: string): { agentId?: string } {
+  const agentId = state.subagentByItemId.get(itemId);
+  return agentId ? { agentId } : {};
 }
 
 function textPhaseOf(state: MuseEventMapperState, itemId: string): { phase?: NonNullable<TextEvent["phase"]> } {
@@ -571,7 +583,7 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
       return [{
         type: "subagent_started",
         taskId: itemId,
-        ...(item.subagentId ? { agentId: item.subagentId } : {}),
+        ...subagentIdOf(state, itemId),
         provider: "muse",
         ...(item.childSessionId ? { providerSessionId: item.childSessionId } : {}),
         ...(item.role ? { agentType: item.role } : {}),
@@ -726,7 +738,7 @@ export function mapItemCompleted(item: Item, context: MuseMapContext, state: Mus
       events.push({
         type: "subagent_result",
         taskId: itemId,
-        ...(item.subagentId ? { agentId: item.subagentId } : {}),
+        ...subagentIdOf(state, itemId),
         provider: "muse",
         ...(item.role ? { agentType: item.role } : {}),
         status: subagentResultStatus(item.status),
@@ -822,6 +834,7 @@ function mapDelta(params: ItemDeltaParams, context: MuseMapContext, state: MuseE
     return [{
       type: "subagent_progress",
       taskId: itemId,
+      ...subagentIdOf(state, itemId),
       provider: "muse",
       summary: params.delta,
       ...(turnId ? { turnId } : {}),
@@ -882,11 +895,14 @@ export function mapMuseNotification(
       if (typeof item.turnId === "string" && item.turnId) state.turnByItemId.set(item.itemId, item.turnId);
       if (item.kind === "toolCall" && item.tool) state.toolByItemId.set(item.itemId, item.tool);
       noteItemFacts(item, state);
-      if (notification.method === "item/updated" || state.startedItemIds.has(item.itemId)) {
-        if ((item.kind === "subagent" || item.kind === "workflow") && item.statusLine) {
+      const helper = item.kind === "subagent" || item.kind === "workflow";
+      // An update can be the first word of a helper that started before this view opened: that opens its row.
+      if (state.startedItemIds.has(item.itemId) || (notification.method === "item/updated" && !helper)) {
+        if (helper && item.statusLine) {
           return [{
             type: "subagent_progress",
             taskId: item.itemId,
+            ...subagentIdOf(state, item.itemId),
             provider: "muse",
             summary: item.statusLine,
             ...(item.turnId ? { turnId: item.turnId } : {}),

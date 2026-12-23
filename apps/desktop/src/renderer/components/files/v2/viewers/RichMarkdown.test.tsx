@@ -3,7 +3,8 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RichMarkdown, resolveMarkdownImageWorkspacePath } from "./RichMarkdown";
-import { buildHtmlPreviewDocument, HtmlViewer } from "./HtmlViewer";
+import { buildHtmlPreviewDocument } from "../../../../lib/htmlPreviewDocument";
+import { HtmlViewer } from "./HtmlViewer";
 import type { ViewerProps } from "./types";
 import type { PinnedFilesApi } from "../pinnedFilesApi";
 

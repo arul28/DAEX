@@ -44,6 +44,7 @@ import { dropCopyDraft } from "./keptCopyDraft";
 import { requireChatPin } from "../chatMachinePin";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../../../account-directory/src/cloud/contract";
 import { CLOUD_WAKE_WAIT_MS } from "../../../../shared/adeCloud";
+import { CLOUD_COMPUTER_SIGNED_OUT_CONNECT } from "../../../../shared/cloudMac";
 import { BRAND } from "../../../../shared/brand";
 import type { ChatLaunchCopyFirst, ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
 import { resolveCloudLaunchAttachmentSources } from "./cloudLaunchAttachmentSources";
@@ -144,6 +145,8 @@ async function startAfterCloudWake(
       try {
         woken = (await projectPinOnMachine(machineKey, { projectId: pin.projectId, rootPath: pin.rootPath, originUrl: pin.gitOriginUrl ?? null })).pin;
       } catch (error) {
+        // Signed out: it can't answer until the person signs it in again.
+        if (error instanceof Error && error.message === CLOUD_COMPUTER_SIGNED_OUT_CONNECT) throw error;
         // Still going to sleep, or waking: the link is closed meanwhile.
         lastError = error;
         continue;

@@ -50,7 +50,10 @@ import type {
   CloudSurveyRewardResult,
   CloudUpdateChannel,
   CloudUpdateCheck,
+  CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
+
+import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
 export type { CloudExecResult, CloudInstance, CloudLaneWithoutComputer, CloudUpdateChannel, CloudUpdateCheck };
 
@@ -150,6 +153,8 @@ export type CloudProvider = {
    * server logs that start as the call's, not as the person's own Start.
    */
   startInstance(id: string, options?: CloudStartOptions): Promise<string>;
+  /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done`. The first ask wakes a resting one. */
+  signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer>;
   /** Stops the machine (no memory kept). Only an explicit start brings it back. */
   stopInstance(id: string): Promise<string>;
   /**
@@ -171,7 +176,7 @@ export type CloudProvider = {
   reportDiskUsage?(id: string, report: CloudDiskUsageReport): Promise<void>;
   /** The computer's own report of hours near full CPU with no chat turn or agent working (the owner's daily report). */
   reportSustainedCpu?(id: string, report: CloudSustainedCpuReport): Promise<void>;
-  /** The computer's own brain is busy (\`POST /cloud/instances/:id/use\`): on a DAEX Cloud Mac this keeps NoMac's idle stop away. */
+  /** The computer's own brain is busy (\`POST /cloud/instances/:id/use\`): on a DAEX Cloud Mac this keeps NoMac's idle stop away. Nobody's use of it: that has its own report. */
   reportComputerUse?(id: string): Promise<void>;
   /** Changes the size in place: the machine restarts, files stay, the disk only grows. */
   /** `origin: "auto"` marks the computer's own disk grower, for the server's analytics. */

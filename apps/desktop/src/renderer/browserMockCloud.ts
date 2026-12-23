@@ -241,6 +241,8 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
     ignoredFiles: { checkedAt: now - 3 * HOUR, paths: [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
     update: { channel: "stable", image: "ade@42", target: "ade@42", auto: true, state: "auto", error: null, updatedAtMs: now - 2 * DAY },
     lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: "github.com/acme/web" } : null,
+    // `&mockCloudSignedOut=k3j9x0a1`: this computer runs, but lost its sign-in.
+    ...(param("mockCloudSignedOut") === spec.id ? { signedOut: true } : {}),
   };
 }
 

@@ -56,6 +56,7 @@ export function cloudMachineOfInstance(instance: CloudInstance, catalog: CloudCa
     ...(instance.statusReason?.code === "computer_unavailable"
       ? { unavailable: instance.statusReason.message?.trim() || CLOUD_COMPUTER_UNAVAILABLE_SENTENCE }
       : {}),
+    ...(instance.signedOut === true ? { signedOut: true as const } : {}),
     machineKey: instance.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null,
     createdAtMs: instance.created != null ? instance.created * 1000 : null,
     sleep: cloudSleepPolicyOf(instance),

@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
-import type { AccountAuthService } from "./accountAuthService";
+import { ACCOUNT_SESSION_CREDENTIAL_KEY, createAccountAuthService, type AccountAuthService } from "./accountAuthService";
+import { ACCOUNT_SESSION_ROTATION_JOURNAL_KEY } from "./accountSessionRotationJournal";
 import { createUnsavedSessionSpare } from "./accountUnsavedSession";
 import {
   DEFAULT_ADE_CLERK_ISSUER,
@@ -117,12 +119,168 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
 
   it("keeps a newer unsaved sign-in when an older one is dropped", () => {
     const spare = createUnsavedSessionSpare(new EncryptedFileCredentialStore({ secretsDir: uniqueSecretsDir() }));
-    spare.keep("second refresh", "second stored");
-    spare.drop("first stored");
-    expect(spare.read("second stored")).toBe("second refresh");
-    expect(spare.read("first stored")).toBeNull();
-    spare.drop("second stored");
-    expect(spare.read("second stored")).toBeNull();
+    const sessionRaw = JSON.stringify({ refreshToken: "refresh-2" });
+    spare.keep(sessionRaw, ["stored", "refresh-1"]);
+    spare.drop("refresh-1");
+    expect(spare.read("refresh-1")).toEqual({ sessionRaw, replaces: ["stored", "refresh-1"] });
+    expect(spare.read("refresh-2")).toBeNull();
+    spare.drop("refresh-2");
+    expect(spare.read("refresh-1")).toBeNull();
+  });
+
+  // Two processes on one computer, each with its own access to the shared file. Only the newest refresh token works.
+  const twoProcesses = () => {
+    const secretsDir = uniqueSecretsDir();
+    const openFile = () => new EncryptedFileCredentialStore({ secretsDir });
+    const openSpare = () => new EncryptedFileCredentialStore({ secretsDir, credentialsPath: path.join(secretsDir, "spare.enc") });
+    const jwt = (claims: Record<string, unknown>) => `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+    openFile().setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify({
+      accessToken: jwt({ sub: "user", exp: 1 }), refreshToken: "refresh-old", userId: "user",
+      expiresAt: "2026-07-14T11:00:00.000Z", obtainedAt: "2026-07-14T10:00:00.000Z",
+    }));
+    const clock = { nowMs: Date.parse("2026-07-14T12:00:00.000Z") };
+    const sent: (string | null)[] = [];
+    const during: { keepsToken?: boolean; exchange?: (token: string | null) => Promise<void>; userinfo?: () => Promise<Record<string, unknown>> } = {};
+    const fetchImpl = async (input: string, init?: RequestInit) => {
+      if (input.endsWith("/oauth/userinfo")) return Response.json(await during.userinfo?.() ?? {});
+      const token = new URLSearchParams(String(init?.body)).get("refresh_token");
+      const jti = `refresh-${sent.push(token)}`;
+      const refresh_token = during.keepsToken ? token : jti;
+      await during.exchange?.(token);
+      const access_token = jwt({ sub: "user", exp: Math.floor(clock.nowMs / 1000) + 3_600, jti });
+      return Response.json({ access_token, refresh_token, expires_in: 3_600 });
+    };
+    const start = (pid: number, refusing: { on: boolean }) => {
+      const credentialStore = openFile();
+      const { updateKeySync } = credentialStore;
+      credentialStore.updateKeySync = (key, mutator) => {
+        if (refusing.on && key === ACCOUNT_SESSION_CREDENTIAL_KEY) throw new Error("another program holds the file");
+        updateKeySync.call(credentialStore, key, mutator);
+      };
+      const service = createAccountAuthService({
+        credentialStore,
+        unsavedSessionSpare: createUnsavedSessionSpare(openSpare()),
+        getOAuthConfig: () => ({ issuer: "https://clerk.example.test", clientId: "client-public" }),
+        fetchImpl,
+        refreshRotationWaitMs: 0,
+        now: () => clock.nowMs,
+        pid,
+        pidAlive: () => true,
+      });
+      activeServices.push(service);
+      return service;
+    };
+    const stored = (key = ACCOUNT_SESSION_CREDENTIAL_KEY) => JSON.parse(openFile().getSync(key) ?? "null") as Record<string, unknown> | null;
+    const unsaved = () => openSpare().getSync("account.unsaved-session.v1");
+    // As v1.2.153-beta.5 keeps it: named by the hash of the stored text.
+    const setUnsavedInOldFormat = () => openSpare().setSync("account.unsaved-session.v1", JSON.stringify({
+      ...JSON.parse(unsaved()!),
+      replaces: createHash("sha256").update(openFile().getSync(ACCOUNT_SESSION_CREDENTIAL_KEY)!, "utf8").digest("hex"),
+    }));
+    const setStored = (patch: Record<string, unknown>) =>
+      openFile().setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify({ ...stored(), ...patch }));
+    return { clock, sent, during, start, stored, setStored, unsaved, setUnsavedInOldFormat };
+  };
+
+  it.each([
+    {
+      name: "both hold one that is not saved",
+      run: async ({ clock, start, stored }: ReturnType<typeof twoProcesses>) => {
+        const [firstRefusing, secondRefusing] = [{ on: true }, { on: true }];
+        const [first, second] = [start(101, firstRefusing), start(102, secondRefusing)];
+        await first.getAccessToken();
+        // The second process takes "refresh-1" from the spare file and uses it up.
+        clock.nowMs += 150_000;
+        await second.getAccessToken({ forceRefresh: true });
+        firstRefusing.on = false;
+        await first.getAccessToken();
+        await vi.waitFor(() => expect(stored()).toMatchObject({ refreshToken: "refresh-1" }));
+        // What the second process began is still marked as begun.
+        expect(stored(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY)).toMatchObject({ pid: 102 });
+        secondRefusing.on = false;
+        clock.nowMs += 15_000;
+        await second.getAccessToken();
+        return {};
+      },
+    },
+    {
+      name: "one writes the profile while the other refreshes",
+      run: async ({ sent, during, start }: ReturnType<typeof twoProcesses>) => {
+        const [first, second] = [start(101, { on: false }), start(102, { on: false })];
+        let refreshed: Promise<string> | null = null;
+        let profileIsWritten!: () => void;
+        const profileWritten = new Promise<void>((resolve) => { profileIsWritten = resolve; });
+        during.exchange = async (token) => { if (token === "refresh-1") await profileWritten; };
+        during.userinfo = async () => {
+          during.userinfo = undefined;
+          refreshed = second.getAccessToken({ forceRefresh: true });
+          await vi.waitFor(() => expect(sent).toContain("refresh-1"));
+          return { sub: "user", picture: "https://img.example.test/new.png" };
+        };
+        await first.getAccessToken();
+        profileIsWritten();
+        await refreshed;
+        return { imageUrl: "https://img.example.test/new.png" };
+      },
+    },
+    {
+      name: "the clock went back and the provider keeps the refresh token",
+      run: async ({ clock, during, start }: ReturnType<typeof twoProcesses>) => {
+        await start(101, { on: false }).getAccessToken();
+        clock.nowMs -= 7_200_000;
+        during.keepsToken = true;
+        await start(102, { on: false }).getAccessToken({ forceRefresh: true });
+        return { refreshToken: "refresh-1", obtainedAt: new Date(clock.nowMs).toISOString() };
+      },
+    },
+    {
+      name: "one had the used-up token refused while the other could not save",
+      run: async ({ clock, start, setStored }: ReturnType<typeof twoProcesses>) => {
+        await start(101, { on: true }).getAccessToken();
+        setStored({ rejectedAt: new Date(clock.nowMs).toISOString() });
+        clock.nowMs += 3_600_000;
+        await start(102, { on: false }).getAccessToken();
+        return {};
+      },
+    },
+    {
+      name: "an older build kept one that is not saved",
+      run: async ({ clock, start, setUnsavedInOldFormat }: ReturnType<typeof twoProcesses>) => {
+        await start(101, { on: true }).getAccessToken();
+        setUnsavedInOldFormat();
+        clock.nowMs += 3_600_000;
+        await start(102, { on: false }).getAccessToken();
+        return {};
+      },
+    },
+    {
+      name: "an old refresh answers after a new sign-in",
+      secondToken: "refresh-new",
+      run: async ({ clock, during, start, setStored }: ReturnType<typeof twoProcesses>) => {
+        const refusing = { on: true };
+        const [first, second] = [start(101, { on: false }), start(102, refusing)];
+        during.exchange = async () => {
+          during.exchange = undefined;
+          setStored({ refreshToken: "refresh-new" });
+          clock.nowMs += 150_000;
+          await second.getAccessToken();
+        };
+        await first.getAccessToken();
+        // It took the newer one from the spare file, and saves it now.
+        await first.getAccessToken();
+        refusing.on = false;
+        clock.nowMs += 15_000;
+        await second.getAccessToken();
+        return {};
+      },
+    },
+  ])("keeps the newest sign-in of two processes when $name", async ({ run, secondToken = "refresh-1" }) => {
+    const processes = twoProcesses();
+    const profile = await run(processes);
+    await vi.waitFor(() => expect(processes.stored()).toMatchObject({ refreshToken: "refresh-2", ...profile }));
+    expect(processes.sent).toEqual(["refresh-old", secondToken]);
+    expect(processes.unsaved()).toBeNull();
+    expect(processes.stored(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY)).toBeNull();
   });
 
   it("refuses half a pair from the environment", async () => {

@@ -441,6 +441,7 @@ import { normalizeProjectRootPath } from "../../../ade-cli/src/services/projects
 import {
   ACCOUNT_SESSION_CREDENTIAL_KEY,
   getSignedInAccountAccessToken,
+  requireSignedInAccountAccessToken,
   type AccountAuthService,
 } from "../../../ade-cli/src/services/account/accountAuthService";
 import { createPushRelayClient } from "../../../ade-cli/src/services/push/pushRelayClient";
@@ -3456,7 +3457,7 @@ app.whenReady().then(async () => {
   const desktopGitTokenClient = (auth: AccountAuthService, logger: Logger) => machineGitTokenClient(auth, {
     getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
     resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
-    getAccountAccessToken: (options) => getSignedInAccountAccessToken(auth, options),
+    getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
     getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger,
   });

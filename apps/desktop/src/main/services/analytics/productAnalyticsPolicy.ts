@@ -470,7 +470,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "cloud_machine_create",
   // The box actions on a provider card (feature "connections"): which ones
   // people take from ADE. Outcome is the action, prefixed (box_sleep |
-  // box_wake | box_resize | box_backup | box_delete | box_set_sleep |
+  // box_wake | box_sign_in | box_resize | box_backup | box_delete | box_set_sleep |
   // box_copy | box_move | box_reconnect), only when it worked.
   // Never the box, its size, price, workspace, or a refusal.
   "cloud_machine_action",
@@ -1210,7 +1210,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // confused with another action's outcome.
     "mode_focus", "mode_focus_grid",
     // The cloud box actions, prefixed like the tool ids.
-    "box_sleep", "box_wake", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
+    "box_sleep", "box_wake", "box_sign_in", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
     // ADE Cloud's plan: the Stripe pages opened and the extra-hours switch.
     "plan_checkout", "plan_portal", "extra_on", "extra_off",
     // The size an ADE Cloud lane starts with by default (`CLOUD_TIER_IDS`).

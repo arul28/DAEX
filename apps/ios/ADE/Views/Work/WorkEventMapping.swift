@@ -329,7 +329,7 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
         recommended: opt.recommended ?? false,
         preview: opt.preview,
         previewFormat: opt.previewFormat
-      )
+      ).readingPickMark()
     }
     return .structuredQuestion(question: question, options: mapped, itemId: itemId, turnId: turnId)
   case .approvalRequest(let itemId, _, _, let description, let turnId, let detail):

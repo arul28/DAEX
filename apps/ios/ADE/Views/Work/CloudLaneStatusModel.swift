@@ -51,6 +51,8 @@ func cloudLanePower(state: CloudLaneState?, computer: CloudLaneComputerWords, st
     return nil
   case .waking?:
     return .waking
+  case .signedOut(let signingIn)?:
+    return signingIn ? .waking : .trouble
   case .awake?:
     // A Mac saving its drive reads stopped on the server while its link may still be up: still stopping.
     return stopAsked || computer.macPhase == .stopping ? .stopping : .awake
@@ -209,13 +211,18 @@ func cloudLaneStatusModel(
   let shownSetup = power == .awake || power == .waking ? setup : nil
   let unavailable = instance?.unavailable
   let updating = instance?.isUpdating == true
-  let powerWord = unavailable != nil ? CloudMacWords.unavailableLabel : power.text(macPhase: macPhase, updating: updating)
+  // A live link is the newer fact: the list can still say signed out for a moment (`cloudLaneState`).
+  let signedOut = unavailable == nil && instance?.signedOut == true && (power == .trouble || power == .waking)
+  let powerWord = unavailable != nil ? CloudMacWords.unavailableLabel
+    : signedOut ? (power == .waking ? "Signing in" : CloudMacWords.signedOutLabel)
+    : power.text(macPhase: macPhase, updating: updating)
   let stateText = shownSetup != nil ? "Setting up" : power == .waking ? "\(powerWord)…" : powerWord
 
   var alerts: [CloudLaneStatusLine] = []
   var details: [CloudLaneStatusLine] = []
   // The server's sentence for a computer it can't wake now; nothing here can start it.
   if let unavailable { alerts.append(.init(key: "unavailable", text: unavailable, tone: .warn)) }
+  if signedOut { alerts.append(.init(key: "signed-out", text: "Signed out of \(Brand.name)", tone: .warn, detail: CloudMacWords.signedOutSentence)) }
   if isMac, let macPhase, macPhase != .running, macPhase != .stopped, let sentence = CloudMacWords.sentence(instance?.mac) {
     // Where the Mac is (waiting, starting, saving its drive), or why its start failed.
     let bad = macPhase == .startFailed || macPhase == .driveLost
@@ -320,7 +327,8 @@ func cloudLaneStatusModel(
 
   // The price now. Pricing v3: the server's price for this computer and its reason. Before it: the size's rate.
   var price: CloudLaneStatusPrice?
-  if power == .awake {
+  // A computer that runs signed out still uses credits.
+  if power == .awake || (signedOut && instance?.isAwake == true) {
     if let adWords, let listed = adWords.pricing.computer(instance?.id) {
       let now = CloudShownPrice(computer: listed, mac: isMac)
       let other = adWords.otherPrice(now)

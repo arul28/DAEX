@@ -137,6 +137,8 @@ export type CloudStatusComputer = {
   ratePerMinute?: number;
   /** The server can't wake it or send to it now (`computer_unavailable`): its sentence. */
   unavailable?: string;
+  /** It lost its DAEX sign-in, so nothing reaches it: `daex cloud sign-in <machine>` signs it in again. */
+  signedOut?: true;
 };
 
 /** `cloud.status`: the whole account in one read, with no wake and no spend. */
@@ -409,6 +411,7 @@ export function buildCloudAccountStatus(input: {
           unsupported: [...(box.unsupported ?? [])],
         },
         ...(box.unavailable ? { unavailable: box.unavailable } : {}),
+        ...(box.signedOut ? { signedOut: true as const } : {}),
       };
     }
     const tier = cloudTierOfMachine(box, tiers);
@@ -431,6 +434,7 @@ export function buildCloudAccountStatus(input: {
         ? { image: box.update.image, channel: box.update.channel, target: box.update.target, state: box.update.state, error: box.update.error }
         : null,
       ...(box.unavailable ? { unavailable: box.unavailable } : {}),
+      ...(box.signedOut ? { signedOut: true as const } : {}),
     };
   }).sort((left, right) => Number(right.lane != null) - Number(left.lane != null));
   // A paid plan with a failed payment follows the free plan's rules until paid.
