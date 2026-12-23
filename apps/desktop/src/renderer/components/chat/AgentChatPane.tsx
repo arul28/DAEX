@@ -11942,7 +11942,7 @@ function AgentChatPaneContent({
       backfill?: boolean;
       whenScrollQuiet?: () => Promise<void> | null;
       /** See `olderPageMayDrop`. Left out for a jump the reader asked for, which may leave the latest messages. */
-      roomFrom?: () => string | null;
+      roomFrom?: () => number | null;
     },
   ) => {
     const { roomFrom } = options ?? {};
@@ -25308,7 +25308,7 @@ function AgentChatPaneContent({
   // mounted transcript row each time.
   const listLoadOlderHistory = useLatestCallback(
     !subagentView && renderedSessionId
-      ? (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null; roomFrom?: () => string | null }) => {
+      ? (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null; roomFrom?: () => number | null }) => {
           void loadOlderHistory(renderedSessionId, renderedChatRuntimePin, {
             backfill: options?.backfill,
             whenScrollQuiet: options?.whenScrollQuiet,
@@ -25319,7 +25319,7 @@ function AgentChatPaneContent({
   );
   const listRetryOlderHistory = useLatestCallback(
     !subagentView && renderedSessionId
-      ? (options?: { roomFrom?: () => string | null }) => {
+      ? (options?: { roomFrom?: () => number | null }) => {
           void loadOlderHistory(renderedSessionId, renderedChatRuntimePin, { interactive: true, roomFrom: options?.roomFrom });
         }
       : undefined,

@@ -7258,13 +7258,13 @@ function AgentChatMessageListMain({
    * prepends a page that arrived mid-scroll.
    *
    * `roomFrom` answers which newest rows the owner may drop to make room for
-   * the page: those from this time on, or none (null). Rows on screen or close
+   * the page: those from this time (ms) on, or none (null). Rows on screen or close
    * below it never go. Left out for a jump, which may leave them.
    */
   onLoadOlderHistory?: (options?: {
     backfill?: boolean;
     whenScrollQuiet?: () => Promise<void> | null;
-    roomFrom?: () => string | null;
+    roomFrom?: () => number | null;
   }) => void;
   /**
    * Page the rest of the transcript in during idle time. Only for owners whose
@@ -7280,7 +7280,7 @@ function AgentChatMessageListMain({
    */
   autoFillOlderHistory?: boolean;
   /** Called when the user explicitly retries a failed older-history page. */
-  onRetryOlderHistory?: (options?: { roomFrom?: () => string | null }) => void;
+  onRetryOlderHistory?: (options?: { roomFrom?: () => number | null }) => void;
   /** Called when a detached historical window returns to the live transcript tail. */
   onReturnToLatest?: () => void;
   /**
@@ -7708,15 +7708,20 @@ function AgentChatMessageListMain({
       check();
     });
   }, []);
-  /** `roomFrom` of `onLoadOlderHistory`: the first row past the runway below the view. */
-  const olderHistoryRoomFrom = useCallback((): string | null => {
+  /**
+   * `roomFrom` of `onLoadOlderHistory`: the time of the first row past the
+   * runway below the view. A card or a group can sit below newer rows, so
+   * never earlier than the rows above it.
+   */
+  const olderHistoryRoomFrom = useCallback((): number | null => {
     const el = scrollRef.current;
     if (!el || stickToBottomRef.current) return null;
     const keep = el.scrollTop + el.clientHeight + resolveOlderHistoryPrefetchTriggerPx(el.clientHeight);
-    const rows = groupedRowsRef.current;
     let top = 0;
-    for (const row of rows) {
-      if (top >= keep) return row.timestamp;
+    let latest = 0;
+    for (const row of groupedRowsRef.current) {
+      latest = Math.max(latest, Date.parse(row.timestamp) || 0);
+      if (top >= keep) return latest;
       top += heightForKey(row.key) + timelineRowGapPxRef.current;
     }
     return null;

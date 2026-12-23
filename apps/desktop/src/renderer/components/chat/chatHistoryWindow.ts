@@ -571,9 +571,8 @@ function sitsAtLaterSend(held: AgentChatEventEnvelope, send: AgentChatEventEnvel
  * newest messages away; the way back to them loaded the next page, and the
  * thread jumped between an old turn and the latest one.
  */
-export function olderPageMayDrop(droppedFrom: string | null, roomFrom: string | null): boolean {
-  if (droppedFrom == null || roomFrom == null) return false;
-  return Date.parse(droppedFrom) >= Date.parse(roomFrom);
+export function olderPageMayDrop(droppedFrom: string | null, roomFrom: number | null): boolean {
+  return droppedFrom != null && roomFrom != null && Date.parse(droppedFrom) >= roomFrom;
 }
 
 export function mergeOlderChatHistoryPageWithCap(args: {

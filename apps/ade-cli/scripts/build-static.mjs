@@ -306,6 +306,16 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   if (/code cache data rejected/i.test(stderr)) {
     throw new Error(`Static ADE runtime for ${target} rejected its own code cache.`);
   }
+  // The agent SDKs load through `import()`, which Node's docs say does not work
+  // next to the code cache. It does in the Node 24 we build with (tried on 24.22
+  // and 24.24). This command loads an SDK, then stops at the unknown name before any network call.
+  const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
+    cwd: packageRoot,
+    env: { ...process.env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
+  }).catch((error) => error);
+  if (/dynamic import callback/i.test(`${probe.stdout}${probe.stderr}`)) {
+    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${probe.stderr}`);
+  }
 }
 
 /**
