@@ -1568,6 +1568,7 @@ GitHub repository. A copy is one folder of that repository on one machine.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `GET /account/projects?since=<cursor>` | phone, web, brain | Projects that changed after `since`. No `since`, or an old one, gives the whole list with `reset: true`. |
+| `GET /account/projects/changes?since=<cursor>` | phone, web, brain | Waits for a change. It answers `{ cursor }` at once when the cursor is not `since` or a change comes, else after 45 s. |
 | `POST /account/projects` | phone, web, brain | An explicit add. It returns the existing project when the account has it, and brings back a removed one. |
 | `POST /account/projects/:id/remove` | phone, web, brain | Removes the project. The row stays as a tombstone. The machines keep their folders. |
 | `PUT /account/projects/copies` | brain only | Replaces all copies of one machine in one request. A browser Origin is refused. |
@@ -1608,6 +1609,15 @@ deletes its copies (best effort; a failure goes to Sentry as
 the field out of the heartbeat answer and goes to Sentry as
 `account_project.heartbeat_cursor_failed`. A Clerk `user.deleted` deletes
 every row of the account.
+
+The wait (`src/accountProjects/changes.ts`) must cost nothing while nothing
+changes. The Worker holds the request and the 45 s timer: Cloudflare does not
+bill a Worker for time. The account's `ProjectChanges` object holds one
+hibernating WebSocket for each wait, and Cloudflare does not bill an object
+that can hibernate. A timer, a pending promise or `socket.accept()` in that
+class makes each wait billed again. The number to look at is the object
+duration (GB-seconds) of `ade-account-directory-production`. The Worker reads
+the cursor again after its socket opens, so a change in that gap is not lost.
 
 ## GitHub App sign-in
 
