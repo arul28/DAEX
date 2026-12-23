@@ -1584,7 +1584,7 @@ function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number):
       join_expires_at = case when state = 'making' then ? else join_expires_at end,
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
-    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane')
+    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
   `).bind(instanceId, now + CLOUD_LAUNCH_JOIN_TTL_MS, now, instanceId);
 }
