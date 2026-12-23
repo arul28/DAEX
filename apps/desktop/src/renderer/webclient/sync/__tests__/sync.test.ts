@@ -1734,8 +1734,10 @@ describe("browser sync connection and client", () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
     let hostUp = true;
     let answersPing = true;
+    let answersHello = true;
     const script = createSocketFactory((socket, envelope) => {
       if (envelope.type === "hello") {
+        if (!answersHello) return;
         if (hostUp) socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
         else socket.close(4501, "Host offline");
       } else if (envelope.type === "heartbeat" && answersPing) {
@@ -1795,6 +1797,21 @@ describe("browser sync connection and client", () => {
     await vi.advanceTimersByTimeAsync(12_000);
     expect(link.closedWith?.code).toBe(4008);
     expect(script.sockets.at(-1)).not.toBe(link);
+    expect(state()).toBe("connected");
+
+    // The network comes back while a dial is out, and that dial still fails: the next one goes soon.
+    hostUp = false;
+    script.sockets.at(-1)!.close(1006, "network");
+    await vi.advanceTimersByTimeAsync(190_000);
+    answersHello = false;
+    const dialsBefore = script.sockets.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(script.sockets).toHaveLength(dialsBefore + 1);
+    network.dispatchEvent(new Event("online"));
+    answersHello = true;
+    hostUp = true;
+    script.sockets.at(-1)!.close(4501, "Host offline");
+    await vi.advanceTimersByTimeAsync(2_010);
     expect(state()).toBe("connected");
     connection.dispose();
   });

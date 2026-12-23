@@ -2278,6 +2278,8 @@ export class SyncConnection {
       return;
     }
     if (!this.environment || !this.shouldReconnect) return;
+    // The network is new: if the attempt that runs now fails, the next one does not wait long either.
+    if (quietMs === 0) this.backoffMs = BACKOFF_MIN_MS;
     if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
     if (this.reconnectTimer && Date.now() - this.hiddenAtMs < quietMs) return;
     // The waits so far were for a computer nobody could reach from here.
