@@ -4,7 +4,7 @@ import {
   CLOUD_PR_WAKE_MAX_PER_COMPUTER,
   type CloudPrWakesResult,
 } from "./contract";
-import { githubAppRuntime, loadGrant, serveToken, type GithubAppEnv, type GithubAppRuntime } from "../githubApp/grants";
+import { DAEX_GITHUB_APP, githubAppRuntime, loadGrant, serveToken, type GithubAppEnv, type GithubAppRuntime } from "../githubApp/grants";
 import { RETRIED_WAKE_OUTCOMES, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { logCloud, ownedComputer, reportCloudFailure, type CloudEnv } from "./store";
@@ -170,7 +170,7 @@ async function appRuntime(env: PrWakeEnv): Promise<GithubAppRuntime | null> {
  */
 export async function prWatchesServed(env: PrWakeEnv, userId: string, now: number): Promise<boolean> {
   if (!await appRuntime(env)) return false;
-  const grant = await loadGrant(env.DB, userId);
+  const grant = await loadGrant({ db: env.DB, app: DAEX_GITHUB_APP }, userId);
   if (!grant || grant.state !== "active") return false;
   if (grant.access_expires_at > now) return true;
   return grant.refresh_token_sealed != null && (grant.refresh_expires_at == null || grant.refresh_expires_at > now);

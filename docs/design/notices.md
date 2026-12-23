@@ -279,6 +279,10 @@ swapped for a still frame while anything overlaps it). So the notice stack
   every toast's timer paused, and shows again once a corner is free. A card that
   asks for a decision is never lost or timed out unseen.
 
+A page whose main button sits in the bottom-right corner (Upstream's Launch)
+calls `useKeepClearOfNotices` with the bar around it. The stack then slides to
+the bottom-left while that corner is free. A button never holds the stack.
+
 The stack stays mounted throughout, so a move between corners slides it without
 resetting any card. Browser panels publish their live page rects to
 `cornerNoticeDock.ts` while the page is meant to be on screen, not while a menu

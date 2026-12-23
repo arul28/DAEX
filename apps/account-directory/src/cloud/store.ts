@@ -163,6 +163,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   UPSTREAM_GITHUB_CLIENT_ID?: string;
   /** Secret. */
   UPSTREAM_GITHUB_CLIENT_SECRET?: string;
+  /** The origin of the app's one callback URL at GitHub (`upstreamGithubAccount.ts`). Unset: the request's own. */
+  UPSTREAM_GITHUB_CALLBACK_ORIGIN?: string;
 };
 
 /** The deployed production Worker, where a missing secret or an email that can't be sent is a failure, not a setup. */
@@ -525,6 +527,8 @@ const REQUESTS_PER_HOUR = {
   sponsored_consent: 20,
   /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
   survey_reward: 6,
+  /** Projects that ask to join DAEX Upstream, all callers together: each asks GitHub, on the budget the page lives on. */
+  upstream_joins: 300,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
 } as const;

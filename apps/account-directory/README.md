@@ -1719,6 +1719,23 @@ base64) turn the routes on. Without them every bearer route answers 503
 `GITHUB_WEB_BASE_URL` and `GITHUB_API_BASE_URL` let a local run point at a
 fake GitHub.
 
+### The second sign-in: DAEX Upstream
+
+[DAEX Upstream](../../docs/features/ade-cloud/upstream.md) opens pull requests
+in projects that did not install the App, so it has an OAuth app of its own
+(`UPSTREAM_GITHUB_APP`, scope `public_repo`, tables in migration 0148). It uses
+the same code: the state, the confirm page, the sealed tokens, the one writer
+for a renewal and the cron. The differences:
+
+- Vars and secret: `UPSTREAM_GITHUB_CLIENT_ID`,
+  `UPSTREAM_GITHUB_CALLBACK_ORIGIN` and the secret
+  `UPSTREAM_GITHUB_CLIENT_SECRET`. Its only callback is
+  `GET|POST /github/upstream/callback`.
+- The routes for a client are under `/cloud/upstream/github`
+  (`src/cloud/upstreamGithubAccount.ts`).
+- `POST /cloud/upstream/github/token` needs a `repo`, answers only for a
+  project the account has a task in, and refuses a request from a browser.
+
 ## Sign-up analytics
 
 `POST /webhooks/clerk` takes Clerk's `user.created`, `user.deleted`,

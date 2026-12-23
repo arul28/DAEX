@@ -1238,7 +1238,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A task of DAEX Upstream (a person's own AI on an open source issue): started, its pull request is open, merged or closed. One per task and step. Never the project, the issue, the pull request or a name.",
+      "purpose": "A task of DAEX Upstream (a person's own AI on an open source issue): started, its pull request is open, merged or closed, one per task and step. github_connected: the person connected GitHub for the pull requests, one per finished sign-in. Never the project, the issue, the pull request or a name.",
       "properties": [
         "client",
         "step"

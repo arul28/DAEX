@@ -101,6 +101,8 @@ export function createGithubSessionEnv(deps: {
   peekAccountGhToken?: () => string | null;
   /** The stored personal access token (local or synced from account), no request. */
   peekAccountPatToken?: () => string | null;
+  /** The person's GitHub sign-in for DAEX Upstream, asked for only when nothing else answers (githubUpstreamCredential.ts). */
+  readUpstreamToken?: (() => Promise<string | null>) | null;
   readGrant: AppGrantReader;
   /** The owner of the project's GitHub repository, or null. */
   readRepoOwner: () => Promise<string | null>;
@@ -149,6 +151,9 @@ export function createGithubSessionEnv(deps: {
       return null;
     }
   };
+  const upstreamToken = async (): Promise<string | null> => await deps.readUpstreamToken?.() ?? null;
+  /** A login the shim can answer with later, when it has none to show now. */
+  const mayAnswerLater = (): boolean => Boolean(accountPatToken() || deps.readUpstreamToken);
   /** The account App token when the owner's installation exists, with whether it can write git. */
   const appTokenGrantFor = async (owner: string): Promise<{ token: string; canWriteGit: boolean } | null> => {
     const token = await deps.readAccountAppToken();
@@ -180,9 +185,9 @@ export function createGithubSessionEnv(deps: {
     const currentFallback = fallback ? readFallback() : null;
     if (capability === "git") {
       if (appGrant?.canWriteGit) return appGrant.token;
-      return currentFallback ?? appGrant?.token ?? null;
+      return currentFallback ?? await upstreamToken() ?? appGrant?.token ?? null;
     }
-    return appGrant?.token ?? currentFallback;
+    return appGrant?.token ?? currentFallback ?? (accountPatToken() ? null : await upstreamToken());
   };
 
   /**
@@ -191,10 +196,11 @@ export function createGithubSessionEnv(deps: {
    * account's `gh` login copy (and for `git`, the saved PAT), else null (the
    * shim steps aside). Cached answers mostly: the token client and the grant
    * reader keep theirs, so a run costs no request. An upload gets only a
-   * non-App token (`gh` login copy or PAT), with no request at all.
+   * non-App token (`gh` login copy or PAT), with no request at all. DAEX
+   * Upstream's sign-in comes last everywhere.
    */
   const tokenForOwner = async (requestedOwner: string | null, options?: { use?: GithubShellTokenUse }): Promise<string | null> => {
-    if (options?.use === GH_TOKEN_USE_UPLOAD) return accountGhToken() ?? accountPatToken();
+    if (options?.use === GH_TOKEN_USE_UPLOAD) return accountGhToken() ?? accountPatToken() ?? await upstreamToken();
     const owner = requestedOwner ?? await deps.readRepoOwner().catch(() => null);
     return await appTokenOrCopy(owner, options?.use === GH_TOKEN_USE_GIT ? "git" : "read");
   };
@@ -212,7 +218,7 @@ export function createGithubSessionEnv(deps: {
       // fall back to the frozen `gh` login copy.
       if (!owner) {
         const ghCopy = accountGhToken();
-        if (ghCopy || accountPatToken() || deps.peekAccountAppToken()) {
+        if (ghCopy || mayAnswerLater() || deps.peekAccountAppToken()) {
           const shim = shimFor(env, null);
           if (shim) return shim;
         }
@@ -220,7 +226,7 @@ export function createGithubSessionEnv(deps: {
       }
       const token = await appTokenOrCopy(owner);
       if (token) return envFor(token, env, owner);
-      return accountPatToken() ? shimFor(env, owner) : null;
+      return mayAnswerLater() ? shimFor(env, owner) : null;
     } catch {
       return null;
     }
@@ -268,7 +274,7 @@ export function createGithubSessionEnv(deps: {
       if (cached.stale) warm(env);
       const answer = cached.grant?.installed ? token : accountGhToken();
       if (answer) return envFor(answer, env, owner);
-      return accountPatToken() ? shimFor(env, owner) : null;
+      return mayAnswerLater() ? shimFor(env, owner) : null;
     } catch {
       return null;
     }

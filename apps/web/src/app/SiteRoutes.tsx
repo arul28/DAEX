@@ -44,6 +44,7 @@ const ROUTE_LOADERS: Record<LazyRouteKey, RouteLoader> = {
   "/testing": () => import("./pages/product/TestingPage").then((m) => ({ default: m.TestingPage })),
   "/desktop": () => import("./pages/product/DesktopPage").then((m) => ({ default: m.DesktopPage })),
   "/web": () => import("./pages/product/WebPage").then((m) => ({ default: m.WebPage })),
+  "/upstream": () => import("./pages/product/UpstreamPage").then((m) => ({ default: m.UpstreamPage })),
   "/invite": () => import("./pages/InvitePage").then((m) => ({ default: m.InvitePage })),
   "/privacy": () => import("./pages/PrivacyPage").then((m) => ({ default: m.PrivacyPage })),
   "/security": () => import("./pages/SecurityPage").then((m) => ({ default: m.SecurityPage })),
@@ -121,7 +122,12 @@ function scrollToHashTarget(hash: string): boolean {
  * Mounted as a sibling of `<Lazy />` inside `<Suspense>` so its mount effect
  * runs immediately after a suspended chunk commits its DOM and can land on
  * `#hash` anchors (e.g. `/models#free`, `/desktop#tour`) on first navigation.
+ * Fonts and live lists still move the page for a moment, so it aims again on
+ * each change of the page's height until the visitor scrolls.
  */
+const SETTLE_MS = 3_000;
+const VISITOR_SCROLLS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+
 function LazyRouteMountScroll() {
   const { hash } = useLocation();
   const hashRef = useRef(hash);
@@ -130,10 +136,23 @@ function LazyRouteMountScroll() {
   useEffect(() => {
     const currentHash = hashRef.current;
     if (!currentHash) return;
-    const raf = requestAnimationFrame(() => {
+    let height = 0;
+    const aim = new ResizeObserver(() => {
+      const now = document.documentElement.scrollHeight;
+      if (now === height) return;
+      height = now;
       scrollToHashTarget(currentHash);
     });
-    return () => cancelAnimationFrame(raf);
+    const stop = () => {
+      aim.disconnect();
+      window.clearTimeout(timer);
+      for (const type of VISITOR_SCROLLS) window.removeEventListener(type, stop);
+    };
+    const timer = window.setTimeout(stop, SETTLE_MS);
+    for (const type of VISITOR_SCROLLS) window.addEventListener(type, stop, { passive: true });
+    // The body keeps the window's height; `#main` is what grows.
+    aim.observe(document.getElementById("main") ?? document.body);
+    return stop;
   }, []);
 
   return null;

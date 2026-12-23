@@ -19,9 +19,10 @@
   grid-template-areas: "start merged" "chart working";
   align-content: center;
   gap: 16px;
+  position: relative;
   min-height: 100%;
   max-width: 1180px;
-  padding: 40px;
+  padding: 64px 40px 40px;
 }
 
 /* ---- words on the picture ---- */
@@ -70,8 +71,8 @@ html[data-theme="light"] .up-root > .ade-scene-layer .ade-scene-veil {
   box-shadow: 0 18px 40px rgb(2 8 11 / 34%);
   animation: up-pop 480ms cubic-bezier(0.22, 1.5, 0.36, 1) both;
 }
-/* The tail Messages draws under the corner of a bubble. */
-.up-tail { position: absolute; z-index: -1; bottom: 0; left: -8px; width: 27px; height: 27px; color: var(--bubble); }
+/* The tail Messages draws under the corner of a bubble. It runs under the whole curve, so no edge shows. */
+.up-tail { position: absolute; z-index: -1; bottom: 0; left: -8px; width: 40px; height: 27px; color: var(--bubble); }
 .up-dots { display: inline-flex; gap: 8px; padding: 0 4px; }
 .up-dots > i { width: 12px; height: 12px; border-radius: 50%; background: #7f8b8f; animation: up-dot 1s ease-in-out infinite; }
 .up-dots > i:nth-child(2) { animation-delay: 160ms; }
@@ -136,6 +137,24 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
   outline-offset: 1px;
 }
 
+.up-page-head { flex: none; display: flex; justify-content: space-between; }
+.up-add-link { margin: 0; padding: 0 12px 0 10px; }
+.up-home > .up-add-link { position: absolute; top: 20px; right: 40px; }
+
+/* ---- add your project: the website's form, in the app's colours ---- */
+
+.up-add { flex: 1 1 auto; min-height: 0; }
+.up-add-scroll { height: 100%; box-sizing: border-box; overflow-y: auto; padding: 32px 40px 24px; }
+.up-add-scroll > header { max-width: 440px; margin-bottom: 30px; }
+.up-add h1 { margin: 0; font-size: 26px; font-weight: 650; letter-spacing: -0.028em; line-height: 1.2; }
+.up-add-scroll > header p { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--kit-text-2); text-wrap: balance; }
+.up-add {
+  --uj-ink: var(--color-fg); --uj-ink-2: var(--kit-text-2); --uj-line: color-mix(in srgb, var(--color-fg) 16%, transparent);
+  --uj-field: color-mix(in srgb, var(--color-fg) 6%, transparent); --uj-accent: var(--otter); --uj-on-accent: #221004;
+  --uj-bubble: #fbfdfc; --uj-on-bubble: #0a1417; --uj-unit: 15px; --uj-top: 0px;
+}
+html[data-theme="light"] .up-add { --uj-field: #fff; --uj-link: #a9500e; --uj-bubble: #17333a; --uj-on-bubble: #fff; }
+
 .up-avatar { flex: none; display: inline-grid; place-items: center; overflow: hidden; border-radius: 26%; background: color-mix(in srgb, var(--color-fg) 12%, transparent); color: var(--kit-text-2); font-weight: 600; line-height: 1; }
 .up-avatar img { width: 100%; height: 100%; object-fit: cover; }
 
@@ -197,6 +216,7 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
 .up-dock-notices { flex: 1 0 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 /* A prompt box's tab, with no prompt box under it. */
 .up-dock-notices > .adec-tray { margin: 0; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 12px; }
+.up-dock-github { order: 1; flex: 1 0 100%; margin: 0; font-size: 12px; line-height: 1.4; text-align: right; color: var(--kit-text-2); }
 .up-dock-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 .kit-input.up-message-edit { width: 100%; box-sizing: border-box; min-height: 340px; padding: 12px 14px; font-size: 13.5px; line-height: 1.55; }
 
@@ -204,7 +224,7 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
 
 .up-chat { height: 100%; display: grid; grid-template-columns: 300px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .up-chat-list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--kit-rule); background: var(--color-bg); }
-.up-chat-head { flex: none; display: flex; align-items: center; box-sizing: border-box; height: var(--ade-work-chrome-rail-h); padding: 0 8px; border-bottom: 1px solid var(--ade-work-chrome-rail-border); }
+.up-chat-head { flex: none; display: flex; align-items: center; justify-content: space-between; box-sizing: border-box; height: var(--ade-work-chrome-rail-h); padding: 0 8px; border-bottom: 1px solid var(--ade-work-chrome-rail-border); }
 .up-chat-head .up-back { align-self: center; margin: 0; background: none; color: var(--color-fg); font-weight: 600; }
 .up-chat-head .up-back:hover { background: var(--kit-hover); }
 /* The tasks end where the valley starts: no card lies on the picture. */
@@ -253,8 +273,9 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     grid-template-rows: auto minmax(248px, auto) 340px;
     grid-template-areas: "start start" "merged working" "chart chart";
-    padding: 36px 24px;
+    padding: 60px 24px 36px;
   }
+  .up-home > .up-add-link { right: 24px; }
   .up-hero { padding: 24px 0 14px; }
 }
 @container up (max-width: 600px) {
@@ -263,9 +284,11 @@ html[data-theme="light"] .up-frame .up-card:has(> .ade-scene-frost) { --scene-fr
     grid-template-rows: none;
     grid-template-areas: "start" "working" "merged" "chart";
     grid-auto-rows: auto;
-    padding: 20px 14px 28px;
+    padding: 56px 14px 28px;
   }
+  .up-home > .up-add-link { top: 14px; right: 14px; }
   .up-page { padding-left: 14px; padding-right: 14px; }
+  .up-add-scroll { padding: 24px 18px 28px; }
   .up-hero { gap: 14px; }
   .up-otter { zoom: 0.6; }
   .up-says { min-height: 56px; padding: 12px 20px 13px; border-radius: 24px; }

@@ -52,6 +52,8 @@ export type CloudGitIdentityDeps = {
   readAppUser: () => Promise<GithubUser | null>;
   /** The GitHub token this computer's git uses, or null. Used only when the App has no user. */
   readGithubToken: () => Promise<string | null>;
+  /** The GitHub user the person connected for DAEX Upstream, or null. Used only when nothing else names one. */
+  readUpstreamUser?: () => Promise<GithubUser | null>;
   /** Called after a write, so cached `git config` reads in this process see the new value. */
   onWritten?: () => void;
   logger?: { info(event: string, data?: unknown): void; warn(event: string, data?: unknown): void };
@@ -125,8 +127,8 @@ async function resolveGithubUser(deps: CloudGitIdentityDeps): Promise<GithubUser
   }
   try {
     const token = await deps.readGithubToken();
-    if (!token) return null;
-    return await readUserWithToken(token);
+    const fromToken = token ? await readUserWithToken(token) : null;
+    return fromToken ?? await deps.readUpstreamUser?.() ?? null;
   } catch (error) {
     deps.logger?.warn("cloud.git_identity_user_read_failed", { error: error instanceof Error ? error.name : "unknown" });
     return null;
@@ -217,6 +219,13 @@ export function createBrainCloudGitIdentity(deps: {
     if (!answer.ok || !answer.status.connected) return null;
     return validGithubUser(answer.status.githubLogin, answer.status.githubUserId);
   };
+  const readUpstreamUser = async (): Promise<GithubUser | null> => {
+    const baseUrl = deps.directoryBaseUrl();
+    if (!baseUrl) return null;
+    const { createCloudApiClient } = await import("../../../../desktop/src/shared/cloudApiClient");
+    const answer = await createCloudApiClient({ baseUrl, accessToken: deps.accountAccessToken }).upstreamGithub();
+    return answer.state === "connected" ? validGithubUser(answer.login, answer.githubId) : null;
+  };
   const ensure = (): Promise<CloudGitIdentityOutcome> => {
     running ??= (async () => {
       const { invalidateGitRepoCache } = await import("../../../../desktop/src/main/services/git/gitRepoCache");
@@ -224,6 +233,7 @@ export function createBrainCloudGitIdentity(deps: {
         adeHome: deps.adeHome,
         readAppUser,
         readGithubToken: deps.readGithubToken,
+        readUpstreamUser,
         // `getUserIdentity` keeps `git config` reads as stable answers.
         onWritten: () => invalidateGitRepoCache(),
         logger: deps.logger,

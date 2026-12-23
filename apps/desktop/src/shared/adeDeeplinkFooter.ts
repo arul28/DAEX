@@ -20,6 +20,13 @@ export const ADE_DEEPLINK_FOOTER_RECOGNIZED_LOGO_URLS: ReadonlySet<string> = new
   "https://daex.dev/logo.png",
 ]);
 
+/**
+ * The line at the end of a pull request from DAEX Upstream (`upstreamMessages.ts`).
+ * The project is somebody else's, and this line is all that DAEX says there: a
+ * text with it gets no "Open in" footer and no list of linked issues.
+ */
+export const UPSTREAM_PR_LINE = `Made using ${BRAND.NAME} Upstream`;
+
 const MARKER_OPEN_RE = /<!--\s*ade:link\s+v=\d+[^>]*-->/i;
 const MARKER_CLOSE = "<!-- /ade:link -->";
 const MARKER_CLOSE_RE = /<!--\s*\/ade:link\s*-->/i;
@@ -82,6 +89,7 @@ export function ensureAdeDeeplinkFooter(
 ): string {
   const block = renderAdeDeeplinkFooter(opts);
   const safeBody = typeof body === "string" ? body : "";
+  if (safeBody.includes(UPSTREAM_PR_LINE)) return safeBody;
   const openIdx = safeBody.search(MARKER_OPEN_RE);
   if (openIdx >= 0) {
     const closeMatch = MARKER_CLOSE_RE.exec(safeBody.slice(openIdx));

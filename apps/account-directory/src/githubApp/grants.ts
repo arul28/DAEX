@@ -3,7 +3,9 @@ import type { ClerkAccountEnv } from "../laneShares/clerkAccount";
 import { logGithubApp } from "../logging";
 import {
   GITHUB_APP_CLIENT_SAFETY_SEC,
+  GITHUB_APP_PATHS,
   GITHUB_APP_TOKEN_MARGIN_MS,
+  UPSTREAM_GITHUB_CALLBACK_PATH,
   type GithubAppNeedsReauthReason,
 } from "./contract";
 import {
@@ -42,6 +44,10 @@ export type GithubAppEnv = CallerTokenEnv & ClerkAccountEnv & {
   GITHUB_APP_CLIENT_ID?: string;
   GITHUB_APP_CLIENT_SECRET?: string;
   GITHUB_APP_TOKEN_KEY?: string;
+  UPSTREAM_GITHUB_CLIENT_ID?: string;
+  UPSTREAM_GITHUB_CLIENT_SECRET?: string;
+  /** The origin of the Upstream OAuth app's one callback URL. Unset: the request's own origin. */
+  UPSTREAM_GITHUB_CALLBACK_ORIGIN?: string;
   GITHUB_WEB_BASE_URL?: string;
   GITHUB_API_BASE_URL?: string;
   /**
@@ -55,21 +61,69 @@ export type GithubAppEnv = CallerTokenEnv & ClerkAccountEnv & {
   POSTHOG_HOST?: string;
 };
 
+/**
+ * One GitHub sign-in this Worker keeps for accounts. Each has its own client
+ * id, rows and callback, and shares everything else here: a grant of one is
+ * never read, renewed or deleted as the other's. The table names go into SQL,
+ * so they are only ever these constants.
+ */
+export type GithubSignInApp = {
+  name: "app" | "upstream";
+  grants: "github_app_grants" | "upstream_github_grants";
+  signIns: "github_app_sign_ins" | "upstream_github_sign_ins";
+  callbackPath: string;
+  /** What its sign-in ids start with (`GITHUB_APP_SIGN_IN_ID_PATTERN`, `UPSTREAM_GITHUB_SIGN_IN_ID_PATTERN`). */
+  idPrefix: "gs_" | "gu_";
+  /** What an OAuth app asks GitHub for. A GitHub App has its own permissions instead. */
+  scope: string | null;
+  credentials: (env: GithubAppEnv) => { clientId?: string; clientSecret?: string };
+};
+
+export const DAEX_GITHUB_APP: GithubSignInApp = {
+  name: "app",
+  grants: "github_app_grants",
+  signIns: "github_app_sign_ins",
+  callbackPath: GITHUB_APP_PATHS.callback,
+  idPrefix: "gs_",
+  scope: null,
+  credentials: (env) => ({ clientId: env.GITHUB_APP_CLIENT_ID, clientSecret: env.GITHUB_APP_CLIENT_SECRET }),
+};
+
+/**
+ * The "DAEX Upstream" OAuth app: the pull request a person opens in a project
+ * they are no member of. A GitHub App can write only where its owner installed
+ * it. The server gives its token out only for a project the account works on
+ * now (`cloud/upstreamGithubAccount.ts`).
+ */
+export const UPSTREAM_GITHUB_APP: GithubSignInApp = {
+  name: "upstream",
+  grants: "upstream_github_grants",
+  signIns: "upstream_github_sign_ins",
+  callbackPath: UPSTREAM_GITHUB_CALLBACK_PATH,
+  idPrefix: "gu_",
+  scope: "public_repo",
+  credentials: (env) => ({ clientId: env.UPSTREAM_GITHUB_CLIENT_ID, clientSecret: env.UPSTREAM_GITHUB_CLIENT_SECRET }),
+};
+
+const SIGN_IN_APPS = [DAEX_GITHUB_APP, UPSTREAM_GITHUB_APP] as const;
+
 export type GithubAppRuntime = {
+  app: GithubSignInApp;
   db: D1Database;
   key: CryptoKey;
   config: GithubOAuthConfig & { clientSecret: string };
 };
 
 /** Everything the routes need, or null when a secret or a setting is missing or malformed. */
-export async function githubAppRuntime(env: GithubAppEnv): Promise<GithubAppRuntime | null> {
-  const clientId = env.GITHUB_APP_CLIENT_ID?.trim();
-  const clientSecret = env.GITHUB_APP_CLIENT_SECRET?.trim();
+export async function githubAppRuntime(env: GithubAppEnv, app: GithubSignInApp = DAEX_GITHUB_APP): Promise<GithubAppRuntime | null> {
+  const credentials = app.credentials(env);
+  const clientId = credentials.clientId?.trim();
+  const clientSecret = credentials.clientSecret?.trim();
   const bases = githubBases(env);
   if (!clientId || !clientSecret || !bases || !env.DB) return null;
   const key = await tokenKey(env.GITHUB_APP_TOKEN_KEY);
   if (!key) return null;
-  return { db: env.DB, key, config: { clientId, clientSecret, ...bases } };
+  return { app, db: env.DB, key, config: { clientId, clientSecret, ...bases } };
 }
 
 export type GrantRow = {
@@ -115,8 +169,8 @@ const NON_EXPIRING_MAX_USE_SEC = 8 * 60 * 60;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export async function loadGrant(db: D1Database, userId: string): Promise<GrantRow | null> {
-  return await db.prepare("select * from github_app_grants where user_id = ?").bind(userId).first<GrantRow>() ?? null;
+export async function loadGrant({ db, app }: Pick<GithubAppRuntime, "db" | "app">, userId: string): Promise<GrantRow | null> {
+  return await db.prepare(`select * from ${app.grants} where user_id = ?`).bind(userId).first<GrantRow>() ?? null;
 }
 
 /** `R`: the clients' deadline plus their safety. */
@@ -169,7 +223,7 @@ export async function serveToken(
   request: { rejectedSha256: string | null },
   now: number = Date.now(),
 ): Promise<TokenOutcome> {
-  const row = await loadGrant(rt.db, userId);
+  const row = await loadGrant(rt, userId);
   if (!row) return { kind: "not_connected" };
   if (row.state === "needs_reauth") return { kind: "needs_reauth", reason: row.state_reason ?? "bad_refresh_token" };
 
@@ -178,13 +232,13 @@ export async function serveToken(
     // account whether it is still valid; the claim is one conditional write,
     // so twenty clients reporting the same 401 make one check.
     const claim = await rt.db.prepare(`
-      update github_app_grants set last_rejected_check_at = ?
+      update ${rt.app.grants} set last_rejected_check_at = ?
       where user_id = ? and generation = ? and (last_rejected_check_at is null or last_rejected_check_at <= ?)
     `).bind(now, userId, row.generation, now - REJECTED_CHECK_INTERVAL_MS).run();
     if ((claim.meta?.changes ?? 0) === 1) {
       const accessToken = await unseal(rt.key, row.access_token_sealed, grantAad(userId, "access"));
       const check = await checkToken(rt.config, accessToken);
-      logGithubApp({ event: "github_app.rejected_checked", userId, outcome: check.kind });
+      logGithubApp({ event: "github_app.rejected_checked", app: rt.app.name, userId, outcome: check.kind });
       if (check.kind === "valid") {
         return { kind: "token", token: await serveRow(rt, row, now, { verified: true }), reason: "verified" };
       }
@@ -226,10 +280,10 @@ async function degraded(rt: GithubAppRuntime, row: GrantRow, now: number): Promi
 
 async function markNeedsReauth(rt: GithubAppRuntime, row: GrantRow, reason: GithubAppNeedsReauthReason, now: number, leaseId: string | null): Promise<void> {
   await rt.db.prepare(`
-    update github_app_grants set state = 'needs_reauth', state_reason = ?, lease_id = null, lease_until = null, updated_at = ?
+    update ${rt.app.grants} set state = 'needs_reauth', state_reason = ?, lease_id = null, lease_until = null, updated_at = ?
     where user_id = ? and generation = ? and (? is null or lease_id = ?)
   `).bind(reason, now, row.user_id, row.generation, leaseId, leaseId).run();
-  logGithubApp({ event: "github_app.needs_reauth", userId: row.user_id, reason, generation: row.generation });
+  logGithubApp({ event: "github_app.needs_reauth", app: rt.app.name, userId: row.user_id, reason, generation: row.generation });
 }
 
 /**
@@ -259,7 +313,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
   const staleLease = row.lease_id != null && row.lease_until != null && row.lease_until <= now;
   const leaseId = randomHex(16);
   const take = await rt.db.prepare(`
-    update github_app_grants set lease_id = ?, lease_until = ?
+    update ${rt.app.grants} set lease_id = ?, lease_until = ?
     where user_id = ? and generation = ? and state = 'active'
       and (lease_until is null or lease_until <= ?)
       and (refresh_not_before is null or refresh_not_before <= ?)
@@ -284,7 +338,7 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     const persisted = await persistRefresh(rt, row, leaseId, result.tokens, after);
     if (persisted.kind === "saved") {
       const saved = persisted.row;
-      logGithubApp({ event: "github_app.refreshed", userId: row.user_id, generation: saved.generation, forced: options.force });
+      logGithubApp({ event: "github_app.refreshed", app: rt.app.name, userId: row.user_id, generation: saved.generation, forced: options.force });
       return { kind: "token", token: await serveRow(rt, saved, after), reason: "refreshed" };
     }
     if (persisted.kind === "replaced") {
@@ -292,8 +346,8 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
       // this chain is no longer the account's. Its new token is deleted at
       // GitHub and never served; the caller gets what the account has now.
       await deleteToken(rt.config, result.tokens.accessToken);
-      logGithubApp({ event: "github_app.refresh_replaced", userId: row.user_id, generation: row.generation });
-      const current = await loadGrant(rt.db, row.user_id);
+      logGithubApp({ event: "github_app.refresh_replaced", app: rt.app.name, userId: row.user_id, generation: row.generation });
+      const current = await loadGrant(rt, row.user_id);
       if (!current) return { kind: "not_connected" };
       if (current.state === "needs_reauth") return { kind: "needs_reauth", reason: current.state_reason ?? "bad_refresh_token" };
       return { kind: "token", token: await serveRow(rt, current, after), reason: "current" };
@@ -304,20 +358,20 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
     // is deleted at GitHub, because no row is left to revoke it later. The
     // next refresh finds the stored refresh token spent and the grant goes to
     // needs_reauth with `unpersisted_refresh`.
-    const owner = await loadGrant(rt.db, row.user_id).catch(() => undefined);
+    const owner = await loadGrant(rt, row.user_id).catch(() => undefined);
     // The update can commit while every read after it fails: then the row
     // already holds this token, and it is served, never deleted.
     if (owner && owner.access_token_sha256 === await sha256Hex(result.tokens.accessToken)) {
-      logGithubApp({ event: "github_app.refreshed", userId: row.user_id, generation: owner.generation, forced: options.force });
+      logGithubApp({ event: "github_app.refreshed", app: rt.app.name, userId: row.user_id, generation: owner.generation, forced: options.force });
       return { kind: "token", token: await serveRow(rt, owner, after), reason: "refreshed" };
     }
     if (!owner || owner.access_token_sha256 !== row.access_token_sha256) {
       await deleteToken(rt.config, result.tokens.accessToken);
-      logGithubApp({ event: "github_app.refresh_unpersisted_dropped", userId: row.user_id, generation: row.generation + 1, ownerKnown: owner !== undefined });
+      logGithubApp({ event: "github_app.refresh_unpersisted_dropped", app: rt.app.name, userId: row.user_id, generation: row.generation + 1, ownerKnown: owner !== undefined });
       if (owner === null) return { kind: "not_connected" };
       return { kind: "unavailable", retryAfterSec: Math.ceil(BACKOFF_MIN_MS / 1000) };
     }
-    logGithubApp({ event: "github_app.refresh_unpersisted", userId: row.user_id, generation: row.generation + 1 });
+    logGithubApp({ event: "github_app.refresh_unpersisted", app: rt.app.name, userId: row.user_id, generation: row.generation + 1 });
     return {
       kind: "token",
       reason: "unpersisted",
@@ -348,11 +402,11 @@ export async function renew(rt: GithubAppRuntime, row: GrantRow, now: number, op
   ));
   const notBefore = after + backoff;
   await rt.db.prepare(`
-    update github_app_grants set lease_id = null, lease_until = null, refresh_not_before = ?, refresh_failures = ?, updated_at = ?
+    update ${rt.app.grants} set lease_id = null, lease_until = null, refresh_not_before = ?, refresh_failures = ?, updated_at = ?
     where user_id = ? and lease_id = ?
   `).bind(notBefore, failures, after, row.user_id, leaseId).run();
   logGithubApp({
-    event: "github_app.refresh_failed",
+    event: "github_app.refresh_failed", app: rt.app.name,
     userId: row.user_id,
     kind: result.kind,
     status: result.kind === "transient" ? result.status : undefined,
@@ -385,14 +439,14 @@ async function persistRefresh(rt: GithubAppRuntime, row: GrantRow, leaseId: stri
   for (let attempt = 0; attempt < PERSIST_ATTEMPTS; attempt += 1) {
     try {
       await rt.db.prepare(`
-        update github_app_grants set
+        update ${rt.app.grants} set
           access_token_sealed = ?, access_token_sha256 = ?, access_expires_at = ?,
           refresh_token_sealed = ?, refresh_expires_at = ?,
           generation = generation + 1, lease_id = null, lease_until = null,
           refresh_not_before = null, refresh_failures = 0, last_rejected_check_at = null, updated_at = ?
         where user_id = ? and lease_id = ?
       `).bind(accessSealed, accessHash, tokens.accessExpiresAt, refreshSealed, refreshExpiresAt, now, row.user_id, leaseId).run();
-      const current = await loadGrant(rt.db, row.user_id);
+      const current = await loadGrant(rt, row.user_id);
       return current && current.access_token_sha256 === accessHash ? { kind: "saved", row: current } : { kind: "replaced" };
     } catch {
       if (attempt < PERSIST_ATTEMPTS - 1) await sleep(200 * (attempt + 1));
@@ -410,7 +464,7 @@ async function waitForRenewal(rt: GithubAppRuntime, row: GrantRow, totalMs: numb
   for (let waited = 0; waited < totalMs; waited += WAIT_POLL_MS) {
     await sleep(WAIT_POLL_MS);
     const now = Date.now();
-    const current = await loadGrant(rt.db, row.user_id);
+    const current = await loadGrant(rt, row.user_id);
     if (!current) return { kind: "not_connected" };
     if (current.state === "needs_reauth") return { kind: "needs_reauth", reason: current.state_reason ?? "bad_refresh_token" };
     if (current.generation !== row.generation && now < clientDeadlineBase(current) - CLIENT_SAFETY_MS) {
@@ -440,13 +494,13 @@ export async function saveGrant(
   now: number,
   options: { onlyIfNotActive?: boolean } = {},
 ): Promise<{ saved: GrantRow | null; previous: GrantRow | null }> {
-  const previous = await loadGrant(rt.db, userId);
+  const previous = await loadGrant(rt, userId);
   if (options.onlyIfNotActive && previous?.state === "active") return { saved: null, previous };
   const accessSealed = await seal(rt.key, tokens.accessToken, grantAad(userId, "access"));
   const accessHash = await sha256Hex(tokens.accessToken);
   const refreshSealed = tokens.refreshToken ? await seal(rt.key, tokens.refreshToken, grantAad(userId, "refresh")) : null;
   const result = await rt.db.prepare(`
-    insert into github_app_grants (
+    insert into ${rt.app.grants} (
       user_id, github_user_id, github_login, access_token_sealed, access_token_sha256, access_expires_at,
       refresh_token_sealed, refresh_expires_at, origin, state, state_reason, generation,
       lease_id, lease_until, refresh_not_before, refresh_failures, last_rejected_check_at, created_at, updated_at
@@ -456,15 +510,15 @@ export async function saveGrant(
       access_token_sealed = excluded.access_token_sealed, access_token_sha256 = excluded.access_token_sha256,
       access_expires_at = excluded.access_expires_at, refresh_token_sealed = excluded.refresh_token_sealed,
       refresh_expires_at = excluded.refresh_expires_at, origin = excluded.origin, state = 'active', state_reason = null,
-      generation = github_app_grants.generation + 1, lease_id = null, lease_until = null, refresh_not_before = null,
+      generation = ${rt.app.grants}.generation + 1, lease_id = null, lease_until = null, refresh_not_before = null,
       refresh_failures = 0, last_rejected_check_at = null, created_at = excluded.created_at, updated_at = excluded.updated_at
-    where ? = 0 or github_app_grants.state <> 'active'
+    where ? = 0 or ${rt.app.grants}.state <> 'active'
   `).bind(
     userId, user.id, user.login, accessSealed, accessHash, tokens.accessExpiresAt,
     refreshSealed, tokens.refreshExpiresAt, origin, now, now, options.onlyIfNotActive ? 1 : 0,
   ).run();
-  if ((result.meta?.changes ?? 0) !== 1) return { saved: null, previous: await loadGrant(rt.db, userId) };
-  return { saved: await loadGrant(rt.db, userId), previous };
+  if ((result.meta?.changes ?? 0) !== 1) return { saved: null, previous: await loadGrant(rt, userId) };
+  return { saved: await loadGrant(rt, userId), previous };
 }
 
 /** Delete a previous row's access token at GitHub. Best effort: false when GitHub could not be reached. */
@@ -485,10 +539,10 @@ export async function removeGrant(rt: GithubAppRuntime, userId: string): Promise
   // that row's. A renewal or a new sign-in between the read and the delete
   // changes the row; read it again and delete that one.
   for (let attempt = 0; attempt < REMOVE_ATTEMPTS; attempt += 1) {
-    const row = await loadGrant(rt.db, userId);
+    const row = await loadGrant(rt, userId);
     if (!row) return { existed: false, deletedAtGitHub: true };
     const result = await rt.db
-      .prepare("delete from github_app_grants where user_id = ? and access_token_sha256 = ? and generation = ?")
+      .prepare(`delete from ${rt.app.grants} where user_id = ? and access_token_sha256 = ? and generation = ?`)
       .bind(userId, row.access_token_sha256, row.generation)
       .run();
     if ((result.meta?.changes ?? 0) === 1) return { existed: true, deletedAtGitHub: await deletePreviousToken(rt, row, null) };
@@ -507,14 +561,13 @@ const REMOVE_ATTEMPTS = 3;
  * failure throws, so the webhook answers 502 and Clerk delivers again.
  */
 export async function deleteGithubAppAccount(env: GithubAppEnv, userId: string): Promise<void> {
-  const rt = await githubAppRuntime(env).catch(() => null);
-  if (rt) {
-    const row = await loadGrant(env.DB, userId);
+  for (const app of SIGN_IN_APPS) {
+    const rt = await githubAppRuntime(env, app).catch(() => null);
+    const row = rt && await loadGrant(rt, userId);
     if (row) await deletePreviousToken(rt, row, null).catch(() => false);
   }
   await env.DB.batch([
-    env.DB.prepare("delete from github_app_grants where user_id = ?").bind(userId),
-    env.DB.prepare("delete from github_app_sign_ins where user_id = ?").bind(userId),
+    ...SIGN_IN_APPS.flatMap(({ grants, signIns }) => [grants, signIns]).map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)),
     env.DB.prepare("delete from github_app_rate where user_id = ?").bind(userId),
   ]);
 }
@@ -567,13 +620,13 @@ export async function runGithubAppCron(env: GithubAppEnv, tickTime: number = Dat
   if (date.getUTCMinutes() !== CRON_MINUTE || !env.DB) return;
   const now = Date.now();
   const cutoff = now - PRUNE_AFTER_MS;
-  await dropAbandonedConfirms(env, now);
+  for (const app of SIGN_IN_APPS) await dropAbandonedConfirms(env, app, now);
   await env.DB.batch([
-    env.DB.prepare("delete from github_app_sign_ins where id in (select id from github_app_sign_ins where created_at < ? limit ?)").bind(cutoff, PRUNE_BATCH),
+    ...SIGN_IN_APPS.map(({ signIns }) => env.DB.prepare(`delete from ${signIns} where id in (select id from ${signIns} where created_at < ? limit ?)`).bind(cutoff, PRUNE_BATCH)),
     env.DB.prepare("delete from github_app_rate where rowid in (select rowid from github_app_rate where window_start < ? limit ?)").bind(cutoff, PRUNE_BATCH),
   ]);
   if (date.getUTCHours() !== KEEPALIVE_HOUR_UTC) return;
-  await runGithubAppKeepalive(env, now);
+  for (const app of SIGN_IN_APPS) await runGithubAppKeepalive(env, app, now);
 }
 
 /**
@@ -583,14 +636,14 @@ export async function runGithubAppCron(env: GithubAppEnv, tickTime: number = Dat
  * request stopped in the middle of its save (`exchanging` with tokens held),
  * well after its expiry, so a save in progress is never cut off.
  */
-async function dropAbandonedConfirms(env: GithubAppEnv, now: number): Promise<void> {
-  const rt = await githubAppRuntime(env);
+async function dropAbandonedConfirms(env: GithubAppEnv, app: GithubSignInApp, now: number): Promise<void> {
+  const rt = await githubAppRuntime(env, app);
   if (!rt) return;
   // `expired` with tokens still held: an earlier sweep claimed the row but
   // could not finish (a failed read, GitHub not answering). The tokens stay
   // sealed on the row until the token is dealt with, so a later sweep retries.
   const due = await rt.db.prepare(`
-    select id, user_id, status, tokens_sealed from github_app_sign_ins
+    select id, user_id, status, tokens_sealed from ${rt.app.signIns}
     where tokens_sealed is not null
       and ((status = 'confirming' and expires_at <= ?) or (status = 'exchanging' and expires_at <= ?) or status = 'expired')
     limit ?
@@ -606,7 +659,7 @@ async function dropAbandonedConfirms(env: GithubAppEnv, now: number): Promise<vo
       counts.retryLater += 1;
     }
   }
-  if (rows.length) logGithubApp({ event: "github_app.abandoned_confirms_dropped", userId: "cron", due: rows.length, ...counts });
+  if (rows.length) logGithubApp({ event: "github_app.abandoned_confirms_dropped", app: rt.app.name, userId: "cron", due: rows.length, ...counts });
 }
 
 /** Ends one abandoned confirm. Throws (tokens kept for the next sweep) when a read fails. */
@@ -616,11 +669,11 @@ async function dropAbandonedConfirm(
 ): Promise<"deletedAtGitHub" | "unreadable" | "kept" | "retryLater" | null> {
   // The claim ends the confirm (a late Connect now fails) but keeps the tokens.
   const claim = await rt.db.prepare(
-    "update github_app_sign_ins set status = 'expired', confirm_hash = null where id = ? and status = ? and tokens_sealed is not null",
+    `update ${rt.app.signIns} set status = 'expired', confirm_hash = null where id = ? and status = ? and tokens_sealed is not null`,
   ).bind(row.id, row.status).run();
   if ((claim.meta?.changes ?? 0) !== 1 || !row.tokens_sealed) return null;
   const clearTokens = (status: "expired" | "done") => rt.db.prepare(
-    `update github_app_sign_ins set status = ?, ${status === "done" ? "result_code = 'ok', " : ""}tokens_sealed = null where id = ? and status = 'expired'`,
+    `update ${rt.app.signIns} set status = ?, ${status === "done" ? "result_code = 'ok', " : ""}tokens_sealed = null where id = ? and status = 'expired'`,
   ).bind(status, row.id).run();
   let tokens: GithubTokens;
   try {
@@ -635,9 +688,9 @@ async function dropAbandonedConfirm(
   // `access_token_sha256` directly so an `account_auth` row (whose `user_id` is
   // still `anon:gs_*` until the final done write) never revokes a newly saved grant.
   const tokenSha = await sha256Hex(tokens.accessToken);
-  const grant = await loadGrant(rt.db, row.user_id);
+  const grant = await loadGrant(rt, row.user_id);
   const savedByToken = grant?.access_token_sha256 === tokenSha
-    || Boolean(await rt.db.prepare("select 1 from github_app_grants where access_token_sha256 = ? limit 1").bind(tokenSha).first());
+    || Boolean(await rt.db.prepare(`select 1 from ${rt.app.grants} where access_token_sha256 = ? limit 1`).bind(tokenSha).first());
   if (savedByToken) {
     await clearTokens("done");
     return "kept";
@@ -647,13 +700,13 @@ async function dropAbandonedConfirm(
   return "deletedAtGitHub";
 }
 
-async function runGithubAppKeepalive(env: GithubAppEnv, now: number = Date.now()): Promise<{ due: number; refreshed: number }> {
-  const rt = await githubAppRuntime(env);
+async function runGithubAppKeepalive(env: GithubAppEnv, app: GithubSignInApp, now: number): Promise<{ due: number; refreshed: number }> {
+  const rt = await githubAppRuntime(env, app);
   if (!rt) return { due: 0, refreshed: 0 };
   // `access_expires_at` bound: a refresh kills the old access token, so only
   // grants whose token no client may still use are renewed here.
   const due = await rt.db.prepare(`
-    select * from github_app_grants
+    select * from ${rt.app.grants}
     where state = 'active' and refresh_expires_at is not null and refresh_expires_at < ?
       and access_expires_at <= ? and (refresh_not_before is null or refresh_not_before <= ?)
     order by refresh_expires_at limit ?
@@ -663,6 +716,6 @@ async function runGithubAppKeepalive(env: GithubAppEnv, now: number = Date.now()
     const outcome = await renew(rt, row, now, { force: false });
     if (outcome.kind === "token" && outcome.reason === "refreshed") refreshed += 1;
   }
-  if ((due.results ?? []).length) logGithubApp({ event: "github_app.keepalive", userId: "cron", due: (due.results ?? []).length, refreshed });
+  if ((due.results ?? []).length) logGithubApp({ event: "github_app.keepalive", app: rt.app.name, userId: "cron", due: (due.results ?? []).length, refreshed });
   return { due: (due.results ?? []).length, refreshed };
 }

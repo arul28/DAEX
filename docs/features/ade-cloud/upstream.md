@@ -6,16 +6,22 @@ fills in the first message, and it shows what happened afterwards.
 
 Who sees it: the `upstream` switch and its testers list
 ([account test tool](account-test-tool.md)). For any other account every route
-is a 404, and no app shows an entry.
+is a 404, and no app shows an entry. The website's page is public in every
+position of the switch, so open the switch to everyone (`set upstream all`)
+together with the first release of that page.
 
 ## Where the code is
 
 | Part | Path |
 |---|---|
-| Server | `apps/account-directory/src/cloud/upstream.ts` (routes, tasks, owner route), `upstreamGithub.ts` (GitHub's public API, kept in D1), migration `0145_cloud_upstream.sql` |
+| Server | `apps/account-directory/src/cloud/upstream.ts` (routes, tasks, owner route), `upstreamGithub.ts` (GitHub's public API, kept in D1), `upstreamPublic.ts` (the website's two routes and the rules for a new project), `upstreamGithubAccount.ts` (Connect GitHub), `upstreamRules.ts` (the rules file, also read by the form), migrations `0145_cloud_upstream.sql`, `0147_cloud_upstream_public.sql`, `0148_upstream_github_sign_in.sql` |
 | Contract | `CloudUpstream*` in `apps/account-directory/src/cloud/contract.ts` |
-| Page | `apps/desktop/src/renderer/components/upstream/`, shared by the desktop and the web app (`/upstream`, `/upstream/tasks`, `/upstream/:owner/:name/:number`, and the chat of a task) |
-| Preview | `browserMockUpstream.ts` (`?mockCloud=pro&mockUpstream=new\|working\|few\|one\|taken\|empty\|waiting\|failed`, or `is:<state>` for one task in that state of `upstreamTaskState.ts`) |
+| Page | `apps/desktop/src/renderer/components/upstream/`, shared by the desktop and the web app (`/upstream`, `/upstream/tasks`, `/upstream/add`, `/upstream/:owner/:name/:number`, and the chat of a task) |
+| Form for a project | `apps/desktop/src/shared/upstreamJoin/`, one form for the app (`UpstreamAdd.tsx`) and the website (`UpstreamPage.tsx`) |
+| A computer's GitHub | `apps/desktop/src/main/services/github/githubUpstreamCredential.ts`, read by `githubSessionEnv.ts` and `apps/ade-cli/src/headlessLinearServices.ts` |
+| Website | `daex.dev/upstream`: `apps/web/src/app/pages/product/Upstream*.tsx`, `lib/upstream.ts`, `styles/upstream.css` |
+| Mark | `apps/desktop/src/shared/upstreamMark.ts`, one drawing for the app and the website |
+| Preview | `browserMockUpstream.ts` (`?mockCloud=pro&mockUpstream=new\|working\|few\|one\|taken\|empty\|waiting\|failed\|year`, or `is:<state>` for one task in that state of `upstreamTaskState.ts`; `&mockGithub=none\|ended\|connected\|own`) |
 
 ## Rules to keep
 
@@ -127,6 +133,10 @@ it: the iPhone app does not have it.
    The server reads the state on GitHub. A merged one counts for good, also
    after the lane is deleted.
 
+The pull request ends with `Fixes #N` and `Made using DAEX Upstream`
+(`UPSTREAM_PR_LINE`). With that line in the text, DAEX adds no "Open in" footer
+and no list of linked issues: the project is somebody else's.
+
 ## Who has an issue
 
 | What happened | How long the issue is taken |
@@ -143,6 +153,68 @@ too.
 A Retry of a failed launch takes the issue again (`refuseUpstreamRetry`), and is
 refused when somebody else has it by then. Two starts of one person at the same
 moment give one task.
+
+## The rules file
+
+A project's owner writes `.github/upstream.yml` on the default branch, by a pull
+request:
+
+```yaml
+labels:
+  - good first issue
+  - help wanted
+open-pull-requests: 3
+```
+
+- `labels`: an issue needs one of them. No list means every open issue.
+- `open-pull-requests`: how many pull requests from Upstream the project has open
+  at one time (1 to 50). At the limit its other issues are taken, by `limit`.
+- A key that the parser does not know is left alone. A file with an error in it
+  offers nothing until it is right.
+- When a project had the file once and it is gone, the project takes no part.
+  A project that never had one (`yoink-labs/split`) offers all of its issues.
+
+The form makes this text with `upstreamRulesText` and opens GitHub's own page
+for a new file with it. It writes nothing itself. The file comes by a pull
+request, and Submit works only after that pull request is merged: the server
+reads the default branch.
+
+## Connect GitHub
+
+A pull request comes from the person's own GitHub account. The DAEX GitHub App
+can't open one in a repository whose owner did not install it, so Upstream has
+its own small sign-in: the OAuth app "DAEX Upstream", for public repositories
+only (`UPSTREAM_GITHUB_APP`).
+
+- **Only a person who needs it sees it.** An account that keeps a `gh` login or
+  a token has all it needs (`own`). For the others, Connect GitHub stands where
+  Launch is, and goes away after the sign-in. A connected person sees their
+  GitHub name beside Edit message, with a menu to change or disconnect it.
+- **A task that started before the sign-in** has the same button in the list
+  beside the chat, until it has a pull request.
+- **The server keeps the sign-in.** A computer asks for the token by project
+  (`POST /cloud/upstream/github/token`), and gets it only for a project the
+  account has a task in that is not over. A browser never gets it. The computer
+  keeps it in memory only.
+- **It is the last login a computer tries.** A login the person brought always
+  wins, for `git`, `gh` and the pull request alike.
+- **GitHub knows one callback address** (`UPSTREAM_GITHUB_CALLBACK_ORIGIN`), so
+  a real sign-in works only against the deployed server. The preview has
+  `mockGithub`.
+
+## The public routes
+
+| Route | Answer |
+|---|---|
+| `GET /public/upstream` | The approved projects and their open issues, no person in it. Kept for 30 seconds, 30 reads a minute for one address |
+| `POST /public/upstream/projects` `{repo}` | `joined`, `no_rules` (with the branch it looked at), `refused` (with the sentence to show) or `sent`. 10 a minute for one address |
+
+The app sends the same form to `POST /cloud/upstream/projects`, with the same
+answers, for a signed-in person.
+
+A project that asks is only written down. The owner of DAEX sees it in
+`cloud-owner.mjs upstream` ("asks to join") and in at most one email a day, and
+approves it by hand as before.
 
 ## Limits
 

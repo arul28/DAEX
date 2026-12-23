@@ -19,6 +19,7 @@ import { githubBases } from "../githubApp/oauth";
 import type { CloudWaitUntil } from "./analytics";
 import type { CloudUpstreamPerson, CloudUpstreamPullState } from "./contract";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
+import { parseUpstreamRules, UPSTREAM_RULES_PATH, type UpstreamRules } from "./upstreamRules";
 
 type UpstreamGithubEnv = Pick<CloudEnv, "DB" | "GITHUB_API_BASE_URL" | "GITHUB_WEB_BASE_URL" | "UPSTREAM_GITHUB_CLIENT_ID" | "UPSTREAM_GITHUB_CLIENT_SECRET">;
 
@@ -52,6 +53,8 @@ export type UpstreamRepoFacts = {
   issues: boolean;
   /** Anyone may open a pull request (`has_pull_requests`, `pull_request_creation_policy`). */
   pullsOpen: boolean;
+  /** Its default branch. An answer kept before this was read has none. */
+  branch?: string;
 };
 
 export type UpstreamIssueFacts = {
@@ -175,7 +178,23 @@ export const repoRead = (repo: string): Read<UpstreamRepoFacts> => ({
       archived: raw.archived === true || raw.disabled === true,
       issues: raw.has_issues !== false,
       pullsOpen: raw.has_pull_requests !== false && (raw.pull_request_creation_policy ?? "all") === "all",
+      branch: text(raw.default_branch) || "main",
     };
+  },
+});
+
+/** The project's rules on its default branch, or what is wrong with the file. No file is `gone`. */
+export const rulesRead = (repo: string): Read<{ rules: UpstreamRules } | { problem: string }> => ({
+  key: `rules:${repo.toLowerCase()}`,
+  path: `/repos/${repo}/contents/${UPSTREAM_RULES_PATH}`,
+  freshMs: 5 * MINUTE,
+  compact: (body) => {
+    try {
+      const bytes = Uint8Array.from(atob(text((body as Json).content).replace(/\s/g, "")), (char) => char.charCodeAt(0));
+      return parseUpstreamRules(new TextDecoder().decode(bytes));
+    } catch {
+      return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
+    }
   },
 });
 
@@ -294,6 +313,12 @@ export async function readGithub<const Reads extends ReadonlyArray<Read<unknown>
     return answerOf(row);
   }));
   return answers as { [K in keyof Reads]: Reads[K] extends Read<infer T> ? UpstreamAnswer<T> : never };
+}
+
+/** The same reads as they are on GitHub now, never a kept answer. */
+export async function readGithubFresh<const Reads extends ReadonlyArray<Read<unknown>>>(env: UpstreamGithubEnv, reads: Reads, now: number) {
+  await env.DB.prepare("delete from cloud_upstream_github where key in (select value from json_each(?))").bind(JSON.stringify(reads.map((read) => read.key))).run();
+  return readGithub(env, reads, now);
 }
 
 /** The `count` of these reads that GitHub was asked for longest ago, as places in `reads`: one answer asks for a few, and each gets its turn. */

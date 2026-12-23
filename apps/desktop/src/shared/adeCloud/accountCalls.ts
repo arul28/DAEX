@@ -46,6 +46,11 @@ import {
   type CloudSessionCopy,
   type CloudUpstreamHome,
   type CloudUpstreamIssueDetail,
+  type CloudUpstreamGithub,
+  type CloudUpstreamGithubSignIn,
+  type CloudUpstreamGithubStart,
+  type CloudUpstreamGithubStarted,
+  type CloudUpstreamJoinAnswer,
   type CloudUpstreamTask,
   CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
 } from "../../../../account-directory/src/cloud/contract";
@@ -97,6 +102,13 @@ export type AdeCloudAccountCall =
   | { call: "upstreamIssue"; repo: string; number: number }
   /** Takes an Upstream issue for a launch about to begin. The same launch again is the same task. */
   | { call: "upstreamStart"; repo: string; number: number; launchId: string }
+  /** Sends an open source project to DAEX Upstream. Its rules file is on GitHub first. */
+  | { call: "upstreamJoin"; repo: string }
+  /** Whose GitHub account opens the person's Upstream pull requests, and the sign-in that connects one. */
+  | { call: "upstreamGithub" }
+  | { call: "upstreamGithubConnect"; start: CloudUpstreamGithubStart }
+  | { call: "upstreamGithubSignIn"; id: string }
+  | { call: "upstreamGithubDisconnect" }
   /** Texting a scout from the phone's Messages app (`/cloud/scout-texts`). Wakes nothing. */
   | { call: "scoutTexts" }
   /** Sets texting up, or moves it to another scout. `phone` may be left out for a move. `photo`: base64 JPEG for the contact. */
@@ -133,6 +145,11 @@ export type AdeCloudAccountResults = {
   upstreamHome: CloudUpstreamHome | null;
   upstreamIssue: CloudUpstreamIssueDetail;
   upstreamStart: CloudUpstreamTask;
+  upstreamJoin: CloudUpstreamJoinAnswer;
+  upstreamGithub: CloudUpstreamGithub;
+  upstreamGithubConnect: CloudUpstreamGithubStarted;
+  upstreamGithubSignIn: CloudUpstreamGithubSignIn;
+  upstreamGithubDisconnect: true;
   scoutTexts: CloudScoutTexts | null;
   setUpScoutTexts: CloudScoutTexts;
   turnOffScoutTexts: CloudScoutTexts | null;
@@ -276,6 +293,20 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       const issue = upstreamIssueOf(call);
       return await api.upstreamIssue(issue.repo, issue.number);
     }
+    case "upstreamJoin":
+      return await api.upstreamJoin({ repo: required(call.repo, 200, "project") });
+    case "upstreamGithub":
+      return await api.upstreamGithub();
+    case "upstreamGithubConnect": {
+      const { client, returnTo, pickAccount } = record(call.start);
+      if (client !== "desktop" && client !== "web") throw new InvalidCall(`${BRAND.NAME} couldn't read this request.`);
+      return await api.upstreamGithubConnect({ client, ...(client === "web" ? { returnTo: required(returnTo, 2_000, "page") } : {}), pickAccount: pickAccount === true });
+    }
+    case "upstreamGithubSignIn":
+      return await api.upstreamGithubSignIn(id(call.id, "sign-in"));
+    case "upstreamGithubDisconnect":
+      await api.upstreamGithubDisconnect();
+      return true;
     case "upstreamStart":
       return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
     case "signIns":

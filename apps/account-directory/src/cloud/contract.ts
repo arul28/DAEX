@@ -269,6 +269,16 @@ export const CLOUD_PATHS = {
   upstream: "/cloud/upstream",
   upstreamIssue: "/cloud/upstream/issue",
   upstreamTasks: "/cloud/upstream/tasks",
+  /** A project asks to join, from the app: as `CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH`. */
+  upstreamProjects: "/cloud/upstream/projects",
+  /**
+   * The person's GitHub for Upstream's pull requests (`upstreamGithubAccount.ts`): `GET CloudUpstreamGithub`,
+   * `POST CloudUpstreamGithubStart` for a sign-in, `DELETE` to disconnect; `GET .../sign-in?id=` says how a sign-in ended.
+   */
+  upstreamGithub: "/cloud/upstream/github",
+  upstreamGithubSignIn: "/cloud/upstream/github/sign-in",
+  /** A computer's `POST` for the token (`GithubAppTokenRequest` and `repo`), for a project it works on. Never a browser. */
+  upstreamGithubToken: "/cloud/upstream/github/token",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -3276,11 +3286,16 @@ export type CloudUpstreamProject = {
   description: string | null;
 };
 
-/** Why an issue is not offered: a pull request is open for it, somebody has it, or another person works on it with Upstream. */
+/**
+ * Why an issue is not offered: a pull request is open for it, somebody has it,
+ * another person works on it with Upstream, or its project has as many people
+ * at work as its rules allow (`limit`).
+ */
 export type CloudUpstreamTaken =
   | { by: "pull"; number: number; url: string }
   | { by: "person"; login: string }
-  | { by: "upstream" };
+  | { by: "upstream" }
+  | { by: "limit" };
 
 export type CloudUpstreamIssue = {
   repo: string;
@@ -3352,6 +3367,49 @@ export type CloudUpstreamIssueDetail = {
 export type CloudUpstreamStart = { repo: string; number: number; launchId: string };
 /** How long an issue waits for the launch that took it. */
 export const CLOUD_UPSTREAM_CLAIM_MS = 30 * 60_000;
+
+/**
+ * `GET /cloud/upstream/github`: who opens the pull request.
+ * - `own`: the account already keeps a GitHub login or token, which the computer uses.
+ * - `connected`: the person connected `login` for Upstream. `ended`: GitHub ended that, so they connect again.
+ * - `none`: nothing, so the agent could not open one. `unknown`: DAEX could not find out.
+ */
+export type CloudUpstreamGithub = { state: "own" | "connected" | "ended" | "none" | "unknown"; login: string | null; githubId: number | null };
+
+/** `POST /cloud/upstream/github`. The web's `returnTo` is the page GitHub sends the person back to, with `githubSignIn` and `status`. */
+export type CloudUpstreamGithubStart = {
+  client: "desktop" | "web";
+  returnTo?: string;
+  /** GitHub asks which of the person's accounts to use. */
+  pickAccount?: boolean;
+};
+export type CloudUpstreamGithubStarted = { signInId: string; authorizeUrl: string };
+export type CloudUpstreamGithubSignIn = { status: "pending" | "done" | "failed" | "expired"; denied: boolean };
+
+/** `GET /public/upstream`: no auth, CORS `*`. For the website. */
+export const CLOUD_PUBLIC_UPSTREAM_PATH = "/public/upstream";
+/** `POST /public/upstream/projects`: no auth, CORS `*`. A project asks to join. */
+export const CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH = "/public/upstream/projects";
+
+/** What everyone may see: the projects that joined and their open issues, with no word about who works on one. */
+export type CloudUpstreamPublic = {
+  projects: CloudUpstreamProject[];
+  /** The free ones first, newest first. */
+  tasks: Array<Pick<CloudUpstreamIssue, "repo" | "number" | "title" | "excerpt" | "url" | "labels" | "comments" | "createdAt"> & { taken: boolean }>;
+  /** GitHub did not answer for every project yet: ask again. */
+  waiting: boolean;
+};
+
+/** The body of `POST /public/upstream/projects`. */
+export type CloudUpstreamJoin = { repo: string };
+/**
+ * `sent`: the owner of DAEX looks at it. `joined`: it is in already. `no_rules`:
+ * the default branch has no `.github/upstream.yml` yet, and nothing was sent.
+ * A project that can't take work from everyone is refused (409) with the reason.
+ */
+export type CloudUpstreamJoinAnswer =
+  | { state: "sent" | "joined"; repo: string }
+  | { state: "no_rules"; repo: string; branch: string };
 
 /* ---- The account lane index (every machine; used only where something mentions a lane) ---- */
 

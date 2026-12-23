@@ -544,8 +544,10 @@ use and spots in use can be read), `offline`, `warned`, `off` (with a closed
 it because every spot was taken). Never a phone number, a name or a word of a text.
 
 **Upstream.** The account server sends `ade_upstream_task` with a closed `step`:
-`started`, `pull_open`, `merged` or `closed`. One event per task and step, so a
-task sends at most four. Never the project, the issue, the pull request or a
+`started`, `pull_open`, `merged` or `closed`, one event per task and step, so a
+task sends at most four. `github_connected` is one event per finished GitHub
+sign-in, before or in a task, and a sign-in starts at most 10 times in 10
+minutes for one account. Never the project, the issue, the pull request or a
 name. The chat and its computer are counted like any other.
 
 **App Store Connect.** The brain service that saves the account's App Store

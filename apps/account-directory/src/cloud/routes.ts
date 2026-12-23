@@ -3495,6 +3495,7 @@ async function todaysOutOfHours(env: CloudEnv, userId: string, response: Respons
 function holdsAccountSecrets(path: string): boolean {
   return path === CLOUD_PATHS.signIns
     || path.startsWith(`${CLOUD_PATHS.signIns}/`)
+    || path === CLOUD_PATHS.upstreamGithubToken
     || path === CLOUD_EDGE_PATHS.limits
     || path === CLOUD_EDGE_PATHS.accountSecrets
     || path === CLOUD_EDGE_PATHS.cto

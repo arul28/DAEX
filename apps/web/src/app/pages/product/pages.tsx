@@ -6,6 +6,7 @@ import { ModelsPage } from "./ModelsPage";
 import { PrsPage } from "./PrsPage";
 import { ScoutsPage } from "./ScoutsPage";
 import { TestingPage } from "./TestingPage";
+import { UpstreamPage } from "./UpstreamPage";
 import { WebPage } from "./WebPage";
 import { PRODUCT_ROUTE_META, type ProductRouteMeta, type ProductRoutePath } from "./routeMeta";
 
@@ -20,6 +21,7 @@ const PRODUCT_PAGE_COMPONENTS: Record<ProductRoutePath, ComponentType> = {
   "/testing": TestingPage,
   "/desktop": DesktopPage,
   "/web": WebPage,
+  "/upstream": UpstreamPage,
 };
 
 /** Every product page: its address, the title and description the prerender writes, and the page. Used by synchronous SSR prerender. */
