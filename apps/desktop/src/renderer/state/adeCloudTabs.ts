@@ -171,7 +171,9 @@ export function useOneAdeCloudTabPerRepository(): void {
  * on stays (`carryWorkView`). A lane's own ADE Cloud computer never takes a
  * tab: ADE Cloud is already the tab's machine. One try per copy while it
  * stays online, so a copy that refuses the open does not loop. A copy that
- * goes offline is forgotten, so its next return tries again.
+ * goes offline is forgotten, so its next return tries again. A move that
+ * fails leaves the tab on ADE Cloud, where it works, so the failure shows no
+ * banner: nobody asked for the move (`automatic`).
  *
  * A message on its way to this tab (from Home) names the tab
  * it is for. The tab stays until its chat has the message; a move before that
@@ -201,8 +203,8 @@ export function useAdeCloudTabFollowsCopy(): void {
       tried.current.add(address.key);
       const store = useAppStore.getState();
       const open = address.kind === "local"
-        ? store.switchProjectToPath(address.rootPath, { carryWorkView: true })
-        : store.switchRemoteProject(address.targetId, address.projectId, { carryWorkView: true });
+        ? store.switchProjectToPath(address.rootPath, { carryWorkView: true, automatic: true })
+        : store.switchRemoteProject(address.targetId, address.projectId, { carryWorkView: true, automatic: true });
       void Promise.resolve(open).catch((error: unknown) => {
         captureError(error, { fingerprint: ["repository-tabs", "ade-cloud-follow-copy"], level: "warning", handled: true });
       });
