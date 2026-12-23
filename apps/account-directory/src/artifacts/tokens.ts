@@ -48,13 +48,32 @@ export async function ownedMachine(env: CloudEnv, userId: string, request: Reque
     .bind(userId, key).first() ? key : null;
 }
 
+/**
+ * How long a token request waits for its computer's own registration. A new
+ * computer asks for its first token at once, and it can come before the
+ * registration it sends after its sign-in; released versions of the app then
+ * give up. Well inside the 20 s those versions wait for an answer.
+ */
+const REGISTRATION_WAITS_MS = [500, 1_000, 1_500, 2_000, 2_000];
+
+/** {@link ownedMachine}, asked again for a moment. Only single reads: nothing is held between them. */
+async function machineOnceRegistered(env: CloudEnv, userId: string, request: Request, value: unknown) {
+  let machine = await ownedMachine(env, userId, request, value);
+  for (const wait of REGISTRATION_WAITS_MS) {
+    if (machine) break;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    machine = await ownedMachine(env, userId, request, value);
+  }
+  return machine;
+}
+
 const digest = (env: CloudEnv, token: string) => workerKeyedHash(env, "daex-git-token-v1", token);
 
 export async function mintToken(env: CloudEnv, request: Request, row: HostedRow, body: Record<string, unknown>, now: number) {
   if (isProduction(env) && !env.CLOUD_CHAT_MASTER_KEY?.trim()) return fail("unavailable", "Project credentials are unavailable.", 503);
   const scope = body.scope;
   if (scope !== "read" && scope !== "write") return fail("bad_request", "Choose read or write access.", 400);
-  const machine = await ownedMachine(env, row.user_id, request, body.machineKey);
+  const machine = await machineOnceRegistered(env, row.user_id, request, body.machineKey);
   if (!machine) return fail("unknown_machine", "Sign in on this computer first.", 403);
   const token = "daex_git_v1_" + crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
   const expiresAt = now + 3_600_000;

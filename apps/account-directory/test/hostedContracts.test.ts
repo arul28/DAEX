@@ -165,6 +165,26 @@ it("isolates project credentials, freezes writes and keeps the original project 
   expect((await call("projects?hosted=1")).ok).toBe(false);
 });
 
+it("gives a new computer its first Git token when it asks just before its registration lands", async () => {
+  const { call, env, exec } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const { project } = await (await call("projects/hosted", { name: "New" })).json() as HostedCreateResponse;
+  const mint = () => call("projects/" + project.id + "/git-token", { machineKey, scope: "read" });
+  let waits = 0;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void) => {
+    waits += 1;
+    if (waits === 8) exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Cloud");
+    queueMicrotask(run);
+    return 0;
+  }) as never);
+  // Never registered: refused after a bounded wait.
+  const refused = await mint();
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({ error: { code: "unknown_machine" } });
+  expect(waits).toBe(5);
+  expect((await mint()).status).toBe(200);
+});
+
 it("retains failed and interrupted creation intents for physical cleanup without exposing a project", async () => {
   const { call, env, rows, exec } = await setup();
   await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
