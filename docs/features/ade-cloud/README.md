@@ -2738,7 +2738,15 @@ auto-sleep kept resetting the running rollback clock), the next wake
 (`wakeOrUpdateComputer` → `rollbackFailedRestingUpdate`, `reason: "wake_rollback"`)
 automatically rolls it back to `previous_template` when `db_compat_level` still
 allows it, keeps `update_failed_template` excluded from automatic retries, and
-leaves the recovered computer awake (`sleepWhenIdle: false`).
+leaves the recovered computer awake (`sleepWhenIdle: false`). When going back
+did not work (the version before gave no report either, or the provider refused
+it), a later wake first tries the channel's checked image, if its build is newer
+than the one that failed (`triesNewerImage`). If the provider refuses that, the
+same wake goes back instead. A computer still on its failed image never gets an
+older channel image. A timed wake of a computer whose update failed takes the
+same path as every other wake (`linuxTimedWakeCheck`), not the wake URL.
+A rollback left asleep for 20 minutes with no report ends, so later versions can
+still come.
 Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
