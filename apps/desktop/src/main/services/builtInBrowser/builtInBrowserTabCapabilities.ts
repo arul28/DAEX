@@ -139,6 +139,7 @@ import type {
   BuiltInBrowserElementTargetInput,
 } from "./builtInBrowserService";
 import { evaluateInTab } from "./builtInBrowserCdp";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { DEMO_RAW_FILE_EXTENSION, type DemoArtifactMetadata, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
 import { demoProofSentence, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
 import type {
@@ -1219,7 +1220,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         entries,
         pageUrl: tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getURL()),
         pageTitle: tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getTitle()),
-        creatorVersion: app.getVersion?.() ?? "0.0.0",
+        creatorVersion: effectiveAppVersion(app.getVersion?.() ?? "0.0.0"),
         exportedAt,
       });
       const dir = observationDirectory(tab);

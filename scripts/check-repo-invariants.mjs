@@ -32,6 +32,9 @@
  *  10. Every `ios_simulator` action whose domain method requires a human
  *      `writer` (`requireValidHumanWriter` in `applePlanRuntime.ts`) lists
  *      `writer` in its input contract's `publicKeys`.
+ *  11. Desktop code never reads a bare `app.getVersion()`: after a fast layer
+ *      update it still answers the shell binary's version. Each read says which
+ *      version it means with `effectiveAppVersion(...)` or `shellAppVersion(...)`.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -711,22 +714,22 @@ const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
 const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
-/** Renderer source texts, read once per run; two checks scan them. */
-const rendererSourceCache = new Map();
-function readRendererSources(srcDir) {
-  let sources = rendererSourceCache.get(srcDir);
+/** Source texts of a folder, read once per run; several checks scan them. */
+const sourceCache = new Map();
+function readSources(srcDir) {
+  let sources = sourceCache.get(srcDir);
   if (!sources) {
-    sources = listRendererSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
-    rendererSourceCache.set(srcDir, sources);
+    sources = listSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
+    sourceCache.set(srcDir, sources);
   }
   return sources;
 }
 
-function listRendererSources(dir, out = []) {
+function listSources(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) listRendererSources(full, out);
+    if (entry.isDirectory()) listSources(full, out);
     else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) out.push(full);
   }
   return out;
@@ -740,7 +743,7 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
     [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
   );
   const missing = new Set();
-  for (const { text } of readRendererSources(srcDir)) {
+  for (const { text } of readSources(srcDir)) {
     // Every match contains this literal, so files without it cannot match.
     if (!text.includes("placeholder:text-")) continue;
     for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
@@ -750,6 +753,50 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   return [...missing].sort().map(
     (cls) => `${FOUNDATION_CSS_REL}: add \`${cls}\` to the light-theme placeholder rule (both :is() lists).`,
   );
+}
+
+const DESKTOP_SRC_REL = "apps/desktop/src";
+/** The boot shim runs before `__daexBoot` exists; the other file defines the two wrappers. */
+const BARE_APP_VERSION_ALLOWED = new Set([
+  "apps/desktop/src/main/bootShimEntry.ts",
+  "apps/desktop/src/main/services/updates/effectiveAppVersion.ts",
+]);
+const APP_GET_VERSION = /\bapp\s*(?:\?\.|\.)\s*getVersion\b/g;
+// What may stand directly before a read: the wrapper's open paren, then
+// optionally a `typeof app?.getVersion === "function"` guard.
+const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\s*\(\s*(?:typeof\s+(?:app\??\.getVersion\s*===\s*["']function["']\s*\?\s*)?)?$/;
+
+/**
+ * `app.getVersion()` is the version of the `.app` / `ADE.exe` on disk. A fast
+ * layer update does not change it, so a bare read reports the old version.
+ */
+export function checkAppVersionReads(root = DEFAULT_ROOT) {
+  const srcDir = path.join(root, DESKTOP_SRC_REL);
+  if (!fs.existsSync(srcDir)) return [];
+  const errors = [];
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    for (const { file, text } of readSources(path.join(srcDir, entry.name))) {
+      if (text.search(APP_GET_VERSION) < 0) continue;
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (BARE_APP_VERSION_ALLOWED.has(rel)) continue;
+      const code = withoutComments(text);
+      const withoutText = withoutComments(text, { blankText: true });
+      for (const match of code.matchAll(APP_GET_VERSION)) {
+        if (APP_VERSION_WRAPPER.test(code.slice(Math.max(0, match.index - 200), match.index))) continue;
+        const lineStart = code.lastIndexOf("\n", match.index) + 1;
+        // A mention in text is not a read. The walker can lose its place at a
+        // regex after `)`, so a quote must also open on this line.
+        if (withoutText[match.index] === " " && /["'`]/.test(code.slice(lineStart, match.index))) continue;
+        const line = code.slice(lineStart).split("\n", 1)[0].trim();
+        errors.push(
+          `${rel}: \`${line}\` reads a bare app.getVersion(). Use effectiveAppVersion(app.getVersion()) for the version that runs, ` +
+            "or shellAppVersion(app.getVersion()) for the installed shell binary.",
+        );
+      }
+    }
+  }
+  return errors;
 }
 
 const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
@@ -766,22 +813,33 @@ const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
 // The characters `withoutComments` stops a plain-code run at; `lastIndex` is
 // set immediately before each `exec`, so the nested walk never reads it stale.
 const CODE_DELIMITER = /["'`/{}]/g;
+// A `/` starts a regex literal, not a division, after one of these.
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{;+]|=>|\b(?:return|case|typeof))\s*$/;
+const REGEX_LITERAL = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/y;
 
 /**
  * Source with its comments removed, so a commented-out setting never counts
  * as set. String literals are kept whole: a `//` inside one is not a comment.
- * A template's `${…}` is code again, so its comments go too. Regex literals
- * are not recognized (a quote or `//` inside one can misread the rest of its
- * line); the files these checks read have none that matter. Swift files go
- * through it too: a quote nested in a Swift `\(…)` can misread the rest of
- * that line, which no check here depends on.
+ * A template's `${…}` is code again, so its comments go too. A regex literal
+ * is kept whole, except after a `)` or `}`, where a `/` counts as a division.
+ * Swift files go through it too: a quote nested in a Swift `\(…)` can misread
+ * the rest of that line, which no check here depends on. `blankText` writes
+ * spaces for the text of string, template and regex literals; every other
+ * position stays the same.
  */
-function withoutComments(text) {
+function withoutComments(text, { blankText = false } = {}) {
   const out = [];
+  const literal = (value) => (blankText ? value.replace(/[^\n]/g, " ") : value);
   let i = 0;
+  const regexAt = (start) => {
+    if (!BEFORE_REGEX.test(text.slice(Math.max(0, start - 40), start))) return null;
+    REGEX_LITERAL.lastIndex = start;
+    return REGEX_LITERAL.exec(text)?.[0] ?? null;
+  };
   // Code up to the `}` that closes a template's `${` (or the end).
   const code = (inSubstitution) => {
     let depth = 0;
+    let regex = null;
     while (i < text.length) {
       const c = text[i];
       if (c === "}" && inSubstitution && depth === 0) return;
@@ -789,7 +847,7 @@ function withoutComments(text) {
         let j = i + 1;
         // A quote string ends at its line.
         while (j < text.length && text[j] !== c && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
-        out.push(text.slice(i, j + 1));
+        out.push(literal(text.slice(i, j + 1)));
         i = j + 1;
       } else if (c === "`") {
         template();
@@ -799,6 +857,9 @@ function withoutComments(text) {
       } else if (c === "/" && text[i + 1] === "*") {
         const end = text.indexOf("*/", i + 2);
         i = end < 0 ? text.length : end + 2;
+      } else if (c === "/" && (regex = regexAt(i))) {
+        out.push(literal(regex));
+        i += regex.length;
       } else {
         if (c === "{") depth += 1;
         else if (c === "}") depth -= 1;
@@ -814,7 +875,7 @@ function withoutComments(text) {
     i += 1;
     while (i < text.length && text[i] !== "`") {
       if (text[i] === "\\") {
-        out.push(text.slice(i, i + 2));
+        out.push(literal(text.slice(i, i + 2)));
         i += 2;
       } else if (text[i] === "$" && text[i + 1] === "{") {
         out.push("${");
@@ -825,7 +886,7 @@ function withoutComments(text) {
           i += 1;
         }
       } else {
-        out.push(text[i]);
+        out.push(literal(text[i]));
         i += 1;
       }
     }
@@ -858,7 +919,7 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
   }
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (fs.existsSync(srcDir)) {
-    for (const { file, text } of readRendererSources(srcDir)) {
+    for (const { file, text } of readSources(srcDir)) {
       if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
         errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
       }
@@ -891,7 +952,7 @@ export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
       errors.push(`${WORKER_ERRORS_HELPER_REL}: \`attachWorkerErrorHandlers\` must wire \`error\` (with \`event.preventDefault()\`) and \`messageerror\`.`);
     }
   }
-  for (const { file, text } of readRendererSources(srcDir)) {
+  for (const { file, text } of readSources(srcDir)) {
     if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
     const rel = path.relative(root, file).replace(/\\/g, "/");
     if (rel === WORKER_ERRORS_HELPER_REL) continue;
@@ -1256,6 +1317,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
+    ...checkAppVersionReads(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),

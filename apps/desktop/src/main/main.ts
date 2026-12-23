@@ -821,7 +821,7 @@ if (
   && app.isPackaged
   && deferToRunningWindowsInstall({
     channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-    appVersion: app.getVersion(),
+    appVersion: shellAppVersion(app.getVersion()),
   })
 ) {
   process.exit(0);
@@ -1015,7 +1015,7 @@ function installAdeCliForTerminalInBackground(
       logger,
       readState: () => readGlobalState(globalStatePath),
       writeState: (state) => writeGlobalState(globalStatePath, state),
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       repairRequestPath: path.join(resolveMachineAdeLayout().runtimeDir, "cli-shim-repair-request"),
     }).catch((error) => {
       logger.warn("ade_cli.auto_install_failed", {
@@ -2294,6 +2294,8 @@ app.whenReady().then(async () => {
   // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
   // zero double-counting between JS layer strikes and native shell rollback.
   const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  // The version this process booted. A project or connection opened later reads
+  // `effectiveAppVersion` itself: a renderer-only layer can raise it without a relaunch.
   const runningAppVersion = effectiveAppVersion(app.getVersion());
   const runningShellVersion = shellAppVersion(app.getVersion());
   const runningLayerApplied = isLayerApplied();
@@ -2385,7 +2387,9 @@ app.whenReady().then(async () => {
     resourcesPath: process.resourcesPath,
     executablePath: process.execPath,
     userDataPath: app.getPath("userData"),
-    version: app.getVersion(),
+    // The shell binary's version, never the layer's: readers overlay the active
+    // desktop layer themselves (`readInstalledDesktopAppEffective`).
+    version: runningShellVersion,
     downloadUrl: `https://github.com/${packagedReleaseRepository}/releases/latest`,
     logger: getMachineMainLogger(),
   });
@@ -2508,7 +2512,7 @@ app.whenReady().then(async () => {
       userDataDir: app.getPath("userData"),
       rendererRoot: path.join(__dirname, "../renderer"),
       preloadPath: path.join(__dirname, "../preload/originMigrate.cjs"),
-      appVersion: app.getVersion(),
+      appVersion: runningAppVersion,
       forceRetry: process.env.DAEX_RETRY_ORIGIN_MIGRATION === "1",
       logger: getMachineMainLogger(),
     });
@@ -5000,7 +5004,7 @@ app.whenReady().then(async () => {
     updateLogger.info("autoUpdate.runtime_service_uninstalled_before_install", payload);
     runtimeServiceUninstalledForUpdate = true;
     const installingVersion = autoUpdateService.getSnapshot().version;
-    if (runningAppImagePath() && installingVersion && compareUpdateVersions(installingVersion, app.getVersion()) < 0) {
+    if (runningAppImagePath() && installingVersion && compareUpdateVersions(installingVersion, runningShellVersion) < 0) {
       await markAppImageDowngrade(installingVersion);
     }
     if (autoUpdateInstallRollbackReason) {
@@ -5119,14 +5123,14 @@ app.whenReady().then(async () => {
     ? resolveLayerRuntime({
         isPackaged: app.isPackaged,
         env: process.env,
-        shellVersion: app.getVersion(),
+        shellVersion: runningShellVersion,
         resourcesDir: process.resourcesPath ?? null,
         candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
       })
     : null;
   if (fastLayerRuntime && !fastLayerRuntime.builtinShellCompat) {
     // Without the stamped contract no layer can be trusted: full updates only.
-    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
+    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: runningShellVersion });
   }
   const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
     await saveWindowDraftsBeforeQuit(
@@ -5151,7 +5155,7 @@ app.whenReady().then(async () => {
     ? createDesktopFastLayerHost({
         logger: updateLogger,
         platform: process.platform,
-        shellVersion: app.getVersion(),
+        shellVersion: runningShellVersion,
         effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
         bootHandle: bootHandle ?? null,
         layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
@@ -5217,7 +5221,7 @@ app.whenReady().then(async () => {
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
     currentVersion: runningAppVersion,
-    shellVersion: app.getVersion(),
+    shellVersion: runningShellVersion,
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {
@@ -5296,14 +5300,14 @@ app.whenReady().then(async () => {
           // Always record the immutable shell binary's version for fallback rescue
           // staging (not the desktop JS layer's effective version), so rescue
           // archives match the `.app` / installer actually on disk.
-          currentVersion: app.getVersion(),
+          currentVersion: runningShellVersion,
         })
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
           channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
           productName: appPackageChannelDisplayName(normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL)),
-          currentVersion: app.getVersion(),
+          currentVersion: runningShellVersion,
           targetVersion: version,
           appExe: process.execPath,
           installerPath,
@@ -5802,7 +5806,7 @@ app.whenReady().then(async () => {
     // install it was made during.
     launchRequested: process.platform === "win32" && app.isPackaged && takeWindowsLaunchRequest({
       channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-      appVersion: app.getVersion(),
+      appVersion: runningShellVersion,
     }),
   })) {
     app.on("activate", () => installOnQuit.reveal("activate"));
@@ -6229,7 +6233,7 @@ app.whenReady().then(async () => {
     const db = await measureProjectInitStep("db_open", () =>
       openKvDb(adePaths.dbPath, logger, {
         hasSyncPeers,
-        appVersion: shippedVersionOrNull(app.getVersion()),
+        appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
       }),
     );
     recordLocalProjectDatabaseIdentity(projectRoot, logger);
@@ -7017,7 +7021,7 @@ app.whenReady().then(async () => {
         });
       },
       diskPressureMonitor,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       terminalShellPreferences: terminalShellPreferenceStoreFor(resolveMachineAdeDir(), logger),
       loadPty,
       disposePtyBackend: ptyBackend?.dispose,
@@ -7330,7 +7334,7 @@ app.whenReady().then(async () => {
       ctoStateService,
       ctoMemoryService,
       logger,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       getAdeCliAgentEnv: adeCliService.agentEnv,
       getSessionGithubEnv: (env) => githubService.peekSessionGithubEnv(env),
       getLocalGitHubToken: () => githubService.getGitTransportTokenOrThrowAsync(),
@@ -8405,7 +8409,7 @@ app.whenReady().then(async () => {
       projectRoot,
       projectId,
       runtimeProjectId: recentProjectInspectionForRoot(projectRoot)?.projectId ?? projectId,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       localDeviceIdPath: path.join(machineAdeLayout.secretsDir, "sync-device-id"),
       fileService,
       laneService,
@@ -8999,7 +9003,7 @@ app.whenReady().then(async () => {
         let stop: ReturnType<typeof startJsonRpcServer> | null = null;
         const rpcHandler = createAdeRpcRequestHandler({
           runtime: rpcRuntime,
-          serverVersion: app.getVersion(),
+          serverVersion: effectiveAppVersion(app.getVersion()),
         });
         stop = startJsonRpcServer(rpcHandler, transport, {
           nonFatal: true,
@@ -9274,7 +9278,7 @@ app.whenReady().then(async () => {
           // The machine runtime owns sync and the real storage doctor in this mode;
           // this dormant fallback has no authoritative local peer signal.
           hasSyncPeers: () => true,
-          appVersion: shippedVersionOrNull(app.getVersion()),
+          appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
         })),
       import("./services/storage/storageInsightsService"),
       import("./services/storage/diskPressure"),
