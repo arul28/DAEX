@@ -189,15 +189,14 @@ final class DeviceLiveInput {
     hinge.update(phoneHold)
   }
 
-  /// Which display of the phone is on and how it is held, and whether the
-  /// device follows it live. The sensor reports changes only, so
-  /// `roundedAngle` stands in for the hinge until its first reading.
-  func phoneHeld(inner: Bool, orientation: String?, roundedAngle: Double?, mirrors: Bool) {
-    if !mirrors { readHinge = false }
+  /// The sensor reports changes only, so `roundedAngle` stands in for the hinge
+  /// until its first reading.
+  func phoneHeld(_ lead: PhoneLead, roundedAngle: Double?) {
+    if !lead.mirrors { readHinge = false }
     if !readHinge { phoneHold.angle = roundedAngle }
-    phoneHold.inner = inner
-    phoneHold.orientation = orientation
-    mirrorsPhone = mirrors
+    phoneHold.inner = lead.inner
+    phoneHold.orientation = lead.orientation
+    mirrorsPhone = lead.mirrors
     hinge.update(phoneHold)
     followPhone()
   }
@@ -213,6 +212,24 @@ final class DeviceLiveInput {
   }
 }
 
+/// How the phone in the hand leads a foldable device.
+struct PhoneLead: Equatable {
+  /// The phone's inner display is on.
+  var inner: Bool
+  /// How the phone is held, or nil for a device that does not turn with it.
+  var orientation: String? = nil
+  /// The device follows the phone now.
+  var mirrors: Bool
+}
+
+extension View {
+  /// Hands `live` the phone's hinge at the sensor's own rate, and how it is held.
+  func phoneLeads(_ live: DeviceLiveInput, _ lead: PhoneLead, roundedAngle: Double?) -> some View {
+    duoRawHinge(isEnabled: lead.mirrors) { angle in live.phoneHinge(angle) }
+      .onChange(of: lead, initial: true) { _, next in live.phoneHeld(next, roundedAngle: roundedAngle) }
+  }
+}
+
 // MARK: - A model that takes fingers
 
 /// What the picture's touch surface needs of a device viewer's model. The two
@@ -220,6 +237,7 @@ final class DeviceLiveInput {
 @MainActor
 protocol DeviceTouchModel: AnyObject {
   var live: DeviceLiveInput { get }
+  var stream: AppleStreamSession { get }
   var mode: AppleDeviceViewerMode { get }
   /// The size that a command's points span, or nil before it is known.
   var commandSize: CGSize? { get }
@@ -227,12 +245,17 @@ protocol DeviceTouchModel: AnyObject {
   var touchScreenID: Int? { get }
   /// The host takes a second finger.
   var usesMultiTouch: Bool { get }
-  /// The person used the picture: the idle clock, and the latency clock when
-  /// the finger lands.
-  func noteTouch(begins: Bool)
+  /// The person used a control: the idle clock starts again.
+  func noteControlActivity()
 }
 
 extension DeviceTouchModel {
+  /// The person used the picture. The latency clock runs from where the finger lands.
+  private func noteTouch(begins: Bool) {
+    noteControlActivity()
+    if begins { stream.latency.gestureSent(at: Date()) }
+  }
+
   /// A finger, or a pair, lands on the picture.
   func beginTouch(_ sample: AppleLiveTouchSample) {
     guard mode == .controlling else { return }

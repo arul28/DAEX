@@ -1146,12 +1146,8 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
     /** True while an agent holds the lane's device lease: the emulator is in use even between its calls. */
     isLeased: (laneId: string): boolean => leases.status(laneId).held,
-    /** Who holds the lane's lease: the chat that took it, else its holder name. Null when nobody does. */
-    leaseOwner: (laneId: string): string | null => {
-      const { current } = leases.status(laneId);
-      if (!current) return null;
-      return leases.holdingChats().find(({ key }) => key === laneId)?.chat ?? current.holder;
-    },
+    /** Who holds the lane's lease (`deviceLease.ts`). */
+    leaseOwner: (laneId: string): string | null => leases.owner(laneId),
     /** The chats holding a device lease now: their "tool in use" marks (`sessionToolUseRecord.ts`). */
     leaseHoldingChats: (): Array<{ chat: string; acquiredAt: string; target: string | null }> =>
       leases.holdingChats().map(({ chat, acquiredAt, key }) => {

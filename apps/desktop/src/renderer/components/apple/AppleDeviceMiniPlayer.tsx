@@ -24,7 +24,6 @@ import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
 import { useAppleRecordings } from "./appleRecording";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
-import { useAppleLiveTouch } from "./useAppleLiveTouch";
 import { describeAppleError, isAppleDeviceOffError } from "./appleErrors";
 import { appleDuoDisplayOrientation, useAppleDuoPosture } from "./useAppleDuoPosture";
 import { appleOrientationFamily } from "../../../shared/appleOrientation";
@@ -214,32 +213,16 @@ function AppleMiniPlayerFrameView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stream.handleDimensions]);
 
-  /**
-   * The floating player drives the device exactly as the pane does.
-   *
-   * Same hook, same gesture recognition, same one-action-per-gesture rule —
-   * "taps and keys pass through exactly as in the pane" is a contract, and the
-   * way to keep it is to share the implementation rather than to write a
-   * second tap sender that drifts.
-   */
+  /** The floating player drives the device exactly as the pane does: the same hook. */
   const inputEnabled = stream.state === "live" && !pipActive;
-  const liveTouch = useAppleLiveTouch({
-    stream,
-    deviceUdid: target.deviceUdid,
-    laneId: target.laneId,
-    chatSessionId: target.chatSessionId,
-    enabled: inputEnabled,
-    runtimePinRef: pinRef,
-    pinKey: target.runtimePin?.key ?? null,
-  });
   const input = useAppleDeviceInput({
     deviceUdid: target.deviceUdid,
     laneId: target.laneId,
     chatSessionId: target.chatSessionId,
     enabled: inputEnabled,
     runtimePinRef: pinRef,
-    live: liveTouch,
-    screenSize: stream.devicePointSize,
+    pinKey: target.runtimePin?.key ?? null,
+    stream,
   });
 
   /*

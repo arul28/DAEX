@@ -14,6 +14,17 @@ const GRANT_RENEW_MS = 15_000;
 const GRANT_RETRY_MS = 3_000;
 const GRANT_RETRY_MAX_MS = 30_000;
 
+export type AppleLiveTouchStream = Pick<
+  AppleDeviceStream,
+  "playerRef" | "liveViewerId" | "devicePointSize" | "width" | "height" | "frameMeta"
+>;
+
+/** The size of the screen in the unit that the presenters report points in. */
+export function appleTouchSpace(stream: AppleLiveTouchStream): { width: number; height: number } | null {
+  const { devicePointSize, width, height } = stream;
+  return screenContentSize(devicePointSize, width && height ? { width, height } : null);
+}
+
 /**
  * How a finger reaches the device while it is down, or null when only whole
  * gestures can go (`useAppleDeviceInput`).
@@ -34,10 +45,7 @@ export function useAppleLiveTouch({
   runtimePinRef,
   pinKey,
 }: {
-  stream: Pick<
-    AppleDeviceStream,
-    "playerRef" | "liveViewerId" | "devicePointSize" | "width" | "height" | "frameMeta"
-  >;
+  stream: AppleLiveTouchStream;
   deviceUdid: string | null;
   laneId: string | null;
   chatSessionId: string | null;
@@ -111,18 +119,17 @@ export function useAppleLiveTouch({
       return createAppleSocketTouch({
         send: (message) => playerRef.current?.send(message) === true,
         granted: () => performance.now() < grantedUntilRef.current,
-        size: () => {
-          const { devicePointSize, width, height } = streamRef.current;
-          return screenContentSize(devicePointSize, width && height ? { width, height } : null);
-        },
+        size: () => appleTouchSpace(streamRef.current),
         screenId: () => streamRef.current.frameMeta?.screenId ?? null,
       });
     }
     const touch = api.touch;
     if (!touch) return null;
+    // Read once: the finger lifts on the machine it went down on.
+    const pin = runtimePinRef.current;
     return createAppleCommandTouch((phase, point) => touch(
       { deviceUdid, laneId, chatSessionId, phase, x: point.x, y: point.y },
-      runtimePinRef.current,
+      pin,
     ));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `pinKey` stands for the pin behind the ref
   }, [chatSessionId, deviceUdid, laneId, liveViewerId, pinKey, playerRef, runtimePinRef]);

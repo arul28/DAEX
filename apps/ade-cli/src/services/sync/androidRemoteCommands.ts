@@ -10,6 +10,7 @@ import type {
   AndroidTouchEvent,
 } from "../../../../desktop/src/shared/types/androidEmulator";
 import type { AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import { controlGrantCommand, offersLiveInput } from "./deviceControlGrant";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import {
   parseForeignCallerSessionId,
@@ -296,43 +297,20 @@ export function createAndroidRemoteCommandHandlers(deps: {
           multiTouch: true,
           // The socket can take live input. This viewer may send it only after
           // `android.controlGrant`.
-          liveInput: Boolean(ticket.viewerId && streamRelay.grantControl && streamRelay.liveInputAvailable?.()),
+          liveInput: offersLiveInput(ticket, streamRelay),
         };
       },
     },
-    {
-      // The Android side of `apple.controlGrant`: the policy is
-      // `android.input`'s own, because the grant stands in for it. Never
-      // queued: a grant replayed later would open control nobody asks for.
+    controlGrantCommand({
       action: "android.controlGrant",
-      policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
-      handler: async (payload, context) => {
-        const laneId = laneOf(payload, "android.controlGrant");
-        const viewerId = requireString(payload.viewerId, "android.controlGrant requires a viewerId.");
-        const peerId = context?.peerId ?? null;
-        if (!streamRelay?.grantControl || !streamRelay.revokeControl) {
-          throw new Error("Live input is not available in this runtime.");
-        }
-        // Giving control back is always allowed.
-        if (payload.revoke === true) return streamRelay.revokeControl({ viewerId, laneId, peerId });
-        const chatSessionId = asString(payload.chatSessionId);
-        const status = await service.getStatus({ laneId });
-        const lane = isRecord(status.lane) ? status.lane : null;
-        const deviceUdid = isRecord(lane?.device) ? asString(lane.device.avdName) : null;
-        if (!deviceUdid || asString(lane?.state) !== "booted") {
-          throw new Error("ANDROID_NOT_RUNNING: this lane's emulator is not running.");
-        }
-        const wanted = asString(payload.deviceUdid);
-        if (wanted && wanted !== deviceUdid) {
-          throw new Error("ANDROID_NOT_RUNNING: that emulator is not this lane's own, so it cannot be controlled from here.");
-        }
-        // The rule every message is held to, said in words before the first one.
-        if (streamRelay.controlAllowed?.({ laneId, deviceUdid, chatSessionId }) !== true) {
-          throw new Error("Another chat is driving this emulator now.");
-        }
-        return streamRelay.grantControl({ viewerId, laneId, deviceUdid, chatSessionId, peerId });
-      },
-    },
+      streamRelay,
+      target: (payload) => ({
+        laneId: laneOf(payload, "android.controlGrant"),
+        chatSessionId: asString(payload.chatSessionId),
+        // The AVD name. The relay takes it only while it is the lane's own.
+        deviceUdid: requireString(payload.deviceUdid, "android.controlGrant requires deviceUdid."),
+      }),
+    }),
     {
       action: "android.input",
       policy: { viewerAllowed: false, controllerAllowed: true },

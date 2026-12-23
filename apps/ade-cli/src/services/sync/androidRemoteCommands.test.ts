@@ -73,7 +73,7 @@ async function watching() {
     liveStreamSerial: () => "emulator-5554",
     servesAvd: () => true,
     leaseOwner: () => lane.lease,
-    followHinge: (_laneId, angle) => { glass.push(`hinge ${angle}`); },
+    followHinge: (_laneId, _avdName, angle) => { glass.push(`hinge ${angle}`); },
     onTouched: () => {},
     onGesture: () => {},
   });
@@ -111,7 +111,7 @@ async function watching() {
     hinge: (a: number) => say({ t: "hinge", a }),
     hide: () => say({ t: "hidden" }),
     grant: (payload: Record<string, unknown> = {}, peerId = "phone") => command("android.controlGrant")
-      .handler({ laneId: "lane-a", viewerId: ticket.viewerId, ...payload }, { peerId }),
+      .handler({ laneId: "lane-a", deviceUdid: "lane-avd", viewerId: ticket.viewerId, ...payload }, { peerId }),
   };
 }
 
@@ -135,7 +135,7 @@ it("drives the emulator from a stream socket only while a controller's grant hol
   await expect(h.grant({}, "another-phone")).rejects.toMatchObject({ code: "APPLE_STREAM_VIEWER_UNKNOWN" });
   await expect(h.grant({ deviceUdid: "another-avd" })).rejects.toThrow(/not this lane's own/);
   h.lane.lease = "agent-chat";
-  await expect(h.grant()).rejects.toThrow(/Another chat/);
+  await expect(h.grant()).rejects.toThrow(/another chat/);
   h.touch("begin", 2);
   expect(h.glass).toEqual([]);
   await expect(h.grant({ chatSessionId: "agent-chat" })).resolves.toEqual({ ok: true, expiresInMs: 30_000 });

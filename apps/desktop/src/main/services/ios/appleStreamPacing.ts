@@ -567,7 +567,10 @@ export function createAppleStreamBitrateAdapter(deps: {
       // Only jump straight down when the current cap is meaningfully above the
       // sustainable throughput target (avoids unnecessary encoder rebuilds).
       if (throughputTarget >= Math.round(current * 0.85)) return false;
-      lastStallAt = deps.now();
+      const at = deps.now();
+      // The step the stall took is still on its way: judge the link after it.
+      if (deps.lowerIntervalMs != null && lastChangeAt != null && at - lastChangeAt < lowerIntervalMs) return false;
+      lastStallAt = at;
       dispatch(throughputTarget, false);
       return true;
     },

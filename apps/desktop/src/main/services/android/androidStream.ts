@@ -31,7 +31,7 @@ import type {
   AndroidStreamTransport,
   AndroidTouchEvent,
 } from "../../../shared/types/androidEmulator";
-import { runAdbText } from "./adb";
+import { runAdb, runAdbText } from "./adb";
 import { parseWmSize } from "./androidDeviceShell";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { createAndroidStreamServer, type AndroidStreamServer } from "./androidStreamServer";
@@ -386,6 +386,10 @@ type DeviceStream = {
   failure: AndroidStreamError | null;
   firstConfig: { promise: Promise<void>; resolve: () => void };
   lastEnd: ScrcpySessionEnd | null;
+  /** The session has not sent its first config yet. */
+  awaitingConfig: boolean;
+  /** Where each live finger of this session is down, by slot, as fractions of the frame. */
+  liveFingers: Map<0 | 1, { x: number; y: number }>;
   /** The last config packet, so a tap that joins mid-stream knows the SPS and PPS. */
   lastConfigPacket: ScrcpyVideoPacket | null;
   /** Readers of the raw packets (a recording). Kept across a session restart. */
@@ -423,8 +427,10 @@ export function createAndroidStreamHub() {
     streamServer ??= createAndroidStreamServer({
       logger: serverLogger,
       requestKeyframe: (serial) => {
-        const control = devices.get(serial)?.session?.control;
-        if (!control?.isOpen()) return;
+        const device = devices.get(serial);
+        const control = device?.session?.control;
+        // A new session opens with a keyframe: a reset before it is a second restart.
+        if (!device || device.awaitingConfig || !control?.isOpen()) return;
         void control.send([encodeResetVideo()]).catch(() => undefined);
       },
     });
@@ -488,9 +494,38 @@ export function createAndroidStreamHub() {
       : { video, width: short, height: long };
   };
 
+  const sendFingers = (
+    control: ScrcpySession["control"],
+    video: { width: number; height: number },
+    fingers: readonly AndroidLiveFinger[],
+  ): Promise<void> => control.send(fingers.map((finger) => encodeInjectTouch({
+    action: finger.action,
+    pointerId: LIVE_POINTER_IDS[finger.slot],
+    x: Math.min(video.width - 1, finger.x * video.width),
+    y: Math.min(video.height - 1, finger.y * video.height),
+    videoWidth: video.width,
+    videoHeight: video.height,
+  })));
+
+  /**
+   * Ends the session on purpose. A live finger comes up first: Android keeps an
+   * injected finger down after the server that put it there is gone.
+   */
+  const endSession = async (device: DeviceStream): Promise<void> => {
+    const { session } = device;
+    device.session = null;
+    const video = device.builder.currentConfig();
+    const fingers = [...device.liveFingers].map(([slot, at]) => ({ action: "up" as const, slot, ...at }));
+    device.liveFingers.clear();
+    if (!session) return;
+    if (video && fingers.length > 0) await sendFingers(session.control, video, fingers).catch(() => undefined);
+    await session.stop();
+  };
+
   const openSession = async (device: DeviceStream): Promise<void> => {
     const { args } = device;
     const server = ensureStreamServer(args.logger ?? null);
+    device.awaitingConfig = true;
     const session = await startScrcpySession(
       {
         adbPath: args.adbPath,
@@ -531,6 +566,7 @@ export function createAndroidStreamHub() {
               if (previous && (previous.width !== output.width || previous.height !== output.height)) {
                 void refreshDisplay(device);
               }
+              device.awaitingConfig = false;
               device.firstConfig.resolve();
             }
           }
@@ -550,6 +586,14 @@ export function createAndroidStreamHub() {
     device.hasher?.stop();
     device.lastEnd = end;
     device.session = null;
+    if (device.liveFingers.size > 0) {
+      // The server died with a finger down, and Android keeps it there. The
+      // next server cannot lift it, because it did not put it there.
+      device.liveFingers.clear();
+      const { adbPath, serial } = device.args;
+      void runAdb(adbPath, ["shell", "input", "motionevent", "CANCEL", "0", "0"], { serial, allowFailure: true, timeoutMs: 5_000 })
+        .catch(() => undefined);
+    }
     if (end.reason === "stopped" || device.stopped || devices.get(device.args.serial) !== device) return;
     const server = streamServer;
     server?.recordError(device.args.serial, end.message ?? end.reason);
@@ -594,9 +638,7 @@ export function createAndroidStreamHub() {
     if (device.restartTimer) clearTimeout(device.restartTimer);
     device.restartTimer = null;
     streamServer?.stop(serial);
-    const session = device.session;
-    device.session = null;
-    await session?.stop();
+    await endSession(device);
   };
 
   /** Stops every stream and the loopback server. */
@@ -668,6 +710,8 @@ export function createAndroidStreamHub() {
         failure: null,
         firstConfig: deferred(),
         lastEnd: null,
+        awaitingConfig: true,
+        liveFingers: new Map(),
         lastConfigPacket: null,
         // A stream that failed and starts again keeps its taps: a recording
         // on it goes on with the new stream's packets.
@@ -732,10 +776,8 @@ export function createAndroidStreamHub() {
         device.preview?.stop();
         device.hasher?.stop();
         device.args = { ...device.args, bitRate: wanted };
-        const session = device.session;
-        device.session = null;
         // A planned stop: `handleSessionEnd` sees "stopped" and does not restart it.
-        await session?.stop();
+        await endSession(device);
         if (device.stopped || devices.get(serial) !== device) return false;
         await openSession(device);
         device.args.logger?.info("android.stream_recapped", { serial, bitRate: wanted ?? ANDROID_STREAM_DEFAULTS.bitRate });
@@ -986,22 +1028,20 @@ export function createAndroidStreamHub() {
     /**
      * Fingers of a live gesture, in one write. Fractions of the frame need no
      * display size, so this never waits for one. False when the stream cannot
-     * take them now.
+     * take them now, or restarted since the finger went down.
      */
     sendLiveFingers(serial: string, fingers: readonly AndroidLiveFinger[]): boolean {
       const device = devices.get(serial);
       const video = device?.builder.currentConfig();
       const control = device?.session?.control;
       if (!device || device.stopped || !video || !control?.isOpen()) return false;
+      if (fingers.some(({ action, slot }) => action !== "down" && !device.liveFingers.has(slot))) return false;
+      for (const { action, slot, x, y } of fingers) {
+        if (action === "up") device.liveFingers.delete(slot);
+        else device.liveFingers.set(slot, { x, y });
+      }
       if (fingers.some((finger) => finger.action !== "move")) markStreamInput(device);
-      void control.send(fingers.map((finger) => encodeInjectTouch({
-        action: finger.action,
-        pointerId: LIVE_POINTER_IDS[finger.slot],
-        x: Math.min(video.width - 1, finger.x * video.width),
-        y: Math.min(video.height - 1, finger.y * video.height),
-        videoWidth: video.width,
-        videoHeight: video.height,
-      }))).catch(() => undefined);
+      void sendFingers(control, video, fingers).catch(() => undefined);
       return true;
     },
 

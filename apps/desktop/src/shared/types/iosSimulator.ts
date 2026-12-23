@@ -1212,16 +1212,6 @@ export type IosSimulatorTouchArgs = {
   y: number;
 };
 
-/** Asks the host to take one web viewer's live input for a while, or (`revoke`) to stop. */
-export type AppleControlGrantRequest = {
-  laneId: string;
-  chatSessionId?: string | null;
-  /** From this viewer's own `startStream` (`liveViewerId`). */
-  viewerId: string;
-  deviceUdid: string;
-  revoke?: boolean;
-};
-
 /**
  * Who drove the device on an injected-input call.
  *

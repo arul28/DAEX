@@ -503,7 +503,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   /* ---------- P3 fold: the hinge of a foldable (`androidPosture.ts`) ---------- */
 
+  const laneAvd = (laneId: string): string | null => deps.laneDevices.get(laneId)?.avdName ?? null;
   const { followHinge, ...posture } = createAndroidPosture({
+    laneAvd,
     requireBooted,
     onScreenChanged: (laneId) => {
       agent.invalidateUi(laneId);
@@ -523,7 +525,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   const liveInput = createAndroidLiveInput({
     streams,
-    laneAvd: (laneId) => deps.laneDevices.get(laneId)?.avdName ?? null,
+    laneAvd,
     laneOf: (avdName) => deps.laneDevices.holder(avdName),
     liveStreamSerial,
     servesAvd: (serial, avdName) => runningFor(avdName)?.serial === serial,

@@ -50,7 +50,7 @@ final class AppleDeviceViewerModel: ObservableObject {
 
   /// The socket, decoder, health clock, speed and redials, shared with the
   /// emulator's model. Replaced seamlessly on warm re-entry for the same lane.
-  private var stream = AppleStreamSession(
+  private(set) var stream = AppleStreamSession(
     log: appleViewerLog,
     undecodableMessage: "This Mac is sending video this phone can't decode.",
     watchesFrameStalls: true,
@@ -765,10 +765,4 @@ final class DeviceAgentHold {
 extension AppleDeviceViewerModel: DeviceTouchModel {
   var commandSize: CGSize? { pointMetrics }
   var touchScreenID: Int? { stream.frameScreenID.map(Int.init) }
-
-  func noteTouch(begins: Bool) {
-    let now = Date()
-    lastControlActivity = now
-    if begins { stream.latency.gestureSent(at: now) }
-  }
 }

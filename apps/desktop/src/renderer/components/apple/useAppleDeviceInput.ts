@@ -6,35 +6,24 @@ import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { DeviceInput } from "../device/DeviceFlatView";
 import type { AppleLiveFinger, AppleLiveTouchChannel, AppleTouchPoint } from "./appleLiveTouch";
+import { appleTouchSpace, useAppleLiveTouch, type AppleLiveTouchStream } from "./useAppleLiveTouch";
 
 /**
- * One pointer gesture on the device, turned into ONE call.
+ * Pointer, wheel and keys on the device, for the pane and the mini player.
  *
- * Round 2 sent `tap` on pointer-up and threw `begin` and `move` away. Three
- * things followed from that, all of them in the 2026-09-21 live test:
- *
- * 1. **A drag did nothing.** Scrolling a list, swiping a row, dragging a
- *    slider: all of them arrived as a single tap at the point the finger
- *    happened to lift.
- * 2. **A burst of taps was a burst of runtime actions.** Every one is an
- *    `ade/actions/call` with the default 25s timeout, and the device's control
- *    queue runs them one at a time — so a slow or wedged runtime turned a few
- *    impatient taps into the storm of identical timeouts in the desktop log.
- * 3. There was no way to tell a tap from the end of a drag, so the service
- *    could not have done better with what it was given.
- *
- * The gesture is recognised here, where the pointer stream already is, and
- * leaves as exactly one action: `tap` for a press that did not travel,
- * `longPress` for one that did not travel and was held (a context menu),
- * `drag` for one that did (the service replays it as begin → moves → end on
- * the helper, with the real duration, which is what makes iOS read it as a
- * drag rather than a flick). A wheel is a drag too — iOS has no scroll event.
- *
- * With a live channel (`appleLiveTouch.ts`) the device also moves DURING the
+ * With a live channel (`useAppleLiveTouch`) the device moves DURING the
  * gesture. A `socket` takes the finger from its first touch, so there is
  * nothing to recognise. A `command` channel takes only a drag that has lasted
- * longer than a flick. A gesture the channel does not take leaves as the one
- * action above, so an older host works as it did.
+ * longer than a flick.
+ *
+ * A gesture that no channel takes is recognised here and leaves as ONE action:
+ * `tap` for a press that did not travel, `longPress` for one that was held (a
+ * context menu), `drag` for one that did travel. The service replays a drag as
+ * begin, moves and end with its real duration, which is what makes iOS read it
+ * as a drag and not a flick. One action each also keeps a burst of taps from
+ * filling the device's control queue, which runs them one at a time.
+ *
+ * A wheel is a finger too: iOS has no scroll event.
  */
 
 /** Travel, in device points, under which a gesture is a tap and not a drag. */
@@ -92,11 +81,11 @@ export type UseAppleDeviceInputArgs = {
   /** False drops every event: not live, watching someone else, inspect on. */
   enabled: boolean;
   runtimePinRef: MutableRefObject<OpenProjectBinding>;
+  /** `pin?.key`: another machine may be older or newer. */
+  pinKey: string | null;
+  /** The picture the pointer is on. */
+  stream: AppleLiveTouchStream;
   onError?: (error: unknown) => void;
-  /** From `useAppleLiveTouch`. Null: every gesture is one command. */
-  live?: AppleLiveTouchChannel | null;
-  /** The screen in the unit the points come in, to keep a wheel's finger on it. */
-  screenSize?: { width: number; height: number } | null;
 };
 
 type ActiveGesture = {
@@ -109,12 +98,12 @@ type ActiveGesture = {
   /** The live finger, once there is one. */
   finger: AppleLiveFinger | null;
   /**
-   * `whole`: leaves as one command when it ends. `live`: the finger is on the
-   * device. `failed`: the host refused it for a reason a command would hit too.
+   * `open`: not decided; it leaves as one command unless it goes live first.
+   * `whole`: one command when it ends, because the live channel would not take
+   * it. `live`: the finger is on the device. `failed`: the host refused it for
+   * a reason a command would hit too.
    */
-  route: "whole" | "live" | "failed";
-  /** The live channel was asked and would not: do not ask on every move. */
-  liveRefused: boolean;
+  route: "open" | "whole" | "live" | "failed";
   ended: boolean;
 };
 
@@ -159,16 +148,17 @@ export function useAppleDeviceInput({
   chatSessionId,
   enabled,
   runtimePinRef,
+  pinKey,
+  stream,
   onError,
-  live = null,
-  screenSize = null,
 }: UseAppleDeviceInputArgs): AppleDeviceInputSender {
+  const live = useAppleLiveTouch({ stream, deviceUdid, laneId, chatSessionId, enabled, runtimePinRef, pinKey });
   const gestureRef = useRef<ActiveGesture | null>(null);
   const wheelRef = useRef<WheelScroll | null>(null);
   /** The channel whose host turned out to be too old for it. */
   const unsupportedRef = useRef<AppleLiveTouchChannel | null>(null);
-  const screenSizeRef = useRef(screenSize);
-  screenSizeRef.current = screenSize;
+  const streamRef = useRef(stream);
+  streamRef.current = stream;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
@@ -264,12 +254,10 @@ export function useAppleDeviceInput({
     const finger = startLive(point, (tooOld) => {
       gesture.finger = null;
       gesture.route = tooOld ? "whole" : "failed";
-      gesture.liveRefused = true;
       if (tooOld && gesture.ended) sendWhole(gesture);
     });
     gesture.finger = finger;
-    gesture.liveRefused = finger === null;
-    if (finger) gesture.route = "live";
+    gesture.route = finger ? "live" : "whole";
   }, [sendWhole, startLive]);
 
   const send = useCallback((input: DeviceInput) => {
@@ -290,8 +278,7 @@ export function useAppleDeviceInput({
         travel: 0,
         startedAt: Date.now(),
         finger: null,
-        route: "whole",
-        liveRefused: false,
+        route: "open",
         ended: false,
       };
       gestureRef.current = gesture;
@@ -309,8 +296,7 @@ export function useAppleDeviceInput({
     if (input.phase === "move") {
       if (
         live?.kind === "command"
-        && gesture.route === "whole"
-        && !gesture.liveRefused
+        && gesture.route === "open"
         && gesture.travel > APPLE_TAP_SLOP_POINTS
         && Date.now() - gesture.startedAt >= LIVE_DRAG_AFTER_MS
       ) {
@@ -323,23 +309,19 @@ export function useAppleDeviceInput({
     gestureRef.current = null;
     gesture.ended = true;
     if (gesture.finger) gesture.finger.end(input);
-    else if (gesture.route === "whole") sendWhole(gesture);
+    else if (gesture.route !== "failed") sendWhole(gesture);
   }, [deviceUdid, enabled, goLive, liftAll, live, sendWhole]);
 
-  /** One notch as one `drag`: with no live channel there is no finger to keep down. */
-  const dragWheel = useCallback((delta: { x: number; y: number; deltaX: number; deltaY: number }) => {
-    // The finger moves opposite to the content, exactly as the helper's own
-    // wheel path documents: scrolling the content down is a swipe up.
-    const endX = delta.x - (delta.deltaX * WHEEL_TO_POINTS);
-    const endY = delta.y - (delta.deltaY * WHEEL_TO_POINTS);
+  /** The wheel as one `drag`: with no live channel there is no finger to keep down. */
+  const dragWheel = useCallback((from: AppleTouchPoint, to: AppleTouchPoint) => {
     void window.ade.iosSimulator
       .drag(
         {
           deviceUdid,
-          startX: Math.round(delta.x),
-          startY: Math.round(delta.y),
-          endX: Math.round(endX),
-          endY: Math.round(endY),
+          startX: Math.round(from.x),
+          startY: Math.round(from.y),
+          endX: Math.round(to.x),
+          endY: Math.round(to.y),
           durationMs: 120,
           ...scope,
         },
@@ -354,9 +336,12 @@ export function useAppleDeviceInput({
     if (delta.deltaX === 0 && delta.deltaY === 0) return;
     // A finger is down already, and the device has one.
     if (gestureRef.current) return;
-    const size = screenSizeRef.current;
+    // The finger moves opposite to the content: scrolling down is a swipe up.
+    const turnX = -delta.deltaX * WHEEL_TO_POINTS;
+    const turnY = -delta.deltaY * WHEEL_TO_POINTS;
+    const size = appleTouchSpace(streamRef.current);
     if (!live || unsupportedRef.current === live || !size) {
-      dragWheel(delta);
+      dragWheel(delta, { x: delta.x + turnX, y: delta.y + turnY });
       return;
     }
     const wheel: WheelScroll = wheelRef.current
@@ -364,8 +349,8 @@ export function useAppleDeviceInput({
     wheelRef.current = wheel;
     if (wheel.timer) clearTimeout(wheel.timer);
     wheel.timer = null;
-    const stepX = wheel.stepX - (delta.deltaX * WHEEL_TO_POINTS);
-    const stepY = wheel.stepY - (delta.deltaY * WHEEL_TO_POINTS);
+    const stepX = wheel.stepX + turnX;
+    const stepY = wheel.stepY + turnY;
     if (!wheel.finger) {
       wheel.stepX = stepX;
       wheel.stepY = stepY;
@@ -377,14 +362,18 @@ export function useAppleDeviceInput({
       }
       wheel.x = wheelStart(delta.x, stepX, size.width);
       wheel.y = wheelStart(delta.y, stepY, size.height);
-      wheel.finger = startLive({ x: wheel.x, y: wheel.y }, () => {
-        if (wheelRef.current !== wheel) return;
-        if (wheel.timer) clearTimeout(wheel.timer);
-        wheelRef.current = null;
+      const from = { x: wheel.x, y: wheel.y };
+      wheel.finger = startLive(from, (tooOld) => {
+        if (wheelRef.current === wheel) {
+          if (wheel.timer) clearTimeout(wheel.timer);
+          wheelRef.current = null;
+        }
+        // The device felt none of it, so what the wheel turned so far goes now.
+        if (tooOld) dragWheel(from, { x: wheel.x, y: wheel.y });
       });
       if (!wheel.finger) {
         wheelRef.current = null;
-        dragWheel({ x: delta.x, y: delta.y, deltaX: -stepX / WHEEL_TO_POINTS, deltaY: -stepY / WHEEL_TO_POINTS });
+        dragWheel(delta, { x: delta.x + stepX, y: delta.y + stepY });
         return;
       }
       wheel.stepX = 0;

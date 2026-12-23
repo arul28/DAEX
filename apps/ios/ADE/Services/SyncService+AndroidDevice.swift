@@ -101,13 +101,16 @@ enum AndroidHingePose: String, CaseIterable {
   }
 }
 
+/// The least angle at which a foldable emulator surely shows its inner display.
+let androidLeastOpenAngle: Double = 70
+
 /// The hinge angle that mirrors the phone in the hand onto a foldable
-/// emulator. The inner display keeps it open no less than 70°, as the
-/// simulator's rule; the front screen shuts it (0°), which shows the
+/// emulator. The inner display keeps it open no less than
+/// `androidLeastOpenAngle`, as the simulator's rule; the front screen shuts it (0°), which shows the
 /// emulator's cover screen. Nil on a phone that does not fold.
 func androidFoldAngle(isInnerDisplay: Bool, hingeAngle: Double?, phoneFolds: Bool) -> Double? {
   guard phoneFolds else { return nil }
-  if isInnerDisplay { return min(180, max(70, (hingeAngle ?? 180).rounded())) }
+  if isInnerDisplay { return min(180, max(androidLeastOpenAngle, (hingeAngle ?? 180).rounded())) }
   return 0
 }
 

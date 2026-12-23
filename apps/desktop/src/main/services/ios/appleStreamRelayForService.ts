@@ -153,9 +153,6 @@ export function createAppleStreamRelayForService(deps: {
     requestKeyframe: requestStreamKeyframe
       ? ({ laneId }) => requestStreamKeyframe({ laneId, profile: openedProfiles.get(laneId) ?? "remote" })
       : undefined,
-    // A service that restarts its encoder for each cap would lose more to a
-    // small step than the lag it removes.
-    softBitrateSteps: requestStreamKeyframe != null && deps.service.capRestartIntervalMs == null,
     capRestartIntervalMs: deps.service.capRestartIntervalMs,
     // Live input drives only the device the lane holds now, and only while no
     // other chat claimed it: what `apple.input` checks, on every message.

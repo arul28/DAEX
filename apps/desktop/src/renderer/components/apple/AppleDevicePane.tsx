@@ -72,7 +72,6 @@ import type { IosSimulatorSnapshotElement } from "./appleInspectGeometry";
 import { recordingElapsedMs, useAppleRecordings } from "./appleRecording";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
-import { useAppleLiveTouch } from "./useAppleLiveTouch";
 import { AppleRecordingSavedRow } from "./AppleRecordingSavedRow";
 import { AppleExpoPhoneBar } from "./AppleExpoPhoneBar";
 import { isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
@@ -87,7 +86,7 @@ import { APPLE_DEVICE_POSE_TARGETS, APPLE_ROTATE_NOT_ADOPTED_CODE, isAdeOwnedLan
 import { useAppleInspect } from "./useAppleInspect";
 import { openAppleMiniPlayer } from "./appleMiniPlayerStore";
 import { AppleDuoDock } from "./AppleDuoDock";
-import { appleDuoDisplayOrientation, useAppleDuoPosture } from "./useAppleDuoPosture";
+import { appleDuoDisplayOrientation, appleDuoScreenOn, useAppleDuoPosture } from "./useAppleDuoPosture";
 import { appleDuoHeldOrientation, appleDuoInTent, appleDuoScreenName } from "../../../shared/appleOrientation";
 import { useAppleRenderRequests } from "./useAppleRenderRequests";
 import type { AppleRenderedPreview } from "./drawer/sections/PreviewLabSection";
@@ -877,33 +876,17 @@ function AppleDevicePaneOnMachine({
     });
   }, [deviceUdid, laneDevice, laneId, sessionId]);
 
-  /**
-   * Pointer, wheel and keys → the device.
-   *
-   * Unit F owns this: the hook recognises the gesture and sends ONE action for
-   * it (`tap` or `drag`), which is what makes a swipe scroll and what stopped a
-   * burst of taps from becoming a burst of 25-second runtime calls. A drag the
-   * host can follow moves the device while the finger is down (`live`).
-   */
+  /** Pointer, wheel and keys → the device. */
   const inputEnabled = appleInputAllowed(state) && !inspectOn;
-  const liveTouch = useAppleLiveTouch({
-    stream,
-    deviceUdid,
-    laneId,
-    chatSessionId: sessionId,
-    enabled: inputEnabled,
-    runtimePinRef,
-    pinKey: runtimePin.key,
-  });
   const input = useAppleDeviceInput({
     deviceUdid,
     laneId,
     chatSessionId: sessionId,
     enabled: inputEnabled,
     runtimePinRef,
+    pinKey: runtimePin.key,
+    stream,
     onError: setError,
-    live: liveTouch,
-    screenSize: stream.devicePointSize,
   });
 
   const wakePendingRef = useRef(false);
@@ -1024,8 +1007,7 @@ function AppleDevicePaneOnMachine({
     held: duoHeld ? appleOrientationFamily(duoHeld) : null,
     tableMode: duoTent,
   });
-  /** The panel on screen: the frame says it first, and the posture for a host that does not stamp frames. */
-  const duoScreenId = duoCapable ? stream.frameMeta?.screenId ?? duoPosture?.activeScreenId ?? null : null;
+  const duoScreenId = duoCapable ? appleDuoScreenOn(duoPosture, stream.frameMeta) : null;
   const duoLiveScreen = appleDuoScreenName(duoScreenId);
   /** Whether the live panel's picture runs wide (both framebuffers are portrait). */
   const duoWide = duoPosture?.displayOrientation

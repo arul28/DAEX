@@ -59,6 +59,13 @@ export function appleDuoScreenName(screenId: number | null | undefined): AppleDu
   return null;
 }
 
+/** The other way round, for a name off the wire. */
+export function appleDuoScreenId(name: unknown): number | null {
+  if (name === "cover") return APPLE_DUO_COVER_SCREEN_ID;
+  if (name === "inner") return APPLE_DUO_INNER_SCREEN_ID;
+  return null;
+}
+
 /**
  * The inner panel's picture, a quarter turn on from how the phone is held: the
  * panel is mounted that way, so holding the phone upright runs its picture

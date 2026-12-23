@@ -117,17 +117,21 @@ final class CloudIphoneLiveStore: ObservableObject {
 @MainActor
 final class CloudIphoneControl: ObservableObject, LiveStageControlModel {
   @Published private(set) var mode: AppleDeviceViewerMode = .watching
-  /// Why Control cannot be offered, or nil when it can.
-  @Published var controlBlocker: String?
-
-  private let sessionId: String
-  private let syncService: SyncService
+  private let model: CloudIphoneModel
   private let agentHold = DeviceAgentHold()
   private var startedAt = Date.distantPast
 
-  init(sessionId: String, syncService: SyncService) {
-    self.sessionId = sessionId
-    self.syncService = syncService
+  init(model: CloudIphoneModel) {
+    self.model = model
+  }
+
+  /// Why the picture takes no touches yet, or nil when it can.
+  var controlBlocker: String? {
+    if model.isPreview { return nil }
+    guard model.showsPhone, model.link != nil, model.linkError == nil else {
+      return "Control turns on once the picture is live."
+    }
+    return nil
   }
 
   func beginControl() {
@@ -154,7 +158,12 @@ final class CloudIphoneControl: ObservableObject, LiveStageControlModel {
 
   private func set(_ next: AppleDeviceViewerMode) {
     mode = next
-    agentHold.set(next == .controlling, chatSessionId: sessionId, noun: "\(Brand.cloudName) iPhone", using: syncService)
+    agentHold.set(
+      next == .controlling,
+      chatSessionId: model.sessionId,
+      noun: "\(Brand.cloudName) iPhone",
+      using: model.syncService
+    )
   }
 }
 
@@ -225,7 +234,7 @@ struct CloudIphoneLiveViewer: View {
       self.reads = true
     }
     _model = StateObject(wrappedValue: created)
-    _control = StateObject(wrappedValue: CloudIphoneControl(sessionId: sessionId, syncService: syncService))
+    _control = StateObject(wrappedValue: CloudIphoneControl(model: created))
   }
   #else
   init(
@@ -246,7 +255,7 @@ struct CloudIphoneLiveViewer: View {
     if let initialStatus { created.seedInitial(initialStatus) }
     self.reads = true
     _model = StateObject(wrappedValue: created)
-    _control = StateObject(wrappedValue: CloudIphoneControl(sessionId: sessionId, syncService: syncService))
+    _control = StateObject(wrappedValue: CloudIphoneControl(model: created))
   }
   #endif
 
@@ -258,19 +267,7 @@ struct CloudIphoneLiveViewer: View {
     return devicePoints.width / devicePoints.height
   }
   private var controlling: Bool { control.mode == .controlling }
-  /// The phone's page is on the stage, not a card about it.
-  private var showsPhone: Bool { status?.isReady == true && !model.viaAccount }
-
-  /// Why the picture takes no touches yet, or nil when it can.
-  private var controlBlocker: String? {
-    #if DEBUG
-    if previewStatus != nil { return nil }
-    #endif
-    guard showsPhone, model.link != nil, model.linkError == nil else {
-      return "Control turns on once the picture is live."
-    }
-    return nil
-  }
+  private var showsPhone: Bool { model.showsPhone }
 
   private var hold: DeviceToolHold {
     DeviceToolHold(platform: .apple, sessionId: sessionId, laneId: laneId, store: holds, syncService: syncService)
@@ -322,7 +319,7 @@ struct CloudIphoneLiveViewer: View {
         // Idle countdown warning & toast/hints at bottom of stage.
         VStack(spacing: 8) {
           Spacer(minLength: 0)
-          if status?.isReady == true, !model.viaAccount {
+          if showsPhone {
             idleCountdownOverlay
           }
           if let hint, !menuOpen {
@@ -408,25 +405,20 @@ struct CloudIphoneLiveViewer: View {
           }
         }
       }
-      .onChange(of: controlBlocker, initial: true) { _, blocker in
-        control.controlBlocker = blocker
+      .onChange(of: control.controlBlocker) { _, blocker in
         // The phone stopped, or its page is gone: the next touch has nowhere to go.
         if blocker != nil { control.endControl() }
       }
       .onChange(of: control.mode) { _, mode in
-        if mode == .watching {
-          tracker.resetHold()
-          holdLocation = nil
-          holdProgress = 0
-        }
+        if mode == .watching { stageTouch.resetHold() }
       }
       .onChange(of: scenePhase) { _, phase in
-        if phase != .active { cancelHold() }
+        if phase != .active { stageTouch.resetHold() }
         if phase == .background { control.endControl() }
       }
       .onChange(of: focusedPane) { _, focused in
         guard !focused else { return }
-        cancelHold()
+        stageTouch.resetHold()
         control.endControl()
       }
       .onChange(of: hold.isWaiting, initial: true) { _, waiting in
@@ -439,7 +431,7 @@ struct CloudIphoneLiveViewer: View {
         UIApplication.shared.isIdleTimerDisabled = awake
       }
       .onDisappear {
-        cancelHold()
+        stageTouch.resetHold()
         control.endControl()
         UIApplication.shared.isIdleTimerDisabled = false
       }
@@ -481,7 +473,9 @@ struct CloudIphoneLiveViewer: View {
   }
 
   private func readyPicture(size: CGSize, status: CloudIphoneStatus) -> some View {
-    let stage = CGRect(origin: .zero, size: size).insetBy(dx: presentation.pictureGap, dy: presentation.pictureGap)
+    let gap = presentation.pictureGap
+    // A stage that opens or closes is smaller than its margins for a moment.
+    let stage = CGRect(x: gap, y: gap, width: max(0, size.width - gap * 2), height: max(0, size.height - gap * 2))
     let fitted = LiveStageFit.rect(aspect: drawnAspect, in: stage.size)
     let radius = presentation.cornerRadius(for: fitted.size)
 
@@ -557,12 +551,6 @@ struct CloudIphoneLiveViewer: View {
       }
   }
 
-  private func cancelHold() {
-    tracker.resetHold()
-    holdLocation = nil
-    holdProgress = 0
-  }
-
   private func linkErrorView(_ error: String) -> some View {
     VStack(spacing: 12) {
       Text(error)
@@ -585,7 +573,7 @@ struct CloudIphoneLiveViewer: View {
   @ViewBuilder
   private var idleCountdownOverlay: some View {
     if let stopAt = liveStore.idleStopDate(for: status) {
-      TimelineView(.periodic(from: .now, by: 1)) { ctx in
+      TimelineView(CloudIdleCountdownSchedule(deadline: stopAt)) { ctx in
         let remaining = stopAt.timeIntervalSince(ctx.date)
         if remaining > 0, remaining <= 90 {
           let sec = Int(remaining.rounded())
@@ -792,9 +780,9 @@ struct CloudIphoneLiveViewer: View {
   }
 
   /// Nothing while the phone is off or starting: the card on the stage has
-  /// Start, next to what it costs.
+  /// Start, next to what it costs. An agent that waits is always answered.
   private var orbHero: LiveStageOrbHero {
-    guard showsPhone else { return .none }
+    guard showsPhone || hold.isWaiting else { return .none }
     return LiveStageDeviceOrbBuilder.hero(
       deviceNoun: "iPhone",
       idPrefix: "CloudIphone",
@@ -808,7 +796,7 @@ struct CloudIphoneLiveViewer: View {
       heldByAgent: hold.isHeld,
       agentWaiting: hold.isWaiting,
       holdReason: hold.reason,
-      controlBlocker: controlBlocker,
+      controlBlocker: control.controlBlocker,
       onStart: {},
       onReconnect: retry,
       onStopControl: returnToAgent,
@@ -903,9 +891,7 @@ struct CloudIphoneLiveViewer: View {
   /// True when an agent in this chat is actively driving the Cloud iPhone (so
   /// picking another source asks the agent instead of switching mid-turn).
   private var isAgentDrivingPhone: Bool {
-    if WorkChatToolHoldsStore.shared.hold(sessionId: sessionId, kind: "ios")?.isWaiting == true {
-      return true
-    }
+    if hold.isWaiting { return true }
     guard status?.isReady == true else { return false }
     if LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true {
       return true
@@ -938,19 +924,7 @@ struct CloudIphoneLiveViewer: View {
   // MARK: - Actions
 
   private func takeOver() {
-    let hold = hold
-    guard hold.isWaiting else {
-      stageTouch.takeControl()
-      return
-    }
-    // The agent waits for this: its claim ends first, then control can begin.
-    Task {
-      guard await hold.takeOver() else {
-        stageTouch.flashHint(holds.lastError ?? "The agent still has the phone. Try again.", haptic: .warning)
-        return
-      }
-      stageTouch.takeControl()
-    }
+    stageTouch.takeOver(hold, noun: "phone")
   }
 
   private func returnToAgent() {

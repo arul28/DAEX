@@ -8,7 +8,8 @@ import {
   type StreamTicket,
 } from "./streamTicket";
 import { BRAND } from "../../../shared/brand";
-import type { AppleControlGrantRequest, IosSimulatorTouchArgs } from "../../../shared/types/iosSimulator";
+import type { IosSimulatorStreamStatus, IosSimulatorTouchArgs } from "../../../shared/types/iosSimulator";
+import type { SyncAppleControlGrantArgs } from "../../../shared/types/sync";
 
 /** Kept here for the existing importers; the helpers live in `streamTicket.ts`. */
 export { APPLE_STREAM_PIPE_KIND, resolveAppleStreamUrl } from "./streamTicket";
@@ -119,8 +120,17 @@ export function createAppleDeviceNamespace(
       tickets.forgetLane(laneOf(args));
       return invoke("stopStream", args ?? {}, false);
     }) as never,
-    getStreamStatus: (async (_pin?: unknown, args?: unknown) =>
-      invoke("getStreamStatus", args ?? {}, true)) as never,
+    // This viewer's stream is the Mac's remote encoder. A helper without one
+    // serves it from the Mac's own, which is then the one that says its size.
+    getStreamStatus: (async (_pin?: unknown, args?: unknown) => {
+      const read = (profile: "remote" | "local") => invoke<IosSimulatorStreamStatus>(
+        "getStreamStatus",
+        { ...(args as object | undefined), profile },
+        true,
+      );
+      const remote = await read("remote");
+      return remote.transport ? remote : read("local");
+    }) as never,
 
     resolveStreamUrl: (async (streamUrl: string | null) => {
       const ticket = tickets.find(streamUrl);
@@ -205,7 +215,7 @@ export function createAppleDeviceNamespace(
     // Live input goes up the stream's own socket (`useAppleLiveTouch`), and the
     // host takes it only from a controller that holds this. Never repeated by
     // itself: one that lands after a revoke would open control again.
-    controlGrant: (async (args: AppleControlGrantRequest) => call(
+    controlGrant: (async (args: SyncAppleControlGrantArgs) => call(
       "apple.controlGrant",
       args,
       unavailable(NO_HOST),

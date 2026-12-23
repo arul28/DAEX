@@ -184,11 +184,6 @@ export type AppleStreamRelayDeps = AppleStreamLiveInputDeps & {
   bitrateCapKbps?: () => number | null;
   /** Re-cap the lane's live encoder. It may answer without a keyframe, so recovery asks for one itself. */
   applyBitrateCap?: (args: { laneId: string; bitrateKbps: number }) => Promise<unknown> | unknown;
-  /**
-   * Whether the cap may move in small steps while no frame is lost. False when
-   * each change restarts the encoder. Default true.
-   */
-  softBitrateSteps?: boolean;
   /** A cap change restarts the encoder, at most once in this time, and the restart starts with a keyframe. */
   capRestartIntervalMs?: number;
   /** Whether the lane's machine can take live input at all. Absent: it can when the callbacks are there. */
@@ -240,12 +235,10 @@ export type AppleStreamRelay = {
   notePosture(laneId: string | null | undefined, posture: AppleDevicePosture): void;
   /** Whether this relay can take touch and hinge messages from a granted viewer. */
   liveInputAvailable(): boolean;
-  /** Whether this chat may drive this device now: what every live message is checked against. */
-  controlAllowed(args: { laneId: string; deviceUdid: string; chatSessionId: string | null }): boolean;
   /**
    * Allow live input from one viewer for a short time, or renew it. The caller
-   * has already checked that the asker is a controller who may drive the
-   * device. Throws when the viewer is not this lane's and this asker's.
+   * has already checked that the asker is a controller. Throws when the viewer
+   * is not this lane's and this asker's, or this chat may not drive the device.
    */
   grantControl(args: AppleControlGrantArgs): { ok: true; expiresInMs: number };
   /** End a viewer's live input now and lift a finger it holds. */
@@ -423,6 +416,9 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     }
     return maxEdge;
   };
+
+  /** No small step is worth a restart, and the restart brings the keyframe. */
+  const capRestartsEncoder = deps.capRestartIntervalMs != null || !deps.requestKeyframe;
 
   const liveInput = createAppleStreamLiveInput({
     now,
@@ -768,8 +764,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     // stalls again.
     const capChanged = stream.bitrate.adaptToThroughput(viewer.pacer.estimatedKbps);
     const upstream = stream.upstream;
-    const capBringsKeyframe = deps.capRestartIntervalMs != null || !deps.requestKeyframe;
-    if (!capChanged || !capBringsKeyframe || !upstream) {
+    if (!capChanged || !capRestartsEncoder || !upstream) {
       requestKeyframe(stream);
       return;
     }
@@ -835,7 +830,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         else watchBacklog(stream, viewer);
         return;
       }
-      if (admission.lagging && deps.softBitrateSteps !== false) {
+      if (admission.lagging && !capRestartsEncoder) {
         stream.bitrate.lagging(viewer.pacer.estimatedKbps);
       }
     }
@@ -1323,10 +1318,6 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
 
     liveInputAvailable() {
       return deps.onLiveTouch != null && deps.liveInputAllowed != null && (deps.supportsLiveInput?.() ?? true);
-    },
-
-    controlAllowed(args) {
-      return deps.liveInputAllowed?.(args) === true;
     },
 
     grantControl(args) {

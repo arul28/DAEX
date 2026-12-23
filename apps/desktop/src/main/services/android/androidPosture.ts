@@ -51,6 +51,8 @@ const READ_SCRIPT = [
 ].join("; ");
 
 export type AndroidPostureDeps = {
+  /** The lane's own device now, by AVD name. */
+  laneAvd: (laneId: string) => string | null;
   requireBooted: (laneId: string) => Promise<BootedDevice>;
   /** A fold swaps the screen: the lane's cached UI tree ends. */
   onScreenChanged: (laneId: string) => void;
@@ -128,9 +130,10 @@ export function createAndroidPosture(deps: AndroidPostureDeps): AndroidEmulatorP
   /**
    * Live input from a phone's own hinge: move there now, and do not wait for
    * Android. Only the newest angle counts. The pose is read, and reported, once
-   * the hinge rests. A device with no hinge takes nothing.
+   * the hinge rests. A device with no hinge takes nothing, and neither does
+   * another device that the lane moved to meanwhile.
    */
-  followHinge(laneId: string, angle: number): void;
+  followHinge(laneId: string, avdName: string, angle: number): void;
 } {
   const { signal } = deps;
   const now = deps.now ?? Date.now;
@@ -183,27 +186,30 @@ export function createAndroidPosture(deps: AndroidPostureDeps): AndroidEmulatorP
     return settleAt(laneId, booted, angle);
   };
 
+  type Follower = { avdName: string; wanted: number | null };
   /** The hinges that follow a phone now, each with its newest angle not yet sent. */
-  const following = new Map<string, { wanted: number | null }>();
-  const hinged = new Map<string, { serial: string; untilMs: number }>();
+  const following = new Map<string, Follower>();
+  /** Whether a lane's device has a hinge, for a while: each answer is an `adb` run. */
+  const hinged = new Map<string, { avdName: string; has: boolean; untilMs: number }>();
 
-  const hasHinge = async (laneId: string, booted: BootedDevice): Promise<boolean> => {
+  const hasHinge = async (laneId: string, avdName: string, booted: BootedDevice): Promise<boolean> => {
     const known = hinged.get(laneId);
-    if (known?.serial === booted.serial && known.untilMs > now()) return true;
-    hinged.delete(laneId);
-    if ((await consoleAngle(booted)) === null) return false;
-    hinged.set(laneId, { serial: booted.serial, untilMs: now() + HINGE_KNOWN_MS });
-    return true;
+    if (known?.avdName === avdName && known.untilMs > now()) return known.has;
+    const has = (await consoleAngle(booted)) !== null;
+    hinged.set(laneId, { avdName, has, untilMs: now() + HINGE_KNOWN_MS });
+    return has;
   };
 
-  const follow = async (laneId: string, state: { wanted: number | null }): Promise<void> => {
+  const follow = async (laneId: string, state: Follower): Promise<void> => {
+    const { avdName } = state;
+    const ours = (): boolean => !signal.aborted && deps.laneAvd(laneId) === avdName;
     let sent: number | null = null;
     let booted: BootedDevice;
     try {
       booted = await deps.requireBooted(laneId);
-      if (!(await hasHinge(laneId, booted))) return;
+      if (!ours() || !(await hasHinge(laneId, avdName, booted))) return;
       let restsAt = now() + HINGE_REST_MS;
-      while (!signal.aborted && (state.wanted !== null || now() < restsAt)) {
+      while (ours() && (state.wanted !== null || now() < restsAt)) {
         const angle = state.wanted;
         state.wanted = null;
         if (angle === null || angle === sent) {
@@ -216,9 +222,9 @@ export function createAndroidPosture(deps: AndroidPostureDeps): AndroidEmulatorP
       }
     } finally {
       // From here a new angle starts a new run, which waits for this one's read.
-      following.delete(laneId);
+      if (following.get(laneId) === state) following.delete(laneId);
     }
-    if (sent !== null && !signal.aborted) await settleAt(laneId, booted, sent);
+    if (sent !== null && ours()) await settleAt(laneId, booted, sent);
   };
 
   return {
@@ -235,14 +241,14 @@ export function createAndroidPosture(deps: AndroidPostureDeps): AndroidEmulatorP
       return perLane(laneId, () => fold(laneId, angle));
     },
 
-    followHinge(laneId, angle) {
+    followHinge(laneId, avdName, angle) {
       const wanted = requestedHingeAngle({ angle });
       const running = following.get(laneId);
-      if (running) {
+      if (running?.avdName === avdName) {
         running.wanted = wanted;
         return;
       }
-      const state = { wanted };
+      const state: Follower = { avdName, wanted };
       following.set(laneId, state);
       void perLane(laneId, () => follow(laneId, state)).catch((error: unknown) => deps.onFollowFailed?.(laneId, error));
     },

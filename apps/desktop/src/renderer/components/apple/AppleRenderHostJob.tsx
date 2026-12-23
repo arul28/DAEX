@@ -8,7 +8,7 @@ import { appleDeviceSupportsDuo, createAppleDuoState, reduceAppleDuoState } from
 import { laneDeviceBooted } from "./appleDeviceState";
 import { isAppleDeviceOffError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
-import { appleDuoDisplayOrientation, useAppleDuoPosture } from "./useAppleDuoPosture";
+import { appleDuoDisplayOrientation, appleDuoScreenOn, useAppleDuoPosture } from "./useAppleDuoPosture";
 import { useAppleDuoModel } from "./useAppleDuoModel";
 import { completeAppleRenderRequest, renderAppleDeviceToProof, type AppleRenderFiled, type AppleRenderJob } from "./appleRenderProof";
 
@@ -188,7 +188,7 @@ export default function AppleRenderHostJob({
             enabled: true,
             angle: duoState.pose.angle,
             model: duoModel,
-            activeScreenId: stream.frameMeta?.screenId ?? posture?.activeScreenId ?? null,
+            activeScreenId: appleDuoScreenOn(posture, stream.frameMeta),
             physicalOrientation: posture?.orientation ?? null,
             tableMode: appleDuoInTent(posture),
           }

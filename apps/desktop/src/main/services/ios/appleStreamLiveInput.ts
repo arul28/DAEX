@@ -242,23 +242,20 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
     dropPending(viewer);
   };
 
+  const mayDrive = (laneId: string, deviceUdid: string, chatSessionId: string | null): boolean => {
+    try {
+      return deps.liveInputAllowed?.({ laneId, deviceUdid, chatSessionId }) === true;
+    } catch {
+      // Not known to be allowed is not allowed.
+      return false;
+    }
+  };
+
   /** The viewer's grant when it holds right now. One that does not is ended here. */
   const activeGrant = (viewer: LiveViewer): ControlGrant | null => {
     const grant = viewer.grant;
     if (!grant) return null;
-    let allowed = false;
-    if (grant.expiresAtMs > deps.now()) {
-      try {
-        allowed = deps.liveInputAllowed?.({
-          laneId: viewer.laneId,
-          deviceUdid: grant.deviceUdid,
-          chatSessionId: grant.chatSessionId,
-        }) === true;
-      } catch {
-        // Not known to be allowed is not allowed.
-      }
-    }
-    if (allowed) return grant;
+    if (grant.expiresAtMs > deps.now() && mayDrive(viewer.laneId, grant.deviceUdid, grant.chatSessionId)) return grant;
     endGrant(viewer);
     return null;
   };
@@ -394,7 +391,7 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
       if (viewer) dropPending(viewer);
     },
 
-    /** The caller has already checked that the asker is a controller who may drive `deviceUdid`. */
+    /** The caller has already checked that the asker is a controller. */
     grant(args: AppleControlGrantArgs): { ok: true; expiresInMs: number } {
       const viewer = find(args);
       if (!viewer) {
@@ -403,8 +400,12 @@ export function createAppleStreamLiveInput(deps: AppleStreamLiveInputDeps & {
           { code: APPLE_STREAM_VIEWER_UNKNOWN_CODE },
         );
       }
-      if (viewer.grant) clearTimeout(viewer.grant.timer);
       const nextChatSessionId = args.chatSessionId ?? null;
+      // The rule every message is held to, said in words before the first one.
+      if (!mayDrive(args.laneId, args.deviceUdid, nextChatSessionId)) {
+        throw new Error("This device is not this lane's own, or another chat is driving it now.");
+      }
+      if (viewer.grant) clearTimeout(viewer.grant.timer);
       // A renewal keeps the finger down only when targeting the same device and chat session.
       if (
         viewer.grant

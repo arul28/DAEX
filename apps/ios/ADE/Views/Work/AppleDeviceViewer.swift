@@ -210,31 +210,17 @@ struct AppleDeviceViewer: View {
   /// held, and the window that follows the guest.
   private func phoneModifiers<Content: View>(_ content: Content) -> some View {
     content
-      .duoRawHinge(isEnabled: mirrorsPhone) { [model] angle in model.live.phoneHinge(angle) }
-      .onChange(of: phoneState, initial: true) { _, next in
-        model.live.phoneHeld(
-          inner: next.inner,
-          orientation: next.orientation,
-          roundedAngle: duo.hingeAngle,
-          mirrors: next.mirrors
-        )
-      }
+      .phoneLeads(
+        model.live,
+        PhoneLead(inner: duo.hasFold, orientation: physicalOrientation.rawValue, mirrors: mirrorsPhone),
+        roundedAngle: duo.hingeAngle
+      )
       .onChange(of: pinsToGlass, initial: true) { _, pinned in glass.pinned = pinned }
       .onChange(of: windowMask, initial: true) { _, mask in glass.holdWindow(mask) }
       // The host would not take live input: fold the simulator by command.
       .onChange(of: model.liveInput) { _, input in
         if input == .unavailable, mirrorsPhone, let target = foldTarget { dispatchFoldTarget(target, immediate: true) }
       }
-  }
-
-  private struct PhoneState: Equatable {
-    var inner: Bool
-    var orientation: String
-    var mirrors: Bool
-  }
-
-  private var phoneState: PhoneState {
-    PhoneState(inner: duo.hasFold, orientation: physicalOrientation.rawValue, mirrors: mirrorsPhone)
   }
 
   /// The stream's lifetime.
@@ -322,9 +308,7 @@ struct AppleDeviceViewer: View {
       .onChange(of: model.mode) { _, mode in
         updateIdleTimer()
         if mode == .watching {
-          tracker.resetHold()
-          holdLocation = nil
-          holdProgress = 0
+          stageTouch.resetHold()
           showsKeyboard = false
           keyboardFocused = false
           // Control ended under a held finger: lift it, never leave it down.
@@ -396,9 +380,7 @@ struct AppleDeviceViewer: View {
   /// `.inactive` transition or view teardown never leaves a finger stuck down.
   private func cancelActiveTouchState() {
     tracker.cancelTasks()
-    tracker.resetHold()
-    holdLocation = nil
-    holdProgress = 0
+    stageTouch.resetHold()
     if let held = tracker.gesture, held.isLive {
       model.touch(.end, at: held.last)
     }
@@ -890,20 +872,7 @@ struct AppleDeviceViewer: View {
   }
 
   private func takeOver() {
-    let hold = hold
-    guard hold.isWaiting else {
-      stageTouch.takeControl()
-      return
-    }
-    // The agent waits for this: its claim ends first, then control can begin.
-    Task {
-      guard await hold.takeOver() else {
-        stageTouch.flashHint(holds.lastError ?? "The agent still has the simulator. Try again.", haptic: .warning)
-        return
-      }
-      await model.refreshStatus()
-      stageTouch.takeControl()
-    }
+    stageTouch.takeOver(hold, noun: "simulator") { await model.refreshStatus() }
   }
 
   private func returnToAgent() {

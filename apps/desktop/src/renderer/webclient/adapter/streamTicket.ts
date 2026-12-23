@@ -1,4 +1,5 @@
 import { BRAND } from "../../../shared/brand";
+import type { SyncAppleStreamTicketResult } from "../../../shared/types/sync";
 /*
  * What both device adapters (`appleDevice.ts`, `androidDevice.ts`) share: the
  * relay ticket, the stream URL for this tab's route, and the error fallback
@@ -9,22 +10,9 @@ import { BRAND } from "../../../shared/brand";
 /** The relay pipe kind for a device stream (`syncTunnelClientService.ts`). */
 export const APPLE_STREAM_PIPE_KIND = "apple-stream";
 
-/** A relay ticket as `apple.streamTicket` and `android.streamTicket` answer it. */
-export type StreamTicket = {
-  url: string | null;
-  path: string;
-  token: string;
-  codec: string | null;
-  width: number | null;
-  height: number | null;
-  /** Device points. Absent from an older host. */
-  pointWidth?: number | null;
-  pointHeight?: number | null;
-  /** Names this viewer to `controlGrant`; the socket takes its live input only while that holds. */
-  viewerId?: string;
-  liveInput?: boolean;
-  expiresAt: string;
-};
+/** A relay ticket as `apple.streamTicket` and `android.streamTicket` answer it. An older host leaves out the points. */
+export type StreamTicket = Omit<SyncAppleStreamTicketResult, "ticket" | "pointWidth" | "pointHeight">
+  & Partial<Pick<SyncAppleStreamTicketResult, "pointWidth" | "pointHeight">>;
 
 export function unavailable(message: string): () => never {
   return () => {

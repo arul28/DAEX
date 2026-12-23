@@ -60,7 +60,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
   /// The socket, decoder, health clock, speed and redials, shared with the
   /// simulator's model. Only the first-frame timeout runs: a still screen
   /// sends no frames.
-  private let stream = AppleStreamSession(
+  let stream = AppleStreamSession(
     log: androidViewerLog,
     undecodableMessage: "This computer is sending video this phone can't decode.",
     watchesFrameStalls: false,
@@ -435,13 +435,13 @@ final class AndroidDeviceViewerModel: ObservableObject {
   }
 
   /// The panel the emulator shows at the last live angle. Android moves to the
-  /// other one somewhere between shut and `androidFoldAngle`'s least open
-  /// angle, and each device has its own place for it: there it is neither, and
+  /// other one somewhere between shut and `androidLeastOpenAngle`,
+  /// and each device has its own place for it: there it is neither, and
   /// a hinge that rests is folded all the way to the phone's side.
   private var hingePanel: String? {
     guard let angle = liveHingeAngle else { return nil }
     if angle <= 0 { return "cover" }
-    return angle >= 70 ? "inner" : "between"
+    return angle >= androidLeastOpenAngle ? "inner" : "between"
   }
 
   /// Sends one fold angle; false stops the sender.
@@ -630,10 +630,4 @@ extension AndroidDeviceViewerModel: DeviceTouchModel {
   /// The picture has one panel at a time, and its size says which.
   var touchScreenID: Int? { nil }
   var usesMultiTouch: Bool { stream.ticket?.multiTouch == true }
-
-  func noteTouch(begins: Bool) {
-    let now = Date()
-    lastControlActivity = now
-    if begins { stream.latency.gestureSent(at: now) }
-  }
 }

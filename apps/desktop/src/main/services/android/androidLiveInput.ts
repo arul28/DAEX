@@ -37,6 +37,7 @@ type Point = { x: number; y: number };
 
 type Gesture = {
   g: number;
+  laneId: string;
   serial: string;
   /** The video's size at the begin. Another one means the picture changed under the finger. */
   frame: { width: number; height: number };
@@ -73,7 +74,7 @@ export type AndroidLiveInputDeps = {
   servesAvd: (serial: string, avdName: string) => boolean;
   /** The chat (or the name) that holds the lane's device lease. */
   leaseOwner: (laneId: string) => string | null;
-  followHinge: (laneId: string, angle: number) => void;
+  followHinge: (laneId: string, avdName: string, angle: number) => void;
   /** The screen may differ now: a gesture began or ended. */
   onTouched: (laneId: string) => void;
   onGesture: (laneId: string, note: AndroidLiveGestureNote) => void;
@@ -139,15 +140,12 @@ export function createAndroidLiveInput(deps: AndroidLiveInputDeps) {
     gesture.down.clear();
     forget(avdName, gesture);
     if (fingers.length > 0) deps.streams.sendLiveFingers(gesture.serial, fingers);
-    const laneId = deps.laneOf(avdName);
-    if (laneId) deps.onTouched(laneId);
+    deps.onTouched(gesture.laneId);
   };
 
   const finish = (avdName: string, gesture: Gesture): void => {
     lift(avdName, gesture);
-    const laneId = deps.laneOf(avdName);
-    if (!laneId) return;
-    const { frame, start, last } = gesture;
+    const { laneId, frame, start, last } = gesture;
     const travel = Math.hypot((last.x - start.x) * frame.width, (last.y - start.y) * frame.height);
     deps.onGesture(laneId, {
       frame,
@@ -239,6 +237,7 @@ export function createAndroidLiveInput(deps: AndroidLiveInputDeps) {
     const start = pointsOf(first)[0]!;
     const gesture: Gesture = {
       g: touch.g,
+      laneId,
       serial,
       frame: { width: frame.width, height: frame.height },
       down: new Map(),
@@ -288,7 +287,7 @@ export function createAndroidLiveInput(deps: AndroidLiveInputDeps) {
       sendLiveHinge: (avdName, { angle }) => {
         const laneId = deps.laneOf(avdName);
         if (angle == null || !laneId) return false;
-        deps.followHinge(laneId, angle);
+        deps.followHinge(laneId, avdName, angle);
         return true;
       },
     } satisfies Partial<AppleStreamOwningService>,

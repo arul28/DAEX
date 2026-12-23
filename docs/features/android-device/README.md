@@ -530,8 +530,8 @@ rules as `apple.controlGrant`
 ([Apple device](../apple-device/README.md#remote-viewers-and-pacing)). It names
 the emulator by AVD. The grant is refused when the emulator is not the lane's own
 or another chat holds its lease, and both are checked again on every packet. A
-held finger lifts on hide, disconnect, revoke, expiry, a lease change or a
-device change. A host without the grant gets `android.input` as before.
+held finger lifts on hide, disconnect, revoke, expiry, a lease change, a device
+change, or a restart of the stream (each new bit rate is one). A host without the grant gets `android.input` as before.
 
 ## Product analytics
 

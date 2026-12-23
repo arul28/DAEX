@@ -2,14 +2,13 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import {
   APPLE_DEVICE_POSE_TARGETS,
-  APPLE_DUO_COVER_SCREEN_ID,
   APPLE_DUO_INNER_SCREEN_ID,
   type AppleDeviceOrientation,
   type AppleDevicePose,
   type AppleDevicePosture,
   type OpenProjectBinding,
 } from "../../../shared/types";
-import { appleDuoPanelOrientation, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
+import { appleDuoPanelOrientation, appleDuoScreenId, isAppleDeviceOrientation } from "../../../shared/appleOrientation";
 import type { VideoFrameMeta } from "../device/videoRecordParser";
 import { appleDuoSameHinge } from "./appleDuo";
 
@@ -25,8 +24,16 @@ function logReadFailure(cause: unknown): void {
 }
 
 /** The Duo's inner panel is the one showing (false for every rigid device). */
-export function appleDuoInnerPanelLive(posture: AppleDevicePosture | null | undefined): boolean {
+function appleDuoInnerPanelLive(posture: AppleDevicePosture | null | undefined): boolean {
   return Boolean(posture?.supported && posture.activeScreenId === APPLE_DUO_INNER_SCREEN_ID);
+}
+
+/** The panel on screen: the frame says it first, and the posture for a host that does not stamp frames. */
+export function appleDuoScreenOn(
+  posture: AppleDevicePosture | null | undefined,
+  frame: VideoFrameMeta | null | undefined,
+): number | null {
+  return frame?.screenId ?? posture?.activeScreenId ?? null;
 }
 
 /** The orientation that a frame stamped with this many clockwise quarter turns is drawn in. */
@@ -208,9 +215,7 @@ export function useAppleDuoPosture({
       supported: true,
       angle,
       tableMode: typeof note.tableMode === "boolean" ? note.tableMode : null,
-      activeScreenId: note.screen === "cover"
-        ? APPLE_DUO_COVER_SCREEN_ID
-        : note.screen === "inner" ? APPLE_DUO_INNER_SCREEN_ID : null,
+      activeScreenId: appleDuoScreenId(note.screen),
       displayOrientation: typeof note.displayOrientation === "string" && isAppleDeviceOrientation(note.displayOrientation)
         ? note.displayOrientation
         : null,
