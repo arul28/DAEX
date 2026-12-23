@@ -185,8 +185,9 @@ async function secureCopyPath(
 }
 
 /** Older templates copy DAEX's own settings file. It is in DAEX's home now, and a lane has no use for the old one. */
-function isDaexSettingsFile(source: string): boolean {
-  return /^(\.\/)?\.(ade|daex)\/local(\.secret)?\.yaml$/.test(source.replace(/\\/g, "/"));
+function isDaexSettingsFile(projectRoot: string, source: string): boolean {
+  const inProject = path.relative(projectRoot, path.resolve(projectRoot, source.replace(/\\/g, "/")));
+  return /^\.(ade|daex)[\\/]local(\.secret)?\.yaml$/i.test(inProject);
 }
 
 function escapeRegExp(value: string): string {
@@ -660,7 +661,7 @@ export function createLaneEnvironmentService({
     laneVars: Record<string, string>
   ): Promise<void> {
     for (const file of envFiles) {
-      if (isDaexSettingsFile(file.source)) continue;
+      if (isDaexSettingsFile(projectRoot, file.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
@@ -920,6 +921,7 @@ export function createLaneEnvironmentService({
     mountPoints: LaneMountPointConfig[]
   ): Promise<void> {
     for (const mp of mountPoints) {
+      if (isDaexSettingsFile(path.dirname(adeDir), path.join(adeDir, mp.source))) continue;
       const sourcePath = resolveCheckedPath(adeDir, mp.source, logger, "lane_env_init.mount_source_path_escape", { source: mp.source, adeDir }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
@@ -950,7 +952,7 @@ export function createLaneEnvironmentService({
   ): Promise<void> {
     const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
-      if (isDaexSettingsFile(cp.source)) continue;
+      if (isDaexSettingsFile(projectRoot, cp.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
 

@@ -30,6 +30,10 @@ const KEPT_CHOICES = `kept|${NEW_LANE_DEFAULTS_KEY}`;
 /** The account that the copy, the changes and the kept choices in the file are for. */
 const OWNER = "owner|account";
 
+/** The second copy of a template that changed in both places. The id comes from the content, so a second try adds no second copy. */
+const secondCopyId = (template: LaneTemplate): string =>
+  `${template.id}-${createHash("sha256").update(JSON.stringify(template)).digest("hex").slice(0, 8)}`;
+
 /**
  * What a person changed in their templates while the account was out of reach,
  * put on top of the account's list. `before` is what the account said last. A
@@ -46,8 +50,7 @@ function withTemplatesFromHere(account: LaneTemplate[], here: LaneTemplate[], be
     if (!theirs) next.push(mine);
     else if (isDeepStrictEqual(theirs, was)) next = next.map((template) => (template.id === mine.id ? mine : template));
     else {
-      // The id comes from the content, so a second try adds no second copy.
-      const id = `${mine.id}-${createHash("sha256").update(JSON.stringify(mine)).digest("hex").slice(0, 8)}`;
+      const id = secondCopyId(mine);
       if (!find(account, id)) next.push({ ...mine, id, name: `${mine.name} (this computer)` });
     }
   }
@@ -116,31 +119,35 @@ export function createProjectNewLaneSettings(args: {
   const changedHere = (): boolean => holds(HERE_SCOPE);
 
   /**
-   * The rows older versions kept for this project, by the path it had then:
-   * each group from the first place that has it. `rest`: the file without them.
+   * What older versions kept for this project: each group from the first place
+   * that has it. They named a project with no remote by its path. The file is
+   * this project's alone, so every path in it is one it had. `rows`: what of it
+   * is in the file.
    */
-  const olderRows = (): { found: Record<string, unknown>; rest: Record<string, unknown> } => {
+  const olderRows = (): { found: Record<string, unknown>; rows: Record<string, unknown> } => {
     const repo = accountRepoScopeKey(readOriginUrl());
-    const byPath = [args.projectRoot, ...previousProjectRoots(args.projectRoot)].map((root) => {
-      const place = createHash("sha256").update(pathKeyAcrossDataFolderMove(pathKey(root))).digest("hex").slice(0, 16);
-      return (key: string) => `${key}.local.${place}`;
-    });
-    const inFile = [
-      ...(repo ? [(key: string) => `${repo}|${key}`] : []),
-      ...byPath.map((name) => (key: string) => `${ACCOUNT_SCOPE_ALL}|${name(key)}`),
-    ];
+    const paths = [args.projectRoot, ...previousProjectRoots(args.projectRoot)]
+      .map((root) => createHash("sha256").update(pathKeyAcrossDataFolderMove(pathKey(root))).digest("hex").slice(0, 16));
+    const all = file.rows();
+    const inFile = new Set(Object.keys(all).flatMap((row) => /^all\|.+\.local\.([0-9a-f]{16})$/.exec(row)?.[1] ?? []));
+    const nameAt = (place: string) => (key: string): string => `${ACCOUNT_SCOPE_ALL}|${key}.local.${place}`;
+    const names = [...(repo ? [(key: string) => `${repo}|${key}`] : []), ...[...new Set([...paths, ...inFile])].map(nameAt)];
     const places = [
-      ...inFile.map((name) => (key: string) => file.rows()[name(key)]),
-      ...(accountStore && !repo ? byPath.map((name) => (key: string) => accountStore.get(ACCOUNT_SCOPE_ALL, name(key))) : []),
+      ...names.map((name) => (key: string) => all[name(key)]),
+      ...(accountStore && !repo ? paths.map((place) => (key: string) => accountStore.get(ACCOUNT_SCOPE_ALL, `${key}.local.${place}`)) : []),
     ];
     const found: Record<string, unknown> = {};
     for (const keys of PROJECT_NEW_LANE_KEYS) {
       const place = places.find((older) => keys.some((key) => older(key) !== undefined));
       for (const key of keys) if (place?.(key) !== undefined) found[key] = place(key);
     }
-    const names = new Set(inFile.flatMap((name) => PROJECT_NEW_LANE_KEYS.flat().map(name)));
-    return { found, rest: Object.fromEntries(Object.entries(file.rows()).filter(([row]) => !names.has(row))) };
+    const older = new Set(names.flatMap((name) => PROJECT_NEW_LANE_KEYS.flat().map(name)));
+    return { found, rows: Object.fromEntries(Object.entries(all).filter(([row]) => older.has(row))) };
   };
+  /** The file without `rows`, except where another process changed one meanwhile. */
+  const fileWithout = (rows: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(file.rows()).filter(([row, value]) => !(row in rows && isDeepStrictEqual(value, rows[row]))));
+
   // An account's rows can only be read while it is signed in, so a project with no remote asks until it found some.
   let lookedAt: string | null = null;
   const takeOlderRows = (): void => {
@@ -148,12 +155,12 @@ export function createProjectNewLaneSettings(args: {
     if (holds(ACCOUNT_COPY_SCOPE)) return;
     const looking = `${signedInAccount() ?? ""}|${readOriginUrl() ?? ""}`;
     if (looking === lookedAt) return;
-    lookedAt = looking;
-    const { found, rest } = olderRows();
+    const { found, rows } = olderRows();
     // What a person changed here since stays; the rest still comes over.
     const taken = PROJECT_NEW_LANE_KEYS.filter((keys) => !keys.some((key) => file.get(HERE_SCOPE, key) !== undefined)).flat()
       .flatMap((key) => (found[key] === undefined ? [] : [[`${HERE_SCOPE}|${key}`, found[key]]]));
-    if (taken.length > 0) file.replaceRows({ ...rest, ...Object.fromEntries(taken) });
+    if (taken.length > 0) file.replaceRows({ ...fileWithout(rows), ...Object.fromEntries(taken) });
+    lookedAt = looking;
   };
 
   /** The file's rows are for `userId` from now on; those of another account wait under its name until it signs in again. */
@@ -172,24 +179,28 @@ export function createProjectNewLaneSettings(args: {
     file.replaceRows(next);
   };
 
-  const accountHasPlace = (): boolean =>
-    account !== null && signedInAccount() !== null && accountRepoScopeKey(readOriginUrl()) !== null;
+  /** The account that has a place for this project's settings; also on a host that cannot reach its store. */
+  const accountUser = (): string | null => (accountRepoScopeKey(readOriginUrl()) ? signedInAccount() : null);
 
   /** The store in use now. */
   const inUse = (): NewLaneSettingsStore => {
-    const place = accountHasPlace();
+    const user = accountUser();
     try {
-      if (place) giveRowsTo(signedInAccount()!);
-      else takeOlderRows();
+      if (user) giveRowsTo(user);
+      if (!account || !user) takeOlderRows();
     } catch (error) {
       logger.warn("lanes.new_lane_settings.file_failed", { error: error instanceof Error ? error.name : "unknown" });
+      // The rows can still be another account's.
+      if (account && user) return account;
     }
-    return account && place && !changedHere() ? account : here;
+    return account && user && !changedHere() ? account : here;
   };
 
   /** What the account says now, for when it is out of reach. Its templates hold no keys (`laneTemplateSecrets.ts`). */
   const rememberAccount = (): void => {
-    if (!account || !accountHasPlace() || changedHere()) return;
+    const user = accountUser();
+    if (!account || !user || changedHere()) return;
+    giveRowsTo(user);
     const templates = account.storedTemplates();
     const rows = { ...newLaneChoiceRows(account.choicesHere()), ...(templates ? { [LANE_TEMPLATES_KEY]: templates } : {}) };
     const next = {
@@ -200,41 +211,66 @@ export function createProjectNewLaneSettings(args: {
   };
 
   /**
-   * Gives the account what `mine` says otherwise than `was`. Where another
-   * computer also changed it, that stays, and ours waits for an answer.
-   * `rest`: the file's rows once the account has it.
+   * Gives the account what `mine` says otherwise than `was`, or, with
+   * `everyDefault`, all that it says. Where another computer also changed it,
+   * that stays, and ours waits for an answer. `rows`: what leaves the file once
+   * the account has it.
    */
-  const bringToAccount = (target: NewLaneSettingsStore, mine: NewLaneSettingsStore, was: NewLaneSettingsStore, rest: Record<string, unknown>): void => {
+  const bringToAccount = (
+    target: NewLaneSettingsStore,
+    mine: NewLaneSettingsStore,
+    was: NewLaneSettingsStore,
+    rows: Record<string, unknown>,
+    everyDefault = false,
+  ): void => {
     const [ours, old, now] = [mine.choicesHere(), was.choicesHere(), target.choicesHere()];
+    const myTemplates = mine.getTemplates();
+    const theirs = target.getTemplates();
+    const merged = withTemplatesFromHere(theirs, myTemplates, was.getTemplates());
     const take: Partial<NewLaneChoices> = {};
     const keep: Partial<NewLaneChoices> = {};
     for (const part of ["start", "templateId", "names"] as const) {
-      if (isDeepStrictEqual(ours[part], old[part]) || isDeepStrictEqual(ours[part], now[part])) continue;
+      const said = !isDeepStrictEqual(ours[part], old[part]) || (everyDefault && part !== "names");
+      if (!said || isDeepStrictEqual(ours[part], now[part])) continue;
       Object.assign(isDeepStrictEqual(now[part], old[part]) ? take : keep, { [part]: ours[part] });
     }
-    const theirs = target.getTemplates();
-    const merged = withTemplatesFromHere(theirs, mine.getTemplates(), was.getTemplates());
+    // The default was picked for our version of a template that is there twice now.
+    const second = myTemplates.filter((template) => template.id === ours.templateId).map(secondCopyId)
+      .find((id) => merged.some((template) => template.id === id));
+    for (const choices of [take, keep]) if (second && choices.templateId) choices.templateId = second;
     if (!isDeepStrictEqual(merged, theirs)) target.setTemplates(merged);
     if (Object.keys(take).length > 0) target.choose(take);
     // With the choices of an earlier time that still wait for an answer.
     const kept = Object.fromEntries(Object.entries({ ...keptChoices(), ...keep }).filter(([part]) => !(part in take)));
-    const { [KEPT_CHOICES]: _earlier, ...rows } = rest;
-    file.replaceRows({ ...rows, ...(Object.keys(kept).length > 0 ? { [KEPT_CHOICES]: kept } : {}) });
+    const { [KEPT_CHOICES]: _earlier, ...rest } = fileWithout(rows);
+    file.replaceRows({ ...rest, ...(Object.keys(kept).length > 0 ? { [KEPT_CHOICES]: kept } : {}) });
     logger.info("lanes.new_lane_settings.brought_to_account", { taken: Object.keys(take), kept: Object.keys(keep) });
   };
 
   const keptChoices = (): Partial<NewLaneChoices> | null => {
     try {
-      return (file.rows()[KEPT_CHOICES] as Partial<NewLaneChoices> | undefined) ?? null;
+      const rows = file.rows();
+      const user = accountUser();
+      // Another account's still, when the file could not be written.
+      if (user && rows[OWNER] !== user) return null;
+      return (rows[KEPT_CHOICES] as Partial<NewLaneChoices> | undefined) ?? null;
     } catch {
       return null;
     }
   };
 
-  /** Runs a save, then brings the copy up to date. */
+  /** Runs a save, then brings the copy up to date. A choice that it changes settles its notice. */
   const saved = <T>(save: (store: NewLaneSettingsStore) => T): T => {
-    const result = save(inUse());
+    const store = inUse();
+    const kept = keptChoices();
+    const was = kept && store.choicesHere();
+    const result = save(store);
     try {
+      if (kept && was) {
+        const now = store.choicesHere();
+        const open = Object.fromEntries(Object.entries(kept).filter(([part]) => isDeepStrictEqual(was[part as keyof NewLaneChoices], now[part as keyof NewLaneChoices])));
+        if (!isDeepStrictEqual(open, kept)) file.replaceRows({ ...rowsWithout("kept"), ...(Object.keys(open).length > 0 ? { [KEPT_CHOICES]: open } : {}) });
+      }
       rememberAccount();
     } catch (error) {
       logger.warn("lanes.new_lane_settings.copy_failed", { error: error instanceof Error ? error.name : "unknown" });
@@ -262,11 +298,21 @@ export function createProjectNewLaneSettings(args: {
       const nothing = { defaults: false, templates: false };
       try {
         lookedAt = null;
-        inUse();
-        if (!account || !accountHasPlace()) return nothing;
+        const user = accountUser();
+        if (!account || !user) {
+          inUse();
+          return nothing;
+        }
+        giveRowsTo(user);
+        // The newest first: what an older version kept then differs from it, and asks.
+        if (changedHere()) {
+          const rows = Object.fromEntries(Object.entries(file.rows()).filter(([row]) => row.startsWith(`${HERE_SCOPE}|`)));
+          bringToAccount(account, here, before, rows);
+        }
         const older = olderRows();
-        if (Object.keys(older.found).length > 0) bringToAccount(account, saidBy(older.found), saidBy({}), older.rest);
-        if (changedHere()) bringToAccount(account, here, before, rowsWithout(HERE_SCOPE));
+        if (Object.keys(older.found).length > 0) {
+          bringToAccount(account, saidBy(older.found), saidBy({}), older.rows, older.found[NEW_LANE_DEFAULTS_KEY] !== undefined);
+        }
         const adopted = account.adoptLegacySettings();
         rememberAccount();
         return adopted;
@@ -281,11 +327,13 @@ export function createProjectNewLaneSettings(args: {
     ...settings,
     /** For Settings, with the project config's own (`projectConfigAccountLayer.ts`). */
     notices(): ProjectConfigAccountNotice[] {
-      inUse();
-      return keptChoices() ? [{ kind: "account_setting", key: NEW_LANE_DEFAULTS_KEY, label: "New lane defaults" }] : [];
+      const now = inUse().choicesHere();
+      const open = Object.entries(keptChoices() ?? {}).some(([part, value]) => !isDeepStrictEqual(value, now[part as keyof NewLaneChoices]));
+      return open ? [{ kind: "account_setting", key: NEW_LANE_DEFAULTS_KEY, label: "New lane defaults" }] : [];
     },
     /** The person's answer to that notice; false when there is none. A refused save throws, and the notice stays. */
     resolveNotice(key: string, choice: "use_local" | "keep"): boolean {
+      inUse();
       const kept = keptChoices();
       if (key !== NEW_LANE_DEFAULTS_KEY || !kept) return false;
       if (choice === "use_local") settings.choose(kept);

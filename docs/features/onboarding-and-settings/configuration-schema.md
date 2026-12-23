@@ -25,14 +25,13 @@ project has a folder in DAEX's home (`apps/ade-cli/src/services/projects/project
   copy, a backup, another drive). A copied project gets a copy of the settings.
   A new clone in the place of an old one starts empty; the account's settings
   apply to it as to every clone.
-- **When it goes:** when DAEX deletes the project's folder for good. After a
-  move to the Trash, or a removal from the list, it stays, so the project can
-  come back with its settings.
+- **It stays** when the project leaves the list or its folder is deleted, so a
+  copy, or the project itself, can come back with its settings.
 - **Settings from before** (an older DAEX kept them in the project) come over
-  once, and only when this computer already had the project: it is in the
-  project list, its database names this folder, and git tracks neither the
-  database nor the settings file. The old files stay for that older DAEX; what
-  it changes later is not read.
+  once, at the first open after the update, and only for a project that was in
+  this computer's list before that open, or that came with a cloud move. A
+  project that is new here takes nothing from its folder. The old files stay
+  for the older DAEX; what it changes later is not read.
 - **Hosts** call `openLocalProjectHome` before they read a setting. A reader
   that must not create anything uses `findProjectHome` or `projectSettingsFile`.
 - A move of a cloud computer carries `project-data/`
@@ -82,9 +81,8 @@ project has a folder in DAEX's home (`apps/ade-cli/src/services/projects/project
 
 ## No trust gate
 
-DAEX does not read a repository's `ade.yaml`. One that git does not track comes
-over with the other old settings, and the first read carries only its
-non-executable keys (`project`,
+DAEX does not read an `ade.yaml` in the project. One comes over with the other
+old settings, and the first read carries only its non-executable keys (`project`,
 `environments`, `github`, `ai`, `linearSync`, `ui`, `browser`) into
 `local.yaml`, local values winning, then deletes that copy. Executable
 keys (`testSuites`, `laneOverlayPolicies`, `automations`, `laneEnvInit`,

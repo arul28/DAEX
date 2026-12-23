@@ -64,22 +64,12 @@ describe("a project's settings in DAEX's home", () => {
   });
 
   it.each<[string, () => boolean]>([
-    ["this computer never had the project", () => false],
-    ["the repository brought the settings file", () => {
-      git(root, "add", "-f", ".ade/local.yaml");
+    ["is new on this computer", () => false],
+    ["is another folder in the place of one the list names", () => {
+      fs.rmSync(path.join(root, ".ade", "ade.db"));
       return true;
     }],
-    ["the repository brought the database", () => {
-      git(root, "add", "-f", ".ade/ade.db");
-      return true;
-    }],
-    ["the database names another folder", () => {
-      const db = new (loadNodeSqlite().DatabaseSync)(path.join(root, ".ade", "ade.db"));
-      db.exec("update projects set root_path = '/somewhere/else'");
-      db.close();
-      return true;
-    }],
-  ])("stay empty when %s", (_name, prepare) => {
+  ])("stay empty when the project %s", (_name, prepare) => {
     usedProject();
     const home = open(root, prepare());
     expect(settings(home)).toBeNull();
@@ -169,30 +159,9 @@ describe("a project's settings in DAEX's home", () => {
     expect(() => open()).toThrow();
     fs.rmdirSync(about);
     fs.renameSync(`${about}.away`, about);
+    // The folder is known by its place too, where the key in it is gone.
+    fs.rmSync(path.join(root, ".ade", "project-keys"), { recursive: true });
     expect(open()).toBe(home);
-  });
-
-  it("wait for git's answer, then come over without undoing what was set meanwhile", () => {
-    usedProject();
-    const gitDir = path.join(root, ".git");
-    fs.renameSync(gitDir, path.join(scratch, "git-away"));
-    fs.writeFileSync(gitDir, "gitdir: /nowhere\n");
-    write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: mine.png\n  name: Mine\n");
-    write(path.join(root, ".ade", "new-lane-settings.json"), '{"older":1,"both":1}');
-    const home = open();
-    expect(settings(home)).toBeNull();
-    write(path.join(home, "local.yaml"), "version: 1\nproject:\n  iconPath: null\n");
-    write(path.join(home, "new-lane-settings.json"), '{"both":2,"newer":2}');
-    write(path.join(home, "account-settings-move.state.json"), '{"moved":2}');
-
-    fs.rmSync(gitDir);
-    fs.renameSync(path.join(scratch, "git-away"), gitDir);
-    expect(open()).toBe(home);
-    expect(settings(home)).toContain("iconPath: null");
-    expect(settings(home)).toContain("Mine");
-    expect(JSON.parse(fs.readFileSync(path.join(home, "new-lane-settings.json"), "utf8"))).toEqual({ older: 1, both: 2, newer: 2 });
-    // The account has not seen the values that came late.
-    expect(fs.existsSync(path.join(home, "account-settings-move.state.json"))).toBe(false);
   });
 
   it("are separate for two DAEX homes that open one folder", () => {

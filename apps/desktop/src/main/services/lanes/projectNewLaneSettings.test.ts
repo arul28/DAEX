@@ -88,6 +88,13 @@ describe("new-lane settings of a project", () => {
 
     expect(laptop.getDefaults()).toMatchObject({ templateId: null, branchPattern: "mine/{slug}" });
     const [notice] = laptop.notices();
+    const mine = rows;
+    rows = new Map();
+    auth.userId = "another";
+    expect(laptop.resolveNotice(notice!.key, "use_local")).toBe(false);
+    expect([...rows]).toEqual([]);
+    rows = mine;
+    auth.userId = "me";
     expect(laptop.resolveNotice(notice!.key, "use_local")).toBe(true);
     expect(desk.getDefaults()).toMatchObject({ templateId: "b", branchPattern: "mine/{slug}" });
     expect(laptop.notices()).toEqual([]);
@@ -97,19 +104,26 @@ describe("new-lane settings of a project", () => {
     const laptop = computer("laptop");
     laptop.setTemplates([template("a", "Mine")]);
     auth.userId = null;
-    laptop.setTemplates([template("a", "Mine, changed")]);
+    laptop.setTemplates([template("a", "Mine, changed", { API_TOKEN: "secret" })]);
     laptop.setDefaults({ ...laptop.getDefaults(), templateId: "a" });
 
     const mine = new Map(rows);
     rows.clear();
     auth.userId = "another";
+    // Also while the file cannot be written: then nothing goes to the account.
+    fs.chmodSync(path.join(dir, "laptop-home"), 0o500);
+    laptop.adoptLegacySettings();
+    expect([...rows]).toEqual([]);
+    fs.chmodSync(path.join(dir, "laptop-home"), 0o700);
     laptop.adoptLegacySettings();
     expect([names(laptop), laptop.getDefaults().templateId, [...rows]]).toEqual([[], null, []]);
+    laptop.setTemplates([template("b", "Theirs")]);
 
     rows = mine;
     auth.userId = "me";
     laptop.adoptLegacySettings();
     expect([names(computer("desk")), computer("desk").getDefaults().templateId]).toEqual([["Mine, changed"], "a"]);
+    expect(laptop.getTemplates()[0]?.envVars).toEqual({ API_TOKEN: "secret" });
   });
 
   it("an older version saved in a file reach the account beside what it has, and a different default asks", () => {
@@ -119,22 +133,32 @@ describe("new-lane settings of a project", () => {
     const file = path.join(dir, "laptop-home", "new-lane-settings.json");
     fs.mkdirSync(path.dirname(file));
     fs.writeFileSync(file, JSON.stringify({
-      "repo:github.com/acme/app|lanes.templates": [template("b", "File")],
-      "repo:github.com/acme/app|lanes.newLaneDefaults": { start: { on: "remote" }, templateId: "b" },
+      "repo:github.com/acme/app|lanes.templates": [template("a", "File")],
+      "repo:github.com/acme/app|lanes.newLaneDefaults": { start: { on: "remote" }, templateId: "a" },
     }));
     const laptop = computer("laptop");
     expect(names(laptop)).toEqual(["Account"]);
+    desk.setDefaults({ ...desk.getDefaults(), templateId: null, start: { from: "default", on: "local" } });
     laptop.adoptLegacySettings();
     laptop.adoptLegacySettings();
-    expect(names(desk)).toEqual(["Account", "File"]);
-    expect([desk.getDefaults().templateId, laptop.notices().length]).toEqual(["a", 1]);
+    expect(names(desk)).toEqual(["Account", "File (this computer)"]);
+    // The default goes with the template it was picked for, and the other start asks.
+    expect(desk.getTemplates().find((entry) => entry.id === desk.getDefaults().templateId)?.name).toBe("File (this computer)");
+    expect([desk.getDefaults().start.on, laptop.notices().length]).toEqual(["local", 1]);
+    laptop.setDefaults({ ...laptop.getDefaults(), start: { from: "default", on: "remote" } }, {});
+    expect(laptop.notices()).toEqual([]);
   });
 
   it("of a project with no remote that an older version kept in the account come over at the sign-in, beside what was changed before it", () => {
     const place = createHash("sha256").update(pathKeyAcrossDataFolderMove(pathKey(path.join(dir, "solo")))).digest("hex").slice(0, 16);
     rows.set(`all|lanes.templates.local.${place}`, [template("a", "Old")]);
     rows.set(`all|lanes.newLaneDefaults.local.${place}`, { start: { on: "remote" }, templateId: null });
+    // Kept in a file, under a path the folder had before a rename.
+    const renamed = path.join(dir, "renamed-home", "new-lane-settings.json");
+    fs.mkdirSync(path.dirname(renamed));
+    fs.writeFileSync(renamed, JSON.stringify({ [`all|lanes.templates.local.${place}`]: [template("b", "Filed")] }));
     auth.userId = null;
+    expect(names(computer("renamed", null))).toEqual(["Filed"]);
     const solo = computer("solo", null);
     expect(names(solo)).toEqual([]);
     solo.setDefaults({ ...solo.getDefaults(), templateId: "a" });

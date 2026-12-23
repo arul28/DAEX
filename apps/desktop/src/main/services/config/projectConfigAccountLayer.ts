@@ -5,6 +5,7 @@ import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey, accountRepoScopeKey } from 
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectConfigAccountNotice, ProjectConfigFile } from "../../../shared/types";
+import { writeFileAtomic } from "../state/durableFile";
 import {
   buildCollectionKeys,
   buildStaticKeys,
@@ -448,9 +449,7 @@ export function createProjectConfigAccountLayer(args: {
     };
     try {
       fs.mkdirSync(path.dirname(args.statePath), { recursive: true });
-      const tmp = `${args.statePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...next, moved: next.moved ? MOVED : false }), { mode: 0o600 });
-      fs.renameSync(tmp, args.statePath);
+      writeFileAtomic(args.statePath, JSON.stringify({ ...next, moved: next.moved ? MOVED : false }), { mode: 0o600 });
     } catch (error) {
       args.logger.warn("projectConfig.account_move_state_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
     }

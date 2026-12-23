@@ -25,7 +25,7 @@ import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
 import { readProjectFolderStates } from "./projectFolderPresence";
 import { assertProjectRootReadable } from "./projectRootAccess";
-import { copyProjectHomeFrom, deleteProjectHome, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
+import { copyProjectHomeFrom, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -795,24 +795,14 @@ export class ProjectRegistry {
     return updated ? withCanonicalOrigin(updated) : null;
   }
 
-  /**
-   * `folderDeleted`: DAEX deleted the project's folder for good, so its folder
-   * in DAEX's home goes too. Otherwise that stays: the person can add the
-   * project again, or take its folder back out of the Trash.
-   */
-  remove(projectId: ProjectId, { folderDeleted = false }: { folderDeleted?: boolean } = {}): boolean {
-    const removed = this.mutate<ProjectRecord | null>("remove", { projectId }, (file) => {
-      const record = file.projects.find((candidate) => candidate.projectId === projectId) ?? null;
-      return { file: record && { ...file, projects: file.projects.filter((candidate) => candidate.projectId !== projectId) }, result: record };
+  remove(projectId: ProjectId): boolean {
+    const removed = this.mutate("remove", { projectId }, (file) => {
+      const projects = file.projects.filter((record) => record.projectId !== projectId);
+      if (projects.length === file.projects.length) return { file: null, result: false };
+      return { file: { ...file, projects }, result: true };
     });
-    if (!removed) return false;
-    this.forgetDatabaseIdentity(projectId);
-    try {
-      if (folderDeleted) deleteProjectHome(removed.rootPath, this.layout.adeDir);
-    } catch (error) {
-      forwardLogToSentry("warn", "project_home.delete_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
-    }
-    return true;
+    if (removed) this.forgetDatabaseIdentity(projectId);
+    return removed;
   }
 
   private touchRecord(projectId: ProjectId): ProjectRecord {
@@ -1444,8 +1434,7 @@ const heldRegistryLocks = new Set<string>();
  */
 export function openLocalProjectHome(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): string {
   const root = normalizeRoot(projectRoot);
-  assertLocalProjectDataAvailable(root);
-  return openProjectHome(root, { known: new ProjectRegistry().findByRootPath(root) !== null, logger });
+  return openProjectHome(root, { known: assertLocalProjectDataAvailable(root) !== null, logger });
 }
 
 /**
@@ -1470,11 +1459,14 @@ export async function openProjectHomesInBackground(
   }
 }
 
-export function assertLocalProjectDataAvailable(projectRoot: string): void {
+/** Returns the project's record, or null when this computer's list has none. */
+export function assertLocalProjectDataAvailable(projectRoot: string): ProjectRecord | null {
   assertProjectNotMovedAway(projectRoot);
   assertProjectNotBeingMoved(projectRoot);
   const registry = new ProjectRegistry();
-  registry.assertProjectDataAvailable(registry.findByRootPath(projectRoot));
+  const record = registry.findByRootPath(projectRoot);
+  registry.assertProjectDataAvailable(record);
+  return record;
 }
 
 /**
