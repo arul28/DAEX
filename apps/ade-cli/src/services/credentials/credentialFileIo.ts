@@ -227,7 +227,7 @@ export function createFileDurable(filePath: string, contents: string): void {
   writeFlushed(tmpPath, contents, "wx");
   try {
     // A rename would go over another process's file; a link never does.
-    fs.linkSync(tmpPath, filePath);
+    retryWindowsSyncLock(() => fs.linkSync(tmpPath, filePath));
   } catch (error) {
     if (!NO_HARD_LINKS_CODES.has(errorCodeOf(error))) throw error;
     // Still flushed, but not whole at once.
