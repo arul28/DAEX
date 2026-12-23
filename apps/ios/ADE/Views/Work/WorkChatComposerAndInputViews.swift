@@ -2621,17 +2621,28 @@ struct WorkCloudLaneApprovalCard: View {
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  /// Everything under the picture: the same with or without it.
-  @State private var wordsHeight: CGFloat = 200
+  // Measured, and the same with or without the picture.
+  @State private var askerHeight: CGFloat = 20
+  @State private var wordsHeight: CGFloat = 100
+  @State private var controlsHeight: CGFloat = 90
 
   private static let gap: CGFloat = 12
 
-  /// The picture shows only when the question, the price and the buttons all
-  /// fit with it: a short screen or an open keyboard drops it.
+  /// What the picture (or the asker's line) and the words may share.
+  private var room: CGFloat {
+    (maxCardHeight > 0 ? maxCardHeight : 320) - controlsHeight - Self.gap * 2 - WorkPromptCard.padding * 2
+  }
+
+  /// The picture shows only when the words and the buttons fit with it: a
+  /// short screen or an open keyboard drops it.
   private var showsScene: Bool {
-    guard !dynamicTypeSize.isAccessibilitySize else { return false }
-    let budget = maxCardHeight > 0 ? maxCardHeight : 320
-    return wordsHeight + Self.gap + WorkPromptCard.padding * 2 + WorkPromptCard.sceneHeight <= budget
+    !dynamicTypeSize.isAccessibilitySize && WorkPromptCard.sceneHeight + wordsHeight <= room
+  }
+
+  /// With still less room the words scroll, down to about two lines. The
+  /// buttons always stay in place.
+  private var shownWordsHeight: CGFloat {
+    showsScene ? wordsHeight : min(wordsHeight, max(64, room - askerHeight))
   }
 
   private func decline() {
@@ -2669,13 +2680,20 @@ struct WorkCloudLaneApprovalCard: View {
         }
       } else {
         WorkPromptAsker(line: askerLine, provider: resolvedProvider)
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { askerHeight = $0 }
       }
 
-      words
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { wordsHeight = $0 }
+      ScrollView {
+        words
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { wordsHeight = $0 }
+      }
+      .frame(height: shownWordsHeight)
+      .scrollBounceBehavior(.basedOnSize)
+
+      controls
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
     }
     .workPromptCard()
-    .workPromptCardLimit(maxCardHeight)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(askerLine). \(card.question)")
   }
@@ -2717,7 +2735,11 @@ struct WorkCloudLaneApprovalCard: View {
         .padding(8)
         .background(ADEColor.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
       }
+    }
+  }
 
+  private var controls: some View {
+    VStack(alignment: .leading, spacing: Self.gap) {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 8) {
           Button("Not now", action: decline)

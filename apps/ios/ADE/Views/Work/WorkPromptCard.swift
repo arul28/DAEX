@@ -41,28 +41,6 @@ extension View {
   }
 }
 
-/// Keeps a card inside its share of the page: one that is taller scrolls. One
-/// that fits is left alone, shadow included.
-private struct WorkPromptCardLimit: ViewModifier {
-  let maxHeight: CGFloat
-  @State private var height: CGFloat?
-
-  func body(content: Content) -> some View {
-    let fits = maxHeight <= 0 || (height ?? 0) <= maxHeight
-    ScrollView {
-      content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-    }
-    .scrollDisabled(fits)
-    .scrollClipDisabled(fits)
-    .frame(height: fits ? height : maxHeight)
-  }
-}
-
-extension View {
-  /// 0: no limit yet.
-  func workPromptCardLimit(_ maxHeight: CGFloat) -> some View { modifier(WorkPromptCardLimit(maxHeight: maxHeight)) }
-}
-
 /// Who asks: a scout by its face and name, anyone else by the provider's logo.
 struct WorkPromptAsker: View {
   let line: String
