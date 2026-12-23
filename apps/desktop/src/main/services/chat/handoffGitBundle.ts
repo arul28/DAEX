@@ -135,10 +135,10 @@ async function findLocalFileCollision(
 ): Promise<string | undefined> {
   for (const relPath of added) {
     if (!fs.existsSync(path.join(worktreePath, relPath))) continue;
-    const tracked = await gitOut(worktreePath, ["ls-tree", "-r", "--name-only", commit, "--", relPath]);
-    if (!tracked) return relPath;
-    const local = await gitOut(worktreePath, ["ls-files", "--others", "-z", "--", relPath]);
-    if (local.replace(/\0/g, "")) return relPath;
+    const tracked = await gitFiles(worktreePath, ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", commit, "--", relPath]);
+    if (!tracked.length) return relPath;
+    const local = await gitFiles(worktreePath, ["--literal-pathspecs", "ls-files", "--others", "-z", "--", relPath]);
+    if (local.length) return relPath;
   }
   return undefined;
 }
@@ -146,10 +146,12 @@ async function findLocalFileCollision(
 /** Of `files`, those the ignore rules here hide from git, whether or not the index has them. */
 async function ignoredPaths(worktreePath: string, files: string[]): Promise<string[]> {
   if (files.length === 0) return [];
-  const result = await runGit(["check-ignore", "--no-index", "-z", "--stdin"], { cwd: worktreePath, timeoutMs: 30_000, stdin: `${files.join("\0")}\0` });
+  // `./`: git would read a name that starts with `:` as a pathspec.
+  const stdin = files.map((file) => `./${file}\0`).join("");
+  const result = await runGit(["check-ignore", "--no-index", "-z", "--stdin"], { cwd: worktreePath, timeoutMs: 30_000, stdin });
   // 1: none of them is ignored.
   if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(result.stderr.trim() || "Git couldn't read the lane's ignore rules.");
-  return result.stdout.split("\0").filter(Boolean);
+  return result.stdout.split("\0").filter(Boolean).map((file) => file.slice(2));
 }
 
 async function gitOk(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<boolean> {
@@ -305,6 +307,12 @@ async function recordInIndex(topLevel: string, env: NodeJS.ProcessEnv, changes: 
   if (changes.there.length) await update(["--add", "--remove", "--replace"], changes.there);
 }
 
+/** DAEX copies no keys, and an edit left out without a word would be lost with the computer. */
+async function refuseChangedSecrets(topLevel: string, between: string[], env?: NodeJS.ProcessEnv): Promise<void> {
+  const [secret] = await gitFiles(topLevel, ["diff", "--name-only", "--diff-filter=MT", "-z", ...between, "--", ...SECRET_PATHSPECS], env);
+  if (secret) throw new Error(`${secret} has changes, and ${BRAND.NAME} doesn't copy keys. Commit or undo them first.`);
+}
+
 /**
  * The tree the working tree would commit as, untracked files included and
  * ignored files excluded. Built in a private copy of the index so the user's
@@ -322,14 +330,38 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
     else await gitOut(topLevel, ["read-tree", "HEAD"], env);
-    // An edit left out without a word would be lost with the computer.
-    const [secret] = await gitFiles(topLevel, ["diff", "--name-only", "--diff-filter=MT", "-z", "HEAD", "--", ...SECRET_PATHSPECS], env);
-    if (secret) throw new Error(`${secret} has changes, and ${BRAND.NAME} doesn't copy keys. Commit or undo them first.`);
+    await refuseChangedSecrets(topLevel, ["HEAD"], env);
     await stageOutsideDataFolders(topLevel, env);
     await recordInIndex(topLevel, env, await unstagedDataFolderChanges(topLevel, env));
     await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
     // The index has HEAD's live folders now, so what differs is the person's edit to a file the repository keeps there.
     await recordInIndex(topLevel, env, await changedSinceIndex(topLevel, env, SHARED_LIVE_DIR_PATHSPECS));
+    return await gitOut(topLevel, ["write-tree"], env);
+  } finally {
+    removeTempDir(tempDir);
+  }
+}
+
+/**
+ * The files of a saved commit (Archive & Reclaim's, made from `base`) as
+ * `readHandoffWorkingTreeSha` would have read them in the lane: DAEX's live
+ * state is as `base` has it, but for the person's edits to files the
+ * repository keeps there.
+ */
+export async function readSavedTreeSha(args: { repoPath: string; commit: string; base: string }): Promise<string> {
+  const { commit, base } = args;
+  const topLevel = await gitOut(args.repoPath, ["rev-parse", "--show-toplevel"]);
+  await refuseChangedSecrets(topLevel, [base, commit]);
+  const changed = (filter: string[], pathspecs: string[]) =>
+    gitFiles(topLevel, ["diff", "--no-renames", "--name-only", "-z", ...filter, base, commit, "--", ...pathspecs]);
+  const kept = new Set(await changed(["--diff-filter=a"], SHARED_LIVE_DIR_PATHSPECS));
+  const live = (await changed([], LIVE_DATA_PATHSPECS)).filter((file) => !kept.has(file));
+  if (live.length === 0) return await gitOut(topLevel, ["rev-parse", `${commit}^{tree}`]);
+  const tempDir = makeTempDir();
+  try {
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: path.join(tempDir, "index") };
+    await gitOut(topLevel, ["read-tree", commit], env);
+    await gitOut(topLevel, ["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", base], env, `${live.join("\0")}\0`);
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);
@@ -712,9 +744,7 @@ export async function applyHandoffGitBundle(args: {
         // "Clean" ignores ignored files, and a fast-forward overwrites one
         // that an arriving commit adds (a later reset could not bring it
         // back). Refuse before the branch moves.
-        const added = (await gitOut(worktreePath, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", current, tip]))
-          .split("\0")
-          .filter(Boolean);
+        const added = await gitFiles(worktreePath, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", current, tip]);
         const refuseLocalCollision = async (): Promise<void> => {
           const collision = await findLocalFileCollision(worktreePath, current, added);
           if (collision) {
@@ -786,9 +816,7 @@ export async function applyHandoffGitBundle(args: {
 
     if (snapshot !== null) {
       // Never overwrite a file that exists only on this machine (ignored or stray).
-      const added = (await gitOut(worktreePath, ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=A", tip, snapshot]))
-        .split("\0")
-        .filter(Boolean);
+      const added = await gitFiles(worktreePath, ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=A", tip, snapshot]);
       const collision = await findLocalFileCollision(worktreePath, tip, added);
       if (collision) {
         throw new Error(

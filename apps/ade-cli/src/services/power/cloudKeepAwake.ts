@@ -56,7 +56,7 @@ export const MOVE_DELETE_WAITS_FOR = {
   move: true,
   copy: true,
   push_work: true,
-  // A write another machine asked for, still running after ten seconds.
+  // A write another machine asked for that still runs.
   remote_action: true,
   // A read that failed, or a project still opening.
   unknown: true,

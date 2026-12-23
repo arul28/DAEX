@@ -73,6 +73,7 @@ import {
   ensureBundleBase,
   precheckUntrackedSize,
   readHandoffWorkingTreeSha,
+  readSavedTreeSha,
   refuseUnportablePaths,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
 import { pathEntryExists } from "../../../../desktop/src/main/services/shared/utils";
@@ -284,11 +285,14 @@ async function readBranchWork(cwd: string, laneRef: string, base: GithubBase): P
   return { fingerprint: fingerprintOf(tip, tipTree, branch, base), clean: ahead === 0, cwd, tip, workingTree: tipTree, tipTree, branch, ahead, base };
 }
 
+const savedFilesOf = (cwd: string, save: DeletedLaneSnapshot): Promise<string> =>
+  save.baseCommit ? readSavedTreeSha({ repoPath: cwd, commit: save.commit, base: save.baseCommit }) : git(cwd, ["rev-parse", `${save.commit}^{tree}`]);
+
 /** The same for the files a reclaim set aside in git (`saveDeletedLaneSnapshot`, kind "freed") before it removed the folder. */
 async function readSetAsideWork(cwd: string, save: DeletedLaneSnapshot & { baseCommit: string }, branch: string | null, base: GithubBase): Promise<LaneWorkRead> {
   const tip = save.baseCommit;
   const [workingTree, tipTree, ahead] = await Promise.all([
-    git(cwd, ["rev-parse", `${save.commit}^{tree}`]),
+    savedFilesOf(cwd, save),
     git(cwd, ["rev-parse", `${tip}^{tree}`]),
     countNotOnGithub(cwd, tip, base),
   ]);
@@ -322,7 +326,7 @@ async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: Lan
     if (!defaultHead || !(await changesAlreadyIn(cwd, defaultHead, branch.tip, GIT_TIMEOUT_MS))) return { read, leftOut: WORK_ON_TWO_BRANCHES_SENTENCE };
   }
   for (const save of setAside) {
-    const files = save.uncommitted && (await git(cwd, ["rev-parse", `${save.commit}^{tree}`])) !== read?.workingTree;
+    const files = save.uncommitted && (await savedFilesOf(cwd, save)) !== read?.workingTree;
     if (files || (save.baseCommit && !(await carries(save.baseCommit)))) return { read, leftOut: FILES_SET_ASIDE_SENTENCE };
   }
   return { read, leftOut: null };

@@ -257,14 +257,20 @@ function sharedGitInfoExcludePath(projectRoot: string): string | null {
   return fs.existsSync(path.join(common, "HEAD")) ? path.join(common, "info", "exclude") : null;
 }
 
+/** A worktree of another checkout's repository: git reads no exclude file from its own git folder. */
+function isLinkedWorktree(projectRoot: string): boolean {
+  const gitDir = resolveGitMetadataDirectory(projectRoot);
+  return gitDir !== null && fs.existsSync(path.join(gitDir, "commondir"));
+}
+
 /**
  * The data folder's ignore rules, kept in the repository's local exclude file:
- * for a project that shares files under the folder but whose `.gitignore`
- * there is missing or is not the one this build writes. An open leaves that
- * file alone, so git still needs these rules to leave DAEX's runtime state out.
- * Spelled as a glob for the same reason as `LEGACY_LINK_EXCLUDE_RULE`. The
- * folder's own `.gitignore` wins over them. False when they are not in place;
- * DAEX then writes its own `.gitignore`.
+ * for a linked worktree, and for a project that shares files under the folder
+ * but whose `.gitignore` there is missing or is not the one this build writes.
+ * An open leaves that file alone, so git still needs these rules to leave
+ * DAEX's runtime state out. Spelled as a glob for the same reason as
+ * `LEGACY_LINK_EXCLUDE_RULE`. The folder's own `.gitignore` wins over them.
+ * False when they are not in place; DAEX then writes its own `.gitignore`.
  */
 function ensureDataFolderExcludeRules(projectRoot: string, adeDir: string, actions: AdeSyncAction[], logger?: Logger | null): boolean {
   const excludePath = sharedGitInfoExcludePath(projectRoot);
@@ -448,6 +454,11 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
   }
   const mode = options.mode ?? "auto";
   const shouldRepairSharedScaffold = mode === "shared" || (mode === "auto" && hasSharedAdeScaffold(paths));
+  const gitignorePath = path.join(paths.adeDir, ".gitignore");
+  const writeOwnIgnoreFile = (kind: "create_file" | "rewrite"): void => {
+    fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
+    actions.push({ kind, relativePath: ".gitignore" });
+  };
 
   if (shouldRepairSharedScaffold) {
     const scrubAction = scrubAdeExcludeRule(projectRoot);
@@ -456,6 +467,9 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     if (scrubRootGitignoreAction) actions.push(scrubRootGitignoreAction);
     const linkExcludeAction = ensureLegacyLinkExcludeRule(projectRoot);
     if (linkExcludeAction) actions.push(linkExcludeAction);
+  } else if (isLinkedWorktree(projectRoot)) {
+    // Git reads the shared exclude file here, and the main checkout may share files under the folder.
+    if (!ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)) writeOwnIgnoreFile("create_file");
   } else {
     const localExcludeAction = ensureAdeLocalExcludeRule(projectRoot, paths.adeDir);
     if (localExcludeAction) actions.push(localExcludeAction);
@@ -472,17 +486,13 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     // Opening a project changes nothing git shows: a `.gitignore` the
     // repository tracks stays as it is, and a missing one is not made. The
     // person's keys come first: DAEX writes its own when nothing else hides them.
-    const gitignorePath = path.join(paths.adeDir, ".gitignore");
     const existing = readTextOrNull(gitignorePath);
     if (existing?.replace(/\r\n/g, "\n") !== buildAdeGitignore()) {
       const leaveIt = (existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath);
       const hidden = leaveIt
         && ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)
         && !gitWouldShowSecrets(projectRoot, paths.adeDir);
-      if (!hidden) {
-        fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
-        actions.push({ kind: existing === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
-      }
+      if (!hidden) writeOwnIgnoreFile(existing === null ? "create_file" : "rewrite");
     }
   }
   if (mode === "shared") {

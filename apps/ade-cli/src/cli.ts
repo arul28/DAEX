@@ -38133,7 +38133,11 @@ async function runServe(
         const readWork = () => pushEveryProject({ check: true });
         if (!cloudKeepAwake) return await readWork();
         const { readComputerWorkForDelete } = await import("./services/power/cloudPushWork");
-        return await readComputerWorkForDelete({ readBusy: cloudKeepAwake.readBusyState, readWork });
+        return await readComputerWorkForDelete({
+          // A write from another machine counts from its first moment; its hold comes only after ten seconds.
+          readBusy: async () => ({ reasons: restartWouldCut((await cloudKeepAwake.readBusyState()).reasons) }),
+          readWork,
+        });
       },
     }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),

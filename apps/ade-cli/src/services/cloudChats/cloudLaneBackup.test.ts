@@ -444,6 +444,8 @@ describe("lane backups", () => {
     git(source, "worktree", "add", "-q", goneFolder, BRANCH);
     write(goneFolder, "edit.txt", "never committed\n");
     write(goneFolder, "notes/draft.md", "untracked\n");
+    // Keys are never copied, wherever they lie.
+    write(goneFolder, ".ade/secrets/key.bin", "secret\n");
     const freed = await saveDeletedLaneSnapshot({ projectRoot: source, laneId: LANE, laneName: "lane", branchName: BRANCH, worktreePath: goneFolder, branchGoes: false, kind: "freed" });
     git(source, "worktree", "remove", "--force", goneFolder);
     const reclaimed = fakeServer();

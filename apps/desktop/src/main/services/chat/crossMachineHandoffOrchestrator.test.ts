@@ -1260,10 +1260,10 @@ describe("handoff git bundle", () => {
     expect(await unpublished()).toMatchObject({ clearedByIncludeChanges: true });
   });
 
-  it("refuses arriving commits that would overwrite an ignored file in the destination lane", async () => {
+  it.each([".env", " .env"])("refuses arriving commits that would overwrite an ignored file in the destination lane ('%s')", async (name) => {
     const { source, clone } = makeRepos();
-    fs.writeFileSync(path.join(source, ".env"), "SOURCE=1\n");
-    git(source, "add", "-f", ".env");
+    fs.writeFileSync(path.join(source, name), "SOURCE=1\n");
+    git(source, "add", "-f", name);
     git(source, "commit", "--quiet", "-m", "track the env file");
     const bundle = await packHandoffGitBundle({ worktreePath: source, branchRef: "feature", handoffId: "handoff:ignored-1" });
     if (!bundle) throw new Error("an unpushed commit must pack");
@@ -1271,7 +1271,8 @@ describe("handoff git bundle", () => {
     const destination = clone("ignored-destination");
     const lanePath = path.join(path.dirname(destination), "ignored-lane");
     git(destination, "worktree", "add", "--quiet", "-b", "feature", lanePath, "origin/feature");
-    fs.writeFileSync(path.join(lanePath, ".env"), "LOCAL_SECRET=1\n");
+    fs.writeFileSync(path.join(lanePath, name), "LOCAL_SECRET=1\n");
+    fs.appendFileSync(path.join(destination, ".git", "info", "exclude"), "*.env\n");
     const before = repoState(lanePath);
 
     await expect(applyHandoffGitBundle({
@@ -1280,8 +1281,8 @@ describe("handoff git bundle", () => {
       branchRef: "feature",
       bundle,
       target: { kind: "existing_worktree", worktreePath: lanePath },
-    })).rejects.toThrow(/already has '\.env'/);
-    expect(fs.readFileSync(path.join(lanePath, ".env"), "utf8")).toBe("LOCAL_SECRET=1\n");
+    })).rejects.toThrow(`already has '${name}'`);
+    expect(fs.readFileSync(path.join(lanePath, name), "utf8")).toBe("LOCAL_SECRET=1\n");
     expect(repoState(lanePath)).toEqual(before);
   });
 

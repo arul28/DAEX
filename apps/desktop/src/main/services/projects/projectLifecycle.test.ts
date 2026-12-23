@@ -279,22 +279,28 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
   });
 
-  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; gitCannotAnswer?: true }]>([
+  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; linkedWorktree?: true; gitCannotAnswer?: true }]>([
     ["the data folder's own rules show them", { rules: { ".ade/.gitignore": SHOWS_KEYS } }],
     ["the root rules show them", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" } }],
     ["the repository only shares a folder of its own", { rules: { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, staysClean: true }],
     // As in a submodule: `.git` is a file that names the git folder.
     ["the git folder is somewhere else", { rules: {}, staysClean: true, gitFolderElsewhere: true }],
+    ["a worktree of another checkout, which shares nothing", { rules: {}, linkedWorktree: true }],
     ["git can't answer while the project opens", { rules: { ".ade/.gitignore": SHOWS_KEYS }, gitCannotAnswer: true }],
-  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, gitCannotAnswer }) => {
-    const root = makeTempDir("ade-project-own-rules-");
+  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, linkedWorktree, gitCannotAnswer }) => {
+    let root = makeTempDir("ade-project-own-rules-");
     git(root, ["init", ...(gitFolderElsewhere ? [`--separate-git-dir=${path.join(makeTempDir("ade-project-git-folder-"), "git")}`] : [])]);
-    for (const [file, text] of Object.entries({ ".ade/skills/a/SKILL.md": "shared\n", ...rules })) {
+    for (const [file, text] of Object.entries({ [linkedWorktree ? "a.md" : ".ade/skills/a/SKILL.md"]: "shared\n", ...rules })) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), text, "utf8");
     }
     git(root, ["add", "-f", "."]);
     git(root, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ours"]);
+    if (linkedWorktree) {
+      const beside = path.join(makeTempDir("ade-project-worktree-"), "beside");
+      git(root, ["worktree", "add", "-q", beside]);
+      root = beside;
+    }
 
     const index = path.join(root, ".git", "index");
     const readable = gitCannotAnswer ? fs.readFileSync(index) : null;
