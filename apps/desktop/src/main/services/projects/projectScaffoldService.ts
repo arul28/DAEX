@@ -8,7 +8,6 @@ import {
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type {
   CloneProjectInput,
@@ -867,21 +866,12 @@ export function createProjectScaffoldService({
     return { repos: filtered };
   };
 
-  const getDefaultParentDir = (recentProjects: { rootPath: string }[]): string => {
-    const first = recentProjects?.[0]?.rootPath;
-    if (typeof first === "string" && first.length > 0) {
-      return path.dirname(first);
-    }
-    return path.join(os.homedir(), "Projects");
-  };
-
   return {
     createLocalProject,
     createInitialCommitIfEmpty,
     recordDaexCredentialHelper,
     cloneRepository,
     listMyGitHubRepos,
-    getDefaultParentDir,
   };
 }
 

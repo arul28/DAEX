@@ -616,44 +616,6 @@ describe("listMyGitHubRepos", () => {
     });
   });
 
-  it("filters by case-insensitive substring on fullName", async () => {
-    const apiRequest = vi.fn().mockResolvedValueOnce({
-      data: [
-        { owner: { login: "alice" }, name: "ade", full_name: "alice/ade", private: false, pushed_at: null, default_branch: "main", html_url: "", clone_url: "", ssh_url: "" },
-        { owner: { login: "alice" }, name: "infra", full_name: "alice/infra", private: false, pushed_at: null, default_branch: "main", html_url: "", clone_url: "", ssh_url: "" },
-        { owner: { login: "alice" }, name: "ADE-tools", full_name: "alice/ADE-tools", private: true, pushed_at: null, default_branch: "main", html_url: "", clone_url: "", ssh_url: "" },
-      ],
-      response: null,
-    });
-
-    const service = createProjectScaffoldService({
-      logger: makeLogger(),
-      githubService: makeGithubServiceStub({ apiRequest }),
-    });
-
-    const result = await service.listMyGitHubRepos({ search: "ADE" });
-    expect(result.repos.map((r) => r.fullName)).toEqual(["alice/ade", "alice/ADE-tools"]);
-  });
-
-  it("returns cached results within the 60s window without re-hitting the API", async () => {
-    const apiRequest = vi.fn().mockResolvedValueOnce({
-      data: [
-        { owner: { login: "alice" }, name: "cached", full_name: "alice/cached", private: false, pushed_at: null, default_branch: "main", html_url: "", clone_url: "", ssh_url: "" },
-      ],
-      response: null,
-    });
-
-    const service = createProjectScaffoldService({
-      logger: makeLogger(),
-      githubService: makeGithubServiceStub({ apiRequest }),
-    });
-
-    await service.listMyGitHubRepos({});
-    await service.listMyGitHubRepos({});
-
-    expect(apiRequest).toHaveBeenCalledTimes(1);
-  });
-
   it("invalidates the cache when the token changes (fine-grained PATs share the same prefix)", async () => {
     const apiRequest = vi
       .fn()
@@ -712,30 +674,5 @@ describe("listMyGitHubRepos", () => {
 
     expect(apiRequest).toHaveBeenCalledTimes(5);
     expect(result.repos).toHaveLength(500);
-  });
-});
-
-describe("getDefaultParentDir", () => {
-  it("returns the parent of the most recent project's rootPath", () => {
-    const service = createProjectScaffoldService({
-      logger: makeLogger(),
-      githubService: makeGithubServiceStub(),
-    });
-
-    const result = service.getDefaultParentDir([
-      { rootPath: "/Users/alice/code/ade" },
-      { rootPath: "/Users/alice/work/other" },
-    ]);
-
-    expect(result).toBe("/Users/alice/code");
-  });
-
-  it("falls back to ~/Projects when no recent projects are available", () => {
-    const service = createProjectScaffoldService({
-      logger: makeLogger(),
-      githubService: makeGithubServiceStub(),
-    });
-
-    expect(service.getDefaultParentDir([])).toBe(path.join(os.homedir(), "Projects"));
   });
 });

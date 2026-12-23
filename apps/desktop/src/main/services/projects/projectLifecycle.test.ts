@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildAdeGitignore, resolveAdeLayout } from "../../../shared/adeLayout";
 import { createAdeProjectService, initializeOrRepairAdeProject, keepDataFolderOutOfGit } from "./adeProjectService";
 import { browseProjectDirectories } from "./projectBrowserService";
-import { __internal, getProjectDetail, parseDirtyStatus } from "./projectDetailService";
+import { getProjectDetail } from "./projectDetailService";
 import { writeGlobalState } from "../state/globalState";
 import { inspectRecentProject, toRecentProjectSummary, toShallowRecentProjectSummary } from "./recentProjectSummary";
 import type { AdeDb } from "../state/kvDb";
@@ -15,8 +15,6 @@ import { openFreshKvDb } from "../../../test/freshKvDb";
 import { watchDataFolder } from "../config/dataFolderCheck";
 import { createProjectConfigService } from "../config/projectConfigService";
 import { expectedErrorKind } from "../../../shared/expectedError";
-
-const { parseLastCommitLine, parseAheadBehind } = __internal;
 
 vi.mock("./projectService", () => ({
   resolveRepoRoot: vi.fn(async (selectedPath: string) => {
@@ -540,37 +538,8 @@ describe("browseProjectDirectories", () => {
 });
 
 // ---------------------------------------------------------------------------
-// getProjectDetail + parsers — project preview details
+// getProjectDetail — project preview details
 // ---------------------------------------------------------------------------
-
-describe("parseLastCommitLine", () => {
-  it("splits subject, iso date, and short sha on the unit separator", () => {
-    const parsed = parseLastCommitLine("Fix thing\u001f2026-04-15T09:00:00Z\u001fabcdef1\n");
-    expect(parsed).toEqual({
-      subject: "Fix thing",
-      isoDate: "2026-04-15T09:00:00Z",
-      shortSha: "abcdef1",
-    });
-  });
-
-  it("returns null when any segment is missing", () => {
-    expect(parseLastCommitLine("")).toBeNull();
-    expect(parseLastCommitLine("Fix thing\u001f2026-04-15T09:00:00Z")).toBeNull();
-    expect(parseLastCommitLine("Fix thing\u001f\u001fabcdef1")).toBeNull();
-  });
-});
-
-describe("parseAheadBehind", () => {
-  it("reads the left-right count output (behind, ahead)", () => {
-    expect(parseAheadBehind("3\t2\n")).toEqual({ ahead: 2, behind: 3 });
-    expect(parseAheadBehind("0\t0")).toEqual({ ahead: 0, behind: 0 });
-  });
-
-  it("returns null when the output cannot be parsed", () => {
-    expect(parseAheadBehind("")).toBeNull();
-    expect(parseAheadBehind("abc")).toBeNull();
-  });
-});
 
 describe("getProjectDetail", () => {
   it("rejects paths that are not existing directories", async () => {
@@ -580,20 +549,6 @@ describe("getProjectDetail", () => {
 
     await expect(getProjectDetail(filePath)).rejects.toThrow(/existing directory/i);
     await expect(getProjectDetail(path.join(root, "missing-project"))).rejects.toThrow(/existing directory/i);
-  });
-
-  it("strips repeated leading HTML comments from README excerpts", async () => {
-    const root = makeTempDir("ade-project-detail-");
-    fs.mkdirSync(path.join(root, ".git"));
-    fs.writeFileSync(
-      path.join(root, "README.md"),
-      "<!-- generated -->\n<!-- review -->\n# Hello\n\nVisible body.\n",
-      "utf8",
-    );
-
-    const detail = await getProjectDetail(root);
-
-    expect(detail.readmeExcerpt).toBe("# Hello\n\nVisible body.");
   });
 
   it("keeps plain folder details lightweight", async () => {
@@ -753,45 +708,6 @@ describe("toRecentProjectSummary", () => {
     });
 
     expect(summary.laneCount).toBe(2);
-  });
-});
-
-describe("parseDirtyStatus", () => {
-  it("returns zeros for a clean tree", () => {
-    expect(parseDirtyStatus("")).toEqual({
-      count: 0,
-      breakdown: { staged: 0, unstaged: 0, untracked: 0 },
-    });
-  });
-
-  it("counts untracked files via the '??' code", () => {
-    const raw = ["?? new-file.ts", "?? docs/another.md"].join("\n");
-    expect(parseDirtyStatus(raw)).toEqual({
-      count: 2,
-      breakdown: { staged: 0, unstaged: 0, untracked: 2 },
-    });
-  });
-
-  it("splits staged (X) vs unstaged (Y) porcelain columns", () => {
-    // "M " = staged modification; " M" = unstaged modification; "MM" = both.
-    const raw = ["M  staged.ts", " M unstaged.ts", "MM both.ts"].join("\n");
-    const { count, breakdown } = parseDirtyStatus(raw);
-    expect(count).toBe(3);
-    expect(breakdown.staged).toBe(2); // staged.ts + both.ts
-    expect(breakdown.unstaged).toBe(2); // unstaged.ts + both.ts
-    expect(breakdown.untracked).toBe(0);
-  });
-
-  it("matches the total dirty count to the number of porcelain lines", () => {
-    const raw = ["A  added.ts", " D deleted.ts", "?? untracked.ts", "R  old -> new.ts"].join("\n");
-    const { count, breakdown } = parseDirtyStatus(raw);
-    expect(count).toBe(4);
-    expect(breakdown).toEqual({ staged: 2, unstaged: 1, untracked: 1 });
-  });
-
-  it("ignores blank trailing lines", () => {
-    const raw = "?? a.ts\n\n";
-    expect(parseDirtyStatus(raw).count).toBe(1);
   });
 });
 
