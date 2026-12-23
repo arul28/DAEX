@@ -685,6 +685,15 @@ secrets.
 
 ### Hidden from rosters, but never silent
 
+A CTO's or scout's chat shows on its own page and nowhere else: no Work, Hub or
+widget row, and no lane lists or counts it. `session_spawn_lineage.is_hidden`
+is the host's index of these chats and side chats; a lane's list reads it
+through `withoutHiddenChats`. The terminals such a chat opens go with it: its
+page lists them, and one opened from there is a Work tab without a row. Checks
+for running processes (closing, moving or switching a lane) still name those
+terminals. The phone saves the ids it has seen (`knownIdentitySessionIds`), so
+it hides the chat before its computer answers.
+
 The CTO is absent from every roster, so `getCtoAttention()` (read-only, never
 creates a session) drives the sidebar dot, dock badge and the phone's
 `cto.getAttention`. Clients keep their last badge on `unknown`.

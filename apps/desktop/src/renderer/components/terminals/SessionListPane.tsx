@@ -360,9 +360,9 @@ function bucketByTime(sessions: TerminalSessionSummary[]) {
   const today: TerminalSessionSummary[] = [];
   const yesterday: TerminalSessionSummary[] = [];
   const older: TerminalSessionSummary[] = [];
-  const sorted = [...sessions].sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
-  for (const s of sorted) {
-    const t = new Date(s.startedAt).getTime();
+  const stamped = sessions.map((s) => ({ s, t: new Date(s.startedAt).getTime() }));
+  stamped.sort((a, b) => b.t - a.t);
+  for (const { s, t } of stamped) {
     if (t >= todayStart) today.push(s);
     else if (t >= yesterdayStart) yesterday.push(s);
     else older.push(s);

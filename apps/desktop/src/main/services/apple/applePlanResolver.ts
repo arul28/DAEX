@@ -770,6 +770,13 @@ function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
 const TESTFLIGHT_COST = { kind: "free" as const, label: "Paid Apple account", outsideAccount: true, requiresSpendConsent: false };
 const TESTFLIGHT_EXPLAINER = "TestFlight is Apple’s app for test builds.";
 
+function formatOnMachineLabel(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "On your Mac";
+  if (/^(?:your\b|[^'\u2019]+['\u2019]s\b)/i.test(trimmed)) return `On ${trimmed}`;
+  return `On your ${trimmed}`;
+}
+
 function cloudIphoneSupportsAppPlatform(app: MobilePlanFacts["app"]): boolean {
   if (app.platformTargets.length === 0) return true;
   return app.platformTargets.some((t) => t === "ios" || t === "ipados");
@@ -2135,7 +2142,7 @@ export function resolveMobilePlan(input: {
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
         // (A single team's id stays the destination's, so a saved release host matches; its argv
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
-        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : `On your ${name}`,
+        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : formatOnMachineLabel(name),
         subtitle: cloud
           ? "Builds in the cloud."
           : "Builds and uploads. Keep it on.",

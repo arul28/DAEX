@@ -2081,6 +2081,14 @@ export function cloudChatProofKindOf(bytes: Uint8Array): CloudChatProofKind | nu
   return null;
 }
 
+/**
+ * The `spawnKind` of a saved row that is no chat of its own: the transcript of
+ * a subagent inside a chat (Claude's Agent tool, a workflow). An awake computer
+ * lists no such row, so no chat list shows one; the parent chat's subagent view
+ * reads it, and it moves and is deleted with the parent chat.
+ */
+export const CLOUD_NATIVE_SUBAGENT_SPAWN_KIND = "native_subagent";
+
 /** What the computer sends with a part: the chat's row in the list. */
 export type CloudChatRowInput = {
   title: string | null;
@@ -2102,7 +2110,7 @@ export type CloudChatRowInput = {
    * it. Older computers leave it out.
    */
   parentChatId?: string | null;
-  /** How the chat came from its parent: `subagent`, `cto_child`, `fork` or another short word. */
+  /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,

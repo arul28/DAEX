@@ -103,7 +103,7 @@ import { formatTime, sentenceCase } from "../../lib/format";
 import { isRestartInterruptedNotice } from "../../../shared/chatAutoResume";
 import { subscribeToTicker } from "../../lib/ticker";
 import { toLayoutPx } from "../../lib/webZoom";
-import { navigateToAppTarget, openExternalUrl, openLinkFromUi } from "../../lib/openExternal";
+import { navigateToAppTarget } from "../../lib/openExternal";
 import { ChipText } from "./ChipText";
 import { normalizePath } from "../../lib/pathUtils";
 import { ProofCitationProvider } from "./ChatProofCitation";
@@ -159,6 +159,8 @@ import {
 } from "./chatTranscriptChrome";
 import { useAppStore } from "../../state/appStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatLinkOpener } from "./useChatLinkOpener";
+import { readerAnchorOffset, readReaderAnchor, type ReaderAnchor } from "./chatReaderAnchor";
 import { confirmRootFullAccess } from "./rootFullAccessPrompt";
 import { transcriptRowGapPx } from "./chatAppearance";
 import { UserMessageIssueContext } from "./UserMessageIssueContext";
@@ -1465,12 +1467,26 @@ function statusColorClass(status: string | undefined): string {
   }
 }
 
+function CloudRunPrLink({ url }: { url: string }) {
+  const openChatLink = useChatLinkOpener();
+  return (
+    <button
+      type="button"
+      onClick={(event) => openChatLink(url, event)}
+      className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-violet-200/70 hover:text-violet-100"
+    >
+      PR
+    </button>
+  );
+}
+
 type WebSearchActionListProps = {
   actions: NonNullable<Extract<AgentChatEvent, { type: "web_search" }>["actions"]>;
   isFailed: boolean;
 };
 
 function WebSearchActionList({ actions, isFailed }: WebSearchActionListProps) {
+  const openChatLink = useChatLinkOpener();
   const [expanded, setExpanded] = useState(false);
   const HEAD = 8;
   const showAll = expanded || actions.length <= HEAD;
@@ -1505,7 +1521,7 @@ function WebSearchActionList({ actions, isFailed }: WebSearchActionListProps) {
             type="button"
             className={className}
             title={title}
-            onClick={(event) => openLinkFromUi(action.url, event)}
+            onClick={(event) => openChatLink(action.url, event)}
           >
             {content}
           </button>
@@ -1539,6 +1555,7 @@ type WebSearchResultListProps = {
 };
 
 function WebSearchResultList({ results, resultsTotal, isFailed }: WebSearchResultListProps) {
+  const openChatLink = useChatLinkOpener();
   const HEAD = 8;
   const visible = results.slice(0, HEAD);
   const total = typeof resultsTotal === "number" ? resultsTotal : results.length;
@@ -1566,7 +1583,7 @@ function WebSearchResultList({ results, resultsTotal, isFailed }: WebSearchResul
             type="button"
             className={className}
             title={display.href}
-            onClick={(event) => openLinkFromUi(display.href, event)}
+            onClick={(event) => openChatLink(display.href, event)}
           >
             {body}
           </button>
@@ -5185,15 +5202,7 @@ function renderEvent(
         <span className="font-medium">{label}</span>
         {event.detail ? <span className="truncate text-fg/45">· {event.detail}</span> : null}
         {event.gitBranch ? <span className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-fg/35">{event.gitBranch}</span> : null}
-        {event.prUrl ? (
-          <button
-            type="button"
-            onClick={(clickEvent) => openLinkFromUi(event.prUrl, clickEvent)}
-            className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-violet-200/70 hover:text-violet-100"
-          >
-            PR
-          </button>
-        ) : null}
+        {event.prUrl ? <CloudRunPrLink url={event.prUrl} /> : null}
       </div>
     );
   }
@@ -7402,6 +7411,8 @@ function AgentChatMessageListMain({
   const programmaticScrollTargetRef = useRef<number | null>(null);
   const lastScrollClientHeightRef = useRef(0);
   const scrollToBottomSoonRef = useRef<((followUpFrames?: number) => void) | null>(null);
+  /** Keeps a scrolled-up reader's place when the column width changes; set below, where the reader anchor lives. */
+  const holdReaderThroughReflowRef = useRef<((pane: HTMLElement) => void) | null>(null);
   // Turn-fold scroll bookkeeping. A fold change moves rows, so the row the
   // reader is looking at is pinned across it (see the fold anchor effect).
   const pendingFoldAnchorRef = useRef<PendingFoldAnchor | null>(null);
@@ -7919,10 +7930,14 @@ function AgentChatMessageListMain({
     return next;
   }, [rows]);
   const previousAllGroupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
+  // `structureRows`, on both row stages: the rows as last built in full. A tail
+  // patch only grows the last row's text, so what reads keys, members or row
+  // kinds takes these and is not worked out again for each streamed token.
   const previousAllGroupedOutputRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
     rows: readonly TranscriptGroupedEnvelope[];
+    structureRows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
   const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
@@ -7935,8 +7950,8 @@ function AgentChatMessageListMain({
       const cached = collapseCacheState.cache;
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped };
-        return { rows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
+        return { rows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
         tailGrowthInfo.isTailOnly
@@ -7952,8 +7967,9 @@ function AgentChatMessageListMain({
         if (patchedRaw && patchedOut) {
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
-          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut };
-          return { rows: patchedOut, prevRows: prevOut.rows, isTailPatched: true };
+          const { structureRows } = prevOut;
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
+          return { rows: patchedOut, structureRows, prevRows: prevOut.rows, isTailPatched: true };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -7962,8 +7978,8 @@ function AgentChatMessageListMain({
       cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
-      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output };
-      return { rows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
+      return { rows: output, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
     [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
   );
@@ -7984,7 +8000,7 @@ function AgentChatMessageListMain({
     turnStartedAtMs,
   } = useTranscriptPresentation({
     events,
-    rows: allGroupedRows,
+    structureRows: allGroupedStage.structureRows,
     showStreamingIndicator,
     sessionEnded,
   });
@@ -8815,6 +8831,7 @@ function AgentChatMessageListMain({
   const groupedRowsDepsRef = useRef<{
     presentedRows: readonly TranscriptGroupedEnvelope[];
     outputRows: readonly TranscriptGroupedEnvelope[];
+    structureRows: readonly TranscriptGroupedEnvelope[];
     activeTurnId: string | null;
     checkpointDiffTurnIds: Set<string>;
     ctoSurface: boolean;
@@ -8867,7 +8884,7 @@ function AgentChatMessageListMain({
       if (patched) {
         previousDrawnSubagentGridRowsRef.current = patched;
         groupedRowsDepsRef.current = { ...prevDeps, presentedRows, outputRows: patched };
-        return { rows: patched, prevRows: prevDeps.outputRows, isTailPatched: true };
+        return { rows: patched, structureRows: prevDeps.structureRows, prevRows: prevDeps.outputRows, isTailPatched: true };
       }
     }
     const turnFolded = applyChatTranscriptTurnFolds(
@@ -8937,6 +8954,7 @@ function AgentChatMessageListMain({
     groupedRowsDepsRef.current = {
       presentedRows,
       outputRows: regrouped,
+      structureRows: regrouped,
       activeTurnId,
       checkpointDiffTurnIds,
       ctoSurface,
@@ -8957,7 +8975,7 @@ function AgentChatMessageListMain({
       wakeTurnFoldIdByTurnEndKey,
       wakeTurnIds,
     };
-    return { rows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
+    return { rows: regrouped, structureRows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
   }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
   const groupedRows = groupedStage.rows;
   // Merge pre-fold member mappings (covers cards inside closed folds so jumps
@@ -9081,7 +9099,7 @@ function AgentChatMessageListMain({
   }, [rowEntranceGate, rowEntranceOpeningRows]);
   const backgroundJobGroupKeyByMemberKey = backgroundJobGroupKeyByMemberKeyRef.current;
   const answerKeyByDuplicateKey = answerKeyByDuplicateKeyRef.current;
-  const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedRows, [
+  const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedStage.structureRows, [
     effectiveSubagentGridKeyByMemberKey,
     backgroundJobGroupKeyByMemberKey,
     answerKeyByDuplicateKey,
@@ -9092,7 +9110,7 @@ function AgentChatMessageListMain({
     backgroundJobGroupKeyByMemberKey,
     effectiveSubagentGridKeyByMemberKey,
     foldIdByHiddenRowKey,
-    groupedRows,
+    groupedStage.structureRows,
     thoughtRunKeyByMember,
   ]);
   const drawnRowKeyIndexRef = useRef(drawnRowKeyIndex);
@@ -9140,6 +9158,10 @@ function AgentChatMessageListMain({
     presented: readonly string[];
     widthStep: number;
   } | null>(null);
+  // The estimates this render replaces, when the column width moved a step: the
+  // rows above the reader all get new heights in one commit (see the list
+  // anchor capture below).
+  let replacedEstimates: ReadonlyMap<string, number> | null = null;
   if (
     lastEstimateSourcesRef.current?.grouped !== groupedRowKeys
     || lastEstimateSourcesRef.current?.presented !== presentedRowKeys
@@ -9147,7 +9169,8 @@ function AgentChatMessageListMain({
   ) {
     const estimates = rowEstimatesRef.current;
     if (estimates.widthStep !== estimateWidthStep) {
-      estimates.byKey.clear();
+      if (estimates.byKey.size > 0) replacedEstimates = estimates.byKey;
+      estimates.byKey = new Map();
       estimates.widthStep = estimateWidthStep;
     }
     for (const list of [presentedRows, groupedRows]) {
@@ -9235,7 +9258,12 @@ function AgentChatMessageListMain({
   // they are. Read here, before the commit replaces the DOM; applied by the
   // list anchor layout effect. Stands down for the paths that place the view
   // themselves: bottom-follow, a fold change, a jump, a restore.
-  if (groupedRowKeysRef.current !== groupedRowKeys) {
+  //
+  // New estimates for the same rows need it as much: opening the tools pane
+  // narrows the column, every unmeasured row above the reader is estimated
+  // taller, and the window drawn at the old scrollTop held rows from many turns
+  // earlier.
+  if (groupedRowKeysRef.current !== groupedRowKeys || replacedEstimates) {
     const container = scrollRef.current;
     if (
       container
@@ -9256,6 +9284,9 @@ function AgentChatMessageListMain({
         .slice(0, 4);
       if (visible.length) {
         const previousKeys = groupedRowKeysRef.current;
+        const previousHeightForKey = (key: string | undefined): number => (
+          (key && !measuredHeights.current.has(key) ? replacedEstimates?.get(key) : undefined) ?? heightForKey(key)
+        );
         let model: PendingListAnchor["model"] = null;
         let windowScrollTop: number | null = null;
         for (const row of visible) {
@@ -9264,7 +9295,7 @@ function AgentChatMessageListMain({
           if (nextIndex < 0) continue;
           const previousOffset = computeRowStartOffsets(
             previousIndex + 1,
-            (index) => heightForKey(previousKeys[index]),
+            (index) => previousHeightForKey(previousKeys[index]),
             timelineRowGapPx,
           )[previousIndex]!;
           const nextOffset = computeRowStartOffsets(
@@ -9498,6 +9529,8 @@ function AgentChatMessageListMain({
     const el = contentWrapperRef.current;
     if (!el || isInParkedSurface(el)) return;
     const width = Math.max(el.clientWidth, toLayoutPx(el.getBoundingClientRect().width));
+    // No box (the tools pane covers the chat at full size) is not a new width.
+    if (width <= 0) return;
     setColumnWidthPx((current) => (movedByAPixel(current, width) ? width : current));
   }, []);
 
@@ -9634,9 +9667,10 @@ function AgentChatMessageListMain({
     }
     let skippedWhileParked = false;
     let unparkFrame = 0;
+    let lastReflowWidth = wrapper.clientWidth;
     const applyContentResize = () => {
-      // One observation, two consumers: bottom-follow and the minimap's gutter
-      // maths. The rail costs no extra observer, and the width setter has a 1px
+      // One observation, three consumers: bottom-follow, the reader's place and
+      // the minimap's gutter maths. The rail costs no extra observer, and the width setter has a 1px
       // deadband so streaming height churn never re-renders for it.
       measureContentColumnWidth();
       // Layout is current in an observer callback, so the pin reads the new
@@ -9645,6 +9679,10 @@ function AgentChatMessageListMain({
       // streamed update a frame late and kept two more frames running after it.
       const el = scrollRef.current;
       if (stickToBottomRef.current && el) pinScrollToBottomNow(el);
+      const width = wrapper.clientWidth;
+      if (width <= 0 || !movedByAPixel(lastReflowWidth, width)) return;
+      lastReflowWidth = width;
+      if (el && !stickToBottomRef.current) holdReaderThroughReflowRef.current?.(el);
     };
     const ro = new ResizeObserver(() => {
       if (isInParkedSurface(wrapper)) {
@@ -10221,52 +10259,65 @@ function AgentChatMessageListMain({
     return byKey;
   }, [groupedRowKeys]);
   /**
-   * What the reader is looking at: an element at the top of the view, held
-   * with its offset in the content when scrolling settles. A row resizing
-   * moves the view by exactly how far that element moved, so growth above
-   * it (an image loading) keeps the reader in place and growth below it
-   * (streamed text) moves nothing. Valid only for the rows it was taken over
-   * and near where it was taken.
+   * What the reader is looking at, taken when scrolling settles and when they
+   * press something. A row resizing moves the view by exactly how far it moved,
+   * so growth above it (an image loading) keeps the reader in place and growth
+   * below it (streamed text) moves nothing.
    */
-  const readerAnchorRef = useRef<{ el: Element; offset: number; scrollTop: number; keys: readonly string[] } | null>(null);
-  const captureReaderAnchor = useCallback(() => {
-    readerAnchorRef.current = null;
+  const readerAnchorRef = useRef<ReaderAnchor | null>(null);
+  const captureReaderAnchor = useCallback((pressed?: Element | null) => {
     const pane = scrollRef.current;
-    if (!pane || stickToBottomRef.current || isInParkedSurface(pane)) return;
-    const box = pane.getBoundingClientRect();
-    const column = contentWrapperRef.current?.getBoundingClientRect();
-    const x = column ? column.left + column.width / 2 : box.left + box.width / 2;
-    // The first element under the view's top smaller than the view: a block
-    // the reader is on, not the row or column that holds it.
-    for (const dy of [4, 40, 96, 180]) {
-      const hit = document.elementFromPoint(x, box.top + dy);
-      if (!hit || !pane.contains(hit) || !hit.closest("[data-chat-row-key]")) continue;
-      const rect = hit.getBoundingClientRect();
-      if (rect.height <= 0 || rect.height >= box.height) continue;
-      readerAnchorRef.current = {
-        el: hit,
-        // Rects are screen pixels under hosted-web zoom; scrollTop is layout pixels.
-        offset: toLayoutPx(rect.top - box.top) + pane.scrollTop,
-        scrollTop: pane.scrollTop,
-        keys: groupedRowKeysRef.current,
-      };
-      return;
-    }
+    readerAnchorRef.current = pane && !stickToBottomRef.current && !isInParkedSurface(pane)
+      ? readReaderAnchor({ pane, column: contentWrapperRef.current, keys: groupedRowKeysRef.current, pressed })
+      : null;
   }, []);
   /** How far the reader's anchor moved in the content since it was taken, or null when it no longer applies. */
   const takeReaderAnchorShift = useCallback((pane: HTMLElement): number | null => {
     const anchor = readerAnchorRef.current;
     if (
-      !anchor
-      || !anchor.el.isConnected
+      !anchor?.el?.isConnected
       || anchor.keys !== groupedRowKeysRef.current
       || Math.abs(pane.scrollTop - anchor.scrollTop) > pane.clientHeight / 2
     ) return null;
-    const offset = toLayoutPx(anchor.el.getBoundingClientRect().top - pane.getBoundingClientRect().top) + pane.scrollTop;
+    const offset = readerAnchorOffset(anchor, pane);
+    if (offset === null) return null;
     const shift = offset - anchor.offset;
     anchor.offset = offset;
     return shift;
   }, []);
+  /**
+   * The column got wider or narrower under a scrolled-up reader: text above
+   * them wraps to a new height, so put what they were on back where they saw
+   * it. Runs in the resize observer, before the reflowed frame paints.
+   */
+  holdReaderThroughReflowRef.current = (pane) => {
+    const anchor = readerAnchorRef.current;
+    if (!anchor || anchor.keys !== groupedRowKeysRef.current || pane.clientHeight <= 0) return;
+    if (scrollRestoreActiveRef.current || readerPointerHeldRef.current) return;
+    const offset = readerAnchorOffset(anchor, pane);
+    if (offset === null) return;
+    const target = Math.max(0, offset - anchor.viewTop);
+    if (movedByAPixel(pane.scrollTop, target)) setScrollTop(writeListScrollTop(pane, target));
+    if (anchor.el && !anchor.el.isConnected) {
+      captureReaderAnchor();
+      return;
+    }
+    anchor.offset = offset;
+    anchor.scrollTop = pane.scrollTop;
+  };
+  /** The rows changed and the view was put back: the anchor now belongs to the new rows. */
+  const rebaseReaderAnchor = useCallback((pane: HTMLElement) => {
+    const anchor = readerAnchorRef.current;
+    const offset = !anchor || anchor.el?.isConnected === false ? null : readerAnchorOffset(anchor, pane);
+    if (!anchor || offset === null) {
+      captureReaderAnchor();
+      return;
+    }
+    anchor.offset = offset;
+    anchor.scrollTop = pane.scrollTop;
+    anchor.viewTop = offset - pane.scrollTop;
+    anchor.keys = groupedRowKeysRef.current;
+  }, [captureReaderAnchor]);
 
   const handleMeasure = useCallback((key: string, height: number) => {
     const index = rowIndexByKey.get(key);
@@ -10451,7 +10502,8 @@ function AgentChatMessageListMain({
   // ── List anchoring ─────────────────────────────────────────────────────
   // When the row list changes under a reader who is scrolled up — an older
   // page prepended, a front trim, a snapshot merge, rows regrouped or removed
-  // above them — keep what they were looking at exactly where it was. The rows
+  // above them, or new height estimates after the column width changed — keep
+  // what they were looking at exactly where it was. The rows
   // on screen were read from the DOM before the commit (`pendingListAnchorRef`,
   // captured during render); here the first of them that is still mounted is
   // read again and scrollTop moves by exactly how far it moved. That is exact
@@ -10495,10 +10547,12 @@ function AgentChatMessageListMain({
       // Nothing moved on screen, but the window may have been sized from the
       // shifted model position; resync it with the real scrollTop.
       if (anchor.windowScrollTop !== null) setScrollTop(el.scrollTop);
-      return;
+    } else {
+      setScrollTop(writeListScrollTop(el, Math.max(0, el.scrollTop + shift)));
     }
-    setScrollTop(writeListScrollTop(el, Math.max(0, el.scrollTop + shift)));
-  }, [groupedRowKeys, measuredRowStartOffsets, pinScrollToBottomNow, writeListScrollTop]);
+    rebaseReaderAnchor(el);
+    // `estimateWidthStep`: new estimates move the rows above the reader too.
+  }, [groupedRowKeys, estimateWidthStep, measuredRowStartOffsets, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
 
   // Apply a pending fold anchor: move scrollTop by exactly how far the anchor
   // row moved, so the fold change reads as happening below/inside the reader's
@@ -10534,6 +10588,7 @@ function AgentChatMessageListMain({
     if (shift !== null && movedByAPixel(0, shift)) {
       setScrollTop(writeListScrollTop(el, el.scrollTop + shift));
     }
+    if (!stickToBottomRef.current) rebaseReaderAnchor(el);
     // Resume bottom-follow when the change left the view at the end: always
     // after a toggle that suspended it, and after a CLOSE even from a detached
     // view — closing can reveal the end without any scroll event. A turn
@@ -10551,7 +10606,7 @@ function AgentChatMessageListMain({
     } else if (pending.wasStuck) {
       markDetachAnchor();
     }
-  }, [groupedRowKeys, markDetachAnchor, measuredRowStartOffsets, onReturnToLatest, pinScrollToBottomNow, writeListScrollTop]);
+  }, [groupedRowKeys, markDetachAnchor, measuredRowStartOffsets, onReturnToLatest, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
 
   // ── Smart-hybrid scroll restore ────────────────────────────────────────
   // Pinned readers come back to the live tail (the bottom-stick path already
@@ -10789,6 +10844,27 @@ function AgentChatMessageListMain({
     };
   }, [resolvedScrollMemoryKey]);
 
+  /** One exact commit, reader anchor and scroll-memory read once scrolling has been quiet. */
+  const armScrollSettle = useCallback(() => {
+    if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
+    scrollSettleTimerRef.current = setTimeout(() => {
+      scrollSettleTimerRef.current = null;
+      const settledScrollTop = lastScrollTopRef.current;
+      setScrollTop(settledScrollTop);
+      captureReaderAnchor();
+      // Refine scroll memory with an exact DOM read once scrolling settles.
+      const settledMemoryKey = resolvedScrollMemoryKeyRef.current;
+      const el = scrollRef.current;
+      if (settledMemoryKey && scrollRestoreSettledRef.current && !scrollRestoreActiveRef.current) {
+        rememberBoundedChatScrollMemory(
+          scrollMemorySnapshotByKeyRef.current,
+          settledMemoryKey,
+          captureScrollMemory(groupedRowKeysRef.current, stickToBottomRef.current, el, settledScrollTop),
+        );
+      }
+    }, SCROLL_SETTLE_COMMIT_MS);
+  }, [captureReaderAnchor, captureScrollMemory]);
+
   const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
     const target = event.currentTarget;
     const previousScrollTop = lastScrollTopRef.current;
@@ -10807,9 +10883,23 @@ function AgentChatMessageListMain({
       programmaticScrollTargetRef.current = null;
       lastScrollClientHeightRef.current = target.clientHeight;
       commitPinnedScrollTop(target.scrollTop);
+      // A jump or a restore took a scrolled-up reader somewhere the anchor does
+      // not describe; the list's own corrections keep it exact.
+      const anchor = readerAnchorRef.current;
+      if (
+        !stickToBottomRef.current
+        && (!anchor || movedByAPixel(anchor.offset - anchor.viewTop, target.scrollTop))
+      ) {
+        // An anchor from before the jump would undo it on the next reflow. A
+        // correction the list made itself wrote this scrollTop on its anchor.
+        if (anchor && movedByAPixel(anchor.scrollTop, target.scrollTop)) readerAnchorRef.current = null;
+        armScrollSettle();
+      }
       return;
     }
     programmaticScrollTargetRef.current = null;
+    // Until the scroll settles and the anchor is taken again, it moves with the view.
+    if (readerAnchorRef.current) readerAnchorRef.current.viewTop -= target.scrollTop - previousScrollTop;
     const nextClientHeight = target.clientHeight;
     const previousClientHeight = lastScrollClientHeightRef.current;
     lastScrollClientHeightRef.current = nextClientHeight;
@@ -10918,23 +11008,7 @@ function AgentChatMessageListMain({
     ) {
       setScrollTop(target.scrollTop);
     }
-    if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
-    scrollSettleTimerRef.current = setTimeout(() => {
-      scrollSettleTimerRef.current = null;
-      const settledScrollTop = lastScrollTopRef.current;
-      setScrollTop(settledScrollTop);
-      captureReaderAnchor();
-      // Refine scroll memory with an exact DOM read once scrolling settles.
-      const settledMemoryKey = resolvedScrollMemoryKeyRef.current;
-      const el = scrollRef.current;
-      if (settledMemoryKey && scrollRestoreSettledRef.current && !scrollRestoreActiveRef.current) {
-        rememberBoundedChatScrollMemory(
-          scrollMemorySnapshotByKeyRef.current,
-          settledMemoryKey,
-          captureScrollMemory(groupedRowKeysRef.current, stickToBottomRef.current, el, settledScrollTop),
-        );
-      }
-    }, SCROLL_SETTLE_COMMIT_MS);
+    armScrollSettle();
     // The scroll memory follows the reader here rather than on a commit: this
     // scroll may never render, and a chat switch can land before the settle
     // commit. Use the cached height model (`skipDomRead`) during active
@@ -10959,7 +11033,7 @@ function AgentChatMessageListMain({
     // A scrollbar drag upward (wheel, keys and touch arm through the scroll direction).
     if (readerPointerHeldRef.current && target.scrollTop < previousScrollTop - 0.5) armOlderHistoryBackfill();
     maybeRequestOlderHistory(target.scrollTop, "reader");
-  }, [armOlderHistoryBackfill, captureReaderAnchor, captureScrollMemory, commitPinnedScrollTop, markDetachAnchor, maybeRequestNewerHistory, maybeRequestOlderHistory, onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon, sessionId]);
+  }, [armOlderHistoryBackfill, armScrollSettle, captureScrollMemory, commitPinnedScrollTop, markDetachAnchor, maybeRequestNewerHistory, maybeRequestOlderHistory, onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon, sessionId]);
 
   /** The reader scrolled up (true) or down (false): starts or ends the re-pin hold. */
   const noteReaderScrollDirection = useCallback((up: boolean) => {
@@ -10996,6 +11070,7 @@ function AgentChatMessageListMain({
   const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     noteReaderScrollIntent();
     readerPointerHeldRef.current = true;
+    if (event.target instanceof Element) captureReaderAnchor(event.target);
     // A middle-click can start autoscroll, which moves the pane after the
     // button is up, until the next press, key or wheel. While it is armed, a
     // scroll down is the reader's.
@@ -11015,7 +11090,7 @@ function AgentChatMessageListMain({
     };
     window.addEventListener("pointerup", release, true);
     window.addEventListener("pointercancel", release, true);
-  }, [noteReaderScrollIntent]);
+  }, [captureReaderAnchor, noteReaderScrollIntent]);
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!SCROLL_KEYS.has(event.key)) return;
@@ -11084,7 +11159,10 @@ function AgentChatMessageListMain({
     [groupedRowKeys, presentedRowKeys, turnFolds, detachAnchorRowKey],
   );
 
-  const groupedRowIndexByKey = useMemo(() => buildDrawnRowKeyIndex(groupedRows), [groupedRows]);
+  const groupedRowIndexByKey = useMemo(
+    () => buildDrawnRowKeyIndex(groupedStage.structureRows),
+    [groupedStage.structureRows],
+  );
   // Collected on the unfolded rows so a closed fold never drops an item (or a
   // reply preview) from the rail, then placed on the drawn rows: an item hidden
   // in a closed fold sits on the fold row and its jump opens the fold.

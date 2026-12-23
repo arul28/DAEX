@@ -38,6 +38,7 @@ import type {
   SessionActivityValue,
   LaneType,
 } from "../../../shared/types";
+import { isAgentChatDroidPermissionMode } from "../../../shared/types/chat";
 import { normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
   createSessionWorkGroupId,
@@ -344,6 +345,9 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(codexApprovalPolicy ? { codexApprovalPolicy: codexApprovalPolicy as TerminalResumeMetadata["launch"]["codexApprovalPolicy"] } : {}),
       ...(codexSandbox ? { codexSandbox: codexSandbox as TerminalResumeMetadata["launch"]["codexSandbox"] } : {}),
       ...(codexConfigSource ? { codexConfigSource: codexConfigSource as TerminalResumeMetadata["launch"]["codexConfigSource"] } : {}),
+      ...(isAgentChatDroidPermissionMode(launchRecord.droidPermissionCeiling)
+        ? { droidPermissionCeiling: launchRecord.droidPermissionCeiling }
+        : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
@@ -1362,12 +1366,19 @@ export function createSessionService({
     return counts;
   };
 
+  // Also the terminals such a chat opened: with no chat row to sit under, each
+  // would stand alone in Work.
   const HIDDEN_CHAT_EXCLUSION_SQL = `not exists (
     select 1
     from session_spawn_lineage slh
-    where slh.session_id = s.id
+    where slh.session_id in (s.id, s.chat_session_id)
       and slh.is_hidden = 1
   )`;
+
+  /** Every chat that is never a Work row (`isHiddenFromWork`): the CTO's, each scout's, each side chat. */
+  const listHiddenChatIds = (): string[] =>
+    db.all<{ id: string }>("select session_id as id from session_spawn_lineage where is_hidden = 1")
+      .map((row) => row.id);
 
   const SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL = `not (
     coalesce(s.settle_override, '') != 'active'
@@ -2189,6 +2200,7 @@ export function createSessionService({
     list,
     upsertSpawnLineage,
     listMissingSpawnLineageSessionIds,
+    listHiddenChatIds,
     listIndexedSubagentIds,
     countSettledNestedSubagents,
 

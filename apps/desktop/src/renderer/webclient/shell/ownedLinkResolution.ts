@@ -37,7 +37,7 @@ function targetRepo(target: DeeplinkTarget): { owner: string; name: string } | n
   if (target.kind === "pr") {
     return target.repoOwner && target.repoName ? { owner: target.repoOwner, name: target.repoName } : null;
   }
-  if (target.kind === "session" || target.kind === "lane") {
+  if (target.kind === "session" || target.kind === "lane" || (target.kind === "call" && target.targetKind === "session")) {
     const envelope = target.envelope;
     return envelope?.repoOwner && envelope.repoName
       ? { owner: envelope.repoOwner, name: envelope.repoName }
@@ -318,15 +318,20 @@ export async function resolveOwnedLink(
   }
 
   const done = { ok: true as const, path: targetToWebPath(target), targetId, projectId: project.id };
-  if (target.kind !== "session" && target.kind !== "lane") return done;
+  const sessionTarget = target.kind === "session"
+    ? target
+    : target.kind === "call" && target.targetKind === "session"
+      ? target
+      : null;
+  if (!sessionTarget && target.kind !== "lane") return done;
 
-  const entity = target.kind === "session" ? "chat" : "lane";
+  const entity = sessionTarget ? "chat" : "lane";
   deps.onStage({ kind: "finding", entity, projectName });
   let exists: boolean | null;
   try {
-    exists = target.kind === "session"
-      ? await deps.sessionExists(target.sessionId)
-      : await deps.laneExists(target.laneId);
+    exists = sessionTarget
+      ? await deps.sessionExists(sessionTarget.sessionId)
+      : await deps.laneExists((target as Extract<DeeplinkTarget, { kind: "lane" }>).laneId);
   } catch {
     exists = null;
   }

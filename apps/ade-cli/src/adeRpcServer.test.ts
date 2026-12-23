@@ -4748,6 +4748,10 @@ describe("adeRpcServer", () => {
       if (sessionId === "chat-1") return ownChat;
       return null;
     });
+    fixture.runtime.agentChatService = {
+      ...fixture.runtime.agentChatService,
+      getPermissionCeiling: vi.fn(() => "auto-edit"),
+    };
     const lane1Cwd = path.resolve(fixture.runtime.laneService.getLaneWorktreePath("lane-1"));
     const lane2Cwd = path.resolve(fixture.runtime.laneService.getLaneWorktreePath("lane-2"));
     const outsideCwd = path.resolve(fixture.runtime.projectRoot, "..", "outside-project");
@@ -4875,6 +4879,7 @@ describe("adeRpcServer", () => {
       target: "cli",
       mode: "resume",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const importedOwnCliFork = await callTool(handler, "run_ade_action", {
@@ -4896,6 +4901,7 @@ describe("adeRpcServer", () => {
       target: "cli",
       mode: "fork",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const importedOwnChat = await callTool(handler, "run_ade_action", {
@@ -4907,6 +4913,8 @@ describe("adeRpcServer", () => {
         laneId: "lane-1",
         target: "chat",
         mode: "resume",
+        // The runtime's field: a caller cannot raise its own access.
+        permissionCeiling: "full-auto",
       },
     });
     expect(importedOwnChat?.isError).toBeUndefined();
@@ -4917,6 +4925,7 @@ describe("adeRpcServer", () => {
       target: "chat",
       mode: "resume",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const deniedOtherLaneImport = await callTool(handler, "run_ade_action", {
@@ -4947,8 +4956,11 @@ describe("adeRpcServer", () => {
     fixture.runtime.laneService.list.mockImplementation(async () => [primary, ...lanes]);
     fixture.runtime.laneService.getLaneWorktreePath.mockImplementation((laneId: string) =>
       laneId === "lane-primary" ? projectRoot : lanes.find((lane: { id: string }) => lane.id === laneId)?.worktreePath);
-    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) =>
-      sessionId === "chat-p" ? { id: "chat-p", laneId: "lane-primary", chatSessionId: "chat-p" } : null);
+    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => ({
+      "chat-p": { id: "chat-p", laneId: "lane-primary", chatSessionId: "chat-p" },
+      "shell-p": { id: "shell-p", laneId: "lane-primary" },
+      "shell-1": { id: "shell-1", laneId: "lane-1" },
+    })[sessionId] ?? null);
     const list = vi.fn(async (args?: { sessionId?: string }) => [
       { provider: "qwen", id: "root-qwen", cwd: path.join(projectRoot, "apps"), title: "Root", preview: "root" },
       // Tracked by an ADE terminal: only an exact lookup returns it.
@@ -4964,38 +4976,27 @@ describe("adeRpcServer", () => {
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
     await initialize(handler, { callerId: "agent-p", role: "agent", chatSessionId: "chat-p" });
 
-    const listed = await callTool(handler, "run_ade_action", { domain: "external-sessions", action: "list", args: {} });
+    const act = (action: string, args: Record<string, unknown>) =>
+      callTool(handler, "run_ade_action", { domain: "external-sessions", action, args });
+    const listed = await act("list", {});
     expect(JSON.stringify(listed)).toContain("root-qwen");
     expect(JSON.stringify(listed)).not.toContain("child-qwen");
     expect(JSON.stringify(listed)).not.toContain("removed-qwen");
     for (const sessionId of ["child-qwen", "removed-qwen"]) {
-      const denied = await callTool(handler, "run_ade_action", {
-        domain: "external-sessions",
-        action: "getDetail",
-        args: { provider: "qwen", sessionId },
-      });
-      expect(denied.isError).toBe(true);
+      expect((await act("getDetail", { provider: "qwen", sessionId })).isError).toBe(true);
     }
-    const own = await callTool(handler, "run_ade_action", {
-      domain: "external-sessions",
-      action: "getDetail",
-      args: { provider: "qwen", sessionId: "root-qwen" },
-    });
-    expect(own?.isError).toBeUndefined();
+    // What a shell printed is the match input, so the shell must be in this lane too.
+    list.mockClear();
+    expect((await act("list", { ranInTerminal: true, sessionId: "shell-p" }))?.isError).toBeUndefined();
+    expect((await act("list", { ranInTerminal: true, sessionId: "shell-1" })).isError).toBe(true);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect((await act("getDetail", { provider: "qwen", sessionId: "root-qwen" }))?.isError).toBeUndefined();
     expect(getDetail).toHaveBeenCalledTimes(1);
     // A chat copy moves the transcript into this lane; it needs ownership too.
-    const copied = await callTool(handler, "run_ade_action", {
-      domain: "external-sessions",
-      action: "import",
-      args: { provider: "qwen", sessionId: "child-qwen", target: "chat", mode: "fork" },
-    });
+    const copied = await act("import", { provider: "qwen", sessionId: "child-qwen", target: "chat", mode: "fork" });
     expect(copied.isError).toBe(true);
     expect(importExternalSession).not.toHaveBeenCalled();
-    const tracked = await callTool(handler, "run_ade_action", {
-      domain: "external-sessions",
-      action: "import",
-      args: { provider: "qwen", sessionId: "tracked-qwen", target: "cli", mode: "resume" },
-    });
+    const tracked = await act("import", { provider: "qwen", sessionId: "tracked-qwen", target: "cli", mode: "resume" });
     expect(tracked?.isError).toBeUndefined();
     expect(importExternalSession).toHaveBeenCalledTimes(1);
   });

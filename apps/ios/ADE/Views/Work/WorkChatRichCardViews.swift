@@ -454,7 +454,7 @@ struct WorkToolCardView: View, @MainActor Equatable {
                       label: source.label,
                       systemImage: "safari",
                       tint: ADEColor.workingText,
-                      action: { openURL(source.url) }
+                      action: { if !workOpenGitHubLink(source.url) { openURL(source.url) } }
                     )
                     .accessibilityLabel("Open \(source.title ?? source.label)")
                   }

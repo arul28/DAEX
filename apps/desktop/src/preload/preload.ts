@@ -6422,6 +6422,14 @@ const ptyExitEventFanout = createIpcEventFanout<PtyExitEvent>(IPC.ptyExit);
 // its own callback, so two subscriptions of one function stay two.
 const laneLifecycleEventFanout = createIpcEventFanout<LaneLifecycleEvent>(IPC.lanesLifecycleEvent);
 const cloudStatusChangedFanout = createIpcEventFanout<unknown>(IPC.cloudStatusChanged);
+const githubStatusChangedFanout = createIpcEventFanout<GitHubStatus>(
+  IPC.githubStatusChanged,
+  () => {
+    githubStatusCache.clear();
+    githubRemoteStatusCache.clear();
+    githubAppInstallationStatusCache.clear();
+  },
+);
 const cloudExternalApprovalsFanout = createIpcEventFanout<CloudExternalApprovalRequest[]>(IPC.cloudExternalApprovalsChanged);
 // A sign-in or sign-out, another account, or a computer that rested and saved
 // again: the ADE Cloud reads kept for this window are stale. The one fanout
@@ -15141,20 +15149,11 @@ const adeBridge = {
     onStatusChanged: (cb: (status: GitHubStatus) => void, pin?: OpenProjectBinding | null): (() => void) => {
       const removePinned = subscribePinnedFanoutEvents(pin, remoteGitHubStatusChangedFanout, cb, "github.onStatusChanged");
       if (removePinned) return removePinned;
-      const listener = (
-        _event: Electron.IpcRendererEvent,
-        payload: GitHubStatus,
-      ) => {
-        githubStatusCache.clear();
-        githubRemoteStatusCache.clear();
-        githubAppInstallationStatusCache.clear();
-        cb(payload);
-      };
-      ipcRenderer.on(IPC.githubStatusChanged, listener);
+      const removeLocal = githubStatusChangedFanout((status) => cb(status));
       const removeRemote = subscribeRemoteGitHubStatusChangedEvents(cb);
       return () => {
         removeRemote();
-        ipcRenderer.removeListener(IPC.githubStatusChanged, listener);
+        removeLocal();
       };
     },
   },

@@ -40,6 +40,7 @@ import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { RuntimeProcessSummary, SessionActivityReport } from "./sessions";
 import type { SubagentCapability } from "../subagentCapabilities";
 import type { ChatGoal } from "../chatGoals";
+import type { PermissionLevel } from "../permissionLadder";
 import { providerDisplayLabel } from "../pendingInputLabels";
 import {
   PROFILE_PROVIDER_IDS,
@@ -5479,6 +5480,10 @@ export type AgentChatImportExternalSessionArgs = {
   sourceModel?: string | null;
   /** The thinking level the source session ran with; kept when the model is. */
   sourceReasoningEffort?: string | null;
+  /** The permission mode the source session last ran in, kept by the chat. */
+  sourcePermissionMode?: AgentChatPermissionMode | null;
+  /** The access of the agent that imports: the chat gets no more. The runtime sets it, never a caller. */
+  permissionCeiling?: PermissionLevel | null;
   /**
    * The provider account the imported ADE chat should run on, when the user
    * picked one. Omitted keeps the chat on ADE's default account for the

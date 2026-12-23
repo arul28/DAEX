@@ -256,6 +256,8 @@ struct WorkRootSyncInputs: Equatable {
   var chatLaunchRevision = 0
   /// Side chats opened or ended live: the rows' marks and hiding follow.
   var sideChatRevision = 0
+  /// A chat found to be a scout's leaves the list, also after it was built.
+  var knownIdentitySessionIds: Set<String> = []
   var pendingChatCreations: [PendingChatCreation] = []
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
@@ -334,6 +336,7 @@ struct WorkRootSyncInputs: Equatable {
     rosterLiveOnConnection = sync.rosterLiveOnConnection
     chatLaunchRevision = sync.chatLaunchRevision
     sideChatRevision = sync.sideChatRevision
+    knownIdentitySessionIds = sync.knownIdentitySessionIds
     pendingChatCreations = sync.pendingChatCreations
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds

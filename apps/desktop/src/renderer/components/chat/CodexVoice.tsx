@@ -9,6 +9,7 @@ import type {
 } from "../../../shared/types";
 import {
   codexPlanIncludesVoice,
+  resolveVoiceEngine,
   type CodexVoicePreferences,
   type VoiceEngine,
 } from "../../../shared/codexVoice";
@@ -19,6 +20,7 @@ import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { playVoiceCue } from "./voiceCues";
+import { useLiveSurfaceWatch } from "./useLiveSurfaceWatch";
 import "../settings/VoiceSettingsSection.css";
 import { connectGeminiVoiceWebRTC } from "./geminiVoiceTransport";
 import {
@@ -58,11 +60,12 @@ export type CodexVoiceController = {
   idleSecondsLeft: number | null;
   canLookAtSurface: boolean;
   lookingAtSurface: boolean;
+  watchingSurface: boolean;
   start: () => void;
   stop: () => void;
   toggleMute: () => void;
   stayOnCall: () => void;
-  lookAtSurface: () => void;
+  toggleWatchSurface: () => void;
   /** Pass the result in memory to CodexVoiceTransfer.Provider around the destination composer. */
   detach: () => ExistingVoiceCall | null;
 };
@@ -114,7 +117,9 @@ export function useCodexVoice({
   const existingCall = React.useContext(CodexVoiceTransfer);
 
   const [phase, setPhase] = useState<Phase>("idle");
-  const [activeEngine, setActiveEngine] = useState<VoiceEngine>(isWebClientMode() ? "daex" : preferences.engine);
+  const [activeEngine, setActiveEngine] = useState<VoiceEngine>(
+    isWebClientMode() ? "daex" : (preferences.engine === "codex" ? "codex" : "daex"),
+  );
   const [fallbackFrom, setFallbackFrom] = useState<VoiceEngine | null>(null);
   const [muted, setMuted] = useState(false);
   const [startedAt, setStartedAt] = useState<number | null>(null);
@@ -124,7 +129,6 @@ export function useCodexVoice({
   const [captions, setCaptions] = useState<AgentChatCodexRealtimeCaption[]>([]);
   const [activity, setActivity] = useState<VoiceBarActivity | null>(null);
   const [idleSecondsLeft, setIdleSecondsLeft] = useState<number | null>(null);
-  const [lookingAtSurface, setLookingAtSurface] = useState(false);
   const [browserSurfaceOpen, setBrowserSurfaceOpen] = useState(false);
 
   const connectionRef = useRef<VoiceConnection | null>(null);
@@ -150,7 +154,19 @@ export function useCodexVoice({
   const phaseRef = useRef<Phase>(phase);
   phaseRef.current = phase;
 
+  const {
+    lookingAtSurface,
+    watchingSurface,
+    toggleWatchSurface,
+    stopLiveWatch,
+  } = useLiveSurfaceWatch({
+    connectionRef,
+    mutedRef,
+    onActivity: setActivity,
+  });
+
   const resetUiState = useCallback(() => {
+    stopLiveWatch(false);
     phaseRef.current = "idle";
     setPhase("idle");
     setFallbackFrom(null);
@@ -162,9 +178,8 @@ export function useCodexVoice({
     setCaptions([]);
     setActivity(null);
     setIdleSecondsLeft(null);
-    setLookingAtSurface(false);
     setBrowserSurfaceOpen(false);
-  }, []);
+  }, [stopLiveWatch]);
 
   const stopPendingStream = useCallback(() => {
     const stream = pendingStreamRef.current;
@@ -846,46 +861,46 @@ export function useCodexVoice({
     pendingStreamRef.current = stream;
 
     const preferred = isWebClientMode() ? "daex" : preferencesRef.current.engine;
+    const plan = resolveVoiceEngine(preferred, { daexReady, codexReady });
+    const explicitFallbackSource = (from: VoiceEngine): VoiceEngine | null => (preferred === "auto" ? null : from);
     try {
-      if (preferred === "daex") {
-        if (daexReady) {
-          const result = await startDaexEngine(activeSessionId, stream, attempt, null);
-          if (result.ok) return;
-          if (!result.allowFallback || !codexReady || attemptRef.current !== attempt) {
-            stream.getTracks().forEach((track) => track.stop());
-            if (attemptRef.current === attempt) {
-              stopPendingStream();
-              resetUiState();
-              onErrorRef.current?.(`Voice could not start: ${result.reason}`);
-            }
-            return;
+      if (plan.primary === "daex") {
+        const result = await startDaexEngine(
+          activeSessionId,
+          stream,
+          attempt,
+          plan.primaryIsExplicitFallback ? "codex" : null,
+        );
+        if (result.ok) return;
+        if (!result.allowFallback || plan.fallback !== "codex" || attemptRef.current !== attempt) {
+          stream.getTracks().forEach((track) => track.stop());
+          if (attemptRef.current === attempt) {
+            stopPendingStream();
+            resetUiState();
+            onErrorRef.current?.(`Voice could not start: ${result.reason}`);
           }
-          await startCodexEngine(activeSessionId, stream, attempt, "daex");
           return;
         }
-        if (codexReady) {
-          await startCodexEngine(activeSessionId, stream, attempt, "daex");
+        await startCodexEngine(activeSessionId, stream, attempt, explicitFallbackSource("daex"));
+        return;
+      }
+      if (plan.primary === "codex") {
+        try {
+          await startCodexEngine(
+            activeSessionId,
+            stream,
+            attempt,
+            plan.primaryIsExplicitFallback ? "daex" : null,
+          );
           return;
-        }
-      } else {
-        if (codexReady) {
-          try {
-            await startCodexEngine(activeSessionId, stream, attempt, null);
-            return;
-          } catch (codexErr) {
-            if (!daexReady || attemptRef.current !== attempt) throw codexErr;
-            const fallbackRes = await startDaexEngine(activeSessionId, stream, attempt, "codex");
-            if (fallbackRes.ok) return;
-            throw codexErr;
-          }
-        }
-        if (daexReady) {
-          const res = await startDaexEngine(activeSessionId, stream, attempt, "codex");
-          if (res.ok) return;
-          throw new Error(res.reason);
+        } catch (codexErr) {
+          if (plan.fallback !== "daex" || attemptRef.current !== attempt) throw codexErr;
+          const fallbackRes = await startDaexEngine(activeSessionId, stream, attempt, explicitFallbackSource("codex"));
+          if (fallbackRes.ok) return;
+          throw codexErr;
         }
       }
-      throw new Error("No voice engine is signed in or configured. Check Settings → Voice.");
+      throw new Error("No voice backend is signed in or configured. Check Settings → Voice.");
     } catch (error) {
       logVoice("start failed", error);
       stream.getTracks().forEach((track) => track.stop());
@@ -921,68 +936,6 @@ export function useCodexVoice({
     setIdleSecondsLeft(null);
   }, []);
 
-  const lookAtSurface = useCallback(async () => {
-    const connection = connectionRef.current;
-    const geminiTool = connection?.api.codex.geminiTool;
-    const activeToken = connection?.token;
-    if (!connection || connection.engine !== "daex" || !activeToken || connection.media?.kind !== "daex" || !geminiTool) return;
-    if (lookingAtSurface) return;
-    setLookingAtSurface(true);
-    connection.lastActivityAt = Date.now();
-    const pending: VoiceBarActivity = { kind: "surface", label: "Looking at open surface…", running: true, updatedAt: Date.now() };
-    connection.activity = pending;
-    setActivity(pending);
-    playVoiceCue("lookup", { enabled: connection.soundCues, muted: mutedRef.current });
-    try {
-      const res = await withChatPin(connection.pin, (chatPin) => geminiTool({
-        sessionId: connection.sessionId,
-        token: activeToken,
-        callId: `eye_${Date.now()}`,
-        name: "look_at_surface",
-        arguments: { surface: "auto" },
-      }, chatPin));
-      if (connection.closed || connectionRef.current !== connection) return;
-      connection.lookupCount += 1;
-      connection.lastActivityAt = Date.now();
-      if (res.videoFrame && connection.media?.kind === "daex") {
-        await connection.media.handle.sendVideoFrame({
-          mimeType: res.videoFrame.mimeType,
-          dataBase64: res.videoFrame.dataBase64,
-        });
-        if (connection.closed || connectionRef.current !== connection) return;
-        await connection.media.handle.sendInput(
-          "silent",
-          `[DAEX] The user shared a fresh frame from ${res.videoFrame.surfaceLabel}. Briefly describe anything notable if they ask.`,
-        );
-      }
-      if (connection.closed || connectionRef.current !== connection) return;
-      const done: VoiceBarActivity = {
-        kind: "surface",
-        label: res.lookup.label,
-        detail: res.lookup.detail,
-        running: false,
-        ok: res.ok,
-        updatedAt: Date.now(),
-      };
-      connection.activity = done;
-      setActivity(done);
-    } catch (error) {
-      if (connection.closed || connectionRef.current !== connection) return;
-      const failed: VoiceBarActivity = {
-        kind: "surface",
-        label: "Surface look failed",
-        detail: cleanError(error).slice(0, 48),
-        running: false,
-        ok: false,
-        updatedAt: Date.now(),
-      };
-      connection.activity = failed;
-      setActivity(failed);
-    } finally {
-      setLookingAtSurface(false);
-    }
-  }, [lookingAtSurface]);
-
   // Check once when a DAEX Voice call goes live whether a DAEX Browser tab is open
   // so the [👁] eyes button appears for browser tabs as well as App Control / simulators.
   useEffect(() => {
@@ -1013,11 +966,12 @@ export function useCodexVoice({
     idleSecondsLeft,
     canLookAtSurface,
     lookingAtSurface,
+    watchingSurface,
     start: startVoice,
     stop,
     toggleMute,
     stayOnCall,
-    lookAtSurface: () => void lookAtSurface(),
+    toggleWatchSurface: () => void toggleWatchSurface(),
     detach,
   }), [
     activeEngine,
@@ -1028,7 +982,6 @@ export function useCodexVoice({
     detach,
     fallbackFrom,
     idleSecondsLeft,
-    lookAtSurface,
     lookingAtSurface,
     micLevel,
     muted,
@@ -1039,6 +992,8 @@ export function useCodexVoice({
     stayOnCall,
     stop,
     toggleMute,
+    toggleWatchSurface,
+    watchingSurface,
     working,
   ]);
 }

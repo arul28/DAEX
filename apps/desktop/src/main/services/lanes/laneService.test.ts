@@ -3503,8 +3503,15 @@ describe("laneService - branchSwitch", () => {
     };
   }
 
-  function makeBswService(db: any, projectRoot: string, projectId: string) {
+  function makeBswService(db: any, projectRoot: string, projectId: string, ctoChatId?: string) {
     return createLaneService({
+      teardownDeps: {
+        agentChatService: {
+          countActiveForLane: () => 0,
+          disposeForLane: async () => 0,
+          sessionIdentityKeyNow: (id) => id === ctoChatId ? "cto" : null,
+        },
+      },
       db,
       projectRoot,
       projectId,
@@ -3534,6 +3541,12 @@ describe("laneService - branchSwitch", () => {
            values (?, ?, ?, ?, ?, ?, ?)`,
           ["term-1", "lane-src", 1, "shell", BSW_NOW, "running", path.join(repoRoot, "t.log")],
         );
+        // The CTO's chat never ends: counting it would ask before every switch.
+        db.run(
+          `insert into terminal_sessions(id, lane_id, tracked, title, started_at, status, transcript_path, tool_type)
+           values ('cto-chat', 'lane-src', 1, 'CTO', ?, 'running', '/tmp/cto.log', 'claude-chat')`,
+          [BSW_NOW],
+        );
 
         vi.mocked(runGit).mockImplementation(makeRunGitResponder((args, opts) => {
           if (args[0] === "show-ref" && args[1] === "--verify" && args[2] === "--quiet") {
@@ -3545,15 +3558,14 @@ describe("laneService - branchSwitch", () => {
           return null;
         }) as any);
 
-        const service = makeBswService(db, repoRoot, "proj-1");
+        const service = makeBswService(db, repoRoot, "proj-1", "cto-chat");
         const preview = await service.previewBranchSwitch({ laneId: "lane-src", branchName: "feature/target" });
 
         expect(preview.laneId).toBe("lane-src");
         expect(preview.dirty).toBe(true);
         expect(preview.duplicateLaneId).toBe("lane-other");
         expect(preview.duplicateLaneName).toBe("Other Lane");
-        expect(preview.activeWork.length).toBeGreaterThanOrEqual(1);
-        expect(preview.activeWork.some((w) => w.kind === "terminal")).toBe(true);
+        expect(preview.activeWork.map((w) => [w.kind, w.id])).toEqual([["terminal", "term-1"]]);
         expect(preview.targetBranchRef).toBe("feature/target");
         expect(preview.mode).toBe("existing");
       } finally {

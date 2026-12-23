@@ -194,6 +194,7 @@ import {
   missingCliFlagValueArgs,
   legacyDroidLaunchLineSettings,
   withDroidSettingsFile,
+  droidCeilingAfterPick,
   quotePowerShellArg,
   resolveWindowsShellLaunchFields,
   resolveWindowsShellKind,
@@ -6783,6 +6784,7 @@ export function createPtyService({
       clearTimeout(entry.startupTimer);
       entry.startupTimer = null;
     }
+    entry.signInScreenWatchStop?.();
     flushResumeCommandScan(entry);
     if (entry.initialInputTimer) {
       clearTimeout(entry.initialInputTimer);
@@ -12635,11 +12637,13 @@ export function createPtyService({
       const overrides = resumeLaunchOverrides(args);
       const resetsStoredCodexPermissionProfile = provider === "codex"
         && overrides.permissionMode !== undefined;
+      const droidCeiling = droidCeilingAfterPick(resumableSession.resumeMetadata?.launch, overrides.permissionMode);
       const launchOverridePatch = {
         ...(overrides.model !== undefined ? { model: overrides.model } : {}),
         ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
         ...(overrides.fastMode !== undefined ? { fastMode: overrides.fastMode } : {}),
         ...(overrides.permissionMode !== undefined ? { permissionMode: overrides.permissionMode } : {}),
+        ...(overrides.permissionMode !== undefined && droidCeiling ? { droidPermissionCeiling: droidCeiling } : {}),
         ...(overrides.codexApprovalPolicy !== undefined
           ? { codexApprovalPolicy: overrides.codexApprovalPolicy }
           : resetsStoredCodexPermissionProfile
@@ -12936,11 +12940,13 @@ export function createPtyService({
       }
       if (metadata) {
         const resetsCodexProfile = provider === "codex" && overrides.permissionMode !== undefined;
+        const droidCeiling = droidCeilingAfterPick(metadata.launch, overrides.permissionMode);
         const launchPatch = {
           ...(overrides.model !== undefined ? { model: overrides.model } : {}),
           ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
           ...(overrides.fastMode !== undefined ? { fastMode: overrides.fastMode } : {}),
           ...(overrides.permissionMode !== undefined ? { permissionMode: overrides.permissionMode } : {}),
+          ...(overrides.permissionMode !== undefined && droidCeiling ? { droidPermissionCeiling: droidCeiling } : {}),
           ...(overrides.codexApprovalPolicy !== undefined
             ? { codexApprovalPolicy: overrides.codexApprovalPolicy }
             : resetsCodexProfile ? { codexApprovalPolicy: null } : {}),
@@ -14381,6 +14387,7 @@ export function createPtyService({
         clearTimeout(entry.startupTimer);
         entry.startupTimer = null;
       }
+      entry.signInScreenWatchStop?.();
       flushResumeCommandScan(entry);
       if (entry.initialInputTimer) {
         clearTimeout(entry.initialInputTimer);

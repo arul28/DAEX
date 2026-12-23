@@ -101,7 +101,8 @@ const TOOL_WAIT_MS = 15 * 60_000;
 const JOB_WAIT_MS = 35 * 60_000;
 /**
  * A long build's answer names its job (`Next: job_status {job_id: "…"}`), and
- * one still running says to call job_status again (or job_cancel). The job id
+ * one still running says to call job_status again (or job_cancel), or names the
+ * job once more in that same line. The job id
  * is read with any quoting, so a reworded hint still follows the job.
  */
 const JOB_PATTERN = /Next:\s*job_status\W{0,8}\{?\s*["']?job_id["']?\s*[:=]\s*["']([A-Za-z0-9_.:-]+)["']/;
@@ -195,7 +196,10 @@ export function isNomacJobStillRunning(answer: NomacAnswer, result: CloudPhoneTo
   // Inspect only the tail directive lines (last 6 non-empty lines) so build log output mentioning "job_cancel" can't false-positive.
   const tailLines = result.text.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
   if (tailLines.some((line) => TERMINAL_JOB_TEXT.test(line))) return false;
-  return STILL_RUNNING.test(tailLines.join("\n"));
+  // A finished job is never handed back, so the hint alone means it still runs.
+  // Read as finished, an unfinished test run came back as a pass.
+  const tail = tailLines.join("\n");
+  return STILL_RUNNING.test(tail) || JOB_PATTERN.test(tail);
 }
 
 type NomacAnswer = { status: number; body: Record<string, unknown> | null };

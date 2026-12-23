@@ -287,6 +287,10 @@ final class GitHubIssuesMenuAvailability {
 
 // MARK: - Store
 
+struct GitHubIssueComputerChangedError: LocalizedError {
+  var errorDescription: String? { "This phone is on another computer now. Try again." }
+}
+
 @MainActor
 final class GitHubIssuesPaneStore: ObservableObject {
   enum Phase: Equatable {
@@ -310,8 +314,10 @@ final class GitHubIssuesPaneStore: ObservableObject {
 
   private let sync: SyncService
 
-  init(sync: SyncService) {
+  /// `repo`: a repository already known (an issue link's), so none is detected.
+  init(sync: SyncService, repo: GitHubRepoRefDTO? = nil) {
     self.sync = sync
+    self.repo = repo
   }
 
   var visibleIssues: [GitHubIssueRow] {
@@ -366,10 +372,30 @@ final class GitHubIssuesPaneStore: ObservableObject {
     }
   }
 
+  /// The computer `canWrite` is about: its GitHub sign-in does the edits.
+  private var writeAccessMachineKey: String?
+
   func refreshWriteAccess() async {
     guard let repo else { return }
-    if let access = try? await sync.fetchGitHubIssueWriteAccess(repo) {
+    let machineKey = sync.focusedMachineKey
+    if machineKey != writeAccessMachineKey { canWrite = nil }
+    if let access = try? await sync.fetchGitHubIssueWriteAccess(repo), sync.focusedMachineKey == machineKey {
       canWrite = access.writeSource != nil
+      writeAccessMachineKey = machineKey
+    }
+  }
+
+  /// For an open issue: asks when the answer is not there, or is another computer's.
+  func ensureWriteAccess() async {
+    if canWrite == nil || sync.focusedMachineKey != writeAccessMachineKey { await refreshWriteAccess() }
+  }
+
+  /// Call right before an edit goes out: it is made with the computer's GitHub
+  /// sign-in, so it stops when the phone moved to another computer since
+  /// `canWrite` was answered.
+  func requireWriteAccess() throws {
+    guard canWrite == true, sync.focusedMachineKey == writeAccessMachineKey else {
+      throw GitHubIssueComputerChangedError()
     }
   }
 

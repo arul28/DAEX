@@ -11,7 +11,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -40,6 +40,7 @@ import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKep
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import type { AgentChatSetFallbackChainArgs } from "../../../../desktop/src/shared/chatFallbackChain";
 import { isCtoNotesFile } from "../../../../desktop/src/shared/types/cto";
+import { hiddenChatMarker } from "../../../../desktop/src/shared/types/sessions";
 import { parseGitHubIssueListState } from "../../../../desktop/src/shared/githubIssueList";
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
@@ -390,7 +391,7 @@ import {
 import type { PushPublisherService } from "../push/pushPublisherService";
 import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
-import { openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
+import { DESKTOP_NOT_ANSWERING_MESSAGE, openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
 import type { ComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { ComputerUseArtifactListArgs } from "../../../../desktop/src/shared/types";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
@@ -2715,12 +2716,13 @@ function parseListExternalSessionsArgs(value: Record<string, unknown>): SyncList
     if (typeof value.limit !== "number" || !Number.isFinite(value.limit)) {
       throw new Error("work.listExternalSessions limit must be a finite number.");
     }
-    result.limit = Math.max(1, Math.min(100, Math.floor(value.limit)));
+    result.limit = Math.max(1, Math.min(200, Math.floor(value.limit)));
   }
   if (value.sessionId != null) {
     if (typeof value.sessionId !== "string") throw new Error("work.listExternalSessions sessionId must be a string.");
     result.sessionId = value.sessionId.trim();
   }
+  if (value.ranInTerminal === true) result.ranInTerminal = true;
   return result;
 }
 
@@ -2747,6 +2749,7 @@ function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImp
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(typeof value.fastMode === "boolean" ? { fastMode: value.fastMode } : {}),
     ...(asTrimmedString(value.permissionMode) ? { permissionMode: asTrimmedString(value.permissionMode)! } : {}),
+    ...(asTrimmedString(value.accountId) ? { accountId: asTrimmedString(value.accountId)! } : {}),
   };
 }
 
@@ -2837,6 +2840,10 @@ function projectChatLineage(
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    // A chat the CTO or a scout started links to that page, never to a chat row.
+    ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
+    ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),
+    ...hiddenChatMarker(chat),
   };
 }
 
@@ -2909,17 +2916,24 @@ async function getRemoteWorkSession(
   // Runtime fields are projected for running rows only; a closed row must not
   // borrow a live `runtimeState` (or a leftover pending input) from its summary.
   let projected = false;
-  if (enriched.status === "running" && isChatToolType(enriched.toolType)) {
+  if (isChatToolType(enriched.toolType)) {
+    let chat: AgentChatSessionSummary | null = null;
     try {
-      const chat = await args.agentChatService?.getSessionSummary(enriched.id);
-      if (chat) {
-        enriched = projectChatOntoSession(enriched, chat);
-        projected = true;
-      }
+      chat = await args.agentChatService?.getSessionSummary(enriched.id) ?? null;
     } catch {
       // Detail reads should still return the persisted session if chat state
       // hydration fails during runtime restart/recovery.
     }
+    if (!chat) {
+      enriched = { ...enriched, ...await readHiddenChatMarker(args.agentChatService, enriched.id, args.logger) };
+    } else if (enriched.status === "running") {
+      enriched = projectChatOntoSession(enriched, chat);
+      projected = true;
+    } else {
+      enriched = projectChatLineage(enriched, chat);
+    }
+  } else {
+    enriched = { ...enriched, ...await hiddenOwnerMarker(args.agentChatService, enriched, args.logger) };
   }
   // A chat row's stored `status: "running"` is not turn liveness. With no
   // summary to project, a row that carries a failure marker is read as resting
@@ -4412,7 +4426,7 @@ async function buildLaneListSnapshots(
   options: ListLanesArgs = {},
 ): Promise<LaneListSnapshot[]> {
   const [rawSessions, chatSessions, stateSnapshots, batchAssessment] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ limit: 500 })),
+    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ limit: 500 }))),
     args.agentChatService?.listSessions(undefined, { includeAutomation: true }).catch(() => [])
       ?? Promise.resolve([]),
     Promise.resolve(args.laneService.listStateSnapshots()),
@@ -4476,7 +4490,7 @@ async function buildLaneDetailPayload(
     overlaps,
     envInitProgress,
   ] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ laneId, limit: 200 })),
+    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ laneId, limit: 200 }))),
     args.agentChatService?.listSessions(laneId, { includeAutomation: true }).catch(() => []) ?? Promise.resolve([]),
     Promise.resolve(args.laneService.getStateSnapshot(laneId)),
     args.gitService?.listRecentCommits({ laneId, limit: 20 }) ?? Promise.resolve([]),
@@ -7065,7 +7079,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       const tabId = requireString(payload.tabId, "workTools.closeBrowserTab requires tabId.");
       const browser = args.builtInBrowserService;
       if (!browser) throw new Error("The browser isn't available on this machine.");
-      const state = await workToolsStateService.getLaneState({ laneId });
+      const state = await workToolsStateService.getLaneState({ laneId }, { askDesktopNow: true });
+      if (state.browserUnavailable === "error") throw new Error(DESKTOP_NOT_ANSWERING_MESSAGE);
       if (!state.browser) {
         throw new Error(`${BRAND.NAME} Desktop isn't showing this project's browser right now, so the tab can't be closed from here.`);
       }
@@ -8110,7 +8125,10 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, never from the payload: it ties a stream
+    // ticket and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 

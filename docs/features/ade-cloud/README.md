@@ -447,6 +447,11 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   chat. A picture quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
+- **Subagents of a saved chat** (`spawnKind: "native_subagent"`, id
+  `<chat>:sub:<agent>`): each transcript is a row of its own under its chat, read
+  only by the chat's subagent view. Every list, count and restore of chats skips
+  it (`isNativeSubagentCopy`; Swift `CloudSavedChatRow.isNativeSubagentCopy`). It
+  moves and is deleted with its chat.
 - **Settle with no computer** (`POST /cloud/chats/:machine/settle`): a resting
   or deleted computer's saved chats settle or unsettle on the server
   (`cloud_chat_copies.settled_at`, migration `0104`), so desktop, web and the
@@ -2602,7 +2607,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   sleep usually keeps the card in memory: the saved row reads Needs you (status
   `waiting`), the saved copy shows the card, and the answer wakes the computer.
   An agent that works on past its open card (`daex secrets request` in the
-  background) is busy, not waiting (`worksPastOpenCard`).
+  background) is busy, not waiting (`worksPastOpenCard`). So is a chat whose
+  subagents, workflows or background shells still run while the main agent waits
+  on its card (`worksBehindOpenCard`); the card still holds back a disk grow or an
+  update. The keep-awake of an ordinary computer follows the same rule
+  (`hasKeepAwakeWorkloads`).
 - **Closing a card** hides it at once and shows the chat at work while the
   computer wakes; a failed answer brings it back (`closingPendingInputs.ts`).
 - **A card whose session died with its computer** (a Mac that stopped, a crash, a

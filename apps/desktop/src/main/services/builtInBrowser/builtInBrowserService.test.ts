@@ -3296,6 +3296,11 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       firstService.dispose();
 
       fakes.clearWebContentsInstances();
+      // The active tab's page never finishes: the other tabs must not wait for it.
+      fakes.onWebContentsCreated.mockImplementation((wc) => {
+        const load = wc.loadURL;
+        wc.loadURL = (url) => load(url).then(() => (url.includes("active.test") ? new Promise<void>(() => undefined) : undefined));
+      });
       const restoredWin = fakeBrowserWindow();
       projectRootByWindow.set(restoredWin.id, "/Users/ade/project-lazy");
       const restoredBrowserWin = restoredWin as unknown as Parameters<ReturnType<typeof createBuiltInBrowserService>["attachToWindow"]>[0];
@@ -3336,8 +3341,12 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
         "https://fresh.test/page",
       ]);
       expect(restoredService.getStatus(restoredBrowserWin).tabs[1]?.sleeping).toBe(false);
+      // A change made while a restored page still loads is saved too.
+      await restoredService.flushStorage();
+      expect(fs.readFileSync(stateFilePath, "utf8")).toContain("https://fresh.test/page");
       restoredService.dispose();
     } finally {
+      fakes.onWebContentsCreated.mockReset();
       fakes.appIsReady.mockReturnValue(false);
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

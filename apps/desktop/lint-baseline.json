@@ -820,9 +820,6 @@
     "apps/desktop/src/renderer/components/lanes/LaneBranchDrift.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/lanes/LaneCatchUpMenu.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/lanes/LaneDiffPane.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
     },
@@ -833,9 +830,6 @@
       "ade-ui/no-pin-object-effect-dep": 1
     },
     "apps/desktop/src/renderer/components/lanes/laneContextMenuItems.tsx": {
-      "ade-ui/no-raw-lane-name": 1
-    },
-    "apps/desktop/src/renderer/components/lanes/sidebar/LaneSidebarBulkCatchUpDialog.tsx": {
       "ade-ui/no-raw-lane-name": 1
     },
     "apps/desktop/src/renderer/components/lanes/useLaneTemplateSetupChat.ts": {
@@ -943,9 +937,6 @@
     },
     "apps/desktop/src/renderer/components/terminals/WorkManageLaneDialogHost.tsx": {
       "ade-ui/no-pin-object-effect-dep": 3
-    },
-    "apps/desktop/src/renderer/components/terminals/importSessions/ImportSessionBrowser.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/terminals/importSessions/useExternalSessionDetail.ts": {
       "ade-ui/no-pin-object-effect-dep": 2
