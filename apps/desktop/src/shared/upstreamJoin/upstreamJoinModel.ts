@@ -19,7 +19,7 @@ const API = "https://api.github.com";
 const PREVIEW_READ = 60;
 const LABELS_READ = 100;
 /** GitHub allows 60 reads an hour here. */
-const LABEL_PAGES = 5;
+const LABEL_PAGES = 10;
 
 /** The labels most projects have for new people. */
 export const USUAL_LABELS: JoinLabel[] = [

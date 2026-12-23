@@ -123,6 +123,8 @@ export function UpstreamJoin({ otter, heading = "h2", send, openUrl, githubProps
   const picked = byLabel ? offered.filter((label) => changed[label.name] ?? invites(label)).slice(0, UPSTREAM_MAX_LABELS).map((label) => label.name) : [];
   const needsLabel = byLabel && !picked.length;
   const text = upstreamRulesText({ labels: picked, openPulls });
+  // With no label picked yet the file would say "every issue".
+  const fileShown = seeFile && !needsLabel;
   const read = useGithub(project && !needsLabel ? `${project.repo} ${picked.join("\n")}` : null, (signal) => readJoinIssues(project!.repo, picked, signal));
   // While the next answer is read, the last one of this project stays.
   const last = useRef<{ repo: string; issues: JoinIssues } | null>(null);
@@ -233,9 +235,9 @@ export function UpstreamJoin({ otter, heading = "h2", send, openUrl, githubProps
             >
               {opened ? "Open it again" : "Open GitHub"}
             </a>
-            <button type="button" className="uj-more" aria-expanded={seeFile} aria-controls={`${field}-file`} onClick={() => setSeeFile((now) => !now)}>{seeFile ? "Hide the file" : "See the file"}</button>
+            <button type="button" className="uj-more" disabled={needsLabel} aria-expanded={fileShown} aria-controls={`${field}-file`} onClick={() => setSeeFile((now) => !now)}>{fileShown ? "Hide the file" : "See the file"}</button>
           </div>
-          <div id={`${field}-file`} className="uj-file" hidden={!seeFile}>
+          <div id={`${field}-file`} className="uj-file" hidden={!fileShown}>
             <p>
               <span>{UPSTREAM_RULES_PATH}</span>
               <button type="button" onClick={() => void copy()}><Icon name={copied ? "check" : "copy"} />{copied ? "Copied" : "Copy"}</button>
