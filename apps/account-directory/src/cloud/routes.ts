@@ -1378,8 +1378,6 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     reportCloudFailure("cloud.create_refused_no_template_version", { userId, channel });
     return refused(fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503));
   }
-  const imageTooOld = await newComputerRefusal(env, userId, { templateVersion, channel, projectOrigin: laneFactsOf(clientMetadata).projectOrigin });
-  if (imageTooOld) return refused(imageTooOld);
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
   const isMove = body.moveFromInstanceId !== undefined;
   const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
@@ -1469,6 +1467,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
+  // A move is no new work: its computer already has the project.
+  const imageTooOld = isMove ? null : await newComputerRefusal(env, userId, {
+    templateVersion: recordedTemplateVersion, channel, projectOrigins: [lane.projectOrigin, bot.projectOrigin, runner?.projectOrigin],
+  });
+  if (imageTooOld) return refused(imageTooOld);
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
   const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });

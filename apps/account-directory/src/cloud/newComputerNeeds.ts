@@ -21,8 +21,8 @@ type NewComputer = {
   /** The image it starts from; `MAC_TEMPLATE_VERSION` for a Mac, which has none and updates itself at each start. */
   templateVersion: string;
   channel: CloudUpdateChannel;
-  /** The repository of the lane it is made for. */
-  projectOrigin: string | null;
+  /** The repositories it is made to work on: its lane's, its bot's, its runner's. */
+  projectOrigins: readonly (string | null | undefined)[];
 };
 
 type Need = {
@@ -36,7 +36,7 @@ type Need = {
 const NEEDS: readonly Need[] = [
   {
     feature: "hosted_projects",
-    neededFor: ({ projectOrigin }) => projectOrigin != null && GIT_ORIGIN.test(projectOrigin),
+    neededFor: ({ projectOrigins }) => projectOrigins.some((origin) => origin != null && GIT_ORIGIN.test(origin)),
     since: { build: 274, version: "1.2.152" },
     refusal: "New DAEX Cloud computers can't open a project that DAEX keeps for you yet. Try again after the next DAEX update, or publish the project to GitHub.",
   },
@@ -44,36 +44,32 @@ const NEEDS: readonly Need[] = [
 
 /**
  * Whether a new computer can do it. Null when nobody can tell yet: no computer
- * made from this image has reported in. Then the work starts, and the first
- * one to start answers for the rest, so a new release never holds anybody up.
+ * that runs what a new one gets has reported in. Then the work starts, and the
+ * first one to start answers for the rest, so a new release never holds anybody up.
  */
 async function newComputerCan(env: CloudEnv, { templateVersion, channel }: NewComputer, need: Need): Promise<boolean | null> {
   if (templateVersion === MAC_TEMPLATE_VERSION) {
-    const [newest, minVersion] = await Promise.all([
-      env.DB.prepare(`
-        select ade_version, ade_features from cloud_computers
-        where template_version = ? and channel = ? and ade_version_at is not null
-        order by ade_version_at desc limit 1
-      `).bind(templateVersion, channel).first<{ ade_version: string | null; ade_features: string | null }>(),
-      readSetting(env, `mac_min_version_${channel}`),
-    ]);
-    if (!newest?.ade_version) return null;
-    if (namesFeature(newest.ade_features, need.feature)) return true;
-    if (need.since && adeVersionAtLeast(newest.ade_version, need.since.version)) return true;
-    // A new Mac updates to at least this version first, so an older one's report says nothing about it.
-    return minVersion?.trim() && !adeVersionAtLeast(newest.ade_version, minVersion.trim()) ? null : false;
+    // Every start brings a Mac to at least this version, which moves with each release. A Mac below it says nothing.
+    const minVersion = (await readSetting(env, `mac_min_version_${channel}`))?.trim();
+    if (!minVersion) return null;
+    if (need.since && adeVersionAtLeast(minVersion, need.since.version)) return true;
+    const { results } = await env.DB.prepare(`
+      select distinct ade_version, ade_features from cloud_computers
+      where template_version = ? and channel = ? and ade_version is not null and ade_features is not null
+    `).bind(templateVersion, channel).all<{ ade_version: string; ade_features: string }>();
+    const current = results.filter((mac) => adeVersionAtLeast(mac.ade_version, minVersion));
+    return current.length ? current.some((mac) => namesFeature(mac.ade_features, need.feature)) : null;
   }
   const build = parseAdeTemplateBuild(templateVersion);
   if (build == null) return null;
   if (need.since && build >= need.since.build) return true;
-  // "No" only from a computer that was made from this image: an update names the new image before that one started.
+  // Only a computer made from this image and never updated speaks for it: an update writes the new image's name
+  // before that image starts, and one that was put off or failed keeps the report of the image it left.
   const reports = await env.DB.prepare(`
-    select max(names) as has, max(1 - names) filter (where update_started_at is null) as lacks from (
-      select update_started_at, instr(',' || coalesce(ade_features, '') || ',', ',' || ? || ',') > 0 as names
-      from cloud_computers where template_version = ? and ade_version_at is not null
-    )
-  `).bind(need.feature, templateVersion).first<{ has: number | null; lacks: number | null }>();
-  return reports?.has ? true : reports?.lacks ? false : null;
+    select max(instr(',' || ade_features || ',', ',' || ? || ',') > 0) as can
+    from cloud_computers where template_version = ? and previous_template is null and ade_version_at is not null and ade_features is not null
+  `).bind(need.feature, templateVersion).first<{ can: number | null }>();
+  return reports?.can == null ? null : reports.can === 1;
 }
 
 /** The refusal of a computer that could not do the work it is made for, before anything is made; else null. */
