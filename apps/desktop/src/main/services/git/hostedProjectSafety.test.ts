@@ -11,6 +11,8 @@ import * as gitProcess from "./git";
 import { runGit } from "./git";
 import * as credentialHelper from "../../../../../ade-cli/src/services/github/gitCredentialHelper";
 import { createProjectScaffoldService } from "../projects/projectScaffoldService";
+import { createDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { DAEX_COMPUTER_NOT_REGISTERED_CODE } from "../../../shared/codedError";
 import { checkPublishHistory, publishProjectRefs } from "../github/publishProjectRefs";
 import { createLaneFinishService } from "../lanes/laneFinishService";
 
@@ -50,6 +52,25 @@ it.each(["expo", "swiftui"] as const)("commits all generated %s starter files", 
   const { rootPath } = await service.createLocalProject({ template, name: "Starter", parentDir: root, initialCommit: true });
   expect(git("-C", rootPath, "ls-tree", "-r", "--name-only", "HEAD")).toMatch(template === "expo" ? /package\.json/ : /\.swift/);
   expect(git("-C", rootPath, "status", "--porcelain")).toBe("");
+});
+
+it("does not ask Git for a DAEX project's copy without a sign-in, and says why there is none", async () => {
+  const client = createDaexGitTokenClient({
+    getAccountAccessToken: async () => "account-fixture",
+    getAccountDirectoryBaseUrl: () => DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
+    getMachineKey: () => "machine-fixture",
+    resolveProjectIdBySlug: () => "ap_" + "a".repeat(32),
+    fetchImpl: async () => Response.json({ error: { code: "unknown_machine", message: "Sign in on this computer first." } }, { status: 403 }),
+  });
+  const ran = vi.spyOn(gitProcess, "runGit");
+  const service = createProjectScaffoldService({
+    logger: { warn() {}, info() {}, debug() {}, error() {} } as never, githubService: {} as never, getDaexGitTokenClient: () => client,
+  });
+  await expect(service.cloneRepository({ url: hosted, parentDir: root, name: "copy" })).rejects.toMatchObject({
+    // The start of a cloud computer waits on this code (`cloudBootLaunch.ts`).
+    code: DAEX_COMPUTER_NOT_REGISTERED_CODE, message: expect.stringMatching(/isn't on your DAEX account yet/),
+  });
+  expect(ran.mock.calls.filter(([args]) => args.includes("clone"))).toEqual([]);
 });
 
 it("keeps the checkout and isolated helper when initial push verification goes offline", async () => {

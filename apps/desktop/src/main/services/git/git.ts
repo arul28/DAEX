@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import type { ConflictFileType } from "../../../shared/types";
+import { DAEX_GIT_HOSTS } from "../../../shared/codeHost";
 import { GIT_UNTRUSTED_FOLDER_CODE } from "../../../shared/codedError";
 import { markExpected } from "../../../shared/expectedError";
 import { quoteShellArg } from "../../../shared/shell";
@@ -1349,6 +1350,12 @@ export function isGitRemoteSignInFailure(raw: string): boolean {
 const GIT_REMOTE_SIGN_IN_HINT =
   `Git could not sign in to the remote, and ${BRAND.NAME} cannot answer a Git sign-in prompt. Sign in on the computer this lane is on. For GitHub over HTTPS, run \`gh auth login\` and then \`gh auth setup-git\` in a terminal there, or add a personal access token in Settings → GitHub, which ${BRAND.NAME} then lends to Git. For SSH, add your key to ssh-agent there and connect once with \`ssh -T git@<host>\` to accept the host key. Then try again.`;
 
+/** A DAEX project signs in with the DAEX account; GitHub's steps would send the person the wrong way. */
+const DAEX_REMOTE_SIGN_IN_HINT =
+  `Git could not sign in to this ${BRAND.NAME} project. Check that the computer this lane is on is signed in to your ${BRAND.NAME} account, then try again.`;
+
+const DAEX_REMOTE_IN_GIT_ERROR = new RegExp(`https://(?:[^\\s'"/@]*@)?(?:${[...DAEX_GIT_HOSTS].map((host) => host.replaceAll(".", "\\.")).join("|")})(?=[/:'"\\s]|$)`, "i");
+
 export function formatGitExecutionError(raw: string): string {
   const ownership = describeGitOwnershipProblem(raw);
   if (ownership) return gitOwnershipMessage(ownership);
@@ -1361,7 +1368,9 @@ export function formatGitExecutionError(raw: string): string {
       + `Delete the file, then try again. In Git Bash, from the project folder, run: rm ${quoteShellArg(reservedFile, { platform: "linux" })}`;
   }
   // Git repeats a remote URL, query and all; a token in it must not reach the message.
-  if (GIT_REMOTE_SIGN_IN_FAILED.test(raw)) return `${redactGitOutput(raw)}\n\n${GIT_REMOTE_SIGN_IN_HINT}`;
+  if (GIT_REMOTE_SIGN_IN_FAILED.test(raw)) {
+    return `${redactGitOutput(raw)}\n\n${DAEX_REMOTE_IN_GIT_ERROR.test(raw) ? DAEX_REMOTE_SIGN_IN_HINT : GIT_REMOTE_SIGN_IN_HINT}`;
+  }
   if (!XCODE_LICENSE_NOT_AGREED.test(raw)) return redactGitOutput(raw);
   return `${BRAND.NAME} needs Git to open and manage this project. macOS blocked Apple's Git because the Xcode license has not been accepted. This is a Git requirement, not a ${BRAND.NAME} iOS Simulator or code-signing requirement. In Terminal, run \`sudo xcodebuild -license\`, or install Git separately (for example with Homebrew) and restart ${BRAND.NAME}.`;
 }
