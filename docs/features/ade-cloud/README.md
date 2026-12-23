@@ -36,6 +36,10 @@ Local-only folders have no cloud clone source.
   and 25 GB on Max.
   Retained copies count until deleted. Files are limited to 32 MiB and
   `gitProxy.ts` caps each push at 64 MiB.
+- A creation goes on when the app stops listening, and a retry with the same
+  request id waits a few seconds for it, so it gets the same project.
+- A project with `initialSeed` starts with one empty commit, `FIRST_COMMIT`
+  (`artifacts/contract.ts`): the same bytes and id wherever it is made.
 - Automatic saves can include uncommitted work under
   `refs/daex/save/<laneId>/<machineKey>`. The save service skips files
   of 31 MiB or more and suspected secrets. A failed push can leave a
