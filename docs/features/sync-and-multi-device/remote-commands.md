@@ -334,6 +334,14 @@ On iPhone, tap a connected computer in Machines to choose its desktop.
 Simulators, emulators, App Control and development browser tabs stay with
 their chat.
 
+A browser tab or an App Control app opens as live video
+(`workTools.browserStreamTicket`, `appControl.streamTicket`), with input on the
+same socket after a control grant. See
+[Live video and input](../computer-use/app-control.md#live-video-and-input).
+While the video plays, `workTools.readBrowserTabFrame` with `live: true` reads
+only the tab's metadata and keeps its viewport. The rest of this section is
+the fallback.
+
 The browser viewer sends the timestamp of its last decoded frame as
 `ifNoneMatchCapturedAt` on `workTools.readBrowserTabFrame`. A matching
 `unchanged` reply renews the watch and updates metadata without another

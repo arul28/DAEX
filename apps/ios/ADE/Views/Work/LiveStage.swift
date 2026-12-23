@@ -250,6 +250,7 @@ enum LiveStagePreview {
   case appControl(AppControlViewerPreview)
   case android(AndroidDeviceViewerPreview)
   case cloudIphone(CloudIphoneStatus)
+  case browser(WorkToolsBrowserPreviewProvider.Scenario)
 }
 #else
 /// Release builds have no fixtures, so no preview can be made.
@@ -286,6 +287,8 @@ final class LiveStage: ObservableObject {
     case android
     /// The account's DAEX Cloud iPhone (`ios@cloud`).
     case cloudIphone
+    /// A tab of the lane's desktop browser.
+    case browser
   }
 
   /// What a stream is opened with: its kind and the opener's last snapshot,
@@ -298,6 +301,8 @@ final class LiveStage: ObservableObject {
     case android(AndroidDeviceStatus?)
     /// Seeded with the account's DAEX Cloud iPhone status (`cloudPhone.status`).
     case cloudIphone(CloudIphoneStatus?)
+    /// `tabId` is the tab the opener watched. Nil follows the agent's.
+    case browser(WorkToolsLaneState?, tabId: String? = nil)
 
     var kind: Kind {
       switch self {
@@ -306,6 +311,7 @@ final class LiveStage: ObservableObject {
       case .appControl: return .appControl
       case .android: return .android
       case .cloudIphone: return .cloudIphone
+      case .browser: return .browser
       }
     }
   }
@@ -1032,6 +1038,8 @@ private struct LiveStageSessionView: View {
       macDesktop(state)
     case .appControl(let state):
       appControl(state)
+    case .browser(let state, let tabId):
+      browser(state, tabId: tabId)
     case .android(let status):
       android(status)
     case .cloudIphone(let status):
@@ -1102,6 +1110,22 @@ private struct LiveStageSessionView: View {
       presentation: presentation,
       chromeInsets: chromeInsets
     )
+    #endif
+  }
+
+  @ViewBuilder
+  private func browser(_ state: WorkToolsLaneState?, tabId: String?) -> some View {
+    let host = WorkToolsBrowserStageHost(
+      chatSessionId: session.chatSessionId, presentation: presentation, chromeInsets: chromeInsets
+    )
+    #if DEBUG
+    if case .browser(let scenario)? = session.preview {
+      WorkToolsBrowserPreviewProvider.view(for: scenario, stage: host)
+    } else {
+      WorkToolsSheet(laneId: session.laneId, tool: .browser, stage: host, initialState: state, initialTabId: tabId)
+    }
+    #else
+    WorkToolsSheet(laneId: session.laneId, tool: .browser, stage: host, initialState: state, initialTabId: tabId)
     #endif
   }
 

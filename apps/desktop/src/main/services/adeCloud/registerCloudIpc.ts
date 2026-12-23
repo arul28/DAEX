@@ -86,6 +86,7 @@ import { createLaneFollower } from "./cloudLaneFollow";
 import { isCloudMacId } from "./cloudComputerRules";
 import type { MachineConnector, MachineWakeResult } from "../machines/machineConnector";
 import { BRAND } from "../../../shared/brand";
+import { liveProjectWindows } from "../../projectWindows";
 
 type Logger = {
   info(event: string, meta?: Record<string, unknown>): void;
@@ -1041,7 +1042,7 @@ export function registerCloudIpc(args: {
           body: first.body.slice(0, 160),
         });
         notification.on("click", () => {
-          const target = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
+          const target = liveProjectWindows()[0];
           if (target) {
             if (target.isMinimized()) target.restore();
             target.show();

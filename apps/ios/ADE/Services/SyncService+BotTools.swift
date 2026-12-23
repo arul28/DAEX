@@ -22,6 +22,7 @@ private let botToolCallActions: Set<String> = [
   "macDesktop.takeControl", "macDesktop.returnControl", "macDesktop.renewLease", "macDesktop.input",
   "workTools.getLaneState", "workTools.noteWatching",
   "workTools.readBrowserTabFrame", "workTools.sendBrowserTabInput", "workTools.closeBrowserTab",
+  "workTools.browserStreamTicket", "workTools.browserControlGrant",
   "workTools.listHolds", "workTools.takeOver", "workTools.handBack",
 ]
 

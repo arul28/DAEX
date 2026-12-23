@@ -372,9 +372,11 @@ tab. Agents drive it with `daex browser …`.
 Tabs stay on the machine that opened them. A pane pinned to another machine
 lists its lane tabs behind one button at the end of the strip, named for the
 machine with a count (`RemoteMachineTabsButton` in `RemoteBrowserTabs.tsx`),
-never as a second strip. Picking one streams frames
-(`work_tools.readBrowserTabFrame`, ~4 fps, 6 s watch) under "Watching a tab on
-<machine>", and **Take control** sends input as frame fractions
+never as a second strip. Picking one plays
+[live video](../computer-use/app-control.md#live-video-and-input) under
+"Watching a tab on <machine>", and **Take control** sends input on the same
+socket. An older machine streams frames (`work_tools.readBrowserTabFrame`,
+~4 fps, 6 s watch) and takes input as frame fractions
 (`work_tools.sendBrowserTabInput`). A machine that fails three list reads in a
 row lists nothing, and a watched tab that is gone, or a pane that lost its pin,
 stops being watched, because the viewer hides the local page under it. A

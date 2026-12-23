@@ -50,6 +50,10 @@ import {
   type WorkToolsObservationPreview,
 } from "../../../../desktop/src/shared/types/workTools";
 import type { WorkToolShowResult } from "../../../../desktop/src/shared/types/workToolShow";
+import type { SurfaceControlGrant, SurfaceStreamTicket } from "../../../../desktop/src/shared/types/surfaceStream";
+import { surfaceUnavailable } from "../surfaceStream/surfaceStreamErrors";
+import { desktopPeerId } from "../surfaceStream/surfaceStreamRequests";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AgentDeviceActivity, WorkToolShowRequests } from "./workToolShowRequests";
 import { createToolHoldActions, type ToolHoldActions, type ToolHolds, type ToolOpenForHandoff } from "./toolHolds";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
@@ -191,10 +195,13 @@ export type WorkToolsStateServiceArgs = {
     tabId: string;
     maxWidth: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    live?: boolean;
     ifNoneMatchCapturedAt?: string | null;
   }) => Promise<BuiltInBrowserRemoteTabFrame | null>) | null;
   /** A person's input into one browser tab from another machine (Take control). */
   sendBrowserTabInput?: ((input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>) | null;
+  /** Live video of browser tabs and apps. Absent on a runtime with neither. */
+  surfaceStreams?: Pick<SurfaceStreamService, "loopbackTicket" | "loopbackGrant" | "runCommand"> | null;
   /** The daemon's own App Control service, when it has one. */
   getAppControlStatus?: WorkToolsAppControlStatusReader | null;
   /**
@@ -301,10 +308,23 @@ export type WorkToolsStateService = ToolHoldActions & {
     tabId?: unknown;
     maxWidth?: unknown;
     viewport?: unknown;
+    /** True: the caller has the tab as live video, so only what the tab says about itself. */
+    live?: unknown;
     ifNoneMatchCapturedAt?: unknown;
   } | null): Promise<BuiltInBrowserRemoteTabFrame | null>;
+  /**
+   * A browser tab or a lane's app as live video, for a desktop viewer: the
+   * ticket names a loopback socket on this machine.
+   */
+  surfaceStreamTicket(args: Record<string, unknown> | null): Promise<SurfaceStreamTicket>;
+  /** Lets that viewer's socket carry a person's input for a short time, or ends it. */
+  surfaceControlGrant(args: Record<string, unknown> | null): Promise<SurfaceControlGrant>;
   /** A person's click, scroll or typing into a browser tab from another machine. */
-  sendBrowserTabInput(args: { tabId?: unknown; event?: unknown } | null): Promise<{ ok: boolean }>;
+  /** `peerId`: the sync device that asks. A desktop names its window in `clientId`. */
+  sendBrowserTabInput(
+    args: { tabId?: unknown; event?: unknown; clientId?: unknown } | null,
+    peerId?: string | null,
+  ): Promise<{ ok: boolean }>;
   /**
    * Ask the desktop showing this chat to open a surface, and report what it
    * did: shown, held until the user opens the chat, or no desktop at all.
@@ -1054,6 +1074,7 @@ export function createWorkToolsStateService(
           tabId,
           maxWidth: Number.isFinite(maxWidth) && maxWidth > 0 ? Math.min(1_920, Math.round(maxWidth)) : null,
           ...(viewport ? { viewport } : {}),
+          ...(input?.live === true ? { live: true } : {}),
           ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
         });
       } catch (error) {
@@ -1062,17 +1083,34 @@ export function createWorkToolsStateService(
       }
     },
 
-    async sendBrowserTabInput(input) {
+    async sendBrowserTabInput(input, peerId) {
       const tabId = trimmedOrNull(input?.tabId);
       const sender = args.sendBrowserTabInput;
       const event = input?.event;
       if (!tabId || !sender || !event || typeof event !== "object") return { ok: false };
+      // A sign-in answer and a hand back name what they answer, so they are
+      // nobody's driving and work from any device.
+      const kind = (event as { type?: unknown }).type;
+      const driving = kind !== "httpAuth" && kind !== "handBack";
+      const send = () => sender({ tabId, event: event as BuiltInBrowserRemoteInputEvent });
       try {
-        return await sender({ tabId, event: event as BuiltInBrowserRemoteInputEvent });
+        if (!args.surfaceStreams || !driving) return await send();
+        const asker = peerId ?? (input?.clientId == null ? null : desktopPeerId(input));
+        return await args.surfaceStreams.runCommand({ surface: "browser", tabId }, asker, send);
       } catch (error) {
         if (error instanceof DesktopBridgeUnavailableError) return { ok: false };
         throw error;
       }
+    },
+
+    async surfaceStreamTicket(input) {
+      if (!args.surfaceStreams) throw surfaceUnavailable();
+      return await args.surfaceStreams.loopbackTicket(input ?? {});
+    },
+
+    async surfaceControlGrant(input) {
+      if (!args.surfaceStreams) throw surfaceUnavailable();
+      return await args.surfaceStreams.loopbackGrant(input ?? {});
     },
 
     async readObservationPreview(input) {

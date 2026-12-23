@@ -1765,6 +1765,8 @@ export function createBrainProjectActionsSyncHandler(
               ...(controller ? { controller: true } : {}),
               ...(macDesktopStream ? { macDesktopStream } : {}),
               ...(botActionNeedsConnection(action) ? { connectionId: peer.screenConnectionId } : {}),
+              // As the project host names it: one device is one device on both.
+              attachmentOwner: JSON.stringify([null, peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
             },
           ));
           break;

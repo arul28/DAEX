@@ -174,7 +174,9 @@ export function buildRendererCspPolicy(
   const cspSources = isDevMode
     ? "'self' http://localhost:* http://127.0.0.1:*"
     : "'self' daex-ui: file: app:";
-  const cspWsSources = isDevMode ? " ws://localhost:* ws://127.0.0.1:*" : "";
+  // Packaged: the live views of App Control and browser tabs are a loopback
+  // WebSocket the brain serves (`surfaceStreamService.ts`).
+  const cspWsSources = isDevMode ? " ws://localhost:* ws://127.0.0.1:*" : " ws://127.0.0.1:*";
   // Local http carries the simulator stream helpers and the proof video media
   // server (`artifactMediaServer.ts`), which is why media-src names it.
   const cspLocalSources = " http://localhost:* http://127.0.0.1:*";

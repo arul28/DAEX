@@ -403,6 +403,7 @@ import {
 import { APP_CONTROL_SYNC_CONNECTION_ACTIONS } from "./appControlSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
 import type { AppleDeviceRemoteService, AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AndroidDeviceRemoteService } from "./androidRemoteCommands";
 import { prepareProductAnalyticsRemoteCommand } from "./productAnalyticsRemoteCommand";
 import type { WebhookRemoteSource } from "./webhookRemoteCommands";
@@ -1425,6 +1426,8 @@ type SyncHostServiceArgs = {
   getAppleRemoteBitrateKbpsCap?: () => number | null;
   androidDeviceService?: AndroidDeviceRemoteService | null;
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /** Live video of App Control apps and browser tabs. */
+  surfaceStreams?: SurfaceStreamService | null;
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
   getLinearIssueTracker?: () => ReturnType<typeof createLinearIssueTracker> | null;
   projectConfigService?: ReturnType<typeof createProjectConfigService>;
@@ -2892,6 +2895,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     linearCredentialService: args.linearCredentialService,
     getLinearIssueTracker: args.getLinearIssueTracker,
     projectConfigService: args.projectConfigService,

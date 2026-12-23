@@ -562,6 +562,7 @@ import {
 } from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
+import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services/liveVideo/liveVideoEncoderHost";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
@@ -689,15 +690,16 @@ import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./deskto
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
 
 /**
- * ADE's own windows: every BrowserWindow but the hidden offscreen ones that
- * paint a cloud iPhone, the quick prompt pop-up and popped-out chats. For
- * counting and picking windows ("the last window", "a window to show this
- * in"); broadcasts may still reach every window. Those two are left out so
- * they can never be "another window" that keeps DAEX running after the last
+ * ADE's own windows: every BrowserWindow but the hidden ones that paint a
+ * cloud iPhone or encode live video, the quick prompt pop-up and popped-out
+ * chats. For counting and picking windows ("the last window", "a window to
+ * show this in"); broadcasts may still reach every window. Those are left out
+ * so they can never be "another window" that keeps DAEX running after the last
  * project window closes.
  */
 function adeWindows(): BrowserWindow[] {
-  return BrowserWindow.getAllWindows().filter((win) => !isCloudPhoneViewWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
+  return BrowserWindow.getAllWindows().filter((win) =>
+    !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
 }
 
 /**
@@ -3120,6 +3122,9 @@ app.whenReady().then(async () => {
   const appControlScreencastRecorder = createAppControlScreencastRecorderHost({
     logger: builtInBrowserBridgeLogger,
   });
+  // Live video of browser tabs and App Control apps for viewers on other
+  // devices. It opens no window until someone watches.
+  const liveVideo = createLiveVideoEncoderHost({ logger: builtInBrowserBridgeLogger });
   let builtInBrowserBridgeServer: ReturnType<typeof startBuiltInBrowserDesktopBridgeServer> | null = null;
   // "Update & restart" pressed on another machine, forwarded by this machine's
   // brain. Built once the update service exists, further down.
@@ -3157,6 +3162,7 @@ app.whenReady().then(async () => {
       logger: builtInBrowserBridgeLogger,
       appControlScreencastRecorder,
       demoEngine: chromiumDemoEngine,
+      liveVideo,
       getAppUpdateInstaller: () => remoteUpdateInstaller,
       desktopSettings: createDesktopAppSettings({
         browser: builtInBrowserService,
@@ -11610,6 +11616,7 @@ app.whenReady().then(async () => {
         // ignore
       }
       try {
+        liveVideo.dispose();
         appControlScreencastRecorder.dispose();
         chromiumDemoEngine.dispose();
       } catch {
@@ -13863,7 +13870,8 @@ app.whenReady().then(async () => {
   const voiceCapture = registerVoiceCaptureIpc({
     removeModel: () => getSharedTranscriptionService(getMachineMainLogger(), transcriptionModelChanged).removeModel(),
     logger: getMachineMainLogger(),
-    windows: () => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isCloudPhoneViewWindow(win)),
+    windows: () => BrowserWindow.getAllWindows().filter((win) =>
+      !win.isDestroyed() && !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win)),
     focusWindow: (win) => {
       if (win.isDestroyed()) return;
       activateAdeApp();

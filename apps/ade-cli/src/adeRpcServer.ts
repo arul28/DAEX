@@ -307,6 +307,7 @@ import {
 } from "../../desktop/src/shared/types/bots";
 import { getMachineAccountStores } from "./services/account/machineAccountStores";
 import { sameRepositoryOnThisComputer } from "./services/projects/accountProjectAliases";
+import { readDesktopAppInput } from "./services/surfaceStream/surfaceStreamRequests";
 
 // Cross-surface (desktop + iOS) model picker favorites & recents.
 // Backed by the per-project cr-sqlite CRR DB (runtime.db) so the three surfaces
@@ -5626,8 +5627,11 @@ function scopeWorkToolsAdeActionArgs(
       laneId: resolveChatSessionLaneId(runtime, session) ?? null,
     };
   }
-  if (action === "readBrowserTabFrame" || action === "sendBrowserTabInput") {
-    // A person watching (or driving) a tab from another machine. An agent
+  if (
+    action === "readBrowserTabFrame" || action === "sendBrowserTabInput"
+    || action === "surfaceStreamTicket" || action === "surfaceControlGrant"
+  ) {
+    // A person watching (or driving) a tab or the lane's app from another machine. An agent
     // reads pages with `ade browser observe` and acts with its own commands,
     // which keep ownership, presence and access checks; these keep none.
     if (!isUserClient) {
@@ -6498,6 +6502,8 @@ const WORK_TOOLS_ALWAYS_SCOPED_ACTIONS = new Set([
   "stopDevServer",
   "readBrowserTabFrame",
   "sendBrowserTabInput",
+  "surfaceStreamTicket",
+  "surfaceControlGrant",
 ]);
 
 /**
@@ -9355,6 +9361,12 @@ async function runTool(args: {
     }
     try {
       if (!scopedResultHandled) {
+        // A person's desktop without live video drives the app with these same
+        // actions, and one device drives it at a time, whichever way it asks.
+        const windowInput = isUserClient && domain === "app_control" && !dispatchArgsList && !hasScalarArg
+          ? await readDesktopAppInput(action, scopedObjectArgs, async (ref) => await runtime.appControlService?.laneOfCall(ref) ?? null)
+          : null;
+        if (windowInput) scopedObjectArgs = windowInput.args;
         const invokeAction = async (): Promise<unknown> => {
           // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
           if (dispatchArgsList) {
@@ -9370,6 +9382,8 @@ async function runTool(args: {
         };
         result = domain === "cloud"
           ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
+          : windowInput && runtime.surfaceStreams
+          ? await runtime.surfaceStreams.runCommand(windowInput.target, windowInput.peerId, invokeAction)
           : await guardScoutPress({
             domain,
             action,

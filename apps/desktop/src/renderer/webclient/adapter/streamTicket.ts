@@ -70,7 +70,7 @@ export function resolveAppleStreamUrl(
  */
 export function withStreamTicketToken(
   resolved: { url: string | null; forwarded: boolean; error: string | null },
-  ticket: StreamTicket | null,
+  ticket: Pick<StreamTicket, "path" | "token"> | null,
 ): { url: string | null; forwarded: boolean; error: string | null } {
   if (!resolved.url || !ticket) return resolved;
   const withToken = new URL(resolved.url);

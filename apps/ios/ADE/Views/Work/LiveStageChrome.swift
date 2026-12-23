@@ -461,17 +461,29 @@ struct LiveStageMenuButton<Panel: View>: View {
   private func panelCenter(button: CGPoint) -> CGPoint {
     let size = panelSize == .zero ? CGSize(width: 280, height: 320) : panelSize
     let gap: CGFloat = 10
-    var x = opensLeft
-      ? button.x - Self.size / 2 - gap - size.width / 2
-      : button.x + Self.size / 2 + gap + size.width / 2
-    // Too narrow beside it (an upright phone): under or over the button,
-    // flush with its edge on the side the menu was opening toward.
-    var y = button.y - Self.size / 2 + size.height / 2
-    if x - size.width / 2 < insets.leading + 4 || x + size.width / 2 > container.width - insets.trailing - 4 {
-      x = opensLeft ? button.x + Self.size / 2 - size.width / 2 : button.x - Self.size / 2 + size.width / 2
-      y = button.y + Self.size / 2 + gap + size.height / 2
-      if y + size.height / 2 > container.height - insets.bottom - 8 {
-        y = button.y - Self.size / 2 - gap - size.height / 2
+    let half = Self.size / 2
+    let left = button.x - half - gap - size.width / 2
+    let right = button.x + half + gap + size.width / 2
+    let hasRoom = { (x: CGFloat) in
+      x - size.width / 2 >= insets.leading + 4 && x + size.width / 2 <= container.width - insets.trailing - 4
+    }
+    var x = opensLeft ? left : right
+    var y = button.y - half + size.height / 2
+    if !hasRoom(x) {
+      let under = button.y + half + gap + size.height / 2
+      let over = button.y - half - gap - size.height / 2
+      let fitsUnder = under + size.height / 2 <= container.height - insets.bottom - 8
+      let fitsOver = over - size.height / 2 >= insets.top + 8
+      let other = opensLeft ? right : left
+      if !fitsUnder, !fitsOver, hasRoom(other) {
+        // A short, wide stage (docked over the chat): any other place would
+        // cover the button.
+        x = other
+      } else {
+        // Too narrow beside it (an upright phone): under or over the button,
+        // flush with its edge on the side the menu was opening toward.
+        x = opensLeft ? button.x + half - size.width / 2 : button.x - half + size.width / 2
+        y = fitsUnder ? under : over
       }
     }
     let minY = insets.top + 8 + size.height / 2

@@ -23708,12 +23708,16 @@ final class SyncService: ObservableObject {
   /// frame, a supporting host omits `frame`, sets `unchanged = true` and
   /// `frameCapturedAt`, renews the watch lease, and still returns fresh tab
   /// metadata. Older hosts ignore it and return a full frame.
+  ///
+  /// `live` says that the picture already comes as live video: the host then
+  /// sends the tab's metadata alone and keeps the viewport.
   func readWorkToolsBrowserTabFrame(
     tabId: String,
     laneId: String,
     maxWidth: Int? = nil,
     viewport: WorkToolsBrowserViewport? = nil,
-    ifNoneMatchCapturedAt: String? = nil
+    ifNoneMatchCapturedAt: String? = nil,
+    live: Bool = false
   ) async throws -> WorkToolsBrowserTabFrame? {
     let lane = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     let tab = tabId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -23728,6 +23732,7 @@ final class SyncService: ObservableObject {
        !token.isEmpty {
       args["ifNoneMatchCapturedAt"] = token
     }
+    if live { args["live"] = true }
     let result = try await sendCommand(
       action: "workTools.readBrowserTabFrame",
       args: args,
@@ -24143,11 +24148,15 @@ final class SyncService: ObservableObject {
 
   /// Asks the host to push the lane's App Control frames to this viewer. A lane
   /// with no app is fine: frames start when an app attaches there.
+  ///
+  /// `pictures` false keeps the subscription (what reload, windows, page size
+  /// and the log are tied to) without its frames, while live video shows them.
   func appControlStreamSubscribe(
     laneId: String,
     subscriptionId: String,
     viewerLabel: String? = nil,
-    maxFps: Int? = nil
+    maxFps: Int? = nil,
+    pictures: Bool = true
   ) async throws -> AppControlStreamSubscribeResult {
     try requireAppControlStreamAction("appControl.streamSubscribe")
     let trimmedLane = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -24162,6 +24171,7 @@ final class SyncService: ObservableObject {
     var args: [String: Any] = ["laneId": trimmedLane, "subscriptionId": trimmedSubscription, "acknowledgements": true]
     if let viewerLabel, !viewerLabel.isEmpty { args["viewerLabel"] = viewerLabel }
     if let maxFps, maxFps > 0 { args["maxFps"] = maxFps }
+    if !pictures { args["pictures"] = false }
     return try decode(
       try await sendCommand(
         action: "appControl.streamSubscribe",
@@ -24314,14 +24324,17 @@ final class SyncService: ObservableObject {
   }
 
   /// Emulate the requested page size. Passing nil restores the page to the window’s size.
+  /// `targetId` is the window on screen: the host refuses a size meant for another one.
   func appControlResizeWindow(
     laneId: String,
     subscriptionId: String,
     sessionId: String,
+    targetId: String?,
     size: CGSize?
   ) async throws -> AppControlResizeWindowResult {
     try requireAppControlStreamAction("appControl.resizeWindow")
     var args: [String: Any] = ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId]
+    if let targetId { args["targetId"] = targetId }
     if let size {
       args["width"] = Int(size.width.rounded())
       args["height"] = Int(size.height.rounded())

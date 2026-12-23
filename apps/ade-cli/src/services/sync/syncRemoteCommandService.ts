@@ -397,6 +397,8 @@ import type { ComputerUseArtifactListArgs } from "../../../../desktop/src/shared
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
 import type { MacDesktopSyncStream, MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
+import { createSurfaceStreamRemoteCommandHandlers } from "../surfaceStream/surfaceStreamRemoteCommands";
 import {
   createAppleRemoteCommandHandlers,
   type AppleDeviceRemoteService,
@@ -856,6 +858,11 @@ type SyncRemoteCommandServiceArgs = {
   androidDeviceService?: AndroidDeviceRemoteService | null;
   /** The brain's stream relay for Android; absent, a remote viewer gets screenshots only. */
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /**
+   * Live video of App Control apps and browser tabs. Absent on a chat-only
+   * runtime; the viewers then read picture by picture.
+   */
+  surfaceStreams?: SurfaceStreamService | null;
   /**
    * Deterministic stamp of the sync host's in-memory lane presence
    * (`devicesOpen`). The host decorates lane list/detail payloads with
@@ -7056,6 +7063,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
     workToolsStateService.readBrowserTabFrame({
       tabId: requireString(payload.tabId, "workTools.readBrowserTabFrame requires tabId."),
       maxWidth: payload.maxWidth,
+      // The picture comes as live video: only what the tab says about itself.
+      ...(payload.live === true ? { live: true } : {}),
       ...(typeof payload.ifNoneMatchCapturedAt === "string"
         ? { ifNoneMatchCapturedAt: payload.ifNoneMatchCapturedAt }
         : {}),
@@ -7065,10 +7074,10 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
   register(
     "workTools.sendBrowserTabInput",
     { viewerAllowed: false, controllerAllowed: true, queueable: false },
-    async (payload) => workToolsStateService.sendBrowserTabInput({
+    async (payload, context) => workToolsStateService.sendBrowserTabInput({
       tabId: requireString(payload.tabId, "workTools.sendBrowserTabInput requires tabId."),
       event: payload.event,
-    }),
+    }, context.attachmentOwner ?? null),
   );
   // Take over and hand back (`shared/types/toolHolds.ts`). Reading a chat's
   // holds is a viewer's; taking its tool from the agent and handing it back are
@@ -7148,13 +7157,14 @@ export type ChatToolCommands = {
  * The caller says whose they are; policy (`own devices`) is `bots.toolCall`'s.
  */
 export function createChatToolCommands(
-  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "workToolsStateService" | "builtInBrowserService" | "logger">,
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "workToolsStateService" | "builtInBrowserService" | "surfaceStreams" | "logger">,
 ): ChatToolCommands {
   const handlers = new Map<string, Parameters<RemoteCommandRegistrar>[2]>();
   const register: RemoteCommandRegistrar = (action, _policy, handler) => { handlers.set(action, handler); };
   const connectionLeases: MacDesktopConnectionLeases = new Map();
   registerWorkToolsRemoteCommands({ args, register });
-  // The live picture has its own command here (`bots.screenSubscribe`).
+  registerSurfaceStreamRemoteCommands({ args, register });
+  // The screen's live picture has its own command here (`bots.screenSubscribe`).
   registerMacDesktopRemoteCommands({ args: { macDesktopService: args.macDesktopService, logger: args.logger }, register, connectionLeases });
   return {
     async run(action, payload, context) {
@@ -7901,6 +7911,8 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     const viewerLabel = asTrimmedString(payload.viewerLabel);
     const maxFps = typeof payload.maxFps === "number" && Number.isFinite(payload.maxFps) ? payload.maxFps : null;
     const acknowledgements = payload.acknowledgements === true;
+    // The picture comes as live video: the subscription only carries control.
+    const pictures = payload.pictures !== false;
     return await stream.subscribe({
       laneId: requireString(payload.laneId, "appControl.streamSubscribe requires laneId."),
       subscriptionId: requireString(payload.subscriptionId, "appControl.streamSubscribe requires subscriptionId."),
@@ -7908,6 +7920,7 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       ...(viewerLabel ? { viewerLabel } : {}),
       ...(maxFps != null ? { maxFps } : {}),
       ...(acknowledgements ? { acknowledgements: true } : {}),
+      ...(pictures ? {} : { pictures: false }),
       sink,
     });
   });
@@ -7917,6 +7930,11 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       requireString(payload.subscriptionId, "appControl.streamUnsubscribe requires subscriptionId."),
       context.appControlStream?.connectionId ?? null,
     ));
+  /** One device drives the app at a time, whichever way its input comes. */
+  const drive = <T>(laneId: string, context: { attachmentOwner?: string }, run: () => Promise<T>): Promise<T> =>
+    args.surfaceStreams
+      ? args.surfaceStreams.runCommand({ surface: "app-control", laneId }, context.attachmentOwner ?? null, run)
+      : run();
   register("appControl.input", {
     viewerAllowed: false,
     controllerAllowed: true,
@@ -7926,14 +7944,16 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     if (!sink || sink.isClosed?.() || context.controller !== true) {
       throw new Error("appControl.input requires a live connection from a paired controller.");
     }
-    return await stream.input({
-      laneId: requireString(payload.laneId, "appControl.input requires laneId."),
+    const laneId = requireString(payload.laneId, "appControl.input requires laneId.");
+    const input = {
+      laneId,
       subscriptionId: requireString(payload.subscriptionId, "appControl.input requires subscriptionId."),
       sessionId: requireString(payload.sessionId, "appControl.input requires sessionId."),
       frameSeq: payload.frameSeq,
       event: payload.event,
       connectionId: sink.connectionId,
-    });
+    };
+    return await drive(laneId, context, () => stream.input(input));
   });
   // The watched app's windows: a read, for any caller with its own live
   // subscription on the lane (the stream checks that).
@@ -7966,20 +7986,27 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       connectionId: sink.connectionId,
     };
   };
-  register("appControl.switchWindow", controllerOnly, async (payload, context) =>
-    await stream.switchWindow({
+  register("appControl.switchWindow", controllerOnly, async (payload, context) => {
+    const change = {
       ...controlArgs("appControl.switchWindow", payload, context),
       targetId: requireString(payload.targetId, "appControl.switchWindow requires targetId."),
-    }));
-  register("appControl.reload", controllerOnly, async (payload, context) =>
-    await stream.reload({ ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache }));
-  register("appControl.resizeWindow", controllerOnly, async (payload, context) =>
-    await stream.resizeWindow({
+    };
+    return await drive(change.laneId, context, () => stream.switchWindow(change));
+  });
+  register("appControl.reload", controllerOnly, async (payload, context) => {
+    const reload = { ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache };
+    return await drive(reload.laneId, context, () => stream.reload(reload));
+  });
+  register("appControl.resizeWindow", controllerOnly, async (payload, context) => {
+    const resize = {
       ...controlArgs("appControl.resizeWindow", payload, context),
+      targetId: payload.targetId,
       width: payload.width,
       height: payload.height,
       restore: payload.restore,
-    }));
+    };
+    return await drive(resize.laneId, context, () => stream.resizeWindow(resize));
+  });
   register("appControl.logs", controllerOnly, async (payload, context) =>
     await stream.logs(controlArgs("appControl.logs", payload, context)));
 }
@@ -8226,6 +8253,17 @@ function registerAndroidRemoteCommands({ args, register }: RemoteCommandRegistra
   });
   for (const entry of entries) {
     // The peer from the connection, as in `registerAppleRemoteCommands`.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
+  }
+}
+
+/** App Control apps and browser tabs as live video (`surfaceStreamRemoteCommands.ts`). */
+function registerSurfaceStreamRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"surfaceStreams">): void {
+  if (!args.surfaceStreams) return;
+  for (const entry of createSurfaceStreamRemoteCommandHandlers(args.surfaceStreams)) {
+    // The peer from the connection, never from the payload: it ties a ticket
+    // and the control grant for it to one device.
     register(entry.action, entry.policy, async (payload, context) =>
       entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
@@ -10541,6 +10579,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   registerAppleRemoteCommands({ args, register });
   registerCloudPhoneRemoteCommands({ args, register });
   registerAndroidRemoteCommands({ args, register });
+  registerSurfaceStreamRemoteCommands({ args, register });
   registerWebhookRemoteCommands({ args, register });
   registerAutomationRuleRemoteCommands({ args, register });
   registerProviderAccountRemoteCommands({ args, register });

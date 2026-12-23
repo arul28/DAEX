@@ -426,7 +426,8 @@ with `botScreenPin(home)`: on this computer a local pin whose root is the
 registered), on another machine a remote pin with that project id. Its tools
 go there like any project's, and only its tools: `botsScopePersonToolRefusal`
 lets the person's DAEX app (by its client name, no chat) run `mac_desktop.*` for
-a scout that lives there and the tab and take-over actions of `work_tools`, and
+a scout that lives there and the tab, live video (of a tab, never a lane's app)
+and take-over actions of `work_tools`, and
 `runtimeEvents.subscribe` carries `PERSON_TOOL_EVENT_TYPES`. The web client and the
 iPhone use the home's sync connection: `bots.screenSubscribe { botId,
 subscriptionId, viewerLabel? }` streams to the socket that asked (the frames
@@ -434,9 +435,10 @@ are the same `macDesktop.streamRecord` / `streamEnded` pushes), and
 `bots.screenUnsubscribe { subscriptionId }` and `bots.screenStop { botId }`
 end it. A screen nobody opened answers a sentence; watching never starts one.
 Everything else a lane's tools take over sync (start, take over, input, browser
-tabs) is `bots.toolCall { botId, action, args }` with an action of
+tabs with their live video and control grants) is `bots.toolCall { botId, action, args }` with an action of
 `BOT_TOOL_ACTIONS` (`shared/botScreen.ts`): the person's own devices only, the
-same handlers, and the screen and chat always come from `botId`. The web client
+same handlers, and the screen and chat always come from `botId`, the device from
+the socket's pairing. The web client
 (`scoutToolCommands.ts`) and the iPhone (`SyncService+Bots.swift`) rewrite the
 lane command into it, so the panes are a chat's own.
 

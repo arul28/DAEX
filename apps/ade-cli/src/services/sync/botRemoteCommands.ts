@@ -56,11 +56,19 @@ export type BotScreenSyncHost = {
   stop(): Promise<unknown>;
 };
 
+/** Who calls a scout's tool, from the socket's pairing and never from the wire. */
+export type BotToolCallContext = {
+  /** The socket's id: a screen control taken over it is its own. */
+  connectionId?: string;
+  /** The device (`peerDevice`): control of a tab's live video is one device's. */
+  attachmentOwner?: string;
+};
+
 /** A scout's screen, browser tabs and take-overs on this machine (`bots.toolCall`). */
 export type BotToolsSyncHost = {
   /** The scout's own chat: whose tool a take-over is. */
   chatSessionId: string;
-  run(action: BotToolAction, payload: Record<string, unknown>, context: { connectionId?: string; controller: true }): Promise<unknown>;
+  run(action: BotToolAction, payload: Record<string, unknown>, context: BotToolCallContext & { controller: true }): Promise<unknown>;
 };
 
 /** What sync needs from the brain's scouts host (`ScoutsLink`). */
@@ -154,9 +162,7 @@ export type BotsRemoteCommandContext = {
   readOnly?: boolean;
   controller?: boolean;
   macDesktopStream?: MacDesktopSyncStreamSink;
-  /** The socket's id (`bots.toolCall`): a screen control taken over it is its own. */
-  connectionId?: string;
-};
+} & BotToolCallContext;
 
 export function botsRemoteCommandDescriptors(): SyncRemoteCommandDescriptor[] {
   return [
@@ -193,7 +199,7 @@ const SCREEN_OWNER_FREE: ReadonlySet<BotToolAction> = new Set(["macDesktop.getSt
 async function runBotToolCall(
   host: BotsSyncHost,
   payload: Record<string, unknown>,
-  connectionId: string | undefined,
+  { connectionId, attachmentOwner }: BotToolCallContext,
 ): Promise<unknown> {
   const botId = typeof payload.botId === "string" ? payload.botId.trim() : "";
   if (!isBotId(botId)) throw new Error(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
@@ -210,7 +216,11 @@ async function runBotToolCall(
     : {};
   // Its screen, its tabs and its take-overs go by the scout's own id.
   const owner = askedLane == null && SCREEN_OWNER_FREE.has(action) ? {} : { laneId: botId };
-  return await tools.run(action, { ...args, ...owner, chatSessionId: tools.chatSessionId }, { ...(connectionId ? { connectionId } : {}), controller: true });
+  return await tools.run(action, { ...args, ...owner, chatSessionId: tools.chatSessionId }, {
+    ...(connectionId ? { connectionId } : {}),
+    ...(attachmentOwner ? { attachmentOwner } : {}),
+    controller: true,
+  });
 }
 
 async function runBotScreenCommand(
@@ -262,7 +272,7 @@ export async function runBotsRemoteCommand(
   }
   if (action === "bots.toolCall") {
     if (!ownDevice) throw new Error(`Only your own devices can use a ${BRAND.BOT_NOUN}'s tools.`);
-    return await runBotToolCall(host, payload, context.connectionId);
+    return await runBotToolCall(host, payload, context);
   }
   if (action === "bots.call") {
     const method = typeof payload.method === "string" ? payload.method.trim() : "";
