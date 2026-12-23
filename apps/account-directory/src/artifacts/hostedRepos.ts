@@ -1,7 +1,7 @@
 import { discardBody } from "../sinkUtils";
 import { notifyProjectChanges } from "../accountProjects/changes";
 import { tip, upstreamUrl } from "./gitProxy";
-import { changeHostedDeletion, createHostedProject, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
+import { changeHostedDeletion, createHostedProject, hostedDailyLimitReached, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
@@ -86,17 +86,14 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   }
   const slug = Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => (x & 31).toString(32)).join("");
   const day = utcDay(now);
-  const reserve = () => reserveHostedProject(env.DB, userId, slug, env.ARTIFACTS_NAMESPACE!, now, day, requestId ?? null);
-  let id = await reserve();
+  const id = await reserveHostedProject(env.DB, userId, slug, env.ARTIFACTS_NAMESPACE, now, day, requestId ?? null);
   if (!id) {
     const winner = await replay();
     if (winner) return winner;
-    // The first try failed while this one waited for it: that is no daily limit, and this one can make the project.
-    if (requestId) id = await reserve();
-  }
-  if (!id) {
     if (await env.DB.prepare("select 1 from account_erasures where user_id = ? union all select 1 from cloud_blocks where user_id = ?")
       .bind(userId, userId).first()) return accountBlocked();
+    // The try that held this request id failed while this one waited for it: that is no daily limit.
+    if (!await hostedDailyLimitReached(env.DB, userId, day)) return fail("creation_failed", "The project wasn't made. Try again.", 503);
     captureArtifactsEvent(
       env,
       waitUntil,
