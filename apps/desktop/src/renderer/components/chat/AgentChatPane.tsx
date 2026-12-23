@@ -8179,7 +8179,9 @@ function AgentChatPaneContent({
     const baseEvents = shouldRenderOptimistic
       ? [...withQueued, optimisticBubble]
       : withQueued;
-    const outgoingBubbles = outgoingBubblesFor(events);
+    // The queue's own bubble takes the place of the one its send showed.
+    const outgoingBubbles = outgoingBubblesFor(events)
+      .filter(({ event }) => event.type !== "user_message" || !cloudQueuedBubbles.open.some((message) => message.messageId === event.clientSendId));
     const displayEvents = outgoingBubbles.length
       ? [...chatDisplayEvents(baseEvents), ...outgoingBubbles]
       : chatDisplayEvents(baseEvents);
@@ -8197,7 +8199,7 @@ function AgentChatPaneContent({
       return buildChatLaunchThreadEvents(chatLaunch, displayEvents);
     }
     return displayEvents;
-  }, [chatLaunch, cloudQueuedBubbles.envelopes, launchQueuesComposer, optimisticBubble, optimisticOutgoingMessage, outgoingBubblesFor, renderedHeadTrimmedOrPaged, renderedSessionId]);
+  }, [chatLaunch, cloudQueuedBubbles.envelopes, cloudQueuedBubbles.open, launchQueuesComposer, optimisticBubble, optimisticOutgoingMessage, outgoingBubblesFor, renderedHeadTrimmedOrPaged, renderedSessionId]);
   const selectedEventsForDisplay = useMemo(
     () => buildEventsForDisplay(selectedEvents),
     [buildEventsForDisplay, selectedEvents],
@@ -8992,21 +8994,6 @@ function AgentChatPaneContent({
       && selectedSession?.awaitingInput === true
       // The answer that clears it is on its way.
       && closingPendingInputsOf(closingInputs, composerSessionId).length === 0);
-  // A send this window made whose turn the transcript does not show yet shows
-  // the turn as starting (`useComposerSendStart`).
-  const { sendStarting, composerTurnActive } = useComposerSendStart({
-    composerSessionId,
-    renderedSessionId,
-    events: selectedEvents,
-    turnActive,
-    turnActiveHeld: composerSessionId ? turnActiveBySessionState[composerSessionId] === true : false,
-    computerResting: chatComputerResting,
-    computerGone: chatComputerGone,
-    machineEntry: chatMachineEntry,
-    cloudLaneComputers: chatCloudLaneComputers,
-    // A resting scope's queued messages wait calmly ("On its way"): the composer stays free.
-    queuedOpen: scopeComputerResting ? NO_QUEUED_OPEN : cloudQueuedBubbles.open,
-  });
   const launchStartingFirstTurn = useMemo(() => isChatLaunchStartingFirstTurn({
     chatLaunch,
     events: selectedEvents,
@@ -9021,8 +9008,6 @@ function AgentChatPaneContent({
     () => (launchStartingFirstTurn ? chatLaunchFirstTurnStartedAtMs(chatLaunch) : null),
     [chatLaunch, launchStartingFirstTurn],
   );
-  const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
-  composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
   const cloudQueueRef = useRef(cloudQueue);
   cloudQueueRef.current = cloudQueue;
   // A sponsored card under the last finished reply, only on a Free-plan chat on
@@ -13715,6 +13700,24 @@ function AgentChatPaneContent({
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
   })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerSignedOut, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatComputerChange?.kind, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueueWaiting, scopeComputerResting, selectedSession?.provider]);
+  // A send this window made whose turn the transcript does not show yet shows
+  // the turn as starting (`useComposerSendStart`).
+  const { sendStarting, composerTurnActive } = useComposerSendStart({
+    composerSessionId,
+    renderedSessionId,
+    events: selectedEvents,
+    turnActive,
+    turnActiveHeld: composerSessionId ? turnActiveBySessionState[composerSessionId] === true : false,
+    computerResting: chatComputerResting,
+    computerGone: chatComputerGone,
+    machineEntry: chatMachineEntry,
+    cloudLaneComputers: chatCloudLaneComputers,
+    // Only while the working line says what they wait for. Else nothing is starting (a resting scope, a
+    // computer that signed out or did not wake, a message whose row never came), and the composer stays free.
+    queuedOpen: cloudQueueWait ? cloudQueueWaiting : NO_QUEUED_OPEN,
+  });
+  const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
+  composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
   const cloudQueuedBubbleNote = subagentView
     ? null
     : chatCloudComputerSignedOut
@@ -22153,6 +22156,8 @@ function AgentChatPaneContent({
     // Then what Stop took back returns to the box.
     const takeOffQueue = async (sessionId: string, steerId: string, by: "cancel" | "stop"): Promise<boolean> => {
       if (!await cancelQueuedSteer(sessionId, steerId, sendPin())) return false;
+      // The cancel does not say whether the agent took it first, and the row that does can still be on its way here.
+      if (!steerReachedAgent(residentRows(sessionId), steerId)) await rereadChatTail(sessionId);
       if (steerReachedAgent(residentRows(sessionId), steerId)) {
         if (by === "cancel") sayAgentHasIt(sessionId);
         return false;
@@ -23169,6 +23174,7 @@ function AgentChatPaneContent({
     flushPendingComposerDraftWrite,
     cameOffQueue,
     cancelQueuedSteer,
+    rereadChatTail,
     takeSentTextFromDraft,
     noteForChat,
     startFreedLaneChat,

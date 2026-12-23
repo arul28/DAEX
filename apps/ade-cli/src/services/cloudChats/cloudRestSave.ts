@@ -1183,13 +1183,15 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const timeLeft = () => deadline - Date.now();
         if (!idle() || timeLeft() <= 0) return;
         try {
-          const [read, modelsNow] = await Promise.all([
+          const [read, modelsRead] = await Promise.all([
             withinMs(chat.listMentionSnapshotRows(), timeLeft()),
             withinMs(chat.listMentionSnapshotModels().then(savedMentionModels).catch((error: unknown) => {
               logger.warn("cloud.rest_save_models_failed", { error: errorText(error) });
               return null;
             }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
           ]);
+          // After a wake that asked no agent for its models, the list is only DAEX's own: a whole one saved before says more.
+          const modelsNow = modelsRead?.truncated && state.mentionModels?.[key]?.truncated === false ? null : modelsRead;
           if (modelsNow) (state.mentionModels ??= {})[key] = modelsNow;
           // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
           // The last list is older than this save, so it says so too, and takes no newer list's place.

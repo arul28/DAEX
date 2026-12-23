@@ -39289,6 +39289,8 @@ async function runServe(
       sessionId,
       text: message.text,
       clientSendId: message.clientSendId,
+      // The person's own message: a Stop while it is on its way takes it back, and the queue shows it as not sent.
+      sentByUser: true,
       ...(message.clientSubmittedAtMs !== undefined ? { clientSubmittedAtMs: message.clientSubmittedAtMs } : {}),
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       ...(message.compactFirst !== undefined ? { compactFirst: message.compactFirst } : {}),

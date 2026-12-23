@@ -84262,7 +84262,7 @@ export function createAgentChatService(args: {
     onDispatchFailed?: () => void;
     /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
     scoutWakeGated?: boolean;
-    /** `queueClearsOf` when the message came in: a Stop since then takes a person's message back. */
+    /** `queueClearsOf` when the message came in: a Stop since then takes it back. A person's own send always has one. */
     queueClearsAtStart?: number;
     /** Internal override used by brief handoffs so auto-titling reads the brief/note instead of boilerplate display text. */
     autoTitleSeedOverride?: string | null;
@@ -84390,6 +84390,7 @@ export function createAgentChatService(args: {
       pendingTurnStart?: PendingTurnStartHandle;
       onDispatchFailed?: () => void;
       scoutWakeGated?: boolean;
+      queueClearsAtStart?: number;
       autoTitleSeedOverride?: string | null;
     },
   ): Promise<void>;
@@ -84408,7 +84409,8 @@ export function createAgentChatService(args: {
     // without it a release can tear down the runtime this send is about to use.
     const sending = managedSessions.get(args.sessionId);
     if (sending) sending.lastActivityTimestamp = Date.now();
-    const queueClearsAtStart = queueClearsOf(args.sessionId);
+    const queueClearsAtStart = options?.queueClearsAtStart
+      ?? (args.sentByUser === true ? queueClearsOf(args.sessionId) : undefined);
     const { clientSubmittedAtMs, ...argsWithoutTiming } = args;
     args = argsWithoutTiming;
     const timedManaged = managedSessions.get(args.sessionId);
@@ -84910,7 +84912,7 @@ export function createAgentChatService(args: {
     assertExpectedTurn(managed, args.expectedTurnId);
     // As a steer (`refuseAfterStop`): a Stop while this message was on its way in would else be followed by its turn.
     const assertNotStopped = (): void => {
-      if (args.sentByUser !== true || options?.queueClearsAtStart === undefined) return;
+      if (options?.queueClearsAtStart === undefined) return;
       if (queueClearsOf(args.sessionId) !== options.queueClearsAtStart) throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
     };
     assertNotStopped();
@@ -86956,15 +86958,10 @@ export function createAgentChatService(args: {
       const stagesForNextTurn = dispatchMode !== "inline" && codexServerSupportsThreadQueue(runtime.serverVersion);
       if (codexTurnRejectsSteer(runtime) || stagesForNextTurn) {
         if (!codexServerSupportsThreadQueue(runtime.serverVersion)) {
-          emitChatEvent(managed, {
-            type: "system_notice",
-            noticeKind: "info",
-            message: isCodexCompactionActive(runtime)
-              ? "Codex is compacting context. Wait until it finishes — this server cannot queue a follow-up."
-              : "Codex is in a review turn. Wait until it finishes — this server cannot queue a follow-up.",
-            turnId: deliveredTurnId,
-          });
-          return { steerId, queued: false };
+          // Refused, not answered: its sender keeps the words, and a staged row goes back on its queue.
+          throw new AdeExpectedError(isCodexCompactionActive(runtime)
+            ? "Codex is compacting this chat and can't take a message yet. Send it again when that is done."
+            : "Codex is in a review and can't take a message yet. Send it again when that is done.", "user");
         }
         const nowMs = Date.now();
         if (shouldCoalesceCodexCheckIn({
@@ -87371,6 +87368,8 @@ export function createAgentChatService(args: {
     // time out with the run still live) and the user's other queued messages
     // would then be wiped by exactly the stop this call issued.
     const armedHere = Boolean(queueOwner && !queueOwner.preserveQueuedSteersOnInterrupt);
+    // The stop below is DAEX's own and counts as none. One that someone asks for from here on ends the redirect too.
+    const queueClearsAtStart = queueClearsOf(args.sessionId);
     if (armedHere && queueOwner) queueOwner.preserveQueuedSteersOnInterrupt = true;
     try {
       await interrupt({ sessionId: args.sessionId, mode: preserveQueuedSteers ? "stop_only" : "stop_and_clear" });
@@ -87406,6 +87405,7 @@ export function createAgentChatService(args: {
       args.mentionsAlreadyExpanded ? markChatMentionsExpanded(sendArgs) : sendArgs,
         {
           awaitDispatch: Boolean(args.onRedirectAccepted),
+          queueClearsAtStart,
           ...(args.onRedirectAccepted ? { onBackendDispatched: args.onRedirectAccepted } : {}),
           ...(args.pastedPromptAlreadyMaterialized ? { pastedPromptAlreadyMaterialized: true } : {}),
         },
@@ -88931,6 +88931,10 @@ export function createAgentChatService(args: {
           ...(row.interactionMode ? { interactionMode: row.interactionMode } : {}),
           mentionsAlreadyExpanded: true,
           pastedPromptAlreadyMaterialized: true,
+        }).catch((error: unknown) => {
+          // On no queue any more: the chat keeps its words, marked as not sent.
+          failAcceptedSteerRow(managed, row, undefined);
+          throw error;
         });
         return { dispatchedAt: Date.now() };
       }
@@ -89373,6 +89377,9 @@ export function createAgentChatService(args: {
         ...(queued.row.metadata ? { metadata: queued.row.metadata } : {}),
         mentionsAlreadyExpanded: true,
         pastedPromptAlreadyMaterialized: true,
+      }).catch((error: unknown) => {
+        failAcceptedSteerRow(managed, queued.row, undefined);
+        throw error;
       });
       return { dispatchedAt: Date.now() };
     }
