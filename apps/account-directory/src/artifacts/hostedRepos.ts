@@ -6,12 +6,13 @@ import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
 import { fail, json } from "../cloud/http";
+import { CLOUD_PROJECT_EMPTY_CODE, cloudProjectEmptyMessage } from "../cloud/contract";
 import { utcDay } from "../cloud/plans";
 import { readCloudSettings } from "../cloud/settings";
 import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
-import { CREATION_GRACE_MS, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
+import { CREATION_GRACE_MS, GIT_ORIGIN, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
 import { publishDirect } from "./publishDirect";
 import { latestMove, publishMove } from "./publishMove";
 import { readHosted } from "./reader";
@@ -29,6 +30,9 @@ async function changeCursor(env: CloudEnv & { PROJECT_CHANGES?: DurableObjectNam
   return cursor;
 }
 
+/** How long a retry waits for the creation it repeats: inside the 8 s that released web apps listen. */
+const CREATION_WAITS_MS = [500, 1_000, 1_500, 2_000];
+
 async function create(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   const storage = artifacts(env);
@@ -42,11 +46,17 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
     return fail("bad_request", "Choose a valid project and branch name.", 400);
   }
   if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
-  // Concurrent retries must not create a second provider repository.
+  // Concurrent retries must not create a second provider repository. One still at work is waited for, not refused.
   const replay = async () => {
     if (!requestId) return null;
-    const row = await env.DB.prepare("select project_id, slug, state from daex_hosted_repos where user_id = ? and create_request_id = ?")
+    const read = () => env.DB.prepare("select project_id, slug, state from daex_hosted_repos where user_id = ? and create_request_id = ?")
       .bind(userId, requestId).first<{ project_id: string; slug: string; state: string }>();
+    let row = await read();
+    for (const wait of CREATION_WAITS_MS) {
+      if (row?.state !== "creating") break;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      row = await read();
+    }
     if (!row) return null;
     if (row.state === "creating") return fail("creation_in_progress", "Project creation is still in progress. Retry shortly.", 409);
     const project = await readProject(env.DB, userId, row.project_id);
@@ -139,7 +149,12 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   id: string, body: Record<string, unknown>, now: number, ctx?: ExecutionContext) {
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   if (await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return accountBlocked();
-  if (action === "hosted") return create(request, env, userId, body, now, ctx);
+  if (action === "hosted") {
+    const task = create(request, env, userId, body, now, ctx);
+    // The app can stop listening first. The creation still ends, and a retry gets its project.
+    ctx?.waitUntil(task.then(() => {}, () => {}));
+    return task;
+  }
   const row = await hostedRow(env, userId, id);
   const publishing = action.startsWith("publish/");
   if (publishing && !row) {
@@ -187,6 +202,51 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   if (ctx) ctx.waitUntil(usage);
   else await usage;
   return response;
+}
+
+/** A start waits this long to learn whether its project is empty. */
+const EMPTY_CHECK_MS = 3_000;
+
+/**
+ * The refusal of a new lane on a project with no commit, or null to go on.
+ * `startEmpty` true is the person's yes: the first commit is made here. Not
+ * knowing whether it is empty never stops a start.
+ */
+export async function emptyProjectRefusal(env: CloudEnv, userId: string, origin: string, startEmpty: boolean | undefined, now: number): Promise<Response | null> {
+  const row = await env.DB.prepare(`select r.slug, p.default_branch from daex_hosted_repos r
+    join account_projects p on p.id = r.project_id and p.user_id = r.user_id
+    where r.user_id = ? and r.slug = ? and r.state = 'active' and r.last_known_main_oid is null`)
+    .bind(userId, GIT_ORIGIN.exec(origin)?.[1] ?? "").first<{ slug: string; default_branch: string }>();
+  if (!row) return null;
+  const readEmpty = async (): Promise<boolean> => {
+    const repo = await artifacts(env)?.get(row.slug);
+    try {
+      return repo?.listRefs != null && (await repo.listRefs()).refs.length === 0;
+    } finally { repo?.[Symbol.dispose]?.(); }
+  };
+  const isEmpty = (): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout>;
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new DOMException("The project's storage is slow.", "TimeoutError")), EMPTY_CHECK_MS);
+    });
+    return Promise.race([readEmpty(), late]).finally(() => clearTimeout(timer));
+  };
+  const failed = (step: string) => (error: unknown) => {
+    reportCloudFailure("artifacts.empty_project_check_failed", { step, error: error instanceof Error ? error.name : "unknown" }, "artifacts");
+    return null;
+  };
+  if (!await isEmpty().catch(failed("read"))) return null;
+  if (!startEmpty) return fail(CLOUD_PROJECT_EMPTY_CODE, cloudProjectEmptyMessage(startEmpty === false), 409);
+  try {
+    await seedEmptyBranch(env, row.slug, row.default_branch, now);
+  } catch (error) {
+    // The person's own push, or another start, can come first: then there is something to start from.
+    if (await isEmpty().catch(() => true)) {
+      failed("seed")(error);
+      return fail("unavailable", "DAEX couldn't prepare the empty project. Try again soon.", 503);
+    }
+  }
+  return null;
 }
 
 // A new project without a computer can start with one empty commit. Git's
