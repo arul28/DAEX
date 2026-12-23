@@ -57,7 +57,8 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
       row = await read();
     }
     if (!row) return null;
-    if (row.state === "creating") return fail("creation_in_progress", "Project creation is still in progress. Retry shortly.", 409);
+    // Not a 4xx: a released iPhone app reads that as final, forgets this id, and its next try makes a second project.
+    if (row.state === "creating") return fail("creation_in_progress", "Project creation is still in progress. Retry shortly.", 503);
     const project = await readProject(env.DB, userId, row.project_id);
     if (row.state !== "active" || !project || project.removedAt != null || project.host !== "daex") return notFound();
     return json({ project, remoteUrl: remoteUrl(env, row.slug), cursor: await readAccountProjectsCursor(env.DB, userId) });
@@ -85,10 +86,15 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   }
   const slug = Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => (x & 31).toString(32)).join("");
   const day = utcDay(now);
-  const id = await reserveHostedProject(env.DB, userId, slug, env.ARTIFACTS_NAMESPACE, now, day, requestId ?? null);
+  const reserve = () => reserveHostedProject(env.DB, userId, slug, env.ARTIFACTS_NAMESPACE!, now, day, requestId ?? null);
+  let id = await reserve();
   if (!id) {
     const winner = await replay();
     if (winner) return winner;
+    // The first try failed while this one waited for it: that is no daily limit, and this one can make the project.
+    if (requestId) id = await reserve();
+  }
+  if (!id) {
     if (await env.DB.prepare("select 1 from account_erasures where user_id = ? union all select 1 from cloud_blocks where user_id = ?")
       .bind(userId, userId).first()) return accountBlocked();
     captureArtifactsEvent(
