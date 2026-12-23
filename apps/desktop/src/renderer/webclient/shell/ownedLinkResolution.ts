@@ -32,6 +32,11 @@ import {
   type SavedChatRouteDependencies,
 } from "../../../shared/savedChatRoute";
 
+/** The chat a chat or call link names, or null for any other link. */
+export function chatOfTarget(target: DeeplinkTarget): { sessionId: string; laneId?: string } | null {
+  return target.kind === "session" || (target.kind === "call" && target.targetKind === "session") ? target : null;
+}
+
 /** The GitHub repo a target names, when it names one. */
 function targetRepo(target: DeeplinkTarget): { owner: string; name: string } | null {
   if (target.kind === "pr") {
@@ -318,11 +323,7 @@ export async function resolveOwnedLink(
   }
 
   const done = { ok: true as const, path: targetToWebPath(target), targetId, projectId: project.id };
-  const sessionTarget = target.kind === "session"
-    ? target
-    : target.kind === "call" && target.targetKind === "session"
-      ? target
-      : null;
+  const sessionTarget = chatOfTarget(target);
   if (!sessionTarget && target.kind !== "lane") return done;
 
   const entity = sessionTarget ? "chat" : "lane";
@@ -384,7 +385,7 @@ export type ChatLinkDeps = Pick<SavedChatRouteDependencies, "readAccount" | "com
  * reached opens the saved copy too. Never throws.
  */
 export async function resolveChatLink(
-  target: Extract<DeeplinkTarget, { kind: "session" }>,
+  target: { sessionId: string },
   ownership: DeeplinkOwnership,
   deps: ChatLinkDeps,
 ): Promise<OwnedLinkResult> {

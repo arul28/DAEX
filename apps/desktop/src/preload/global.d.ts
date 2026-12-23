@@ -1647,6 +1647,8 @@ declare global {
         reportDirtyBufferCount?: (count: number) => void;
         /** Whether live voice dictation capture/transcription is active in this window. */
         reportVoiceDictationActive?: (active: boolean) => void;
+        /** Whether a voice call runs in this window. */
+        reportVoiceCallActive?: (active: boolean) => void;
       };
       /**
        * One copy's storage (Settings › Disk space): `pin` names the
@@ -3797,7 +3799,7 @@ declare global {
         revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
         reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
         sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
-        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void, pin?: OpenProjectBinding | null) => () => void;
+        onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" | "signed-out" }) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.

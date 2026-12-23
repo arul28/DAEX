@@ -3,6 +3,9 @@ import type { DaexVoiceMintSessionResult, DaexVoiceSampleResult, DaexVoiceStatus
 import type { BrowserAccountClient, BrowserAccountSessionLease } from "../account/client";
 import type { AdapterInfra } from "./types";
 
+/** Same waits as the desktop app (`daexVoiceMainService.ts`). */
+const USAGE_REPORT_RETRY_DELAYS_MS = [500, 1_500];
+
 type Voice = NonNullable<Window["ade"]["voice"]>;
 type Mint = Extract<DaexVoiceMintSessionResult, { ok: true }>;
 type Authorization = { lease: BrowserAccountSessionLease; bearer: string };
@@ -82,8 +85,12 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
       if (!account.captureSessionLease()) {
         return { ...local, signedIn: false, eligible: false, configured: false, capped: false, planId: "free", model: DAEX_VOICE_DEFAULT_MODEL };
       }
-      const { result } = await request<DaexVoiceStatusResult>("status");
-      return { ...result, ...local, signedIn: true };
+      try {
+        const { result } = await request<DaexVoiceStatusResult>("status");
+        return { ...result, ...local, signedIn: true };
+      } catch {
+        return { ...local, unknown: true, signedIn: true, eligible: false, configured: false, capped: false, planId: "free", model: DAEX_VOICE_DEFAULT_MODEL };
+      }
     },
     async mintSession({ systemInstruction, tools, voice, language }) {
       try {
@@ -121,9 +128,22 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
       if (!interactionId) return;
       const auth = sessions.get(interactionId);
       if (!auth) return;
+      // Removed at once, so a second report cannot run beside the retries.
       sessions.delete(interactionId);
-      await request("usage", { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens,
-        inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens, skipAnalytics }, auth);
+      const usage = { interactionId, durationSeconds, inputAudioTokens, inputVideoTokens,
+        inputTextTokens, cachedInputTokens, outputAudioTokens, outputTextTokens, skipAnalytics };
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await request("usage", usage, auth);
+          return;
+        } catch (error) {
+          const status = error instanceof VoiceRefusal ? error.status : 0;
+          const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+          const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
+          if (!retryable || delay === undefined) throw error;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
     },
     async sample(voice) {
       const lease = account.captureSessionLease();

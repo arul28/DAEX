@@ -932,6 +932,13 @@ export type AgentChatVoiceEndReason =
   | "system_sleep"
   | "error";
 
+/**
+ * Why the brain ended a call the client did not end itself: another window or
+ * device took the chat's call over (`replaced`), or the brain has no record of
+ * the call, usually because it restarted (`unknown_session`).
+ */
+export type AgentChatVoiceEndCause = AgentChatVoiceEndReason | "replaced" | "unknown_session";
+
 export type AgentChatVoiceSession = {
   durationMs: number;
   /** Spoken turns the user took. */
@@ -8141,6 +8148,8 @@ export type AgentChatCodexRealtimeStartArgs = {
   existingCall?: { callId: string };
   /** The user's voice settings; the brain normalizes whatever arrives. */
   preferences?: CodexVoicePreferences | null;
+  /** The backend that was tried first and could not start. */
+  fallbackFrom?: "daex" | "codex" | null;
 };
 
 export type AgentChatCodexRealtimeStartResult = {
@@ -8155,6 +8164,8 @@ export type AgentChatCodexRealtimeStopArgs = {
   sessionId: string;
   /** When set, stop only if this session is still the chat's current one. */
   token?: string;
+  endReason?: AgentChatVoiceEndReason;
+  error?: string | null;
 };
 
 export type AgentChatCodexRealtimeStateArgs = {
@@ -8178,6 +8189,8 @@ export type AgentChatCodexRealtimeState = {
   captions: AgentChatCodexRealtimeCaption[];
   handoffs: number;
   error: string | null;
+  /** Set when `status` is `ended`. Older brains omit it. */
+  endCause?: AgentChatVoiceEndCause;
 };
 
 /** Safe, reversible UI navigation directives Gemini Voice may return to the Desktop renderer. */
@@ -8206,6 +8219,8 @@ export type AgentChatGeminiVoiceStartArgs = {
   fallbackFrom?: "daex" | "codex" | null;
   /** Open inspectable surfaces reported by the renderer for this lane. */
   openSurfaces?: VoiceSurfaceKind[];
+  /** The caller's IANA time zone. A cloud computer's own clock is on UTC. */
+  timeZone?: string;
 };
 
 export type AgentChatGeminiVoiceStartResult = {
@@ -8256,7 +8271,10 @@ export type AgentChatGeminiVoiceSyncArgs = {
   transcriptLines?: AgentChatGeminiVoiceTranscriptLine[];
   /** Highest outbound input sequence accepted by the renderer's active transport. */
   ackOutboundSeq?: number;
-  /** True when user spoke since last sync (resets narration barge-in timer). */
+  /**
+   * Set when the user spoke since the last sync (resets the narration barge-in
+   * timer): their words, or `VOICE_USER_ACTIVITY_MARK` when there are none yet.
+   */
   userSpokeText?: string;
   /** True when model spoke audio since last sync. */
   modelSpoke?: boolean;
@@ -8277,6 +8295,8 @@ export type AgentChatGeminiVoiceSyncResult = {
   handoffs: number;
   pendingInputs: AgentChatGeminiVoiceOutboundInput[];
   error: string | null;
+  /** Set when `status` is `ended`. Older brains omit it. */
+  endCause?: AgentChatVoiceEndCause;
 };
 
 export type AgentChatGeminiVoiceStopArgs = {
@@ -8288,6 +8308,8 @@ export type AgentChatGeminiVoiceStopArgs = {
 };
 
 export type DaexVoiceStatusResult = {
+  /** The status could not be read, so the plan fields say nothing. */
+  unknown?: boolean;
   signedIn: boolean;
   eligible: boolean;
   planId: "free" | "plus" | "pro" | "max";
@@ -8319,7 +8341,7 @@ export type DaexVoiceMintSessionResult =
   }
   | {
     ok: false;
-    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request";
+    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request" | "byo_key_rejected";
     message: string;
     planId?: "free" | "plus" | "pro" | "max";
   };

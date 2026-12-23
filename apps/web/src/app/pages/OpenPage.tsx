@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   AppWindow,
+  Bot,
   ChevronRight,
   CircleDot,
   Download,
@@ -50,6 +51,7 @@ type OpenTarget =
   | { kind: "settings"; entryId: string; machineId?: string }
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
+  | { kind: "bot"; botId: string }
   | { kind: "call"; targetKind: "bot"; botId: string }
   | {
       kind: "call";
@@ -263,6 +265,10 @@ function parseQuery(search: string): OpenTarget {
       return { kind: "lane-share-link", token };
     }
   }
+  if (type === "bot") {
+    const botId = (params.get("id") ?? "").trim();
+    if (BOT_ID_RE.test(botId)) return { kind: "bot", botId };
+  }
   if (type === "call") {
     const botId = (params.get("bot") ?? "").trim();
     const sessionId = (params.get("session") ?? "").trim();
@@ -368,6 +374,8 @@ function buildAdeUrl(target: OpenTarget): string | null {
       return `${LINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
     case "lane-share-link":
       return `${LINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
+    case "bot":
+      return `${LINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
     case "call": {
       if (target.targetKind === "bot") {
         return `${LINK_SCHEME}://call/bot/${encodeURIComponent(target.botId)}`;
@@ -491,6 +499,11 @@ function describeTarget(target: OpenTarget): { title: string; summary: string; v
       return {
         title: `Join a shared lane in ${BRAND.NAME}`,
         summary: `Open in ${BRAND.NAME} to view or join this shared lane.`,
+      };
+    case "bot":
+      return {
+        title: `Open your ${BRAND.BOT_NOUN} in ${BRAND.NAME}`,
+        summary: "Opens its chat, where you can answer it.",
       };
     case "call":
       return {
@@ -682,7 +695,8 @@ export function OpenPage() {
   const [preference, setPreference] = useState<OpenPreference | null>(() => readOpenPreference());
   // Only a choice remembered from an earlier visit opens on its own, after a
   // pause with Change in view. A choice made on this page has already opened.
-  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(() => (forceChoice ? null : preference));
+  // A call opens the microphone, so it always waits for a press here.
+  const [autoOpen, setAutoOpen] = useState<OpenPreference | null>(() => (forceChoice || target.kind === "call" ? null : preference));
   const [remember, setRemember] = useState(true);
   const [appAttempt, setAppAttempt] = useState<AppAttempt>("idle");
   const [attemptCount, setAttemptCount] = useState(0);
@@ -980,6 +994,7 @@ const KIND_ICONS: Record<OpenTarget["kind"], LucideIcon> = {
   "linear-issue": CircleDot,
   "lane-share": Users,
   "lane-share-link": Users,
+  bot: Bot,
   call: Phone,
   settings: Settings,
   unknown: Link2Off,

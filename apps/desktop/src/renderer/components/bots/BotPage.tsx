@@ -31,6 +31,7 @@ import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
+import { showCallNotStarted } from "../app/callLinkNotice";
 import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -79,6 +80,8 @@ const BOT_SHOW_SURFACES = Object.keys(BOT_SHOW_TOOLS) as WorkToolShowSurface[];
 const PANEL_OPEN_KEY = "ade.bots.panelOpen.v1";
 /** At most one quick retry for fast transient startup races; timeouts and expected refusals surface immediately. */
 const MAX_WAKE_RETRIES = 1;
+/** How long a call link waits on this page for the home to connect and the chat to open. The page says it waits. */
+const CALL_WAIT_MS = 60_000;
 
 function readPanelOpen(): boolean {
   try {
@@ -185,6 +188,36 @@ export function BotPage({
     void refreshBots();
   }, [botId]);
 
+  // A call link (`?call=1`). It leaves the address at once, so no reload or
+  // way back here can call again, and waits for a chat that can take it.
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [callAskedAt, setCallAskedAt] = useState<number | null>(null);
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("call") !== "1") return;
+    setCallAskedAt(Date.now());
+    params.delete("call");
+    const nextSearch = params.toString();
+    navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, { replace: true });
+  }, [location.hash, location.pathname, location.search, navigate]);
+  const found = bot != null;
+  useEffect(() => {
+    if (callAskedAt == null) return undefined;
+    const timer = setTimeout(() => {
+      setCallAskedAt(null);
+      // With no scout here the page says why already.
+      if (found) showCallNotStarted("slow");
+    }, callAskedAt + CALL_WAIT_MS - Date.now());
+    return () => clearTimeout(timer);
+  }, [callAskedAt, found]);
+  const onCallReady = useCallback(() => {
+    // The timer stands still while the computer sleeps; the clock does not.
+    if (callAskedAt != null && Date.now() - callAskedAt <= CALL_WAIT_MS) requestPendingVoiceCall({ kind: "bot", botId });
+    else showCallNotStarted("slow");
+    setCallAskedAt(null);
+  }, [botId, callAskedAt]);
+
   if (!bot) {
     return (
       <div className="ade-cto-page" data-testid="bot-page-missing">
@@ -205,7 +238,17 @@ export function BotPage({
       </div>
     );
   }
-  return <BotPageBody bot={bot} settings={settings} section={section} born={born} onBornShown={onBornShown} />;
+  return (
+    <BotPageBody
+      bot={bot}
+      settings={settings}
+      section={section}
+      born={born}
+      onBornShown={onBornShown}
+      callWaiting={callAskedAt != null}
+      onCallReady={onCallReady}
+    />
+  );
 }
 
 function BotPageBody({
@@ -214,12 +257,18 @@ function BotPageBody({
   section,
   born,
   onBornShown,
+  callWaiting,
+  onCallReady,
 }: {
   bot: BotSummary;
   settings: boolean;
   section: string | null;
   born: boolean;
   onBornShown?: () => void;
+  /** A call link waits for this page's chat. */
+  callWaiting: boolean;
+  /** The chat is on screen: its composer takes the call from here. */
+  onCallReady: () => void;
 }) {
   const navigate = useNavigate();
   const botId = bot.id;
@@ -461,14 +510,6 @@ function BotPageBody({
   );
   const location = useLocation();
   useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    if (params.get("call") !== "1") return;
-    requestPendingVoiceCall({ kind: "bot", botId });
-    params.delete("call");
-    const nextSearch = params.toString();
-    navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, { replace: true });
-  }, [botId, location.hash, location.pathname, location.search, navigate]);
-  useEffect(() => {
     const asked = new URLSearchParams(location.search).get("tool");
     if (frame || !asked) return;
     showTool(asked);
@@ -500,6 +541,13 @@ function BotPageBody({
   const popoutFace = <BotAvatar look={bot.look} size={24} state={avatarState} playKey={oneShot.key} offline={home.offline} playbackGroup="bot-header" />;
   const scoutBar = useScoutBar(scoutWindow, bot.name, popoutFace);
 
+  // Only the chat's composer can start a call, and the cards below have none.
+  const chatOnStage = home.kind !== "none" && !home.offline && lockedSummary != null;
+  useEffect(() => {
+    if (callWaiting && chatOnStage) onCallReady();
+  }, [callWaiting, chatOnStage, onCallReady]);
+  const callNext = callWaiting ? " Your call starts next." : "";
+
   const stage = (() => {
     if (home.kind === "none") {
       return (
@@ -515,7 +563,7 @@ function BotPageBody({
     }
     if (home.offline) {
       return (
-        <BotOfflineCard bot={bot} home={home} awake={homeAwake} />
+        <BotOfflineCard bot={bot} home={home} awake={homeAwake} callWaiting={callWaiting} />
       );
     }
     if (error && !lockedSummary) {
@@ -538,7 +586,7 @@ function BotPageBody({
           look={bot.look}
           name={bot.name}
           avatar="thinking"
-          status={slowOpen ? `Waiting for ${home.label}…` : "Opening…"}
+          status={`${slowOpen ? `Waiting for ${home.label}…` : "Opening…"}${callNext}`}
           statusHint={slowOpen ? `${home.label} is taking longer than usual to respond.` : undefined}
           action={slowOpen && home.live ? { label: "Try again", onClick: () => setAttempt((n) => n + 1) } : undefined}
         />
@@ -672,7 +720,7 @@ function useCtoLiveStateUnder(bridge: ReturnType<typeof createBotCtoBridge> | nu
 }
 
 /** One of the person's own computers this window can't reach: off, or on and only not connected here. */
-function BotOfflineCard({ bot, home, awake }: { bot: BotSummary; home: BotHomeView; awake: AdeAccountMachine | null }) {
+function BotOfflineCard({ bot, home, awake, callWaiting }: { bot: BotSummary; home: BotHomeView; awake: AdeAccountMachine | null; callWaiting: boolean }) {
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!awake) {
@@ -681,7 +729,7 @@ function BotOfflineCard({ bot, home, awake }: { bot: BotSummary; home: BotHomeVi
         look={bot.look}
         name={bot.name}
         avatar="asleep"
-        status="Machine offline"
+        status={callWaiting ? "Machine offline. Your call waits for it." : "Machine offline"}
         statusHint={`${bot.name} lives on ${home.label}. It answers once that computer is back.`}
       />
     );
@@ -699,7 +747,9 @@ function BotOfflineCard({ bot, home, awake }: { bot: BotSummary; home: BotHomeVi
       look={bot.look}
       name={bot.name}
       avatar="asleep"
-      status={connecting ? "Connecting…" : "Not connected"}
+      status={connecting
+        ? callWaiting ? "Connecting… Your call starts next." : "Connecting…"
+        : callWaiting ? "Not connected. Connect to start your call." : "Not connected"}
       statusHint={`${bot.name} lives on ${home.label}. That computer is on, but it isn't connected here.`}
       detail={error ?? undefined}
       action={connecting ? undefined : { label: "Connect", onClick: connect }}

@@ -10,12 +10,15 @@ import type {
 import {
   codexPlanIncludesVoice,
   resolveVoiceEngine,
+  VOICE_USER_ACTIVITY_MARK,
   type CodexVoicePreferences,
   type VoiceEngine,
 } from "../../../shared/codexVoice";
+import { DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS } from "../../../shared/daexVoiceProtocol";
 import { peekAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import { plainErrorText } from "../../lib/plainError";
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { chatApiPin, withChatPin } from "./chatMachinePin";
@@ -24,7 +27,9 @@ import { useLiveSurfaceWatch } from "./useLiveSurfaceWatch";
 import "../settings/VoiceSettingsSection.css";
 import { connectGeminiVoiceWebRTC } from "./geminiVoiceTransport";
 import {
+  cancelAllPendingAttempts,
   closeConnection,
+  closeOtherLiveCalls,
   executeVoiceUiAction,
   logVoice,
   registerPendingVoiceAttempt,
@@ -57,7 +62,10 @@ export type CodexVoiceController = {
   working: boolean;
   captions: AgentChatCodexRealtimeCaption[];
   activity: VoiceBarActivity | null;
+  notice: string | null;
   idleSecondsLeft: number | null;
+  /** What the bar says while it connects, when that is not the voice service itself. */
+  connectingLabel?: string;
   canLookAtSurface: boolean;
   lookingAtSurface: boolean;
   watchingSurface: boolean;
@@ -74,6 +82,14 @@ export const CodexVoiceTransfer = React.createContext<ExistingVoiceCall | null>(
 
 function cleanError(error: unknown): string {
   return plainErrorText(error, "voice isn't available right now.");
+}
+
+/** Only a refused microphone is a permission problem. */
+function microphoneStartError(error: unknown): string {
+  const name = error instanceof DOMException ? error.name : "";
+  if (name === "NotFoundError" || name === "OverconstrainedError") return "No microphone found. Connect one and try again.";
+  if (name === "NotReadableError" || name === "AbortError") return "Your microphone could not start. Another app may be using it.";
+  return microphonePermissionGuidance();
 }
 
 export function useCodexVoice({
@@ -128,6 +144,7 @@ export function useCodexVoice({
   const [working, setWorking] = useState(false);
   const [captions, setCaptions] = useState<AgentChatCodexRealtimeCaption[]>([]);
   const [activity, setActivity] = useState<VoiceBarActivity | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [idleSecondsLeft, setIdleSecondsLeft] = useState<number | null>(null);
   const [browserSurfaceOpen, setBrowserSurfaceOpen] = useState(false);
 
@@ -143,6 +160,8 @@ export function useCodexVoice({
   preferencesRef.current = preferences;
   const runtimePinRef = useRef(pin);
   runtimePinRef.current = pin;
+  const authPinRef = useRef(authPin);
+  authPinRef.current = authPin;
   const laneIdRef = useRef(laneId);
   laneIdRef.current = laneId;
   const providerRef = useRef(provider);
@@ -177,6 +196,7 @@ export function useCodexVoice({
     setWorking(false);
     setCaptions([]);
     setActivity(null);
+    setNotice(null);
     setIdleSecondsLeft(null);
     setBrowserSurfaceOpen(false);
   }, [stopLiveWatch]);
@@ -227,6 +247,7 @@ export function useCodexVoice({
       if (patch.speaking !== undefined) setSpeaking(patch.speaking);
       if (patch.muted !== undefined) setMuted(patch.muted);
       if (patch.idleSecondsLeft !== undefined) setIdleSecondsLeft(patch.idleSecondsLeft);
+      if (patch.notice !== undefined) setNotice(patch.notice);
       if (patch.ended) {
         connectionRef.current = null;
         resetUiState();
@@ -271,6 +292,8 @@ export function useCodexVoice({
       resetUiState();
     }
     return () => {
+      // The watch belongs to this composer, not to the call that goes on.
+      stopLiveWatch(true);
       const conn = connectionRef.current;
       if (!conn) {
         attemptRef.current += 1;
@@ -292,7 +315,7 @@ export function useCodexVoice({
         teardownRef.current(true, "user", null, false);
       }
     };
-  }, [machine, resetUiState, sessionId, stopPendingStream]);
+  }, [machine, resetUiState, sessionId, stopLiveWatch, stopPendingStream]);
 
   const detach = useCallback((): ExistingVoiceCall | null => {
     const connection = connectionRef.current;
@@ -377,6 +400,8 @@ export function useCodexVoice({
           closeConnection(conn, false, "user", null, false);
         } else if (typeof data === "object" && data) {
           conn.lastMediaAt = Date.now();
+          conn.muted = data.muted;
+          if (data.heard) conn.notIdleAt = Date.now();
           setMuted(data.muted);
           setMicLevel(data.micLevel);
           setSpeaking(data.speaking);
@@ -488,6 +513,7 @@ export function useCodexVoice({
         sessionId: activeSessionId,
         sdp: offer.sdp ?? "",
         preferences: preferencesRef.current,
+        fallbackFrom: fallbackSource,
       }, chatPin));
       if (attemptRef.current !== attempt || connectionRef.current !== connection) {
         void withChatPin(connection.pin, (chatPin) => connection.api.codex.realtimeStop({ sessionId: activeSessionId, token: result.token }, chatPin)).catch(() => {});
@@ -504,6 +530,10 @@ export function useCodexVoice({
     } catch (error) {
       // Release pc/audioContext while preserving shared `stream` for DAEX fallback.
       cleanupPartialCodex();
+      const { token } = connection;
+      if (token) {
+        void withChatPin(connection.pin, (chatPin) => connection.api.codex.realtimeStop({ sessionId: activeSessionId, token }, chatPin)).catch(() => {});
+      }
       if (connectionRef.current === connection) connectionRef.current = null;
       throw error;
     }
@@ -515,6 +545,7 @@ export function useCodexVoice({
     const liveAt = Date.now();
     connection.startedAt = liveAt;
     connection.lastActivityAt = liveAt;
+    closeOtherLiveCalls(connection);
     startConnectionLoops(connection);
     setActiveEngine("codex");
     setFallbackFrom(fallbackSource);
@@ -529,7 +560,7 @@ export function useCodexVoice({
     stream: MediaStream,
     attempt: number,
     fallbackSource: VoiceEngine | null,
-  ): Promise<{ ok: true } | { ok: false; reason: string; allowFallback: boolean }> => {
+  ): Promise<{ ok: true } | { ok: false; reason: string; allowFallback: boolean; notice?: string }> => {
     const geminiStart = api.codex.geminiStart;
     const geminiTool = api.codex.geminiTool;
     const geminiStop = api.codex.geminiStop;
@@ -538,12 +569,19 @@ export function useCodexVoice({
       return { ok: false, reason: "DAEX Voice isn't available in this host.", allowFallback: true };
     }
     const startPin = runtimePinRef.current;
-    const brainSession = await withChatPin(startPin, (chatPin) => geminiStart({
-      sessionId: activeSessionId,
-      preferences: preferencesRef.current,
-      fallbackFrom: fallbackSource,
-      openSurfaces: openSurfacesRef.current,
-    }, chatPin));
+    let brainSession: Awaited<ReturnType<typeof geminiStart>>;
+    try {
+      brainSession = await withChatPin(startPin, (chatPin) => geminiStart({
+        sessionId: activeSessionId,
+        preferences: preferencesRef.current,
+        fallbackFrom: fallbackSource,
+        openSurfaces: openSurfacesRef.current,
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      }, chatPin));
+    } catch (error) {
+      logVoice("DAEX Voice session start failed", error);
+      return { ok: false, reason: cleanError(error), allowFallback: true };
+    }
 
     const stopBrainSession = () => {
       if (!geminiStop) return;
@@ -558,41 +596,53 @@ export function useCodexVoice({
       return { ok: false, reason: "Cancelled.", allowFallback: false };
     }
 
-    const minted = await voiceBridge.mintSession({
-      systemInstruction: brainSession.systemInstruction,
-      tools: brainSession.tools,
-      voice: brainSession.voice,
-      language: brainSession.language,
-      provider: providerRef.current,
-      sessionId: activeSessionId,
-    });
+    // Counted on this computer's clock from before the mint, so a clock that is
+    // wrong here can't end the call early or late.
+    const expiresAt = Date.now() + DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1_000;
+    let minted: Awaited<ReturnType<typeof voiceBridge.mintSession>>;
+    try {
+      minted = await voiceBridge.mintSession({
+        systemInstruction: brainSession.systemInstruction,
+        tools: brainSession.tools,
+        voice: brainSession.voice,
+        language: brainSession.language,
+        provider: providerRef.current,
+        sessionId: activeSessionId,
+      });
+    } catch (error) {
+      logVoice("DAEX Voice mint failed", error);
+      stopBrainSession();
+      return { ok: false, reason: cleanError(error), allowFallback: true };
+    }
     if (!minted.ok) {
       logVoice("DAEX Voice mint failed", minted.message);
       stopBrainSession();
       return {
         ok: false,
         reason: minted.message,
-        allowFallback: minted.code === "requires_paid_plan" || minted.code === "safety_cap" || minted.code === "not_configured" || minted.code === "signed_out",
+        allowFallback: true,
+        // A refused saved key stays refused until the person fixes it, so a
+        // fallback that works must not hide it.
+        ...(minted.code === "byo_key_rejected" ? { notice: minted.message } : {}),
       };
     }
+    const { interactionId, authToken, source } = minted;
 
     let revoked = false;
     const revokeMinted = (endReason: AgentChatVoiceEndReason = "user") => {
       if (revoked) return;
       revoked = true;
-      void voiceBridge.revokeToken({
-        interactionId: minted.interactionId,
-        authToken: minted.authToken,
-        source: minted.source,
-      }).catch(() => {});
-      // Settle zero usage on pre-live aborts so the Worker releases its admission
-      // spend reservation without emitting a false ended-call analytics event.
-      if (minted.source === "daex") {
+      void voiceBridge.revokeToken({ interactionId, authToken, source }).catch(() => {});
+      // Mark a pre-live abort settled at zero usage. The Worker still holds the
+      // reserved spend until it expires. A failed connect counts as a failed
+      // call; a cancel is no call at all, so it sends no analytics event.
+      const failed = endReason === "error";
+      if (source === "daex" || failed) {
         void voiceBridge.reportUsage({
-          source: "daex",
+          source,
           engine: "daex",
-          interactionId: minted.interactionId,
-          skipAnalytics: true,
+          interactionId,
+          skipAnalytics: !failed,
           fallbackFrom: fallbackSource,
           endReason,
           durationSeconds: 0,
@@ -646,17 +696,18 @@ export function useCodexVoice({
       activity: null,
       captions: [],
       working: brainSession.working,
+      expiresAt,
       closed: false,
     };
     connectionRef.current = connection;
     attachConnectionUi(connection);
 
-    if (isWebClientMode()) connection.cancelPendingMint = revokeMinted;
+    connection.cancelPendingMint = revokeMinted;
     let handle: Awaited<ReturnType<typeof connectGeminiVoiceWebRTC>>;
     try {
       handle = await connectGeminiVoiceWebRTC({
-        interactionId: minted.interactionId,
-        authToken: minted.authToken,
+        interactionId,
+        authToken,
         stream,
         callbacks: {
           onCaptionUpdate: (nextCaptions) => {
@@ -680,7 +731,7 @@ export function useCodexVoice({
           onUserSpeechActivity: () => {
             connection.lastActivityAt = Date.now();
             if (!connection.pendingUserSpokeText) {
-              connection.pendingUserSpokeText = " ";
+              connection.pendingUserSpokeText = VOICE_USER_ACTIVITY_MARK;
               connection.pendingUserSpokeSeq += 1;
             }
           },
@@ -715,15 +766,26 @@ export function useCodexVoice({
             if (!activeToken) {
               return { isError: true, result: { error: "Voice session ended." } };
             }
-            const toolRes = await withChatPin(connection.pin, (chatPin) => geminiTool({
-              sessionId: connection.sessionId,
-              token: activeToken,
-              callId: call.callId,
-              name: call.name,
-              arguments: call.arguments,
-            }, chatPin));
+            let toolRes: Awaited<ReturnType<typeof geminiTool>>;
+            connection.runningLookups = (connection.runningLookups ?? 0) + 1;
+            try {
+              toolRes = await withChatPin(connection.pin, (chatPin) => geminiTool({
+                sessionId: connection.sessionId,
+                token: activeToken,
+                callId: call.callId,
+                name: call.name,
+                arguments: call.arguments,
+              }, chatPin));
+            } catch (error) {
+              const failedActivity: VoiceBarActivity = { ...pendingActivity, running: false, ok: false, updatedAt: Date.now() };
+              connection.activity = failedActivity;
+              connection.onUiUpdate?.({ activity: failedActivity });
+              throw error;
+            } finally {
+              connection.runningLookups -= 1;
+              connection.lastActivityAt = Date.now();
+            }
 
-            connection.lastActivityAt = Date.now();
             if (toolRes.followedTurnStarted) {
               connection.followingCallTurn = true;
               connection.handoffCount += 1;
@@ -756,10 +818,14 @@ export function useCodexVoice({
               ...(toolRes.videoFrame ? { videoFrame: { mimeType: toolRes.videoFrame.mimeType, dataBase64: toolRes.videoFrame.dataBase64 } } : {}),
             };
           },
-          onClosed: (err) => {
-            if (!connection.closed) {
-              closeConnection(connection, true, err ? "error" : "user", err, true);
-            }
+          onReconnecting: (reconnecting) => {
+            connection.reconnecting = reconnecting;
+          },
+          onClosed: (error) => {
+            // The service can finish a call that the voice was asked to end
+            // before this window does.
+            const endedByVoice = connection.endCallTimer != null;
+            closeConnection(connection, true, endedByVoice ? "voice" : "error", endedByVoice ? null : error, true);
           },
         },
       });
@@ -783,9 +849,9 @@ export function useCodexVoice({
     connection.media = {
       kind: "daex",
       handle,
-      interactionId: minted.interactionId,
-      authToken: minted.authToken,
-      source: minted.source,
+      interactionId,
+      authToken,
+      source,
     };
     // Transfer microphone stream ownership from startup attempt to the live connection.
     if (pendingStreamRef.current === stream) pendingStreamRef.current = null;
@@ -794,6 +860,7 @@ export function useCodexVoice({
     const liveAt = Date.now();
     connection.startedAt = liveAt;
     connection.lastActivityAt = liveAt;
+    closeOtherLiveCalls(connection);
     startConnectionLoops(connection);
     setActiveEngine("daex");
     setFallbackFrom(fallbackSource);
@@ -807,11 +874,10 @@ export function useCodexVoice({
   const start = useCallback(async () => {
     const activeSessionId = sessionId;
     if (!canStart || !activeSessionId || connectionRef.current || phaseRef.current !== "idle") return;
-    // Close any retained background call on a different chat before starting a new one.
-    for (const [key, conn] of [...retainedInWindowCalls]) {
-      retainedInWindowCalls.delete(key);
-      closeConnection(conn, true, "user", null, false);
-    }
+    // Another chat's live call goes on until this one is ready to take over
+    // (`closeOtherLiveCalls`): a start that fails must not cost it.
+    cancelAllPendingAttempts();
+    globalVoiceRecorder.yieldToCall();
 
     attemptRef.current += 1;
     const attempt = attemptRef.current;
@@ -825,7 +891,7 @@ export function useCodexVoice({
       if (attemptRef.current === attempt) {
         teardownRef.current(true, "system_sleep", null, false);
       }
-    }, runtimePinRef.current);
+    }, authPinRef.current);
 
     const ensureAccess = isWebClientMode() ? undefined : window.ade?.transcription?.requestMicAccess;
     if (ensureAccess) {
@@ -849,7 +915,7 @@ export function useCodexVoice({
       if (attemptRef.current === attempt) {
         stopPendingStream();
         resetUiState();
-        onErrorRef.current?.(microphonePermissionGuidance());
+        onErrorRef.current?.(microphoneStartError(error));
       }
       return;
     }
@@ -881,7 +947,12 @@ export function useCodexVoice({
           }
           return;
         }
-        await startCodexEngine(activeSessionId, stream, attempt, explicitFallbackSource("daex"));
+        try {
+          await startCodexEngine(activeSessionId, stream, attempt, explicitFallbackSource("daex"));
+        } catch (codexErr) {
+          throw result.notice ? new Error(result.notice) : codexErr;
+        }
+        if (result.notice) onErrorRef.current?.(result.notice);
         return;
       }
       if (plan.primary === "codex") {
@@ -963,6 +1034,7 @@ export function useCodexVoice({
     working,
     captions,
     activity,
+    notice,
     idleSecondsLeft,
     canLookAtSurface,
     lookingAtSurface,
@@ -985,6 +1057,7 @@ export function useCodexVoice({
     lookingAtSurface,
     micLevel,
     muted,
+    notice,
     phase,
     speaking,
     startVoice,

@@ -774,8 +774,9 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
    switches between engines when the preferred engine is unavailable.
 
 - Shown when "Voice button in chats" is on, either DAEX Voice or Codex is ready,
-  and the composer is not a grid tile, parallel launch, resting Cloud Scout, or
-  hosted web client.
+  and the composer is not a grid tile or parallel launch. The hosted web client
+  also needs a computer that supports calls. Calling a sleeping Cloud Scout
+  wakes it first (`scoutCallWake.ts`).
 - Voice chat actions (`startCodexRealtime`, `stopCodexRealtime`,
   `getCodexRealtimeState`, `startGeminiVoice`, `executeGeminiVoiceTool`,
   `syncGeminiVoiceState`, `stopGeminiVoice`) are `ADE_ACTION_USER_ONLY` and
@@ -795,15 +796,21 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
   isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
-- Connection-owned sync heartbeats, 30-second idle hangup (paused only while
-  following a turn started during the call, with a 10-minute silent ceiling),
-  and OS sleep/screen-lock hangup (`powerMonitor` → `IPC.voiceSystemSuspend`)
-  stay attached across tab/pane switches (`retainedInWindowCalls`).
+- Connection-owned loops (`voiceCallConnection.ts`) stay attached across
+  tab/pane switches (`retainedInWindowCalls`). A call ends:
+  - after 30 seconds of real silence. Quiet speech, mute, a running lookup, a
+    followed turn and a reconnect hold it off, up to a 10-minute silent ceiling.
+    One soft tone marks the last 10 seconds.
+  - 15 seconds before its 30-minute token expires, after a one-minute countdown.
+  - when the chat's computer stays unreachable (20 seconds DAEX, 15 Codex) or
+    the microphone is unplugged.
+  - on OS sleep, screen lock, sign-out or an account change
+    (`IPC.voiceSystemSuspend`).
 - A finished session leaves a `system_notice` `status: "voice_session"`
   (`VoiceSessionCard`) summarizing duration, lookups, handoffs, end reason, and
   expandable transcript.
-- One live call at a time per window; starting a new call cleanly ends any
-  parked call on another chat.
+- One live call at a time per window. A new call ends the other one only once it
+  is ready, so a failed start costs nothing.
 
 ## Chips
 

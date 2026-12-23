@@ -14,8 +14,8 @@ export type LinkStash<T> = {
   remove(): void;
 };
 
-/** `legacyField` names the field an older build wrote the value under, so a link saved just before a deploy still restores. */
-export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: string; ttlMs: number; parse: (value: unknown) => T | null; legacyField?: string }): LinkStash<T> {
+/** `parse` also gets the value's age. `legacyField` names the field an older build wrote the value under, so a link saved just before a deploy still restores. */
+export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: string; ttlMs: number; parse: (value: unknown, ageMs: number) => T | null; legacyField?: string }): LinkStash<T> {
   const remove = () => {
     try {
       localStorage.removeItem(key);
@@ -45,7 +45,7 @@ export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: st
         const stored = JSON.parse(raw) as (Partial<Stored> & Record<string, unknown>) | null;
         const savedAtMs = typeof stored?.savedAtMs === "number" ? stored.savedAtMs : Number.NaN;
         const age = nowMs - savedAtMs;
-        if (Number.isFinite(age) && age >= 0 && age <= ttlMs) value = parse(stored?.value ?? (legacyField ? stored?.[legacyField] : undefined));
+        if (Number.isFinite(age) && age >= 0 && age <= ttlMs) value = parse(stored?.value ?? (legacyField ? stored?.[legacyField] : undefined), age);
       } catch {
         value = null;
       }

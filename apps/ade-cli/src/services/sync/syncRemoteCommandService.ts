@@ -1,6 +1,6 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
-import type { AgentChatGeminiVoiceTranscriptLine, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
+import type { AgentChatGeminiVoiceTranscriptLine, AgentChatVoiceEndReason, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
 import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
 import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/workToolShow";
 import type { ShowSubscription } from "../workTools/workToolShowRequests";
@@ -916,8 +916,11 @@ type SyncRemoteCommandServiceArgs = {
 };
 
 // Live subscriptions and voice credentials must never enter either replay ledger.
-export function isLiveSessionCommand(action: string): boolean {
-  return action.includes("GeminiVoice") || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
+// A call syncs every second or two, so its commands would also push people's own
+// sends out of the ledger. A scout's call arrives as `bots.call`: its method decides.
+export function isLiveSessionCommand(action: string, args?: unknown): boolean {
+  if (action === "bots.call" && isRecord(args) && typeof args.method === "string") return isLiveSessionCommand(args.method.trim());
+  return /GeminiVoice|CodexRealtime/.test(action) || /^workTools\.(subscribe|unsubscribe|acknowledge)Show$/.test(action);
 }
 
 export class ShowConnection {
@@ -5631,6 +5634,14 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       return { role: line.role, text: line.text, seq: line.seq };
     });
   };
+  const voiceEnd = (payload: Record<string, unknown>): { endReason?: AgentChatVoiceEndReason; error: string | null } => {
+    const { endReason } = payload;
+    if (endReason != null && endReason !== "user" && endReason !== "voice" && endReason !== "idle_timeout"
+      && endReason !== "ceiling_timeout" && endReason !== "system_sleep" && endReason !== "error") {
+      throw new Error("Invalid voice stop reason.");
+    }
+    return { endReason: endReason ?? undefined, error: payload.error ? voiceText(payload.error, 1024) : null };
+  };
   register("chat.startGeminiVoice", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
     const openSurfaces = Array.isArray(payload.openSurfaces) ? payload.openSurfaces.filter(
@@ -5639,6 +5650,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     return chat.startGeminiVoice({
       sessionId, openSurfaces, preferences: normalizeCodexVoicePreferences(payload.preferences),
       fallbackFrom: payload.fallbackFrom === "codex" ? "codex" : null,
+      timeZone: typeof payload.timeZone === "string" && payload.timeZone.length <= 64 ? payload.timeZone : undefined,
     });
   });
   register("chat.executeGeminiVoiceTool", voicePolicy, async (payload, context) => {
@@ -5656,21 +5668,36 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     return chat.syncGeminiVoiceState({
       sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
       ackOutboundSeq: typeof seq === "number" && Number.isSafeInteger(seq) ? seq : undefined,
-      userSpokeText: payload.userSpokeText ? voiceText(payload.userSpokeText, 16_384) : undefined,
+      // Not `voiceText`: a blank one is real. It says the person is talking before any words exist.
+      userSpokeText: typeof payload.userSpokeText === "string" && payload.userSpokeText.length <= 16_384
+        ? payload.userSpokeText : undefined,
       modelSpoke: payload.modelSpoke === true,
     });
   });
   register("chat.stopGeminiVoice", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const { endReason } = payload;
-    if (endReason != null && endReason !== "user" && endReason !== "voice" && endReason !== "idle_timeout"
-      && endReason !== "ceiling_timeout" && endReason !== "system_sleep" && endReason !== "error") {
-      throw new Error("Invalid voice stop reason.");
-    }
     return chat.stopGeminiVoice({
-      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
-      endReason: endReason ?? undefined, error: payload.error ? voiceText(payload.error, 1024) : null,
+      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines), ...voiceEnd(payload),
     });
+  });
+  register("chat.startCodexRealtime", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    // Never trimmed: OpenAI rejects an offer that lost its last CRLF.
+    const { sdp } = payload;
+    if (typeof sdp !== "string" || !sdp.trim() || sdp.length > 64 * 1024) throw new Error("Invalid voice offer.");
+    return chat.startCodexRealtime({
+      sessionId, sdp, preferences: normalizeCodexVoicePreferences(payload.preferences),
+      fallbackFrom: payload.fallbackFrom === "daex" ? "daex" : null,
+    });
+  });
+  register("chat.getCodexRealtimeState", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    return chat.getCodexRealtimeState({ sessionId, token: voiceText(payload.token) });
+  });
+  register("chat.stopCodexRealtime", voicePolicy, async (payload, context) => {
+    const { chat, sessionId } = voiceSession(payload, context);
+    // Always by token: a late hang-up must never end the call that replaced this one.
+    return chat.stopCodexRealtime({ sessionId, token: voiceText(payload.token), ...voiceEnd(payload) });
   });
   register("chat.resolveSmartLinkPreview", { viewerAllowed: true, observesAbort: true }, async (payload) => {
     const url = requireString(payload.url, "chat.resolveSmartLinkPreview requires url.");

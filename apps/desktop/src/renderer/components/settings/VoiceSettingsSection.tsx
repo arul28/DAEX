@@ -2,6 +2,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useEffect, useState } from "react";
 import { Microphone, Waveform } from "@phosphor-icons/react";
 import { useLocation } from "react-router-dom";
+import { resolveVoiceEngine } from "../../../shared/codexVoice";
 import { useAppStore } from "../../state/appStore";
 import { useVoiceModelInstall } from "../../hooks/useVoiceModelInstall";
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
@@ -9,6 +10,7 @@ import { decodeSettingsHash } from "./settingsHash";
 import { roveButtons, SettingsColumn } from "./primitives";
 import { VoiceConversationSection } from "./VoiceConversationSection";
 import { DictationSection } from "./DictationSection";
+import { useCodexVoiceReady } from "./useCodexVoiceReady";
 import "./VoiceSettingsSection.css";
 
 type VoiceMode = "calls" | "dictation";
@@ -93,28 +95,29 @@ function DesktopVoiceSettings() {
 
   const voice = useAppStore((s) => s.codexVoice);
   const daexStatus = useDaexVoiceStatus(true);
+  const codexReady = useCodexVoiceReady();
   const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled);
   // Even with the mic off, a downloaded model can still be removed.
   const install = useVoiceModelInstall();
 
   const callsStatus: CardStatus = (() => {
     if (!voice.enabled) return { tag: "Off", tone: "off", detail: "Talk live with any chat" };
-    if (voice.engine === "codex") return { tag: "On", tone: "ok", detail: "ChatGPT (Codex) · GPT-Live-1.2" };
     const ready = isDaexVoiceReady(daexStatus);
-    if (voice.engine === "auto") {
-      return {
-        tag: "On",
-        tone: "ok",
-        detail: ready
-          ? `Auto · Gemini Live 1 · ${voice.geminiVoice}`
-          : "Auto · ChatGPT (Codex) or Gemini",
-      };
+    const detail = voice.engine === "codex"
+      ? "ChatGPT (Codex) · GPT-Live-1.2"
+      : voice.engine === "daex"
+        ? `Gemini Live 1 · ${voice.geminiVoice}`
+        : ready ? `Auto · Gemini Live 1 · ${voice.geminiVoice}` : "Auto · ChatGPT (Codex) or Gemini";
+    // Say what a call will do only once both sign-ins were read.
+    if (codexReady === null || (!ready && (!daexStatus || daexStatus.unknown))) {
+      return { tag: "On", tone: "ok", detail };
     }
-    return {
-      tag: ready || !daexStatus ? "On" : "Needs setup",
-      tone: ready || !daexStatus ? "ok" : "warn",
-      detail: `Gemini Live 1 · ${voice.geminiVoice}`,
-    };
+    const plan = resolveVoiceEngine(voice.engine, { daexReady: ready, codexReady });
+    if (!plan.primary) return { tag: "Needs setup", tone: "warn", detail };
+    if (plan.primaryIsExplicitFallback) {
+      return { tag: "On", tone: "ok", detail: `Uses ${plan.primary === "codex" ? "ChatGPT (Codex)" : "Gemini Live 1"} for now` };
+    }
+    return { tag: "On", tone: "ok", detail: voice.engine === "auto" && !ready ? "Auto · ChatGPT (Codex)" : detail };
   })();
 
   const dictationStatus: CardStatus = (() => {

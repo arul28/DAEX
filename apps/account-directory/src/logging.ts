@@ -222,7 +222,11 @@ export function logJevBonusRequest(args: {
   }));
 }
 
-/** One `/voice/*` call: route, status, timing and token/cost totals only, never tokens, instructions or transcripts. */
+/**
+ * One `/voice/*` call: route, status, timing and token/cost totals only, never
+ * tokens, instructions or transcripts. `elapsedSeconds` is the time from mint to
+ * the usage report: far more than `durationSeconds` hints at an under-reported call.
+ */
 export function logDaexVoiceRequest(args: {
   route: string;
   status: number;
@@ -230,6 +234,7 @@ export function logDaexVoiceRequest(args: {
   plan?: string;
   upstreamStatus?: number;
   durationSeconds?: number;
+  elapsedSeconds?: number;
   estimatedCostMicros?: number;
   durationMs: number;
 }): void {
@@ -243,6 +248,7 @@ export function logDaexVoiceRequest(args: {
     ...(args.plan ? { plan: args.plan } : {}),
     ...(args.upstreamStatus != null ? { upstreamStatus: args.upstreamStatus } : {}),
     ...(args.durationSeconds != null ? { durationSeconds: args.durationSeconds } : {}),
+    ...(args.elapsedSeconds != null ? { elapsedSeconds: args.elapsedSeconds } : {}),
     ...(args.estimatedCostMicros != null ? { estimatedCostMicros: args.estimatedCostMicros } : {}),
     durationMs: Math.max(0, Math.round(args.durationMs)),
   }));

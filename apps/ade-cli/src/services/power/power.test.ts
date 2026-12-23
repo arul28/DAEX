@@ -957,6 +957,8 @@ describe("what another client's call counts as on a cloud computer", () => {
     ["a desktop leaves the Terminal pane open", "work_tools", "noteWatching", { tool: "terminal" }, null],
     ["an unnamed tool ping does not keep awake", "workTools", "noteWatching", {}, null],
     ["a phone polls the tools", "workTools", "getLaneState", {}, null],
+    ["a ChatGPT voice call is live", "chat", "getCodexRealtimeState", {}, "work"],
+    ["a scout's voice call hangs up", "bots", "call", { method: "chat.stopCodexRealtime" }, null],
   ])("%s", (_name, domain, action, args, kind) => {
     expect(cloudRemoteUseKind(domain, action, args)).toBe(kind);
   });

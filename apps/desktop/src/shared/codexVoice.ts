@@ -55,6 +55,13 @@ export function isCodexVoiceName(value: unknown): value is string {
 export const DEFAULT_CODEX_VOICE_NAME: CodexVoiceName = "cove";
 
 /**
+ * Sent as `userSpokeText` when the user makes sound before any words are known.
+ * Never blank: an older brain refuses a blank value over the web and
+ * iPhone, and that ended the call.
+ */
+export const VOICE_USER_ACTIVITY_MARK = "…";
+
+/**
  * Prebuilt voices accepted by Gemini Live 1 (Live Interactions API).
  * `Fola` is the Live Interactions default; the remaining 30 are Google's
  * published studio voices.
@@ -149,6 +156,11 @@ export type CodexVoicePreferences = {
   enabled: boolean;
   /** Preferred voice backend (`auto`, `daex` = Gemini Live 1, `codex` = ChatGPT/Codex GPT-Live-1.2). */
   engine: VoiceEnginePreference;
+  /**
+   * The person picked `daex` themselves. v1.2.148 to v1.2.151 saved `daex` for
+   * everyone as the default, so without this mark it reads as `auto`.
+   */
+  engineExplicit?: boolean;
   personality: CodexVoicePersonality;
   /** Used when `personality` is `custom`. */
   customPersonality: string;
@@ -182,6 +194,7 @@ export const DEFAULT_CODEX_VOICE_PREFERENCES: CodexVoicePreferences = {
 
 const TEXT_LIMIT = 600;
 const NAME_LIMIT = 60;
+const NEWER_FIELD_LIMIT = 24;
 
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
   return typeof value === "string" && (allowed as readonly string[]).includes(value) ? value as T : fallback;
@@ -191,14 +204,29 @@ function text(value: unknown, limit: number): string {
   return typeof value === "string" ? value.trim().slice(0, limit) : "";
 }
 
+/** Fields a newer app saved. They ride along, so a change made here does not erase them on every device. */
+function newerFields(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([key, value]) => (
+    !(key in DEFAULT_CODEX_VOICE_PREFERENCES)
+    && key.length <= NAME_LIMIT
+    && (typeof value === "boolean" || typeof value === "number" || (typeof value === "string" && value.length <= TEXT_LIMIT))
+  )).slice(0, NEWER_FIELD_LIMIT));
+}
+
 export function normalizeCodexVoicePreferences(value: unknown): CodexVoicePreferences {
   const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const savedEngine = pick(record.engine, VOICE_ENGINE_PREFERENCES, DEFAULT_VOICE_ENGINE_PREFERENCE);
+  const engine = savedEngine === "daex" && record.engineExplicit !== true ? "auto" : savedEngine;
   const voice = record.voiceExplicit === true && isCodexVoiceName(record.voice)
     ? record.voice
     : pick(record.voice, CODEX_VOICE_NAMES, DEFAULT_CODEX_VOICE_NAME);
   return {
+    ...newerFields(record),
     enabled: record.enabled !== false,
-    engine: pick(record.engine, VOICE_ENGINE_PREFERENCES, DEFAULT_VOICE_ENGINE_PREFERENCE),
+    engine,
+    // Kept for `daex` only: an account row is merged over the local settings,
+    // and a mark left from another pick would make an old app's `daex` look chosen.
+    engineExplicit: engine === "daex",
     personality: pick(record.personality, CODEX_VOICE_PERSONALITIES, DEFAULT_CODEX_VOICE_PREFERENCES.personality),
     customPersonality: text(record.customPersonality, TEXT_LIMIT),
     voice,

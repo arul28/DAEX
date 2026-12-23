@@ -21,6 +21,8 @@ import type { Logger } from "../logging/logger";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { summarizeComputerUseCommand } from "../../../shared/computerUseActionSummary";
 import { computerUseActionText } from "../../../shared/computerUseActionPresentation";
+import { approvalRequestKind, isQuestionKind } from "../../../shared/pendingInputAnswers";
+import { scrubVoiceFileContent, scrubVoiceTraceText } from "./voiceLiveTrace";
 
 /**
  * Narration. Voice is metered by the minute, not by the word, so the throttle
@@ -43,6 +45,9 @@ const SPEECH_MIN_CHARS = 24;
 const BARGE_IN_HOLD_MS = 1_800;
 /** How often the silent progress relay is refreshed while the agent works. */
 const STATUS_INTERVAL_MS = 750;
+/** A question is said only if it is still open after this long: many approvals answer themselves. */
+const ASK_HOLD_MS = 2_000;
+const ASK_CHARS = 300;
 /** The longest answer read out in one go when nothing was streamed. */
 const SPOKEN_ANSWER_CHARS = 2_000;
 /** A fence that never closes cannot grow past this before its contents are dropped. */
@@ -226,6 +231,25 @@ function describeProgress(event: AgentChatEvent): string | null {
   }
 }
 
+/**
+ * What the agent waits for, said aloud. A question is read out. An approval's
+ * description can be a raw command, so only its kind is.
+ */
+function describeAsk(event: Extract<AgentChatEvent, { type: "approval_request" }>): string {
+  const kind = approvalRequestKind(event);
+  if (isQuestionKind(kind)) {
+    const question = scrubVoiceTraceText(event.description, ASK_CHARS);
+    if (question) return `The agent has a question: ${question} Answer it in the chat.`;
+  } else if (kind === "plan_approval") {
+    return "The agent has a plan for you to approve in the chat.";
+  } else if (event.kind === "command") {
+    return "The agent needs your approval to run a command. Answer it in the chat.";
+  } else if (event.kind === "file_change") {
+    return "The agent needs your approval to change files. Answer it in the chat.";
+  }
+  return "The agent needs your answer in the chat.";
+}
+
 function extractToolResultError(result: unknown): string | null {
   if (typeof result === "string") {
     const trimmed = result.trim();
@@ -245,7 +269,16 @@ export function createVoiceNarration(options: {
   sessionId: string;
   sink: VoiceNarrationSink;
 }): VoiceNarrator {
-  const { logger, sessionId, sink } = options;
+  const { logger, sessionId } = options;
+  // Every line leaves for the voice provider, which may not be the chat's own.
+  // A line that is also cut is scrubbed whole before the cut: half a secret no
+  // longer looks like one.
+  const scrub = (text: string): string => scrubVoiceFileContent(text, Number.POSITIVE_INFINITY);
+  const sink: VoiceNarrationSink = {
+    ...options.sink,
+    speak: (text) => options.sink.speak(scrub(text)),
+    tell: (text) => options.sink.tell(scrub(text)),
+  };
 
   let turn: VoiceTurnStream | null = null;
   /** When the voice last spoke — its own speech or the model's — for the silence clock. */
@@ -264,7 +297,7 @@ export function createVoiceNarration(options: {
   const relayStatus = (event: AgentChatEvent) => {
     const description = describeProgress(event);
     if (!description) return;
-    const next = cutTextAtCodePoint(description.replace(/\s+/g, " ").trim(), 160);
+    const next = scrubVoiceTraceText(description, 160);
     if (!next || next === status) return;
     status = next;
     const delay = lastStatusAt + STATUS_INTERVAL_MS - Date.now();
@@ -283,6 +316,10 @@ export function createVoiceNarration(options: {
   /** One line held back because the user was talking; said as soon as they stop. */
   let deferred: string | null = null;
   let deferTimer: NodeJS.Timeout | null = null;
+  /** Questions and approvals not said yet, by item id. */
+  const openAsks = new Map<string, string>();
+  const seenAsks = new Set<string>();
+  let askTimer: NodeJS.Timeout | null = null;
   /** The user asked for the call to be over, and the goodbye is playing out. */
   let endRequested = false;
   /**
@@ -360,6 +397,21 @@ export function createVoiceNarration(options: {
     if (Date.now() - lastSpokeAt < NARRATION_MIN_GAP_MS) return;
     said.add(key);
     speakNow(text);
+  };
+
+  /** Says, once each, what the agent is still waiting on the user for. */
+  const noteAsk = (event: Extract<AgentChatEvent, { type: "approval_request" }>): void => {
+    if (seenAsks.has(event.itemId)) return;
+    seenAsks.add(event.itemId);
+    openAsks.set(event.itemId, describeAsk(event));
+    if (askTimer) return;
+    askTimer = setTimeout(() => {
+      askTimer = null;
+      const lines = [...new Set(openAsks.values())];
+      openAsks.clear();
+      if (lines.length) speakResult(lines.join(" "));
+    }, ASK_HOLD_MS);
+    askTimer.unref?.();
   };
 
   // ---------------------------------------------------------------------------
@@ -539,13 +591,13 @@ export function createVoiceNarration(options: {
     if (event.type === "command" && event.status === "failed") {
       const action = summarizeComputerUseCommand(event);
       if (action?.outcome === "failed" && action.reason) {
-        sink.tell(`[ERROR] ${computerUseActionText(action)}: ${cutTextAtCodePoint(action.reason, 300)}`);
+        sink.tell(`[ERROR] ${computerUseActionText(action)}: ${scrubVoiceFileContent(action.reason, 300)}`);
       }
     }
     if (event.type === "tool_result" && event.status === "failed") {
       const err = extractToolResultError(event.result);
       if (err) {
-        sink.tell(`[ERROR] ${event.tool.trim() || "tool"} failed: ${cutTextAtCodePoint(err, 300)}`);
+        sink.tell(`[ERROR] ${event.tool.trim() || "tool"} failed: ${scrubVoiceFileContent(err, 300)}`);
       }
     }
     if (event.type === "subagent_started" || event.type === "subagent_result") {
@@ -562,10 +614,13 @@ export function createVoiceNarration(options: {
       speakResult(`${name} ${outcome}.`);
       const summary = (event.finalSummary ?? event.summary ?? "").trim();
       if (summary) {
-        sink.tell(`[DAEX] Subagent "${name}" ${outcome}. Its report (shown in the chat): ${cutTextAtCodePoint(summary, 1_500)}`);
+        sink.tell(`[DAEX] Subagent "${name}" ${outcome}. Its report (shown in the chat): ${scrubVoiceFileContent(summary, 1_500)}`);
       }
       return;
     }
+    // The agent is blocked on the user, whoever started the turn.
+    if (event.type === "approval_request") noteAsk(event);
+    if (event.type === "pending_input_resolved") openAsks.delete(event.itemId);
     // Everything below follows the turn the voice handed off.
     if (!turn) return;
     if (event.type === "status" && event.turnStatus === "started") {
@@ -601,23 +656,30 @@ export function createVoiceNarration(options: {
     if (event.type === "error") {
       endTurn();
       const message = event.message.trim();
-      if (message) sink.tell(`[ERROR] ${cutTextAtCodePoint(message, 500)}`);
-      speakResult(`The agent hit an error${message ? `: ${message.slice(0, 200)}` : "."}`);
+      if (message) sink.tell(`[ERROR] ${scrubVoiceFileContent(message, 500)}`);
+      speakResult(`The agent hit an error${message ? `: ${scrubVoiceFileContent(message, 200)}` : "."}`);
       return;
     }
     if (event.type === "done") {
+      if (event.status === "interrupted" || event.status === "failed") {
+        // Half an answer is not a result. The user stopped it themselves, or
+        // hears that it failed.
+        endTurn();
+        if (event.status === "failed") speakResult("The agent stopped before it finished.");
+        return;
+      }
       // Whatever is still buffered is the tail of the answer; saying it here is
       // what replaces reading the whole thing out at once.
       flushStream(true);
       const spoke = turn.spoke;
-      const answer = speakableText(turn.text);
+      const answer = scrub(speakableText(turn.text));
       endTurn();
       if (spoke) return;
       // Nothing was streamed — the user had the floor, or the preference is
       // `quiet` — so the answer is spoken whole, as voice always did.
       speakResult(
         answer
-          ? answer.length > SPOKEN_ANSWER_CHARS ? `${answer.slice(0, SPOKEN_ANSWER_CHARS)}…` : answer
+          ? answer.length > SPOKEN_ANSWER_CHARS ? `${cutTextAtCodePoint(answer, SPOKEN_ANSWER_CHARS)}…` : answer
           : "The agent finished without a written answer.",
       );
     }
@@ -643,6 +705,7 @@ export function createVoiceNarration(options: {
       if (statusTimer) clearTimeout(statusTimer);
       if (turn?.flushTimer) clearTimeout(turn.flushTimer);
       if (deferTimer) clearTimeout(deferTimer);
+      if (askTimer) clearTimeout(askTimer);
       if (endTimer) clearTimeout(endTimer);
       deferred = null;
     },

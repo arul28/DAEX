@@ -6947,6 +6947,8 @@ const adeBridge = {
       ipcRenderer.send(IPC.appReportDirtyBufferCount, count),
     reportVoiceDictationActive: (active: boolean): void =>
       ipcRenderer.send(IPC.appReportVoiceDictationActive, active),
+    reportVoiceCallActive: (active: boolean): void =>
+      ipcRenderer.send(IPC.appReportVoiceCallActive, active),
   },
   storage: {
     getPressure: bindInvoke<DiskPressureSnapshot>(IPC.storageGetPressure),
@@ -11447,8 +11449,8 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.voiceReportUsage, args),
     sample: (voice: string): Promise<DaexVoiceSampleResult> =>
       ipcRenderer.invoke(IPC.voiceSample, { voice }),
-    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" }) => void): (() => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" }) => {
+    onSystemSuspend: (listener: (payload: { reason: "suspend" | "lock-screen" | "signed-out" }) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { reason: "suspend" | "lock-screen" | "signed-out" }) => {
         listener(payload);
       };
       ipcRenderer.on(IPC.voiceSystemSuspend, handler);

@@ -3274,6 +3274,7 @@ app.whenReady().then(async () => {
   // never silently discard unsaved files or drop an active recording.
   const dirtyBufferCountByWebContents = new Map<number, number>();
   const voiceDictationActiveByWebContents = new Map<number, boolean>();
+  const voiceCallWebContents = new Set<number>();
   const watchedActivityWebContents = new Set<number>();
   // Passive in-app input timestamp (keyDown + window focus) so TrueIdleGate
   // still detects active DAEX interaction when OS-wide idle time is unavailable
@@ -3283,6 +3284,7 @@ app.whenReady().then(async () => {
   const forgetRendererActivityState = (webContentsId: number): void => {
     dirtyBufferCountByWebContents.delete(webContentsId);
     voiceDictationActiveByWebContents.delete(webContentsId);
+    voiceCallWebContents.delete(webContentsId);
   };
   const watchRendererActivitySender = (sender: WebContents): void => {
     const wcId = sender.id;
@@ -3299,6 +3301,7 @@ app.whenReady().then(async () => {
     return total;
   };
   const hasActiveVoiceDictation = (): boolean => voiceDictationActiveByWebContents.size > 0;
+  const hasActiveVoiceCall = (): boolean => voiceCallWebContents.size > 0;
   ipcMain.on(IPC.appReportDirtyBufferCount, (event, rawCount: unknown) => {
     if (!isTrustedAdeRendererSender(event)) return;
     watchRendererActivitySender(event.sender);
@@ -3311,6 +3314,12 @@ app.whenReady().then(async () => {
     watchRendererActivitySender(event.sender);
     if (rawActive === true) voiceDictationActiveByWebContents.set(event.sender.id, true);
     else voiceDictationActiveByWebContents.delete(event.sender.id);
+  });
+  ipcMain.on(IPC.appReportVoiceCallActive, (event, rawActive: unknown) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    watchRendererActivitySender(event.sender);
+    if (rawActive === true) voiceCallWebContents.add(event.sender.id);
+    else voiceCallWebContents.delete(event.sender.id);
   });
   const windowProjectTabRoots = new Map<number, Set<string>>();
   /**
@@ -4933,10 +4942,11 @@ app.whenReady().then(async () => {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
     }
-    if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
+    if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation() || hasActiveVoiceCall())) {
       updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
         unsavedEditors: getTotalDirtyBufferCount(),
         voiceDictationActive: hasActiveVoiceDictation(),
+        voiceCallActive: hasActiveVoiceCall(),
       });
       throw new InstallOnQuitDeferredError({
         action: "defer",
@@ -5322,6 +5332,10 @@ app.whenReady().then(async () => {
             ? { blocked: true, reason: "voice_dictation_active" }
             : { blocked: false },
       },
+      {
+        id: "voice_call",
+        check: () => (hasActiveVoiceCall() ? { blocked: true, reason: "voice_call_active" } : { blocked: false }),
+      },
     ],
     idleBlockers: [
       createRecentInteractionBlocker({
@@ -5460,6 +5474,7 @@ app.whenReady().then(async () => {
         return { ok: false, message: "Unsaved edits are open in the editor on that computer. Save or close them, then retry." };
       }
       if (hasActiveVoiceDictation()) return { ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." };
+      if (hasActiveVoiceCall()) return { ok: false, message: "A voice call is running on that computer. Retry when it ends." };
       return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
     },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
@@ -12021,6 +12036,7 @@ app.whenReady().then(async () => {
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
     getUnsavedEditorCount: getTotalDirtyBufferCount,
     isVoiceDictationActive: hasActiveVoiceDictation,
+    isVoiceCallActive: hasActiveVoiceCall,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
@@ -13502,6 +13518,7 @@ app.whenReady().then(async () => {
         savedCopy: true,
         projectKey,
         ...(saved.machineKey ? { accountMachineKey: saved.machineKey } : {}),
+        ...(target.startVoiceCall ? { startVoiceCall: true } : {}),
       },
     };
     host.win.webContents.send(IPC.appNavigate, adeCloudRequest);

@@ -183,6 +183,7 @@ import {
   createTerminalInputDedupeLedger,
   isRuntimeHostPairingRecord,
   isConcurrentReadEnvelope,
+  isLiveVoiceCallEnvelope,
   canManageSyncHost,
   copyCommandDescriptors,
   MAX_CONCURRENT_PEER_READS,
@@ -1834,7 +1835,9 @@ export function createBrainProjectActionsSyncHandler(
           // all earlier work. One serial chain made a client's chat history
           // wait behind every startup read before it: one slow read (a Cursor
           // repository list) held a browser's chat link for 14 s.
-          if (isConcurrentReadEnvelope(envelope)) {
+          if (isLiveVoiceCallEnvelope(envelope)) {
+            void runRouted().catch(logRoutedFailure);
+          } else if (isConcurrentReadEnvelope(envelope)) {
             const read = peer.commandWriteBarrier
               .catch(() => {})
               .then(async () => {
@@ -2938,6 +2941,15 @@ export function createBrainProjectActionsSyncHandler(
       // pacer would read a fast link as a slow one and drop frames.
       if (peer.authenticated && envelope.type === "macDesktop.streamAck") {
         acknowledgeMachineDesktopFrame(peer, envelope.payload);
+        return;
+      }
+      if (peer.authenticated && isLiveVoiceCallEnvelope(envelope)) {
+        void handleAuthenticatedEnvelope(peer, envelope, () => isPeerCurrent(lifecycleGeneration)).catch((error) => {
+          args.logger.warn("sync_brain.envelope_failed", {
+            error: error instanceof Error ? error.message : String(error),
+            peerDeviceId: peer.metadata?.deviceId ?? null,
+          });
+        });
         return;
       }
       enqueueEnvelope(envelope, lifecycleGeneration);

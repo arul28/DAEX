@@ -137,6 +137,7 @@ export const IPC = {
   appReportRendererMemory: "ade.app.reportRendererMemory",
   appReportDirtyBufferCount: "ade.app.reportDirtyBufferCount",
   appReportVoiceDictationActive: "ade.app.reportVoiceDictationActive",
+  appReportVoiceCallActive: "ade.app.reportVoiceCallActive",
   captureGestureUpdateSettings: "ade.captureGesture.updateSettings",
   captureGestureGetHealth: "ade.captureGesture.getHealth",
   captureGestureRetry: "ade.captureGesture.retry",

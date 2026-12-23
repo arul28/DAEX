@@ -662,6 +662,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   unsavedEditors?: number;
   /** Voice dictation is recording in a desktop window on this machine. */
   voiceDictationActive?: boolean;
+  /** A desktop window on this machine is on a voice call. */
+  voiceCallActive?: boolean;
 };
 
 /**
@@ -920,6 +922,8 @@ export type AppNavigationTarget =
       projectKey?: string | null;
       /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
       accountMachineKey?: string | null;
+      /** From a call link: no call starts here, and the page says why. */
+      startVoiceCall?: boolean;
     }
   | {
       kind: "files-external";

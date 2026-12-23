@@ -12,13 +12,16 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatGeminiVoiceTranscriptLine,
+  AgentChatVoiceEndCause,
   AgentChatVoiceEndReason,
   OpenProjectBinding,
   VoiceUiAction,
 } from "../../../shared/types";
+import { BRAND } from "../../../shared/brand";
 import type { VoiceEngine } from "../../../shared/codexVoice";
 import { captureError } from "../../../shared/sentry/capture";
 import { navigateToAppTarget, openUrlInAdeBrowser } from "../../lib/openExternal";
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { nextFilesOpenNonce, requestFilesOpenInTools } from "../files/v2/filesOpenRequests";
 import { requestGitDiffOpenInTools, requestWorkTool } from "../terminals/workToolRequests";
 import type { AgentChatApi } from "./agentChatApi";
@@ -33,7 +36,15 @@ export const LEVEL_TICK_MS = 80;
 export const SPEAKING_THRESHOLD = 0.035;
 /** How long "Speaking" lingers after the model's audio drops, so it does not flicker. */
 export const SPEAKING_HOLD_MS = 450;
-/** Auto-hangup after 30s of quiet when not following a turn started during this call. */
+/**
+ * Quiet speech stays under the level meter's threshold. This is dictation's own
+ * line for sound.
+ */
+const QUIET_SPEECH_RMS = 0.006;
+/**
+ * Auto-hangup after 30s of real silence. Quiet speech, a running lookup, a
+ * followed agent turn, a muted microphone and a reconnect are not silence.
+ */
 export const IDLE_HANGUP_MS = 30_000;
 /** Show the quiet countdown on Bar D during the final 10s before idle hangup. */
 export const IDLE_COUNTDOWN_WINDOW_MS = 10_000;
@@ -42,6 +53,12 @@ export const SILENT_CEILING_MS = 10 * 60_000;
 /** Keep the last completed lookup line visible on Bar D briefly before collapsing back to 1 row. */
 export const ACTIVITY_LINGER_MS = 5_000;
 export const TRANSFER_TIMEOUT_MS = 12_000;
+/** The brain ends a call it has not heard from for this long (`ORPHAN_AFTER_MS` of each engine's session). */
+const HOST_LOST_MS: Record<VoiceEngine, number> = { daex: 20_000, codex: 15_000 };
+const HOST_RECONNECTING_NOTICE_MS = 6_000;
+/** The call ends this long before its token does, while a clean goodbye still gets through. */
+const EXPIRY_MARGIN_MS = 15_000;
+const EXPIRY_NOTICE_MS = 60_000;
 
 export type VoiceBarActivity = {
   kind: "lookup" | "surface" | "handoff";
@@ -80,6 +97,8 @@ export type VoiceUiPatch = {
   speaking?: boolean;
   muted?: boolean;
   idleSecondsLeft?: number | null;
+  /** What the person should know about the call itself: a lost link, or the end of its 30 minutes. */
+  notice?: string | null;
   ended?: { error: string | null };
 };
 
@@ -113,6 +132,17 @@ export type VoiceConnection = {
   handoffCount: number;
   soundCues: boolean;
   lastActivityAt: number;
+  /**
+   * Last moment something held off the idle hang-up without being activity.
+   * Apart from `lastActivityAt`, so the 10 minute silent ceiling still counts.
+   */
+  notIdleAt?: number;
+  muted?: boolean;
+  runningLookups?: number;
+  /** The audio link to the voice service is being set up again. */
+  reconnecting?: boolean;
+  /** When the voice service stops taking this call's token, by this computer's clock. */
+  expiresAt?: number;
   followingCallTurn: boolean;
   activity: VoiceBarActivity | null;
   captions: AgentChatCodexRealtimeCaption[];
@@ -188,16 +218,23 @@ function rms(analyser: AnalyserNode | null, buffer: Float32Array<ArrayBuffer>): 
 export function sampleLevels(media: VoiceMedia) {
   const buffer = new Float32Array(512);
   let lastSpokeAt = -Infinity;
+  let noiseFloor = Infinity;
+  let voiced = 0;
   return () => {
     const muted = media.kind === "daex"
       ? media.handle.isMuted()
       : !media.stream.getAudioTracks().some((track) => track.enabled);
     const micAnalyser = media.kind === "daex" ? media.handle.micAnalyser : media.micAnalyser;
     const speakerAnalyser = media.kind === "daex" ? media.handle.getSpeakerAnalyser() : media.speakerAnalyser;
-    const micLevel = muted ? 0 : Math.min(1, rms(micAnalyser, buffer) / 0.2);
+    const mic = muted ? 0 : rms(micAnalyser, buffer);
+    // Speech rises and falls, a fan does not: only sound well above the room's
+    // own steady noise counts. It has to last a few ticks, so a click or the
+    // countdown's own tone does not.
+    noiseFloor = Math.min(mic, noiseFloor * 1.02 + 0.00001);
+    voiced = mic > Math.max(QUIET_SPEECH_RMS, noiseFloor * 3) ? Math.min(10, voiced + 2) : Math.max(0, voiced - 1);
     const now = performance.now();
     if (rms(speakerAnalyser, buffer) > SPEAKING_THRESHOLD) lastSpokeAt = now;
-    return { muted, micLevel, speaking: now - lastSpokeAt < SPEAKING_HOLD_MS };
+    return { muted, micLevel: Math.min(1, mic / 0.2), heard: voiced >= 8, speaking: now - lastSpokeAt < SPEAKING_HOLD_MS };
   };
 }
 
@@ -227,7 +264,15 @@ export function registerPendingVoiceAttempt(cancel: () => void, pin?: OpenProjec
   };
 }
 
-function cancelAllPendingAttempts(): void {
+/** Main holds an update's restart while a call runs. The web has no main, and its stand-in for this rejects. */
+function reportCallActive(): void {
+  if (isWebClientMode()) return;
+  window.ade?.app?.reportVoiceCallActive?.(activeConnections.size > 0);
+}
+
+globalVoiceRecorder.callInProgress = () => activeConnections.size > 0 || pendingStartupCancels.size > 0;
+
+export function cancelAllPendingAttempts(): void {
   for (const cancel of [...pendingStartupCancels]) {
     pendingStartupCancels.delete(cancel);
     try {
@@ -319,7 +364,7 @@ function settleAndStopCall(
   }
 
   if (notifyBrain && token) {
-    void withChatPin(pin, (chatPin) => api.codex.realtimeStop({ sessionId, token }, chatPin))
+    void withChatPin(pin, (chatPin) => api.codex.realtimeStop({ sessionId, token, endReason, error }, chatPin))
       .catch((err: unknown) => reportVoiceIpcFailure("codex_stop", err, "codex"));
   }
   if (!connection.wentLive) return;
@@ -422,6 +467,23 @@ export function closeConnection(
   notifyUi?.({ ended: { error } });
 }
 
+/** One live call per window: ends every other one, on screen or parked. */
+export function closeOtherLiveCalls(keep: VoiceConnection): void {
+  for (const conn of new Set([...activeConnections, ...retainedInWindowCalls.values()])) {
+    if (conn !== keep) closeConnection(conn, true, "user", null, false);
+  }
+}
+
+/** How to report a call the brain ended by itself. An older brain gives no cause. */
+function endedByHost(state: { endCause?: AgentChatVoiceEndCause; error: string | null }): {
+  endReason: AgentChatVoiceEndReason;
+  error: string | null;
+} {
+  if (state.endCause === "replaced") return { endReason: "error", error: "This call moved to another window or device." };
+  if (state.endCause === "unknown_session") return { endReason: "error", error: `The computer running this chat restarted ${BRAND.NAME}.` };
+  return { endReason: state.endCause ?? (state.error ? "error" : "user"), error: state.error };
+}
+
 /**
  * Starts connection-owned level/idle/ceiling timers and host sync polling so
  * parked calls stay alive across tab/pane switches and clean up reliably even
@@ -432,45 +494,74 @@ export function startConnectionLoops(connection: VoiceConnection): void {
   connection.stopLoops?.();
   let stopped = false;
   let syncInFlight = false;
+  let lastSyncAt = Date.now();
+  let wasMuted = false;
+  let countingDown = false;
   const sample = connection.media ? sampleLevels(connection.media) : null;
 
   const tickTimer = window.setInterval(() => {
     if (stopped || connection.closed) return;
     const now = Date.now();
-    let micLevel: number | undefined;
-    let speaking: boolean | undefined;
-    if (sample) {
-      const levels = sample();
-      micLevel = levels.micLevel;
-      speaking = levels.speaking;
-      if (levels.speaking || levels.micLevel > 0.16) {
-        connection.lastActivityAt = now;
-      }
+    const levels = sample?.();
+    if (levels) {
+      connection.muted = levels.muted;
+      if (levels.speaking || levels.micLevel > 0.16) connection.lastActivityAt = now;
     }
-    const silentMs = now - connection.lastActivityAt;
-    if (silentMs >= SILENT_CEILING_MS) {
+    // Unmuting is the person coming back.
+    if (wasMuted && !connection.muted) connection.lastActivityAt = now;
+    wasMuted = Boolean(connection.muted);
+    if (
+      levels?.heard || connection.muted || connection.runningLookups
+      || connection.followingCallTurn || connection.reconnecting
+    ) {
+      connection.notIdleAt = now;
+    }
+
+    if (now - connection.lastActivityAt >= SILENT_CEILING_MS) {
       closeConnection(connection, true, "ceiling_timeout", null, true);
       return;
     }
-    let idleSecondsLeft: number | null = null;
-    if (!connection.followingCallTurn) {
-      const remaining = IDLE_HANGUP_MS - silentMs;
-      if (remaining <= 0) {
-        closeConnection(connection, true, "idle_timeout", null, true);
-        return;
-      }
-      if (remaining <= IDLE_COUNTDOWN_WINDOW_MS) {
-        idleSecondsLeft = Math.ceil(remaining / 1000);
-      }
+    // Counted from the last moment that was not idle, so the voice still gets
+    // its 30s to report after a long lookup or agent turn.
+    const idleLeft = IDLE_HANGUP_MS - (now - Math.max(connection.lastActivityAt, connection.notIdleAt ?? 0));
+    if (idleLeft <= 0) {
+      closeConnection(connection, true, "idle_timeout", null, true);
+      return;
     }
+    const idleSecondsLeft = idleLeft <= IDLE_COUNTDOWN_WINDOW_MS ? Math.ceil(idleLeft / 1000) : null;
+
+    // A lookup can hold back the next sync. The brain waits for it too.
+    if (connection.runningLookups) lastSyncAt = now;
+    const unheardMs = now - lastSyncAt;
+    if (unheardMs >= HOST_LOST_MS[connection.engine]) {
+      closeConnection(connection, true, "error", "Lost connection to this chat's computer.", true);
+      return;
+    }
+    const callLeft = connection.expiresAt == null ? Infinity : connection.expiresAt - EXPIRY_MARGIN_MS - now;
+    if (callLeft <= 0) {
+      closeConnection(connection, true, "error", "Voice calls are limited to 30 minutes. Call again to continue.", true);
+      return;
+    }
+    const notice = unheardMs >= HOST_RECONNECTING_NOTICE_MS
+      ? "Reconnecting to this chat's computer…"
+      : connection.reconnecting
+        ? "Reconnecting…"
+        : callLeft <= EXPIRY_NOTICE_MS
+          ? `Calls are limited to 30 minutes. Ending in ${Math.ceil(callLeft / 1000)}s`
+          : null;
+
+    const ending = idleSecondsLeft != null || callLeft <= EXPIRY_NOTICE_MS;
+    if (ending && !countingDown) playVoiceCue("ending", { enabled: connection.soundCues });
+    countingDown = ending;
+
     if (connection.activity && !connection.activity.running && now - connection.activity.updatedAt > ACTIVITY_LINGER_MS) {
       connection.activity = null;
       connection.onUiUpdate?.({ activity: null });
     }
     connection.onUiUpdate?.({
-      ...(micLevel !== undefined ? { micLevel } : {}),
-      ...(speaking !== undefined ? { speaking } : {}),
+      ...(levels ? { micLevel: levels.micLevel, speaking: levels.speaking } : {}),
       idleSecondsLeft,
+      notice,
     });
   }, LEVEL_TICK_MS);
 
@@ -514,7 +605,8 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         }
         connection.remote?.postMessage("attached");
         if (sync.status === "ended") {
-          closeConnection(connection, false, sync.error ? "error" : "user", sync.error, true);
+          const { endReason, error } = endedByHost(sync);
+          closeConnection(connection, false, endReason, error, true);
           return;
         }
         connection.working = sync.working;
@@ -541,7 +633,8 @@ export function startConnectionLoops(connection: VoiceConnection): void {
         connection.syncErrorReported = false;
         connection.remote?.postMessage("attached");
         if (state.status === "ended") {
-          closeConnection(connection, false, state.error ? "error" : "user", state.error, true);
+          const { endReason, error } = endedByHost(state);
+          closeConnection(connection, false, endReason, error, true);
           return;
         }
         connection.working = state.working;
@@ -553,11 +646,13 @@ export function startConnectionLoops(connection: VoiceConnection): void {
           connection.followingCallTurn = false;
         }
         if (!sameCaptions(connection.captions, state.captions)) {
+          connection.lastActivityAt = Date.now();
           connection.captions = state.captions;
           connection.onUiUpdate?.({ captions: state.captions });
         }
         connection.onUiUpdate?.({ working: state.working });
       }
+      lastSyncAt = Date.now();
     } catch (error) {
       if (isWebClientMode()) {
         closeConnection(connection, true, "error", "Lost connection to the voice session.");
@@ -586,14 +681,22 @@ export function startConnectionLoops(connection: VoiceConnection): void {
     if (document.visibilityState === "visible") void pollHost();
   };
   document.addEventListener("visibilitychange", onVisibility);
+  // Only an unplugged or revoked microphone fires this, never our own `stop()`.
+  const onMicEnded = () => closeConnection(connection, true, "error", "Your microphone was disconnected.", true);
+  const micStream = connection.media?.kind === "daex" ? connection.media.handle.stream : connection.media?.stream;
+  const micTracks = micStream?.getAudioTracks() ?? [];
+  for (const track of micTracks) track.addEventListener("ended", onMicEnded);
 
   activeConnections.add(connection);
+  reportCallActive();
   connection.stopLoops = () => {
     stopped = true;
     activeConnections.delete(connection);
+    reportCallActive();
     window.clearInterval(tickTimer);
     window.clearInterval(syncTimer);
     document.removeEventListener("visibilitychange", onVisibility);
+    for (const track of micTracks) track.removeEventListener("ended", onMicEnded);
     unsubscribeEvents?.();
   };
 }
@@ -727,13 +830,21 @@ if (typeof window !== "undefined") {
   window.addEventListener("pageshow", () => { pageUnloading = false; });
 }
 
-function suspendVoice(): void {
+function suspendVoice(payload: { reason: "suspend" | "lock-screen" | "signed-out" }): void {
+  const signedOut = payload.reason === "signed-out";
   cancelAllPendingAttempts();
   for (const flush of [...pendingDeferredSettlements]) {
     try { flush(); } catch { /* A failed settlement must not leave another microphone running. */ }
   }
   for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
-    closeConnection(conn, true, "system_sleep", null, false, isWebClientMode());
+    closeConnection(
+      conn,
+      true,
+      signedOut ? "error" : "system_sleep",
+      signedOut ? `The call ended because you signed out of ${BRAND.NAME}.` : null,
+      false,
+      isWebClientMode(),
+    );
   }
   retainedInWindowCalls.clear();
 }

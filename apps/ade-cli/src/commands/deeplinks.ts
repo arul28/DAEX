@@ -65,6 +65,8 @@ export type DeeplinkCommandOptions = {
   resolveOwnership?: (
     target: OwnedDeeplinkTarget,
   ) => DeeplinkOwnership | DeeplinkOwnershipHint | null | Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null>;
+  /** The caller passed `--json`, which the global parser takes: answer `{ url, copied }`. */
+  json?: boolean;
   /** When true (e.g. explicit `--machine`), propagate resolution failures instead of falling back to an unowned link. */
   strictResolution?: boolean;
 };
@@ -104,6 +106,7 @@ const HELP_LINK = [
   "  --copy, --clipboard",
   "                  Copy the URL to the system clipboard (default outside agent sessions)",
   "  --no-clipboard  Print the URL without copying to the system clipboard",
+  "  --json          Print { url, copied } as JSON",
 ].join("\n");
 
 const HELP_LINEAR = [
@@ -327,7 +330,7 @@ export async function runLinkCommandAsync(
       throw new Error("Could not resolve ownership on the selected machine and project.");
     }
   }
-  return finishLink(renderLink(target, plan), plan.skipClipboard);
+  return finishLink(renderLink(target, plan), plan.skipClipboard, options.json);
 }
 
 type LinkPlan =
@@ -423,6 +426,9 @@ function buildLinkPlan(args: string[]): LinkPlan {
       if (!isBotId(targetId)) {
         throw new CliDeeplinkUsageError(`daex link call bot: invalid scout id "${targetId}"`);
       }
+      if (flags.valued.has("lane")) {
+        throw new CliDeeplinkUsageError("daex link call bot takes no --lane: a scout has no lane.");
+      }
       return plan({ kind: "call", targetKind: "bot", botId: targetId });
     }
     if (subkind === "session" && targetId) {
@@ -436,7 +442,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
           : { targetKind: "session", sessionId: targetId },
       );
     }
-    throw new CliDeeplinkUsageError("daex link call <bot|session> <id> [--lane <lane-uuid>]");
+    throw new CliDeeplinkUsageError("daex link call bot <scout-id>, or daex link call session <session-id> [--lane <lane-uuid>]");
   }
   if (verb === "file") {
     const filePath = positional[1];
@@ -536,7 +542,7 @@ function parsePositiveInteger(value: string, label: string): number {
   return parsed;
 }
 
-function finishLink(url: string, skipClipboard: boolean): DeeplinkCliResult {
+function finishLink(url: string, skipClipboard: boolean, json = false): DeeplinkCliResult {
   // Round-trip gate: never print/copy a link the shared parser would reject
   // (e.g. `ade link file ../secret` or a malformed commit sha).
   const roundTrip = parseMintedLink(url);
@@ -544,13 +550,11 @@ function finishLink(url: string, skipClipboard: boolean): DeeplinkCliResult {
     const reason = "reason" in roundTrip.error ? roundTrip.error.reason : roundTrip.error.kind;
     throw new CliDeeplinkUsageError(`refusing to mint an invalid link (${reason}): ${url}`);
   }
-  let clipboardNote = "";
-  if (!skipClipboard) {
-    if (copyToClipboard(url)) {
-      clipboardNote = "\n(copied to clipboard)";
-    }
-  }
-  return { output: `${url}${clipboardNote}\n`, exitCode: 0 };
+  const copied = !skipClipboard && copyToClipboard(url);
+  return {
+    output: json ? `${JSON.stringify({ url, copied })}\n` : `${url}${copied ? "\n(copied to clipboard)" : ""}\n`,
+    exitCode: 0,
+  };
 }
 
 function parseMintedLink(url: string): ReturnType<typeof parseDeeplink> {

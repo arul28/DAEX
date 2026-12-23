@@ -538,6 +538,44 @@ describe("scrubVoiceUserMessage", () => {
     body: "rotate this",
   }])!;
 
+  it("keeps a call through a slow lookup, and tells each ended call its own cause", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = createHarness();
+      const sessionId = h.chat.session.id;
+      const first = await h.sessions.start({ sessionId });
+      h.sessions.syncState({ sessionId, token: first.token });
+      let accept: () => void = () => {};
+      h.sendMessage.mockImplementationOnce(() => new Promise<{ ok: boolean }>((resolve) => { accept = () => resolve({ ok: true }); }));
+      const slow = h.sessions.executeTool({
+        sessionId, token: first.token, callId: "slow", name: "send_to_chat", arguments: { prompt: "Fix it" },
+      });
+      // A client that waits for the lookup sends no sync meanwhile.
+      await vi.advanceTimersByTimeAsync(60_000);
+      accept();
+      await slow;
+      expect(h.sessions.syncState({ sessionId, token: first.token }).status).toBe("live");
+
+      const second = await h.sessions.start({ sessionId });
+      expect(h.sessions.syncState({ sessionId, token: first.token })).toMatchObject({ status: "ended", endCause: "replaced", error: null });
+
+      // The lines spoken around the goodbye arrive with the next sync, after the call's own end.
+      await h.sessions.executeTool({ sessionId, token: second.token, callId: "end", name: "end_call", arguments: {} });
+      let last = h.sessions.syncState({ sessionId, token: second.token });
+      for (let i = 0; i < 20 && last.status === "live"; i += 1) {
+        await vi.advanceTimersByTimeAsync(1_500);
+        last = h.sessions.syncState({
+          sessionId, token: second.token, transcriptLines: [{ role: "assistant", text: `line ${i}`, seq: i + 1 }],
+        });
+        if (last.status === "ended") expect(JSON.stringify(h.emitted.at(-1))).toContain(`line ${i}`);
+      }
+      expect(last).toMatchObject({ status: "ended", endCause: "voice" });
+      expect(h.sessions.syncState({ sessionId, token: first.token }).endCause).toBe("replaced");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("redacts a secret that ends a comment and still sends the comment", () => {
     const sent = scrubVoiceUserMessage({ text: `${review("API_KEY=hunter2hunter2")}\n\nplease`, displayText: "please" }, 4_000);
     expect(sent).not.toContain("hunter2");

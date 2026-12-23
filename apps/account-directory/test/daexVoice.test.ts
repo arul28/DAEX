@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { forgetDeletedAccountComputers } from "../src/cloud/accountDeletion";
 import {
   cleanupVoiceUsageDays,
   estimateGeminiLiveCostMicros,
@@ -165,7 +166,7 @@ describe("DAEX Voice account-directory routes", () => {
     const freeUsage = await callVoice(env, "/voice/usage", {
       body: { interactionId: "int_forged", durationSeconds: 3600, outputAudioTokens: 50_000_000 },
     });
-    expect(freeUsage.status).toBe(403);
+    expect(freeUsage.status).toBe(404);
     const unownedRevoke = await callVoice(env, "/voice/revoke", {
       body: { authToken: `auth_tokens/${"b".repeat(64)}`, interactionId: "int_forged" },
     });
@@ -270,16 +271,17 @@ describe("DAEX Voice account-directory routes", () => {
     await env.setPaidPlan("user_1", "max");
     mockGemini();
 
-    // Token-based pricing: 1M audio in ($3.00) + 1M cached ($0.15) + 0.5M audio out ($6.00) = $9.15
+    // Cached tokens are part of the input counts and come out of text first: 0.2M text + 1M audio in, 0.5M of it
+    // cached, leaves 0.7M audio ($2.10) + 0.5M cached ($0.075) + 0.5M audio out ($6.00) = $8.175
     expect(estimateGeminiLiveCostMicros({
       durationSeconds: 300,
       inputAudioTokens: 1_000_000,
       inputVideoTokens: 0,
-      inputTextTokens: 0,
-      cachedInputTokens: 1_000_000,
+      inputTextTokens: 200_000,
+      cachedInputTokens: 500_000,
       outputAudioTokens: 500_000,
       outputTextTokens: 0,
-    })).toBe(9_150_000);
+    })).toBe(8_175_000);
 
     // Zero-token abrupt disconnect falls back to conservative audio-in duration floor.
     expect(estimateGeminiLiveCostMicros({
@@ -309,13 +311,13 @@ describe("DAEX Voice account-directory routes", () => {
       body: {
         interactionId: "int_abc123",
         durationSeconds: 180,
-        inputAudioTokens: 100_000,
+        inputAudioTokens: 300_000,
         cachedInputTokens: 200_000,
         outputAudioTokens: 50_000,
       },
     });
     expect(settled.status).toBe(200);
-    // 0.1 * 3_000_000 ($0.30) + 0.2 * 150_000 ($0.03) + 0.05 * 12_000_000 ($0.60) = $0.93 = 930_000 micros
+    // (0.3 - 0.2) * 3_000_000 ($0.30) + 0.2 * 150_000 ($0.03) + 0.05 * 12_000_000 ($0.60) = $0.93 = 930_000 micros
     expect(await settled.json()).toEqual({ ok: true, estimatedCostMicros: 930_000 });
 
     // Replaying the same interactionId is idempotent and never double-credits spend.
@@ -351,11 +353,16 @@ describe("DAEX Voice account-directory routes", () => {
     expect(zeroEarly.status).toBe(200);
     expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(1_000_000);
     expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
-    // Expired holds (past 30m token TTL + 5m grace) are released automatically by cron,
-    // while keeping `settled_at` null on unsettled sessions so a live call >35m still settles truthfully.
+    // Cron closes expired holds (past 30m token TTL + 5m grace): the settled call's is released, the three calls
+    // that never reported count as spend, once, and keep `settled_at` null so a late report still settles.
     await cleanupVoiceUsageDays(capEnv, NOW + 40 * 60_000);
-    expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(0);
-    expect(Number(capEnv.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(0);
+    await cleanupVoiceUsageDays(capEnv, NOW + 41 * 60_000);
+    for (const row of ["user_cap", VOICE_FLEET_ROW]) {
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 750_000 });
+    }
+    // A plan that lapsed during the call stops new calls, never the settlement of that one.
+    await capEnv.DB.prepare("update cloud_accounts set stripe_status = 'past_due' where user_id = 'user_cap'").run();
+    expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(403);
     const lateSettle = await callVoice(capEnv, "/voice/usage", {
       sub: "user_cap",
       nowMs: NOW + 45 * 60_000,
@@ -363,8 +370,10 @@ describe("DAEX Voice account-directory routes", () => {
     });
     expect(lateSettle.status).toBe(200);
     expect(await lateSettle.json()).toEqual({ ok: true, estimatedCostMicros: 300_000 });
-    expect(Number(capEnv.usageRow("user_cap")?.estimated_cost_micros ?? 0)).toBe(300_000);
-    expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(0);
+    // The report replaces the $0.25 counted for that call; the two others stay.
+    for (const row of ["user_cap", VOICE_FLEET_ROW]) {
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 800_000 });
+    }
     vi.restoreAllMocks();
     vi.spyOn(console, "log").mockImplementation(() => {});
 
@@ -390,5 +399,22 @@ describe("DAEX Voice account-directory routes", () => {
     await cleanupVoiceUsageDays(env, NOW);
     expect(env.usageRow("user_1", "2026-10-01")).toBeUndefined();
     expect(env.usageRow("user_1", DAY)).toBeDefined();
+  });
+
+  it("moves a deleted account's open hold to fleet spend and leaves other accounts' holds", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const env = makeEnv();
+    for (const user of ["user_gone", "user_stays"]) {
+      await env.setPaidPlan(user);
+      mockGemini({ interactionId: `int_${user}` });
+      expect((await callVoice(env, "/voice/session", { sub: user, body: {} })).status).toBe(200);
+      vi.restoreAllMocks();
+      vi.spyOn(console, "log").mockImplementation(() => {});
+    }
+    // The deletion runs more than once.
+    await forgetDeletedAccountComputers(env, "user_gone");
+    await forgetDeletedAccountComputers(env, "user_gone");
+    expect(env.usageRow("user_gone")).toBeUndefined();
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ calls: 2, reserved_cost_micros: 250_000, estimated_cost_micros: 250_000 });
   });
 });

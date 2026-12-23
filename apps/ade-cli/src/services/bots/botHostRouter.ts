@@ -836,7 +836,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         const token = requiredArg(args, "token", name);
         return name === "getCodexRealtimeState"
           ? chat.getCodexRealtimeState({ sessionId, token })
-          : await chat.stopCodexRealtime({ sessionId, token });
+          : await chat.stopCodexRealtime({ ...args, sessionId, token });
       }
       case "startGeminiVoice":
       case "executeGeminiVoiceTool":

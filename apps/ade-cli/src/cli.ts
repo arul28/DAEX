@@ -2799,6 +2799,8 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex link branch <owner/repo> <branch> [--pr <number>]
     $ daex link pr <owner/repo> <number>
     $ daex link linear-issue <ADE-123> [--branch <branch>]
+    $ daex link call bot <scout-id>
+    $ daex link call session <session-id> [--lane <lane-uuid>]
     $ daex link <url>                               Round-trip parse + re-emit a deeplink
 
   Flags:
@@ -2807,6 +2809,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --web                Emit the hosted web client URL (app.ade-app.dev).
     --copy, --clipboard  Copy the URL to the system clipboard (opt-in inside agent sessions).
     --no-clipboard       Print the URL without copying it to the system clipboard.
+    --json               Print { url, copied } as JSON.
 `,
   skill: `${ADE_BANNER}
   ${BRAND.NAME} Skills
@@ -51865,6 +51868,7 @@ async function runParsedCli(
         const result = await runDeeplinkCommandAsync(plan.rest, {
           resolveEnvelope: createLinkEnvelopeResolver(parsed.options),
           resolveOwnership: createLinkOwnershipResolver(parsed.options),
+          json: parsed.options.json,
           strictResolution: Boolean(parsed.options.machine?.trim()),
         });
         return { output: result.output, exitCode: result.exitCode };

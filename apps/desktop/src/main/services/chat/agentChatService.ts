@@ -1095,6 +1095,8 @@ import type {
   PendingInputSubagent,
   AgentChatRegenerateSessionMetadataArgs,
   AgentChatRegenerateSessionMetadataResult,
+  AgentChatCodexRealtimeStartArgs,
+  AgentChatGeminiVoiceStartArgs,
   AgentChatUpdateSessionArgs,
   AgentChatUpdateSessionResult,
   ComputerUseBackendStatus,
@@ -34544,11 +34546,21 @@ export function createAgentChatService(args: {
       }));
     },
     messageOtherChat: async (targetSessionId, text) => {
-      await sendMessage({ sessionId: targetSessionId, text }, { routeActiveToSteer: true });
+      const target = ensureManagedSession(targetSessionId);
+      const acceptedBefore = target.acceptedSends ?? 0;
+      const result = await sendMessage({ sessionId: targetSessionId, text }, { routeActiveToSteer: true });
+      // A refused send (signed out, disk full, spend cap) shows its own notice there and returns.
+      const refused = isDroppedSteer(result) || (!result && (target.acceptedSends ?? 0) === acceptedBefore);
+      if (refused) throw new AdeExpectedError("The other chat did not take the message.", "user");
     },
     getLiveTrace: (sessionId) => voiceLiveTrace.snapshot(sessionId),
     getActionServices: () => args.getVoiceActionServices?.() ?? null,
   });
+
+  const endVoiceCall = (managed: ManagedChatSession, reason: string): void => {
+    codexVoice.endForChat(managed, reason);
+    geminiVoice.endForChat(managed, reason);
+  };
 
   /**
    * The lane's recorded branch when each chat's current turn began, or null
@@ -38893,6 +38905,7 @@ export function createAgentChatService(args: {
         && !managed.deleted;
       runtime.suppressExitError = true;
       clearCodexNoFirstEventWatchdog(managed);
+      codexVoice.onRuntimeExit(managed, runtime, false);
       if (!releaseCodexRuntimeHost(managed, runtime, { unresponsive: options?.codexAppServerUnresponsive === true })) {
         try { runtime.reader.close(); } catch { /* ignore */ }
         runtime.killTimer = terminateChildProcessTree(
@@ -99917,8 +99930,7 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const managed = ensureManagedSession(sessionId);
     abortActiveBashControllers(managed, "Session disposed.");
-    codexVoice.endForChat(managed, "The chat closed.");
-    geminiVoice.endForChat(managed, "The chat closed.");
+    endVoiceCall(managed, "The chat closed.");
     voiceLiveTrace.clear(managed.session.id);
 
     // Interrupt active codex turn before teardown
@@ -100201,7 +100213,10 @@ export function createAgentChatService(args: {
     const shownBeforeDelete = turnsShownBeforeRuntime.get(trimmedSessionId);
     if (shownBeforeDelete) shownBeforeDelete.stopped = true;
     const deletedManaged = managedSessions.get(trimmedSessionId);
-    if (deletedManaged) settlePendingClaudeKeychainRetry(deletedManaged, { silent: true });
+    if (deletedManaged) {
+      settlePendingClaudeKeychainRetry(deletedManaged, { silent: true });
+      endVoiceCall(deletedManaged, "The chat was deleted.");
+    }
     automaticContinuityRecoveryAt.delete(trimmedSessionId);
     const existing = sessionService.get(trimmedSessionId);
     if (!existing) {
@@ -100560,6 +100575,7 @@ export function createAgentChatService(args: {
     const archivedManaged = managedSessions.get(trimmedSessionId);
     const turnStarting = Boolean(archivedManaged?.turnAcceptedAt);
     if (archivedManaged) {
+      endVoiceCall(archivedManaged, "The chat was archived.");
       clearTurnAccepted(archivedManaged);
       // Same rule as a tracked CLI above: a person-only card dies with the chat,
       // and one whose answer is still saving finishes first.
@@ -100972,13 +100988,14 @@ export function createAgentChatService(args: {
    * started its turn yet, so the chat can still read idle; releasing now would
    * end the turn that send is starting (`releaseChatRuntime` refuses on the same
    * marker). A turn start still in flight (`hasTurnStartInFlight`) holds it the
-   * same way.
+   * same way. So does a voice call on the runtime, which writes no chat events.
    */
   const isRuntimeProtectedFromIdleReap = (managed: ManagedChatSession, now: number): boolean =>
     managed.session.status !== "idle"
     || Boolean(managed.turnAcceptedAt)
     || hasTurnStartInFlight(managed.session.id)
     || hasLivePendingInput(managed)
+    || codexVoice.hasNativeCall(managed.session.id)
     || hasLiveProviderHostedSchedule(managed, now);
 
   /**
@@ -109901,10 +109918,19 @@ ${schedule.prompt}`
     pauseGoal,
     resumeGoal,
     clearGoal,
-    startCodexRealtime: codexVoice.start,
+    // One call per chat: starting one engine ends the other's, on any device.
+    startCodexRealtime: async (voiceArgs: AgentChatCodexRealtimeStartArgs) => {
+      const managed = managedSessions.get(voiceArgs.sessionId.trim());
+      if (managed) geminiVoice.endReplaced(managed);
+      return await codexVoice.start(voiceArgs);
+    },
     stopCodexRealtime: codexVoice.stop,
     getCodexRealtimeState: codexVoice.getState,
-    startGeminiVoice: geminiVoice.start,
+    startGeminiVoice: async (voiceArgs: AgentChatGeminiVoiceStartArgs) => {
+      const managed = managedSessions.get(voiceArgs.sessionId.trim());
+      if (managed) codexVoice.endReplaced(managed);
+      return await geminiVoice.start(voiceArgs);
+    },
     executeGeminiVoiceTool: geminiVoice.executeTool,
     syncGeminiVoiceState: geminiVoice.syncState,
     stopGeminiVoice: geminiVoice.stop,

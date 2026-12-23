@@ -798,6 +798,9 @@ export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>
   "chat.terminalDispose",
   "chat.warmupModel",
   "chat.prewarmDraft",
+  // Hanging up: a computer already at rest has no call left to end.
+  "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
 ]);
 
 /** `bots.call` methods only the person's own client may send. */

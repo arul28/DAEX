@@ -29,7 +29,7 @@ import { parseCloudCode } from "../../../../../account-directory/src/cloud/invit
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { WEB_CLIENT_SIGN_IN_PATH, WEB_CLIENT_SIGN_IN_RETURN_PATH } from "../../../shared/webClientUrl";
 import { parseOpenTarget, parseWebPath } from "./webRoutes";
-import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
+import { pendingTargetAtAge, readPendingTarget, stashPendingTarget } from "./pendingTarget";
 import {
   WEB_CLOUD_SETTINGS_PATH,
   cloudLinkFromSearch,
@@ -46,6 +46,7 @@ import {
   stripGithubReturnParams,
 } from "../../lib/githubCloudReturn";
 import {
+  chatOfTarget,
   findOwnerMachine,
   isOwnedOrAccountLink,
   matchOwnedProject,
@@ -65,6 +66,7 @@ import { primaryButton } from "./shellTokens";
 // signed-out page.
 import { requirePin } from "../../lib/requirePin";
 import { clearWebAppNavigation } from "../adapter/appNavigation";
+import { showCallNotStarted } from "../../components/app/callLinkNotice";
 import { showToast } from "../../components/app/toast/toastStore";
 import { claimWindowStripForAccount } from "../../components/app/windowStripStorage";
 import { BRAND } from "../../../shared/brand";
@@ -345,6 +347,17 @@ export function WebClientRoot({
   });
   const accountRef = useRef(account);
   const pendingTargetRef = useRef<DeeplinkTarget | null>(null);
+  const pendingTargetHeldAtRef = useRef(0);
+  const holdTarget = useCallback((target: DeeplinkTarget | null) => {
+    pendingTargetRef.current = target;
+    pendingTargetHeldAtRef.current = Date.now();
+  }, []);
+  /** The link that waits, as it may open now (a call link that waited long opens without calling). */
+  const readHeldTarget = useCallback((): DeeplinkTarget | null => (
+    pendingTargetRef.current
+      ? pendingTargetAtAge(pendingTargetRef.current, Date.now() - pendingTargetHeldAtRef.current)
+      : readPendingTarget()
+  ), []);
   // Set by the signed-in boot, before the workspace mounts.
   const targetPathRef = useRef<((target: DeeplinkTarget) => string) | null>(null);
   const workspaceSnapshotRef = useRef(workspaceSnapshot);
@@ -590,7 +603,7 @@ export function WebClientRoot({
       const step = accountProjectLinkStep(target, list, online);
       // A chat link with no copy online goes on to its own route below: its
       // saved copy, or why it can't open.
-      const chatLinkGoesOn = step.kind === "stop" && step.noCopy != null && linkTarget.kind === "session" && linkOwnership != null;
+      const chatLinkGoesOn = step.kind === "stop" && step.noCopy != null && chatOfTarget(linkTarget) != null && linkOwnership != null;
       if (step.kind === "stop" && !chatLinkGoesOn) {
         if (step.noCopy) {
           const { useAppStore } = await import("../../state/appStore");
@@ -638,17 +651,21 @@ export function WebClientRoot({
       },
       onStage: (stage) => onStage(ownedLinkStageText(stage)),
     });
-    if (ownedTarget.kind !== "session") return await openOwned();
+    const chat = chatOfTarget(ownedTarget);
+    if (!chat) return await openOwned();
     // A chat link takes the shared saved-chat route, as Activity rows do.
     const { openSavedChatOnWeb, webSavedChatReads } = await import("../adapter/savedChatOnWeb");
     let readFailed = false;
     const ownerMachine = findOwnerMachine(currentMachines(), ownership.accountMachineKey);
     const ownerRestingCloud = isRestingAdeCloudMachine(ownership.accountMachineKey, ownerMachine?.status === "offline");
-    return await resolveChatLink(ownedTarget, ownership, {
+    return await resolveChatLink(chat, ownership, {
       ...webSavedChatReads(accountClient, () => { readFailed = true; }),
       machineOnline: !ownerRestingCloud && (ownerMachine?.status ?? "offline") !== "offline",
       openOwned,
-      openSavedChat: (copy) => openSavedChatOnWeb(accountClient, copy, { laneId: ownedTarget.laneId ?? null, source: "deeplink" }),
+      openSavedChat: async (copy) => {
+        await openSavedChatOnWeb(accountClient, copy, { laneId: chat.laneId ?? null, source: "deeplink" });
+        if (ownedTarget.kind === "call") showCallNotStarted("computer_away");
+      },
       readFailed: () => readFailed,
     });
   }, [accountClient, connectMachineEntry, currentMachines, sessionManager]);
@@ -851,7 +868,7 @@ export function WebClientRoot({
       let wasCallback = initialBootRef.current.wasCallback ?? path === "/account/callback";
       let snapshot: BrowserAccountSnapshot;
       if (initialBootRef.current.account) {
-        pendingTargetRef.current = initialBootRef.current.pendingTarget ?? readPendingTarget();
+        holdTarget(initialBootRef.current.pendingTarget ?? readPendingTarget());
         snapshot = initialBootRef.current.account;
       } else {
         // A plan picked on ADE's website (`?cloudPlan=`) or a return from Stripe
@@ -935,7 +952,7 @@ export function WebClientRoot({
           : isAppRoute(path)
             ? parseWebPath(`${path}${window.location.search}`)
             : readPendingTarget();
-        pendingTargetRef.current = pendingTarget;
+        holdTarget(pendingTarget);
         if (linkInUrl) stashPendingTarget(pendingTarget);
 
         wasCallback = path === "/account/callback";
@@ -984,7 +1001,7 @@ export function WebClientRoot({
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
         // A link waits for the sign-in; the card says so.
-        const linkWaiting = (pendingTargetRef.current ?? readPendingTarget()) != null || peekCloudLink() != null;
+        const linkWaiting = readHeldTarget() != null || peekCloudLink() != null;
         const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
         captureWebPreConnectStep("gate_viewed", null);
         setPhase({
@@ -998,7 +1015,7 @@ export function WebClientRoot({
 
       // This tab's strip of project tabs reopens only for the account that kept it.
       claimWindowStripForAccount(snapshot.userId);
-      const linkTarget = pendingTargetRef.current ?? readPendingTarget();
+      const linkTarget = readHeldTarget();
       const ownedLinkTarget = isOwnedOrAccountLink(linkTarget) ? linkTarget : null;
       const targetPathsLoad = loadTargetPaths();
       // Awaited below; a failure there reaches the error screen with Retry.
@@ -1051,7 +1068,7 @@ export function WebClientRoot({
         // finishes the link once the app is up. A pending link stays pending.
         initialPath = WEB_CLOUD_SETTINGS_PATH;
       } else {
-        const restoredTarget = pendingTargetRef.current ?? readPendingTarget();
+        const restoredTarget = readHeldTarget();
         // A lane shared with this account needs no machine of its own.
         // So does Settings (a Settings deep link, a kept lane's DAEX Cloud page,
         // or Integrations › GitHub from an error link).
@@ -1109,7 +1126,9 @@ export function WebClientRoot({
     accountClient,
     applyAccountPrivacy,
     clearPendingTarget,
+    holdTarget,
     installFederatedAdapter,
+    readHeldTarget,
     reconnectLastActiveMachine,
     resolveOwnedTarget,
     sessionManager,
@@ -1145,7 +1164,7 @@ export function WebClientRoot({
    * app banner, and success moves the mounted router to the link's route.
    */
   const retryOwnedLink = useCallback(() => {
-    const target = pendingTargetRef.current ?? readPendingTarget();
+    const target = readHeldTarget();
     const adapter = federatedAdapterRef.current;
     if (!target || !adapter || !isOwnedOrAccountLink(target)) {
       setOwnedLink(null);
@@ -1196,7 +1215,7 @@ export function WebClientRoot({
         },
       });
     });
-  }, [accountClient, resolveOwnedTarget, sessionManager, settleOwnedLink]);
+  }, [accountClient, readHeldTarget, resolveOwnedTarget, sessionManager, settleOwnedLink]);
 
   // A link inside the app (a moved chat's "Open on …") takes the same route as
   // one the visitor arrived with; progress and failure ride the app banner.
@@ -1204,12 +1223,12 @@ export function WebClientRoot({
     openOwnedDeeplinkRef.current = async (url) => {
       const parsed = parseDeeplink(url);
       if (!parsed.ok || !isOwnedOrAccountLink(parsed.target)) return false;
-      pendingTargetRef.current = parsed.target;
+      holdTarget(parsed.target);
       stashPendingTarget(parsed.target);
       retryOwnedLink();
       return true;
     };
-  }, [retryOwnedLink]);
+  }, [holdTarget, retryOwnedLink]);
 
   const signIn = useCallback(() => {
     void accountClient.startSignIn().catch((error) => {
@@ -1230,7 +1249,7 @@ export function WebClientRoot({
       notice: workspaceNotice,
       dismissNotice: () => setWorkspaceNotice(null),
       consumePendingProjectPath() {
-        const target = pendingTargetRef.current ?? readPendingTarget();
+        const target = readHeldTarget();
         const toPath = targetPathRef.current;
         if (!target || !toPath) return null;
         if (!pendingTargetBelongsToActiveProject(target)) return null;
@@ -1364,6 +1383,7 @@ export function WebClientRoot({
     installFederatedAdapter,
     ownedLink,
     pendingTargetBelongsToActiveProject,
+    readHeldTarget,
     refreshVisibleEnvironments,
     retryDirectory,
     retryOwnedLink,

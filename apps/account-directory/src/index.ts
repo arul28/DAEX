@@ -221,7 +221,9 @@ export default Sentry.withSentry(sentryOptions, {
       const transient = cloudflareTransientKind(error);
       const voice = isDaexVoiceRequest(new URL(request.url));
       if (!transient && voice) {
-        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt);
+        // Answered here, not rethrown: the web client needs the CORS headers.
+        Sentry.captureException(error, { tags: { "voice.route": new URL(request.url).pathname.split("/")[2] } });
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
         return voiceResponse(request, env, Response.json({ error: "voice_unavailable" }, { status: 500 }));
       }
       if (!transient) {

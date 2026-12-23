@@ -57,6 +57,7 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { showCallNotStarted } from "./callLinkNotice";
 import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
@@ -1940,6 +1941,7 @@ function AppNavigationBridge() {
         actions: [{ label: "Retry", onClick: () => { void dispatchTargetRef.current(target, options); } }],
       });
     };
+    const wantsCall = "startVoiceCall" in target && target.startVoiceCall === true;
     // From Activity: a chat whose computer can't answer (deleted, asleep or
     // unreachable) lists only from the account's saved copy, so Work opens it
     // once that copy lists, as its row there does. When it never lists, the
@@ -1967,7 +1969,8 @@ function AppNavigationBridge() {
       if (isAbandoned()) return true;
       if (scoutId) {
         dismissToast(`saved-chat-open-failed:${sessionId}`);
-        navigate(scoutRoute(scoutId));
+        // Its page holds the call until the scout's home answers.
+        navigate(`${scoutRoute(scoutId)}${wantsCall ? "?call=1" : ""}`);
         return true;
       }
       if (openOptions.savedRow) {
@@ -2002,6 +2005,8 @@ function AppNavigationBridge() {
       if (openOptions.event != null) params.set("event", String(openOptions.event));
       if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
       navigate(`/work?${params.toString()}`);
+      // A saved copy has no computer to run a call on, and opening it wakes none.
+      if (wantsCall) showCallNotStarted("computer_away");
       return true;
     };
 
@@ -2394,6 +2399,7 @@ function AppNavigationBridge() {
         const sessionId = target.sessionId?.trim();
         if (!sessionId || !target.savedCopy) {
           void useAppStore.getState().openAdeCloudProject(tab).catch(() => undefined);
+          if (wantsCall) showCallNotStarted("computer_away");
           return true;
         }
         // From Activity: the chat opens from its saved copy on its

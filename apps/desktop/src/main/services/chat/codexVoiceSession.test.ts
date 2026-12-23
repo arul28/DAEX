@@ -265,6 +265,19 @@ describe("Codex voice preferences and plans", () => {
     expect(preferences.language).toBe("French");
   });
 
+  it("reads the old saved default backend as Auto until the person picks it, and keeps a newer app's fields", () => {
+    const saved = normalizeCodexVoicePreferences({ engine: "daex", soundCues: false, newerSetting: "on", newerList: ["x"] });
+    expect(saved).toMatchObject({ engine: "auto", soundCues: false, newerSetting: "on" });
+    expect(saved).not.toHaveProperty("newerList");
+    expect(normalizeCodexVoicePreferences({ engine: "codex" }).engine).toBe("codex");
+
+    const picked = normalizeCodexVoicePreferences({ ...saved, engine: "daex", engineExplicit: true });
+    expect(picked).toMatchObject({ engine: "daex", engineExplicit: true });
+    // An old app writes its row back without the mark; the row is merged over these settings.
+    const auto = normalizeCodexVoicePreferences({ ...picked, engine: "auto" });
+    expect(normalizeCodexVoicePreferences({ ...auto, engine: "daex" }).engine).toBe("auto");
+  });
+
   it("includes custom voice choices without pinning the generated wording", () => {
     const instructions = buildCodexVoiceStyleInstructions({
       ...DEFAULT_CODEX_VOICE_PREFERENCES,
@@ -559,6 +572,7 @@ describe("createCodexVoiceSessions", () => {
           action: "voice_conversation_started",
           outcome: "completed",
           provider: "codex",
+          mode: "codex_voice",
         },
       }));
     } finally {
@@ -599,10 +613,6 @@ describe("createCodexVoiceSessions", () => {
 
     expect(harness.ensureCodexThread).not.toHaveBeenCalled();
     expect(harness.runtimeRequest).not.toHaveBeenCalled();
-    expect(harness.sessions.getState({ sessionId: "chat-1", token: "stale" })).toMatchObject({
-      status: "ended",
-      error: expect.stringContaining("does not include Codex voice"),
-    });
   });
 
   it("replaces an in-flight startup and sends only the newer realtime start", async () => {

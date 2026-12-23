@@ -99,8 +99,8 @@ function VoiceWaveform({
 
 /**
  * Bar D: docked 1-row voice bar above the composer at rest, smoothly expanding
- * a thin 2nd `↳` activity line during lookups, surface looks, handoffs, or the
- * 10-second idle countdown.
+ * a thin 2nd `↳` activity line during lookups, surface looks, handoffs, the
+ * 10-second idle countdown, or a notice about the call itself.
  */
 export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
   const elapsed = useElapsed(voice.startedAt);
@@ -118,7 +118,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
   const newest = voice.captions[voice.captions.length - 1];
   const caption = newest?.text.trim() ?? "";
 
-  const showSecondRow = Boolean(voice.activity) || voice.idleSecondsLeft != null;
+  const showSecondRow = Boolean(voice.activity) || Boolean(voice.notice) || voice.idleSecondsLeft != null;
 
   return (
     <div
@@ -138,7 +138,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
         >
           {connecting ? (
             <span className="text-muted-fg/65">
-              Connecting to DAEX Voice…
+              {voice.connectingLabel ?? "Connecting to DAEX Voice…"}
             </span>
           ) : caption ? (
             <>
@@ -272,6 +272,8 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
             >
               Ending in <span className="font-mono tabular-nums">{voice.idleSecondsLeft}s</span> · Speak or click to stay
             </button>
+          ) : voice.notice ? (
+            <span className="min-w-0 flex-1 truncate tabular-nums text-amber-300/85">{voice.notice}</span>
           ) : voice.activity ? (
             <div className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
               {voice.activity.running ? (
