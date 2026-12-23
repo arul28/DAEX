@@ -1,5 +1,5 @@
 import { DAEX_SLUG_PATTERN, daexSlugFromRemote } from "../../../shared/codeHost";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -116,7 +116,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     const sentIn = { signIn, cacheAge };
     let baseUrl: string | null = null;
     try {
-      baseUrl = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+      baseUrl = parseTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl());
     } catch {
       baseUrl = null;
     }
@@ -251,7 +251,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     if (!DAEX_SLUG_PATTERN.test(slug)) return { refusal: daexGitTokenRefusal("unknown_project") };
     const cached = (await deps.resolveProjectIdBySlug(slug))?.trim();
     if (cached) return { id: cached };
-    const base = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+    const base = parseTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl());
     if (!base) return { refusal: daexGitTokenRefusal("unreachable") };
     const bearer = await deps.getAccountAccessToken();
     if (!bearer) return { refusal: daexGitTokenRefusal("signed_out") };

@@ -148,21 +148,26 @@ describe("initializeOrRepairAdeProject", () => {
     fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\n/.ade\n", "utf8");
     fs.writeFileSync(path.join(root, ".git", "info", "exclude"), "*.tmp\n.ade/\n", "utf8");
 
-    fs.mkdirSync(path.join(root, ".ade", "logs"), { recursive: true });
-    fs.writeFileSync(path.join(root, ".ade", "logs", "main.jsonl"), "{\"ok\":true}\n", "utf8");
     fs.mkdirSync(path.join(root, ".ade", "chat-sessions"), { recursive: true });
-    fs.writeFileSync(path.join(root, ".ade", "chat-sessions", "session-1.json"), "{\"id\":\"session-1\"}\n", "utf8");
+    fs.writeFileSync(path.join(root, ".ade", "chat-sessions", "session-1.json"), "{\"id\":\"old\"}\n", "utf8");
+    fs.mkdirSync(path.join(root, ".ade", "cache", "chat-sessions"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".ade", "cache", "chat-sessions", "session-1.json"), "{\"id\":\"session-1\"}\n", "utf8");
 
     return root;
   }
 
-  it("creates the canonical shared layout, scrubs stale git excludes, and rehomes legacy state when requested", () => {
+  it("creates the canonical shared layout, scrubs stale git excludes, and keeps the live chat state", () => {
     const root = createRepoFixture();
     const layout = resolveAdeLayout(root);
+    // A link with the name of DAEX's own file makes way for it. (A file link needs special rights on Windows.)
+    const notes = path.join(root, "notes.txt");
+    fs.writeFileSync(notes, "kept\n");
+    if (process.platform !== "win32") fs.symlinkSync(notes, path.join(layout.adeDir, ".gitignore"));
 
     const result = initializeOrRepairAdeProject(root, { mode: "shared" });
 
     expect(result.cleanup.changed).toBe(true);
+    expect(fs.readFileSync(notes, "utf8")).toBe("kept\n");
     expect(fs.readFileSync(path.join(root, ".gitignore"), "utf8")).not.toContain("/.ade");
     expect(fs.readFileSync(path.join(root, ".git", "info", "exclude"), "utf8")).not.toContain(".ade/");
     const adeGitignore = fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8");
@@ -178,10 +183,8 @@ describe("initializeOrRepairAdeProject", () => {
     expect(fs.existsSync(path.join(layout.templatesDir, ".gitkeep"))).toBe(true);
     expect(fs.existsSync(path.join(layout.skillsDir, ".gitkeep"))).toBe(true);
     expect(fs.existsSync(layout.linearWorkflowsDir)).toBe(true);
-    expect(fs.existsSync(path.join(layout.logsDir, "main.jsonl"))).toBe(true);
-    expect(fs.existsSync(path.join(layout.chatSessionsDir, "session-1.json"))).toBe(true);
-    expect(fs.existsSync(path.join(layout.adeDir, "logs"))).toBe(false);
-    expect(fs.existsSync(path.join(layout.adeDir, "chat-sessions"))).toBe(false);
+    // A folder at an old place never takes the place of the live one.
+    expect(fs.readFileSync(path.join(layout.chatSessionsDir, "session-1.json"), "utf8")).toContain("session-1");
   });
 
   it("is idempotent once the canonical structure is in place", () => {
@@ -279,7 +282,7 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
   });
 
-  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; sharesNothing?: true; linkedWorktree?: true; keepsExcludeFile?: true; gitCannotAnswer?: true }]>([
+  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; sharesNothing?: true; linkedWorktree?: true; keepsExcludeFile?: true; gitCannotAnswer?: true; linkedRules?: boolean }]>([
     ["the data folder's own rules show them", { rules: { ".ade/.gitignore": SHOWS_KEYS } }],
     ["the root rules show them", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" } }],
     ["the repository only shares a folder of its own", { rules: { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, staysClean: true }],
@@ -291,13 +294,16 @@ describe("initializeOrRepairAdeProject", () => {
     ["a worktree of another checkout, whose own rules hide all state", { rules: { ".ade/.gitignore": `${buildAdeGitignore()}!ade.yaml\n!cto/\n!cto/identity.yaml\n` }, staysClean: true, linkedWorktree: true, keepsExcludeFile: true }],
     ["a worktree of another checkout, whose own rules hide only the keys", { rules: { ".ade/.gitignore": "local.yaml\nlocal.secret.yaml\nade.db\nsecrets/\n" }, staysClean: true, linkedWorktree: true }],
     ["git can't answer while the project opens", { rules: { ".ade/.gitignore": SHOWS_KEYS }, gitCannotAnswer: true }],
-  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, sharesNothing, linkedWorktree, keepsExcludeFile, gitCannotAnswer }) => {
+    // Git does not follow such a link. (A file link needs special rights on Windows.)
+    ["the data folder's rules are a link", { rules: { "rules.txt": buildAdeGitignore() }, staysClean: true, linkedRules: process.platform !== "win32" }],
+  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, sharesNothing, linkedWorktree, keepsExcludeFile, gitCannotAnswer, linkedRules }) => {
     let root = makeTempDir("ade-project-own-rules-");
     git(root, ["init", ...(gitFolderElsewhere ? [`--separate-git-dir=${path.join(makeTempDir("ade-project-git-folder-"), "git")}`] : [])]);
     for (const [file, text] of Object.entries({ [sharesNothing ? "a.md" : ".ade/skills/a/SKILL.md"]: "shared\n", ...rules })) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), text, "utf8");
     }
+    if (linkedRules) fs.symlinkSync(path.join("..", "rules.txt"), path.join(root, ".ade", ".gitignore"));
     git(root, ["add", "-f", "."]);
     git(root, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ours"]);
     const excludeFile = path.join(root, ".git", "info", "exclude");

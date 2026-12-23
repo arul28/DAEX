@@ -76,6 +76,7 @@ describe("automationIngressService", () => {
     service = null;
     renamed.to = null;
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -274,6 +275,7 @@ describe("automationIngressService", () => {
     }), { headers: { "content-type": "application/json" } }));
 
     const waitSignal = vi.fn();
+    vi.stubEnv("ADE_GITHUB_RELAY_API_BASE_URL", "https://relay.example.com/");
     service = createAutomationIngressService({
       logger: makeLogger() as never,
       automationService: {
@@ -293,7 +295,6 @@ describe("automationIngressService", () => {
       } as never,
       secretService: {
         getSecret: (ref: string) => {
-          if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
           if (ref === "automations.githubRelay.remoteProjectId") return "project 1";
           if (ref === "automations.githubRelay.accessToken") return "relay-token";
           return null;

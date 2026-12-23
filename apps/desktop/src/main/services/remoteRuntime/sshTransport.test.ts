@@ -758,8 +758,10 @@ describe("buildSshConfig", () => {
     fs.writeFileSync(path.join(sshDir, "id_rsa"), unlocked.private, "utf8");
     expect(buildSshConfig(target, { env: {}, homeDir, sshConfigPath: null }).privateKey?.toString()).toBe(unlocked.private);
     // A locked key the person chose, with no agent: an answer, not an ssh2 crash.
+    // (A Windows computer whose agent service runs always has one.)
     const chosen = { ...target, sshKeyPath: path.join(sshDir, "id_ed25519") };
-    expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*ssh-agent/);
+    const windowsAgentRuns = process.platform === "win32" && fs.existsSync("\\\\.\\pipe\\openssh-ssh-agent");
+    if (!windowsAgentRuns) expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*(?:ssh-agent|OpenSSH Authentication Agent)/);
 
     const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
       client.on("authentication", (ctx) => ctx.reject());

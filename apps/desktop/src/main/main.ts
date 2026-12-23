@@ -452,7 +452,6 @@ import { resolvePushRelayStateFile } from "../../../ade-cli/src/services/push/pu
 import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
-  registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { isDaexHostedRemote } from "../shared/codeHost";
@@ -3458,7 +3457,7 @@ app.whenReady().then(async () => {
     getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
     resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
     getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
-    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger,
   });
 
@@ -3499,7 +3498,7 @@ app.whenReady().then(async () => {
   const mobileMetadata = createAccountProjectMetadata({
     adeDir: machineAdeLayout.adeDir,
     userId: readAccountOwnerId,
-    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
     token: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getAccessToken(),
     warn: (event) => localRuntimeLogger.warn(event),
   });
@@ -3560,7 +3559,7 @@ app.whenReady().then(async () => {
   const reportFirstAgentRun = createFirstAgentRunReporter({
     analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
     account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
-    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger: getMachineMainLogger(),
   });
   if (bootHandle) {
@@ -3629,7 +3628,7 @@ app.whenReady().then(async () => {
   // records the day once (no I/O for any later focus that day).
   const surveyCloudCredentials = cloudAccessDepsFor({
     account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger: localRuntimeLogger,
     onDirectoryUnavailable: (error) => localRuntimeLogger.warn("product_surveys.reward_directory_unavailable", { error: error instanceof Error ? error.name : "unknown" }),
     tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
@@ -5103,7 +5102,7 @@ app.whenReady().then(async () => {
   const resolveTrafficCopDirectoryBaseUrl = (): string | null => {
     try {
       return normalizeTrafficCopBaseUrl(
-        getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+        getSharedAccountDirectoryBaseUrl(),
       );
     } catch {
       return null;
@@ -5568,7 +5567,7 @@ app.whenReady().then(async () => {
       ? getSignedInAccountAccessToken(accountAuthServiceForOwnerId)
       : Promise.resolve(null),
     getAccountOwnerId: () => readAccountOwnerId(),
-    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
       const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
@@ -6154,11 +6153,7 @@ app.whenReady().then(async () => {
     await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
-    registerAccountConfigProjectRoot(projectRoot);
-    const accountAuthService = getSharedAccountAuthService({
-      projectRoots: () => [projectRoot],
-      logger,
-    });
+    const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
       getAccountVault: () => accountVaultBridge,
@@ -6721,7 +6716,7 @@ app.whenReady().then(async () => {
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       // The account's GitHub App sign-in (`account_app`), served by the account directory.
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       resolveAccountProjectId: (daexSlug) => {
         const uid = accountAuthService.getStatus().userId;
         if (!uid) return null;
@@ -6792,7 +6787,7 @@ app.whenReady().then(async () => {
       },
       openExternal: openExternalUrl,
       uploadHostedProofFile: async (filePath, contentType) => {
-        const baseUrl = getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir })?.trim() || "";
+        const baseUrl = getSharedAccountDirectoryBaseUrl()?.trim() || "";
         if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
         const { uploadHostedPrProofFile } = await import("./services/prs/prBodyProofStaging");
         return await uploadHostedPrProofFile(filePath, contentType, {
@@ -7240,7 +7235,7 @@ app.whenReady().then(async () => {
       museQuota,
       freeModelsRelay: processFreeModelsRelay(() => freeModelsRelayDepsFor({
         account: () => accountAuthService,
-        baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+        baseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
         logger,
       })),
       // One value per machine (in-process runtimes in dev share this machine's).
@@ -9382,7 +9377,7 @@ app.whenReady().then(async () => {
       getAccountAccessToken: (options?: Parameters<typeof getSignedInAccountAccessToken>[1]) =>
         getSignedInAccountAccessToken(dormantAccountAuthService, options),
       getAccountUserId: () => dormantAccountAuthService.getStatus().userId,
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       resolveAccountProjectId: (daexSlug) => {
         const uid = dormantAccountAuthService.getStatus().userId;
         return daexSlug && uid
@@ -12329,7 +12324,7 @@ app.whenReady().then(async () => {
     platform: process.platform,
     arch: process.arch,
     autoUpdate: autoUpdateService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAuthContext: getTrafficCopAuthContext,
     logger: updateLogger,
   });
@@ -12667,7 +12662,8 @@ app.whenReady().then(async () => {
     while (postUpdateTransactionDone && !shutdownRequested) {
       const refusedForMs = localRuntimePool.updateWindowRemainingMs();
       if (refusedForMs <= 0) break;
-      await settledWithin(postUpdateTransactionDone, refusedForMs, undefined);
+      // The refusal can end early (a brain update's status file): ask again.
+      await settledWithin(postUpdateTransactionDone, Math.min(refusedForMs, 2_000), undefined);
     }
     return !shutdownRequested;
   };
@@ -12952,8 +12948,9 @@ app.whenReady().then(async () => {
         error: error instanceof Error ? error.message : String(error),
       });
       // Why it didn't open, as a notice in a window: never a dialog that
-      // holds the whole app until it is closed. With no window, one opens.
-      if (ownership) {
+      // holds the whole app until it is closed. With no window, one opens,
+      // but never while DAEX quits.
+      if (ownership && !shutdownRequested) {
         const copy = ownerNavigationFailureCopy(error);
         void (async () => {
           let win = linkNoticeWindow();
@@ -13948,7 +13945,7 @@ app.whenReady().then(async () => {
   // no machine pin (see registerGithubAccountAppIpc).
   const accountGithubAppClient = registerGithubAccountAppIpc({
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
     getAccountAccessToken: (options) => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     }), options),
@@ -13974,7 +13971,7 @@ app.whenReady().then(async () => {
       serviceName: "Spotify",
       logger: getMachineMainLogger(),
     }),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAccountToken: () => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     })),

@@ -43,7 +43,7 @@ export function createLinearAgentRuntime(args: {
   dispose: () => void;
 } {
   const relay = createLinearAgentRelayClient({
-    getRelayBaseUrl: () => resolveLinearRelayBaseUrl(args.db),
+    getRelayBaseUrl: resolveLinearRelayBaseUrl,
     getLinearAccessToken: args.getLinearAccessToken,
     getAccountAccessToken: args.getAccountAccessToken,
   });
