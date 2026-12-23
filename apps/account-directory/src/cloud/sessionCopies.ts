@@ -19,6 +19,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, type CloudEnv, type ComputerRow } from "./store";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload, type SweepTarget } from "./storageSweeps";
 import { readBoundedBytes } from "../sinkUtils";
+import { inComputerLane, notDeletedSql, sessionDeleted } from "./sessionEditRows";
 
 /**
  * CLI-session and shell copies (README, "ADE without a computer"). A cloud
@@ -141,6 +142,10 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   const laneId = pickText(record, "laneId", 160);
   const parentChatId = pickText(record, "parentChatId", 160);
   const lastActivityAt = pickText(record, "lastActivityAt", 40);
+  const time = (key: string): string | null => {
+    const value = pickText(record, key, 40);
+    return value && !Number.isNaN(Date.parse(value)) ? value : null;
+  };
   if ((laneId && !ROW_ID.test(laneId)) || (parentChatId && !ROW_ID.test(parentChatId))) return null;
   if (lastActivityAt && Number.isNaN(Date.parse(lastActivityAt))) return null;
   return {
@@ -156,7 +161,32 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     lastActivityAt,
     // Not a `#rrggbb` hex: null, never a refused copy.
     laneColor: cloudLaneColorOf(record.laneColor),
+    pinned: record.pinned === true,
+    snoozedUntil: time("snoozedUntil"),
+    settledAt: time("settledAt"),
   };
+}
+
+/** A client's change to a CLI or shell copy's row, as `patchChatSummary` writes one to a chat's. */
+export async function patchSessionSummary(
+  env: CloudEnv,
+  keys: UserKeys,
+  row: Pick<SessionRow, "user_id" | "machine_key" | "session_id" | "summary_sealed">,
+  patch: { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null },
+): Promise<void> {
+  const aad = summaryAad(row.user_id, row.machine_key, row.session_id);
+  let sealed: string | null = row.summary_sealed;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const summary = await openJson(keys, aad, sealed);
+    const next = await sealJson(keys, aad, { ...(summary && typeof summary === "object" ? summary : {}), ...patch });
+    const written = await env.DB.prepare("update cloud_session_copies set summary_sealed = ? where user_id = ? and machine_key = ? and session_id = ? and summary_sealed is ?")
+      .bind(next, row.user_id, row.machine_key, row.session_id, sealed).run();
+    if ((written.meta?.changes ?? 0) > 0) return;
+    const now = await env.DB.prepare("select summary_sealed from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+      .bind(row.user_id, row.machine_key, row.session_id).first<{ summary_sealed: string | null }>();
+    if (!now) return;
+    sealed = now.summary_sealed;
+  }
 }
 
 /** One saved CLI session (never a shell) as the queue reads it: its row and its opened summary. */
@@ -185,6 +215,9 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     status: text("status"),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
     laneColor: cloudLaneColorOf(record.laneColor),
+    pinned: record.pinned === true,
+    snoozedUntil: text("snoozedUntil"),
+    settledAt: text("settledAt"),
     lineCount: row.line_count,
     bytes: row.bytes,
     updatedAt: row.updated_at,
@@ -224,6 +257,9 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       status: input.status,
       format,
       ...(input.laneColor ? { laneColor: input.laneColor } : {}),
+      ...(input.pinned ? { pinned: true } : {}),
+      ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
+      ...(input.settledAt ? { settledAt: input.settledAt } : {}),
     }),
   ]);
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
@@ -322,7 +358,7 @@ export async function listSessionRows(
   userId: string,
   filter: { machine?: string | null; notMachine?: string | null; project?: string | null; projectKeys?: readonly string[]; lane?: string | null; cursor?: string | null; limit?: number },
 ): Promise<{ sessions: CloudSessionRow[]; nextCursor: string | null }> {
-  const where = ["user_id = ?"];
+  const where = ["user_id = ?", notDeletedSql("cloud_session_copies")];
   const binds: Array<string | number> = [userId];
   if (filter.machine) {
     where.push("machine_key = ?");
@@ -356,7 +392,7 @@ export async function listSessionRows(
   const page = rows.slice(0, limit);
   const last = page[page.length - 1];
   return {
-    sessions: await Promise.all(page.map((row) => rowOf(keys, row))),
+    sessions: await inComputerLane(env, userId, "cloud_session_copies", await Promise.all(page.map((row) => rowOf(keys, row)))),
     nextCursor: rows.length > limit && last ? pageCursorOf(last.updated_at, last.session_id, last.machine_key) : null,
   };
 }
@@ -367,7 +403,7 @@ async function handleGet(env: CloudEnv, bucket: R2Bucket, userId: string, machin
       .bind(userId, machineKey, sessionId).first<SessionRow>(),
     userKeys(env, userId, now),
   ]);
-  if (!row) return notFound();
+  if (!row || await sessionDeleted(env, userId, sessionId)) return notFound();
   if (!keys) return unavailable();
   const object = await bucket.get(row.r2_key);
   const opened = object ? await openBytes(keys.aes, copyAad(userId, machineKey, sessionId), new Uint8Array(await object.arrayBuffer())) : null;

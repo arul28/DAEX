@@ -130,7 +130,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { scheduleCloudSavedChatsRefresh, withoutDeletesWaiting, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
 /**
@@ -2969,7 +2969,7 @@ async function readMachine(
     // Cancellation: a scope change or a newer snapshot bumped the generation
     // while this read was in flight, so its answer is about a different world.
     if (generation !== runtime.generation) return;
-    const sessions = decodeForeignSessions(sessionsAnswer.result);
+    const sessions = withoutDeletesWaiting(targetId, decodeForeignSessions(sessionsAnswer.result), sessionsAnswer.full);
     if (sessionsAnswer.full) {
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }

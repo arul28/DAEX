@@ -7,20 +7,22 @@ import { openExternalUrl } from "../../lib/openExternal";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import {
   HoverButton,
+  LaneMenuGroups,
   menuItemStyle,
 } from "../lanes/LaneContextMenu";
 import { COLORS, MONO_FONT } from "../lanes/laneDesignTokens";
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { BRAND } from "../../../shared/brand";
-import { CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL } from "../cloudLane/cloudLanesWithoutComputer";
+import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
+import { restingCloudLaneEntries, type LaneMenuAction } from "../lanes/laneContextMenuItems";
 import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 
 type ForeignLaneContextMenuProps = {
   lane: LaneSummary;
   binding: OpenProjectBinding;
   machineName: string;
-  /** False disables every action below: they all run on the owning machine. */
+  /** False disables the actions that run on the owning machine; a DAEX Cloud lane has its own list then. */
   online: boolean;
   /** True for a DAEX Cloud lane whose computer was deleted (kept lane or kept chats). */
   computerGone: boolean;
@@ -32,8 +34,6 @@ type ForeignLaneContextMenuProps = {
   onOpenInLanes: () => void;
   /** History's commit graph on this lane, read from its machine. */
   onOpenHistory: () => void;
-  /** Account-level delete for a DAEX Cloud lane whose computer was deleted. */
-  onDeleteLane: (() => void) | null;
 };
 
 function branchNameFromRef(ref: string | null | undefined): string {
@@ -53,7 +53,6 @@ export function ForeignLaneContextMenu({
   onManage,
   onOpenInLanes,
   onOpenHistory,
-  onDeleteLane,
 }: ForeignLaneContextMenuProps) {
   const { ref, position } = useClampedFixedPosition(
     { x, y },
@@ -82,6 +81,9 @@ export function ForeignLaneContextMenu({
     <div style={{ height: 1, background: COLORS.border, margin: "4px 0" }} />
   );
   const branch = branchNameFromRef(lane.branchRef);
+  const cloud = useCloudLaneMenu({ laneId: lane.id, laneName: lane.name, pin: binding, onClose });
+  // This menu's rows carry no icons.
+  const plain = (entries: LaneMenuAction[]) => [{ key: "cloud", entries: entries.map((entry) => ({ ...entry, icon: undefined })) }];
   const openIn = resolveOpenInTarget({ worktreePath: lane.worktreePath, binding });
 
   return (
@@ -120,24 +122,12 @@ export function ForeignLaneContextMenu({
             {lane.name}
           </div>
           <div style={{ marginTop: 2, fontSize: 9.5, color: COLORS.textDim }}>
-            {machineName}{computerGone ? " · computer deleted" : online ? "" : " · offline"}
+            {machineName}{computerGone ? " · computer deleted" : online ? "" : cloud?.rest ? " · asleep" : " · offline"}
           </div>
         </div>
         {separator}
-        {computerGone ? (
-          <>
-            <HoverButton style={menuItemStyle} onClick={onOpenInLanes}>
-              Open in Lanes
-            </HoverButton>
-            {onDeleteLane ? (
-              <HoverButton
-                style={{ ...menuItemStyle, color: COLORS.danger }}
-                onClick={onDeleteLane}
-              >
-                {CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL}
-              </HoverButton>
-            ) : null}
-          </>
+        {cloud?.rest ? (
+          <LaneMenuGroups groups={plain(restingCloudLaneEntries(cloud, { onManage, onOpenInLanes }))} onClose={onClose} />
         ) : (
           <>
             <HoverButton style={menuItemStyle} disabled={!online} onClick={onStartChat}>
@@ -165,6 +155,12 @@ export function ForeignLaneContextMenu({
                 }}
                 hoverBackground={COLORS.hoverBg}
               />
+            ) : null}
+            {cloud?.life.length ? (
+              <>
+                {separator}
+                <LaneMenuGroups groups={plain(cloud.life)} onClose={onClose} />
+              </>
             ) : null}
           </>
         )}

@@ -7234,6 +7234,18 @@ export function createLaneService({
       };
     },
 
+    /**
+     * The lane new work goes in on a DAEX Cloud computer: the one it holds.
+     * Null on a normal computer, on one that holds no lane (a scout's), and on
+     * one from the older flow that holds several, where none is the answer.
+     */
+    getCloudComputerLane(): { id: string; name: string; color: string | null } | null {
+      if (!cloudComputerLaneRuleApplies()) return null;
+      const lanes = cloudComputerOwnLanes().filter((lane) => lane.status !== "archived");
+      const row = lanes.length === 1 ? getLaneRow(lanes[0]!.id) : null;
+      return row ? { id: row.id, name: row.name, color: row.color ?? null } : null;
+    },
+
     async list(args: ListLanesArgs = {}): Promise<LaneSummary[]> {
       return await listLanes(args);
     },

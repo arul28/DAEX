@@ -4432,7 +4432,7 @@ export function createAutomationService({
           surface: "automation",
           automationId: rule.id,
           automationRunId: runId,
-        });
+        }, { anyLane: true });
         updateRun(runId, { chat_session_id: session.id });
         recordRunOrigin(rule.id, { sessionId: session.id });
         noteRunFootprint(trigger, { sessionId: session.id, laneId });
@@ -5310,7 +5310,7 @@ export function createAutomationService({
         surface: args.trigger.linearAgent ? "work" : "automation",
         automationId: args.rule.id,
         automationRunId: run.id,
-      });
+      }, { anyLane: true });
       sessionId = session.id;
       // The rule never hears this chat again (its turn end, its settle).
       recordRunOrigin(args.rule.id, { sessionId: session.id });

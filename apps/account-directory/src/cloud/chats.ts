@@ -38,6 +38,7 @@ import { deleteAllAccountPrProof } from "./prProof";
 import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
+import { inComputerLane, notDeletedSql, sessionDeleted } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -150,8 +151,8 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
   return row?.total ?? 0;
 }
 
-/** The row's text fields and their lengths; `settings`, `laneColor`, and `settledAt` are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt">;
+/** The row's text fields and their lengths; the others are checked on their own. */
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -167,6 +168,12 @@ const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   parentChatId: 160,
   spawnKind: 40,
 };
+
+/** An ISO time as a row carries it, or null when it isn't one. */
+export function isoTimeOf(value: unknown): string | null {
+  const text = typeof value === "string" ? value.trim().slice(0, 40) : "";
+  return text && !Number.isNaN(Date.parse(text)) ? text : null;
+}
 
 function readRowInput(value: unknown): CloudChatRowInput | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -203,13 +210,12 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     settings: cloudChatRowSettingsOf(record.settings),
     // Not a `#rrggbb` hex: null, never a refused part.
     laneColor: cloudLaneColorOf(record.laneColor),
+    ...(typeof record.pinned === "boolean" ? { pinned: record.pinned } : {}),
+    snoozedUntil: isoTimeOf(record.snoozedUntil),
     // Preserve `undefined` when omitted by an older computer so an existing server-side settle is not cleared.
     ...(Object.hasOwn(record, "settledAt")
       ? {
-          settledAt:
-            typeof record.settledAt === "string" && record.settledAt.trim() && !Number.isNaN(Date.parse(record.settledAt.trim()))
-              ? record.settledAt.trim().slice(0, 40)
-              : null,
+          settledAt: isoTimeOf(record.settledAt),
         }
       : {}),
   };
@@ -333,6 +339,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     // Sealed with the rest: they say how the person works, like the title.
     ...(row.settings ? { settings: row.settings } : {}),
     ...(row.laneColor ? { laneColor: row.laneColor } : {}),
+    ...(rowInput.pinned ? { pinned: true } : {}),
+    ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
   })));
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
   const hasSettledAt = rowInput.settledAt !== undefined;
@@ -599,6 +607,8 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     laneColor: cloudLaneColorOf(summary?.laneColor),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
     settledAt: row.settled_at != null ? new Date(row.settled_at).toISOString() : null,
+    pinned: summary?.pinned === true,
+    snoozedUntil: isoTimeOf(summary?.snoozedUntil),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
     parentChatId: row.parent_chat_id ?? null,
@@ -616,6 +626,26 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
     return null;
   }
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** What a client changed on a chat that its saved row's sealed summary carries. */
+export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null };
+
+/**
+ * Writes a client's change into a saved chat's row, so every client reads it
+ * while the computer rests. A row saved again meanwhile is read again; the
+ * list's order stays, since the chat itself did not move on.
+ */
+export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyRow, patch: SummaryPatch): Promise<void> {
+  let current: CopyRow | null = row;
+  for (let attempt = 0; attempt < 3 && current; attempt += 1) {
+    const summary = await openSummary(keys, current) ?? {};
+    const sealed = await sealText(keys.aes, summaryAad(current.user_id, sealKeyOf(current), current.chat_id), encoder.encode(JSON.stringify({ ...summary, ...patch })));
+    const written = await env.DB.prepare("update cloud_chat_copies set summary_sealed = ? where user_id = ? and machine_key = ? and chat_id = ? and summary_sealed is ?")
+      .bind(sealed, current.user_id, current.machine_key, current.chat_id, current.summary_sealed).run();
+    if ((written.meta?.changes ?? 0) > 0) return;
+    current = await copyRow(env, row.user_id, row.machine_key, row.chat_id);
+  }
 }
 
 /** The parsed value, or undefined when it isn't JSON. */
@@ -797,7 +827,7 @@ export async function listSavedChats(
   },
 ): Promise<{ chats: CloudChatRow[]; nextCursor: string | null }> {
   const cursor = pageCursorSql(filter.cursor, "chat_id");
-  const where = ["user_id = ?"];
+  const where = ["user_id = ?", notDeletedSql("cloud_chat_copies")];
   const binds: Array<string | number> = [userId];
   if (filter.machine) {
     where.push("machine_key = ?");
@@ -833,7 +863,7 @@ export async function listSavedChats(
     Promise.all(page.map((row) => openSummary(keys, row))),
     savedChatComputers(env, userId, page, filter.preloaded),
   ]);
-  const chats: CloudChatRow[] = page.map((row, index) => ({ ...rowToJson(row, summaries[index] ?? null), computer: computerOf(row) }));
+  const chats = await inComputerLane<CloudChatRow>(env, userId, "cloud_chat_copies", page.map((row, index) => ({ ...rowToJson(row, summaries[index] ?? null), computer: computerOf(row) })));
   const last = page[page.length - 1];
   return { chats, nextCursor: results.length > filter.limit && last ? pageCursorOf(last.updated_at, last.chat_id, last.machine_key) : null };
 }
@@ -868,7 +898,7 @@ async function handleGetChat(url: URL, env: CloudEnv, userId: string, machineKey
   // The owner check, on every read: the row is looked up under the caller's account.
   // A client that still names the old machine key of a moved chat reads it where it is now.
   const row = await copyRow(env, userId, machineKey, chatId) ?? await movedRow(env, userId, machineKey, chatId);
-  if (!row) return notFound();
+  if (!row || await sessionDeleted(env, userId, row.chat_id)) return notFound();
   const keys = await userKeys(env, userId, now);
   if (!keys) return unavailable();
 
@@ -1116,6 +1146,7 @@ export async function deleteSavedDataForMachine(
   await deleteCapsulesForMachine(env, userId, machineKey);
   await env.DB.batch([
     env.DB.prepare("delete from cloud_chat_messages where user_id = ? and machine_key = ?").bind(userId, machineKey),
+    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey),
     deleteGitSummariesForMachineStatement(env, userId, machineKey),
   ]);
   return removed;
@@ -1167,6 +1198,7 @@ export async function deleteAllAccountChats(env: Pick<CloudEnv, "DB" | "CLOUD_CH
     env.DB.prepare("delete from cloud_chat_copies where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_chat_messages where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_session_copies where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_session_edits where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_git_summaries where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_mention_snapshots where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_fork_capsules where user_id = ?").bind(userId),

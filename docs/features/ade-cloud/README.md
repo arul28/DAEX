@@ -456,6 +456,17 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   settle with its next saved row, so the choice is not lost or overwritten. A
   saved copy older than the settle column is treated as untouched on that first
   boot, so a local choice made before the update is never cleared.
+- **Delete, rename, pin and snooze with no computer** (`sessionEdits.ts`,
+  `POST /cloud/chats/:machine/edits`; CLI and shell copies settle here too).
+  The account keeps what was asked (`cloud_session_edits`, migration `0135`)
+  and shows it in every list at once, with no wake. The brain reads its waiting
+  edits at boot and at wake, before queued messages and timers, does each to its
+  own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
+  `/edits/applied`; an edit made meanwhile stays for the next read. A delete
+  there is a normal delete: the chat and its subagents go to that computer's
+  Recently deleted for 30 days. With the computer deleted, the saved copy itself
+  is changed, or deleted for good (clients ask first). `cron.ts` finishes edits
+  whose computer is gone for a day.
 
 ### Send to an asleep or deleted computer (the message queue)
 
@@ -2729,6 +2740,14 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
+- **The right-click menu at rest** (desktop, web and the phone's long-press)
+  is the full menu, headed by what the computer is doing. Settle, Delete lane,
+  Copy and Open in web happen at once; Delete, Rename, Pin and Snooze go through
+  the account's session edits; Restart and Hand off wake the computer first.
+  Desktop: `useCloudLaneMenu.ts`, `sessionLifecycleActions.ts`,
+  `state/cloudSavedChatsSync.ts`. Phone: `editSavedCloudSession` and
+  `cloudSessionRest` in `SyncService+Cloud.swift`. A chat deleted at rest stays
+  hidden for the first minute its computer is back, while it does the delete.
 - **Deleting a resting cloud lane** checks the account's resting backups first
   without waking. If a resting Linux computer has no saved backup record,
   `cloudLaneLife.workState` returns `canWakeToCheck: true` instead of

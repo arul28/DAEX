@@ -12,6 +12,7 @@ import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
 import { getErrorMessage } from "../shared/utils";
 import { chatRuntimeStatusFields } from "../../../shared/chatSessionRuntimeProjection";
+import { filedInCloudLane, laneIdsListedAs, type CloudComputerLaneReader } from "../adeCloud/cloudComputerRules";
 import type { SessionToolUseRecord } from "./sessionToolUseRecord";
 import {
   compareSettledRecencyAsc,
@@ -58,6 +59,8 @@ type ChatProjectionServices = {
   } | null;
   /** The tools each session uses now (`sessionToolUseRecord.ts`); absent on a host without one. */
   sessionToolUse?: Pick<SessionToolUseRecord, "withToolUse"> | null;
+  /** Files a cloud computer's main checkout rows in the lane it holds. */
+  laneService?: CloudComputerLaneReader | null;
   logger: {
     warn(event: string, data: Record<string, unknown>): void;
   };
@@ -655,6 +658,25 @@ export async function listSessionsWithChatProjection(
   services: ChatProjectionServices,
   args: ListSessionsArgs = {},
 ): Promise<TerminalSessionSummary[]> {
+  return listInCloudLane(services.laneService, args, (own) => projectSessionList(services, own));
+}
+
+/** One session list as clients get it on a DAEX Cloud computer (`filedInCloudLane`); as read anywhere else. */
+export async function listInCloudLane(
+  laneService: CloudComputerLaneReader | null | undefined,
+  args: ListSessionsArgs,
+  read: (args: ListSessionsArgs) => Promise<TerminalSessionSummary[]>,
+): Promise<TerminalSessionSummary[]> {
+  const laneIds = args.laneId ? laneIdsListedAs(laneService, args.laneId.trim()) : [];
+  const lists = laneIds.length > 1 ? await Promise.all(laneIds.map((laneId) => read({ ...args, laneId }))) : [await read(args)];
+  const rows = filedInCloudLane(laneService, lists.flat());
+  return lists.length > 1 ? rows.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt)) : rows;
+}
+
+async function projectSessionList(
+  services: ChatProjectionServices,
+  args: ListSessionsArgs,
+): Promise<TerminalSessionSummary[]> {
   if (
     (args.excludeSettledSubagents === true || args.settledOnly === true || Boolean(args.settledBefore))
     && !args.laneId
@@ -819,7 +841,8 @@ export async function getSessionWithChatProjection(
     }
   }
   const session = services.ptyService?.enrichSessions([persisted])[0] ?? persisted;
-  const one = (row: TerminalSessionDetail): TerminalSessionDetail => withSessionToolUse(services, [row])[0] ?? row;
+  const one = (row: TerminalSessionDetail): TerminalSessionDetail =>
+    filedInCloudLane(services.laneService, withSessionToolUse(services, [row]))[0] ?? row;
   if (!isChatToolType(session.toolType)) {
     return one({
       ...(withCliCrossMachineMoves(services, [session])[0] ?? session),

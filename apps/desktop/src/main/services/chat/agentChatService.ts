@@ -1500,7 +1500,7 @@ import {
 import { isLaunchProfile, isTrackedCliPermissionMode, piSdkToolPolicyForPermissionMode, piThinkingLevel, type PiSdkMcpPolicy } from "../../../shared/cliLaunch";
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
-import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
+import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneForNewWork, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
 import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
 import {
   claudeCodeRefusesBypassHere,
@@ -19842,7 +19842,7 @@ export function createAgentChatService(args: {
         getChatTranscriptPage,
         // In-process CTO tools: the CTO is trusted with permissions but, like
         // any non-person caller, never moves the machine's launch defaults.
-        createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }),
+        createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }, { anyLane: true }),
         updateChatSession: (updateArgs) => updateSessionAndRememberDefaults({ ...updateArgs, runtimeActor: { kind: "cto" } }),
         // A chat mid-turn takes the CTO's message as a steer or a queued
         // message; `sendMessage` refused it ("Turn already active") and the
@@ -67841,7 +67841,11 @@ export function createAgentChatService(args: {
     };
   };
 
-  const createSession = async (args: AgentChatCreateArgs): Promise<AgentChatSession> => {
+  const createSession = async (
+    args: AgentChatCreateArgs,
+    // `anyLane`: DAEX's own caller (an automation, the CTO's helpers) that picked its lane by its own rules.
+    internal: { anyLane?: boolean } = {},
+  ): Promise<AgentChatSession> => {
     // A caller-sent `launchedBySessionId` is dropped here: lineage comes only
     // from the RPC-stamped runtime actor, never from the payload.
     const {
@@ -67859,6 +67863,10 @@ export function createAgentChatService(args: {
       importedLastActivityAt?: unknown;
       preservedImportedActivityAt?: unknown;
     };
+    // A cloud computer's chats go in the lane it holds; the CTO and scouts keep their own home.
+    if (!internal.anyLane && !publicArgs.identityKey && publicArgs.surface !== "personal") {
+      publicArgs.laneId = laneForNewWork(laneService, publicArgs.laneId);
+    }
     const actor = publicArgs.runtimeActor;
     // A snapshot is written into the account's preset list, which is the
     // user's to change: an agent's create runs on the list as it stands.
@@ -73619,7 +73627,7 @@ export function createAgentChatService(args: {
         // The source rollout is in its own account's home; the reader must
         // run there to see the thread it is asked to read.
         ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
-      });
+      }, { anyLane: true });
       readerSessionId = reader.id;
       const readerManaged = ensureManagedSession(reader.id);
       const readerHome = sessionConfigHome(readerManaged);
@@ -74041,7 +74049,7 @@ export function createAgentChatService(args: {
         modelId: descriptor.id,
         ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-      });
+      }, { anyLane: true });
       createdSessionId = created.id;
       managed = ensureManagedSession(created.id);
       forkedId = await withOpenCodeClient(managed, async (client) => {

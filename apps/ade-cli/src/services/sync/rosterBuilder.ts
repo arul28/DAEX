@@ -36,6 +36,7 @@ import {
   hasTable,
   openReadOnlyDatabase,
 } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import { readRosterDbOffThread } from "./rosterDiskReaderWorker";
 import type { SyncForeignChatTranscriptResolver } from "./syncHostService";
@@ -1407,6 +1408,12 @@ async function buildRosterProject(
     }
   }
 
+  // On a DAEX Cloud computer that holds one lane, a chat in the main checkout is
+  // listed in that lane, as in every session list there (`filedInCloudLane`).
+  const mainCheckout = isAdeCloudComputer() ? visibleLanes.find((lane) => (lane.lane_type ?? "").trim() === "primary") : undefined;
+  const ownLanes = mainCheckout ? visibleLanes.filter((lane) => lane !== mainCheckout) : [];
+  const listedLaneId = (laneId: string) => (ownLanes.length === 1 && laneId === mainCheckout?.id ? ownLanes[0]!.id : laneId);
+
   const chats: RosterChat[] = [];
   let runningCount = 0;
   let attentionCount = 0;
@@ -1537,7 +1544,7 @@ async function buildRosterProject(
     const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     chats.push(withoutNullFields({
       id: row.id,
-      laneId: row.lane_id,
+      laneId: listedLaneId(row.lane_id),
       chatSessionId: row.chat_session_id,
       ...(spawnKind ? { spawnKind } : {}),
       ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),

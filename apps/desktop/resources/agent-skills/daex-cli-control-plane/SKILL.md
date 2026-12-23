@@ -605,7 +605,7 @@ Chats, lanes and shells on the user's other machines take `--machine <name>`
 daex machines list --projects --text              # who is online, what projects each has
 daex chat list --all-machines --text              # every machine in one table
 daex chat create --machine "Mac mini" --lane <lane there> \
-  --provider claude --model anthropic/claude-opus-5 --prompt "…"   # your subagent there (no --lane: the primary lane there)
+  --provider claude --model anthropic/claude-opus-5 --prompt "…"   # your subagent there (no --lane: the primary lane there; on a DAEX Cloud computer, its one cloud lane)
 daex chat read <id> --machine "Mac mini" --text
 daex shell start --machine "Windows PC" --wait -- npm test   # one command there, in your code there
 daex files push --machine "Windows PC" ./fixture.bin test/   # one file into your code there (pull copies back)

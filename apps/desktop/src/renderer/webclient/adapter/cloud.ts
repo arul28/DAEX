@@ -780,6 +780,11 @@ export function createWebCloudNamespace(
         if (!api) throw new Error(`Sign in to ${BRAND.NAME} to update saved chats.`);
         return await api.settleSavedChats(machineKey, chatIds, settled);
       },
+      edit: async ({ machineKey, sessionIds, edit }) => {
+        const api = webAccountCloudApi(accountClient);
+        if (!api) throw new Error(`Sign in to ${BRAND.NAME} to change saved chats.`);
+        return await api.editSavedSessions(machineKey, sessionIds, edit);
+      },
       // Straight from the account with the person's token: a picture is no read for a connected machine to relay.
       readProof: async ({ machineKey, chatId, artifactId }) => {
         // A failed read throws (the caller remembers only "none saved"); a 404 is null.

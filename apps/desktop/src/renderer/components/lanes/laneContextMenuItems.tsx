@@ -40,6 +40,7 @@ import { promptDialog } from "../ui/dialog";
 import { branchNameProblem } from "../../../shared/laneBranchName";
 import { captureLaneSetupAnalytics } from "../../lib/laneSetupAnalytics";
 import type { LaneMenuShareArgs } from "../laneShare/useLaneShareMenu";
+import type { CloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 import { requirePin } from "../../state/repositoryScope";
 import { machineErrorText } from "../../lib/machineErrorText";
 import { BRAND } from "../../../shared/brand";
@@ -77,6 +78,8 @@ export type LaneMenuAction = {
   icon?: Icon;
   /** Shown dimmed and inert: a short reason on the right, the full one on hover. */
   disabledReason?: { short: string; detail: string };
+  /** Deletes something: drawn in the danger color. */
+  danger?: boolean;
 };
 
 /** A group entry that is not a row — today only the colour swatch grid. */
@@ -136,7 +139,24 @@ export type LaneMenuArgs = {
   omitTabActions?: boolean;
   /** Lane sharing entries (`useLaneShareMenu`), already addressed to the lane's machine. */
   share?: LaneMenuShareArgs | null;
+  /** The lane's DAEX Cloud computer (`useCloudLaneMenu`). While it rests, the menu holds only what works without it. */
+  cloud?: CloudLaneMenu | null;
+  /** Opens the lane in the Lanes tab, where the menu is not already there. */
+  onOpenInLanes?: () => void;
 };
+
+/** What a lane offers while its DAEX Cloud computer is asleep or deleted. */
+export function restingCloudLaneEntries(cloud: CloudLaneMenu, args: {
+  onManage: () => void;
+  onOpenInLanes?: () => void;
+}): LaneMenuAction[] {
+  return [
+    ...(cloud.wake ? [cloud.wake] : []),
+    ...(cloud.canManage ? [{ kind: "action", key: "manage", label: "Manage lane", icon: Gear, onSelect: args.onManage } as const] : []),
+    ...(args.onOpenInLanes ? [{ kind: "action", key: "open-in-lanes", label: "Open in Lanes", icon: GitBranch, onSelect: args.onOpenInLanes } as const] : []),
+    ...cloud.life,
+  ];
+}
 
 /**
  * Deliberately narrower than `prs/shared/laneBranchTargets`: the deep links
@@ -186,7 +206,19 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     openIn,
     runtimePin = null,
     omitTabActions = false,
+    cloud = null,
+    onOpenInLanes,
   } = args;
+
+  if (cloud?.rest) {
+    return [{
+      key: "cloud-rest",
+      entries: restingCloudLaneEntries(cloud, {
+        onManage: () => { onClose(); onManage(laneId); },
+        ...(onOpenInLanes ? { onOpenInLanes: () => { onClose(); onOpenInLanes(); } } : {}),
+      }),
+    }];
+  }
 
   const isInSplit = visibleLaneIds.includes(laneId);
   const splitCount = visibleLaneIds.length;
@@ -477,6 +509,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       // Lanes tab (split-open). Manage must stay on the surface that opened it.
       onSelect: () => { onClose(); onManage(laneId); },
     });
+    if (cloud) manage.push(...cloud.life);
   }
   if (deletableVisibleIds.length > 1) {
     manage.push({

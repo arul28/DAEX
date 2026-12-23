@@ -10,10 +10,10 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
-import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
 import {
@@ -4425,7 +4425,7 @@ async function buildLaneListSnapshots(
   options: ListLanesArgs = {},
 ): Promise<LaneListSnapshot[]> {
   const [rawSessions, chatSessions, stateSnapshots, batchAssessment] = await Promise.all([
-    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ limit: 500 }))),
+    Promise.resolve(filedInCloudLane(args.laneService, withoutHiddenChats(args, args.sessionService.list({ limit: 500 })))),
     args.agentChatService?.listSessions(undefined, { includeAutomation: true }).catch(() => [])
       ?? Promise.resolve([]),
     Promise.resolve(args.laneService.listStateSnapshots()),
@@ -4962,10 +4962,12 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     agentChatService: args.agentChatService,
     logger: args.logger,
   });
-  register("work.getSession", { viewerAllowed: true }, async (payload, context) =>
-    getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
+  register("work.getSession", { viewerAllowed: true }, async (payload, context) => {
+    const session = await getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
       hydrateResumeTargets: context.readOnly !== true,
-    }));
+    });
+    return session ? filedInCloudLane(args.laneService, [session])[0] : null;
+  });
   register("work.deleteSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "Session id is required.");
     await deleteSessionRowWithRuntimeCleanup({
@@ -4981,7 +4983,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const filters = parseListSessionsArgs(payload);
     const sessions = filters.openOnly
       ? await listSessionsWithChatProjection(args, filters)
-      : await listRemoteWorkSessions(args, filters);
+      : await listInCloudLane(args.laneService, filters, (own) => listRemoteWorkSessions(args, own));
     // `conditional: true` (newer phones) asks for `{ sessions, signature,
     // notModified }`, so a reconnect whose list did not change downloads a
     // signature instead of up to 200 rows. Without it the reply stays the bare

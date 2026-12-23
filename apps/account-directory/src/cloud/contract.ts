@@ -2122,6 +2122,10 @@ export type CloudChatRowInput = {
    * Omitted by older computers; null when unsettled.
    */
   settledAt?: string | null;
+  /** Pinned in Work. Older computers leave it out. */
+  pinned?: boolean;
+  /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
+  snoozedUntil?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2284,6 +2288,52 @@ export type CloudChatSettleResponse = {
   chatIds: string[];
   settledAt: string | null;
 };
+
+/**
+ * What a client does to a chat, CLI or shell whose computer is not awake. The
+ * saved lists show it at once, and the computer does the same to its own
+ * session at its next wake. A key left out is no change.
+ */
+export type CloudSessionEdit = {
+  title?: string;
+  pinned?: boolean;
+  /** ISO timestamp the snooze ends; null wakes it. */
+  snoozedUntil?: string | null;
+  /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
+  settled?: boolean;
+  /** True deletes it, its subagents too; false undoes a delete the computer has not done yet. */
+  deleted?: boolean;
+};
+
+/** `POST /cloud/chats/:machine/edits` request: one edit for up to `CLOUD_SESSION_EDIT_MAX_IDS` sessions. */
+export type CloudSessionEditRequest = { sessionIds: string[]; edit: CloudSessionEdit };
+
+export const CLOUD_SESSION_EDIT_MAX_IDS = 200;
+
+/**
+ * Its answer: the sessions that changed. An undo (`deleted: false`) names only
+ * the deletes it took back; one left out was done by the computer already, so
+ * it comes back from that computer's Recently deleted.
+ */
+export type CloudSessionEditResponse = { ok: true; sessionIds: string[] };
+
+/** One change the computer has yet to make (`GET /cloud/chats/:machine/edits`). */
+export type CloudPendingSessionEdit = {
+  sessionId: string;
+  title?: string;
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  /** A CLI's settle; a chat's travels on its saved row. */
+  settledAt?: string | null;
+  deleted?: true;
+  /** Names this version of the edit in the computer's answer. */
+  updatedAt: number;
+};
+
+export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[] };
+
+/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
 
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
@@ -3007,6 +3057,10 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
+  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  settledAt?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {

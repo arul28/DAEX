@@ -1412,6 +1412,7 @@ export const IPC = {
   cloudSavedChatsDelete: "ade.cloud.savedChats.delete",
   cloudSavedChatsDeleteLane: "ade.cloud.savedChats.deleteLane",
   cloudSavedChatsSettle: "ade.cloud.savedChats.settle",
+  cloudSavedChatsEdit: "ade.cloud.savedChats.edit",
   cloudSavedChatsReadProof: "ade.cloud.savedChats.readProof",
   /**
    * ADE with no computer (`main/services/adeCloud/adeCloudReadIpc.ts`): a

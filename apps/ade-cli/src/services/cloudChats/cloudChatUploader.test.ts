@@ -202,20 +202,32 @@ describe("the saved copy of a cloud chat", () => {
 
     // While it rested, a client settled the chat on the account.
     accountSettle = "2026-12-03T10:00:00.000Z";
-    expect(await uploader.applySavedSettles()).toBe(1);
+    expect(await uploader.applySavedChanges()).toBe(1);
     expect(listUrls[0]).toContain("machine=machine1");
     expect(applied).toEqual([{ sessionId, settledAt: "2026-12-03T10:00:00.000Z" }]);
 
     // The next save sends the settle with the row; it must not clear what the client chose.
+    fs.appendFileSync(
+      path.join(transcripts, `${sessionId}.jsonl`),
+      `${JSON.stringify({ sessionId, timestamp: "2026-12-03T11:00:00.000Z", event: { type: "user_message", text: "more" } })}\n`,
+    );
     await uploader.uploadPending(5_000);
     expect(puts).toHaveLength(2);
     expect(puts[1]?.settledAt).toBe("2026-12-03T10:00:00.000Z");
 
-    // An unsettle made while it rested comes back the same way.
-    accountSettle = null;
-    expect(await uploader.applySavedSettles()).toBe(1);
+    // The pass runs again while the computer is on: a later unsettle made here stands.
+    localSettle = null;
+    expect(await uploader.applySavedChanges()).toBe(0);
     await uploader.uploadPending(5_000);
     expect(puts.at(-1)?.settledAt).toBeNull();
+    localSettle = accountSettle;
+    await uploader.uploadPending(5_000);
+    expect(puts.at(-1)?.settledAt).toBe(accountSettle);
+
+    // An unsettle made while it rested comes back the same way.
+    accountSettle = null;
+    expect(await uploader.applySavedChanges()).toBe(1);
+    expect(localSettle).toBeNull();
     uploader.dispose();
   });
 
@@ -263,7 +275,7 @@ describe("the saved copy of a cloud chat", () => {
       }), { status: 200 })) as typeof fetch,
     });
 
-    expect(await uploader.applySavedSettles()).toBe(0);
+    expect(await uploader.applySavedChanges()).toBe(0);
     expect(applied).toEqual([]);
 
     // An explicit settle on the account is unambiguous: it is applied.
@@ -286,9 +298,64 @@ describe("the saved copy of a cloud chat", () => {
         nextCursor: null,
       }), { status: 200 })) as typeof fetch,
     });
-    expect(await settledUploader.applySavedSettles()).toBe(1);
+    expect(await settledUploader.applySavedChanges()).toBe(1);
     expect(applied).toEqual([{ sessionId, settledAt: "2026-12-03T10:00:00.000Z" }]);
     uploader.dispose();
     settledUploader.dispose();
+  });
+
+  it("does a delete made while it rested once, and answers again when the server missed it", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-uploader-"));
+    dirs.push(root);
+    const transcripts = path.join(root, "transcripts");
+    fs.mkdirSync(transcripts);
+    const here = new Set(["chat-1"]);
+    const done: string[] = [];
+    const answers: unknown[] = [];
+    let serverHears = false;
+    const make = () => createCloudChatUploader({
+      env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
+      adeDir: path.join(root, ".ade"),
+      chatTranscriptsDir: transcripts,
+      directoryBaseUrl: () => "https://account.test",
+      getAccessToken: async () => "token",
+      getMachineKey: () => "machine1",
+      readChatRow: async () => null,
+      applySavedEdit: async (edit) => {
+        if (!here.has(edit.sessionId)) return false;
+        done.push(edit.sessionId);
+        return true;
+      },
+      flushTranscript: async () => {},
+      redactSecrets: (text) => text,
+      fetch: (async (url: string, init?: RequestInit) => {
+        const { pathname } = new URL(String(url));
+        if (pathname.endsWith("/edits")) {
+          return new Response(JSON.stringify({ edits: [
+            { sessionId: "chat-1", deleted: true, updatedAt: 5 },
+            { sessionId: "another-projects-chat", deleted: true, updatedAt: 6 },
+          ] }));
+        }
+        if (pathname.endsWith("/edits/applied")) {
+          answers.push(JSON.parse(String(init?.body)));
+          return new Response("{}", { status: serverHears ? 200 : 500 });
+        }
+        return new Response(JSON.stringify({ chats: [], nextCursor: null }));
+      }) as typeof fetch,
+    });
+
+    const first = make();
+    expect(await first.applySavedChanges()).toBe(1);
+    first.dispose();
+    // The brain starts again. The person has reopened the chat from Recently deleted since: it stays.
+    serverHears = true;
+    const second = make();
+    expect(await second.applySavedChanges()).toBe(0);
+    second.dispose();
+    expect(done).toEqual(["chat-1"]);
+    expect(answers).toEqual([
+      { applied: [{ sessionId: "chat-1", updatedAt: 5 }] },
+      { applied: [{ sessionId: "chat-1", updatedAt: 5 }] },
+    ]);
   });
 });

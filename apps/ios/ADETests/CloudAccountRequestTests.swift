@@ -96,6 +96,22 @@ final class CloudAccountRequestTests: XCTestCase {
         expected: [:],
         absent: ["pin", "machineKey"]
       ),
+      Case(
+        name: "edit: a chat deleted while its computer sleeps",
+        path: "/cloud/chats/mk-1/edits",
+        answer: #"{"ok":true,"sessionIds":["chat-1"]}"#,
+        call: { _ = try await $0.editSavedSessions(machineKey: "mk-1", sessionIds: ["chat-1"], edit: .deleted) },
+        expected: ["sessionIds": ["chat-1"], "edit": ["deleted": true]],
+        absent: []
+      ),
+      Case(
+        name: "edit: a snooze ended says so with null",
+        path: "/cloud/chats/mk-1/edits",
+        answer: #"{"ok":true,"sessionIds":["chat-1"]}"#,
+        call: { _ = try await $0.editSavedSessions(machineKey: "mk-1", sessionIds: ["chat-1"], edit: .snoozedUntil(nil)) },
+        expected: ["sessionIds": ["chat-1"], "edit": ["snoozedUntil": NSNull()]],
+        absent: []
+      ),
     ]
 
     let configuration = URLSessionConfiguration.ephemeral

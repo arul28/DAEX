@@ -696,9 +696,9 @@ function mockCleanup(machines: CloudLaneMachine[], planId: "free" | "plus" | "pr
 }
 
 /** Saved chats whose computer ADE deleted, for the `idle` preview: fake ids and text only. */
-function mockDeletedComputerChats(now: number) {
+function mockSavedChats(now: number, lanes: LaneSpec[]) {
   const projectKey = "github.com/acme-labs/browser-preview";
-  const chat = (spec: { chatId: string; machineKey: string; laneId: string; laneName: string; title: string; agoMs: number; deletedAgoMs: number; reason: "idle" | "plan" }) => ({
+  const chat = (spec: { chatId: string; machineKey: string; laneId: string; laneName: string; title: string; agoMs: number; deletedAgoMs?: number; reason?: "idle" | "plan" }) => ({
     title: spec.title,
     laneId: spec.laneId,
     laneName: spec.laneName,
@@ -715,11 +715,18 @@ function mockDeletedComputerChats(now: number) {
     instanceId: `inst-${spec.laneId}`,
     lastSeq: 1,
     updatedAt: now - spec.agoMs,
-    computer: { state: "deleted" as const, deletedAt: now - spec.deletedAgoMs, reason: spec.reason },
+    computer: spec.deletedAgoMs == null
+      ? { state: "exists" as const }
+      : { state: "deleted" as const, deletedAt: now - spec.deletedAgoMs, reason: spec.reason ?? "idle" },
   });
-  const chats = [
+  let chats = [
     chat({ chatId: "saved-pricing-1", machineKey: "mk-gone-pricing", laneId: "lane-pricing-page", laneName: "pricing-page", title: "Pricing page copy", agoMs: 3 * DAY, deletedAgoMs: DAY, reason: "idle" }),
     chat({ chatId: "saved-onboarding-1", machineKey: "mk-gone-lane-without-0", laneId: "lane-without-0", laneName: "onboarding-copy", title: "Onboarding copy pass", agoMs: 4 * DAY, deletedAgoMs: DAY, reason: "idle" }),
+    // Two chats of each computer that sleeps.
+    ...lanes.filter((spec) => spec.lane && spec.state === "asleep").flatMap((spec) => [
+      ["plan", "Plan table layout"],
+      ["tests", "Price rounding tests"],
+    ].map(([id, title]) => chat({ chatId: `saved-${spec.id}-${id}`, machineKey: `mock-${spec.id}`, laneId: mockLaneIdOf(spec), laneName: spec.lane!, title: title!, agoMs: spec.lastActiveAgoMs ?? DAY }))),
   ];
   const transcript = (row: (typeof chats)[number]) => [
     { sessionId: row.chatId, timestamp: new Date(row.updatedAt - 60_000).toISOString(), event: { type: "user_message", text: `Tidy up the ${row.laneName} text.` } },
@@ -744,6 +751,13 @@ function mockDeletedComputerChats(now: number) {
     settle: async (args: { machineKey: string; chatIds: string[]; settled: boolean }) => {
       console.info("[browser mock] cloud.savedChats.settle", args);
       return { ok: true as const, chatIds: args.chatIds, settledAt: args.settled ? new Date().toISOString() : null };
+    },
+    edit: async (args: { machineKey: string; sessionIds: string[]; edit: Record<string, unknown> }) => {
+      console.info(`[browser mock] cloud.savedChats.edit ${JSON.stringify(args)}`);
+      const named = (row: (typeof chats)[number]) => row.machineKey === args.machineKey && args.sessionIds.includes(row.chatId);
+      if (args.edit.deleted) chats = chats.filter((row) => !named(row));
+      else chats = chats.map((row) => (named(row) ? { ...row, ...args.edit } : row));
+      return { ok: true as const, sessionIds: args.sessionIds };
     },
   };
 }
@@ -1298,10 +1312,10 @@ export function applyBrowserMockCloud(ade: any): void {
       }, 6_000);
       return { opened: true, unlocked: false };
     },
-    // `idle`: saved chats of computers ADE deleted, so Work and the chat show
-    // a deleted computer's lane (one kept by the server, one not).
+    // `idle`: saved chats of the asleep computer and of computers ADE deleted, so
+    // Work and the chat show both (of the deleted, one lane kept by the server, one not).
     ...(scenario === "idle" ? {
-      savedChats: mockDeletedComputerChats(now),
+      savedChats: mockSavedChats(now, fix.lanes),
       // The account's queue: a message to a deleted computer's chat makes a new one.
       sendChatMessage: async (args: { messageId: string }) => {
         console.info(`[browser mock] cloud.sendChatMessage ${JSON.stringify(args)}`);

@@ -1162,6 +1162,7 @@ extension SyncService {
     cloudServerInstances = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
+    cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
     // And its ADE Cloud account state, held messages and saved transcripts.
@@ -1249,6 +1250,11 @@ extension SyncService {
   /// its computer is deleted or not connected (ADE-325), without waking it.
   /// Returns `true` when handled via the account server.
   func settleSavedCloudChatIfApplicable(sessionId: String, settled: Bool) async throws -> Bool {
+    // A saved CLI or shell settles as an edit: `/settle` takes chats only.
+    if cloudSessionCopyRef(rowId: sessionId) != nil {
+      return try await editSavedCloudSession(sessionId, .settled(settled))
+    }
+    if remoteChatConnection(for: sessionId)?.isLive == true { return false }
     guard let index = cloudSavedChats.firstIndex(where: { $0.chatId == sessionId }) else { return false }
     let row = cloudSavedChats[index]
     let machineKey = row.machineKey
@@ -1275,6 +1281,91 @@ extension SyncService {
     // moved. Only an already-asked-for row is handled here; otherwise the live
     // command gets its chance rather than reporting a settle that never landed.
     return settled ? row.settledAt != nil : row.settledAt == nil
+  }
+
+  /// The saved session a Work row names while its DAEX Cloud computer has no
+  /// live link to this phone (asleep, stopped or deleted). Nil for any other row.
+  func savedCloudSession(_ rowId: String) -> (accountKey: String, sessionId: String)? {
+    if let copy = cloudSessionCopyRef(rowId: rowId) { return (copy.machineKey, copy.sessionId) }
+    guard let key = chatThreadKey(for: rowId),
+          let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { return nil }
+    return (accountKey, key.sessionId)
+  }
+
+  /// Why a Work row's own computer can't take a change now; nil when it can.
+  func cloudSessionRest(_ rowId: String) -> CloudSessionRest? {
+    guard let saved = savedCloudSession(rowId) else { return nil }
+    let fleetKey = cloudFleetKey(accountMachineKey: saved.accountKey)
+    return fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) ? .deleted : .asleep
+  }
+
+  /// Deletes, renames, pins, snoozes or settles a session whose computer isn't
+  /// awake, through the account: every device shows it now, and the computer
+  /// does the same at its next wake. Nothing wakes here. False when the
+  /// session's own computer takes the change (it is live, or not a cloud one).
+  func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
+    guard let saved = savedCloudSession(rowId) else { return false }
+    guard let client = await cloudServerClient() else {
+      throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: "Sign in to \(Brand.name) to change this while its computer is asleep."])
+    }
+    let changed = try await client.editSavedSessions(machineKey: saved.accountKey, sessionIds: [saved.sessionId], edit: edit)
+    // A delete the server found nothing for is already done.
+    guard edit == .deleted || changed.contains(saved.sessionId) else {
+      throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
+    }
+    showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
+    return true
+  }
+
+  private func showSavedCloudSessionEdit(accountKey: String, sessionId: String, _ edit: CloudSessionEdit) {
+    let machine = accountKey.lowercased()
+    let settledAt = edit == .settled(true) ? Self.cloudRosterISOFormatter.string(from: Date()) : nil
+    if edit == .deleted {
+      let gone = cloudSavedChatFamily(sessionId, chats: cloudSavedChats)
+      for id in gone { cloudDeletesWaiting[id] = CloudDeleteWaiting(accountKey: accountKey) }
+      for id in gone { CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: id) { _ in nil } }
+      noteCloudLaneDeleted("", onlyChats: gone)
+    } else {
+      for index in cloudSavedChats.indices
+      where cloudSavedChats[index].chatId == sessionId && cloudSavedChats[index].machineKey.lowercased() == machine {
+        switch edit {
+        case .title(let title): cloudSavedChats[index].title = title
+        case .pinned(let pinned): cloudSavedChats[index].pinned = pinned
+        case .snoozedUntil(let until): cloudSavedChats[index].snoozedUntil = until
+        case .settled: cloudSavedChats[index].settledAt = settledAt
+        case .deleted: break
+        }
+      }
+      CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: sessionId) { row in
+        var row = row
+        switch edit {
+        case .title(let title): row.title = title
+        case .pinned(let pinned): row.pinned = pinned
+        case .snoozedUntil(let until): row.snoozedUntil = until
+        case .settled: row.settledAt = settledAt
+        case .deleted: return nil
+        }
+        return row
+      }
+    }
+    objectWillChange.send()
+    machineFleet?.cloudServerChanged()
+  }
+
+  /// The sessions deleted here while their computer rested that a list must
+  /// leave out: a woken computer still lists one for the moment before it does
+  /// the delete, so it stays hidden for the computer's first minute back.
+  func cloudDeletesToHide(now: Date = Date()) -> Set<String> {
+    for (sessionId, waiting) in cloudDeletesWaiting {
+      let fleetKey = cloudFleetKey(accountMachineKey: waiting.accountKey)
+      let live = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.isLive(fleetKey) == true
+      guard live else { continue }
+      let backSince = waiting.backSince ?? now
+      cloudDeletesWaiting[sessionId] = now.timeIntervalSince(backSince) < 60
+        ? CloudDeleteWaiting(accountKey: waiting.accountKey, backSince: backSince)
+        : nil
+    }
+    return Set(cloudDeletesWaiting.keys)
   }
 
   /// The `cloudDeletedLaneTicks` key of one deleted saved chat; lane keys are plain lane ids.
@@ -2158,6 +2249,7 @@ extension SyncService {
           model: row.model,
           toolType: nonEmptyTrimmed(row.toolType) ?? "claude-chat",
           status: .idle,
+          pinned: row.pinned ? true : nil,
           lastActivityAt: activity,
           settledAt: nonEmptyTrimmed(row.settledAt),
           // As on desktop: a chat that waits on the person reads Needs you, a
@@ -2166,6 +2258,7 @@ extension SyncService {
           attentionRequestedAt: waiting && computerExists ? activity : nil,
           lastTurnFailedAt: row.status == "failed" ? activity : nil,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
+          snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
           savedSettings: row.settings
         ))
       }
@@ -2207,8 +2300,11 @@ extension SyncService {
           model: nil,
           toolType: copy.isShell ? "shell" : (nonEmptyTrimmed(copy.toolType) ?? "cli"),
           status: copy.status == "running" ? .idle : .ended,
+          pinned: copy.pinned ? true : nil,
           lastActivityAt: nonEmptyTrimmed(copy.lastActivityAt)
-            ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000))
+            ?? Self.cloudRosterISOFormatter.string(from: Date(timeIntervalSince1970: copy.updatedAt / 1000)),
+          settledAt: nonEmptyTrimmed(copy.settledAt),
+          snoozedUntil: nonEmptyTrimmed(copy.snoozedUntil)
         ))
       }
       projects[origin] = entry
@@ -2411,4 +2507,32 @@ enum CloudLaunchGate {
     if look.tabsShowLaunchProject == false, let project = look.launchProject { return .done(.otherProject(project)) }
     return listTimedOut ? .done(.notListed) : .waitForList
   }
+}
+
+/// Why a DAEX Cloud session's own computer can't take a change now.
+enum CloudSessionRest {
+  /// Not connected here: it wakes, and does then what was asked meanwhile.
+  case asleep
+  /// Gone: only the saved copy is left.
+  case deleted
+}
+
+/// A session deleted while its computer rested.
+struct CloudDeleteWaiting: Equatable {
+  let accountKey: String
+  /// When this phone first saw the computer back.
+  var backSince: Date? = nil
+}
+
+/// A saved chat and every saved subagent below it: a delete takes them all, as on its computer.
+func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<String> {
+  var family: Set<String> = [chatId]
+  var grew = true
+  while grew {
+    grew = false
+    for row in chats where row.spawnKind == "subagent" || row.spawnKind == "native_subagent" {
+      if let parent = row.parentChatId, family.contains(parent), family.insert(row.chatId).inserted { grew = true }
+    }
+  }
+  return family
 }

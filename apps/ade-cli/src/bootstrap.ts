@@ -131,7 +131,7 @@ import {
 import { createOAuthRedirectService } from "../../desktop/src/main/services/lanes/oauthRedirectService";
 import { createRuntimeDiagnosticsService } from "../../desktop/src/main/services/lanes/runtimeDiagnosticsService";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
-import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudLaneOfMainCheckout, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
 import { fallbackCommitIdentity } from "./services/github/cloudGitIdentity";
 import {
@@ -395,7 +395,8 @@ import {
 } from "../../desktop/src/shared/types/builtInBrowser";
 import { WORK_TOOLS_STATE_CHANGED_EVENT } from "../../desktop/src/shared/types/workTools";
 import { isTerminalSessionDone, sessionRestedAt } from "../../desktop/src/shared/types/sessions";
-import { getSessionWithChatProjection } from "../../desktop/src/main/services/sessions/chatSessionProjection";
+import { getSessionWithChatProjection, isChatToolType } from "../../desktop/src/main/services/sessions/chatSessionProjection";
+import { deleteSessionRowWithRuntimeCleanup } from "../../desktop/src/main/services/sessions/deleteTerminalSession";
 import {
   brainLogPath,
   installedAdeHomes,
@@ -3810,6 +3811,8 @@ export async function createAdeRuntime(args: {
     const modelRouter = sharedModelRouter.service;
 
     let agentChatService = headlessLinearServices.agentChatService as unknown as ReturnType<typeof createAgentChatService> | null;
+    /** The chat service below runs: what a client did to a sleeping computer's chats can be done to them now. */
+    let savedEditsReady = false;
     // Saved chats: a cloud computer only. Fed by the chat service's events below.
     const cloudChatUploader = isAdeCloudComputer() && resolvedArgs.chatRuntime === "agent"
       ? createCloudChatUploader({
@@ -3835,15 +3838,16 @@ export async function createAdeRuntime(args: {
             const liveStatus = summary?.status ?? row.status ?? null;
             // The lane's color, so a client shows this lane in it while the computer rests (the list is cached).
             // Undefined when the list can't be read: unknown, so the uploader keeps the color the copy has.
-            const lanes = row.laneId ? await laneService.list({ includeArchived: false, includeStatus: false }).catch((error) => {
+            const shownLane = cloudLaneOfMainCheckout(laneService, row.laneId);
+            const lanes = row.laneId && !shownLane ? await laneService.list({ includeArchived: false, includeStatus: false }).catch((error) => {
               logger.warn("cloud.chat_lane_color_read_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
               return null;
             }) : null;
-            const laneColor = !row.laneId ? null : lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === row.laneId)?.color) : undefined;
+            const laneColor = !row.laneId ? null : shownLane ? cloudLaneColorOf(shownLane.color) : lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === row.laneId)?.color) : undefined;
             return {
               title: redactSecrets(row.title ?? row.goal ?? ""),
-              laneId: row.laneId ?? null,
-              laneName: redactSecrets(row.laneName ?? ""),
+              laneId: shownLane?.id ?? row.laneId ?? null,
+              laneName: redactSecrets(shownLane?.name ?? row.laneName ?? ""),
               // A last turn that ADE stopped for a sleep, a stop or a delete
               // (`prepare-stop`) reads "interrupted", and one that died on an
               // error reads "failed". So while the computer rests the saved
@@ -3875,6 +3879,8 @@ export async function createAdeRuntime(args: {
               settings: cloudChatRowSettingsOf(summary),
               laneColor,
               settledAt: row.settledAt ?? null,
+              pinned: row.pinned === true,
+              snoozedUntil: row.snoozedUntil ?? null,
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
@@ -3890,6 +3896,31 @@ export async function createAdeRuntime(args: {
             if (!row.settledAt && !row.settleOverride) return false;
             return sessionService.unsettleSession(sessionId);
           },
+          applySavedEdit: async (edit) => {
+            const { sessionId } = edit;
+            const row = sessionService.get(sessionId);
+            if (!row) return false;
+            if (!savedEditsReady || !agentChatService) throw new Error("chat service not ready");
+            if (edit.deleted) {
+              if (isChatToolType(row.toolType)) await agentChatService.deleteSession({ sessionId });
+              else await deleteSessionRowWithRuntimeCleanup({ sessionId, sessionService, ptyService, agentChatService });
+              return true;
+            }
+            if (edit.title !== undefined) {
+              if (isChatToolType(row.toolType)) await agentChatService.updateSession({ sessionId, title: edit.title, manuallyNamed: true });
+              else sessionService.updateMeta({ sessionId, title: edit.title, manuallyNamed: true });
+            }
+            if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
+            if (edit.snoozedUntil) {
+              // A snooze that ended while the computer slept has nothing left to do.
+              if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
+            } else if (edit.snoozedUntil === null) {
+              sessionService.wakeSession(sessionId, "manual");
+            }
+            if (edit.settledAt) await sessionService.settleSession(sessionId, { settledAt: edit.settledAt, source: "user" });
+            else if (edit.settledAt === null) sessionService.unsettleSession(sessionId);
+            return true;
+          },
           flushTranscript: () => flushAllQueuedTranscriptWrites(),
           redactSecrets,
           logger,
@@ -3897,13 +3928,6 @@ export async function createAdeRuntime(args: {
       : null;
     cloudChatUploaderRef.current = cloudChatUploader;
     teardown.push(() => cloudChatUploader?.dispose());
-    // After a wake: settle or unsettle the chats a client changed on the account
-    // while this computer rested, before its own rows could overwrite that.
-    void cloudChatUploader?.applySavedSettles().then((applied) => {
-      if (applied > 0) logger.info("cloud.chat_settles_applied", { applied });
-    }).catch((error: unknown) => {
-      logger.warn("cloud.chat_settles_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
-    });
     if (isAdeCloudComputer() && process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
       const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
       const laneNameClient = createCloudServerProvider({
@@ -4425,6 +4449,14 @@ export async function createAdeRuntime(args: {
       }
     }
     agentChatServiceHolder.current = agentChatService;
+    // What a client did to this project's chats while the computer rested, before
+    // their own rows could go up over it. A wake does the same (`cloudComputerRest.ts`).
+    savedEditsReady = true;
+    void cloudChatUploader?.applySavedChanges().then((applied) => {
+      if (applied > 0) logger.info("cloud.saved_changes_applied", { applied });
+    }).catch((error: unknown) => {
+      logger.warn("cloud.saved_changes_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
+    });
     if (agentChatService) {
       // The headless chat service (no agent runtime) has neither: it runs no
       // chat, so nothing shares a process and no header waits on a push.

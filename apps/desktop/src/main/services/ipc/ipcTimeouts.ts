@@ -409,6 +409,7 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.cloudSavedChatsDelete:
     case IPC.cloudSavedChatsDeleteLane:
     case IPC.cloudSavedChatsSettle:
+    case IPC.cloudSavedChatsEdit:
       return CLOUD_SAVED_CHATS_IPC_TIMEOUT_MS;
     case IPC.builtInBrowserSavedLogins:
     case IPC.builtInBrowserFillSavedLogin:
