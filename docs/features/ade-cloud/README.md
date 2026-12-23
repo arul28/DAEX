@@ -3305,18 +3305,23 @@ migration `0106_cloud_repo_snapshots.sql`):
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.
 - **Newest code before the start:** a computer made from a snapshot
-  (`ADE_REPO_SNAPSHOT=1`) brings its main folder to the newest `origin/<default>`
-  before the folder is registered, so before anything starts in it
-  (`setUpRepositoryOnThisMachine` -> `projectCopyService` `refresh` ->
-  `syncSnapshotCheckout`). It holds for a new lane, the main folder and a runner,
-  for lean (`daex.leanPrimary=true`) and full checkouts. It records the cloud git
-  credential helper (a snapshot has none), keeps `node_modules/`, and can run again
-  after a restart. Files somebody changed, commits and other branches are never
-  written over: then the folder stays as it is.
+  (`ADE_REPO_SNAPSHOT=1`) brings its main folder to the newest code of the
+  origin's default branch (`setUpRepositoryOnThisMachine` -> `projectCopyService`
+  `refresh` -> `syncSnapshotCheckout`). It holds for a new lane, the main folder and
+  a runner, for lean (`daex.leanPrimary=true`) and full checkouts. It records the
+  cloud git credential helper (a snapshot has none) and keeps `node_modules/`.
+- **Once, before the folder is a project there:** after that, a chat or a person can
+  work in it, so nothing moves it (`refresh` runs for a folder that is found, never
+  for a registered one, and the outcome is kept in the launch's boot state). A
+  computer that stopped inside the update does it again: the lean index it left
+  (`index.daex-lean`) says so. Changed files, commits and other branches stay as they
+  are all the same.
 - **An old copy says so:** when the update fails (no network, no Git sign-in,
   somebody's work in the folder), the launch goes on. A new lane asks the origin again
-  in its own Fetch step and warns there. For the main folder, a lane on an existing
-  branch and a runner, the copy step ends with a warning. The log line
+  in its own Fetch step and warns there. For the main folder and a lane on an existing
+  branch, the copy step ends with a warning; the server's record has the same words on a
+  step that is done, because the apps wait there at any other state. A runner works on
+  the code its chat sends with each command. The log line
   `cloud_boot_launch.clone_done` has `snapshotUsed` (the folder came from a
   snapshot) and `snapshotUpdated` (it got the newest code).
 - **Warm installs and refresh:** the lane worktree gets the snapshot's

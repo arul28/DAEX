@@ -255,7 +255,7 @@ import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/na
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
-import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
+import { snapshotNotUpdated, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 import { afterWakeSettles } from "../../desktop/src/main/services/power/wakeSettle";
 
 type HandlerEntry = {
@@ -2302,6 +2302,8 @@ export async function setUpRepositoryOnThisMachine(
     undefined,
     Boolean(options.snapshotSync),
   );
+  // The folder was a project here already (a stop right after it became one, another device's copy): nobody knows how new it is.
+  if (options.snapshotSync && !freshClone && !snapshotSyncResult) snapshotSyncResult = snapshotNotUpdated("the folder was registered before the update");
   return { ...record, freshClone, ...(snapshotSyncResult ? { snapshotSync: snapshotSyncResult } : {}) };
 }
 

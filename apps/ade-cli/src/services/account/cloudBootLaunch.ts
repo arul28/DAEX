@@ -114,9 +114,10 @@ export type CloudBootLaunchDeps = {
   /**
    * Sets the GitHub or DAEX private repository up here with this computer's own Git sign-in
    * (a partial clone where it can). `freshClone`: this call cloned it now, so
-   * its default branch was fetched seconds ago.
+   * its default branch was fetched seconds ago. `updateSavedCopy`: a folder
+   * that came from a saved copy gets the newest code first.
    */
-  setUpProject: (originUrl: string, options: { partialClone: boolean }) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
+  setUpProject: (originUrl: string, options: { partialClone: boolean; updateSavedCopy: boolean }) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
   /**
    * After the clone, before the lane: brings `origin/<branch>` here for a
    * lane on an existing branch (a partial clone has its default branch only).
@@ -250,6 +251,8 @@ type BootState = {
   launchId: string;
   phase: "joining" | "handed_off" | "ended";
   projectId?: string | null;
+  /** What came of bringing the saved copy up to date. A later boot shows it, and doesn't update again: a chat or a person can work in the folder by then. */
+  savedCopy?: SnapshotDeltaSyncResult | null;
   /** A setup failure's last report that never landed: a later boot sends it before anything else. */
   unsent?: CloudLaunchStagesUpdate | null;
   /**
@@ -299,6 +302,8 @@ const TERMINAL_REPORT_FIRST_DELAY_MS = 2_000;
 /** How long the first copy waits for its computer's registration, and how often it asks for its Git sign-in. */
 const REGISTRATION_WAIT_MS = 60_000;
 const REGISTRATION_RETRY_MS = 1_500;
+/** For this long the fetch of a clone (or of a saved copy's update) also counts as the new lane's own. */
+const START_FETCH_STANDS_MS = 60_000;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
@@ -474,6 +479,21 @@ const clonedStage = (repository: string, old: boolean): CloudLaunchStage => old
   ? { id: "clone", status: "warning", detail: repository, error: `${BRAND.NAME} couldn't get the newest code for this copy of the repository. It may be missing recent changes.` }
   : doneStage("clone", repository);
 
+/** For the log: whether the folder came from a saved copy, and what its update did (`project_scaffold.snapshot_delta_failed` says why it didn't work). */
+const savedCopyFields = (delta: SnapshotDeltaSyncResult | null) => ({
+  snapshotUsed: delta !== null,
+  ...(delta ? { snapshotUpdated: delta.ok, snapshotCommitsBehind: delta.commitsBehind, snapshotLockfileChanged: delta.lockfileChanged } : {}),
+});
+
+/**
+ * The copy step as the server keeps it. The apps' cards know only "done" for
+ * this step there and wait at any other word, so a warning goes as the text
+ * of a step that is done. The computer's own card shows it as a warning.
+ */
+const serverStage = (stage: CloudLaunchStage): CloudLaunchStage => stage.id === "clone" && stage.status === "warning"
+  ? doneStage("clone", stage.error ?? stage.detail)
+  : stage;
+
 /** The brain's stage rows as the server keeps them. */
 function stagesOf(snapshot: ChatLaunchSnapshot): CloudLaunchStage[] {
   return snapshot.stages.map((stage) => ({ id: stage.id, status: stage.status, detail: stage.detail, error: stage.error }));
@@ -643,11 +663,13 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   const hold = deps.hold ?? (<T>(run: () => Promise<T>) => run());
   // The copy starts right after the sign-in, beside this computer's own registration. DAEX's
   // server gives no Git sign-in for a project it keeps before that lands, so the copy asks again.
-  const setUpProject: CloudBootLaunchDeps["setUpProject"] = async (originUrl, options) => {
+  const setUpProject = async (originUrl: string, options: { partialClone: boolean }) => {
     const giveUpAt = Date.now() + REGISTRATION_WAIT_MS;
     for (let tries = 1; ; tries += 1) {
       try {
-        return await deps.setUpProject(originUrl, options);
+        const project = await deps.setUpProject(originUrl, { ...options, updateSavedCopy: !known?.savedCopy });
+        if (project.snapshotSync) writeState(deps.stateFile, { launchId, phase: "joining", savedCopy: project.snapshotSync });
+        return project;
       } catch (error) {
         if (Date.now() >= giveUpAt || !isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE)) throw error;
         logger.info("cloud_boot_launch.clone_waits_for_registration", { launchId, tries });
@@ -671,7 +693,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   let launchSetupKey = "" as string;
   await hold(async () => {
     // Before the join, so a restart mid-sign-in finds a launch in progress here.
-    writeState(deps.stateFile, { launchId, phase: "joining" });
+    writeState(deps.stateFile, { launchId, phase: "joining", ...(known?.savedCopy ? { savedCopy: known.savedCopy } : {}) });
     if (!deps.account.isSignedIn()) {
       const joined = await joinCloudBootLaunch(deps, sleep);
       if (!joined) return;
@@ -708,7 +730,9 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         try {
           const cloned = await setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
           if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
-          stages.push(clonedStage(repoLabel, cloned.snapshotSync?.ok === false));
+          const savedCopy = cloned.snapshotSync ?? known?.savedCopy ?? null;
+          logger.info("cloud_boot_launch.clone_done", { launchId, kind: "runner", freshClone: cloned.freshClone === true, ...savedCopyFields(savedCopy) });
+          stages.push(clonedStage(repoLabel, savedCopy?.ok === false));
         } catch (error) {
           // Best effort: the local chat can still push its work copy even if
           // GitHub warm-clone failed (e.g. a local-only or non-GitHub repo).
@@ -766,7 +790,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       return;
     }
     setUpRoot = project.rootPath;
-    snapshotDelta = project.snapshotSync ?? null;
+    const fetchedAt = Date.now();
+    snapshotDelta = project.snapshotSync ?? known?.savedCopy ?? null;
     launchRepoOrigin = request.project.origin;
     const reqLaneCfg = request.launch && typeof request.launch === "object"
       ? (request.launch as { laneConfig?: { templateId?: unknown } }).laneConfig
@@ -777,9 +802,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       launchId,
       ms: Date.now() - cloneStartedAt,
       freshClone: project.freshClone === true,
-      // The folder came from a saved copy; `snapshotUpdated` false: its newest code didn't come (`project_scaffold.snapshot_delta_failed`).
-      snapshotUsed: snapshotDelta !== null,
-      ...(snapshotDelta ? { snapshotUpdated: snapshotDelta.ok, snapshotCommitsBehind: snapshotDelta.commitsBehind, snapshotLockfileChanged: snapshotDelta.lockfileChanged } : {}),
+      ...savedCopyFields(snapshotDelta),
     });
     const setupStartedAt = Date.now();
     // Inside the clone's time: a lane on a branch the clone didn't bring, and the main folder's files its setup reads.
@@ -866,7 +889,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       const continuing = request.continueChat && request.chat && deps.continueChat ? request.continueChat : null;
       const payloadRequest: CloudServerLaunchRequest = continuing ? { ...request, kind: "lane", chat: undefined } : request;
       const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, {
-        startFetched: project.freshClone === true || project.snapshotSync?.ok === true,
+        // Not after a long wait for the person's sign-in: the origin can have new commits by then.
+        startFetched: (project.freshClone === true || project.snapshotSync?.ok === true) && Date.now() - fetchedAt < START_FETCH_STANDS_MS,
       }));
       const launches = await deps.launches(project.projectId);
       await launches.start(args);
@@ -952,7 +976,7 @@ function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
       return false;
     }
     try {
-      await api.reportLaunchStages(launchId, update);
+      await api.reportLaunchStages(launchId, { ...update, ...(update.stages ? { stages: update.stages.map(serverStage) } : {}) });
       return true;
     } catch (error) {
       // The server's own no (a closed or finished launch) is final: sending it again changes nothing.
@@ -1414,8 +1438,8 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         trust: () => ({ clerkIssuer: host.clerkIssuer(), directoryBaseUrl: host.directoryBaseUrl() }),
         logger,
       }),
-      setUpProject: async (originUrl, { partialClone }) => {
-        const snapshotSync = readCloudSnapshotEnv();
+      setUpProject: async (originUrl, { partialClone, updateSavedCopy }) => {
+        const snapshotSync = updateSavedCopy ? readCloudSnapshotEnv() : null;
         return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
           partialClone,
           ...(snapshotSync ? { snapshotSync } : {}),

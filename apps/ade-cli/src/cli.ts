@@ -14583,6 +14583,9 @@ export function formatChatLaunch(value: unknown): string {
     ["template", snapshot.templateName],
     ["stages", formatChatLaunchStages(snapshot)],
     ["now", liveDetail ? `${asString(live!.id) ?? "?"}: ${liveDetail}` : null],
+    // A step that ended with a warning, and why ("clone: … It may be missing recent changes.").
+    ["warning", (Array.isArray(snapshot.stages) ? snapshot.stages.filter(isRecord) : [])
+      .flatMap((stage) => (stage.status === "warning" && asString(stage.error) ? [`${asString(stage.id) ?? "?"}: ${asString(stage.error)}`] : [])).join(" ") || null],
     ["queued", queued > 0 ? `${queued} message${queued === 1 ? "" : "s"}` : null],
     // Someone used its computer meanwhile: `launch-cancel` keeps it, and only `--delete-computer` deletes that work too.
     ["cancel", isRecord(snapshot.cloud) && snapshot.cloud.computerInUse === true && (snapshot.phase === "running" || snapshot.phase === "failed") ? `${CLOUD_LAUNCH_IN_USE_CANCEL_NOTE.replace(/; that work is deleted too\.$/, ".")} launch-cancel keeps the computer; launch-cancel --delete-computer deletes it and that work.` : null],

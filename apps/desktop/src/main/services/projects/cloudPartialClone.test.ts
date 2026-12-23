@@ -182,6 +182,11 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(fs.readFileSync(local, "utf8")).toBe("personal edit");
     expect(git(rootPath, "rev-parse", "HEAD")).toBe(bakedSha);
     git(rootPath, "restore", "OBSOLETE.txt");
+    if (branch !== "main") {
+      // The computer stopped inside the last update: HEAD had moved, the new index wasn't in place yet.
+      git(rootPath, "update-ref", "HEAD", latestSha);
+      fs.writeFileSync(path.join(rootPath, ".git", "index.daex-lean"), "");
+    }
 
     await reuse();
     const synced = syncedDeltas[0];

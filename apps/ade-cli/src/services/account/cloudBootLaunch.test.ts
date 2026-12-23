@@ -790,6 +790,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     let onRunningReported!: () => void;
     const runningReported = new Promise<void>((resolve) => { onRunningReported = resolve; });
     const runningSnap = baseSnapshot({ phase: "running", laneId: null });
+    runningSnap.stages = [{ id: "clone", status: "warning", detail: null, error: "It may be old." }, ...runningSnap.stages] as never;
 
     const api = {
       launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request: { ...makeRequest(), checkoutMode: "primary" }, stages: [] }),
@@ -850,6 +851,8 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(partial).toBe(false);
     expect(prior).toContainEqual(expect.objectContaining({ id: "clone", status: "warning", error: expect.stringMatching(/newest code/) }));
     expect(reports.map((r) => r.state)).toEqual(["joined", "running"]);
+    // Every app knows a copy step that is done; at "warning" an older card waits.
+    expect(reports[1]?.stages?.[0]).toMatchObject({ id: "clone", status: "done", detail: "It may be old." });
     expect(refreshes).toHaveLength(0);
 
     for (const listener of listeners) {
@@ -1045,25 +1048,47 @@ it.skipIf(process.platform === "win32")("a start from a saved copy gets the newe
     git(projects, "clone", "-q", url, folder);
     fs.mkdirSync(home);
     fs.writeFileSync(path.join(home, "default-projects-folder.json"), JSON.stringify({ dir: projects }));
-    const registry = new ProjectRegistry(resolveMachineAdeLayout());
-    const start = () => setUpRepositoryOnThisMachine(registry, url, null, { snapshotSync: { commitSha: saved, lockfileFingerprint: null } });
+    const start = (registry: ProjectRegistry, commitSha = saved) =>
+      setUpRepositoryOnThisMachine(registry, url, null, { snapshotSync: { commitSha, lockfileFingerprint: null } });
+    /** A computer's first start: nothing is a project there yet. */
+    const newComputer = (): ProjectRegistry => {
+      const registry = new ProjectRegistry(resolveMachineAdeLayout());
+      fs.rmSync(registry.path, { force: true });
+      return registry;
+    };
     const code = () => fs.readFileSync(path.join(folder, "app.txt"), "utf8");
 
     const newest = push("newest");
-    expect(await start()).toMatchObject({ rootPath: folder, freshClone: false, snapshotSync: { ok: true, commitSha: newest, commitsBehind: 1 } });
+    const computer = newComputer();
+    expect(await start(computer)).toMatchObject({ rootPath: folder, freshClone: false, snapshotSync: { ok: true, commitSha: newest, commitsBehind: 1 } });
     expect(code()).toBe("newest");
 
-    // A second start on a folder where somebody worked meanwhile: their file stays, and the answer says that the code is old.
-    fs.writeFileSync(path.join(folder, "app.txt"), "my own work");
+    // It is a project now, and a chat can work in it: a restart never moves it, also when nothing in it is changed.
     push("newer still");
-    expect((await start()).snapshotSync).toMatchObject({ ok: false });
+    expect((await start(computer)).snapshotSync).toMatchObject({ ok: false });
+    expect(code()).toBe("newest");
+
+    // Somebody's file stays, and the answer says that the code is old.
+    fs.writeFileSync(path.join(folder, "app.txt"), "my own work");
+    expect((await start(newComputer())).snapshotSync).toMatchObject({ ok: false });
     expect(code()).toBe("my own work");
+    git(folder, "checkout", "-q", "app.txt");
+
+    // The origin took the saved commit away again: its code must not run.
+    git(origin, "reset", "-q", "--hard", saved);
+    expect((await start(newComputer(), newest)).snapshotSync).toMatchObject({ ok: true, commitSha: saved });
+    expect(code()).toBe("saved");
+
+    // Another default branch, while the old one is still there.
+    git(origin, "checkout", "-q", "-b", "stable");
+    const stable = push("stable");
+    expect((await start(newComputer())).snapshotSync).toMatchObject({ ok: true, defaultBranch: "stable", commitSha: stable });
+    expect(git(folder, "status", "--porcelain", "--branch")).toBe("## stable...origin/stable");
 
     // No way to the origin.
-    git(folder, "checkout", "-q", "app.txt");
     fs.rmSync(origin, { recursive: true });
-    expect((await start()).snapshotSync).toMatchObject({ ok: false });
-    expect(code()).toBe("newest");
+    expect((await start(newComputer(), stable)).snapshotSync).toMatchObject({ ok: false });
+    expect(code()).toBe("stable");
   } finally {
     vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });

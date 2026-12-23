@@ -134,7 +134,7 @@ export function createProjectCopyService(deps: {
   registry: ProjectCopyRegistry;
   user: () => string | null;
   clone: Clone;
-  /** Runs on a folder that is here already, before it is registered: it brings that folder up to date. */
+  /** Brings a folder that is here already up to date, before it is registered. Never one that is a project here: a chat or a person can work in it. */
   refresh?: Clone;
   readAccountProjects?: ReadAccountProjectsFn;
   analytics?: FeatureAnalytics | null;
@@ -302,7 +302,7 @@ export function createProjectCopyService(deps: {
         } finally {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }
-      } else if (refresh) {
+      } else if (refresh && plan.placement === "found") {
         update("setting_up");
         await refresh({ url: plan.url, parentDir: path.dirname(root), name: path.basename(root) });
       }
