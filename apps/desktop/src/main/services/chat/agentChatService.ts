@@ -56665,9 +56665,9 @@ export function createAgentChatService(args: {
           if (threadState && (eventKind === "started" || threadState.status !== "running")) {
             threadState.resumeExpected = true;
           }
-          // A stop that found no turn to interrupt has ended; it is not about
-          // the turn this asks for. One still under way keeps its own end.
-          if (threadState && threadState.status !== "running" && !threadState.activeTurnId) threadState.interruptPending = false;
+          // A stop that ended its row is over; it is not about the turn this
+          // asks for. One still under way keeps its own end.
+          if (threadState && threadState.status !== "running") threadState.interruptPending = false;
           if (eventKind !== "completed") continue;
           emitChatEvent(managed, {
             type: "subagent_progress",
@@ -80632,11 +80632,12 @@ export function createAgentChatService(args: {
         if (id === event.taskId || row.start.agentId === event.taskId) row.ended = event.stopSource !== "system";
       }
     }
-    // The conversation names no ids: the newest start of a description is its newest launch.
-    const tasks = [...args.tasks];
-    for (const [callId, { start, ended }] of [...rows].reverse()) {
-      const index = tasks.findLastIndex((task) => task.args?.description === start.description);
-      const task = index < 0 ? undefined : tasks.splice(index, 1)[0];
+    // The conversation names no ids, so launches of one description pair up in
+    // order: more rows than calls are an earlier run's, fewer missed the last calls.
+    for (const [callId, { start, ended }] of rows) {
+      const sameName = [...rows].filter(([, row]) => row.start.description === start.description).map(([id]) => id);
+      const calls = args.tasks.filter((task) => task.args?.description === start.description);
+      const task = calls[sameName.indexOf(callId) - Math.max(0, sameName.length - calls.length)];
       if (ended || !task?.result) continue;
       const events = mapCursorSdkMessageToChatEvents(
         { type: "tool_call", name: "task", call_id: callId, args: task.args, result: task.result, status: "completed" },
@@ -80885,7 +80886,8 @@ export function createAgentChatService(args: {
       }
 
       if (latestRun?.status && !isCloudRunStillLive(latestRun.status)) {
-        let endKnown = !hydratedBefore.has(latestRun.runId) && hydrated.has(latestRun.runId);
+        // Also when an earlier run could only be read now.
+        let endKnown = hydrated.has(latestRun.runId) && (!hydratedBefore.has(latestRun.runId) || endedRuns.tasks.length > 0);
         if (!hydrated.has(latestRun.runId) && !conversationByRunId.get(latestRun.runId)) {
           // Some ended runs never give their conversation: the run's own status is enough after a few tries.
           const failedReads = (endedRuns.failedReads.get(latestRun.runId) ?? 0) + 1;

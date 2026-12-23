@@ -845,9 +845,10 @@ export function createAntigravityBackgroundWork(args: {
       // Track in-flight commands here too so a command started while idle is never
       // skipped past the cursor; `turnEnded()` re-checks and clears completed ones.
       const events: AcpBackgroundEvent[] = [];
-      const read = readParent(events, { trackCommands: true });
       // A new chat has no log yet: all it will hold is this turn's.
-      turnBoundaryKnown = read || (parentFile !== null && fileSignature(parentFile) === null);
+      const newLog = parentFile !== null && fileSignature(parentFile) === null;
+      if (newLog) cursor ??= -1;
+      turnBoundaryKnown = readParent(events, { trackCommands: true }) || newLog;
       readSwarmRoster(events);
       if (events.length) args.emit(events);
       inTurn = true;
