@@ -28,6 +28,8 @@ export const WATCHED: SurfaceDemand = { bitrateKbps: null, driven: false };
 export type SurfaceFeed = AppleStreamUpstream & {
   readonly key: string;
   readonly codec: SurfaceStreamCodec;
+  /** The capture whose config the readers have. The older one until a new one says its own. */
+  readonly shown: SurfaceVideo | null;
   requestKeyframe(): void;
   /** What a viewer asks for now. It also holds for the captures that follow. */
   ask(demand: Partial<SurfaceDemand>): void;
@@ -50,6 +52,7 @@ export function createSurfaceFeed(deps: {
 }): SurfaceFeed {
   let video: SurfaceVideo | null = deps.video;
   let codec = deps.video.codec;
+  let shown: SurfaceVideo | null = null;
   let onData: (chunk: Uint8Array) => void = () => {};
   let onEnd: (error?: Error) => void = () => {};
   /** Bumped for every capture: a late record or end of an older one is nobody's. */
@@ -98,6 +101,7 @@ export function createSurfaceFeed(deps: {
         // The capture's own picture is newer, whenever this one was taken.
         if (generation !== mine || closed || drew || !records) return;
         showsStill = true;
+        shown = next;
         for (const record of records) onData(record.bytes);
       }, () => {});
     }, STILL_PICTURE_AFTER_MS);
@@ -107,6 +111,7 @@ export function createSurfaceFeed(deps: {
         if (generation !== mine) return;
         if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
           config = record.bytes;
+          shown = next;
           showsStill = false;
         } else {
           drew = true;
@@ -168,6 +173,9 @@ export function createSurfaceFeed(deps: {
     key: deps.key,
     get codec() {
       return codec;
+    },
+    get shown() {
+      return shown;
     },
     onData(listener) {
       onData = listener;

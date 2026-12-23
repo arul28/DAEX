@@ -1,6 +1,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
+import type { AppControlEventPayload, AppControlSession } from "../../../../desktop/src/shared/types/appControl";
 import {
   SURFACE_CONTROL_GRANT_TTL_MS,
   SURFACE_CONTROL_TAKEN_CODE,
@@ -8,7 +10,7 @@ import {
   type SurfaceInputEvent,
 } from "../../../../desktop/src/shared/types/surfaceStream";
 import { LIVE_VIDEO_INPUT_BATCH_MAX } from "../../../../desktop/src/shared/types/liveVideoBridge";
-import { VIDEO_RECORD_TYPE_ACCESS_UNIT, VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
+import { encodeVideoRecord, VIDEO_RECORD_TYPE_ACCESS_UNIT, VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
 import { createSurfaceFeed } from "./surfaceFeed";
 import { createSurfaceLiveInput } from "./surfaceLiveInput";
 import { createSurfaceStreamService } from "./surfaceStreamService";
@@ -199,19 +201,30 @@ describe("which devices reach a surface", () => {
     try {
       const phonePass = await service.ticket(TAB, { peerId: peer("project-1", "phone") });
       const phone = await attach(phonePass);
-      const tablet = await attach(await service.ticket(TAB, { peerId: peer("project-1", "tablet") }));
+      const tabletPass = await service.ticket(TAB, { peerId: peer("project-1", "tablet") });
+      const tablet = await attach(tabletPass);
       const unused = await service.ticket(TAB, { peerId: peer("project-1", "phone") });
       const command = (peerId: string | null, done: Promise<void> = Promise.resolve()) => service.runCommand(TAB, peerId, () => done);
+      const take = (viewerId: string, device: string) =>
+        service.grant(TAB, { viewerId, sessionId: null, renew: false, revoke: false }, peer("project-1", device));
+      let land = () => {};
+      const landing = () => new Promise<void>((resolve) => {
+        land = resolve;
+      });
+
+      // Two devices take control while a command still runs: only the last one has it.
+      const earlier = command("desktop:window-1", landing());
+      const answers = Promise.allSettled([take(phonePass.viewerId, "phone"), take(tabletPass.viewerId, "tablet")]);
+      await settle();
+      land();
+      await earlier;
+      expect((await answers).map(({ status }) => status)).toEqual(["rejected", "fulfilled"]);
 
       // The tablet's last command was in before the phone took control: it
       // lands before the phone hears that it has it, and no later one gets in.
       const order: string[] = [];
-      let land = () => {};
-      const reload = command(peer("project-1", "tablet"), new Promise((resolve) => {
-        land = resolve;
-      })).then(() => order.push("reload"));
-      const granted = service.grant(TAB, { viewerId: phonePass.viewerId, sessionId: null, renew: false, revoke: false }, peer("project-1", "phone"))
-        .then(() => order.push("granted"));
+      const reload = command(peer("project-1", "tablet"), landing()).then(() => order.push("reload"));
+      const granted = take(phonePass.viewerId, "phone").then(() => order.push("granted"));
       await settle();
       for (const other of [peer("project-1", "tablet"), "desktop:window-1", null]) {
         await expect(command(other)).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
@@ -238,6 +251,106 @@ describe("which devices reach a surface", () => {
       service.dispose();
       desktop.closeAllConnections();
       desktop.close();
+    }
+  });
+});
+
+describe("which window of an app a press reaches", () => {
+  it("is the one in the picture the viewer has, and none while the app moved to another", async () => {
+    vi.useRealTimers();
+    const pressed: string[] = [];
+    const appWindow = async (name: string) => {
+      const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      await new Promise((resolve) => server.once("listening", resolve));
+      server.on("connection", (socket) => socket.on("message", (data) => {
+        const { id, method, params } = JSON.parse(String(data)) as { id: number; method: string; params: { type?: string; x?: number } };
+        if (method === "Input.dispatchMouseEvent") pressed.push(`${name} ${params.type} ${params.x}`);
+        socket.send(JSON.stringify({ id, result: method === "Runtime.evaluate" ? { result: { value: "visible" } } : {} }));
+      }));
+      return { server, endpoint: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/${name}` };
+    };
+    const [first, second] = [await appWindow("first"), await appWindow("second")];
+    // Each window's video body, by the window it was opened for.
+    const bodies = new Map<string, http.ServerResponse>();
+    const desktop = http.createServer((request, response) => {
+      response.writeHead(200).flushHeaders();
+      bodies.set(decodeURIComponent(request.url!.slice(1)), response);
+    });
+    await new Promise<void>((resolve) => desktop.listen(0, "127.0.0.1", resolve));
+    const draw = async (endpoint: string) => {
+      await vi.waitFor(() => expect(bodies.has(endpoint)).toBe(true));
+      const config = { codec: "avc1.42E01F", width: 200, height: 100, annexB: true, viewportWidth: 200, viewportHeight: 100 };
+      bodies.get(endpoint)!.write(encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, new TextEncoder().encode(JSON.stringify(config))));
+    };
+    const app = { id: "session-1", laneId: "lane-1", status: "connected", cdpEndpoint: first.endpoint };
+    let say: (event: AppControlEventPayload) => void = () => {};
+    const ok = async () => ({ ok: true });
+    const LANE = { surface: "app-control", laneId: "lane-1" } as const;
+    const service = createSurfaceStreamService({
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      appControl: {
+        getStatus: async () => ({ sessions: [app] }),
+        subscribeEvents: (listener: typeof say) => {
+          say = listener;
+          return () => {};
+        },
+      } as unknown as Parameters<typeof createSurfaceStreamService>[0]["appControl"],
+      bridge: {
+        open: async ({ source }: { source: { cdpUrl: string } }) => ({
+          streamId: "stream", token: "token", url: `http://127.0.0.1:${(desktop.address() as AddressInfo).port}/${encodeURIComponent(source.cdpUrl)}`,
+        }),
+        keyframe: ok, rate: ok, close: ok, endInput: ok, dispose() {},
+      } as unknown as Parameters<typeof createSurfaceStreamService>[0]["bridge"],
+      desktopAttached: () => true,
+      browserTabOpen: async () => true,
+    });
+    try {
+      const pass = await service.ticket(LANE, { peerId: "phone" });
+      let received = 0;
+      let hear = (_data: string): void => {};
+      await service.router.attach({
+        send: (data: unknown) => {
+          if (typeof data !== "string") received += 1;
+        },
+        close() {},
+        on: (event: string, listener: (data: string) => void) => {
+          if (event === "message") hear = listener;
+        },
+      } as unknown as Parameters<typeof service.router.attach>[0], pass);
+      const send = (message: unknown) => hear(JSON.stringify(message));
+      const click = (x: number) => {
+        send({ t: "ptr", p: "down", x, y: 0.5 });
+        send({ t: "ptr", p: "up", x, y: 0.5 });
+      };
+      await draw(first.endpoint);
+      await vi.waitFor(() => expect(received).toBe(1));
+      await service.grant(LANE, { viewerId: pass.viewerId, sessionId: "session-1", renew: false, revoke: false }, "phone");
+      send({ t: "ptr", p: "down", x: 0.1, y: 0.5 });
+      await vi.waitFor(() => expect(pressed).toEqual(["first mousePressed 20"]));
+
+      // The app opens its second window while the button is down.
+      app.cdpEndpoint = second.endpoint;
+      say({ type: "session-updated", laneId: "lane-1", session: app as unknown as AppControlSession } as AppControlEventPayload);
+      send({ t: "ptr", p: "up", x: 0.1, y: 0.5 });
+      click(0.2);
+      await draw(second.endpoint);
+      await vi.waitFor(() => expect(received).toBe(2));
+      // Sent, but this viewer has not said that it has it.
+      click(0.3);
+      send({ t: "ack", n: 2 });
+      click(0.4);
+      await vi.waitFor(() => expect(pressed.at(-1)).toBe("second mouseReleased 80"));
+      // The held button came up in its own window, off the page, so nothing was clicked.
+      expect(pressed.filter((entry) => entry.startsWith("first"))).toHaveLength(2);
+      expect(pressed.filter((entry) => entry.startsWith("second"))).toEqual(["second mousePressed 80", "second mouseReleased 80"]);
+    } finally {
+      service.dispose();
+      desktop.closeAllConnections();
+      desktop.close();
+      for (const { server } of [first, second]) {
+        for (const client of server.clients) client.terminate();
+        server.close();
+      }
     }
   });
 });

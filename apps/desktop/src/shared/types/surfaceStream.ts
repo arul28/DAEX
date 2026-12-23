@@ -70,6 +70,12 @@ export type SurfaceControlGrantArgs = SurfaceStreamTarget & {
 export type SurfaceControlGrant = { ok: true; expiresInMs: number };
 /** A grant ends this long after it was given or renewed. A viewer in control renews well before. */
 export const SURFACE_CONTROL_GRANT_TTL_MS = 30_000;
+/**
+ * A viewer drops input that waited longer than this for its grant: it would
+ * land on another picture. The iPhone app has the same limit
+ * (`waitingInputAge`), so the host must answer a grant well within it.
+ */
+export const SURFACE_WAITING_INPUT_MAX_AGE_MS = 1_500;
 
 /**
  * The host's `{t:"control"}` note: this viewer no longer drives the surface.

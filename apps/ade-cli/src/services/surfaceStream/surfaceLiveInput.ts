@@ -50,8 +50,13 @@ export type SurfaceLiveInputDeps = {
   warn: (event: string, data: Record<string, unknown>) => void;
 };
 
-/** The page's size in CSS px, from the last config record the viewer's socket was sent. */
-export type SurfacePicture = { viewportWidth: number; viewportHeight: number };
+/** What the viewer looks at, from the last config record it received: the page's size in CSS px. */
+export type SurfacePicture = {
+  viewportWidth: number;
+  viewportHeight: number;
+  /** The app window in the picture. Null for a browser tab, which has one. */
+  window: string | null;
+};
 
 type SurfaceGrantArgs = {
   viewerId: string;
@@ -296,6 +301,12 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
       timer.unref?.();
       viewer.grant = { target: args.target, expiresAtMs: deps.now() + SURFACE_CONTROL_GRANT_TTL_MS, timer };
       return { ok: true, expiresInMs: SURFACE_CONTROL_GRANT_TTL_MS };
+    },
+
+    /** Whether the viewer still has the grant it was given. */
+    holds(viewerId: string): boolean {
+      const viewer = viewers.get(viewerId);
+      return viewer != null && activeGrant(viewer) != null;
     },
 
     /** Whether somebody has control of the surface. */

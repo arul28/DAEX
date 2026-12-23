@@ -166,6 +166,11 @@ export function createAppControlLiveDriver(deps: {
     async send(laneId: string, sessionId: string, events: readonly SurfaceInputEvent[], picture: SurfacePicture | null): Promise<void> {
       const endpoint = deps.endpointFor(laneId, sessionId);
       if (!endpoint || !picture || picture.viewportWidth <= 0 || picture.viewportHeight <= 0) return;
+      if (picture.window !== endpoint) {
+        // Aimed at a window the app has left. A button held in that one comes up as it is let go.
+        drop(laneId);
+        return;
+      }
       const connection = await connectionFor(laneId, endpoint);
       // Asked at each press: a window can be minimized or restored at any time.
       if (events.some((event) => event.t === "ptr" && event.p === "down")) {

@@ -270,6 +270,9 @@ joiners and the tunnel route.
   device ends that device's open views and passes at once.
   A held button lifts when the viewer hides or disconnects, or when the grant
   ends or the app changes. Movement is folded while the page is busy.
+  A press goes to the app window in the picture the viewer has received (its
+  acks say which one). When the app has moved to another window since, the
+  press is dropped until the viewer has the new picture.
 - **Fallback.** A client that gets `SURFACE_STREAM_UNAVAILABLE`, or an older
   host without the actions, goes back to the JPEG subscription and
   `appControl.input` on its own.

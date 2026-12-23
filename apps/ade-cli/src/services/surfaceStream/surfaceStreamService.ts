@@ -17,6 +17,7 @@ import {
   SURFACE_INPUT_MESSAGE_MAX_BYTES,
   SURFACE_STREAM_FAILED_CODE,
   SURFACE_STREAM_JPEG_CODEC,
+  SURFACE_WAITING_INPUT_MAX_AGE_MS,
   type SurfaceControlGrant,
   type SurfaceStreamCodec,
   type SurfaceStreamKind,
@@ -31,7 +32,7 @@ import type { AppControlSyncSource } from "../sync/appControlSyncStreamTypes";
 import type { AppleStreamSocketRouter } from "../sync/appleStreamListenerRoute";
 import { createAppControlLiveDriver } from "./appControlLiveDriver";
 import { createSurfaceFeed, WATCHED, type SurfaceFeed } from "./surfaceFeed";
-import { createSurfaceLiveInput } from "./surfaceLiveInput";
+import { createSurfaceLiveInput, type SurfacePicture } from "./surfaceLiveInput";
 import { createSurfaceLoopbackSocket } from "./surfaceLoopbackSocket";
 import { messageOf, surfaceError, surfaceNotRunning, surfaceUnavailable, withSurfaceCodeInMessage } from "./surfaceStreamErrors";
 import { desktopPeerId, peerDevice, readSurfaceGrantRequest, readSurfaceTarget, type SurfaceGrantRequest } from "./surfaceStreamRequests";
@@ -53,8 +54,12 @@ const PREPARED_TTL_MS = 10_000;
 /** The relay refuses an expired ticket itself. Its viewer is forgotten a little later. */
 const TICKET_FORGET_MS = APPLE_STREAM_TICKET_TTL_MS + 5_000;
 
-/** A page that stopped answering must not keep control from the person who takes it. */
-const COMMAND_SETTLE_MS = 3_000;
+/**
+ * A page that stopped answering must not keep control from the person who takes
+ * it. The rest of the limit is for the way there and back, so the click that
+ * took control still lands.
+ */
+const COMMAND_SETTLE_MS = SURFACE_WAITING_INPUT_MAX_AGE_MS - 700;
 
 /** The relay and the input rules know a surface by one name. */
 const surfaceKey = (target: SurfaceStreamTarget): string =>
@@ -97,7 +102,7 @@ export function createSurfaceStreamService(deps: {
   const prepared = new Map<string, { video: Promise<SurfaceVideo>; timer: ReturnType<typeof setTimeout> }>();
   /** Feeds the relay asked for and has not read yet, by the url it was given. */
   const unread = new Map<string, SurfaceFeed>();
-  const ticketViewers = new Map<string, { viewerId: string; peerId: string | null; timer: ReturnType<typeof setTimeout> }>();
+  const ticketViewers = new Map<string, { viewerId: string; key: string; peerId: string | null; timer: ReturnType<typeof setTimeout> }>();
   /** The viewers with an open socket, and the device each one is. */
   const openViewers = new Map<string, { peerId: string | null; socket: ViewerSocket }>();
   /** The input commands each surface still runs, and the device each came from. */
@@ -122,8 +127,8 @@ export function createSurfaceStreamService(deps: {
     return target;
   };
 
-  const readApp = async (laneId: string): Promise<AppTarget | null> =>
-    noteApp(laneId, laneSession(await deps.appControl?.getStatus({ laneId }), laneId));
+  const readSession = async (laneId: string): Promise<AppControlSession | null> =>
+    laneSession(await deps.appControl?.getStatus({ laneId }), laneId);
 
   /** App Control said something about the lane: follow its app to the new window, or end. */
   const followApp = (laneId: string, session: AppControlSession | null, stopped: boolean): void => {
@@ -181,7 +186,7 @@ export function createSurfaceStreamService(deps: {
   const openVideo = async (key: string, demand: SurfaceDemand): Promise<SurfaceVideo> => {
     const laneId = laneOf(key);
     if (laneId == null) return await openTabVideo(tabOf(key), demand);
-    const app = await readApp(laneId);
+    const app = noteApp(laneId, await readSession(laneId));
     if (!app) throw surfaceNotRunning("No app is connected in this lane.");
     let video: SurfaceVideo | null = null;
     if (deps.desktopAttached()) {
@@ -353,14 +358,33 @@ export function createSurfaceStreamService(deps: {
     warn: (event, data) => logger.warn(event, data),
   });
 
-  /** Reads input off the viewer's socket, and notes which picture it was last sent. */
-  const tapped = (socket: ViewerSocket, viewerId: string): ViewerSocket => {
+  /** The app window whose picture the relay's viewers get now. */
+  const shownWindow = (key: string): string | null => {
+    const shown = feeds.get(key)?.shown;
+    return shown ? videoEndpoints.get(shown) ?? null : null;
+  };
+
+  /** Reads input off the viewer's socket, and notes which picture that input points at. */
+  const tapped = (socket: ViewerSocket, viewerId: string, key: string): ViewerSocket => {
     let visible = true;
+    let sent = 0;
+    /** Configs on their way: until the viewer acks one, it looks at the picture before it. */
+    const unseen: Array<{ record: number; picture: SurfacePicture }> = [];
     return {
       send(data) {
         if (typeof data !== "string") {
+          sent += 1;
           const config = readSurfaceConfigRecord(data);
-          if (config) live.showed(viewerId, { viewportWidth: config.viewportWidth ?? 0, viewportHeight: config.viewportHeight ?? 0 });
+          if (config) {
+            const picture = {
+              viewportWidth: config.viewportWidth ?? 0,
+              viewportHeight: config.viewportHeight ?? 0,
+              window: shownWindow(key),
+            };
+            // There is nothing before the first one to point at.
+            if (sent === 1) live.showed(viewerId, picture);
+            else unseen.push({ record: sent, picture });
+          }
         }
         socket.send(data);
       },
@@ -384,7 +408,9 @@ export function createSurfaceStreamService(deps: {
             if (visible) live.onMessage(viewerId, message);
             return;
           }
-          if (message.t === "hidden") {
+          if (message.t === "ack" && typeof message.n === "number") {
+            while (unseen.length && unseen[0]!.record <= message.n) live.showed(viewerId, unseen.shift()!.picture);
+          } else if (message.t === "hidden") {
             visible = false;
             live.release(viewerId);
           } else if (message.t === "visible") {
@@ -396,7 +422,7 @@ export function createSurfaceStreamService(deps: {
     } as ViewerSocket;
   };
 
-  const forgetTicket = (ticket: string): { viewerId: string; peerId: string | null } | null => {
+  const forgetTicket = (ticket: string): { viewerId: string; key: string; peerId: string | null } | null => {
     const entry = ticketViewers.get(ticket);
     if (!entry) return null;
     ticketViewers.delete(ticket);
@@ -416,7 +442,7 @@ export function createSurfaceStreamService(deps: {
         socket.close(4401, "invalid stream ticket");
         return false;
       }
-      const { viewerId, peerId } = viewer;
+      const { viewerId, key, peerId } = viewer;
       openViewers.set(viewerId, { peerId, socket });
       const gone = (): void => {
         openViewers.delete(viewerId);
@@ -424,7 +450,7 @@ export function createSurfaceStreamService(deps: {
       };
       socket.on("close", gone);
       socket.on("error", gone);
-      const accepted = await relay.attach(tapped(socket, viewerId), args);
+      const accepted = await relay.attach(tapped(socket, viewerId, key), args);
       if (!accepted) gone();
       return accepted;
     },
@@ -446,7 +472,7 @@ export function createSurfaceStreamService(deps: {
       if (viewer) live.forget(viewer.viewerId);
     }, TICKET_FORGET_MS);
     timer.unref?.();
-    ticketViewers.set(issued.ticket, { viewerId: issued.viewerId, peerId: asker.peerId, timer });
+    ticketViewers.set(issued.ticket, { viewerId: issued.viewerId, key, peerId: asker.peerId, timer });
     deps.onUse?.(target.surface, codec === "h264" ? "viewed_video" : "viewed_pictures");
     return {
       url: port == null ? issued.url : `ws://127.0.0.1:${port}${issued.path}?token=${issued.token}`,
@@ -465,7 +491,12 @@ export function createSurfaceStreamService(deps: {
     const { viewerId, renew } = request;
     const key = surfaceKey(target);
     if (request.revoke) return live.revoke({ viewerId, key, peerId });
-    const app = target.surface === "app-control" ? await readApp(target.laneId) : null;
+    let app: AppTarget | null = null;
+    if (target.surface === "app-control") {
+      // Not only noted: when this is the first to see a new window, the picture must follow too.
+      followApp(target.laneId, await readSession(target.laneId), false);
+      app = apps.get(target.laneId) ?? null;
+    }
     const driven = target.surface === "browser" ? target.tabId : app?.sessionId;
     if (!driven || (app && app.sessionId !== request.sessionId)) throw surfaceNotRunning("That app is not connected any more.");
     const granted = live.grant({ viewerId, key, target: driven, peerId, renew });
@@ -475,7 +506,12 @@ export function createSurfaceStreamService(deps: {
     // lands before this viewer hears that it has control.
     const device = peerDevice(peerId);
     const earlier = [...commands.get(key) ?? []].filter((command) => command.device == null || command.device !== device);
-    if (earlier.length) await withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
+    if (earlier.length) {
+      await withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
+      // The app closed or another device took control meanwhile. The viewer was
+      // told that it ended, so a late yes would leave it sure of control it has not.
+      if (!live.holds(viewerId)) throw surfaceNotRunning("Control ended before it began.");
+    }
     return granted;
   };
 
