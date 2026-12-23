@@ -197,6 +197,12 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   `cow_clone_rejected_strict`, `cow_clone_failed_fallback`, `recycle_rejected`,
   `warm_skipped_ineligible` via `forwardSignalToSentry`, carrying closed
   `reason` and `platform` only).
+- A DAEX Cloud computer that one busy reason kept awake for 3 hours
+  (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
+  and one with `ended: true` when the reason stops, with `reason`, `since`,
+  `minutes` and `otherReasons`. Reason names only: never a command, a path or
+  an id. A sleep or a restart of the brain starts the count again; a restart
+  writes no end line.
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,
   `EXPECTED_OUTCOME_CODES`), a failed agent `daex` call that is not a defect
   (`runtime_action.agent.<action>`), an IPC timeout that spanned a sleep, and

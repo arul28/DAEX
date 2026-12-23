@@ -43,7 +43,6 @@ export const MOVE_DELETE_WAITS_FOR = {
   chat: true,
   agent_cli: true,
   shell_agent_cli: true,
-  setup: true,
   lane_setup: true,
   lane_launch: true,
   first_clone: true,
@@ -105,7 +104,6 @@ const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set<CloudBusyR
 const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set<CloudBusyReason>([
   "terminal",
   "shell_agent_cli",
-  "setup",
   "lane_setup",
   "move",
   "copy",
@@ -159,6 +157,11 @@ export const CLOUD_IDLE_SLEEP_AFTER_MS = 3 * 60_000;
  * stuck key, a bug) can't hold a machine awake past it.
  */
 export const CLOUD_TYPING_KEEPS_AWAKE_MS = 5 * 60_000;
+/**
+ * One busy reason that held at every check this long is reported once
+ * (`cloud.long_hold`), and once more when it ends. Reporting only: no limit.
+ */
+const CLOUD_LONG_HOLD_MS = 3 * 60 * 60_000;
 /** A command or turn this silent, with nothing typed, counts as idle. */
 export const CLOUD_UNTOUCHED_IDLE_MS = 60 * 60_000;
 /**
@@ -271,7 +274,6 @@ export type CloudBusyChat = {
 export type CloudBusyFacts = {
   chats: CloudBusyChat[];
   terminals: CloudBusyTerminal[];
-  setupRunning: boolean;
   /**
    * New-lane launches still setting up (fetch, checkout, environment). They
    * run git and setup commands outside any terminal or chat turn.
@@ -419,7 +421,7 @@ export function cloudChatWorks(chat: CloudBusyChat, now: number): boolean {
 
 /**
  * The busy list. Busy: a running chat turn, a real running command, an agent CLI
- * actually working, setup, a new lane setting up, first clone, move, copy, resize. Idle: a shell at its
+ * actually working, a new lane setting up, first clone, move, copy, resize. Idle: a shell at its
  * prompt, an agent CLI at its prompt, a chat waiting on approval (answering wakes
  * it) with no subagent still at work, and a command or turn with no output and
  * no touch for an hour. A
@@ -438,7 +440,6 @@ export function decideCloudBusy(
     const reason = terminalBusyReason(terminal, now);
     if (reason) reasons.add(reason);
   }
-  if (facts.setupRunning) reasons.add("setup");
   if ((facts.laneSetups ?? 0) > 0) reasons.add("lane_setup");
   if ((facts.watchedTerminals ?? 0) > 0) reasons.add("terminal_watch");
   for (const hold of facts.holds) reasons.add(hold);
@@ -447,7 +448,7 @@ export function decideCloudBusy(
 
 export type CloudKeepAwakeBusy = {
   busy: boolean;
-  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "setup", "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "unknown" (a read that failed, or a project still opening at the brain's start). */
+  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "unknown" (a read that failed, or a project still opening at the brain's start). */
   reasons: string[];
   /** When the machine's next timer is due (a scheduled wake-up, an automation), or null. */
   nextWakeAt?: number | null;
@@ -760,6 +761,36 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   } | null = null;
   const freezeLimitMs = onMac ? CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS : CLOUD_IDLE_SLEEP_FREEZE_LIMIT_MS;
 
+  /** The busy reasons of the last check: since when each has held, and whether its long hold was reported. */
+  const heldReasons = new Map<string, { since: number; lastSeenAt: number; reported: boolean }>();
+  /** One check's reasons (none at a wake: every hold ended with the sleep). */
+  const noteHeldReasons = (reasons: readonly string[], at: number): void => {
+    const report = (reason: string, held: { since: number; lastSeenAt: number }, ended: boolean): void => {
+      options.logger?.warn("cloud.long_hold", {
+        reason,
+        since: new Date(held.since).toISOString(),
+        minutes: Math.round((held.lastSeenAt - held.since) / 60_000),
+        ended,
+        otherReasons: [...heldReasons.keys()].filter((other) => other !== reason),
+      });
+    };
+    for (const [reason, held] of heldReasons) {
+      if (reasons.includes(reason)) continue;
+      heldReasons.delete(reason);
+      if (held.reported) report(reason, held, true);
+    }
+    for (const reason of reasons) {
+      const held = heldReasons.get(reason);
+      if (held) held.lastSeenAt = at;
+      else heldReasons.set(reason, { since: at, lastSeenAt: at, reported: false });
+    }
+    for (const [reason, held] of heldReasons) {
+      if (held.reported || at - held.since < CLOUD_LONG_HOLD_MS) continue;
+      held.reported = true;
+      report(reason, held, false);
+    }
+  };
+
   const wakeSign = (): void => {
     try {
       options.onWakeSign?.();
@@ -774,6 +805,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    */
   const woke = (at: number): void => {
     wakeSign();
+    noteHeldReasons([], at);
     lastBusyAt = at;
     awakeSince = at;
     askedToSleep = false;
@@ -1396,6 +1428,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Time spent asleep doesn't count: woken, the machine gets its full three
       // minutes. A short sleep leaves no gap, so a check after an ask counts too.
       const gapWake = lastTickAt != null && at - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS;
+      if (gapWake) noteHeldReasons([], at);
       // While the idle sleep's freeze holds, the server said yes and the sleep
       // (on a Mac, the stop) is still coming: only a gap is a wake. It ends
       // the freeze, if its watch has not seen the wake yet.
@@ -1407,6 +1440,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         woke(at);
       }
       lastTickAt = at;
+      noteHeldReasons(state.reasons, at);
       // Work ends between checks. The first idle check still counts it, so a
       // machine sleeps at least three minutes after its last work, never less.
       if (state.busy || wasBusy) lastBusyAt = at;
@@ -1677,15 +1711,4 @@ export function cloudBusyHolds(adeHome: string, now: number = Date.now()): strin
     }
   }
   return reasons;
-}
-
-/**
- * The template's setup job is running (`$ADE_HOME/ready/job.sh`, which the entrypoint runs). Only an older
- * ADE's ready machines wrote one; ADE no longer does, so on a new computer this is false.
- * Remove after 2026-12-31, with the template's `ready/job.sh` hook
- * (`infra/ade-cloud/template/ade-entrypoint.sh`): by then no computer an older ADE prepared is left.
- */
-export function cloudReadySetupRunning(adeHome: string): boolean {
-  const dir = path.join(adeHome, "ready");
-  return fs.existsSync(path.join(dir, "job.started")) && !fs.existsSync(path.join(dir, "job.exit"));
 }
