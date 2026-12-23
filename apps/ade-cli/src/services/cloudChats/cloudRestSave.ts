@@ -1307,7 +1307,11 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The restore reads the FULL saved transcript, so the capsule leaves out its own newest-3-MiB copy.
             // It keeps where that copy ends: a restore never resumes from a capsule older than the transcript.
             const { transcriptEnvelopes, ...raw } = capsule;
-            const kept = await inTurn(() => redactCapsuleHistory(raw));
+            // Asked again when its turn comes: work, or the end of the time, stops the histories still waiting.
+            const kept = await inTurn(async () => (
+              idle() && Date.now() < deadline ? await redactCapsuleHistory(raw) : undefined
+            ));
+            if (kept === undefined) return;
             if (!kept) {
               // Grew past its cap with the redaction: the restore replays the transcript.
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, redacted: true });

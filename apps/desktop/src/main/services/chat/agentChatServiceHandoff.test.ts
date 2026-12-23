@@ -3576,6 +3576,23 @@ describe("createAgentChatService", () => {
         } finally {
           reads.mockRestore();
         }
+        // A message sent while the chat is being read: the transcript can name it before the history does.
+        const readFile = fs.promises.readFile.bind(fs.promises);
+        const lateSend = vi.spyOn(fs.promises, "readFile").mockImplementation((async (file: fs.PathLike, options?: never) => {
+          if (typeof file === "string" && path.basename(file).startsWith(source.id)) {
+            void service.sendMessage({ sessionId: source.id, text: "Third turn" }).catch(() => undefined);
+          }
+          return await readFile(file, options);
+        }) as typeof fs.promises.readFile);
+        try {
+          await expect(service.prepareCloudRestCapsule({
+            sourceSessionId: source.id,
+            handoffId: "cloud-rest-moment-2",
+            targetModelId: "anthropic/claude-sonnet-5",
+          })).rejects.toThrow("Wait for the current response");
+        } finally {
+          lateSend.mockRestore();
+        }
       });
 
       it("packages only the transcript suffix after the original arrival boundary", async () => {

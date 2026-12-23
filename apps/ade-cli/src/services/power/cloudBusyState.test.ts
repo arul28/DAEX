@@ -177,14 +177,15 @@ describe("the steps before the idle sleep", () => {
   const minute = 60_000;
 
   /** A computer idle since its start, checked once a minute; notes each ping and each sleep it asks for. */
-  const idleComputer = (options: { save: (pass: (ms: number) => void) => void; answer?: () => Promise<void> }) => {
+  const idleComputer = (options: { save: (pass: (ms: number) => void) => void; answer?: () => Promise<void>; slowMessageLook?: boolean }) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-rest-steps-"));
     const { dir, wakeUrl } = cloudKeepAwakePaths(home);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(wakeUrl, JSON.stringify({ instanceId: "thisbox001", url: "https://wake-abc.agent37.app" }));
     const startedAt = 1_000_000;
     let clock = startedAt;
-    const seen = { pings: [] as number[], saves: 0, asks: 0, wakes: 0 };
+    const seen = { pings: [] as number[], messageLooks: [] as number[], saves: 0, asks: 0, wakes: 0 };
+    let looking = false;
     const keepAwake = createCloudKeepAwake({
       env: { ADE_CLOUD_INSTANCE_ID: "thisbox001" },
       adeHome: home,
@@ -194,7 +195,13 @@ describe("the steps before the idle sleep", () => {
         seen.pings.push((clock - startedAt) / minute);
         return new Response(null, { status: 502 });
       },
-      readBusy: async () => ({ busy: false, reasons: [] }),
+      // The look for queued messages that a wake starts, still out at the next check.
+      readBusy: async () => {
+        if (!looking) return { busy: false, reasons: [] };
+        looking = false;
+        seen.messageLooks.push((clock - startedAt) / minute);
+        return { busy: true, reasons: ["chat_messages"] };
+      },
       saveForRest: async () => {
         seen.saves += 1;
         options.save((ms) => { clock += ms; });
@@ -204,7 +211,10 @@ describe("the steps before the idle sleep", () => {
         seen.asks += 1;
         await options.answer?.();
       },
-      onWoke: () => { seen.wakes += 1; },
+      onWoke: () => {
+        seen.wakes += 1;
+        looking = options.slowMessageLook === true;
+      },
     });
     return {
       seen,
@@ -243,6 +253,18 @@ describe("the steps before the idle sleep", () => {
       expect(computer.seen.saves).toBeGreaterThan(4);
       expect(computer.seen.pings[0]).toBe(3);
       expect(Math.max(...computer.seen.pings)).toBeLessThan(10);
+    } finally {
+      computer.end();
+    }
+  });
+
+  // With the server away, each refused sleep starts a look for messages that finds none. It is no work.
+  it("a look for queued messages gives the save's pings no new ten minutes", async () => {
+    const computer = idleComputer({ save: () => {}, answer: async () => { throw new Error("server away"); }, slowMessageLook: true });
+    try {
+      await computer.checks(60);
+      expect(computer.seen.messageLooks.length).toBeGreaterThan(4);
+      expect(computer.seen.pings.filter((at) => at >= 10 && !computer.seen.messageLooks.includes(at))).toEqual([]);
     } finally {
       computer.end();
     }

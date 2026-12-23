@@ -1213,7 +1213,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     };
     const beat = (): void => {
       look();
-      if (!url || disposed || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
+      // Nor under a freeze: the person's own Sleep can come while these steps run.
+      if (!url || disposed || cloudFreezeRefusal(now()) || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
       pinging = pinging.then(async () => {
         lastPingOk = await ping(url);
         lastPingAt = now();
@@ -1267,6 +1268,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         options.logger?.warn("cloud.idle_use_report_failed", { error: error instanceof Error ? error.message : String(error) });
       });
       await rest.end();
+      // The brain is stopping: nothing to freeze, and nothing to ask.
+      if (disposed) return;
       if (rest.slept()) {
         options.logger?.info("cloud.idle_steps_cut_by_sleep", {});
         woke(now());
@@ -1476,7 +1479,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (state.busy && url) {
         lastPingOk = await ping(url);
         lastPingAt = now();
-        lastWorkPingAt = lastPingAt;
+        // The look for queued messages is no work by itself (a message it finds notes its use). Every
+        // refused sleep starts one, so with the server away it would keep the rest steps' pings going for good.
+        if (state.reasons.some((reason) => reason !== "chat_messages")) lastWorkPingAt = lastPingAt;
       }
       if (state.busy && onMac && options.reportBusy && (lastBusyReportAt == null || now() - lastBusyReportAt >= CLOUD_MAC_BUSY_REPORT_MS)) {
         lastBusyReportAt = now();
