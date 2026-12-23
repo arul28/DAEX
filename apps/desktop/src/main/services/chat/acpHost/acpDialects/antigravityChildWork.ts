@@ -104,7 +104,8 @@ const MAX_READ_BATCHES = 25;
 /** Bounds nested subagent discovery (`/boost`, `/teamwork`) so runaway graphs stay cheap. */
 const MAX_CHILD_DEPTH = 4;
 const MAX_TRACKED_CHILDREN = 64;
-const MAX_REMEMBERED_SLEEPS = 50;
+/** Far more than fit in the longest silence that is waited out (3 hours awake). */
+const MAX_REMEMBERED_SLEEPS = 1_000;
 
 const SWARM_STANDBY_SUMMARY = "Standing by on swarm board";
 /** The tool a worker parks in until the board has something for it. */
@@ -332,11 +333,7 @@ export function createAntigravityBackgroundWork(args: {
     lastTickAt = at;
     if (!ms) return;
     sleeps.push({ endedAt: at, ms });
-    if (sleeps.length > MAX_REMEMBERED_SLEEPS) {
-      // The two oldest become one: a helper still inside a tool can be older than both.
-      const oldest = sleeps.shift()!;
-      sleeps[0]!.ms += oldest.ms;
-    }
+    if (sleeps.length > MAX_REMEMBERED_SLEEPS) sleeps.shift();
     workflows.discountSleep(ms);
   };
 
@@ -916,8 +913,8 @@ export function createAntigravityBackgroundWork(args: {
       for (const member of readAntigravitySwarmRoster(args.sessionId, args.cliDir)?.members ?? []) {
         if (!member.record.removed) watch(member.conversationId, false);
       }
-      let newest = 0;
-      let stopped = false;
+      let working = 0;
+      let stopped = 0;
       const at = now();
       for (const [file, ours] of files) {
         const run = readRunState(file);
@@ -925,16 +922,16 @@ export function createAntigravityBackgroundWork(args: {
         if (!run?.atMs || !run.workedAtMs || run.atMs > at + CLOCK_TOLERANCE_MS) continue;
         // A long tool writes nothing until it ends: its helper is at work now.
         const inTool = run.toolRunning && (ours || run.atMs >= openedAt) && awakeSince(run.atMs) <= antigravityHelperSilenceLimitMs(true);
-        const workedAt = inTool ? at : run.workedAtMs;
-        if (workedAt < newest) continue;
-        stopped = run.state === "waiting";
-        newest = workedAt;
+        if (run.state === "waiting") stopped = Math.max(stopped, run.workedAtMs);
+        else working = Math.max(working, inTool ? at : run.workedAtMs);
       }
+      const newest = Math.max(working, stopped);
       // The parent's cursor stands where this turn began: an older failed try is an earlier turn's.
       const failed = parentFile && cursor !== undefined && turnBoundaryKnown ? readRetry(parentFile) : null;
       return {
         helperActiveAt: newest > sinceMs ? newest : null,
-        helperStopped: stopped,
+        // Only when no other helper worked since: one that ended is not all of them.
+        helperStopped: stopped > sinceMs && working <= sinceMs,
         retry: failed && failed.idx > cursor! ? failed.retry : null,
       };
     },

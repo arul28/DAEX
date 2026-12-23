@@ -122,6 +122,11 @@ export function isRestartStopReason(reason: string | null | undefined): boolean 
   return Boolean(reason && RESTART_STOP_REASONS.has(reason));
 }
 
+/** A stop DAEX wrote for a helper nothing was heard from: its sentence is DAEX's own, not a report. */
+export function isSweepStop(event: { status?: unknown; stopSource?: unknown }): boolean {
+  return event.status === "stopped" && (event.stopSource === "system" || event.stopSource === "foreign-brain");
+}
+
 /**
  * True for a saved lifecycle event that says something untrue about its
  * helper. Every reader of these events (the cards, the Subagents panel, the
@@ -144,9 +149,7 @@ export function isUntrueSubagentEvent(
   const started = event.type === "subagent_started" || event.type === "subagent.started";
   if (row.settled && row.agentType === "swarm") return !started || event.resumed !== true;
   if (event.type === "subagent_result" || event.type === "subagent.completed") {
-    const sweepStop = event.status === "stopped"
-      && (event.stopSource === "system" || event.stopSource === "foreign-brain");
-    return sweepStop && (row.settled
+    return isSweepStop(event) && (row.settled
       || Boolean(row.childMachineName && typeof event.stopReason === "string" && isRestartStopReason(event.stopReason)));
   }
   return row.settled && !started;

@@ -24,6 +24,7 @@ import {
   SUBAGENT_PLACEHOLDER_SUMMARY,
   isSubagentPlaceholderSummary,
   isSubagentStandbyProgress,
+  isSweepStop,
   isUntrueSubagentEvent,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
@@ -923,6 +924,8 @@ type SubagentAnchorState = {
   status: SubagentCardStatus;
   childMachineName: string | null;
   resultSummary: string | null;
+  /** `resultSummary` is a sweep's sentence (`isSweepStop`), not the helper's. */
+  sweepStopped?: boolean;
   error: string | null;
   /** Child session id for a spawned ADE chat (`chat:<id>` taskId); null otherwise. */
   childSessionId: string | null;
@@ -3467,6 +3470,12 @@ function handleSubagentLifecycleEvent(
     && previousStatus !== "stopped"
     && state.resultSummary !== state.error
     && !isSubagentPlaceholderSummary(state.resultSummary);
+  // The helper's own result replaces a sweep's sentence, however short it is.
+  if (state.sweepStopped) {
+    state.resultSummary = null;
+    state.error = null;
+  }
+  state.sweepStopped = event.type === "subagent_result" && isSweepStop(event);
   state.resultSummary = preferSubagentSummary(state.resultSummary, incomingSummary);
   if (terminalStatus === "failed") {
     state.error = state.resultSummary ?? state.error;

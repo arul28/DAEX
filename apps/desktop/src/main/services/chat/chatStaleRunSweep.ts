@@ -268,7 +268,9 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     if (!row) {
       // Only a row that looked like a chat pointer earns the "gone" verdict; a
       // plain SDK task id is not a deleted chat.
-      return snapshot.id.trim().startsWith("chat:") ? { state: "missing", report: null, childSessionId: candidate } : null;
+      return snapshot.childSessionId || snapshot.id.trim().startsWith("chat:")
+        ? { state: "missing", report: null, childSessionId: candidate }
+        : null;
     }
     return {
       state: deriveOrphanChildChatState(row, chatRuntimeOwnerLive(row.id)),

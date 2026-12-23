@@ -6092,9 +6092,10 @@ function runtimeBackgroundWork(runtime: ChatRuntime | null): SessionBackgroundWo
     case "codex": {
       // Codex reports no task_type, so a backgrounded subagent is a real agent
       // doing real work — the unknown-is-working default is also the right one.
+      // One started in the foreground is the turn's own work until the turn ends.
       const backgroundTypes: Array<string | null> = [];
       for (const subagent of runtime.activeSubagents.values()) {
-        if (subagent.background) backgroundTypes.push(null);
+        if (subagent.background || !runtime.activeTurnId) backgroundTypes.push(null);
       }
       for (const _processId of runtime.backgroundTerminalsByProcessId.keys()) {
         backgroundTypes.push("background_task");
@@ -77664,6 +77665,12 @@ export function createAgentChatService(args: {
           if (managed.cursorResumableTurn?.turnId === turnId) delete managed.cursorResumableTurn;
         }
         if (!isCloud && turnId) noteCursorSdkVisibleOutput(runtime, turnId, meta?.runId ?? null, ev.type);
+        if (isCloud && meta?.runId && ev.type === "subagent_started") {
+          const helperRuns = cursorCloudHelperRunsOf(managed.session.id);
+          for (const id of [ev.taskId, ev.agentId]) if (id) helperRuns.runIdByHelper.set(id, meta.runId);
+          // A late start opens a helper of a run already looked at.
+          helperRuns.closed.delete(meta.runId);
+        }
         emitCursorSdkMappedEvent(managed, runtime, ev);
       }
     };
@@ -80658,15 +80665,28 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * This chat's latest Cursor Cloud run ended: every cloud helper still open
-   * ended with it. How it ended is not said, because the run's record names no
-   * helper; its own result still counts whenever it comes.
+   * What closing a session's cloud helpers needs, per session id: the newest
+   * run each helper worked in, and the ended runs already looked at.
    */
-  const closeHelpersOfEndedCloudRuns = (managed: ManagedChatSession, latestRunId: string): void => {
-    // A run started here since the list was read keeps its helpers.
-    const newerTurnIds = new Set(managed.runtime?.kind === "cursor"
-      ? [...managed.runtime.cloudRuns.values()].filter((run) => run.runId !== latestRunId).map((run) => run.turnId)
-      : []);
+  const cursorCloudHelperRuns = new Map<string, { runIdByHelper: Map<string, string>; closed: Set<string> }>();
+  const cursorCloudHelperRunsOf = (sessionId: string) => {
+    let entry = cursorCloudHelperRuns.get(sessionId);
+    if (!entry) cursorCloudHelperRuns.set(sessionId, entry = { runIdByHelper: new Map(), closed: new Set() });
+    return entry;
+  };
+
+  /**
+   * A cloud helper still open when its run is over ended with that run. How it
+   * ended is not said, because the run's record names no helper; its own
+   * result still counts whenever it comes. `runs` is newest first.
+   */
+  const closeHelpersOfEndedCloudRuns = (managed: ManagedChatSession, runs: CursorCloudLatestRun[]): void => {
+    const { runIdByHelper, closed } = cursorCloudHelperRunsOf(managed.session.id);
+    const ended = new Set(runs.filter((run) => run.status && !isCloudRunStillLive(run.status)).map((run) => run.runId));
+    if ([...ended].every((runId) => closed.has(runId))) return;
+    // One heard of only in the chat's file is from before this process: over once the newest run is.
+    const goesOn = (event: { taskId: string; agentId?: string }): boolean =>
+      [event.taskId, event.agentId].some((id) => id && !ended.has(runIdByHelper.get(id) ?? runs[0]!.runId));
     const saved = readFullTranscriptEnvelopesForSessionId(managed.session.id);
     // Only cloud helpers: the chat can hold another agent's by now. With the
     // newest events, which may not have reached the file yet.
@@ -80674,12 +80694,14 @@ export function createAgentChatService(args: {
       .filter(({ event }) => event.type === "subagent_result"
         || ((event.type === "subagent_started" || event.type === "subagent_progress")
           && (event as { runtime?: AgentChatRuntime }).runtime === "cloud"
-          && !newerTurnIds.has(event.turnId ?? null)));
+          && !goesOn(event)));
     staleRunSweep.terminalizeStaleRowsForSession(
       managed,
       { stopSource: "system", stopReason: CHAT_STOP_REASON_PROVIDER_ENDED_TURN },
       helperEvents,
     );
+    // A chat file that could not be read is read again at the next refresh.
+    if (saved.length > 0) for (const runId of ended) closed.add(runId);
   };
 
   const cursorCloudHydrateInFlight = new Set<string>();
@@ -80688,8 +80710,6 @@ export function createAgentChatService(args: {
   const cursorCloudRemoteNameReadAt = new Map<string, number>();
   /** Empty conversation reads of a terminal run, per session id and run id. */
   const cursorCloudEmptyRunReads = new Map<string, Map<string, number>>();
-  /** The latest run whose end closed its helpers, per session id. */
-  const cursorCloudClosedRunIds = new Map<string, string>();
   /** Event-driven name reads made while the title was still a default, per session id. */
   const cursorCloudPlaceholderNameReads = new Map<string, number>();
   /** The run whose model this session last adopted, per session id. */
@@ -80705,7 +80725,7 @@ export function createAgentChatService(args: {
     cursorCloudHydratedRunIds.delete(sessionId);
     cursorCloudRemoteNameReadAt.delete(sessionId);
     cursorCloudEmptyRunReads.delete(sessionId);
-    cursorCloudClosedRunIds.delete(sessionId);
+    cursorCloudHelperRuns.delete(sessionId);
     cursorCloudPlaceholderNameReads.delete(sessionId);
     cursorCloudModelAdoptedRunIds.delete(sessionId);
   };
@@ -80716,7 +80736,7 @@ export function createAgentChatService(args: {
     cursorCloudHydratedRunIds.clear();
     cursorCloudRemoteNameReadAt.clear();
     cursorCloudEmptyRunReads.clear();
-    cursorCloudClosedRunIds.clear();
+    cursorCloudHelperRuns.clear();
     cursorCloudPlaceholderNameReads.clear();
     cursorCloudModelAdoptedRunIds.clear();
   };
@@ -80912,14 +80932,7 @@ export function createAgentChatService(args: {
         }
       }
 
-      if (
-        latestRun?.status
-        && !isCloudRunStillLive(latestRun.status)
-        && cursorCloudClosedRunIds.get(managed.session.id) !== latestRun.runId
-      ) {
-        cursorCloudClosedRunIds.set(managed.session.id, latestRun.runId);
-        closeHelpersOfEndedCloudRuns(managed, latestRun.runId);
-      }
+      closeHelpersOfEndedCloudRuns(managed, runs);
 
       if (emittedVisible) {
         flushBufferedReasoning(managed);
@@ -92671,7 +92684,7 @@ export function createAgentChatService(args: {
   const getLiveWork = (sessionId: string): { turnActive: boolean; helpersWorking: boolean } => {
     const managed = managedSessions.get(sessionId);
     return {
-      turnActive: managed?.session.status === "active",
+      turnActive: Boolean(managed && (managed.turnAcceptedAt || runtimeMidTurn(managed) || managed.session.status === "active")),
       helpersWorking: runtimeBackgroundWork(managed?.runtime ?? null).workingCount > 0,
     };
   };
@@ -105445,10 +105458,7 @@ export function createAgentChatService(args: {
     const ownedElsewhere = !claude && chatOwnedByAnotherBrain(normalizedSessionId);
     return readClaudeTeamBoard({
       // Teammates live in Claude's process, as Antigravity's workers do in agy's.
-      // A clock set back since leaves an opening time in the future, which says nothing.
-      activeSince: claude
-        ? (claude.queryOpenedAt ?? 0) > Date.now() ? 0 : claude.queryOpenedAt ?? 0
-        : ownedElsewhere ? 0 : Number.POSITIVE_INFINITY,
+      activeSince: claude ? claude.queryOpenedAt ?? 0 : ownedElsewhere ? 0 : Number.POSITIVE_INFINITY,
       leadWorking: ownedElsewhere || managed?.session.status === "active",
       claudeSessionId,
       cwd,

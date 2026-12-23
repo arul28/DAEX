@@ -45,6 +45,7 @@ import {
 import {
   ATTENTION_RECENT_TTL_MS,
   RUNNING_TTL_MS,
+  agentAttentionPhase,
   attentionMachineRef,
   buildAttentionItems as projectAttentionItems,
   laneTitleLine,
@@ -165,8 +166,6 @@ const MAX_ALERT_DELIVERY_ATTEMPTS = 20;
  * fingerprint (i.e. a notification).
  */
 const TERMINAL_RESUME_GRACE_MS = 10_000;
-/** A chat's own helpers, all of them, in its run's `backgroundTaskIds`; see `applyHelperWork`. */
-const HELPERS_TASK_ID = "helpers";
 
 /**
  * Chat events that describe the session rather than an agent at work: a
@@ -914,13 +913,13 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   };
 
   /**
-   * Detached copy for `recentRuns`. The background-task set must be copied, not
-   * aliased: the live run keeps mutating it, and a shared reference would let a
-   * later drain silently rewrite the archived snapshot's phase.
+   * Detached copy for `recentRuns`: a run at rest. Nothing reports the end of
+   * background work to a copy, so one that kept it would show as working on.
    */
   const snapshotRun = (run: AgentRunState): AgentRunState => ({
     ...run,
-    backgroundTaskIds: new Set(run.backgroundTaskIds),
+    backgroundTaskIds: new Set(),
+    helpersWorking: false,
   });
 
   const markRunUpdated = (run: AgentRunState): void => {
@@ -1006,30 +1005,40 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     return run.phase !== before;
   };
 
-  const liveWorkOf = (scopeKey: string, sessionId: string) =>
-    scopes.get(scopeKey)?.agentChatService?.getLiveWork?.(sessionId) ?? null;
-
-  /**
-   * A helper that works after the chat's own turn is background work like any
-   * other: the run is working while the helper is, and then lands where the
-   * turn ended. The chat is asked at every flush, so this can neither miss a
-   * helper's end nor disagree with the Work row. True when the phase changed.
-   */
-  const applyHelperWork = (run: AgentRunState): boolean => {
-    // A failure needs the user, whatever still works beside it.
-    if (run.phase === "failed") return false;
-    const work = liveWorkOf(run.scopeKey, run.sessionId);
-    if (!work || work.turnActive || work.helpersWorking === run.backgroundTaskIds.has(HELPERS_TASK_ID)) return false;
-    const before = run.phase;
-    markRunUpdated(run);
-    applyBackgroundTaskUpdate(run, HELPERS_TASK_ID, work.helpersWorking ? "running" : "completed");
-    if (run.phase === before) return false;
-    if (isTerminalPhase(run.phase)) recentRuns.set(run.sessionId, snapshotRun(run));
-    else recentRuns.delete(run.sessionId);
-    return true;
+  const liveWorkOf = (scopeKey: string, sessionId: string) => {
+    try {
+      return scopes.get(scopeKey)?.agentChatService?.getLiveWork?.(sessionId) ?? null;
+    } catch (error) {
+      logWarn("push.live_work_failed", error);
+      return null;
+    }
   };
 
-  /** A helper's own events say when to ask (`applyHelperWork`), not what to show. */
+  /**
+   * Asks every chat what it does now: a run is working while the chat's turn
+   * runs or a helper works beside it. Asked each time the runs are shown, so
+   * this can neither miss an end nor disagree with the Work row, whatever
+   * order the events came in. True when a run shows something else than before.
+   */
+  const applyLiveWork = (): boolean => {
+    let changed = false;
+    for (const run of runs.values()) {
+      if (run.kind !== "chat") continue;
+      const work = liveWorkOf(run.scopeKey, run.sessionId);
+      if (!work || work.turnActive) continue;
+      const before = agentAttentionPhase(run);
+      if (run.phase === "running" && !run.deferredTerminalPhase) settleRun(run, "completed");
+      run.helpersWorking = work.helpersWorking;
+      if (agentAttentionPhase(run) === before) continue;
+      markRunUpdated(run);
+      run.statusSinceAt = run.lastActiveAt;
+      if (isTerminalPhase(run.phase)) recentRuns.set(run.sessionId, snapshotRun(run));
+      changed = true;
+    }
+    return changed;
+  };
+
+  /** A helper's own events say when to ask (`applyLiveWork`), not what to show. */
   const onHelperEvent = (
     scopeKey: string,
     sessionId: string,
@@ -1045,7 +1054,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       return;
     }
     if (run.phase === "starting") setRunPhase(run, "running");
-    const atRest = isTerminalPhase(run.phase);
+    const atRest = isTerminalPhase(run.phase) && !run.helpersWorking;
     if (!atRest) markRunUpdated(run);
     // Steady progress of a run already shown as working is no news.
     const steady = event.type === "subagent_progress" && !isSubagentStandbyProgress(event) && !atRest && run.metaResolved;
@@ -1151,6 +1160,8 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     includeRoster: boolean,
     messages: readonly StoredUserMessage[] = messagesForPublish(nowMs),
   ): Promise<AttentionItem[]> => {
+    // A reader can ask between two flushes; the next one then publishes the change.
+    if (applyLiveWork()) scheduleFlush(false);
     const accountOwnerId = deps.getAccountOwnerId?.()?.trim() || null;
     return await projectAttentionItems({
       nowMs,
@@ -1564,12 +1575,10 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     let metaChanged = false;
     const asyncRefreshes: Array<Promise<void>> = [];
     for (const run of runs.values()) {
-      if (run.kind !== "chat") continue;
-      if (applyHelperWork(run)) metaChanged = true;
-      if (!run.metaResolved) continue;
+      if (run.kind !== "chat" || !run.metaResolved) continue;
       // A finished run cannot be renamed into something else the user is
       // waiting on, and a terminal row does not render the planning glyph.
-      if (isTerminalPhase(run.phase)) continue;
+      if (isTerminalPhase(run.phase) && !run.helpersWorking) continue;
       if (nowMs - run.chatMetaCheckedAt < CHAT_META_REFRESH_MS) continue;
       const scope = scopes.get(run.scopeKey);
       const chat = scope?.agentChatService;
@@ -2047,11 +2056,12 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   };
 
   const flush = async (presenceOnly = false): Promise<void> => {
+    const workChanged = applyLiveWork();
     const nowMs = now();
     pruneRuns(nowMs);
     prunePrActivities(nowMs);
     await resolveMissingMeta();
-    const metaChanged = await refreshChatRunMeta(nowMs);
+    const metaChanged = await refreshChatRunMeta(nowMs) || workChanged;
     const attentionPublishResult = await publishActivity(nowMs, presenceOnly && !metaChanged);
     const accountAttentionPublished = attentionPublishResult === "published";
     // Before the phone gate: the desktop is told even when no phone is paired.
