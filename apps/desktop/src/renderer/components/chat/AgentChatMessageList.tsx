@@ -362,7 +362,6 @@ import {
   deriveStaleInterruptReceiptsIncremental,
   detectTailOnlyTextGrowth,
   patchTailRow,
-  tailStaysNewerThan,
 } from "./chatTranscriptTailPatch";
 
 export { deriveTranscriptToolActivity, deriveTurnStartedAtMs, stabilizeTranscriptToolActivity } from "./chatTranscriptPresentation";
@@ -8752,11 +8751,7 @@ function AgentChatMessageListMain({
       && prev.presentedRows === presentedStage.prevRows
       && prev.hasOlderHistory === hasOlderHistory
       && prev.proofArtifacts === proofArtifacts
-      && tailStaysNewerThan(
-        tailGrowthInfo.prevTail,
-        tailGrowthInfo.nextTail,
-        proofArtifacts.map((artifact) => Date.parse(artifact.createdAt)),
-      )
+      && (proofArtifacts.length === 0 || tailGrowthInfo.prevTail?.timestamp === tailGrowthInfo.nextTail?.timestamp)
       && prev.answerCitedProofIds === answerCitedProofIds
       && prev.actionShownProofIds === actionShownProofIds
     ) {
@@ -8862,22 +8857,17 @@ function AgentChatMessageListMain({
   }, [allGroupedRows, allGroupedStage, presentedRows, presentedStage, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, tailGrowthInfo]);
   const turnProofByRowKey = turnProofTimeline.byDoneRowKey;
   // Sources the agent used per turn: the turn-end chip and the fold count.
-  // A turn's list keeps its identity while its sources are unchanged, and so
-  // does the map: `groupedStage` and the row renderer both compare it, so a new
-  // map for each streaming delta would build and render the whole thread again.
+  // A turn's list keeps its identity while its sources are unchanged, so a
+  // streaming delta does not re-render every memoized turn-end row.
   const turnSourcesCacheRef = useRef<Map<string, ChatSource[]>>(new Map());
   const turnSourcesByTurnId = useMemo(() => {
     const previous = turnSourcesCacheRef.current;
     const next = new Map<string, ChatSource[]>();
     const derived = chatSources ?? deriveChatSources(events, { provider: sessionProvider });
-    let changed = derived.byTurn.size !== previous.size;
     for (const [turnId, list] of derived.byTurn) {
       const prior = previous.get(turnId);
-      const kept = prior && sameChatSourceList(prior, list) ? prior : list;
-      if (kept !== prior) changed = true;
-      next.set(turnId, kept);
+      next.set(turnId, prior && sameChatSourceList(prior, list) ? prior : list);
     }
-    if (!changed) return previous;
     turnSourcesCacheRef.current = next;
     return next;
   }, [chatSources, events, sessionProvider]);
@@ -8934,11 +8924,7 @@ function AgentChatMessageListMain({
       && prevDeps.showStreamingIndicator === showStreamingIndicator
       && prevDeps.turnFolds === turnFolds
       && prevDeps.unreadSince === unreadSince
-      && (unreadSince == null || tailStaysNewerThan(
-        tailGrowthInfo.prevTail,
-        tailGrowthInfo.nextTail,
-        [unreadSince.sinceMs, unreadSince.openedAtMs],
-      ))
+      && (unreadSince == null || tailGrowthInfo.prevTail?.timestamp === tailGrowthInfo.nextTail?.timestamp)
       && prevDeps.wakeChainByAnchorKey === wakeChainByAnchorKey
       && prevDeps.wakeChains === wakeChains
       && prevDeps.wakeTurnFoldIdByTurnEndKey === wakeTurnFoldIdByTurnEndKey
