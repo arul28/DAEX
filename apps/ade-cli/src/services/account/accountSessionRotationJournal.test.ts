@@ -94,13 +94,15 @@ describe("account session rotation journal", () => {
    */
   it("refuses to begin behind a live, fresh peer", () => {
     const store = createStore();
-    writeEntry(store);
     const { journal, actions } = buildJournal(store, { pidAlive: (pid) => pid === PEER_PID });
-
+    // The clock went back while the peer refreshes.
+    writeEntry(store, { startedAt: new Date(NOW_MS + 2_000).toISOString() });
+    expect(journal.tryBegin(BEGIN).kind).toBe("peer_in_flight");
+    writeEntry(store);
     expect(journal.tryBegin(BEGIN).kind).toBe("peer_in_flight");
     // The peer's entry is left exactly as it was, and the refusal is reported.
     expect(readEntry(store)).toMatchObject({ pid: PEER_PID, source: "desktop" });
-    expect(actions()).toEqual(["rotation_journal_interrupted"]);
+    expect(actions()).toEqual(["rotation_journal_interrupted", "rotation_journal_interrupted"]);
   });
 
   it("takes over a dead peer's entry as an interrupted rotation", () => {

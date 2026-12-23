@@ -3260,6 +3260,8 @@ export function createAccountAuthService(args: {
               });
               throw error;
             }
+            // A peer won, and could only keep its new pair in the spare file.
+            if (recoverUnsavedRotation(refreshSnapshot)) return null;
             const marked = markStoredSessionRejectedIfExact(
               refreshSnapshot.raw,
               refreshSnapshot.session,

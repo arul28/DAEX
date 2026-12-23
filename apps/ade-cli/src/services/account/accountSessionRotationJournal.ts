@@ -189,9 +189,8 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
       return { kind: "already_ours" };
     }
     const peerAgeMs = args.now() - Date.parse(existing.startedAt);
-    const peerFresh = Number.isFinite(peerAgeMs)
-      && peerAgeMs >= 0
-      && peerAgeMs < ROTATION_JOURNAL_PEER_MAX_AGE_MS;
+    // Negative after the clock was set back: the peer can still be at work.
+    const peerFresh = Math.abs(peerAgeMs) < ROTATION_JOURNAL_PEER_MAX_AGE_MS;
     if (existing.pid !== args.pid && peerFresh && ownerRuns(existing)) {
       return { kind: "peer_in_flight", entry: existing };
     }
