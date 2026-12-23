@@ -764,8 +764,9 @@ const BARE_APP_VERSION_ALLOWED = new Set([
 const APP_GET_VERSION = /\bapp\s*(?:\?\.|\.)\s*getVersion\b/g;
 // What may stand directly before a read: the wrapper's open paren, then
 // optionally a `typeof app?.getVersion === "function"` guard.
-const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\(\s*(?:typeof\s+(?:app\??\.getVersion\s*===\s*["']function["']\s*\?\s*)?)?$/;
-const QUOTED_TEXT = /(["'])(?:\\.|(?!\1)[^\\\n])*\1/g;
+const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\s*\(\s*(?:typeof\s+(?:app\??\.getVersion\s*===\s*["']function["']\s*\?\s*)?)?$/;
+// Text between quotes or backticks on one line.
+const QUOTED_TEXT = /`(?:\\.|[^`\\\n])*`|(["'])(?:\\.|(?!\1)[^\\\n])*\1/g;
 
 /**
  * `app.getVersion()` is the version of the `.app` / `ADE.exe` on disk. A fast
@@ -781,9 +782,10 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
       if (text.search(APP_GET_VERSION) < 0) continue;
       const rel = path.relative(root, file).replaceAll(path.sep, "/");
       if (BARE_APP_VERSION_ALLOWED.has(rel)) continue;
-      // A mention inside plain quotes is text; a `${...}` in a template is code.
+      // A mention in plain text is not a read. Text with a brace stays: a
+      // template's `${...}` is code, and a quote pair can sit inside a template.
       const code = withoutComments(text).replace(QUOTED_TEXT, (quoted) =>
-        quoted.includes("getVersion") && !quoted.includes("${") ? '""' : quoted);
+        quoted.includes("getVersion") && !/[{}]/.test(quoted) ? '""' : quoted);
       for (const match of code.matchAll(APP_GET_VERSION)) {
         if (APP_VERSION_WRAPPER.test(code.slice(Math.max(0, match.index - 200), match.index))) continue;
         const line = code.slice(code.lastIndexOf("\n", match.index) + 1).split("\n", 1)[0].trim();

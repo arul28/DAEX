@@ -88,7 +88,7 @@ export function registerMusicIpc(args: {
     hostExecutable,
     isPackaged: app.isPackaged,
     userDataDir: musicDir,
-    appVersion: effectiveAppVersion(app.getVersion()),
+    appVersion: () => effectiveAppVersion(app.getVersion()),
     tokens,
     credentials: args.credentials,
     volume: settings.volumeFor("apple"),

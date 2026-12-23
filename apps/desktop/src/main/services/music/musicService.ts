@@ -142,7 +142,8 @@ export function createMusicService(args: {
   hostExecutable: string | null;
   isPackaged: boolean;
   userDataDir: string;
-  appVersion: string;
+  /** Read at each host start: an update can replace the version while the app runs. */
+  appVersion: () => string;
   tokens: DeveloperTokenProvider;
   credentials: AsyncCredentialStore;
   /**
@@ -445,7 +446,7 @@ export function createMusicService(args: {
           developerToken: developer.token,
           userToken: userToken ?? undefined,
           volume: state.playback.volume,
-          appBuild: args.appVersion,
+          appBuild: args.appVersion(),
         });
         host = h;
         state.host = { status: "running", pid: h.pid, unloadAt: null };
