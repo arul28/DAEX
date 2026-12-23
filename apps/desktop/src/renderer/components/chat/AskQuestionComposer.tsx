@@ -427,7 +427,7 @@ export function AskQuestionComposer({
   const tabsRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
     tabsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [safePage]);
+  }, [safePage, folded]);
 
   /* Moving on needs no answer: every question can be come back to. Sending does. */
   const skippedPage = isLast && !canSend
