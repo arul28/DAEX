@@ -53,8 +53,12 @@ const settings = (dir: string) => {
 describe("a project's settings in DAEX's home", () => {
   it("come over once from the project folder, and the old file stays for an older DAEX", () => {
     usedProject();
+    // That DAEX took these over already; the person removed some since.
+    write(path.join(root, ".ade", "ade.yaml"), "version: 1\nbrowser:\n  linkOpenMode: external\n");
+    write(path.join(root, ".ade", "ade-yaml-imported"), "a hash\n");
     const home = open();
     expect(settings(home)).toContain("mine.png");
+    expect(fs.existsSync(path.join(home, "ade.yaml"))).toBe(false);
     expect(fs.existsSync(path.join(root, ".ade", "local.yaml"))).toBe(true);
 
     write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: later.png\n");
@@ -136,6 +140,22 @@ describe("a project's settings in DAEX's home", () => {
     const home = open();
     expect(fs.readdirSync(keys).sort()).toEqual([".gitignore", path.basename(home)]);
     if (linked) expect(fs.readFileSync(path.join(outside, ".gitignore"), "utf8")).toBe("kept");
+  });
+
+  it("do not go to a project whose data folder is a link to another project's", () => {
+    usedProject();
+    const home = open();
+    const keys = path.join(root, ".ade", "project-keys");
+    const left = fs.readdirSync(keys).sort();
+    const other = path.join(scratch, "other");
+    fs.mkdirSync(other);
+    fs.symlinkSync(path.join(root, ".ade"), path.join(other, ".daex"), process.platform === "win32" ? "junction" : "dir");
+    const linked = open(other, false);
+    expect(linked).not.toBe(home);
+    expect(settings(linked)).toBeNull();
+    expect(open(other, false)).toBe(linked);
+    expect(fs.readdirSync(keys).sort()).toEqual(left);
+    expect(open()).toBe(home);
   });
 
   it("follow a renamed folder, and a copied folder starts with its own copy of them", () => {

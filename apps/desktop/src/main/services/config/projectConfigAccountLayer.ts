@@ -697,10 +697,10 @@ export function createProjectConfigAccountLayer(args: {
             // Not joined (too large, or refused): this computer's list goes
             // to a notice below, before `mirror` replaces it.
           }
-          if (!pending.conflicts.some((entry) => entry.row === key.row)) {
-            pending.conflicts.push({ row: key.row, localValue: local });
-            result.conflicts.push(key.row);
-          }
+          // The newest value: a person can change it, signed out, while an earlier notice waits.
+          const others = pending.conflicts.filter((entry) => entry.row !== key.row);
+          if (others.length === pending.conflicts.length) result.conflicts.push(key.row);
+          pending.conflicts = [...others, { row: key.row, localValue: local }];
         } catch (error) {
           args.logger.warn("projectConfig.account_move_failed", { key: key.row, error: error instanceof Error ? error.name : "unknown" });
         }

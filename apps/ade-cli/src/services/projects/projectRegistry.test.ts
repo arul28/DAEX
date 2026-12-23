@@ -83,6 +83,9 @@ describe("ProjectRegistry", () => {
     fs.writeFileSync(inTheWay, "");
     expect(current.importStrandedSiblingList()).toBe(0);
     expect(current.findByRootPath(added)).toBeNull();
+    // Nor does it start without them when a person adds it meanwhile.
+    expect(() => current.add(added)).toThrow();
+    expect(current.findByRootPath(added)).toBeNull();
     fs.rmSync(inTheWay);
     expect(current.importStrandedSiblingList()).toBe(1);
     expect(fs.readFileSync(path.join(findProjectHome(record.rootPath, currentHome)!, "local.yaml"), "utf8")).toBe("version: 1\n");

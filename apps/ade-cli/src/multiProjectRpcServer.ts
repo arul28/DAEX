@@ -125,6 +125,7 @@ import {
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
+import { addProjectFolder } from "./services/projects/renamedFolder";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -5996,7 +5997,7 @@ export function createMultiProjectRpcRequestHandler(
         );
       }
       const requestedName = readRequestedProjectDisplayName(params);
-      const added = await withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
+      const added = await withRequestedDisplayName(await addProjectFolder(projectRegistry, rootPath, readProjectRegistrationIntent(params)), requestedName);
       // A caller that only needs the project id (the desktop opening a project)
       // asks for no icon: resolving one starts a worker process, and a cold one
       // held every project open for up to its 750 ms budget. Every other
@@ -6024,7 +6025,7 @@ export function createMultiProjectRpcRequestHandler(
       // the project list included); only a new folder is registered here.
       const record = known
         ?? projectRegistry.findByRootPath(folder)
-        ?? projectRegistry.add(folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+        ?? await addProjectFolder(projectRegistry, folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
       const answer = await addRegisteredProjectToAccount(record);
       if (!answer.ok) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, answer.message, { code: answer.code });
       return answer;

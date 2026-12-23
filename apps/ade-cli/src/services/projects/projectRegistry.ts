@@ -608,6 +608,14 @@ export class ProjectRegistry {
     return imported.length;
   }
 
+  /** A project that `importStrandedSiblingList` left out because its settings could not be copied, now added by hand: they come first, or this throws. */
+  private copyWaitingSettings(projectId: ProjectId, rootPath: string): void {
+    const waiting = projectsWaitingForSiblingImport(path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER));
+    const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
+    if (!sibling || !waiting?.includes(projectId)) return;
+    copyProjectHomeFrom(path.join(path.dirname(this.layout.adeDir), sibling), rootPath, this.layout.adeDir);
+  }
+
   /**
    * The record registered at exactly `rootPath`, compared the way the OS
    * compares paths. Unlike `findByRootPath` it does not fold a lane worktree
@@ -681,7 +689,10 @@ export class ProjectRegistry {
     // Before the record: a project with a record and no folder in DAEX's home
     // is one an older DAEX had, and the host that opens it brings its settings
     // over (`projectHome.ts`). A new project has none to bring.
-    if (!known && !hadBefore) openProjectHome(normalized, { known: false, machineDir: this.layout.adeDir });
+    if (!known && !hadBefore) {
+      this.copyWaitingSettings(projectId, normalized);
+      openProjectHome(normalized, { known: false, machineDir: this.layout.adeDir });
+    }
     this.recordDatabaseIfPresent(projectId, normalized);
     // Outside the lock: it can start git, which can take seconds. The folder's
     // origin replaces the saved one, so the file follows a changed origin.

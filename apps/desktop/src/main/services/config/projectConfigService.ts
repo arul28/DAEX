@@ -2929,17 +2929,13 @@ function validateEffectiveConfig(
     const overrideCwd = policy.overrides.cwd;
     if (overrideCwd) {
       const absCwd = path.isAbsolute(overrideCwd) ? overrideCwd : path.join(projectRoot, overrideCwd);
-      if (!isDirectory(absCwd)) {
-        issues.push({ path: `${p}.overrides.cwd`, message: `cwd override does not exist: ${overrideCwd}` });
-      } else if (!isPathWithinProjectRoot(projectRoot, absCwd)) {
+      if (!isPathWithinProjectRoot(projectRoot, absCwd, { allowMissing: true })) {
         issues.push({ path: `${p}.overrides.cwd`, message: `cwd override must stay within the project root: ${overrideCwd}` });
       }
     }
-    for (const suiteId of policy.overrides.testSuiteIds ?? []) {
-      if (!suiteIds.has(suiteId)) {
-        issues.push({ path: `${p}.overrides.testSuiteIds`, message: `Unknown test suite id '${suiteId}'` });
-      }
-    }
+    // Not checked: whether the folder and the `testSuiteIds` exist. The rule
+    // follows the account, and this checkout can lack what another computer
+    // has. A run looks for both in its own lane (`testService.ts`).
     const portRange = policy.overrides.portRange;
     if (portRange) {
       if (!Number.isInteger(portRange.start) || portRange.start <= 0) {
@@ -3732,7 +3728,9 @@ export function createProjectConfigService({
     // Read the file itself, not the cached parse: the cache is keyed on stat
     // identity, which a same-size edit inside the clock's resolution keeps.
     const baseLocalHash = typeof candidate.baseLocalHash === "string" ? candidate.baseLocalHash : null;
-    if (baseLocalHash && localHashOf(readLocalTextFromDisk(localPath)) !== baseLocalHash) {
+    // Also when it is empty: DAEX Web shows a config without settings, and with
+    // no hash, when a read fails. A save from it would remove every setting.
+    if (baseLocalHash !== null && localHashOf(readLocalTextFromDisk(localPath)) !== baseLocalHash) {
       cachedLocalFile = null;
       logger.info("projectConfig.save.changedOnDisk", { localPath });
       throw changedOnDiskError();

@@ -37139,7 +37139,8 @@ async function runServe(
   const registerHeadlessMobileProject = async (
     rootPath: string,
   ): Promise<SyncMobileProjectSummary> => {
-    const record = projectRegistry.add(rootPath, {
+    const { addProjectFolder } = await import("./services/projects/renamedFolder");
+    const record = await addProjectFolder(projectRegistry, rootPath, {
       catalogVisibility: "recent",
       registrationSource: "mobile",
     });
@@ -42196,13 +42197,14 @@ function isFailedServiceManagerResult(value: unknown): boolean {
 async function runInit(
   targetPath: string | null,
 ): Promise<{ project: unknown; registryPath: string }> {
-  const [{ resolveMachineAdeLayout }, { ProjectRegistry }] = await Promise.all([
+  const [{ resolveMachineAdeLayout }, { ProjectRegistry }, { addProjectFolder }] = await Promise.all([
     import("./services/projects/machineLayout"),
     import("./services/projects/projectRegistry"),
+    import("./services/projects/renamedFolder"),
   ]);
   const layout = resolveMachineAdeLayout();
   const registry = new ProjectRegistry(layout);
-  const project = registry.add(resolveCliPathArg(targetPath ?? process.cwd()), {
+  const project = await addProjectFolder(registry, resolveCliPathArg(targetPath ?? process.cwd()), {
     catalogVisibility: "recent",
     registrationSource: "cli-explicit",
   });

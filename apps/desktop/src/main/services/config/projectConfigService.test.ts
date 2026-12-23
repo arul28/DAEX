@@ -539,11 +539,16 @@ describe("projectConfigService - settings that follow the account", () => {
     expect(b.service.get().accountNotices).toEqual([expect.objectContaining({ key: "prs.pollIntervalSeconds" })]);
     store.refuse = false;
 
+    // Changed once more while signed out: the notice holds that value.
+    b.account.id = null;
+    b.edit((local) => { local.github.prPollingIntervalSeconds = 75; });
+    b.account.id = "user_1";
+    b.service.moveSettingsToAccount();
     const answered = b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
     expect(answered.accountNotices ?? []).toEqual([]);
-    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(75);
     // The other computer reads the applied value from the account.
-    expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBe(90);
+    expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBe(75);
 
     // Signed in as another account, the values the file got from the first
     // account are not this computer's own: nothing is copied to the new one.
@@ -569,6 +574,31 @@ describe("projectConfigService - settings that follow the account", () => {
     b.edit((local) => { local.laneOverlayPolicies = []; });
     a.service.moveSettingsToAccount();
     expect(ids(a)).toEqual([]);
+  });
+
+  it("an edit of a lane rule is kept when it names a suite or a folder that only one computer has, and never replaces the rules of another", () => {
+    const store = makeAccountStore();
+    const rule = (id: string, overrides: Record<string, unknown> = {}) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides });
+    // The suite holds a key, so it stays on its own computer.
+    const a = makeComputer("needs-a", store, {
+      laneOverlayPolicies: [rule("a")],
+      testSuites: [{ id: "unit", name: "Unit", command: ["npm", "test"], cwd: ".", env: { API_TOKEN: "not-a-real-token" } }],
+    });
+    const b = makeComputer("needs-b", store, {});
+    const rules = (computer: typeof a) => computer.service.getEffective().laneOverlayPolicies;
+    a.service.moveSettingsToAccount();
+    a.edit((local) => { local.laneOverlayPolicies[0].overrides = { testSuiteIds: ["unit"] }; });
+    expect(rules(a)[0]!.overrides.testSuiteIds).toEqual(["unit"]);
+    b.service.moveSettingsToAccount();
+    expect(rules(b)[0]!.overrides.testSuiteIds).toEqual(["unit"]);
+
+    fs.mkdirSync(path.join(a.root, "only-here"));
+    a.edit((local) => { local.laneOverlayPolicies[0].overrides.cwd = "only-here"; });
+    expect(rules(b)[0]!.overrides.cwd).toBe("only-here");
+    const c = makeComputer("needs-c", store, { laneOverlayPolicies: [rule("c")] });
+    expect(c.service.moveSettingsToAccount().conflicts).toEqual(["lanes.overlayPolicies"]);
+    expect(rules(c).map((policy) => policy.id)).toEqual(["a"]);
+    expect(rules(a).map((policy) => policy.id)).toEqual(["a"]);
   });
 
   it("never loses this computer's values: before the first move, to a stale mirror, or its own writable folders", () => {
@@ -695,6 +725,9 @@ describe("projectConfigService - settings that follow the account", () => {
       local: { ...stale.local, browser: { linkOpenMode: "external" } },
       baseLocalHash: stale.trust.localHash,
     })).toThrow(expect.objectContaining({ code: PROJECT_CONFIG_CHANGED_ON_DISK }));
+    // Nor one from the empty config that DAEX Web shows when it could not read this one.
+    expect(() => b.service.save({ shared: stale.shared, local: { version: 1 }, baseLocalHash: "" }))
+      .toThrow(expect.objectContaining({ code: PROJECT_CONFIG_CHANGED_ON_DISK }));
     expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(120);
 
     // Read again and re-applied, the save keeps the other computer's value.

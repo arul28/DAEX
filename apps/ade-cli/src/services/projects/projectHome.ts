@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
-import { isRealDirectory, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import { isAtOwnPlace, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { resolveMachineAdeDir } from "./machineLayout";
@@ -28,6 +28,7 @@ import { realpathIfExists } from "./projectRoots";
  *   settings, as a copied project folder always had.
  * A new clone in the place of an old one has neither, and starts empty. Where
  * the file system cannot identify a folder, the key alone tells them apart.
+ * A data folder that is a link to another place holds no key.
  *
  * Settings an older DAEX kept in the project come over once, at the first open
  * of a project this computer already had (`settingsFromProjectFolder`). The old
@@ -206,10 +207,14 @@ function cameWithComputer(machineDir: string, root: string): boolean {
   return roots.some((line) => line !== "" && pathsEqual(line, root));
 }
 
-/** The keys in the project's data folder that this computer has a folder for. */
+/**
+ * The keys in the project's data folder that this computer has a folder for.
+ * Only in the project itself: a data folder that is a link can lead to another
+ * project's, and the keys there are that one's.
+ */
 function keysInProject(machineDir: string, root: string): string[] {
   const dir = path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR);
-  if (!isRealDirectory(dir)) return [];
+  if (!isAtOwnPlace(root, dir)) return [];
   return (ifThere(() => fs.readdirSync(dir)) ?? []).filter((name) => readHome(machineDir, name));
 }
 
@@ -219,15 +224,19 @@ function keysInProject(machineDir: string, root: string): string[] {
  * a folder of its own, never through a link that is there.
  */
 function writeKeyInProject(root: string, key: string, replaced: string | null, logger: Logger | null): boolean {
-  const dir = path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR);
+  const dataDir = resolveProjectAdeDir(root);
+  const dir = path.join(dataDir, PROJECT_KEYS_DIR);
   const mark = path.join(dir, key);
   try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+      if (isAtOwnPlace(root, dataDir)) fs.mkdirSync(dir, { recursive: true });
+    }
+    if (!isAtOwnPlace(root, dir)) {
+      logger?.warn("project_home.key_not_written", { root, reason: "not_in_the_project" });
+      return false;
+    }
     if (!fs.existsSync(mark)) {
-      fs.mkdirSync(dir, { recursive: true });
-      if (!isRealDirectory(dir)) {
-        logger?.warn("project_home.key_not_written", { root, reason: "not_a_folder" });
-        return false;
-      }
       // Ignores itself too, also where an older DAEX writes the data folder's own list.
       writeFileAtomic(path.join(dir, ".gitignore"), "*\n", { renameOnly: true });
       fs.writeFileSync(mark, "", { flag: "wx" });
@@ -248,7 +257,11 @@ function writeKeyInProject(root: string, key: string, replaced: string | null, l
  */
 function settingsFromProjectFolder(root: string, logger: Logger | null): Map<string, Buffer> {
   const dir = resolveProjectAdeDir(root);
-  const names = isFile(path.join(dir, "ade.db")) ? FILES_FROM_PROJECT_FOLDER.filter((name) => isFile(path.join(dir, name))) : [];
+  // That DAEX took the settings of an `ade.yaml` it left in place already; a person can have removed some since.
+  const tookAdeYaml = isFile(path.join(dir, "ade-yaml-imported"));
+  const names = isFile(path.join(dir, "ade.db"))
+    ? FILES_FROM_PROJECT_FOLDER.filter((name) => isFile(path.join(dir, name)) && !(name === "ade.yaml" && tookAdeYaml))
+    : [];
   const files = new Map(names.map((name) => [name, fs.readFileSync(path.join(dir, name))]));
   logger?.info("project_home.imported", { root, files: names });
   return files;
@@ -325,13 +338,17 @@ export function relocateProjectHome(oldRoots: readonly string[], newRoot: string
   if (home) settleAt(machineDir, newRoot, home);
 }
 
-/** Brings the folder of the project at `root` over from another DAEX home (`importStrandedSiblingList`). After an error, a second call starts again. */
+/**
+ * Brings the folder of the project at `root` over from another DAEX home
+ * (`importStrandedSiblingList`). After an error, a second call starts again;
+ * after it came over, a call changes nothing, also when the project moved since.
+ */
 export function copyProjectHomeFrom(otherMachineDir: string, root: string, machineDir: string): void {
   const home = homeAtPath(otherMachineDir, root);
-  if (!home || homeAtPath(machineDir, root)) return;
+  if (!home || homeAtPath(machineDir, root) || readHome(machineDir, home.key)) return;
   const dir = path.join(homesDir(machineDir), home.key);
   copySettings(home.dir, dir);
+  fs.copyFileSync(pathPointer(otherMachineDir, root), pathPointer(machineDir, root));
   // Last, as in `createHome`: a copy that stopped halfway is no project's folder.
   saveAbout({ ...home, dir }, home.about);
-  fs.copyFileSync(pathPointer(otherMachineDir, root), pathPointer(machineDir, root));
 }
