@@ -127,8 +127,17 @@ it("pushes a folder that never uploaded although a cloud computer put the empty 
   await expect(operations(mine).push({ laneId: "main" })).rejects.toThrow();
   expect(git(mine, "log", "--format=%s")).toBe("mine");
   fs.rmSync(hook);
+  // A terminal has another branch checked out: its files stay here. And the lane's own branch gets a commit during the upload.
+  for (const name of ["later", "private"]) {
+    git(mine, "switch", "-q", "-c", name);
+    write(mine, `${name}.txt`, name);
+    git(mine, "add", `${name}.txt`);
+    git(mine, "commit", "-qm", name, `${name}.txt`);
+  }
+  fs.writeFileSync(hook, `#!/bin/sh\nrm "$0"\nenv -i PATH="$PATH" git -C "${mine}" update-ref refs/heads/trunk later\n`, { mode: 0o755 });
   await operations(mine).push({ laneId: "main" });
-  expect(git(remote, "show", "trunk:work.txt")).toBe("work");
+  expect(git(remote, "ls-tree", "--name-only", "trunk")).toBe("later.txt\nwork.txt");
+  expect(git(mine, "rev-parse", "trunk")).toBe(git(remote, "rev-parse", "trunk"));
   expect(git(mine, "status", "--porcelain")).toBe("A  open.txt");
 });
 

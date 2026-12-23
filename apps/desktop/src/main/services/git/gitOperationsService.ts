@@ -768,15 +768,15 @@ export function createGitOperationsService({
   // which never has it, sees no difference.
 
   /**
-   * How the lane and `ref` stand to each other in such a project: `apart` when
-   * they share no commit, `joined` when they do. Null for every other project,
-   * and when Git can't tell.
+   * How `own` (what the lane has checked out) and `ref` stand to each other in
+   * such a project: `apart` when they share no commit, `joined` when they do.
+   * Null for every other project, and when Git can't tell.
    */
-  const emptyStartRelation = async (lane: LaneInfo, ref: string): Promise<"apart" | "joined" | null> => {
+  const emptyStartRelation = async (lane: LaneInfo, ref: string, own = "HEAD"): Promise<"apart" | "joined" | null> => {
     const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
-    const shared = await git(["merge-base", "HEAD", ref]);
+    const shared = await git(["merge-base", own, ref]);
     if (shared.timedOut || shared.exitCode > 1) return null;
-    for (const side of ["HEAD", ref]) {
+    for (const side of [own, ref]) {
       if ((await git(["merge-base", "--is-ancestor", FIRST_COMMIT.oid, side])).exitCode === 0) return shared.exitCode === 0 ? "joined" : "apart";
     }
     return null;
@@ -813,20 +813,25 @@ export function createGitOperationsService({
     const ref = `refs/heads/${branch}`;
     const online = await runGitWithGithubAuthFallback(["ls-remote", "origin", ref], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
     if (online.exitCode !== 0 || online.stdout.trim() !== `${FIRST_COMMIT.oid}\t${ref}` || !await writeFirstCommit(lane.worktreePath)) return false;
-    if (await emptyStartRelation(lane, FIRST_COMMIT.oid) !== "apart") return false;
+    // The branch by its name, as the refused push had it: a terminal can have another one checked out by now.
+    if (await emptyStartRelation(lane, FIRST_COMMIT.oid, ref) !== "apart") return false;
     // DAEX makes this commit, so it carries DAEX's name: a computer with no Git name set can make it too.
     const [name, email] = [BRAND.NAME, "noreply@ade-app.dev"];
     const env = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
     const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000, env });
-    const head = (await git(["rev-parse", "--verify", "HEAD"])).stdout.trim();
-    const made = await git([
-      "-c", "commit.gpgsign=false", "commit-tree", `${head}^{tree}`, "-p", head, "-p", FIRST_COMMIT.oid, "-m", "Join the project's first commit",
-    ]);
-    if (made.exitCode !== 0) return false;
-    const joined = made.stdout.trim();
-    await runGitPushOrThrow(["push", "origin", `${joined}:${ref}`], { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
-    await git(["update-ref", "-m", "join the first commit", ref, joined, head]);
-    return true;
+    // Once more when the branch got a commit during the upload: that one goes on top of what is online now.
+    for (let onlineSha: string = FIRST_COMMIT.oid, tries = 0; tries < 3; tries += 1) {
+      const head = (await git(["rev-parse", "--verify", ref])).stdout.trim();
+      const made = await git([
+        "-c", "commit.gpgsign=false", "commit-tree", `${head}^{tree}`, "-p", head, "-p", onlineSha, "-m", "Join the project's first commit",
+      ]);
+      if (made.exitCode !== 0) return false;
+      const joined = made.stdout.trim();
+      await runGitPushOrThrow(["push", "origin", `${joined}:${ref}`], { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+      if ((await git(["update-ref", "-m", "join the first commit", ref, joined, head])).exitCode === 0) return true;
+      onlineSha = joined;
+    }
+    return false;
   };
 
   const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {

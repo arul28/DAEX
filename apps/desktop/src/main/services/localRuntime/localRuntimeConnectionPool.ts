@@ -3772,6 +3772,11 @@ export class LocalRuntimeConnectionPool {
     this.noteBrainHistory("update_window_ended", { reason });
   }
 
+  /** How long the pool still refuses connects for this app's own update; 0 when it does not. */
+  updateWindowRemainingMs(): number {
+    return Math.max(0, this.updateWindowUntilMs - Date.now());
+  }
+
   private isUpdateWindowActive(): boolean {
     // A brain update this app did not start -- `ade brain update`, or
     // "Update & restart" pressed on another machine -- removes and restarts the
