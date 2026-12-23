@@ -3524,7 +3524,21 @@ describe("browser sync connection and client", () => {
       if (envelope.type === "hello") {
         socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
       }
-      if (envelope.type === "chat_subscribe" && !("sinceSeq" in (envelope.payload as object))) {
+      const chatId = envelope.type === "chat_subscribe" ? (envelope.payload as { sessionId: string }).sessionId : null;
+      // The history of chat-held goes on from its position; chat-stale's was rewritten.
+      if (chatId === "chat-held" || chatId === "chat-stale") {
+        socket.serverSend({
+          type: "chat_subscribe",
+          requestId: envelope.requestId,
+          payload: {
+            sessionId: chatId,
+            capturedAt: new Date().toISOString(),
+            truncated: false,
+            events: [],
+            ...(chatId === "chat-held" ? { resumed: true } : { gap: true }),
+          },
+        });
+      } else if (envelope.type === "chat_subscribe" && !("sinceSeq" in (envelope.payload as object))) {
         socket.serverSend({
           type: "chat_subscribe",
           requestId: envelope.requestId,
@@ -3560,6 +3574,8 @@ describe("browser sync connection and client", () => {
     await completeRelayReadyV2AfterOpen(script.sockets, 0);
     await initialConnect;
     client.subscribeChat("chat-1", {}, {});
+    client.subscribeChat("chat-held", { sinceSequence: 7, generation: 2 }, {});
+    client.subscribeChat("chat-stale", { sinceSequence: 7, generation: 1 }, {});
     client.subscribeTerminal("term-1", {}, {});
     await flush();
     script.sockets[0].close(1006, "network");
@@ -3573,6 +3589,11 @@ describe("browser sync connection and client", () => {
       sessionId: "chat-1",
       sinceSeq: 5,
     });
+    const resentChat = (sessionId: string) => resent.find((envelope) => (
+      envelope.type === "chat_subscribe" && (envelope.payload as { sessionId: string }).sessionId === sessionId
+    ))?.payload;
+    expect(resentChat("chat-held")).toEqual({ sessionId: "chat-held", sinceSequence: 7, generation: 2 });
+    expect(resentChat("chat-stale")).toEqual({ sessionId: "chat-stale" });
     expect(resent.find((envelope) => envelope.type === "terminal_subscribe")?.payload).toMatchObject({
       sessionId: "term-1",
       sinceOffset: 42,

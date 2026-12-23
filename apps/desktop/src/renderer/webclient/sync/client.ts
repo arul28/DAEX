@@ -166,6 +166,8 @@ type ChatSubscription = {
   payload: SyncChatSubscribePayload;
   handlers: ChatHandlers;
   sinceSeq: number | null;
+  /** Where the history the caller holds ends, sent until a live row or a full snapshot gives a newer position. */
+  heldHistory: Pick<SyncChatSubscribePayload, "sinceSequence" | "generation"> | null;
   bindsActiveProject: boolean;
 };
 
@@ -1057,10 +1059,12 @@ export class AdeSyncClient {
 
   subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> = {}, handlers: ChatHandlers = {}): () => void {
     const existing = this.chatSubscriptions.get(sessionId);
+    const { sinceSequence, generation, ...payload } = opts;
     const subscription: ChatSubscription = {
-      payload: { ...opts, sessionId },
+      payload: { ...payload, sessionId },
       handlers,
       sinceSeq: existing?.sinceSeq ?? null,
+      heldHistory: sinceSequence != null ? { sinceSequence, generation } : null,
       bindsActiveProject: opts.projectId == null && opts.chatScope !== "personal" && opts.chatScope !== "bot",
     };
     this.chatSubscriptions.set(sessionId, subscription);
@@ -1808,7 +1812,10 @@ export class AdeSyncClient {
   private handleChatSnapshot(payload: SyncChatSubscribeSnapshotPayload): void {
     const subscription = this.chatSubscriptions.get(payload.sessionId);
     if (!subscription) return;
-    if (!payload.resumed) subscription.sinceSeq = null;
+    if (!payload.resumed) {
+      subscription.sinceSeq = null;
+      subscription.heldHistory = null;
+    }
     for (const event of payload.events) {
       const seq = (event as SyncChatEventPayload).seq;
       if (typeof seq === "number") subscription.sinceSeq = Math.max(subscription.sinceSeq ?? 0, seq);
@@ -2014,7 +2021,7 @@ export class AdeSyncClient {
           : subscription.payload.projectId ?? null,
         payload: {
           ...subscription.payload,
-          ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : {}),
+          ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : subscription.heldHistory),
         },
       });
     } catch (error) {

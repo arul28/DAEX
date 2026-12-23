@@ -834,6 +834,56 @@ describe("createAdeWebAdapter", () => {
     adapter.dispose();
   });
 
+  it("follows an opened chat from where its history ends, once, and never for a project that is gone", async () => {
+    fake.descriptors = descriptors(["chat.getSummary", "chat.openBundle", "chat.getChatEventHistory"]);
+    fake.commandResults.set("chat.getSummary", { sessionId: "chat-1" });
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const history = (sessionId: string, historyGeneration?: number) => ({
+      sessionId,
+      events: [
+        { ...chatEvent(sessionId, 0, "row"), sequence: 41 },
+        { ...chatEvent(sessionId, 0, "row"), sequence: 42 },
+        chatEvent(sessionId, 0, "unnumbered"),
+      ],
+      truncated: false,
+      ...(historyGeneration != null ? { historyGeneration } : {}),
+    });
+    const heldRead = () => {
+      let release!: (value: unknown) => void;
+      fake.commandResults.set("chat.openBundle", new Promise((resolve) => { release = resolve; }));
+      return release;
+    };
+
+    const release = heldRead();
+    const opened = adapter.ade.agentChat.openBundle!({ sessionId: "chat-1" } as never, TEST_PIN);
+    await adapter.ade.agentChat.getSummary({ sessionId: "chat-1" }, TEST_PIN);
+    expect(fake.chatSubscribeCalls).toEqual([]);
+    release({ history: history("chat-1", 3) });
+    await opened;
+    expect(fake.chatSubscribeCalls).toEqual([
+      { sessionId: "chat-1", opts: { maxBytes: 128 * 1024, sinceSequence: 42, generation: 3 } },
+    ]);
+
+    // An older host names no generation, and a failed read names nothing: the full snapshot.
+    fake.commandResults.set("chat.getChatEventHistory", history("chat-2"));
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-2" }, TEST_PIN);
+    fake.commandErrors.set("chat.getChatEventHistory", new Error("read failed"));
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-3" }, TEST_PIN).catch(() => {});
+    expect(fake.chatSubscribeCalls.slice(1)).toEqual([
+      { sessionId: "chat-2", opts: { maxBytes: 128 * 1024 } },
+      { sessionId: "chat-3", opts: { maxBytes: 128 * 1024 } },
+    ]);
+
+    const releaseLate = heldRead();
+    const openedLate = adapter.ade.agentChat.openBundle!({ sessionId: "chat-4" } as never, TEST_PIN).catch(() => null);
+    adapter.replaceProject({ ...project, rootPath: "/other" }, "project-2");
+    releaseLate({ history: history("chat-4", 1) });
+    await openedLate;
+    expect(fake.chatSubscribeCalls.some((call) => call.sessionId === "chat-4")).toBe(false);
+    adapter.dispose();
+  });
+
   it("rejects disconnected chat mutations instead of fabricating success", async () => {
     fake.descriptors = descriptors(["chat.send"]);
     fake.commandErrors.set(
