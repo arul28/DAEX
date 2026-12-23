@@ -168,6 +168,8 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
   /** The person asked just now, so control may be taken from another device. A renewal may not. */
   let mayTake = false;
   let asking = false;
+  /** The app session the grant is for. Null for a tab, and without a grant. */
+  let controlledApp: string | null = null;
   let failedRenewals = 0;
   let renewTimer: ReturnType<typeof setTimeout> | null = null;
   let lastInputAt = 0;
@@ -201,6 +203,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     if (renewTimer) clearTimeout(renewTimer);
     renewTimer = null;
     pending = [];
+    controlledApp = null;
     update({ controlling: false });
   };
 
@@ -241,6 +244,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       }
       mayTake = false;
       failedRenewals = 0;
+      controlledApp = asked.ticket?.sessionId ?? null;
       update({ controlling: true, controlRefused: false });
       again(RENEW_EVERY_MS);
       const now = Date.now();
@@ -343,6 +347,11 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     if (!mine.ticket.url) {
       redial("unsupported");
       return;
+    }
+    // Control was of the app that is gone. This one is asked for on its own.
+    if (controlledApp != null && controlledApp !== mine.ticket.sessionId) {
+      wantsControl = false;
+      dropControl();
     }
     openSocket(mine, mine.ticket.url, current);
   };

@@ -92,6 +92,8 @@ export function createSurfaceStreamService(deps: {
   /** Each lane's connected app, kept current by App Control's own events. */
   const apps = new Map<string, AppTarget>();
   const feeds = new Map<string, SurfaceFeed>();
+  /** The app session each App Control feed was opened for: its viewers' tickets name it. */
+  const shownApps = new Map<string, string>();
   const prepared = new Map<string, { video: Promise<SurfaceVideo>; timer: ReturnType<typeof setTimeout> }>();
   /** Feeds the relay asked for and has not read yet, by the url it was given. */
   const unread = new Map<string, SurfaceFeed>();
@@ -128,9 +130,18 @@ export function createSurfaceStreamService(deps: {
     const before = apps.get(laneId);
     const target = noteApp(laneId, session);
     live.targetChanged(key);
+    if (stopped) {
+      feed.end(surfaceNotRunning("The app was closed."));
+      return;
+    }
     // A reload drops the connection for a moment, and the feed waits that out.
-    if (stopped) feed.end(surfaceNotRunning("The app was closed."));
-    else if (target && target.endpoint !== before?.endpoint) feed.retarget();
+    if (!target) return;
+    const shown = shownApps.get(key) ?? target.sessionId;
+    shownApps.set(key, target.sessionId);
+    // The viewers' tickets name the old app. A new one names this app, so
+    // nobody drives it with control they took of the other.
+    if (shown !== target.sessionId) feed.end(surfaceNotRunning("Another app opened in this lane."));
+    else if (target.endpoint !== before?.endpoint) feed.retarget();
   };
 
   const unsubscribeEvents = deps.appControl?.subscribeEvents((event: AppControlEventPayload) => {
@@ -226,12 +237,16 @@ export function createSurfaceStreamService(deps: {
       open: (bitrateKbps) => openVideo(key, maxLongEdge, bitrateKbps ?? BITRATE_KBPS),
       stillPicture: () => stillPicture(key),
       onClosed: () => {
-        if (feeds.get(key) === feed) feeds.delete(key);
+        if (feeds.get(key) !== feed) return;
+        feeds.delete(key);
+        shownApps.delete(key);
       },
       debug: (event, data) => logger.debug(event, data),
     });
     feeds.get(key)?.end();
     feeds.set(key, feed);
+    const app = apps.get(laneOf(key) ?? "");
+    if (app) shownApps.set(key, app.sessionId);
     nextFeedId += 1;
     const url = `surface:${nextFeedId}`;
     unread.set(url, feed);
