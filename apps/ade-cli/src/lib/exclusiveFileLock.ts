@@ -21,26 +21,33 @@ import {
 /** The lock was still held by another owner when the wait budget ran out. */
 export class ExclusiveFileLockTimeoutError extends Error {}
 
-// A contended `open(..., "wx")` reports EEXIST -- on Windows too.
-//
-// This branch used to also treat EPERM/EACCES as contention, on the theory that
-// Windows leaves a delete-pending name behind after the holder's unlink. That
-// is FALSE for these locks: libuv opens with FILE_SHARE_DELETE, so unlink-while-
-// open succeeds immediately and the next `open(..., "wx")` succeeds too. A
-// 10-process contention run on Windows 11 26200 produced ONLY EEXIST, zero
-// mutual-exclusion violations, and no leaked lock file.
-//
-// Keeping EPERM/EACCES in here had a real cost: a GENUINE permission denial on
-// the lock directory (ACLs, EDR, a redirected profile) was retried as if it were
-// contention, so every caller burned the full wait and then reported a timeout
-// instead of the permission error the user could act on. EBUSY stays: it is what
-// a sharing-mode conflict from an antivirus scanner holding the file surfaces as,
-// and that one genuinely does resolve on its own.
-function isExclusiveFileLockContention(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  if (code === "EEXIST") return true;
-  if (process.platform !== "win32") return false;
-  return code === "EBUSY";
+/**
+ * A lock file that was just deleted while another process still has it open (a
+ * waiter that reads its owner, a virus scanner) keeps its name on Windows until
+ * the last one closes it. That takes a moment, and `open` is refused meanwhile.
+ */
+const BEING_DELETED_MS = 1_000;
+
+/**
+ * Says for one caller's wait which `open` errors mean "held, try again".
+ * EEXIST does, on Windows too, and there also EBUSY: a scanner has the file to
+ * itself. EPERM and EACCES on Windows are either a lock that is being deleted,
+ * or a real denial on the folder (ACLs, EDR, a redirected profile). Only time
+ * tells, so they count for a moment. Then the caller gets that error, which a
+ * person can act on, and not a timeout after the full wait.
+ */
+function lockContention(): (error: unknown) => boolean {
+  let deniedSinceMs: number | null = null;
+  return (error) => {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const isWindows = process.platform === "win32";
+    if (isWindows && (code === "EPERM" || code === "EACCES")) {
+      deniedSinceMs ??= performance.now();
+      return performance.now() - deniedSinceMs < BEING_DELETED_MS;
+    }
+    deniedSinceMs = null;
+    return code === "EEXIST" || (isWindows && code === "EBUSY");
+  };
 }
 
 type ExclusiveFileLockOptions = {
@@ -56,9 +63,10 @@ type ExclusiveFileLockOptions = {
 function tryClaimExclusiveFileLock(
   lockPath: string,
   deadline: number,
+  isContention: (error: unknown) => boolean,
   options: ExclusiveFileLockOptions & LockFileOptions,
 ): LockFileClaim | null {
-  const attempt = tryClaimLockFile(lockPath, isExclusiveFileLockContention, options);
+  const attempt = tryClaimLockFile(lockPath, isContention, options);
   if (!("heldError" in attempt)) return attempt;
   if (Date.now() < deadline) return null;
   throw new ExclusiveFileLockTimeoutError(
@@ -79,10 +87,11 @@ export async function withExclusiveFileLock<T>(
 ): Promise<T> {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + options.waitMs;
-  let claim = tryClaimExclusiveFileLock(lockPath, deadline, options);
+  const isContention = lockContention();
+  let claim = tryClaimExclusiveFileLock(lockPath, deadline, isContention, options);
   while (claim == null) {
     await new Promise((resolve) => setTimeout(resolve, 100));
-    claim = tryClaimExclusiveFileLock(lockPath, deadline, options);
+    claim = tryClaimExclusiveFileLock(lockPath, deadline, isContention, options);
   }
   try {
     return await task();
@@ -106,10 +115,11 @@ export function withExclusiveFileLockSync<T>(
 ): T {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + options.waitMs;
-  let claim = tryClaimExclusiveFileLock(lockPath, deadline, { ...options, heldBriefly: true });
+  const isContention = lockContention();
+  let claim = tryClaimExclusiveFileLock(lockPath, deadline, isContention, { ...options, heldBriefly: true });
   while (claim == null) {
     Atomics.wait(syncSleepCell, 0, 0, SYNC_RETRY_MS);
-    claim = tryClaimExclusiveFileLock(lockPath, deadline, { ...options, heldBriefly: true });
+    claim = tryClaimExclusiveFileLock(lockPath, deadline, isContention, { ...options, heldBriefly: true });
   }
   try {
     return task();
