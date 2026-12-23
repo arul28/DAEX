@@ -132,10 +132,15 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       deps.logger?.warn?.("daex_git_token.account_unavailable");
       return refuse("unreachable");
     }
-    if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
     if (!bearer) return refuse("signed_out");
+    if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
 
-    const machineKey = deps.getMachineKey()?.trim();
+    let machineKey = "";
+    try {
+      machineKey = deps.getMachineKey()?.trim() ?? "";
+    } catch {
+      deps.logger?.warn?.("daex_git_token.machine_key_unreadable");
+    }
     if (!machineKey) return refuse("unknown_machine");
     const url = `${baseUrl.replace(/\/+$/, "")}/account/projects/${encodeURIComponent(projectId)}/git-token`;
     const controller = new AbortController();
@@ -260,8 +265,8 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
   };
 
   const resolveProjectIdBySlug = async (slug: string): Promise<string | null> => {
-    const found = await resolveProjectId(slug);
-    return "id" in found ? found.id : null;
+    const found = await resolveProjectId(slug).catch(() => null);
+    return found && "id" in found ? found.id : null;
   };
 
   /** The token, or why there is none. Never rejects. */
@@ -290,8 +295,8 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       deps.logger?.warn?.("daex_git_token.project_lookup_failed", { scope });
       project = { refusal: daexGitTokenRefusal("unreachable") };
     }
-    if (signIn !== started) return refuse("sign_in_changed");
     if ("refusal" in project) return { ok: false, refusal: project.refusal };
+    if (signIn !== started) return refuse("sign_in_changed");
     return await requestTokenForProject(project.id, scope, { slug: cleanSlug, forceRefresh: options.forceRefresh });
   };
 
@@ -358,6 +363,7 @@ export type DaexGitTokenClient = ReturnType<typeof createDaexGitTokenClient>;
 type MachineAuth = {
   onSignedIn?(listener: () => void): () => void;
   onSignedOut?(listener: () => void): () => void;
+  getStatus?(): { signedIn: boolean; source?: string | null };
 };
 
 let machineAuth: MachineAuth | null = null;
@@ -384,7 +390,19 @@ export function getDefaultDaexGitTokenClient(): DaexGitTokenClient | null {
 // The credential broker survives closing any individual project runtime.
 export function machineGitTokenClient(auth: MachineAuth, deps: DaexGitTokenClientDeps): DaexGitTokenClient {
   if (machineAuth === auth && defaultClient) return defaultClient;
-  const client = createDaexGitTokenClient(deps);
+  const client = createDaexGitTokenClient({
+    ...deps,
+    getAccountAccessToken: async (options) => {
+      try {
+        return await deps.getAccountAccessToken(options);
+      } catch (error) {
+        // This very request can find out that the sign-in ended: that is signed out, not a lost network.
+        const status = auth.getStatus?.();
+        if (status && !status.signedIn && status.source !== "env-token") return null;
+        throw error;
+      }
+    },
+  });
   setDefaultDaexGitTokenClient(client);
   machineAuth = auth;
   const stopSignIn = auth.onSignedIn?.(client.clear);
