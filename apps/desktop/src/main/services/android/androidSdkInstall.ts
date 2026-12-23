@@ -687,18 +687,19 @@ async function downloadVerified(args: {
           continue;
         }
         if (!response.ok || !response.body) throw new Error(`the server answered ${response.status}`);
-        const sink = fs.createWriteStream(part, { flags: have > 0 ? "a" : "w" });
+        // A write that fails (a full disk) throws here, and the next attempt goes on from what is there.
+        const file = await fs.promises.open(part, have > 0 ? "a" : "w");
         let done = have;
         try {
           for await (const chunk of Readable.fromWeb(response.body as WebReadableStream<Uint8Array>, { signal: args.signal })) {
             const buffer = chunk as Buffer;
             hash.update(buffer);
             done += buffer.length;
-            if (!sink.write(buffer)) await new Promise<void>((resolve) => sink.once("drain", resolve));
+            await file.appendFile(buffer);
             args.onProgress(done, args.size || done);
           }
         } finally {
-          await new Promise<void>((resolve) => sink.end(resolve));
+          await file.close();
         }
       }
       const digest = hash.digest("hex");
