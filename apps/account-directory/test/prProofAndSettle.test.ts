@@ -266,6 +266,9 @@ describe("saved chats settle/unsettle (ADE-325)", () => {
 
     await save("c1:sub:b", "c1", "native_subagent");
     expect((await send("DELETE", "key-new/c1")).deleted).toBe(true);
+    // One a delete that failed part way left behind goes with the next delete of the chat.
+    await save("c1:sub:c", "c1", "native_subagent");
+    expect((await send("DELETE", "key-new/c1")).deleted).toBe(false);
     expect(rows("select chat_id from cloud_chat_copies order by chat_id")).toEqual([{ chat_id: "c2:sub:a" }, { chat_id: "child" }]);
     expect(r2.store.size).toBe(2);
   });

@@ -948,12 +948,17 @@ async function deleteObjectsUnder(bucket: R2Bucket, prefix: string): Promise<num
   }
 }
 
-/** Deletes the transcripts a chat's subagents saved beside it: rows of their own that no list shows (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`). */
-async function deleteSubagentCopies(env: CloudEnv, userId: string, machineKeys: string[], parentChatId: string): Promise<void> {
+/**
+ * Deletes the transcripts a deleted chat's subagents saved beside it: rows of
+ * their own that no list shows (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`). Only once
+ * the account has no copy of the chat: a move that ran meanwhile keeps both.
+ */
+async function deleteOrphanedSubagentCopies(env: CloudEnv, userId: string, parentChatId: string): Promise<void> {
   const rows = await env.DB.prepare(`
     select machine_key, chat_id from cloud_chat_copies
-    where user_id = ? and machine_key in (?, ?) and parent_chat_id = ? and spawn_kind = ?
-  `).bind(userId, machineKeys[0], machineKeys[1], parentChatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND).all<{ machine_key: string; chat_id: string }>();
+    where user_id = ? and parent_chat_id = ? and spawn_kind = ?
+      and not exists (select 1 from cloud_chat_copies where user_id = ? and chat_id = ?)
+  `).bind(userId, parentChatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, userId, parentChatId).all<{ machine_key: string; chat_id: string }>();
   for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false });
 }
 
@@ -975,10 +980,12 @@ export async function deleteSavedChat(
   if (!bucket && !options.allowMissingBucket) throw new Error("cloud_chats_bucket_missing");
   const row = await copyRow(env, userId, namedMachineKey, chatId)
     ?? (options.followMove === false ? null : await movedRow(env, userId, namedMachineKey, chatId));
-  if (!row) return false;
+  if (!row) {
+    // Deleted already; a delete that failed part way leaves its subagents' transcripts to this one.
+    if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
+    return false;
+  }
   const machineKey = row.machine_key;
-  // First, while the chat itself is still listed: a failure here leaves it to delete again. One can sit under the key the chat moved from.
-  if (options.followMove !== false) await deleteSubagentCopies(env, userId, [machineKey, row.forked_from_machine_key ?? machineKey], chatId);
   // The exact row's delete is the claim, before its parts go: a move that took the row since
   // keeps it under its new key, and its parts with it (a move leaves the parts where they are).
   // The same write records its prefix to sweep, so a sweep that fails is finished by the tick.
@@ -1003,6 +1010,7 @@ export async function deleteSavedChat(
   await deleteCapsule(env, userId, machineKey, chatId);
   if (row.forked_from_machine_key && row.forked_from_machine_key !== machineKey) await deleteCapsule(env, userId, row.forked_from_machine_key, chatId);
   await sweep(env, [{ key: row.r2_key, exact: false }]);
+  if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
   logCloud("cloud.chat_deleted", { userId, machineKey, chatId });
   return true;
 }
