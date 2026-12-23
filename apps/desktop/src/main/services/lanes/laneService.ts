@@ -55,7 +55,7 @@ import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./l
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
 import { changesAlreadyIn } from "../git/branchSafety";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
-import { isWithinDir, normalizeBranchName, parseDiffNameOnly, resolvePathWithinRoot } from "../shared/utils";
+import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
 import { isPathInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -10481,7 +10481,7 @@ export function createLaneService({
     async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean }> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
-      const hasFolder = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
+      const hasFolder = Boolean(row.worktree_path) && pathEntryExists(row.worktree_path);
       if (hasFolder && !(await isExpectedGitWorktreeRoot(row.worktree_path))) {
         throw new Error(`The lane's folder is not the git worktree ${BRAND.NAME} expects.`);
       }

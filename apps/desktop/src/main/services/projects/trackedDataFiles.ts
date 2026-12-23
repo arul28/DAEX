@@ -26,7 +26,7 @@ import { captureProblem } from "../../../shared/sentry/capture";
 import { knownGitExecutable, runGit } from "../git/git";
 import { GIT_CONFIG_OVERRIDE_ARGS, GIT_NO_PROMPT_ENV, GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
-import { getErrorMessage } from "../shared/utils";
+import { getErrorMessage, isEnoentError } from "../shared/utils";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
 
 const LIST_ARGS = [
@@ -76,8 +76,9 @@ function indexIdentity(projectRoot: string): string | null {
   try {
     const stat = fs.statSync(path.join(gitDir, "index"));
     return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-  } catch {
-    return null;
+  } catch (error) {
+    // An index that can't be read is not an empty one: git is asked, and its failure means unknown.
+    return isEnoentError(error) ? null : "unreadable";
   }
 }
 

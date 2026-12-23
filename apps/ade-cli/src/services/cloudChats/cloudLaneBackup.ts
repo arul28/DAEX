@@ -75,6 +75,7 @@ import {
   readHandoffWorkingTreeSha,
   refuseUnportablePaths,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
+import { pathEntryExists } from "../../../../desktop/src/main/services/shared/utils";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { adeDatabaseFingerprint } from "../projects/projectRoots";
@@ -745,6 +746,15 @@ type CachedLane = { laneId: string; laneName: string | null; worktreePath: strin
 /** `stamp`: the project's database as it was before the read; null when it was still being written. */
 type LaneCache = { v: 2; projects: Record<string, { stamp: string | null; lanes: CachedLane[] }> };
 
+/** A folder that can't be read counts as there: its lane then fails, and is not taken for its branch alone. */
+function surelyGone(folder: string): boolean {
+  try {
+    return !pathEntryExists(folder);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The lanes of every project on the computer, for the backup. A project
  * whose runtime is open is read from it, and the list is kept in a file; a
@@ -802,7 +812,7 @@ export function createBackupLaneLister(deps: {
         next.projects[project.projectId] = { stamp, lanes: rows };
         const key = runtime ? deps.projectKey(runtime.projectRoot) : null;
         for (const row of rows) {
-          if (!row.worktreePath || !fs.existsSync(row.worktreePath)) {
+          if (!row.worktreePath || surelyGone(row.worktreePath)) {
             if (row.branch && fs.existsSync(project.rootPath)) {
               lanes.push({ laneId: row.laneId, laneName: row.laneName, worktreePath: project.rootPath, folderGone: true, branch: row.branch, projectKey: key ?? deps.projectKey(project.rootPath) });
             } else {

@@ -59,7 +59,7 @@ import { CloudProviderError } from "../../../../desktop/src/main/services/adeClo
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
 import { prepareCloudComputerToStop } from "./cloudPrepareStop";
-import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
+import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
 import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
@@ -2403,7 +2403,7 @@ describe("cloud prepare-stop before a delete", () => {
     expect(cloudDeleteFreezeRefusal()).toBeNull();
     // A delete that never comes gives the computer back on its own.
     const last = await readComputerWorkForDelete({ readBusy: async () => ({ reasons: [] }), readWork });
-    expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS)).toBeNull();
+    expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_MOVE_DELETE_FREEZE_MS)).toBeNull();
     last.keepComputer?.();
   });
 });
