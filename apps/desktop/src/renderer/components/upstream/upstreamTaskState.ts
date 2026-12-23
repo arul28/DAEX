@@ -14,6 +14,8 @@ import { upstreamChatRoute, upstreamIssueKey, type UpstreamIssueRef } from "../.
 export type UpstreamTaskView = { task: CloudUpstreamTask; chat: AttentionItem | null; state: UpstreamTaskState };
 
 export type UpstreamTaskState =
+  /** Activity did not answer yet, so nothing says how the chat goes. */
+  | "checking"
   /** Its computer is on its way: no agent works yet. */
   | "starting"
   /** The launch failed. The chat page has the reason, Retry and Cancel. */
@@ -32,6 +34,7 @@ export type UpstreamTaskState =
   | "closed";
 
 export const UPSTREAM_TASK_STATE_TEXT: Record<UpstreamTaskState, string> = {
+  checking: "Checking",
   starting: "Starting",
   not_started: "Couldn't start",
   working: "Working",
@@ -50,8 +53,11 @@ const NO_ITEMS: AttentionItem[] = [];
 /** A new chat reports itself to Activity well within this time. */
 const FIRST_REPORT_MS = 10 * 60_000;
 
-/** `launch`: how this window sees the task's launch, which is newer than what the page read. */
-function stateOf(task: CloudUpstreamTask, chat: AttentionItem | null, launch: CloudUpstreamTask["launch"]): UpstreamTaskState {
+/**
+ * `launch`: how this window sees the task's launch, which is newer than what the page read.
+ * `answered`: Activity was read, or could not be: a chat that is missing is then really missing.
+ */
+function stateOf(task: CloudUpstreamTask, chat: AttentionItem | null, launch: CloudUpstreamTask["launch"], answered: boolean): UpstreamTaskState {
   if (task.pull?.state === "merged") return "merged";
   if (task.pull?.state === "closed") return "closed";
   const column = chat ? activityBoardColumn(chat) : null;
@@ -60,7 +66,9 @@ function stateOf(task: CloudUpstreamTask, chat: AttentionItem | null, launch: Cl
   if (task.pull) return task.pull.state === "draft" ? "draft" : "review";
   if (column) return column === "done" ? "ready" : "resting";
   if (launch === "failed") return "not_started";
-  return launch === "starting" || Date.now() - task.startedAt < FIRST_REPORT_MS ? "starting" : "resting";
+  if (launch === "starting") return "starting";
+  if (!answered) return "checking";
+  return Date.now() - task.startedAt < FIRST_REPORT_MS ? "starting" : "resting";
 }
 
 /** The chat says how the task goes while it moves; after that, the pull request does. */
@@ -83,6 +91,7 @@ export function useUpstreamTasks(tasks: readonly CloudUpstreamTask[]): UpstreamT
   const items = useActivityStore(useShallow((state) => (lanes.size
     ? Object.values(state.itemsById).filter((item) => laneOfTaskChat(item, lanes) != null)
     : NO_ITEMS)));
+  const answered = useActivityStore((state) => state.generatedAt !== null || state.availability !== null);
   const phases = useStore(chatLaunchStore, useShallow((state) => tasks.map((task) => state.entries[task.laneId]?.snapshot.phase ?? null)));
   return useMemo(() => {
     const chats = new Map<string, AttentionItem>();
@@ -96,10 +105,10 @@ export function useUpstreamTasks(tasks: readonly CloudUpstreamTask[]): UpstreamT
         const chat = chats.get(task.laneId) ?? null;
         const phase = phases[index];
         const launch = phase === "failed" ? "failed" : phase === "running" || phase === "awaiting-client" ? "starting" : task.launch;
-        return { task, chat, state: stateOf(task, chat, launch) };
+        return { task, chat, state: stateOf(task, chat, launch, answered) };
       })
       .sort((a, b) => Number(asksPerson(b.state)) - Number(asksPerson(a.state)) || b.task.startedAt - a.task.startedAt);
-  }, [items, lanes, phases, tasks]);
+  }, [answered, items, lanes, phases, tasks]);
 }
 
 /** A computer tells the server about its new pull request a moment after the chat stops. */

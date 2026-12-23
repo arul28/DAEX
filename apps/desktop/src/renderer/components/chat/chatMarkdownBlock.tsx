@@ -86,6 +86,12 @@ const MarkdownCodeRuntimeContext = createContext<MarkdownCodeRuntime>({
   streamingMermaidBodyRef: EMPTY_MERMAID_REF,
 });
 
+/**
+ * The link that a code span sits in. Its file name must not become a second
+ * link there: the outer link owns the click, the icon and the download.
+ */
+const EnclosingLinkContext = createContext<"file" | "site" | null>(null);
+
 function MarkdownCodeElement({
   className,
   children,
@@ -111,6 +117,7 @@ function MarkdownCodeElement({
     streamingMermaidBodyRef,
     onOpenWorkspacePath,
   } = useContext(MarkdownCodeRuntimeContext);
+  const enclosingLink = useContext(EnclosingLinkContext);
   const text = String(children ?? "");
   // remark-math hands formulas over as code with these classes.
   const classes = typeof className === "string" ? className.split(/\s+/) : [];
@@ -118,7 +125,7 @@ function MarkdownCodeElement({
     return <MathFormula tex={text} display={classes.includes("math-display")} />;
   }
   const isBlock = /\n/.test(text) || (typeof className === "string" && className.length > 0);
-  const workspacePath = isBlock ? null : inlineCodeWorkspacePath(text);
+  const workspacePath = isBlock || enclosingLink ? null : inlineCodeWorkspacePath(text);
   const language = typeof className === "string"
     ? (className.match(/language-([^\s]+)/)?.[1] ?? "text")
     : "text";
@@ -169,6 +176,8 @@ function MarkdownCodeElement({
     <WorkspacePathLink code neutral={neu} copyText={text.trim()} workspacePath={workspacePath} onOpen={() => openWorkspacePath(workspacePath)}>
       {children}
     </WorkspacePathLink>
+  ) : enclosingLink === "file" ? (
+    <code dir="auto" className="font-mono text-[length:calc(var(--chat-font-size)*11/14)]">{children}</code>
   ) : (
     <code
       // Isolated, so an identifier inside a right-to-left sentence keeps
@@ -755,7 +764,9 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     ),
     a: ({ children, href }) => {
       // Antigravity's own Swarm UI link: DAEX draws the swarm as its team board.
-      if (isSwarmBoardLink(href)) return <SwarmBoardLink>{children}</SwarmBoardLink>;
+      if (isSwarmBoardLink(href)) {
+        return <SwarmBoardLink><EnclosingLinkContext.Provider value="site">{children}</EnclosingLinkContext.Provider></SwarmBoardLink>;
+      }
       // An `ade://` link is a typed pointer (a lane, a PR, a chat). Draw it as
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;
@@ -769,7 +780,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       if (workspacePath) {
         return (
           <WorkspacePathLink code={false} neutral={neu} copyText={workspacePath.path} workspacePath={workspacePath} onOpen={() => openWorkspacePath(workspacePath)}>
-            {children}
+            <EnclosingLinkContext.Provider value="file">{children}</EnclosingLinkContext.Provider>
           </WorkspacePathLink>
         );
       }
@@ -795,7 +806,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
               : "text-accent underline decoration-accent/30 underline-offset-2 transition-colors hover:text-accent/80 hover:decoration-accent/50"
           }
         >
-          {children}
+          <EnclosingLinkContext.Provider value="site">{children}</EnclosingLinkContext.Provider>
         </ChatExternalLink>
       );
     },
