@@ -92,6 +92,8 @@ type Asked = {
   messageId: string | null;
   /** Only the person may answer it, in DAEX. */
   inApp: boolean;
+  /** Its choices are on their way out. Still set after a restart: the restart cut that off. */
+  sending?: true;
 };
 
 type State = {
@@ -217,6 +219,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
   let sendFailed: string | null = null;
+  /** The question whose choices this run is sending. */
+  let sendingAsk: Asked | null = null;
   const setups = new Map<string, Promise<ScoutTextingSetupResult>>();
 
   const load = (): State => {
@@ -343,6 +347,11 @@ export function createBotTexting(deps: BotTextingDeps) {
     stopTyping();
     // Saved before it is sent: an answer can beat the send's own reply.
     const asking: Asked = inApp ? { itemId, index: 0, answers: [], messageId: null, inApp } : { itemId, index, answers, messageId: null, inApp };
+    const step = inApp ? null : stepOf(request, index);
+    if (step?.options.length) {
+      asking.sending = true;
+      sendingAsk = asking;
+    }
     state.asked = asking;
     save();
     /** Kept and tried again when it fails; one the server refuses is asked anew at the next text. */
@@ -351,12 +360,12 @@ export function createBotTexting(deps: BotTextingDeps) {
       state.asked = null;
       save();
     };
-    if (inApp) return await askInWords(`I need you in ${BRAND.NAME} for this one: ${linkOf(botId)}`, `ask:${itemId}:app`);
-    const step = stepOf(request, index);
+    if (!step) return await askInWords(`I need you in ${BRAND.NAME} for this one: ${linkOf(botId)}`, `ask:${itemId}:app`);
     const key = `ask:${itemId}:${index}`;
     if (!step.options.length) return await askInWords(step.text, key);
     const sent = await send({ botId, kind: "choices", text: step.text, options: step.options, key });
-    if (state.asked !== asking) return;
+    if (disposed || state.asked !== asking) return;
+    delete asking.sending;
     // No choices to tap then: the same question in words, which an answer in words fits as well.
     if (!went(sent)) return await askInWords([step.text, ...step.options.map((option, at) => `${at + 1}. ${option}`)].join("\n"), `${key}:words`);
     asking.messageId = sent.messageId;
@@ -368,7 +377,11 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (disposed || !currentKey || !byText()) return;
     const host = await deps.host(botId);
     const request = openRequest(host);
-    if (request && pendingInputItemId(request) !== state.asked?.itemId) await ask(botId, request, 0, []);
+    if (!request) return;
+    const asked = state.asked;
+    if (pendingInputItemId(request) !== asked?.itemId) await ask(botId, request, 0, []);
+    // Cut off by a restart: the same step again, under the same key, so it can't arrive twice.
+    else if (asked.sending && asked !== sendingAsk) await ask(botId, request, asked.index, asked.answers);
   };
   const askSoon = (botId: BotId): void => {
     if (askTimer) return;

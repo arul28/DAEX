@@ -149,6 +149,18 @@ describe("texting a scout", () => {
     const answers = await Promise.all([w.setUp("user_a"), w.setUp("user_b", { phone: "+14155550102" })]);
     expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
     expect(w.photon.seats.size).toBe(1);
+
+    // A setup the server dropped halfway gives its spot back, wherever it stopped. One still running keeps it.
+    const one = world("1");
+    for (const [start, stopped] of [[NOW, "code = code"], [NOW + 120 * MINUTE, "code = null, code_expires_at = null"]] as const) {
+      await one.setUp("user_a", {}, start);
+      await one.env.DB.prepare(`update scout_texts set setup_at = ?, ${stopped}`).bind(start).run();
+      await one.cron(start + MINUTE);
+      expect((await one.status("user_b", start + MINUTE)).body).toEqual({ state: "hidden" });
+      await one.cron(start + 61 * MINUTE);
+      expect((await one.status("user_b", start + 61 * MINUTE)).body).toEqual({ state: "off" });
+      expect(one.photon.seats.size).toBe(0);
+    }
   });
 
   it("turns on only with the code from the phone that was entered, then sends the contact card", async () => {

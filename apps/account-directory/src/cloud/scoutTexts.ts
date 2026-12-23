@@ -305,8 +305,9 @@ async function writeSetting(env: RelayEnv, authorization: string, botId: string 
 
 /**
  * Frees the seat and forgets the phone. The relay hook stays for next time.
- * `asRead` (the cron's) only acts on the row as it was read, so a setup or a
- * text made meanwhile wins. A seat Photon didn't free is tried again by the cron.
+ * `asRead` (the cron's) only acts on the row as it was read, so a running setup or a
+ * text made meanwhile wins. A setup that was cut off doesn't: its claim runs out.
+ * A seat Photon didn't free is tried again by the cron.
  */
 async function turnOff(env: CloudEnv, row: Row, reason: OffReason, now: number, waitUntil?: CloudWaitUntil, asRead = false): Promise<void> {
   const claimed = await env.DB.prepare(`
@@ -314,8 +315,8 @@ async function turnOff(env: CloudEnv, row: Row, reason: OffReason, now: number, 
       code = null, code_expires_at = null, card_due = 0, card_tries = 0, turned_on_at = null, last_text_at = null, taken_at = null,
       told_offline_at = null, warned_first_at = null, warned_last_at = null, updated_at = ?1,
       problem = case when ?3 then coalesce(problem, 'expired') end, problem_at = case when ?3 then coalesce(problem_at, ?1) end
-    where user_id = ?2 ${asRead ? "and setup_at is null and updated_at = ?4 and last_text_at is ?5" : ""}
-  `).bind(now, row.user_id, reason === "unverified" ? 1 : 0, ...(asRead ? [row.updated_at, row.last_text_at] : [])).run();
+    where user_id = ?2 ${asRead ? "and (setup_at is null or setup_at < ?6) and updated_at = ?4 and last_text_at is ?5" : ""}
+  `).bind(now, row.user_id, reason === "unverified" ? 1 : 0, ...(asRead ? [row.updated_at, row.last_text_at, now - SETUP_MAX_MS] : [])).run();
   if (!claimed.meta?.changes) return;
   await env.DB.prepare("delete from scout_text_marks where user_id = ? and kind in ('poll', 'file')").bind(row.user_id).run();
   if (row.state !== "off") {
@@ -835,7 +836,7 @@ export async function runScoutTextsCron(env: CloudEnv, now: number, waitUntil?: 
   const quiet = CLOUD_SCOUT_TEXTS_QUIET_DAYS;
   const rows = (await env.DB.prepare(`
     select * from scout_texts where
-      (state = 'pending' and code_expires_at < ?1 and (setup_at is null or setup_at < ?10))
+      (state = 'pending' and coalesce(code_expires_at, 0) < ?1 and (setup_at is null or setup_at < ?10))
       or (state = 'off' and assignment_id is not null)
       or (state = 'on' and (
         (card_due > 0 and card_tries < ?2 and updated_at < case when card_tries < ?11 then ?3 else ?12 end)

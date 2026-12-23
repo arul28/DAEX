@@ -28,6 +28,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
+  /** Questions with choices that never get an answer from the server, while `hangs`. */
+  const line = { hangs: false, hung: 0 };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -53,6 +55,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
         scoutTexts: async () => account.texts,
         connectScoutTexts: async () => ({ hookId: HOOK }),
         sendScoutText: async (body: CloudScoutTextSend) => {
+          if (line.hangs && body.kind === "choices") {
+            line.hung += 1;
+            return await new Promise(() => {});
+          }
           if (body.kind !== "typing") sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
@@ -73,7 +79,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   let texting = start();
   let at = 1;
   return {
-    sent, open, chat, held, account,
+    sent, open, chat, held, account, line,
     texting: () => texting,
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
     /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
@@ -166,7 +172,7 @@ describe("texting a scout from its home computer", () => {
     await vi.waitFor(() => expect(scout.chat.sendMessage.mock.calls.map(([args]) => args.text)).toEqual(["deploy it", "yes"]));
   });
 
-  it("takes a tap for the open question only", async () => {
+  it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {
     const scout = setup();
     await scout.arrive({ id: "t1", text: "ship it" });
     scout.emit(read("t1"));
@@ -175,7 +181,11 @@ describe("texting a scout from its home computer", () => {
       questions: [{ id: "q", question: "Merge now?", options: [{ label: "Merge", value: "merge" }, { label: "Wait", value: "wait" }] }],
     } as unknown as PendingInputRequest);
     scout.open.push(question("q1"));
+    scout.line.hangs = true;
     scout.emit({ type: "structured_question", itemId: "q1" });
+    await vi.waitFor(() => expect(scout.line.hung).toBe(1));
+    scout.line.hangs = false;
+    scout.restart();
     await vi.waitFor(() => expect(scout.sent).toHaveLength(1));
     expect(scout.sent[0]).toMatchObject({ kind: "choices", text: "Merge now?", options: ["Merge", "Wait"] });
 

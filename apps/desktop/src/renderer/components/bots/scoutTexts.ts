@@ -32,6 +32,8 @@ export function useScoutTextsState(active: boolean, untilTexted = false): { text
   // A newer read replaces what the last change answered.
   useEffect(() => { if (state.status === "ready") setChanged(null); }, [state]);
   const texts = changed ?? state.data;
+  // Reading again drops a read that began before the change, which would bring the old answer back.
+  const onChange = useCallback((next: CloudScoutTexts) => { setChanged(next); retry(); }, [retry]);
   const waiting = active && untilTexted && pageShown && texts?.state === "pending";
   useEffect(() => {
     if (!waiting) return undefined;
@@ -41,7 +43,7 @@ export function useScoutTextsState(active: boolean, untilTexted = false): { text
   const error = texts ? null
     : state.status === "failed" ? state.message
       : state.status === "unsupported" ? `Update ${BRAND.NAME} to text a ${BRAND.BOT_NOUN}.` : null;
-  return { texts, error, onChange: setChanged };
+  return { texts, error, onChange };
 }
 
 /** The same, or null when there is nothing to show. */
