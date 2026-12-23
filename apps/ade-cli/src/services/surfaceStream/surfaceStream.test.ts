@@ -215,12 +215,14 @@ describe("which devices reach a surface", () => {
       const press = { t: "ptr", p: "down", x: 0.5, y: 0.5 };
 
       // The desktop's last command still runs. What the phone does waits for it,
-      // and is dropped when the tablet takes control before it could go out.
+      // and is dropped when the tablet takes control before it could go out, even
+      // when the tablet is done with it by then.
       const earlier = command("desktop:window-1", landing());
       await take(phonePass.viewerId, "phone");
       phone.send(press);
       const late = expect(command(peer("project-1", "phone"))).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
       await take(tabletPass.viewerId, "tablet");
+      await service.grant(TAB, { viewerId: tabletPass.viewerId, sessionId: null, renew: false, revoke: true }, peer("project-1", "tablet"));
       land();
       await Promise.all([earlier, late]);
       await settle();

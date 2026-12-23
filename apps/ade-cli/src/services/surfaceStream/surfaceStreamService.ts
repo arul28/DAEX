@@ -102,8 +102,8 @@ export function createSurfaceStreamService(deps: {
   const openViewers = new Map<string, { peerId: string | null; socket: ViewerSocket }>();
   /** The input commands each surface still runs, and the device each came from. */
   const commands = new Map<string, Set<{ device: string | null; done: Promise<unknown> }>>();
-  /** Surfaces somebody just took, until the commands of the other devices landed. */
-  const landings = new Map<string, Promise<unknown>>();
+  /** Surfaces a device just took, until the commands of the other devices landed. */
+  const landings = new Map<string, { device: string | null; landed: Promise<unknown> }>();
   /** The newest open of each surface. One that finishes after it is nobody's. */
   const openTurns = new Map<string, number>();
   let lastTurn = 0;
@@ -483,15 +483,17 @@ export function createSurfaceStreamService(deps: {
     };
   };
 
-  /** The caller has already checked that the asker is a controller. */
+  const controlTaken = () => surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
+
   const landOthersFirst = (key: string, device: string | null): void => {
     const earlier = [...commands.get(key) ?? []].filter((command) => command.device == null || command.device !== device);
     if (!earlier.length) return;
     const landed = withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
-    landings.set(key, landed);
+    const landing = { device, landed };
+    landings.set(key, landing);
     live.hold(key, landed);
     void landed.finally(() => {
-      if (landings.get(key) === landed) landings.delete(key);
+      if (landings.get(key) === landing) landings.delete(key);
     });
   };
 
@@ -499,10 +501,11 @@ export function createSurfaceStreamService(deps: {
   const assertMayDrive = (key: string, device: string | null): void => {
     const controller = live.controllerOf(key);
     if (controller && (device == null || device !== peerDevice(controller.peerId))) {
-      throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
+      throw controlTaken();
     }
   };
 
+  /** The caller has already checked that the asker is a controller. */
   const grant = async (target: SurfaceStreamTarget, request: SurfaceGrantRequest, peerId: string | null): Promise<SurfaceControlGrant> => {
     const { viewerId, renew } = request;
     const key = surfaceKey(target);
@@ -547,9 +550,10 @@ export function createSurfaceStreamService(deps: {
       const command = {
         device,
         done: landing
-          ? landing.then(() => {
-            // Somebody else may have taken control while this one waited.
-            assertMayDrive(key, device);
+          ? landing.landed.then(() => {
+            // Another device took control while this one waited, and may be done with it already.
+            const newest = landings.get(key);
+            if (newest && newest.device !== device) throw controlTaken();
             return run();
           })
           : run(),
