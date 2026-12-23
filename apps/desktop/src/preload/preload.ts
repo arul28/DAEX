@@ -16314,7 +16314,7 @@ const adeBridge = {
       pin,
       "work_tools",
       "sendBrowserTabInput",
-      { args },
+      { args: { ...args, clientId: surfaceStreamClientId } },
       async () => ({ ok: false }),
     ),
     /**

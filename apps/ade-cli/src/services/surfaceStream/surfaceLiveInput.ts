@@ -4,6 +4,7 @@ import {
   SURFACE_CONTROL_GRANT_TTL_MS,
   SURFACE_CONTROL_TAKEN_CODE,
   SURFACE_STREAM_VIEWER_UNKNOWN_CODE,
+  SURFACE_WHEEL_MAX_PICTURES,
   type SurfaceControlGrant,
   type SurfaceControlNote,
   type SurfaceInputEvent,
@@ -26,7 +27,7 @@ import { messageOf, surfaceError } from "./surfaceStreamErrors";
  *
  * Input goes out one batch at a time. What arrives while a batch is on its way
  * is folded (the newest move, the sum of the wheel turns), so a slow page gets
- * fewer, larger steps and never a queue of old ones.
+ * fewer, larger steps and not a queue of old ones.
  */
 
 /** Messages a second one viewer may send, with a burst for a flick or fast typing. */
@@ -102,7 +103,10 @@ function sameModifiers(a: { m?: readonly string[] }, b: { m?: readonly string[] 
 /** `next` folded into `last`, or null when both must be sent. */
 function folded(last: SurfaceInputEvent, next: SurfaceInputEvent): SurfaceInputEvent | null {
   if (last.t === "wheel" && next.t === "wheel" && sameModifiers(last, next)) {
-    return { ...next, dx: last.dx + next.dx, dy: last.dy + next.dy };
+    const dx = last.dx + next.dx;
+    const dy = last.dy + next.dy;
+    // The desktop reads each event again and cuts a longer turn short.
+    return Math.max(Math.abs(dx), Math.abs(dy)) <= SURFACE_WHEEL_MAX_PICTURES ? { ...next, dx, dy } : null;
   }
   if (last.t === "ptr" && next.t === "ptr" && last.p === "move" && next.p === "move" && sameModifiers(last, next)) return next;
   return null;
@@ -296,6 +300,12 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
 
     /** Whether somebody has control of the surface. */
     controlled: (key: string): boolean => surfaces.get(key)?.controller != null,
+
+    /** The device in control of the surface right now. Null for nobody. */
+    controllerOf(key: string): { peerId: string | null } | null {
+      const controller = surfaces.get(key)?.controller;
+      return controller && activeGrant(controller) ? { peerId: controller.peerId } : null;
+    },
 
     /** Ends the grant. A viewer that is gone has none, so that is a success too. */
     revoke(args: { viewerId: string; key: string; peerId: string | null }): SurfaceControlGrant {

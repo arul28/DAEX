@@ -26,7 +26,7 @@ export function createFrameBudget(now: () => number): FrameBudget {
   return {
     limit(kbps) {
       // What the last frame still owes was counted at the old rate.
-      if (rate && kbps) freeAt = now() + Math.max(0, freeAt - now()) * (rate / kbps);
+      if (rate && kbps) freeAt = now() + Math.min(MAX_HOLD_MS, Math.max(0, freeAt - now()) * (rate / kbps));
       rate = kbps;
     },
     spent(bytes) {

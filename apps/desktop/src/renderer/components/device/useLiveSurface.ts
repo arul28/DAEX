@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
-import type { SurfaceInputEvent, SurfaceStreamTarget } from "../../../shared/types/surfaceStream";
+import type { SurfaceStreamTarget } from "../../../shared/types/surfaceStream";
 import {
   createLiveSurfaceSession,
   INITIAL_LIVE_SURFACE_STATE,
@@ -23,8 +23,8 @@ export type LiveSurface = LiveSurfaceState & {
   /** The older view must run: this host, or this moment, has no live video. */
   needsFallback: boolean;
   setControl: (on: boolean) => void;
-  /** False when the live path did not take it: send it the older way. */
-  send: (event: SurfaceInputEvent) => boolean;
+  /** False when the live path did not take it: send it the older way. `now`: only when it goes out at once. */
+  send: LiveSurfaceSession["send"];
 };
 
 export function useLiveSurface(args: {
@@ -80,7 +80,7 @@ export function useLiveSurface(args: {
   }, [paused]);
 
   const setControl = useCallback((on: boolean) => sessionRef.current?.setControl(on), []);
-  const send = useCallback((event: SurfaceInputEvent) => sessionRef.current?.send(event) ?? false, []);
+  const send = useCallback<LiveSurfaceSession["send"]>((event, options) => sessionRef.current?.send(event, options) ?? false, []);
   const live = Boolean(surface && targetId) && supported;
   return {
     ...state,

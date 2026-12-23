@@ -27,7 +27,7 @@ const ANSWER_WAIT_MS = 60;
 /** Unanswered commands past which movement is dropped. Presses and keys never are. */
 const MAX_UNANSWERED = 48;
 const CONNECT_TIMEOUT_MS = 3_000;
-/** The first press waits this long to learn whether the window is hidden. */
+/** A press waits this long to learn whether the window is hidden. A page that answers takes about 1 ms. */
 const VISIBILITY_WAIT_MS = 300;
 /** A window that is replaced or let go gets this long to take the release of a held button. */
 const RELEASE_WAIT_MS = 1_000;
@@ -67,9 +67,7 @@ export function createAppControlLiveDriver(deps: {
 
   const open = async (endpoint: string): Promise<Connection> => {
     const client = await CdpClient.connect(endpoint, { timeoutMs: CONNECT_TIMEOUT_MS });
-    const connection: Connection = { endpoint, client, gesture: null, unanswered: 0, hidden: false };
-    await withTimeout(readHidden(connection), VISIBILITY_WAIT_MS);
-    return connection;
+    return { endpoint, client, gesture: null, unanswered: 0, hidden: false };
   };
 
   /** Lets the window go, and the button somebody still holds in it first. */
@@ -169,11 +167,14 @@ export function createAppControlLiveDriver(deps: {
       const endpoint = deps.endpointFor(laneId, sessionId);
       if (!endpoint || !picture || picture.viewportWidth <= 0 || picture.viewportHeight <= 0) return;
       const connection = await connectionFor(laneId, endpoint);
+      // Asked at each press: a window can be minimized or restored at any time.
+      if (events.some((event) => event.t === "ptr" && event.p === "down")) {
+        await withTimeout(readHidden(connection), VISIBILITY_WAIT_MS);
+      }
       const answers: Array<Promise<unknown>> = [];
       const clickHidden = (at: Point): void => {
         if (deps.clickHidden) answers.push(deps.clickHidden({ laneId, sessionId, ...at }).catch(() => {}));
       };
-      let pressed = false;
       for (const event of events) {
         const isMove = event.t === "ptr" && event.p === "move";
         if (isMove && connection.unanswered >= MAX_UNANSWERED) continue;
@@ -185,7 +186,6 @@ export function createAppControlLiveDriver(deps: {
           deps.debug("surface_stream.app_control_event_refused", { laneId, error: messageOf(error) });
           continue;
         }
-        pressed ||= event.t === "ptr" && event.p === "down";
         for (const [method, params] of commands) {
           connection.unanswered += 1;
           answers.push(connection.client.send(method, params).catch(() => {}).finally(() => {
@@ -193,8 +193,6 @@ export function createAppControlLiveDriver(deps: {
           }));
         }
       }
-      // For the next press: a window can be minimized or restored at any time.
-      if (pressed) void readHidden(connection);
       await withTimeout(Promise.all(answers), ANSWER_WAIT_MS);
     },
     /** Nobody drives the app any more. */

@@ -235,8 +235,9 @@ struct AppControlViewer: View {
       // The host's own video, or its pictures: each has its own subscription.
       .onChange(of: live.needsFallback) { _, fallback in
         // The video is back: control of the pictures becomes control of it.
-        let carries = !fallback && control.active && !control.isLive
-        if carries { control.end() }
+        // Of the same app only: the video may already show another one.
+        let carries = !fallback && !control.isLive && control.controlledAppSessionId.map { $0 == live.appSessionId } == true
+        if !fallback, !control.isLive { control.end(notice: carries ? nil : "Control ended. The app changed.") }
         updateLifecycle()
         if carries { live.takeControl() }
       }

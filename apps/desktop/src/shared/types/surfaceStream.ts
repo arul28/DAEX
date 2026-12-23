@@ -98,7 +98,7 @@ export const SURFACE_INPUT_TEXT_MAX_CHARS = 2_000;
 /** Longest message the host reads. */
 export const SURFACE_INPUT_MESSAGE_MAX_BYTES = 12 * 1024;
 /** One wheel message moves at most this many pictures. */
-const WHEEL_MAX_PICTURES = 4;
+export const SURFACE_WHEEL_MAX_PICTURES = 4;
 
 /**
  * One live input. Points and wheel distances are fractions of the picture, so
@@ -124,7 +124,7 @@ function fraction(value: unknown): number | null {
 function wheelDistance(value: unknown): number | null {
   if (value == null) return 0;
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  return Math.max(-WHEEL_MAX_PICTURES, Math.min(WHEEL_MAX_PICTURES, value));
+  return Math.max(-SURFACE_WHEEL_MAX_PICTURES, Math.min(SURFACE_WHEEL_MAX_PICTURES, value));
 }
 
 /** Null when the list names something that is not a modifier. */

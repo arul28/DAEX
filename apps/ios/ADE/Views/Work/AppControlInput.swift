@@ -390,6 +390,8 @@ final class AppControlInputController: ObservableObject {
     case "app_control_input_not_connected", "not_connected", "unsupported_action",
          "unsupported_command", "forbidden_command":
       end(notice: "Control ended. The app is no longer connected.")
+    case LiveSurfaceErrorCode.controlTaken:
+      end(notice: LiveSurfaceModel.ControlLoss.taken.message)
     case "app_control_input_invalid":
       notice = "The app couldn't take that."
     default:

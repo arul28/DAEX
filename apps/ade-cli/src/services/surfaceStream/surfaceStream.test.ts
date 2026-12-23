@@ -1,3 +1,5 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SURFACE_CONTROL_GRANT_TTL_MS,
@@ -9,6 +11,7 @@ import { LIVE_VIDEO_INPUT_BATCH_MAX } from "../../../../desktop/src/shared/types
 import { VIDEO_RECORD_TYPE_ACCESS_UNIT, VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
 import { createSurfaceFeed } from "./surfaceFeed";
 import { createSurfaceLiveInput } from "./surfaceLiveInput";
+import { createSurfaceStreamService } from "./surfaceStreamService";
 import type { SurfaceVideo } from "./surfaceVideo";
 
 beforeEach(() => {
@@ -155,6 +158,75 @@ describe("live input on a surface's stream socket", () => {
     await settle();
     expect(phases().at(-1)).toBe("up");
     expect(state.largestBatch).toBe(LIVE_VIDEO_INPUT_BATCH_MAX);
+  });
+});
+
+describe("which devices reach a surface", () => {
+  it("keeps the input commands of other devices out, and ends every view of a forgotten one", async () => {
+    const TAB = { surface: "browser", tabId: "tab-1" } as const;
+    const peer = (scope: string, device: string) => JSON.stringify([scope, device, "account-1"]);
+    // The desktop's video body: open, and still.
+    const desktop = http.createServer((_request, response) => response.writeHead(200).flushHeaders());
+    await new Promise<void>((resolve) => desktop.listen(0, "127.0.0.1", resolve));
+    const reached: string[] = [];
+    const ok = async () => ({ ok: true });
+    const service = createSurfaceStreamService({
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      appControl: null,
+      bridge: {
+        open: async () => ({ streamId: "stream-1", token: "token", url: `http://127.0.0.1:${(desktop.address() as AddressInfo).port}/` }),
+        input: async (_tabId: string, events: readonly SurfaceInputEvent[]) => {
+          reached.push(...events.map((event) => (event.t === "ptr" ? event.p : event.t)));
+          return { ok: true };
+        },
+        keyframe: ok, rate: ok, close: ok, endInput: ok, dispose() {},
+      } as unknown as Parameters<typeof createSurfaceStreamService>[0]["bridge"],
+      desktopAttached: () => true,
+      browserTabOpen: async () => true,
+    });
+    const attach = async (pass: { ticket: string; token: string }) => {
+      const listeners: Array<(data: string) => void> = [];
+      const closed: number[] = [];
+      const accepted = await service.router.attach({
+        send() {},
+        close: (code: number) => closed.push(code),
+        on: (event: string, listener: (data: string) => void) => {
+          if (event === "message") listeners.push(listener);
+        },
+      } as unknown as Parameters<typeof service.router.attach>[0], pass);
+      return { accepted, closed, send: (message: unknown) => listeners.forEach((listener) => listener(JSON.stringify(message))) };
+    };
+    try {
+      const phonePass = await service.ticket(TAB, { peerId: peer("project-1", "phone") });
+      const phone = await attach(phonePass);
+      const tablet = await attach(await service.ticket(TAB, { peerId: peer("project-1", "tablet") }));
+      const unused = await service.ticket(TAB, { peerId: peer("project-1", "phone") });
+      const mayDrive = (peerId: string | null) => () => service.assertNotDrivenByAnother(TAB, peerId);
+      expect(mayDrive(peer("project-1", "tablet"))).not.toThrow();
+
+      await service.grant(TAB, { viewerId: phonePass.viewerId, sessionId: null, renew: false, revoke: false }, peer("project-1", "phone"));
+      for (const other of [peer("project-1", "tablet"), "desktop:window-1", null]) {
+        expect(mayDrive(other)).toThrow(expect.objectContaining({ code: SURFACE_CONTROL_TAKEN_CODE }));
+      }
+      // The same phone, as another project's commands name it.
+      expect(mayDrive(peer("project-2", "phone"))).not.toThrow();
+
+      const press = { t: "ptr", p: "down", x: 0.5, y: 0.5 };
+      phone.send(press);
+      await settle();
+      service.endDevices(["phone"]);
+      phone.send(press);
+      await settle();
+      expect(reached).toEqual(["down", "cancel"]);
+      expect(phone.closed).toEqual([4003]);
+      expect(await attach(unused)).toMatchObject({ accepted: false, closed: [4401] });
+      expect(tablet).toMatchObject({ accepted: true, closed: [] });
+      expect(mayDrive(peer("project-1", "tablet"))).not.toThrow();
+    } finally {
+      service.dispose();
+      desktop.closeAllConnections();
+      desktop.close();
+    }
   });
 });
 

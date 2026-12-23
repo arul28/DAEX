@@ -50,11 +50,17 @@ type Gesture = SurfaceGesture & {
   finish: () => void;
 };
 
+/** Modifiers as `sendInputEvent` names them. */
+function nativeModifiers(modifiers: readonly SurfaceInputModifier[] | undefined): Array<"control" | "meta" | "alt" | "shift"> {
+  return (modifiers ?? []).map((modifier) => modifier.toLowerCase() as Lowercase<SurfaceInputModifier>);
+}
+
 export function createBuiltInBrowserLiveView(deps: {
   tabById: (tabId: string) => BrowserTabState | null;
   logger: () => Logger | null;
   /** The tab's one queue of remote input: nothing overtakes a keystroke still on its way. */
   queueInput: <T>(tabId: string, send: () => Promise<T>) => Promise<T>;
+  /** Keeps the tab drawing, and awake, until the returned function is called. */
   holdCaptureSurface: (tabId: string) => Promise<() => void>;
   /** The scale Chromium draws an emulated or recorded page at, and that page's size. Null for a plain tab. */
   overriddenViewport: (tab: BrowserTabState) => { width: number; height: number; scale: number } | null;
@@ -188,9 +194,9 @@ export function createBuiltInBrowserLiveView(deps: {
     if (attempt.over) return;
     if (!held) {
       // DevTools owns the debugger. The person still gets a click, sent the way the page's own view takes it.
-      const { x, y } = place.drawn;
-      tab.webContents.sendInputEvent({ type: "mouseDown", x, y, button, clickCount });
-      tab.webContents.sendInputEvent({ type: "mouseUp", x, y, button, clickCount });
+      const native = { ...place.drawn, button, clickCount, modifiers: nativeModifiers(event.m) };
+      tab.webContents.sendInputEvent({ type: "mouseDown", ...native });
+      tab.webContents.sendInputEvent({ type: "mouseUp", ...native });
       return;
     }
     const gesture: Gesture = {
@@ -232,8 +238,9 @@ export function createBuiltInBrowserLiveView(deps: {
       return;
     }
     if (attempt.over) return;
-    tab.webContents.sendInputEvent({ type: "keyDown", keyCode: key });
-    tab.webContents.sendInputEvent({ type: "keyUp", keyCode: key });
+    const native = { keyCode: key, modifiers: nativeModifiers(modifiers) };
+    tab.webContents.sendInputEvent({ type: "keyDown", ...native });
+    tab.webContents.sendInputEvent({ type: "keyUp", ...native });
   };
 
   const dispatch = async (tab: BrowserTabState, event: SurfaceInputEvent, attempt: Attempt): Promise<void> => {
@@ -271,7 +278,7 @@ export function createBuiltInBrowserLiveView(deps: {
         deltaY: -event.dy * place.size.height,
         hasPreciseScrollingDeltas: true,
         canScroll: true,
-        modifiers: (event.m ?? []).map((modifier) => modifier.toLowerCase() as "shift" | "control" | "alt" | "meta"),
+        modifiers: nativeModifiers(event.m),
       });
       return;
     }

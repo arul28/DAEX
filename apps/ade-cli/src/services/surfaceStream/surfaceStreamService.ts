@@ -12,6 +12,7 @@ import { LIVE_VIDEO_BITRATE_KBPS } from "../../../../desktop/src/shared/types/li
 import {
   isSurfaceInputMessage,
   readSurfaceConfigRecord,
+  SURFACE_CONTROL_TAKEN_CODE,
   SURFACE_INPUT_MESSAGE_MAX_BYTES,
   SURFACE_STREAM_FAILED_CODE,
   SURFACE_STREAM_JPEG_CODEC,
@@ -32,7 +33,7 @@ import { createSurfaceFeed, WATCHED, type SurfaceFeed } from "./surfaceFeed";
 import { createSurfaceLiveInput } from "./surfaceLiveInput";
 import { createSurfaceLoopbackSocket } from "./surfaceLoopbackSocket";
 import { messageOf, surfaceError, surfaceNotRunning, surfaceUnavailable, withSurfaceCodeInMessage } from "./surfaceStreamErrors";
-import { readSurfaceGrantRequest, readSurfaceTarget, requiredText, type SurfaceGrantRequest } from "./surfaceStreamRequests";
+import { desktopPeerId, peerDevice, readSurfaceGrantRequest, readSurfaceTarget, type SurfaceGrantRequest } from "./surfaceStreamRequests";
 import { jpegRecords, openDesktopVideo, openJpegVideo, type SurfaceDemand, type SurfaceVideo } from "./surfaceVideo";
 
 /**
@@ -92,7 +93,9 @@ export function createSurfaceStreamService(deps: {
   const prepared = new Map<string, { video: Promise<SurfaceVideo>; timer: ReturnType<typeof setTimeout> }>();
   /** Feeds the relay asked for and has not read yet, by the url it was given. */
   const unread = new Map<string, SurfaceFeed>();
-  const ticketViewers = new Map<string, { viewerId: string; timer: ReturnType<typeof setTimeout> }>();
+  const ticketViewers = new Map<string, { viewerId: string; peerId: string | null; timer: ReturnType<typeof setTimeout> }>();
+  /** The viewers with an open socket, and the device each one is. */
+  const openViewers = new Map<string, { peerId: string | null; socket: ViewerSocket }>();
   /** The newest open of each surface. One that finishes after it is nobody's. */
   const openTurns = new Map<string, number>();
   let lastTurn = 0;
@@ -387,21 +390,32 @@ export function createSurfaceStreamService(deps: {
     } as ViewerSocket;
   };
 
-  const forgetTicket = (ticket: string): string | null => {
+  const forgetTicket = (ticket: string): { viewerId: string; peerId: string | null } | null => {
     const entry = ticketViewers.get(ticket);
     if (!entry) return null;
     ticketViewers.delete(ticket);
     clearTimeout(entry.timer);
-    return entry.viewerId;
+    return entry;
   };
 
   const router: AppleStreamSocketRouter = {
     ticketFromUrl: (url) => relay.ticketFromUrl(url),
     hasTicket: (ticket) => relay.hasTicket(ticket),
     async attach(socket, args) {
-      const viewerId = relay.hasTicket(args.ticket) ? forgetTicket(args.ticket) : null;
-      if (!viewerId) return await relay.attach(socket, args);
-      const gone = (): void => live.forget(viewerId);
+      // The relay refuses a ticket it does not know.
+      if (!relay.hasTicket(args.ticket)) return await relay.attach(socket, args);
+      const viewer = forgetTicket(args.ticket);
+      if (!viewer) {
+        // Its device was forgotten after it asked.
+        socket.close(4401, "invalid stream ticket");
+        return false;
+      }
+      const { viewerId, peerId } = viewer;
+      openViewers.set(viewerId, { peerId, socket });
+      const gone = (): void => {
+        openViewers.delete(viewerId);
+        live.forget(viewerId);
+      };
       socket.on("close", gone);
       socket.on("error", gone);
       const accepted = await relay.attach(tapped(socket, viewerId), args);
@@ -422,11 +436,11 @@ export function createSurfaceStreamService(deps: {
     const issued = relay.issue({ laneId: key, codec, peerId: asker.peerId });
     live.register({ viewerId: issued.viewerId, key, peerId: asker.peerId });
     const timer = setTimeout(() => {
-      const viewerId = forgetTicket(issued.ticket);
-      if (viewerId) live.forget(viewerId);
+      const viewer = forgetTicket(issued.ticket);
+      if (viewer) live.forget(viewer.viewerId);
     }, TICKET_FORGET_MS);
     timer.unref?.();
-    ticketViewers.set(issued.ticket, { viewerId: issued.viewerId, timer });
+    ticketViewers.set(issued.ticket, { viewerId: issued.viewerId, peerId: asker.peerId, timer });
     deps.onUse?.(target.surface, codec === "h264" ? "viewed_video" : "viewed_pictures");
     return {
       url: port == null ? issued.url : `ws://127.0.0.1:${port}${issued.path}?token=${issued.token}`,
@@ -454,8 +468,6 @@ export function createSurfaceStreamService(deps: {
     return granted;
   };
 
-  /** Tells one desktop window's viewer from another's, so a renewal never takes control back from it. */
-  const desktopPeer = (input: Record<string, unknown>): string => `desktop:${requiredText(input, "clientId")}`;
   const desktopTarget = (input: Record<string, unknown>): SurfaceStreamTarget =>
     readSurfaceTarget(input.surface === "browser" ? "browser" : "app-control", input);
 
@@ -463,11 +475,43 @@ export function createSurfaceStreamService(deps: {
     router,
     ticket,
     grant,
+
+    /**
+     * The commands that carry one input each (an older viewer, or one with no
+     * video) and those that change the app or the page under it: refused while
+     * another device has live control. With nobody in control they are as before.
+     */
+    assertNotDrivenByAnother(target: SurfaceStreamTarget, peerId: string | null): void {
+      const controller = live.controllerOf(surfaceKey(target));
+      if (!controller) return;
+      const device = peerDevice(peerId);
+      if (device != null && device === peerDevice(controller.peerId)) return;
+      throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
+    },
+
+    /** These devices are not paired any more: their passes and their open views end now. */
+    endDevices(deviceIds: readonly string[]): void {
+      const ended = (peerId: string | null): boolean => {
+        const device = peerDevice(peerId);
+        return device != null && deviceIds.includes(device);
+      };
+      for (const [ticket, { viewerId, peerId }] of [...ticketViewers]) {
+        if (!ended(peerId)) continue;
+        forgetTicket(ticket);
+        live.forget(viewerId);
+      }
+      for (const [viewerId, { peerId, socket }] of [...openViewers]) {
+        if (!ended(peerId)) continue;
+        live.forget(viewerId);
+        socket.close(4003, "Pairing revoked");
+      }
+    },
+
     /** A desktop's ticket (`work_tools.surfaceStreamTicket`), for a loopback socket on this machine. */
     loopbackTicket: (input: Record<string, unknown>): Promise<SurfaceStreamTicket> =>
-      withSurfaceCodeInMessage(async () => ticket(desktopTarget(input), { peerId: desktopPeer(input), loopback: true })),
+      withSurfaceCodeInMessage(async () => ticket(desktopTarget(input), { peerId: desktopPeerId(input), loopback: true })),
     loopbackGrant: (input: Record<string, unknown>): Promise<SurfaceControlGrant> =>
-      withSurfaceCodeInMessage(async () => grant(desktopTarget(input), readSurfaceGrantRequest(input), desktopPeer(input))),
+      withSurfaceCodeInMessage(async () => grant(desktopTarget(input), readSurfaceGrantRequest(input), desktopPeerId(input))),
 
     dispose(): void {
       if (disposed) return;

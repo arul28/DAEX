@@ -1362,8 +1362,7 @@ struct WorkToolsSheet: View {
             askedViewport: askedViewport,
             targetPhone: targetPhone,
             requestChangeId: requestChangeId,
-            // Video shows the new layout as soon as the page has it.
-            receivedFreshFrame: image != nil || live
+            receivedFreshFrame: image != nil || surface.showsPage(since: browserViewportRequestedAt)
           )
           // Nothing to touch on a page that failed and cannot be loaded again.
           if browserInControl, answer.loadError != nil, answer.navigation == nil { requestBrowserControl(false) }
@@ -1474,13 +1473,18 @@ struct WorkToolsSheet: View {
     }, send: { next in
       guard lane == laneId, tabId == liveTabId, tabId == liveFrameTabId,
             scenePhase == .active, browserInControl, canControlBrowser else { return }
+      if surface.showsLive, surface.canControl {
+        guard await surface.waitForControl(), tabId == liveTabId, browserInControl else { return }
+      }
       let accepted = try await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: lane, event: next)
       if !accepted, tabId == liveTabId, browserInControl, !Task.isCancelled {
         browserNotice = "The browser couldn’t perform that action."
       }
-    }, onFailure: { _ in
+    }, onFailure: { error in
       stopBrowserInput()
-      browserNotice = "Control stopped. Check the tab and take over again."
+      browserNotice = LiveSurfaceErrorCode.of(error) == LiveSurfaceErrorCode.controlTaken
+        ? LiveSurfaceModel.ControlLoss.taken.message
+        : "Control stopped. Check the tab and take over again."
     }, onOverflow: { _ in
       stopBrowserInput()
       browserNotice = "The connection fell behind. Unsent input was dropped."

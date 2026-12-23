@@ -437,6 +437,7 @@ import { createAccountRuntimeLifecycle } from "./services/account/accountRuntime
 import type { AccountSettingsStore } from "./services/account/accountSettingsStore";
 import { createAppleStreamRelayForService } from "../../desktop/src/main/services/ios/appleStreamRelayForService";
 import { setActiveAppleStreamRouter } from "./services/sync/appleStreamListenerRoute";
+import { onSyncPairingsRevoked } from "./services/sync/syncPairingStore";
 import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey } from "../../desktop/src/shared/accountSettingsScope";
 import {
   HARNESS_PRESETS_SETTING_KEY,
@@ -3609,7 +3610,10 @@ export async function createAdeRuntime(args: {
       : null;
     if (surfaceStreams) {
       const detachSurfaceStreamRoute = setActiveAppleStreamRouter(surfaceStreams.router);
+      // A view's socket is its own, so Forget device has to end it here too.
+      const stopWatchingPairings = onSyncPairingsRevoked((deviceIds) => surfaceStreams.endDevices(deviceIds));
       teardown.push(() => {
+        stopWatchingPairings();
         detachSurfaceStreamRoute();
         surfaceStreams.dispose();
       });

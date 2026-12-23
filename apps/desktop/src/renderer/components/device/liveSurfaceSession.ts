@@ -96,8 +96,10 @@ export type LiveSurfaceSession = {
   /**
    * One input. False when the live path did not take it, so the caller may
    * send it the older way. A bare pointer move never takes control.
+   * `now`: refuse it unless this view is in control on the open socket, for
+   * input that must not be lost while control is asked for.
    */
-  send(event: SurfaceInputEvent): boolean;
+  send(event: SurfaceInputEvent, options?: { now?: boolean }): boolean;
   /** Ends the view. The canvas keeps its last picture. Idempotent. */
   stop(): void;
 };
@@ -125,8 +127,9 @@ const CONTROL_RETRY_MS = 3_000;
 const CONTROL_RETRIES = 6;
 /** `on-input` control is given back after this long without input. */
 const CONTROL_IDLE_MS = 25_000;
-/** Input waiting for the first grant. Older than this it would land on another picture. */
+/** Input waiting for a grant. Older than this it would land on another picture. */
 const PENDING_INPUT_MS = 1_500;
+/** Movement past this many waiting inputs is dropped. Presses, keys and text never are. */
 const PENDING_INPUT_MAX = 64;
 
 /**
@@ -174,7 +177,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
    * input waits until the new socket has it too: the host ignores it before.
    */
   let grantedLink: Link | null = null;
-  /** The app session the grant is for. Null for a tab, and without a grant. */
+  /** The app session control was asked for. Null for a tab, and while nobody asked. */
   let controlledApp: string | null = null;
   let failedRenewals = 0;
   let renewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -234,6 +237,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       return;
     }
     asking = true;
+    controlledApp ??= asked.ticket?.sessionId ?? null;
     const again = (delayMs: number): void => {
       if (renewTimer) clearTimeout(renewTimer);
       renewTimer = setTimeout(askControl, delayMs);
@@ -252,7 +256,6 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       mayTake = false;
       failedRenewals = 0;
       grantedLink = asked;
-      controlledApp = asked.ticket?.sessionId ?? null;
       update({ controlling: true, controlRefused: false });
       again(RENEW_EVERY_MS);
       const now = Date.now();
@@ -302,6 +305,8 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       options.onControlTaken?.();
     } else if (note.state === "ended") {
       if (options.control === "held" && wantsControl) {
+        // The host takes nothing until it answers again, so input waits for that.
+        grantedLink = null;
         askControl();
       } else {
         wantsControl = false;
@@ -360,7 +365,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       redial("unsupported");
       return;
     }
-    // Control was of the app that is gone. This one is asked for on its own.
+    // Control, or the ask for it, was for the app that is gone. So was the input that waits.
     if (controlledApp != null && controlledApp !== mine.ticket.sessionId) {
       wantsControl = false;
       dropControl();
@@ -603,19 +608,21 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       askControl();
     },
 
-    send(event) {
+    send(event, { now = false } = {}) {
       if (stopped || paused || state.phase !== "live" || state.controlRefused) return false;
       const bareMove = event.t === "ptr" && event.p === "move";
       if (state.controlling && grantedLink === link) {
         if (!bareMove) lastInputAt = Date.now();
         return post(event);
       }
+      if (now) return false;
       if (options.control === "held" && !wantsControl) return false;
       if (!asking && bareMove) return false;
       // A release with nothing pressed takes nothing.
       if (!asking && event.t === "ptr" && event.p !== "down") return true;
       lastInputAt = Date.now();
-      if (pending.length < PENDING_INPUT_MAX || (event.t === "ptr" && event.p !== "move")) pending.push({ event, at: lastInputAt });
+      const movement = bareMove || event.t === "wheel";
+      if (!movement || pending.length < PENDING_INPUT_MAX) pending.push({ event, at: lastInputAt });
       if (!asking) {
         // Control that only lost its socket is asked for again, and not taken from another device.
         if (!state.controlling) mayTake = true;

@@ -756,9 +756,10 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       if (!restore && (width == null || height == null)) throw invalidInput("resize needs a width and a height, or restore.");
       const { subscription, session } = await controlTarget(args);
       // The size goes to the window in the caller's picture, never to one the
-      // app was switched to since.
-      const targetId = subscription.view?.cdpTargetId ?? null;
-      if (subscription.view?.sessionId !== session.id || targetId !== (session.cdpTargetId ?? null)) {
+      // app was switched to since. Live video always shows the app's current
+      // window, and its subscription has no pictures of its own to compare.
+      const targetId = subscription.pictures ? subscription.view?.cdpTargetId ?? null : session.cdpTargetId ?? null;
+      if (subscription.pictures && (subscription.view?.sessionId !== session.id || targetId !== (session.cdpTargetId ?? null))) {
         throw new AppControlSyncStreamError(APP_CONTROL_INPUT_STALE_VIEW_CODE, "The app changed since that picture.");
       }
       const result = await run({

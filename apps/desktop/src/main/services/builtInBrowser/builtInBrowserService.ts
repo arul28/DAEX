@@ -3848,6 +3848,7 @@ function createBuiltInBrowserWindowService(args: {
     if (Date.now() - tab.lastUsedAtMs < TAB_SLEEP_AFTER_MS) return true;
     if (tab.handoff || tab.recording || tab.emulation || tab.devToolsMode || tab.networkLoggingEnabled) return true;
     if (keepRenderingTabs.has(tab.id) || tabCapabilities.hasPreviewWatchers(tab.id)) return true;
+    if ((captureHoldCounts.get(tab.id) ?? 0) > 0) return true;
     if (wc.isLoading() || wc.isCurrentlyAudible() || BACKGROUND_AUDIO_WEB_CONTENTS.has(wc)) return true;
     return !/^https?:\/\//i.test(wc.getURL());
   };
@@ -11324,6 +11325,10 @@ function createBuiltInBrowserWindowService(args: {
     queueInput: queueRemoteInput,
     holdCaptureSurface: async (tabId) => {
       const release = acquireCaptureHold(tabId);
+      // A sleeping tab is a blank page. The video shows its own page load, as
+      // it does for any other navigation, so nothing waits for that here.
+      const tab = tabById(tabId);
+      if (tab) void wakeTab(tab);
       await waitForWarmToFinish(tabId);
       return release;
     },

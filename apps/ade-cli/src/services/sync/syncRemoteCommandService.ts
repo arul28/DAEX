@@ -7051,10 +7051,10 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
   register(
     "workTools.sendBrowserTabInput",
     { viewerAllowed: false, controllerAllowed: true, queueable: false },
-    async (payload) => workToolsStateService.sendBrowserTabInput({
+    async (payload, context) => workToolsStateService.sendBrowserTabInput({
       tabId: requireString(payload.tabId, "workTools.sendBrowserTabInput requires tabId."),
       event: payload.event,
-    }),
+    }, context.attachmentOwner ?? null),
   );
   // Take over and hand back (`shared/types/toolHolds.ts`). Reading a chat's
   // holds is a viewer's; taking its tool from the agent and handing it back are
@@ -7856,6 +7856,12 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       requireString(payload.subscriptionId, "appControl.streamUnsubscribe requires subscriptionId."),
       context.appControlStream?.connectionId ?? null,
     ));
+  /** One device drives the app at a time, whichever way its input comes. */
+  const assertNotDrivenByAnother = (payload: Record<string, unknown>, context: { attachmentOwner?: string }): void =>
+    args.surfaceStreams?.assertNotDrivenByAnother(
+      { surface: "app-control", laneId: requireString(payload.laneId, "App Control input requires laneId.") },
+      context.attachmentOwner ?? null,
+    );
   register("appControl.input", {
     viewerAllowed: false,
     controllerAllowed: true,
@@ -7865,6 +7871,7 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     if (!sink || sink.isClosed?.() || context.controller !== true) {
       throw new Error("appControl.input requires a live connection from a paired controller.");
     }
+    assertNotDrivenByAnother(payload, context);
     return await stream.input({
       laneId: requireString(payload.laneId, "appControl.input requires laneId."),
       subscriptionId: requireString(payload.subscriptionId, "appControl.input requires subscriptionId."),
@@ -7905,20 +7912,26 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       connectionId: sink.connectionId,
     };
   };
-  register("appControl.switchWindow", controllerOnly, async (payload, context) =>
-    await stream.switchWindow({
+  register("appControl.switchWindow", controllerOnly, async (payload, context) => {
+    assertNotDrivenByAnother(payload, context);
+    return await stream.switchWindow({
       ...controlArgs("appControl.switchWindow", payload, context),
       targetId: requireString(payload.targetId, "appControl.switchWindow requires targetId."),
-    }));
-  register("appControl.reload", controllerOnly, async (payload, context) =>
-    await stream.reload({ ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache }));
-  register("appControl.resizeWindow", controllerOnly, async (payload, context) =>
-    await stream.resizeWindow({
+    });
+  });
+  register("appControl.reload", controllerOnly, async (payload, context) => {
+    assertNotDrivenByAnother(payload, context);
+    return await stream.reload({ ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache });
+  });
+  register("appControl.resizeWindow", controllerOnly, async (payload, context) => {
+    assertNotDrivenByAnother(payload, context);
+    return await stream.resizeWindow({
       ...controlArgs("appControl.resizeWindow", payload, context),
       width: payload.width,
       height: payload.height,
       restore: payload.restore,
-    }));
+    });
+  });
   register("appControl.logs", controllerOnly, async (payload, context) =>
     await stream.logs(controlArgs("appControl.logs", payload, context)));
 }

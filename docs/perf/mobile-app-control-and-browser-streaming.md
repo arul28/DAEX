@@ -165,6 +165,16 @@ On a slow link (1 Mbps, 60 ms round trip):
 | App Control, live video | 18 | 137 / 197 ms |
 | App Control, live JPEG | 2.3 | 542 / 616 ms |
 
+A Mac host (Mac Studio, the same harness, December 23, 2026):
+
+| Path | fps | Press to picture, p50 / p90 |
+| --- | ---: | ---: |
+| Browser, live video | 60 | 29 / 49 ms |
+| App Control, live video | 60 | 40 / 50 ms |
+| App Control, live JPEG (no desktop app) | 15 | 41 / 75 ms |
+| Browser, live video on the slow link | 43 | 116 / 127 ms |
+| App Control, live video on the slow link | 17 | 154 / 195 ms |
+
 **Cost.** Nobody watching, or a page that stands still: no measurable CPU. A
 second viewer shares the first one's encoder and joins in about 20 ms. The
 encoder window closes 20 s after the last viewer.
