@@ -259,7 +259,7 @@ it("Cancel after the computer stopped the launch deletes the computer, and keeps
     expect((await send("PUT", `/cloud/launches/${launchId}/stages`, report)).status).toBe(200);
     return { launchId, instanceId };
   };
-  const cancel = async (launchId: string) => await (await send("DELETE", `/cloud/launches/${launchId}`)).json();
+  const cancel = async (launchId: string, yes = "") => await (await send("DELETE", `/cloud/launches/${launchId}${yes}`)).json();
   const deletedAt = (instanceId: string | null) => rows("select deleted_at from cloud_computers where instance_id = ?", instanceId)[0]!.deleted_at;
 
   const unused = await stopped();
@@ -270,7 +270,8 @@ it("Cancel after the computer stopped the launch deletes the computer, and keeps
   expect((await send("POST", `/cloud/instances/${used.instanceId}/use`, {})).status).toBe(200);
   // A second window's Cancel, between the first one's two writes.
   exec("update cloud_launches set state = 'cancelled', error = null where launch_id = ?", used.launchId);
-  for (let times = 0; times < 2; times += 1) expect(await cancel(used.launchId)).toMatchObject({ state: "cancelled", keptComputerId: used.instanceId });
+  // Then a yes to delete the work of the computer that a Retry replaced by this one.
+  for (const yes of ["", "?deleteComputer=1&computer=earlier"]) expect(await cancel(used.launchId, yes)).toMatchObject({ state: "cancelled", keptComputerId: used.instanceId });
   expect(deletedAt(used.instanceId)).toBeNull();
 });
 

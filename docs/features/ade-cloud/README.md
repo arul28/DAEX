@@ -2551,7 +2551,8 @@ and cloud automations send it with no computer. Routes:
   list too). A cancel keeps such a computer as well: the launch ends, and the
   answer names the kept computer (`keptComputerId`) and says so in its error.
   It deletes the computer only with `?deleteComputer=1`, which a client sends
-  after the person saw that warning and said yes: the setup card,
+  after the person saw that warning and said yes (`&computer=` names the
+  computer they saw; another one is kept): the setup card,
   `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server

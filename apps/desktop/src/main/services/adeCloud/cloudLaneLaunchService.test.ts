@@ -1059,7 +1059,7 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
         client: async () => ({ listInstances: async () => computers, getAccount: async () => null }),
         fetch: async (url: string, init?: RequestInit) => {
           const { pathname, searchParams } = new URL(url);
-          if (init?.method === "DELETE") cancels.push(searchParams.get("deleteComputer"));
+          if (init?.method === "DELETE") cancels.push(searchParams.get("deleteComputer"), searchParams.get("computer"));
           const body = pathname.endsWith("/messages") ? { messages: [] }
             : pathname.includes(PHONE) ? server
               : { launches: [server, launchOnServer(OWN), launchOnServer("33333333-3333-4333-8333-333333333333", { projectOrigin: "github.com/acme/other" })] };
@@ -1108,9 +1108,9 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     expect(last()).toMatchObject({ phase: "failed" });
     computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
     server = failedSetup("box-2", 4);
-    // A yes to delete the first computer's work, given on the old card, never deletes the second one's.
+    // A yes to delete the first computer's work, given on the old card, names that one: the server keeps the second one's.
     await found.cancel({ launchId: PHONE, deleteComputer: true });
-    expect(cancels).toEqual([null]);
+    expect(cancels).toEqual(["1", "box-1"]);
     await vi.advanceTimersByTimeAsync(100);
     expect(forgetMachineConnections).not.toHaveBeenCalled();
     expect(dropFiles).toHaveBeenCalledWith(PHONE);

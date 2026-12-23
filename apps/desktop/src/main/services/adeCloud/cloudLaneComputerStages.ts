@@ -591,7 +591,10 @@ export function createCloudLaneComputerStages(
     options: { deleteComputer?: boolean } = {},
   ): Promise<"cancelled" | "kept" | "started" | "unreached" | "owed"> => {
     try {
-      const answer = await launcher().cancelLaunch(record.snapshot.launchId, { deleteComputer: options.deleteComputer === true });
+      const answer = await launcher().cancelLaunch(record.snapshot.launchId, {
+        deleteComputer: options.deleteComputer === true,
+        computerId: record.snapshot.cloud.instanceId,
+      });
       // A launch cancelled in its sign-in step: the card says what the wait cost (none from an earlier try).
       record.snapshot.cloud.endNote = answer?.endNote ?? null;
       if (answer?.keptComputerId) {

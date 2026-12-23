@@ -147,6 +147,8 @@ type WaitingMessage = {
 
 type HeldLaunch = {
   snapshot: CloudChatLaunchSnapshot;
+  /** Another device moved it on since (a Retry there): its connect is no longer this person's own. */
+  elsewhere: boolean;
   /** What was sent from this tab; null for a launch found on the account. */
   launch: Omit<ChatLaunchArgs, "cloud" | "priorStages"> | null;
   sources: AttachmentSources;
@@ -264,6 +266,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   };
 
   const served = (record: HeldLaunch): ChatLaunchSnapshot => structuredClone(record.snapshot);
+  /** The answer to a call that took a while: nothing when another account signed in meanwhile. */
+  const answerFor = (record: HeldLaunch): ChatLaunchSnapshot | null => (held.get(record.snapshot.launchId) === record ? served(record) : null);
 
   /** Messages the computer's own launch doesn't have: on the server until its chat exists, or in this tab. */
   const stillHere = (record: HeldLaunch): ChatLaunchQueuedMessage[] => [
@@ -317,6 +321,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       ...from,
       snapshot,
       serverFiles: new Map(),
+      elsewhere: false,
       computerName: normalizeCloudMachineName(snapshot.laneName),
       server: null,
       attempt: {},
@@ -417,7 +422,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
 
   const cancelOnServer = async (record: HeldLaunch, deleteComputer: boolean): Promise<CancelAnswer & { endNote: string | null }> => {
     try {
-      const answer = await cloud().cancelLaunch(record.snapshot.launchId, { deleteComputer });
+      const answer = await cloud().cancelLaunch(record.snapshot.launchId, { deleteComputer, computerId: record.snapshot.cloud.instanceId });
       return { result: answer?.keptComputerId ? "kept" : "cancelled", endNote: answer?.endNote ?? null };
     } catch (error) {
       if (!(error instanceof CloudApiError) || error.status === 0) return { result: "unreached", endNote: null };
@@ -558,6 +563,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         record.unfollow?.();
         record.unfollow = null;
         record.brainQueued = [];
+        // Their files are on the old one.
+        for (const entry of record.waiting) entry.staged = null;
         state.handedOff = false;
         delete state.computerGone;
         state.machineKey = null;
@@ -634,7 +641,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   /* ---- The hand-off to the computer ---- */
 
   /** One try to find the launch on its computer. Each step it finishes is kept, so the next try goes on from there. */
-  const bindOnce = async (record: HeldLaunch, attempt: object, background = !record.launch): Promise<void> => {
+  const bindOnce = async (record: HeldLaunch, attempt: object, background = !record.launch || record.elsewhere): Promise<void> => {
     const { launchId } = record.snapshot;
     const state = record.snapshot.cloud;
     if (!state.machineKey) {
@@ -676,14 +683,19 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     return record.bindPass;
   };
 
-  /** The person goes on with a launch its computer still has: the computer is woken, and its launch taken. Throws when it can't be reached. */
-  const reach = async (record: HeldLaunch): Promise<void> => {
+  /**
+   * The person goes on with a launch its computer still has: the computer is woken, and its launch taken.
+   * False when the launch moved on meanwhile (a Retry on another device). Throws when the computer can't be reached.
+   */
+  const reach = async (record: HeldLaunch): Promise<boolean> => {
     const { attempt } = record;
     await record.bindPass;
     // Connected before, it can sleep by now.
     record.targetId = null;
     if (!record.snapshot.cloud.handedOff) await bindOnce(record, attempt, false);
-    if (isCurrent(record, attempt) && !record.snapshot.cloud.handedOff) throw new Error(`${BRAND.NAME} couldn't connect to the new computer in time.`);
+    if (!isCurrent(record, attempt)) return false;
+    if (!record.snapshot.cloud.handedOff) throw new Error(`${BRAND.NAME} couldn't connect to the new computer in time.`);
+    return true;
   };
 
   const adopt = (record: HeldLaunch, brain: ChatLaunchSnapshot): void => {
@@ -1009,6 +1021,12 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         return;
       }
     }
+    known.elsewhere = true;
+    if (server.state === "done") {
+      known.server = server;
+      complete(known);
+      return;
+    }
     beginAgain(known);
     take(known, server);
   };
@@ -1074,6 +1092,12 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
 
   /* ---- The bridge ---- */
 
+  const queuedOn = (record: HeldLaunch): ChatLaunchSnapshot => {
+    const answer = answerFor(record);
+    if (!answer) throw new Error(`Launch not found: ${record.snapshot.launchId}`);
+    return answer;
+  };
+
   const alreadyStarted = (record: HeldLaunch): Error => new AdeExpectedError(chatLaunchAlreadyStartedMessage(record.snapshot.kind), "user");
 
   const chatLaunch: CloudChatLaunchBridge = {
@@ -1129,23 +1153,20 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       const state = snapshot.cloud;
       if (snapshot.phase === "cancelled") {
         if (state.computerLeft) await deleteLeft(record);
-        return served(record);
+        return answerFor(record);
       }
       if (snapshot.agentStarted || snapshot.phase === "completed") throw alreadyStarted(record);
-      // The yes was for this card's computer: a Retry on another device can have begun on a new one since.
-      const deleteComputer = args.deleteComputer === true
-        && await cloud().launchStatus(args.launchId).then((server) => server.instanceId === state.instanceId, () => false);
+      const deleteComputer = args.deleteComputer === true;
       const onBrain = state.handedOff && state.computerGone !== true;
       // The brain refuses once its agent runs; then nothing is deleted.
       if (onBrain && !(await deps.brain.cancel({ launchId: args.launchId }, state.binding!))) throw alreadyStarted(record);
       const answer = await cancelOnServer(record, deleteComputer);
-      // Another account signed in meanwhile.
-      if (held.get(args.launchId) !== record) return served(record);
+      if (held.get(args.launchId) !== record) return null;
       if (!onBrain && state.computerGone !== true) {
         if (answer.result === "started") throw alreadyStarted(record);
         if (answer.result === "unreached") throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to cancel this launch. Try again in a moment.`);
       }
-      record.deleteComputer = deleteComputer || answer.result === "owed";
+      record.deleteComputer = deleteComputer;
       close(record, {
         endNote: answer.endNote,
         kept: answer.result === "kept" || (onBrain && answer.result === "started"),
@@ -1167,9 +1188,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         const brain = await deps.brain.retry({ launchId: args.launchId }, state.binding!);
         if (brain) takeBrain(record, brain);
         poller.kick();
-        return served(record);
+        return answerFor(record);
       }
       if (record.snapshot.phase !== "failed" || record.starting) return served(record);
+      record.elsewhere = false;
       beginAgain(record);
       publish(record);
       void sendStart(record, true);
@@ -1182,12 +1204,12 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       // Before the hand-off there is no environment to skip yet, unless it failed on the computer.
       if (!record.snapshot.cloud.handedOff) {
         if (!record.server || !cloudLaunchSetupFailed(record.server) || record.snapshot.phase !== "failed") return served(record);
-        await reach(record);
+        if (!await reach(record)) return answerFor(record);
       }
       const brain = await deps.brain.startNow({ launchId: args.launchId }, record.snapshot.cloud.binding!);
       if (brain) takeBrain(record, brain);
       poller.kick();
-      return served(record);
+      return answerFor(record);
     },
 
     queueMessage: async (args: ChatLaunchQueueMessageArgs, pin: OpenProjectBinding, attachmentSources?: AttachmentSources) => {
@@ -1205,7 +1227,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         try {
           const message = await cloud().addLaunchMessage(args.launchId, { messageId: id, text });
           if (isCurrent(record, attempt)) keptByServer(record, message);
-          return served(record);
+          return queuedOn(record);
         } catch (error) {
           // The chat is there already, or the server didn't answer: the message waits here and goes to the computer.
           if (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.code !== "chat_ready" && error.code !== "launch_closed" && error.status !== 404) throw error;
@@ -1218,7 +1240,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       publish(record);
       await deliver(record);
       poller.kick();
-      return served(record);
+      return queuedOn(record);
     },
 
     completeClient: async (args, pin) => {

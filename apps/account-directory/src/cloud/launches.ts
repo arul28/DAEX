@@ -37,6 +37,7 @@ import {
   CLOUD_LAUNCH_OUT_OF_CREDITS,
   CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT,
   CLOUD_LAUNCH_COMPUTER_KEPT,
+  CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
@@ -2970,13 +2971,16 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
   // The launch is cancelled; its computer's delete waits on the provider, and the server keeps trying (`markDeleteOwed`).
   const deleteOwed = () => fail(CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, 503);
   // Sent only after the person saw that someone used the computer and chose to delete that work too.
-  const deleteUsedComputer = request != null && new URL(request.url).searchParams.get("deleteComputer") === "1";
+  // It names that computer; an older app names none.
+  const query = request ? new URL(request.url).searchParams : null;
+  const mayDeleteUsed = (instanceId: string): boolean =>
+    query?.get("deleteComputer") === "1" && (query.get(CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY) ?? instanceId) === instanceId;
   if (row.state === "cancelled") {
     // A delete that failed last time is tried again while the computer is still on the account; a kept one stays.
     const computer = row.instance_id && row.error !== CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? await ownedComputer(env, row.user_id, row.instance_id) : null;
     if (computer) {
       // The first cancel may not have written its keep yet: the same rule holds here, unless the delete is decided and owed.
-      if (!deleteUsedComputer && computer.mac_delete_after_save_at == null && await launchComputerInUse(env, row, deps.now)) {
+      if (!mayDeleteUsed(computer.instance_id) && computer.mac_delete_after_save_at == null && await launchComputerInUse(env, row, deps.now)) {
         await keepCancelledComputer(env, row, computer.instance_id, deps.now);
         return json(recordOf(row, deps.now));
       }
@@ -3017,7 +3021,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     const target = { ...latest, instance_id: closed.instance_id };
     // Someone used the computer (a terminal, another chat): without the person's confirm, given after the
     // warning, the launch ends and the computer stays theirs, a plain computer, like a Retry's keep.
-    kept = !deleteUsedComputer && await ownedComputer(env, row.user_id, closed.instance_id) != null && await launchComputerInUse(env, target, deps.now);
+    kept = !mayDeleteUsed(closed.instance_id) && await ownedComputer(env, row.user_id, closed.instance_id) != null && await launchComputerInUse(env, target, deps.now);
     if (kept) {
       await keepCancelledComputer(env, latest, closed.instance_id, deps.now);
     } else {

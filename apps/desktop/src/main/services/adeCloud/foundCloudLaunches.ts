@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
@@ -112,20 +111,14 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
   const files: ReturnType<CloudChatLaunchHostDeps["files"]> = {
     // The server has the first message's files since the launch began.
     upload: async () => [],
-    stage: async (list, { sources }, binding) => {
-      const copies: string[] = [];
-      const staged = await Promise.all(list.map(async (file) => {
-        if (file.type === "image-url") return file;
-        const source = sources && Object.hasOwn(sources, file.path) ? sources[file.path] : null;
-        const sourcePath = source?.kind === "local" ? source.sourcePath : file.path;
-        if (source?.kind === "local") copies.push(sourcePath);
-        const { path } = await deps.uploadAttachment(remoteOf(binding), { sourcePath, filename: launchFileName(file.path, sourcePath) });
-        return { ...file, path };
-      }));
-      // Only this app's copies, and only once all are there. One left behind goes at the next start (`loadAll`).
-      await Promise.all(copies.map((copy) => fs.rm(copy, { force: true }).catch(() => undefined)));
-      return staged;
-    },
+    // This app's copies stay until the launch goes (`dropFiles`): a Retry on another computer sends them again.
+    stage: (list, { sources }, binding) => Promise.all(list.map(async (file) => {
+      if (file.type === "image-url") return file;
+      const source = sources && Object.hasOwn(sources, file.path) ? sources[file.path] : null;
+      const sourcePath = source?.kind === "local" ? source.sourcePath : file.path;
+      const { path } = await deps.uploadAttachment(remoteOf(binding), { sourcePath, filename: launchFileName(file.path, sourcePath) });
+      return { ...file, path };
+    })),
   };
 
   /** Another account signed in, or this one signed out, in this app or in a terminal: nothing of the one before stays. */
