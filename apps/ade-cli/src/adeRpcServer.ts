@@ -9359,14 +9359,14 @@ async function runTool(args: {
       settleToolUse?.(false);
       throw error;
     }
-    // A person's desktop without live video drives the app with these same
-    // actions, and one device drives it at a time, whichever way it asks.
-    const windowInput = isUserClient && domain === "app_control" && !dispatchArgsList && !hasScalarArg
-      ? readDesktopAppInput(action, scopedObjectArgs)
-      : null;
-    if (windowInput) scopedObjectArgs = windowInput.args;
     try {
       if (!scopedResultHandled) {
+        // A person's desktop without live video drives the app with these same
+        // actions, and one device drives it at a time, whichever way it asks.
+        const windowInput = isUserClient && domain === "app_control" && !dispatchArgsList && !hasScalarArg
+          ? await readDesktopAppInput(action, scopedObjectArgs, async (ref) => await runtime.appControlService?.laneOfCall(ref) ?? null)
+          : null;
+        if (windowInput) scopedObjectArgs = windowInput.args;
         const invokeAction = async (): Promise<unknown> => {
           // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
           if (dispatchArgsList) {

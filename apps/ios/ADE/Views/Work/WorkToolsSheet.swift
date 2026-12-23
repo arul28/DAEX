@@ -1590,8 +1590,11 @@ struct WorkToolsSheet: View {
         browserNotice = "The browser couldn’t perform that action."
       }
     }, onFailure: { error in
+      let taken = LiveSurfaceErrorCode.of(error) == LiveSurfaceErrorCode.controlTaken
+      // This can come before the live view's own word of it.
+      if taken { lostGivenControl = givenControlKey }
       stopBrowserInput()
-      browserNotice = LiveSurfaceErrorCode.of(error) == LiveSurfaceErrorCode.controlTaken
+      browserNotice = taken
         ? LiveSurfaceModel.ControlLoss.taken.message
         : "Control stopped. Check the tab and take over again."
     }, onOverflow: { _ in

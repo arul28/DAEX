@@ -216,17 +216,18 @@ describe("which devices reach a surface", () => {
 
       // The desktop's last command still runs. What the phone does waits for it,
       // and is dropped when the tablet takes control before it could go out, even
-      // when the tablet is done with it by then.
+      // when the phone has control again by then.
       const earlier = command("desktop:window-1", landing());
       await take(phonePass.viewerId, "phone");
       phone.send(press);
       const late = expect(command(peer("project-1", "phone"))).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
       await take(tabletPass.viewerId, "tablet");
-      await service.grant(TAB, { viewerId: tabletPass.viewerId, sessionId: null, renew: false, revoke: true }, peer("project-1", "tablet"));
+      await take(phonePass.viewerId, "phone");
       land();
       await Promise.all([earlier, late]);
       await settle();
       expect(reached).toEqual(["cancel"]);
+      await service.grant(TAB, { viewerId: phonePass.viewerId, sessionId: null, renew: false, revoke: true }, peer("project-1", "phone"));
 
       // The tablet's last command was in before the phone took control: it lands
       // before the click that took control, and no later one gets in.
@@ -254,6 +255,14 @@ describe("which devices reach a surface", () => {
       expect(await attach(unused)).toMatchObject({ accepted: false, closed: [4401] });
       expect(tablet).toMatchObject({ accepted: true, closed: [] });
       await command(peer("project-1", "tablet"));
+
+      // A command that still waits when its device is forgotten never runs.
+      const last = command("desktop:window-1", landing());
+      await take(tabletPass.viewerId, "tablet");
+      const orphan = expect(command(peer("project-1", "tablet"))).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
+      service.endDevices(["tablet"]);
+      land();
+      await Promise.all([last, orphan]);
     } finally {
       service.dispose();
       desktop.closeAllConnections();
@@ -284,11 +293,13 @@ describe("which window of an app a press reaches", () => {
       bodies.set(decodeURIComponent(request.url!.slice(1)), response);
     });
     await new Promise<void>((resolve) => desktop.listen(0, "127.0.0.1", resolve));
-    const draw = async (endpoint: string) => {
+    const describePicture = async (endpoint: string) => {
       await vi.waitFor(() => expect(bodies.has(endpoint)).toBe(true));
       const config = { codec: "avc1.42E01F", width: 200, height: 100, annexB: true, viewportWidth: 200, viewportHeight: 100 };
       bodies.get(endpoint)!.write(encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, new TextEncoder().encode(JSON.stringify(config))));
     };
+    const draw = (endpoint: string) =>
+      bodies.get(endpoint)!.write(encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, Uint8Array.of(1), { keyframe: true }));
     const app = { id: "session-1", laneId: "lane-1", status: "connected", cdpEndpoint: first.endpoint };
     let say: (event: AppControlEventPayload) => void = () => {};
     const ok = async () => ({ ok: true });
@@ -329,8 +340,9 @@ describe("which window of an app a press reaches", () => {
         send({ t: "ptr", p: "down", x, y: 0.5 });
         send({ t: "ptr", p: "up", x, y: 0.5 });
       };
-      await draw(first.endpoint);
-      await vi.waitFor(() => expect(received).toBe(1));
+      await describePicture(first.endpoint);
+      draw(first.endpoint);
+      await vi.waitFor(() => expect(received).toBe(2));
       await service.grant(LANE, { viewerId: pass.viewerId, sessionId: "session-1", renew: false, revoke: false }, "phone");
       send({ t: "ptr", p: "down", x: 0.1, y: 0.5 });
       await vi.waitFor(() => expect(pressed).toEqual(["first mousePressed 20"]));
@@ -340,11 +352,16 @@ describe("which window of an app a press reaches", () => {
       say({ type: "session-updated", laneId: "lane-1", session: app as unknown as AppControlSession } as AppControlEventPayload);
       send({ t: "ptr", p: "up", x: 0.1, y: 0.5 });
       click(0.2);
-      await draw(second.endpoint);
-      await vi.waitFor(() => expect(received).toBe(2));
-      // Sent, but this viewer has not said that it has it.
+      await describePicture(second.endpoint);
+      await vi.waitFor(() => expect(received).toBe(3));
+      // This viewer knows the size of the new window's picture, and has none yet.
+      send({ t: "ack", n: 3 });
       click(0.3);
-      send({ t: "ack", n: 2 });
+      draw(second.endpoint);
+      await vi.waitFor(() => expect(received).toBe(4));
+      // Sent, but this viewer has not said that it has it.
+      click(0.35);
+      send({ t: "ack", n: 4 });
       click(0.4);
       await vi.waitFor(() => expect(pressed.at(-1)).toBe("second mouseReleased 80"));
       // The held button came up in its own window, off the page, so nothing was clicked.

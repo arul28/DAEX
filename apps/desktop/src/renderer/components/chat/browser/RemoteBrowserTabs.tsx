@@ -633,7 +633,8 @@ export function RemoteBrowserTabViewer({
     if (!controlling || videoUnavailable) return undefined;
     setVideoControl(true);
     return () => setVideoControl(false);
-  }, [controlling, setVideoControl, videoUnavailable]);
+    // A tab that moved to another lane is a new live view, and it starts without control.
+  }, [controlling, laneId, setVideoControl, videoUnavailable]);
 
   // Input goes on the video's socket. Where that machine refuses it, the
   // commands below carry it, and that machine decides on each one.

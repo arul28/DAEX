@@ -280,7 +280,7 @@ struct WorkToolsBrowserLiveCard: View {
   /// What `workTools.sendBrowserTabInput` presses, by the key capture's names.
   private static let legacyKeys: [String: String] = [
     "return": "Enter", "tab": "Tab", "backspace": "Backspace", "forwarddelete": "Delete",
-    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right", "escape": "Escape",
   ]
 
   private func startControl() {

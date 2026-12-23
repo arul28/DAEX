@@ -1908,6 +1908,22 @@ export function createBuiltInBrowserService(args: {
     ...fallbackServices.values(),
   ];
 
+  /**
+   * The collection that holds a tab somebody watches from elsewhere, in its
+   * window. A collection leaves its window when another one there becomes the
+   * active one (`detachInactiveWindowServices`). A page with no window has no
+   * surface, and every frame of it is empty: the watched page goes back,
+   * parked, without becoming the one on screen.
+   */
+  const serviceDrawingTab = (tabId: string): WindowBrowserService | null => {
+    const service = allWindowServices().find((entry) => entry.hasLiveTab(tabId)) ?? null;
+    if (service && !service.hasWindow()) {
+      const host = [...windowServices.values()].find((entry) => entry.service === service)?.win;
+      if (isLiveWindow(host)) service.attachToWindow(host);
+    }
+    return service;
+  };
+
   /** The collection that holds this tab (ids are unique across collections), else the usual pick. */
   const serviceOwningTab = (input: BuiltInBrowserTabArgs, sourceWindow?: BrowserWindow | null): WindowBrowserService =>
     allWindowServices().find((service) => service.listTabIds().includes(input.tabId)) ?? serviceForInput(input, sourceWindow);
@@ -2416,15 +2432,7 @@ export function createBuiltInBrowserService(args: {
     }): BuiltInBrowserRemoteTabFrame | null {
       const tabId = typeof input.tabId === "string" ? input.tabId.trim() : "";
       if (!tabId) return null;
-      const service = allWindowServices().find((entry) => entry.hasLiveTab(tabId));
-      // A collection leaves its window when another one there becomes the
-      // active one (`detachInactiveWindowServices`). A page with no window has
-      // no surface, and every frame of it is empty: the watched page goes back,
-      // parked, without becoming the one on screen.
-      if (service && !service.hasWindow()) {
-        const host = [...windowServices.values()].find((entry) => entry.service === service)?.win;
-        if (isLiveWindow(host)) service.attachToWindow(host);
-      }
+      const service = serviceDrawingTab(tabId);
       return service
         ? service.captureTabFrameForRemote({
           tabId,
@@ -2445,7 +2453,7 @@ export function createBuiltInBrowserService(args: {
     },
     /** One tab as a live video source. Bridge-served, like every `…ForRuntime` here. */
     async openLiveTabForRuntime(input: { tabId: string; maxLongEdge: number }): Promise<BuiltInBrowserLiveTab | null> {
-      const service = allWindowServices().find((entry) => entry.hasLiveTab(input.tabId));
+      const service = serviceDrawingTab(input.tabId);
       return service ? await service.liveView.open(input.tabId, input.maxLongEdge) : null;
     },
     async sendLiveInputForRuntime(input: { tabId: string; events: readonly SurfaceInputEvent[] }): Promise<{ ok: boolean }> {

@@ -63,6 +63,12 @@ const appControlKey = (laneId: string): string => `app-control:${laneId}`;
 
 type AppTarget = { sessionId: string; endpoint: string };
 type ViewerSocket = Parameters<AppleStreamSocketRouter["attach"]>[0];
+type SurfaceCommand = {
+  device: string | null;
+  done: Promise<unknown>;
+  /** Another device took control, or this one is not paired any more: if it still waits, it never runs. */
+  dropped: boolean;
+};
 type TicketAsker = {
   /** The device that asks, as the host knows it. Only it may take control. */
   peerId: string | null;
@@ -101,9 +107,9 @@ export function createSurfaceStreamService(deps: {
   /** The viewers with an open socket, and the device each one is. */
   const openViewers = new Map<string, { peerId: string | null; socket: ViewerSocket }>();
   /** The input commands each surface still runs, and the device each came from. */
-  const commands = new Map<string, Set<{ device: string | null; done: Promise<unknown> }>>();
+  const commands = new Map<string, Set<SurfaceCommand>>();
   /** Surfaces a device just took, until the commands of the other devices landed. */
-  const landings = new Map<string, { device: string | null; landed: Promise<unknown> }>();
+  const landings = new Map<string, Promise<unknown>>();
   /** The newest open of each surface. One that finishes after it is nobody's. */
   const openTurns = new Map<string, number>();
   let lastTurn = 0;
@@ -365,7 +371,9 @@ export function createSurfaceStreamService(deps: {
   const tapped = (socket: ViewerSocket, viewerId: string, key: string): ViewerSocket => {
     let visible = true;
     let sent = 0;
-    /** Configs on their way: until the viewer acks one, it looks at the picture before it. */
+    /** What the last config says of the pictures after it, until the first of them goes out. */
+    let next: SurfacePicture | null = null;
+    /** Pictures on their way: until the viewer acks one, it looks at the one before it. */
     const unseen: Array<{ record: number; picture: SurfacePicture }> = [];
     return {
       send(data) {
@@ -373,14 +381,16 @@ export function createSurfaceStreamService(deps: {
           sent += 1;
           const config = readSurfaceConfigRecord(data);
           if (config) {
-            const picture = {
+            next = {
               viewportWidth: config.viewportWidth ?? 0,
               viewportHeight: config.viewportHeight ?? 0,
               window: shownWindow(key),
             };
             // There is nothing before the first one to point at.
-            if (sent === 1) live.showed(viewerId, picture);
-            else unseen.push({ record: sent, picture });
+            if (sent === 1) live.showed(viewerId, next);
+          } else if (next) {
+            unseen.push({ record: sent, picture: next });
+            next = null;
           }
         }
         socket.send(data);
@@ -488,12 +498,12 @@ export function createSurfaceStreamService(deps: {
   const landOthersFirst = (key: string, device: string | null): void => {
     const earlier = [...commands.get(key) ?? []].filter((command) => command.device == null || command.device !== device);
     if (!earlier.length) return;
+    for (const command of earlier) command.dropped = true;
     const landed = withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
-    const landing = { device, landed };
-    landings.set(key, landing);
+    landings.set(key, landed);
     live.hold(key, landed);
     void landed.finally(() => {
-      if (landings.get(key) === landing) landings.delete(key);
+      if (landings.get(key) === landed) landings.delete(key);
     });
   };
 
@@ -547,28 +557,25 @@ export function createSurfaceStreamService(deps: {
       const device = peerDevice(peerId);
       assertMayDrive(key, device);
       const landing = landings.get(key);
-      const command = {
-        device,
-        done: landing
-          ? landing.landed.then(() => {
-            // Another device took control while this one waited, and may be done with it already.
-            const newest = landings.get(key);
-            if (newest && newest.device !== device) throw controlTaken();
-            return run();
-          })
-          : run(),
-      };
+      const command: SurfaceCommand = { device, done: Promise.resolve(), dropped: false };
+      const done = landing
+        ? landing.then(() => {
+          if (command.dropped) throw controlTaken();
+          return run();
+        })
+        : run();
+      command.done = done;
       const running = commands.get(key) ?? new Set();
       commands.set(key, running.add(command));
       try {
-        return await command.done;
+        return await done;
       } finally {
         running.delete(command);
         if (!running.size) commands.delete(key);
       }
     },
 
-    /** These devices are not paired any more: their passes and their open views end now. */
+    /** These devices are not paired any more: their passes, their open views and what they had waiting end now. */
     endDevices(deviceIds: readonly string[]): void {
       const ended = (peerId: string | null): boolean => {
         const device = peerDevice(peerId);
@@ -583,6 +590,9 @@ export function createSurfaceStreamService(deps: {
         if (!ended(peerId)) continue;
         live.forget(viewerId);
         socket.close(4003, "Pairing revoked");
+      }
+      for (const command of [...commands.values()].flatMap((running) => [...running])) {
+        if (command.device != null && deviceIds.includes(command.device)) command.dropped = true;
       }
     },
 

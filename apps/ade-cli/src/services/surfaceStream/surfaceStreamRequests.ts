@@ -21,22 +21,28 @@ export function desktopPeerId(payload: Record<string, unknown>): string {
 }
 
 /** The `app_control` actions with which a desktop window without live video drives the lane's app. */
-const DESKTOP_APP_INPUT_ACTIONS = new Set(["click", "typeText", "scroll", "dispatchKey", "switchWindow"]);
+const DESKTOP_APP_INPUT_ACTIONS = new Set(["click", "typeText", "scroll", "dispatchKey", "switchWindow", "attachToTarget"]);
 
 /**
  * A desktop window's own input to the lane's app (`app_control`), which names
  * the window as its live view does. Null for every other call: an agent's, a
- * terminal's, or an action that is no input.
+ * terminal's, or an action that is no input. A chat with no lane of its own
+ * names only itself, and `laneOf` finds the lane App Control would use.
  */
-export function readDesktopAppInput(action: string, input: Record<string, unknown>): {
+export async function readDesktopAppInput(
+  action: string,
+  input: Record<string, unknown>,
+  laneOf: (ref: Record<string, unknown>) => Promise<string | null>,
+): Promise<{
   target: SurfaceStreamTarget;
   peerId: string;
   args: Record<string, unknown>;
-} | null {
-  const laneId = optionalText(input, "laneId");
-  if (!laneId || !DESKTOP_APP_INPUT_ACTIONS.has(action) || !optionalText(input, "clientId")) return null;
+} | null> {
+  if (!DESKTOP_APP_INPUT_ACTIONS.has(action) || !optionalText(input, "clientId")) return null;
   const { clientId: _window, ...args } = input;
-  return { target: { surface: "app-control", laneId }, peerId: desktopPeerId(input), args };
+  const laneId = optionalText(input, "laneId") ?? await laneOf(args);
+  if (!laneId) return null;
+  return { target: { surface: "app-control", laneId }, peerId: desktopPeerId(input), args: { ...args, laneId } };
 }
 
 /**

@@ -4077,12 +4077,23 @@ describe("adeRpcServer", () => {
 
     // Its clicks in a lane's app name its window, and wait on the same one-device rule as a phone's.
     const click = vi.fn(async () => ({ ok: true }));
+    const attachToTarget = vi.fn(async () => ({ ok: true }));
     const runCommand = vi.fn(async () => { throw new Error("Another device has control."); });
-    Object.assign(fixture.runtime, { appControlService: { click }, surfaceStreams: { runCommand } });
-    const args = { laneId: "lane-b", x: 1, y: 2, clientId: "window-1" };
-    expect((await callTool(desktop, "run_ade_action", { domain: "app_control", action: "click", args })).isError).toBe(true);
-    expect(runCommand).toHaveBeenCalledWith({ surface: "app-control", laneId: "lane-b" }, "desktop:window-1", expect.any(Function));
+    const laneOfCall = async ({ chatSessionId }: { chatSessionId?: string }) => (chatSessionId === "chat-b" ? "lane-b" : null);
+    Object.assign(fixture.runtime, { appControlService: { click, attachToTarget, laneOfCall }, surfaceStreams: { runCommand } });
+    // A chat with no lane of its own names itself, and the rule still finds the lane.
+    for (const [action, args] of [
+      ["click", { laneId: "lane-b", x: 1, y: 2 }],
+      ["click", { chatSessionId: "chat-b", x: 1, y: 2 }],
+      ["attachToTarget", { laneId: "lane-b", targetId: "window-2" }],
+    ] as const) {
+      const call = { domain: "app_control", action, args: { ...args, clientId: "window-1" } };
+      expect((await callTool(desktop, "run_ade_action", call)).isError).toBe(true);
+      expect(runCommand).toHaveBeenLastCalledWith({ surface: "app-control", laneId: "lane-b" }, "desktop:window-1", expect.any(Function));
+    }
+    expect(runCommand).toHaveBeenCalledTimes(3);
     expect(click).not.toHaveBeenCalled();
+    expect(attachToTarget).not.toHaveBeenCalled();
   });
 
   it("resolves both compact drag handles on one snapshot and refuses a stale destination before dispatch", async () => {

@@ -12590,11 +12590,8 @@ const adeBridge = {
       clearAround(
         () => appControlStatusCache.clear(),
         () =>
-          callAppControlActionOr(
-            pin,
-            "attachToTarget",
-            { args },
-            () => ipcRenderer.invoke(IPC.appControlAttachToTarget, args),
+          driveAppControlOr(pin, "attachToTarget", args, () =>
+            ipcRenderer.invoke(IPC.appControlAttachToTarget, args),
           ),
       ),
     // Recording: the same contract as Mac Desktop's (cap, idle cut, caption
