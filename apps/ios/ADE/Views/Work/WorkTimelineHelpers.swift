@@ -178,6 +178,8 @@ struct WorkTimelineSignatureFold {
     combineOptional(envelope.subagentSpawnKind.map { String(describing: $0) }, into: &hasher)
     hasher.combine(envelope.subagentReadOnly == true)
     combineOptional(envelope.subagentParentAgentId, into: &hasher)
+    combineOptional(envelope.subagentChildMachineName, into: &hasher)
+    hasher.combine(envelope.subagentStandby == true)
     hasher.combine(envelope.subagentSpawnDepth ?? Int.min)
     hasher.combine(envelope.subagentResourceLinks)
     combineOptional(envelope.stopSource, into: &hasher)
@@ -493,6 +495,7 @@ private func combineWorkChatEventSignature(_ event: WorkChatEvent, into hasher: 
     combineOptional(context.provider, into: &hasher)
     hasher.combine(context.recoveryCount)
     hasher.combine(context.providerNeutral)
+    combineOptional(context.providerRetryCause, into: &hasher)
   case .codexTurnRecovery(let message, let receipt, let turnId):
     combineLongTextSignature(message, into: &hasher)
     hasher.combine(receipt.action)
@@ -989,6 +992,48 @@ func collapseLegacyWorkSubagentResultEnvelopes(_ transcript: [WorkChatEnvelope])
   }
 }
 
+/// True when a progress event says its helper waits rather than works. Hosts
+/// before 2026-12-23 reported a parked `/swarm` worker as "Running swarm_wait",
+/// the tool it waits in. Mirrors desktop `isSubagentStandbyProgress`.
+func workSubagentProgressIsStandby(standby: Bool?, toolName: String?, summary: String) -> Bool {
+  if standby == true || toolName == "swarm_wait" { return true }
+  switch summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+  case "standing by on swarm board", "standing by", "swarm worker standing by.", "idle": return true
+  default: return false
+  }
+}
+
+/// Why the host closed a helper whose process it lost: its own words, with the
+/// app's name before and after the rename.
+private let workRestartStopReasons = Set([Brand.name, Brand.formerName].flatMap {
+  ["the \($0) brain restarted", "another \($0) brain took over this chat"]
+})
+
+/// True for a saved lifecycle event that says something untrue about its
+/// helper: every reader skips it, so a chat saved with one opens right. The
+/// same rule as desktop `isUntrueSubagentEvent`, which says why for each case.
+private func workSubagentEventIsUntrue(
+  _ envelope: WorkChatEnvelope,
+  settled: Bool,
+  agentType: String?,
+  childMachineName: String?
+) -> Bool {
+  switch envelope.event {
+  case .subagentStarted:
+    return settled && agentType == "swarm" && envelope.subagentResumed != true
+  case .subagentProgress:
+    return settled
+  case .subagentResult(_, _, _, _, let status, _, _, _, _, _):
+    if settled && agentType == "swarm" { return true }
+    guard workSubagentStatus(from: status) == .stopped,
+          envelope.stopSource == "system" || envelope.stopSource == "foreign-brain"
+    else { return false }
+    return settled || (childMachineName != nil && workRestartStopReasons.contains(envelope.stopReason ?? ""))
+  default:
+    return false
+  }
+}
+
 /// Collapse `subagent_*` events into one snapshot per runtime subagent. Codex
 /// can first emit a parent-tool placeholder keyed by `parentToolUseId`, then a
 /// real agent row keyed by `agentId`; mirror desktop by adopting that placeholder
@@ -1073,12 +1118,27 @@ func buildWorkSubagentSnapshots(from rawTranscript: [WorkChatEnvelope]) -> [Work
     }
   }
 
+  /// Keeps the row as it was when the event is untrue (its aliases are already
+  /// merged into `key` by `resolve`).
+  func skipsUntrue(_ envelope: WorkChatEnvelope, key: String, existing: WorkSubagentSnapshot?, order: Int?) -> Bool {
+    guard let existing, workSubagentEventIsUntrue(
+      envelope,
+      settled: !existing.status.isOpen,
+      agentType: existing.agentType,
+      childMachineName: existing.childMachineName
+    ) else { return false }
+    place(key, existing, order: order)
+    return true
+  }
+
   for envelope in transcript {
     switch envelope.event {
     case .subagentStarted(let taskId, let agentId, let agentType, let parentToolUseId, let description, let background, let label, let model, let reasoningEffort, let turnId):
       let resolved = resolve(taskId: taskId, agentId: agentId, parentToolUseId: parentToolUseId)
       let existing = resolved.existing
-      let resumed = envelope.subagentResumed == true
+      if skipsUntrue(envelope, key: resolved.key, existing: existing, order: resolved.order) { continue }
+      // A start after the end is new work, also from a host that does not say so.
+      let resumed = envelope.subagentResumed == true || existing.map { !$0.status.isOpen } == true
       place(resolved.key, WorkSubagentSnapshot(
         taskId: taskId,
         agentId: normalizedWorkSubagentAgentId(agentId) ?? existing?.agentId,
@@ -1107,11 +1167,14 @@ func buildWorkSubagentSnapshots(from rawTranscript: [WorkChatEnvelope]) -> [Work
         stopReason: resumed ? nil : existing?.stopReason,
         resultLanded: resumed ? false : existing?.resultLanded ?? false,
         lastActivity: resumed ? nil : existing?.lastActivity,
-        startNotLoaded: existing?.startNotLoaded ?? resumed
+        startNotLoaded: existing?.startNotLoaded ?? resumed,
+        childMachineName: trimmedWorkSubagentText(envelope.subagentChildMachineName) ?? existing?.childMachineName
       ), order: resolved.order)
     case .subagentProgress(let taskId, let agentId, let agentType, let parentToolUseId, let description, let summary, let toolName, let label, let model, let reasoningEffort, let turnId):
       let resolved = resolve(taskId: taskId, agentId: agentId, parentToolUseId: parentToolUseId)
       let existing = resolved.existing
+      if skipsUntrue(envelope, key: resolved.key, existing: existing, order: resolved.order) { continue }
+      let standby = workSubagentProgressIsStandby(standby: envelope.subagentStandby, toolName: toolName, summary: summary)
       place(resolved.key, WorkSubagentSnapshot(
         taskId: resolved.adoptedPlaceholder ? taskId : existing?.taskId ?? taskId,
         agentId: normalizedWorkSubagentAgentId(agentId) ?? existing?.agentId,
@@ -1125,7 +1188,7 @@ func buildWorkSubagentSnapshots(from rawTranscript: [WorkChatEnvelope]) -> [Work
         label: trimmedWorkSubagentText(label) ?? existing?.label,
         model: trimmedWorkSubagentText(model) ?? existing?.model,
         reasoningEffort: trimmedWorkSubagentText(reasoningEffort) ?? existing?.reasoningEffort,
-        status: .running,
+        status: standby ? .standby : .running,
         lastToolName: toolName ?? existing?.lastToolName,
         latestSummary: preferredWorkSubagentSummary(existing?.latestSummary, incoming: summary),
         turnId: turnId ?? existing?.turnId,
@@ -1142,12 +1205,14 @@ func buildWorkSubagentSnapshots(from rawTranscript: [WorkChatEnvelope]) -> [Work
         stopReason: existing?.stopReason,
         resultLanded: existing?.resultLanded ?? false,
         lastActivity: preferredWorkSubagentSummary(existing?.lastActivity, incoming: summary),
-        startNotLoaded: existing?.startNotLoaded ?? true
+        startNotLoaded: existing?.startNotLoaded ?? true,
+        childMachineName: existing?.childMachineName
       ), order: resolved.order)
     case .subagentResult(let taskId, let agentId, let agentType, let parentToolUseId, let status, let summary, let label, let model, let reasoningEffort, let turnId):
       let normalized = workSubagentStatus(from: status)
       let resolved = resolve(taskId: taskId, agentId: agentId, parentToolUseId: parentToolUseId)
       let existing = resolved.existing
+      if skipsUntrue(envelope, key: resolved.key, existing: existing, order: resolved.order) { continue }
       let description = existing?.description ?? "Subagent"
       let resultLanded = existing?.resultLanded == true || normalized == .succeeded
       place(resolved.key, WorkSubagentSnapshot(
@@ -1178,7 +1243,8 @@ func buildWorkSubagentSnapshots(from rawTranscript: [WorkChatEnvelope]) -> [Work
         stopReason: trimmedWorkSubagentText(envelope.stopReason) ?? existing?.stopReason,
         resultLanded: resultLanded,
         lastActivity: filteredWorkSubagentLastActivity(existing?.lastActivity, description: description),
-        startNotLoaded: existing?.startNotLoaded ?? true
+        startNotLoaded: existing?.startNotLoaded ?? true,
+        childMachineName: existing?.childMachineName
       ), order: resolved.order)
     default:
       break
@@ -1259,9 +1325,15 @@ func buildWorkSubagentTimelineRows(
         && normalizedWorkSubagentAgentId(taskId) == parent
         && normalizedParent == parent
       guard directMatch || parentPlaceholderMatch else { continue }
+      if workSubagentEventIsUntrue(
+        envelope,
+        settled: firstResult != nil,
+        agentType: snapshot.agentType,
+        childMachineName: snapshot.childMachineName
+      ) { continue }
 
       if isStarted {
-        if envelope.subagentResumed == true {
+        if envelope.subagentResumed == true || firstResult != nil {
           firstStarted = (index, envelope.timestamp)
           firstResult = nil
           resultSummary = nil
@@ -1278,7 +1350,7 @@ func buildWorkSubagentTimelineRows(
     }
 
     if isBackgroundShellCommand(taskType: snapshot.taskType, agentType: snapshot.agentType) {
-      guard snapshot.status != .running, let firstResult else { continue }
+      guard !snapshot.status.isOpen, let firstResult else { continue }
       let presentation = workBackgroundCommandPresentation(snapshot.command ?? snapshot.description)
       positionedRows.append((
         firstResult.index,
@@ -1355,6 +1427,7 @@ private func workBackgroundCommandExitLabel(
   }
   switch status {
   case .running: return "running"
+  case .standby: return "standing by"
   case .succeeded: return "completed"
   case .failed: return "failed"
   case .stopped: return "stopped"
@@ -1728,6 +1801,7 @@ func workSubagentStatus(from raw: String) -> WorkSubagentSnapshot.Status {
 func workSubagentSnapshot(from remote: SyncService.AgentChatSubagentSnapshot) -> WorkSubagentSnapshot {
   let startedAt = remote.startTimestamp ?? remote.endTimestamp
   let updatedAt = remote.endTimestamp ?? remote.startTimestamp
+  let reported = workSubagentStatus(from: remote.status)
   return WorkSubagentSnapshot(
     taskId: remote.taskId,
     agentId: normalizedWorkSubagentAgentId(remote.agentId),
@@ -1739,7 +1813,8 @@ func workSubagentSnapshot(from remote: SyncService.AgentChatSubagentSnapshot) ->
     label: trimmedWorkSubagentText(remote.label),
     model: trimmedWorkSubagentText(remote.model),
     reasoningEffort: trimmedWorkSubagentText(remote.reasoningEffort),
-    status: workSubagentStatus(from: remote.status),
+    status: reported == .running && workSubagentProgressIsStandby(standby: remote.standby, toolName: remote.lastToolName, summary: remote.summary ?? "")
+      ? .standby : reported,
     lastToolName: remote.lastToolName,
     latestSummary: remote.finalSummary ?? remote.summary,
     turnId: remote.turnId,
@@ -1748,7 +1823,7 @@ func workSubagentSnapshot(from remote: SyncService.AgentChatSubagentSnapshot) ->
     parentAgentId: trimmedWorkSubagentText(remote.parentAgentId),
     spawnDepth: remote.spawnDepth,
     resourceLinks: remote.resourceLinks ?? [],
-    resultLanded: workSubagentStatus(from: remote.status) == .succeeded,
+    resultLanded: reported == .succeeded,
     lastActivity: filteredWorkSubagentLastActivity(remote.summary, description: remote.description)
   )
 }
@@ -1831,7 +1906,8 @@ private func mergedWorkSubagentSnapshot(
     stopSource: local.stopSource ?? remote.stopSource,
     stopReason: local.stopReason ?? remote.stopReason,
     resultLanded: remote.resultLanded || local.resultLanded,
-    lastActivity: preferredWorkSubagentSummary(remote.lastActivity, incoming: local.lastActivity)
+    lastActivity: preferredWorkSubagentSummary(remote.lastActivity, incoming: local.lastActivity),
+    childMachineName: local.childMachineName
   )
 }
 
@@ -1839,9 +1915,9 @@ private func mergedWorkSubagentStatus(
   remote: WorkSubagentSnapshot.Status,
   local: WorkSubagentSnapshot.Status
 ) -> WorkSubagentSnapshot.Status {
-  if remote != .running { return remote }
-  if local != .running { return local }
-  return .running
+  if !remote.isOpen { return remote }
+  // The chat's own events are newer than the list the host sent once.
+  return local
 }
 
 private func preferredWorkSubagentText(_ primary: String?, fallback: String?) -> String? {
@@ -3021,7 +3097,7 @@ func workApplyingTurnFolds(
   // A restart notice quiets its turn-end line even when the turn does not
   // fold, so the pass still runs for the notice alone.
   guard !plans.isEmpty || !restartInterruptedTurnIds.isEmpty else {
-    return workMergeFailedTurnEndMarkersIntoErrorCards(entries, toolActivity: toolActivity)
+    return workFoldRepeatedErrorCards(workMergeFailedTurnEndMarkersIntoErrorCards(entries, toolActivity: toolActivity))
   }
 
   var foldByStart: [Int: WorkTurnFoldModel] = [:]
@@ -3068,7 +3144,144 @@ func workApplyingTurnFolds(
     }
     result.append(entry)
   }
-  return workMergeFailedTurnEndMarkersIntoErrorCards(result, toolActivity: toolActivity)
+  return workFoldRepeatedErrorCards(workMergeFailedTurnEndMarkersIntoErrorCards(result, toolActivity: toolActivity))
+}
+
+/// What an error card offers beyond Retry. A later error of a turn folds into
+/// the first only when it offers nothing the first one lacks.
+private func workErrorCardRecovery(_ card: WorkEventCardModel) -> String? {
+  if card.offersModelSwitch { return "model" }
+  switch card.errorCategory {
+  case "auth", "rate_limit": return card.errorCategory
+  default: return nil
+  }
+}
+
+/// One failure line per turn, and one for a failure that repeats (desktop
+/// `foldTurnFailureRows`):
+/// - A turn's second error draws no card. Its words go under the first card's
+///   Details.
+/// - A retry that sends the same message and fails the same way folds into the
+///   newest failure, which counts them ("×2"). So does the same failure again
+///   with no new message between. Anything else in between ends the run.
+func workFoldRepeatedErrorCards(_ entries: [WorkTimelineEntry]) -> [WorkTimelineEntry] {
+  let errorCount = entries.reduce(into: 0) { count, entry in
+    if case .eventCard(let card) = entry.payload, card.kind == "error" { count += 1 }
+  }
+  guard errorCount > 1 else { return entries }
+
+  struct Prompt {
+    var index: Int
+    var message: WorkChatMessage
+  }
+  struct Failure {
+    var index: Int
+    var signature: String
+    var turnId: String?
+    var prompt: Prompt?
+    var resent = false
+    var marker: Int?
+    var count: Int
+  }
+  func samePrompt(_ lhs: WorkChatMessage, _ rhs: WorkChatMessage) -> Bool {
+    lhs.attachments == rhs.attachments
+      && lhs.markdown.trimmingCharacters(in: .whitespacesAndNewlines) == rhs.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  var cards: [Int: WorkEventCardModel] = [:]
+  var dropped = Set<Int>()
+  var firstByTurn: [String: Int] = [:]
+  var lastPrompt: Prompt?
+  var run: Failure?
+
+  // First, one line for each turn.
+  for (index, entry) in entries.enumerated() {
+    guard case .eventCard(let error) = entry.payload, error.kind == "error" else { continue }
+    var card = error
+    let turnId = normalizedWorkTurnId(card.turnId ?? entry.turnId)
+    if let turnId, let first = firstByTurn[turnId], var line = cards[first] {
+      let recovery = workErrorCardRecovery(card)
+      if recovery == nil || recovery == workErrorCardRecovery(line) {
+        dropped.insert(index)
+        // The drive (or a busy computer) is the cause, whatever came first.
+        // A first card with its own way out (sign in, another model) keeps it.
+        if card.errorCategory == workStorageReadFailedCategory, line.errorCategory != workStorageReadFailedCategory,
+           workErrorCardRecovery(line) == nil {
+          (line.title, card.title) = (card.title, line.title)
+          (line.body, card.body) = (card.body, line.body)
+          line.errorCategory = card.errorCategory
+        }
+        line.turnModelLabel = line.turnModelLabel ?? card.turnModelLabel
+        line.turnDurationLabel = line.turnDurationLabel ?? card.turnDurationLabel
+        line.turnProvider = line.turnProvider ?? card.turnProvider
+        for words in [card.body, card.technicalDetail] {
+          let note = words?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          let shown = line.technicalDetail ?? ""
+          if note.isEmpty || note == line.body?.trimmingCharacters(in: .whitespacesAndNewlines) || shown.contains(note) { continue }
+          line.technicalDetail = shown.isEmpty ? note : shown + "\n\n" + note
+        }
+        cards[first] = line
+        continue
+      }
+    }
+    cards[index] = card
+    if let turnId { firstByTurn[turnId] = index }
+  }
+
+  // Then, one line for a failure that repeats.
+  for (index, entry) in entries.enumerated() where !dropped.contains(index) {
+    switch entry.payload {
+    case .eventCard(let error) where error.kind == "error":
+      guard var card = cards[index] else { continue }
+      let turnId = normalizedWorkTurnId(card.turnId ?? entry.turnId)
+      let signature = [card.errorCategory ?? "", card.title, card.body ?? ""].joined(separator: "\u{1F}")
+      var count = 1
+      if let earlier = run, earlier.signature == signature {
+        // The newest attempt stays, with its own message and turn end.
+        if earlier.resent, let prompt = earlier.prompt { dropped.insert(prompt.index) }
+        dropped.insert(earlier.index)
+        if let marker = earlier.marker { dropped.insert(marker) }
+        count = earlier.count + 1
+      }
+      card.failureCount = count
+      cards[index] = card
+      run = Failure(index: index, signature: signature, turnId: turnId, prompt: lastPrompt, count: count)
+    case .message(let message) where message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user":
+      let prompt = Prompt(index: index, message: message)
+      if let earlier = run, !earlier.resent, let sent = earlier.prompt, samePrompt(sent.message, message) {
+        run?.resent = true
+      } else {
+        run = nil
+      }
+      lastPrompt = prompt
+    case .message:
+      // Answered: a later failure is not this message's, and folding it away
+      // would leave its answer alone.
+      run = nil
+      lastPrompt = nil
+    case .turnEndMarker(let marker):
+      let markerTurnId = marker.turnId.hasPrefix("fallback-") ? nil : normalizedWorkTurnId(marker.turnId)
+      guard let earlier = run else { continue }
+      let otherTurn = markerTurnId != nil && earlier.turnId != nil && markerTurnId != earlier.turnId
+      // A line that still leads to proof or sources is never dropped.
+      if otherTurn || earlier.marker != nil || marker.proofCount > 0 || marker.sourceCount > 0 {
+        run = nil
+      } else {
+        run?.marker = index
+      }
+    default:
+      run = nil
+      lastPrompt = nil
+    }
+  }
+
+  guard !dropped.isEmpty else { return entries }
+  return entries.indices.compactMap { index in
+    if dropped.contains(index) { return nil }
+    let entry = entries[index]
+    guard let card = cards[index] else { return entry }
+    return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .eventCard(card), turnId: entry.turnId)
+  }
 }
 
 /// Folds a failed turn's end marker (`Grok 4.5 · ran 2.7s · Failed`) into its
@@ -4170,6 +4383,7 @@ func buildWorkEventCards(
   // them (desktop `dropTodoRowsCoveredByPlan`).
   var todoCardIdsByTurn: [String: [String]] = [:]
   let terminalDoneTurnIds = workTerminalDoneTurnIds(from: transcript)
+  let errorWordsByTurn = workErrorWordsByTurn(from: transcript)
   // A turn-health card an action already settled (`recovered`) gives way to
   // its receipt; a card the turn raised after that (Keep waiting, then quiet
   // again) is a new one and stays.
@@ -4311,7 +4525,7 @@ func buildWorkEventCards(
       if foldedResolutionItemIds.contains(itemId) { continue }
       guard ribbonedResolutionItemIds.insert(itemId).inserted else { continue }
     }
-    if redundantWorkTerminalStatus(envelope.event, terminalDoneTurnIds: terminalDoneTurnIds) {
+    if redundantWorkTerminalStatus(envelope.event, terminalDoneTurnIds: terminalDoneTurnIds, errorWordsByTurn: errorWordsByTurn) {
       continue
     }
     if deliveredQueueNoticeIds.contains(envelope.id) { continue }
@@ -4615,19 +4829,31 @@ private func workTerminalDoneTurnIds(from transcript: [WorkChatEnvelope]) -> Set
   })
 }
 
+/// What each turn's error cards say, lowercased: a "failed" status that only
+/// repeats it draws no line of its own.
+private func workErrorWordsByTurn(from transcript: [WorkChatEnvelope]) -> [String: String] {
+  transcript.reduce(into: [:]) { words, envelope in
+    guard case .error(let message, let detail, _, let turnId, _, _) = envelope.event,
+          let key = normalizedWorkTurnId(turnId) else { return }
+    words[key, default: ""] += [message, detail ?? ""].joined(separator: "\n").lowercased() + "\n"
+  }
+}
+
 private func redundantWorkTerminalStatus(
   _ event: WorkChatEvent,
-  terminalDoneTurnIds: Set<String>
+  terminalDoneTurnIds: Set<String>,
+  errorWordsByTurn: [String: String]
 ) -> Bool {
   guard case .status(let turnStatus, let message, let turnId) = event,
-        let key = normalizedWorkTurnId(turnId),
-        terminalDoneTurnIds.contains(key)
+        let key = normalizedWorkTurnId(turnId)
   else {
     return false
   }
   let normalizedStatus = turnStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  let errorWords = normalizedStatus == "failed" ? errorWordsByTurn[key] : nil
+  guard terminalDoneTurnIds.contains(key) || errorWords != nil else { return false }
   let normalizedMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-  return (normalizedMessage.isEmpty || normalizedMessage == normalizedStatus)
+  return (normalizedMessage.isEmpty || normalizedMessage == normalizedStatus || errorWords?.contains(normalizedMessage) == true)
     && (normalizedStatus == "interrupted" || normalizedStatus == "failed")
 }
 

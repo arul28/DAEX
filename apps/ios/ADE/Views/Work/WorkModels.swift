@@ -1314,6 +1314,10 @@ struct WorkCodexStallContext: Hashable {
   /// Set on a Resume offer (`turn_resumable`): why the turn stopped
   /// (`stopped`, `failed`, `worker_exit`). Nil on a quiet card.
   var resumableReason: String? = nil
+  /// The provider's own record that it is retrying the request: `silent` when
+  /// the model stopped sending, `error` when the request failed. Nil when
+  /// nothing shows a retry.
+  var providerRetryCause: String? = nil
 }
 
 struct WorkUserMessageResolution: Equatable {
@@ -2056,7 +2060,15 @@ struct WorkTimelineEntry: Identifiable, Equatable {
 }
 
 struct WorkSubagentSnapshot: Identifiable, Hashable {
-  enum Status: Equatable { case running, succeeded, failed, stopped }
+  enum Status: Equatable {
+    /// `standby`: a helper that lives on (an Antigravity `/swarm` worker) and
+    /// is parked until it gets a message. It does no work, so nothing counts
+    /// it as running.
+    case running, standby, succeeded, failed, stopped
+
+    /// Its end was not reported: it works, or it is parked.
+    var isOpen: Bool { self == .running || self == .standby }
+  }
 
   let taskId: String
   let agentId: String?
@@ -2100,6 +2112,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  var childMachineName: String? = nil
 
   var id: String { taskId }
 }
@@ -2413,12 +2427,12 @@ struct WorkTurnDiagnosticWarning: Hashable {
 struct WorkEventCardModel: Identifiable, Hashable {
   let id: String
   let kind: String
-  let title: String
+  var title: String
   let icon: String
   let tint: ColorToken
   let timestamp: String
   var turnId: String? = nil
-  let body: String?
+  var body: String?
   let bullets: [String]
   let metadata: [String]
   /// Populated for `kind == "plan"`. Each step keeps its status so the rich plan
@@ -2484,7 +2498,7 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// whole transcript into its newest row and stamps the `×N` from it. `1` for
   /// every other card.
   let spawnCompletionTurns: Int
-  let technicalDetail: String?
+  var technicalDetail: String?
   let nextAction: String?
   let taskList: WorkChatTaskListSnapshot?
   /// `kind == "ctoLearned"`: the CTO turn's "Learned" row, newest copy.
@@ -2500,8 +2514,12 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// `kind == "error"`: the chat's model can't go on, so the card offers the
   /// model picker (desktop "Switch model").
   var offersModelSwitch = false
+  /// `kind == "error"`: how often this same failure came in a row, this one
+  /// included (desktop `repeatCount`).
+  var failureCount = 1
   /// `kind == "error"`: normalized failure category (`"auth"`, `"rate_limit"`,
-  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`).
+  /// `"network"`, `"permission"`, `"configuration"`, `"unknown"`, or
+  /// `workStorageReadFailedCategory`).
   var errorCategory: String? = nil
   /// `kind == "error"`: model label folded from the failed turn's end marker
   /// (e.g. `"Grok 4.5"`) so the redundant red footer line can be hidden.
@@ -2909,6 +2927,10 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   let subagentResourceLinks: [AgentChatResourceLink]
   /// True when this start reopens a completed tracked child session.
   let subagentResumed: Bool?
+  /// A progress event's own word that its helper is parked.
+  let subagentStandby: Bool?
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  let subagentChildMachineName: String?
   /// A spawned chat that started read-only: a background helper.
   let subagentReadOnly: Bool?
   /// HTTP status attached to an SDK terminal API error on a `done` frame
@@ -2955,6 +2977,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
     subagentSpawnDepth: Int? = nil,
     subagentResourceLinks: [AgentChatResourceLink] = [],
     subagentResumed: Bool? = nil,
+    subagentStandby: Bool? = nil,
+    subagentChildMachineName: String? = nil,
     subagentReadOnly: Bool? = nil,
     apiErrorStatus: Int? = nil,
     isLegacySubagentCompletedFrame: Bool = false,
@@ -2978,6 +3002,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
     self.subagentSpawnDepth = subagentSpawnDepth
     self.subagentResourceLinks = subagentResourceLinks
     self.subagentResumed = subagentResumed
+    self.subagentStandby = subagentStandby
+    self.subagentChildMachineName = subagentChildMachineName
     self.subagentReadOnly = subagentReadOnly
     self.apiErrorStatus = apiErrorStatus
     self.isLegacySubagentCompletedFrame = isLegacySubagentCompletedFrame
