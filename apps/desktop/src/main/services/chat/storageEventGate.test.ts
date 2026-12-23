@@ -92,7 +92,7 @@ describe("the events of a running agent while its drive does not answer", () => 
 
   it.each([
     { name: "at the time limit", options: {}, fill: () => vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS), reason: "time" },
-    { name: "at the event limit", options: { maxSteps: 3 }, fill: async () => undefined, reason: "size" },
+    { name: "at the event limit", options: { maxSteps: 4 }, fill: async () => undefined, reason: "size" },
     { name: "at the byte limit, with what the agent's library keeps", options: { maxBytes: 10 }, fill: async () => undefined, reason: "size" },
   ])("drops the line and stops the turn once $name", async ({ options, fill, reason }) => {
     const { gate, ran, limits, event } = gateWith(options);
@@ -101,7 +101,9 @@ describe("the events of a running agent while its drive does not answer", () => 
     await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS * 2);
     expect(limits).toEqual([]);
     event("a");
+    // DAEX's own requests settle, so that none stays open.
     gate.run(() => ran.push("answer"));
+    gate.run(() => ran.push("time again"), { atLimit: () => ran.push("timeout") });
     const reader = expect(gate.ready()).rejects.toSatisfy(isStorageNotAnsweringFailure);
     if (options.maxSteps) event("d");
     if (options.maxBytes) gate.noteBytes(11);
@@ -110,19 +112,41 @@ describe("the events of a running agent while its drive does not answer", () => 
     expect(limits).toEqual([{ lostEvents: options.maxSteps ? 3 : 2, reason }]);
     setUnansweringRoots([]);
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(ran).toEqual(["limit"]);
+    expect(ran).toEqual(["answer", "timeout", "limit"]);
     event("next turn");
-    expect(ran).toEqual(["limit", "next turn"]);
+    expect(ran.slice(3)).toEqual(["next turn"]);
   });
 
-  it("keeps what an agent at rest sent, past the time limit", async () => {
-    const { ran, limits, event } = gateWith({ turnRunning: () => false });
+  it("keeps what an agent at rest sent past the time limit, and settles the requests", async () => {
+    const { gate, ran, limits, event } = gateWith({ turnRunning: () => false });
     setUnansweringRoots([DRIVE]);
     event("a");
+    gate.run(() => ran.push("answer"));
     await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS * 3);
     setUnansweringRoots([]);
     await vi.advanceTimersByTimeAsync(1_000);
-    expect([ran, limits]).toEqual([["a"], []]);
+    expect([ran, limits]).toEqual([["answer", "a"], []]);
+  });
+
+  it("runs the line at once for a Stop, and holds again for the next turn or the next silence", async () => {
+    const { gate, ran, event } = gateWith();
+    setUnansweringRoots([DRIVE]);
+    event("a");
+    const reader = gate.ready()!;
+    event("b");
+    gate.open();
+    await reader;
+    event("after the Stop");
+    expect(ran).toEqual(["a", "b", "after the Stop"]);
+    gate.close();
+    event("next turn");
+    expect(ran).toHaveLength(3);
+    gate.open();
+    setUnansweringRoots([]);
+    event("normal");
+    setUnansweringRoots([DRIVE]);
+    event("next silence");
+    expect(ran.slice(3)).toEqual(["next turn", "normal"]);
   });
 
   it("opens again when it fails itself", async () => {
@@ -135,15 +159,17 @@ describe("the events of a running agent while its drive does not answer", () => 
     expect(gate.isHolding()).toBe(false);
   });
 
-  it("lets a reader go on, and runs nothing else, when its agent is gone", async () => {
+  it("drops the events, and lets a reader and a request go on, when the agent is gone", async () => {
     const { gate, ran, limits, event } = gateWith();
     setUnansweringRoots([DRIVE]);
     event("a");
+    gate.run(() => ran.push("answer"));
     const reader = gate.ready()!;
     gate.clear();
+    expect(ran).toEqual([]);
     await reader;
     setUnansweringRoots([]);
     await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS);
-    expect([ran, limits]).toEqual([[], []]);
+    expect([ran, limits]).toEqual([["answer"], []]);
   });
 });

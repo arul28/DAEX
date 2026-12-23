@@ -364,12 +364,16 @@ describe("a project drive that does not answer", () => {
         say("two ");
         say("three");
         const stop = end.startsWith("a Stop");
-        // The person gets the answer now, and Codex hears it now.
-        if (stop) await service.interrupt({ sessionId });
+        if (stop) {
+          // The person gets the answer now, and Codex hears it now.
+          const stopping = service.interrupt({ sessionId });
+          await vi.advanceTimersByTimeAsync(100);
+          await stopping;
+        }
         expect(interrupts()).toHaveLength(stop ? 1 : 0);
         notify("turn/completed", { turn: { id: "turn-1", status: stop ? "interrupted" : "completed" } });
         await vi.advanceTimersByTimeAsync(end === "the limit" ? 120_000 : 60_000);
-        if (end !== "the limit") expect(written("done")).toEqual([]);
+        if (end !== "the limit") expect(written("done")).toHaveLength(stop ? 1 : 0);
         // It waits behind the held events, not beside them.
         const next = end === "the limit" ? null : service.sendMessage({ sessionId, text: "next" }, { awaitDispatch: true });
         setDrive(true);
@@ -387,6 +391,8 @@ describe("a project drive that does not answer", () => {
           expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: "failed" })]);
           return;
         }
+        const missing = written("system_notice").filter((event) => /part of this turn is missing/.test(event.message));
+        console.log("TEXT", end, text, missing);
         expect(text).toBe("one two three");
         expect(written("error")).toEqual([]);
         expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: stop ? "interrupted" : "completed" })]);

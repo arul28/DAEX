@@ -17,9 +17,13 @@ import {
  * at the drive before each, and what arrives meanwhile goes behind it. A step
  * runs once; one that throws is reported and never run again.
  *
- * The line ends at a time limit or a size limit: it is dropped whole, and
+ * The line ends at a time limit or a size limit. Answers to DAEX's own requests
+ * still run, so that no request stays open; the events are dropped, and
  * `onLimit` stops the turn. An agent that sends nothing, or that is at rest, is
  * never stopped by the time limit.
+ *
+ * A Stop opens the gate: the line runs at once, against the silent drive, so
+ * the Stop works as it does with no gate. Events in it can be lost.
  */
 
 /** About ten times what a fast agent streams in the time limit. */
@@ -28,14 +32,17 @@ const MAX_HELD_BYTES = 64 * 1024 * 1024;
 
 type HeldStep = {
   run: () => void;
-  /** Ends a `ready` wait that the limit cut off. */
-  fail?: (error: Error) => void;
+  /** At the limit, in place of `run`. An event without it is dropped there. */
+  atLimit?: (error: Error) => void;
   isEvent: boolean;
 };
 
 export type StorageEventGate = {
-  /** Runs `step` now, or in its place in the line. `event`: its loss is a gap in the chat. */
-  run(step: () => void, options?: { event?: boolean; bytes?: () => number }): void;
+  /**
+   * Runs `step` now, or in its place in the line. `event`: the limit drops it,
+   * and its loss is a gap in the chat. Else it settles a request, at the limit too.
+   */
+  run(step: () => void, options?: { event?: boolean; bytes?: () => number; atLimit?: () => void }): void;
   /**
    * For a reader that takes its next event only after this one: null when it
    * may go on now, else a promise for its place in the line, which rejects at
@@ -49,7 +56,15 @@ export type StorageEventGate = {
   isClosed(): boolean;
   /** Null when nothing is held, else a promise for the end of the line. */
   whenEmpty(): Promise<void> | null;
-  /** Forgets the line: its agent is gone. Waiting readers go on and find that out. */
+  /** For a Stop: runs the line now, and holds nothing until the drive answers or `close`. */
+  open(): void;
+  /** A new turn starts: its events wait again. */
+  close(): void;
+  /**
+   * Drops the held events: their agent is gone. Waiting readers go on and find
+   * that out. Requests settle after the caller's own teardown: one of a runtime
+   * that still starts is not known to it.
+   */
   clear(): void;
 };
 
@@ -71,8 +86,9 @@ export function createStorageEventGate(options: {
   let line: HeldStep[] = [];
   let bytes = 0;
   let emptyWaiters: Array<() => void> = [];
-  /** The pump of the current line; `clear` and the limit end it. */
+  /** The pump of the current line; whoever takes the line ends it. */
   let pump: AbortController | null = null;
+  let opened = false;
 
   const markedRoot = (): string | null => {
     if (!hasUnansweringRoots()) return null;
@@ -94,16 +110,37 @@ export function createStorageEventGate(options: {
     for (const resolve of waiters) resolve();
   };
 
-  const giveUp = (reason: "time" | "size"): void => {
-    const root = markedRoot() ?? options.roots()[0] ?? "";
-    const error = new StorageNotAnsweringError(root, unansweringRootOf(root) ?? root);
-    const dropped = takeLine();
+  const runCaught = (work: () => void): void => {
     try {
-      options.onLimit(error, { lostEvents: dropped.filter((step) => step.isEvent).length, reason });
-    } catch (failure) {
-      options.onStepError(failure);
+      work();
+    } catch (error) {
+      options.onStepError(error);
     }
-    for (const step of dropped) step.fail?.(error);
+  };
+
+  const limitError = (): StorageNotAnsweringError => {
+    const root = markedRoot() ?? options.roots()[0] ?? "";
+    return new StorageNotAnsweringError(root, unansweringRootOf(root) ?? root);
+  };
+
+  /** Settles DAEX's own requests that wait in the line. The events stay. */
+  const settleRequests = (error: Error): void => {
+    const requests = line.filter((step) => !step.isEvent);
+    line = line.filter((step) => step.isEvent);
+    for (const step of requests) runCaught(() => (step.atLimit ?? step.run)(error));
+  };
+
+  const giveUp = (reason: "time" | "size"): void => {
+    const error = limitError();
+    settleRequests(error);
+    const dropped = takeLine();
+    runCaught(() => options.onLimit(error, { lostEvents: dropped.length, reason }));
+    for (const step of dropped) step.atLimit?.(error);
+    announceEmpty();
+  };
+
+  const runLine = (): void => {
+    for (const step of takeLine()) runCaught(step.run);
     announceEmpty();
   };
 
@@ -121,6 +158,8 @@ export function createStorageEventGate(options: {
             giveUp("time");
             return;
           }
+          settleRequests(limitError());
+          if (own.signal.aborted) return;
           deadline = Date.now() + limitMs;
           continue;
         }
@@ -130,11 +169,7 @@ export function createStorageEventGate(options: {
       if (markedRoot() !== null) continue;
       const step = line.shift();
       deadline = Date.now() + limitMs;
-      try {
-        step?.run();
-      } catch (error) {
-        options.onStepError(error);
-      }
+      if (step) runCaught(step.run);
       // The step itself can have cleared the line, or started a new one.
       if (own.signal.aborted) return;
       if (line.length === 0) {
@@ -145,36 +180,34 @@ export function createStorageEventGate(options: {
     }
   };
 
-  /** The pump itself failed: the line goes on as if there were no gate, and never stays closed. */
-  const passLine = (error: unknown): void => {
-    options.onStepError(error);
-    for (const step of takeLine()) {
-      try {
-        step.run();
-      } catch (failure) {
-        options.onStepError(failure);
-      }
-    }
-    announceEmpty();
-  };
-
   const hold = (step: HeldStep, size: number): void => {
     line.push(step);
     bytes += size;
-    if (!pump) void startPump().catch(passLine);
+    if (!pump) {
+      // If the pump itself fails, the line goes on as if there were no gate: it never stays closed.
+      void startPump().catch((error) => {
+        options.onStepError(error);
+        runLine();
+      });
+    }
     if (line.length > maxSteps || bytes > maxBytes) giveUp("size");
   };
 
-  const mustWait = (): boolean => pump !== null || markedRoot() !== null;
+  const mustWait = (): boolean => {
+    if (pump !== null) return true;
+    if (markedRoot() !== null) return !opened;
+    opened = false;
+    return false;
+  };
 
   return {
-    run(step, { event = false, bytes: sizeOf } = {}) {
+    run(step, { event = false, bytes: sizeOf, atLimit } = {}) {
       if (!mustWait()) step();
-      else hold({ run: step, isEvent: event }, sizeOf?.() ?? 0);
+      else hold({ run: step, atLimit, isEvent: event }, sizeOf?.() ?? 0);
     },
     ready() {
       if (!mustWait()) return null;
-      return new Promise<void>((resolve, reject) => hold({ run: resolve, fail: reject, isEvent: true }, 0));
+      return new Promise<void>((resolve, reject) => hold({ run: resolve, atLimit: reject, isEvent: true }, 0));
     },
     noteBytes(size) {
       if (!pump) return;
@@ -184,9 +217,19 @@ export function createStorageEventGate(options: {
     isHolding: () => pump !== null,
     isClosed: mustWait,
     whenEmpty: () => (pump === null ? null : new Promise<void>((resolve) => emptyWaiters.push(resolve))),
+    open() {
+      opened = true;
+      if (pump) runLine();
+    },
+    close() {
+      opened = false;
+    },
     clear() {
       if (!pump) return;
-      for (const step of takeLine()) if (step.fail) step.run();
+      for (const step of takeLine()) {
+        if (!step.isEvent) setImmediate(() => runCaught(step.run));
+        else if (step.atLimit) step.run();
+      }
       announceEmpty();
     },
   };

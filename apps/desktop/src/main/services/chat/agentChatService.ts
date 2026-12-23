@@ -18801,39 +18801,66 @@ export function createAgentChatService(args: {
   const chatsOwedPersist = new Set<ManagedChatSession>();
   /** What each running Claude or Codex chat's agent sent while the drive did not answer (`storageEventGate.ts`). */
   const eventGates = new WeakMap<ManagedChatSession, StorageEventGate>();
-  /** Fails the turn of a Codex runtime whose held events were dropped. */
-  const failCodexRuntime = new WeakMap<CodexRuntime, (message: string) => void>();
-  /** Chats whose next drive card says that a part of the turn is missing. */
+  /** Stops a Codex runtime whose held events were dropped. */
+  const stopCodexAtLimit = new WeakMap<CodexRuntime, (error: StorageNotAnsweringError) => void>();
+  /** Chats whose drive card, or whose Stop, says that a part of the turn is missing. */
   const chatsWithLostEvents = new WeakSet<ManagedChatSession>();
-  /** Stops that finish behind their chat's held events (`stopBehindHeldEvents`). */
-  const stopsBehindHeldEvents = new Map<string, Promise<void>>();
   const eventGateOf = (managed: ManagedChatSession): StorageEventGate => {
     let gate = eventGates.get(managed);
     if (!gate) {
       const sessionId = managed.session.id;
       gate = createStorageEventGate({
         roots: () => storageRootsOf(sessionId),
-        turnRunning: () => stopsBehindHeldEvents.has(sessionId) || runtimeMidTurn(managed) || managed.session.status === "active",
+        turnRunning: () => runtimeMidTurn(managed) || managed.session.status === "active" || hasTurnStartInFlight(sessionId),
         onLimit: (error, { lostEvents, reason }) => {
-          const runtime = managed.runtime;
-          const stopped = stopsBehindHeldEvents.has(sessionId);
-          logger.warn("agent_chat.held_events_dropped", { sessionId, provider: managed.session.provider, lostEvents, reason, stopped });
-          if (lostEvents > 0 && !stopped) chatsWithLostEvents.add(managed);
-          if (runtime?.kind === "claude" && stopped) {
-            // The turn's reader hears the limit next, and ends the turn as the Stop it is.
-            runtime.interrupted = true;
-          } else if (runtime?.kind === "codex" && stopped) {
-            finishCodexTurnInterruptedLocally(managed, runtime, runtime.activeTurnId, "Interrupted by user while the project's drive did not answer");
-            teardownRuntime(managed, "handle_close");
-          } else if (runtime?.kind === "codex") {
-            failCodexRuntime.get(runtime)?.(error.message);
-          }
+          logger.warn("agent_chat.held_events_dropped", { sessionId, provider: managed.session.provider, lostEvents, reason });
+          if (lostEvents > 0) chatsWithLostEvents.add(managed);
+          // Claude's reader hears the limit itself. For Codex, the sends that
+          // waited on the answers in the line go on first.
+          setImmediate(() => {
+            if (managed.runtime?.kind === "codex") stopCodexAtLimit.get(managed.runtime)?.(error);
+          });
         },
-        onStepError: (error) => logger.warn("agent_chat.held_event_failed", { sessionId, error: getErrorMessage(error) }),
+        onStepError: (error) => {
+          logger.warn("agent_chat.held_event_failed", { sessionId, error: getErrorMessage(error) });
+          if (isStorageNotAnsweringFailure(error)) chatsWithLostEvents.add(managed);
+        },
       });
       eventGates.set(managed, gate);
     }
     return gate;
+  };
+  /**
+   * For a Stop while the drive does not answer: what is held runs now, so the
+   * Stop knows the turn and hears the agent. The chat says so once when that
+   * lost something.
+   */
+  const openEventGate = async (managed: ManagedChatSession): Promise<void> => {
+    const gate = eventGateOf(managed);
+    if (!gate.isClosed()) return;
+    const activeTurnId = (): string | null => {
+      const runtime = managed.runtime;
+      return runtime?.kind === "claude" || runtime?.kind === "codex" ? runtime.activeTurnId : null;
+    };
+    const claudeTurnId = managed.runtime?.kind === "claude" ? activeTurnId() : null;
+    // The reader of a stopped Claude turn leaves the message that it holds.
+    if (claudeTurnId && gate.isHolding()) chatsWithLostEvents.add(managed);
+    gate.open();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const turnId = claudeTurnId ?? activeTurnId();
+    if (!chatsWithLostEvents.delete(managed)) return;
+    storageOwed.run(() => emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "warning",
+      severity: "warning",
+      message: "The drive did not answer, so part of this turn is missing.",
+      ...(turnId ? { turnId } : {}),
+    }));
+  };
+  /** A new turn: what its agent sends waits for the drive, also after a Stop opened the gate. */
+  const closeEventGate = (managed: ManagedChatSession): void => {
+    eventGates.get(managed)?.close();
+    chatsWithLostEvents.delete(managed);
   };
   /** Null on a normal day, else a promise that lets Claude's reader handle its next message (it rejects at the limit). */
   const holdClaudeReader = (managed: ManagedChatSession): Promise<void> | null => {
@@ -18846,18 +18873,22 @@ export function createAgentChatService(args: {
   };
   /**
    * Null on a normal day, else a promise for the drive and for the events held
-   * before this callback. It never rejects: at `limitMs` the callback goes on
-   * and meets the drive's own error.
+   * before this callback. At `limitMs` the callback goes on and meets the
+   * drive's own error. It rejects when the callback's own Claude is gone.
    */
   const claudeCallbackHold = (managed: ManagedChatSession, limitMs: number): Promise<void> | null => {
     const gate = eventGates.get(managed);
-    const marked = hasUnansweringRoots()
+    const markedRoot = (): string | undefined => hasUnansweringRoots()
       ? storageRootsOf(managed.session.id).find((root) => unansweringRootOf(root) !== null)
       : undefined;
-    if (marked === undefined && !gate?.isHolding()) return null;
+    if (markedRoot() === undefined && !gate?.isHolding()) return null;
+    const runtime = managed.runtime?.kind === "claude" ? managed.runtime : null;
+    const generation = runtime?.queryGeneration;
     return (async () => {
       const deadline = Date.now() + limitMs;
-      if (marked !== undefined && await whenStorageAnswers(marked, { timeoutMs: limitMs }) === "timeout") return;
+      for (let root = markedRoot(); root !== undefined && Date.now() < deadline; root = markedRoot()) {
+        await whenStorageAnswers(root, { timeoutMs: deadline - Date.now() });
+      }
       const empty = gate?.whenEmpty();
       if (empty) {
         let timer: NodeJS.Timeout | null = null;
@@ -18868,6 +18899,9 @@ export function createAgentChatService(args: {
       }
       // The reader first handles what the SDK kept behind the held message.
       await new Promise<void>((resolve) => setImmediate(resolve));
+      if (runtime && (managed.runtime !== runtime || runtime.queryGeneration !== generation)) {
+        throw new Error("This Claude session ended while the project's drive did not answer.");
+      }
     })();
   };
   /**
@@ -38404,7 +38438,13 @@ export function createAgentChatService(args: {
         toolDefinition.inputSchema as any,
         async (args: unknown) => {
           const hold = claudeCallbackHold(managed, STORAGE_ANSWER_LIMIT_MS);
-          if (hold) await hold;
+          if (hold) {
+            const stops = (): number | null => managed.runtime?.kind === "claude" ? managed.runtime.stopSeq : null;
+            const before = stops();
+            await hold;
+            // A Stop does not end the wait, and the tool must not act after it.
+            if (stops() !== before) throw new Error("Stopped before this tool ran.");
+          }
           const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
           if (!parsed.success) {
             return {
@@ -39200,6 +39240,7 @@ export function createAgentChatService(args: {
   ): void => {
     runtimeTeardownEpochs.set(managed, runtimeTeardownEpoch(managed) + 1);
     eventGates.get(managed)?.clear();
+    chatsWithLostEvents.delete(managed);
     flushBufferedReasoning(managed);
     flushBufferedText(managed);
     // Codex command output still on the 100 ms clock is stored before the
@@ -41196,6 +41237,7 @@ export function createAgentChatService(args: {
     let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
     const planningApprovalGuarded = managed.session.permissionMode === "plan";
     let result: { turn?: { id?: string } };
+    closeEventGate(managed);
     runtime.turnStartReserved = true;
     runtime.stopRequestedDuringTurnStart = false;
     try {
@@ -41914,6 +41956,7 @@ export function createAgentChatService(args: {
     state.turnId = turnId;
     runtime.backgroundWorkEndedAt = null;
     captureTurnBeforeSha(managed);
+    closeEventGate(managed);
     runtime.interrupted = false;
     runtime.interruptEventsEmitted = false;
     runtime.spareBackgroundOnInterrupt = false;
@@ -43633,6 +43676,7 @@ export function createAgentChatService(args: {
       reject: rejectInitialInput,
       settled: false,
     };
+    closeEventGate(managed);
     runtime.interrupted = false;
     runtime.interruptEventsEmitted = false;
     runtime.spareBackgroundOnInterrupt = false;
@@ -59695,18 +59739,16 @@ export function createAgentChatService(args: {
     const reader = host.reader;
     const pending = new Map<string, PendingRpc>();
     // All that this chat hears from its process goes through one gate, in the
-    // order in which it came. A runtime that DAEX let go has no line to wait in.
+    // order in which it came. A runtime that DAEX let go has no line to wait
+    // in, and neither has one that only reads Codex's lists for no chat.
     const gate = eventGateOf(managed);
-    const inOrder = (step: () => void, payload?: JsonRpcEnvelope): void => {
-      if (!codexHostByRuntime.has(runtime)) {
-        step();
-        return;
-      }
-      gate.run(step, {
-        event: Boolean(payload?.method),
-        ...(payload ? { bytes: () => JSON.stringify(payload).length } : {}),
-      });
+    const holds = (): boolean => gate.isClosed() && codexHostByRuntime.has(runtime) && managedSessions.get(managed.session.id) === managed;
+    const inOrder = (step: () => void, options: { event?: boolean; payload?: unknown; atLimit?: () => void } = {}): void => {
+      if (holds()) gate.run(step, { ...options, bytes: () => JSON.stringify(options.payload ?? "").length });
+      else step();
     };
+    /** Set at the limit: a send that goes on after it starts nothing on this runtime. */
+    let stoppedAtLimit: StorageNotAnsweringError | null = null;
 
     const runtime: CodexRuntime = {
       kind: "codex",
@@ -59787,6 +59829,7 @@ export function createAgentChatService(args: {
       dynamicTools: new Map(),
       dynamicToolSpecs: [],
       request: async <T = unknown>(method: string, params?: unknown, options?: CodexRequestOptions): Promise<T> => {
+        if (stoppedAtLimit) throw stoppedAtLimit;
         const id = host.nextRequestId();
         runtime.nextRequestId = id + 1;
 
@@ -59823,12 +59866,15 @@ export function createAgentChatService(args: {
               });
               reject(Object.assign(new Error(`Codex request '${method}' timed out after ${timeoutMs}ms.`), { code: CODEX_REQUEST_TIMEOUT_CODE }));
             };
-            // An answer that is already held runs first, and leaves this nothing to do.
-            timer = setTimeout(() => {
-              if (gate.isHolding()) inOrder(onTimeout);
-              else onTimeout();
-            }, timeoutMs);
-            timer.unref?.();
+            // The drive's silence is not Codex's: the request gets its full time again after it.
+            const startTimer = (): void => {
+              timer = setTimeout(() => {
+                if (holds()) inOrder(() => { if (pending.has(key)) startTimer(); }, { atLimit: onTimeout });
+                else onTimeout();
+              }, timeoutMs);
+              timer.unref?.();
+            };
+            startTimer();
           }
           pending.set(key, {
             method,
@@ -59842,10 +59888,7 @@ export function createAgentChatService(args: {
               reject(error);
             },
           });
-          host.expectResponse(id, hostClient, (payload) => {
-            if (gate.isClosed()) inOrder(() => handleCodexResponse(payload), payload);
-            else handleCodexResponse(payload);
-          });
+          host.expectResponse(id, hostClient, (payload) => inOrder(() => handleCodexResponse(payload), { payload }));
           try {
             host.write(payload);
           } catch (error) {
@@ -59939,14 +59982,16 @@ export function createAgentChatService(args: {
         ...(runtime.activeTurnId ? { turnStatus: "failed" as const } : {}),
       });
     };
-    failCodexRuntime.set(runtime, (message) => {
-      // A turn whose start is not answered yet is failed by its own send.
-      if (runtime.activeTurnId || ![...pending.values()].some((request) => request.method === "turn/start")) {
-        failThisRuntime(message);
+    stopCodexAtLimit.set(runtime, (error) => {
+      stoppedAtLimit = error;
+      if (managed.session.status === "active") runtime.activeTurnId ??= runtime.startedTurnId;
+      if (runtime.activeTurnId) {
+        failThisRuntime(error.message);
         return;
       }
+      // No turn is open. A send that waits on a request reports its failure itself.
       runtime.suppressExitError = true;
-      rejectPendingCodexRequests(pending, message);
+      rejectPendingCodexRequests(pending, error.message);
       teardownRuntime(managed, "handle_close");
     });
 
@@ -60002,6 +60047,7 @@ export function createAgentChatService(args: {
         return;
       }
       void handleCodexNotification(managed, runtime, payload).catch((error) => {
+        if (isStorageNotAnsweringFailure(error)) chatsWithLostEvents.add(managed);
         logger.warn("agent_chat.codex_notification_failed", {
           sessionId: managed.session.id,
           method: payload.method,
@@ -60010,17 +60056,27 @@ export function createAgentChatService(args: {
       });
     };
 
+    /** A turn that Codex starts from its own queue, and not the one that a Stop just ended. */
+    const startsAnotherTurn = (params: unknown): boolean => {
+      const turnId = extractCodexTurnId(params);
+      return extractCodexThreadId(params) === managed.session.threadId
+        && !runtime.awaitingTurnStart
+        && turnId !== runtime.activeTurnId
+        && turnId !== runtime.startedTurnId;
+    };
+
     const hostClient: CodexAppServerClient = {
       label: managed.session.id,
       ownsThread: (threadId) => managed.session.threadId === threadId || runtime.codexSubagentThreads.has(threadId),
       awaitingThread: () => !managed.session.threadId,
       acceptsSubagents: () => Boolean(runtime.activeTurnId || runtime.startedTurnId || runtime.awaitingTurnStart),
+      holdsLines: () => gate.isHolding(),
       deliver: (payload) => {
-        if (gate.isClosed()) inOrder(() => deliver(payload as JsonRpcEnvelope), payload as JsonRpcEnvelope);
-        else deliver(payload as JsonRpcEnvelope);
+        if (payload.method === "turn/started" && startsAnotherTurn(payload.params)) closeEventGate(managed);
+        inOrder(() => deliver(payload as JsonRpcEnvelope), { event: true, payload });
       },
-      onProcessError: (error) => inOrder(() => onProcessError(error)),
-      onProcessExit: (code, signal) => inOrder(() => onProcessExit(code, signal)),
+      onProcessError: (error) => inOrder(() => onProcessError(error), { event: true }),
+      onProcessExit: (code, signal) => inOrder(() => onProcessExit(code, signal), { event: true }),
     };
     codexHostByRuntime.set(runtime, { host, client: hostClient });
     codexRedactionByClient.set(hostClient, (text) => redactCallerMcpText(text, callerMcpServersForRedaction(managed)));
@@ -87892,10 +87948,11 @@ export function createAgentChatService(args: {
 
   /** Messages that wait for the drive to answer (`chatStorageWait.ts`). The chat reads as working meanwhile. */
   const heldSends = createStorageSendHold({
-    // What the agent sent first is handled first, then a Stop that came after it.
+    // What the agent sent first is handled first, with what its library kept behind it.
     before: (sessionId) => {
       const managed = managedSessions.get(sessionId);
-      return (managed && eventGates.get(managed)?.whenEmpty()) ?? stopsBehindHeldEvents.get(sessionId) ?? null;
+      const empty = managed ? eventGates.get(managed)?.whenEmpty() : null;
+      return empty ? empty.then(() => new Promise<void>((resolve) => setImmediate(resolve))) : null;
     },
     onHeldChange: (sessionId, held) => {
       const managed = managedSessions.get(sessionId);
@@ -90222,97 +90279,6 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatInterruptResult> =>
     interruptTree(args, { ...internalOptions, cancelAutoResume: true }, new Set());
 
-  /** Ends when the chat's turn `turnId` has ended, or after `limitMs`. */
-  const claudeTurnEnded = (runtime: ClaudeRuntime, sessionId: string, turnId: string | null, limitMs: number): Promise<void> => new Promise((resolve) => {
-    if (!turnId || runtime.activeTurnId !== turnId) {
-      resolve();
-      return;
-    }
-    const finish = (): void => {
-      clearTimeout(timer);
-      eventSubscribers.delete(onEvent);
-      resolve();
-    };
-    const onEvent = (envelope: AgentChatEventEnvelope): void => {
-      if (envelope.sessionId === sessionId && envelope.event.type === "done" && envelope.event.turnId === turnId) finish();
-    };
-    const timer = setTimeout(finish, limitMs);
-    timer.unref?.();
-    eventSubscribers.add(onEvent);
-  });
-
-  /**
-   * A Stop while the agent's events wait for the drive. The agent hears it now
-   * and the person gets the answer now. The rest of the Stop runs behind the
-   * held events, so the chat shows what the agent did before it stopped, once,
-   * and then one end. False when nothing is held: the Stop then runs at once.
-   */
-  const stopBehindHeldEvents = (
-    managed: ManagedChatSession,
-    mode: AgentChatStopMode,
-    internalOptions: { requireClaudeProviderInterrupt?: boolean; keepProviderQueue?: boolean },
-  ): boolean => {
-    const sessionId = managed.session.id;
-    if (stopsBehindHeldEvents.has(sessionId)) return true;
-    const runtime = managed.runtime;
-    const gate = eventGates.get(managed);
-    if (!gate || internalOptions.requireClaudeProviderInterrupt) return false;
-    if (runtime?.kind !== "claude" && runtime?.kind !== "codex") return false;
-    // Codex answers a Stop through the gate, so its Stop waits for the drive with nothing held too.
-    if (!(runtime.kind === "codex" ? gate.isClosed() : gate.isHolding())) return false;
-    const turnId = runtime.activeTurnId;
-    logger.info("agent_chat.stop_behind_held_events", { sessionId, provider: managed.session.provider, turnId });
-    const tellFailed = (error: unknown): undefined => {
-      logger.warn("agent_chat.stop_behind_held_events_failed", { sessionId, error: getErrorMessage(error) });
-      return undefined;
-    };
-    let codexInterrupt: { turnId: string; answer: Promise<unknown> } | undefined;
-    let claudeReceipt: Promise<SDKControlInterruptResponse | undefined> | undefined;
-    if (runtime.kind === "claude") {
-      const control = getClaudeQueryControl(runtime.query);
-      const cancelsQueue = stopModeClearsQueue(mode)
-        && managed.session.protocolCapabilities?.includes("interrupt_cancel_queued_v1") === true
-        && control.interruptWithOptions;
-      claudeReceipt = awaitClaudeControlCall("Claude interrupt", CLAUDE_INTERRUPT_REQUEST_TIMEOUT_MS, () =>
-        cancelsQueue ? cancelsQueue({ cancelQueued: true }) : control.interrupt?.()).catch(tellFailed);
-    } else if (turnId && managed.session.threadId) {
-      const sent = runtime.request("turn/interrupt", { threadId: managed.session.threadId, turnId }, {
-        timeoutMs: CODEX_INTERRUPT_REQUEST_TIMEOUT_MS,
-      });
-      void sent.catch(tellFailed);
-      codexInterrupt = { turnId, answer: sent };
-    } else if (runtime.awaitingTurnStart || runtime.turnStartReserved) {
-      runtime.stopRequestedDuringTurnStart = true;
-    }
-    const place = gate.ready();
-    const finish = (async () => {
-      try {
-        if (place) await place;
-      } catch {
-        // The limit ended the turn. Claude's reader left messages that no later turn may read.
-        if (runtime.kind === "claude") {
-          await claudeTurnEnded(runtime, sessionId, turnId, CLAUDE_INTERRUPT_REQUEST_TIMEOUT_MS);
-          if (managed.runtime === runtime) await resetClaudeQuerySession(managed, runtime, "interrupt");
-        }
-        return;
-      }
-      for (let rest = gate.whenEmpty(); rest; rest = gate.whenEmpty()) await rest;
-      if (runtime.kind === "claude") {
-        await claudeTurnEnded(runtime, sessionId, turnId, CLAUDE_INTERRUPT_REQUEST_TIMEOUT_MS);
-        emitClaudeInterruptReceipt(managed, runtime, await claudeReceipt, mode);
-      }
-      if (managed.deleted || managed.runtime !== runtime) return;
-      // A held usage limit can have armed a resume since the Stop.
-      await autoResume.cancelForSession(sessionId, "stopped");
-      chatFallbackChains.forgetFailureRetry(sessionId);
-      await interruptProviderTurn({ sessionId, mode }, { ...internalOptions, codexInterrupt });
-    })().catch(tellFailed).then(() => {
-      stopsBehindHeldEvents.delete(sessionId);
-    });
-    stopsBehindHeldEvents.set(sessionId, finish);
-    return true;
-  };
-
   /** The public Stop: a tracked agent CLI gets its provider's cancel key (`agentCliSessionActions.ts`). */
   const stopRequestedOrCliInterrupt = async (
     args: AgentChatInterruptArgs,
@@ -90367,10 +90333,7 @@ export function createAgentChatService(args: {
       if (named) assertExpectedTurn(named, args.expectedTurnId);
       takeBackIncoming();
     }
-    // DAEX's own stops need the agent stopped when they go on, so only a Stop is answered before that.
-    const waits = Boolean(stopped && internalOptions.cancelAutoResume
-      && stopBehindHeldEvents(stopped, stopModeProviderMode(mode), internalOptions));
-    const result: AgentChatInterruptResult = waits ? { mode, cancelledQueuedCount: 0 } : await interruptProviderTurn(
+    const result = await interruptProviderTurn(
       { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
       internalOptions,
     );
@@ -90410,8 +90373,6 @@ export function createAgentChatService(args: {
       requireClaudeProviderInterrupt?: boolean;
       /** ADE's own stops (turn recovery, a headless turn limit) leave Codex's queue alone. */
       keepProviderQueue?: boolean;
-      /** `stopBehindHeldEvents` sent this turn its interrupt already. */
-      codexInterrupt?: { turnId: string; answer: Promise<unknown> };
     } = {},
   ): Promise<AgentChatInterruptResult> => {
     const mode = parseAgentChatStopMode(rawMode);
@@ -90764,6 +90725,8 @@ export function createAgentChatService(args: {
     }
 
     if (managed.session.provider === "codex") {
+      // The turn's id and Codex's answer to this Stop come through the gate.
+      await openEventGate(managed);
       // A dead app-server has nothing left to stop: settle the chat (its turn
       // ends as interrupted, the chat goes idle) and do not start a new
       // process just to find no turn on it.
@@ -90854,11 +90817,6 @@ export function createAgentChatService(args: {
       let interruptedTurnId = runtime.activeTurnId;
       const interruptActiveTurn = async (turnId: string): Promise<void> => {
         rememberInterruptedCodexTurn(runtime, turnId);
-        const sent = internalOptions.codexInterrupt;
-        if (sent?.turnId === turnId) {
-          await sent.answer;
-          return;
-        }
         await runtime.request("turn/interrupt", {
           threadId: managed.session.threadId,
           turnId,
@@ -91011,6 +90969,7 @@ export function createAgentChatService(args: {
     // Set interrupted before touching the runtime so the streaming loop can
     // break cleanly while the underlying SDK stream is aborted below.
     runtime.interrupted = true;
+    void openEventGate(managed);
     runtime.spareBackgroundOnInterrupt = !stopModeStopsBackground(mode);
     runtime.stopSeq += 1;
     runtime.stopClearedQueue = stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue;
