@@ -33,6 +33,8 @@ export type UnconfirmedSend = {
   submittedAt: string;
   /** Copies of those words already in the chat when it went out. */
   alreadyThere: number;
+  /** True when the send carried pending thread comments (needed to match comment-only sends with empty text). */
+  includesThreadComments?: boolean;
   /**
    * The composer text the send took, exactly as typed: what a put-back writes
    * into the composer or the saved draft. Once the send shows in its chat,

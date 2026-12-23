@@ -228,6 +228,7 @@ import {
   countThreadCommentsReadyToSend,
   currentThreadComments,
   guestCommentsForNextSend,
+  refreshThreadComments,
   requestThreadCommentFocus,
   setThreadComments,
   threadCommentClientIdsToExclude,
@@ -243,7 +244,13 @@ import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
-import { threadReviewCountLabel } from "../../../shared/threadComments";
+import { hasSentThreadReview, threadReviewCountLabel } from "../../../shared/threadComments";
+import {
+  buildUnsentMessageToast,
+  describeUnsentSendReason,
+  unsentSendTechnicalDetail,
+  type UnsentChatContext,
+} from "./unsentMessageToast";
 import type { ComposerPrSuggestion } from "./ChatCommandMenu";
 import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
 import { resolveDisplayedReasoningEffort } from "../shared/ModelPicker/ReasoningEffortPicker";
@@ -7072,37 +7079,73 @@ function AgentChatPaneContent({
    * `withoutClientSendId`, only rows that carry no client send id count: those
    * are the only copies that can be a send of unknown id (an older brain).
    */
+  const countSentMessagesInEnvelopes = useCallback((
+    envelopes: readonly AgentChatEventEnvelope[],
+    texts: string[],
+    sentAt: string,
+    options?: { withoutClientSendId?: boolean; includesThreadComments?: boolean },
+  ): number => {
+    const since = Date.parse(sentAt) - 5 * 60_000;
+    const withoutClientSendId = options?.withoutClientSendId === true;
+    const matchCommentOnly = texts.length === 0 && options?.includesThreadComments === true;
+    if (texts.length === 0 && !matchCommentOnly) return 0;
+    return envelopes.filter(({ event, timestamp }) =>
+      event.type === "user_message"
+      && !(withoutClientSendId && event.clientSendId)
+      && Date.parse(timestamp) >= since
+      && (matchCommentOnly
+        ? hasSentThreadReview(event.text)
+        : texts.some((text) => text === event.text.trim() || text === event.displayText?.trim()))).length;
+  }, []);
   const countSentMessages = useCallback((
     sessionId: string,
     texts: string[],
     sentAt: string,
-    options?: { withoutClientSendId?: boolean },
-  ): number => {
-    const since = Date.parse(sentAt) - 5 * 60_000;
-    const withoutClientSendId = options?.withoutClientSendId === true;
-    return [
+    options?: { withoutClientSendId?: boolean; includesThreadComments?: boolean },
+  ): number => countSentMessagesInEnvelopes(
+    [
       ...(eventsBySessionRef.current[sessionId] ?? []),
       ...(detachedLiveEventsBySessionRef.current[sessionId] ?? []),
-    ].filter(({ event, timestamp }) =>
-      event.type === "user_message"
-      && !(withoutClientSendId && event.clientSendId)
-      && Date.parse(timestamp) >= since
-      && texts.some((text) => text === event.text.trim() || text === event.displayText?.trim())).length;
-  }, []);
+    ],
+    texts,
+    sentAt,
+    options,
+  ), [countSentMessagesInEnvelopes]);
   /**
    * The send shows in its chat. A brain that records client send ids writes
    * the send's id on its message, so a message with that id is this send,
    * whatever else the chat holds; another pane may also have seen it already.
-   * For a brain that records no id, more copies of its words than were there
-   * when it went out — counting only the id-less rows, since a row that names
-   * another send (same words, other files) is that send, not this one.
+   * For a brain that records no id (or a steer without one), more copies of
+   * its words — or leading thread review block for comment-only sends — than
+   * were there when it went out.
    */
+  const sendArrivedInEnvelopes = useCallback((
+    envelopes: readonly AgentChatEventEnvelope[],
+    send: {
+      clientSendId?: string | null;
+      texts: string[];
+      submittedAt: string;
+      alreadyThere: number;
+      includesThreadComments?: boolean;
+    },
+  ): boolean => {
+    if (isSendDelivered(send.clientSendId)) return true;
+    if (send.clientSendId) {
+      const id = send.clientSendId;
+      if (envelopes.some(({ event }) => event.type === "user_message" && event.clientSendId === id)) return true;
+    }
+    return countSentMessagesInEnvelopes(envelopes, send.texts, send.submittedAt, {
+      withoutClientSendId: Boolean(send.clientSendId),
+      includesThreadComments: send.includesThreadComments,
+    }) > send.alreadyThere;
+  }, [countSentMessagesInEnvelopes]);
   const sendArrived = useCallback((send: {
     sessionId: string;
     clientSendId?: string | null;
     texts: string[];
     submittedAt: string;
     alreadyThere: number;
+    includesThreadComments?: boolean;
   }): boolean => {
     if (isSendDelivered(send.clientSendId)) return true;
     if (send.clientSendId) {
@@ -7113,6 +7156,7 @@ function AgentChatPaneContent({
     }
     return countSentMessages(send.sessionId, send.texts, send.submittedAt, {
       withoutClientSendId: Boolean(send.clientSendId),
+      includesThreadComments: send.includesThreadComments,
     }) > send.alreadyThere;
   }, [countSentMessages]);
   // `selectedSessionId` trails a prop-driven chat switch by one render. Resolve
@@ -7328,6 +7372,16 @@ function AgentChatPaneContent({
   // A personal chat's adapter is bound to its machine; see `chatApiPin`.
   const isBoundScopePaneRef = useRef(isBoundScopePane);
   isBoundScopePaneRef.current = isBoundScopePane;
+  const chatScopeRef = useRef(chatScope);
+  chatScopeRef.current = chatScope;
+  const presentationTitleRef = useRef(presentation?.title ?? null);
+  presentationTitleRef.current = presentation?.title ?? null;
+  const isPersistentIdentitySurfaceRef = useRef(isPersistentIdentitySurface);
+  isPersistentIdentitySurfaceRef.current = isPersistentIdentitySurface;
+  const laneLabelRef = useRef(laneLabel);
+  laneLabelRef.current = laneLabel;
+  const handoffLaneSourceLanesRef = useRef(handoffLaneSourceLanes);
+  handoffLaneSourceLanesRef.current = handoffLaneSourceLanes;
   // A cloud lane's chat follows its lane to a new computer (contract C3).
   // Null while the pane changes chats: the pin is already the next chat's, and
   // the last chat would read as moved to it and open itself again.
@@ -15280,18 +15334,65 @@ function AgentChatPaneContent({
     if (pending) insertComposerDraft(pending);
   }, [draftContextTargetId, forceDraft, insertComposerDraft, selectedSessionId]);
 
-  /** A toast about a chat this pane no longer shows, with the way back to it. */
-  const toastForOtherChat = useCallback((chatId: string | null, title: string, message: string) => {
-    showToast({
-      tone: "warning",
-      title,
-      message,
-      durationMs: 0,
-      ...(chatId && !isBoundScopePaneRef.current
-        ? { actions: [{ label: "Open chat", onClick: () => navigateToAppTarget({ kind: "work", sessionId: chatId }) }] }
-        : {}),
-    });
+  /** Resolves display metadata and click navigation target for a chat toast. */
+  const resolveChatToastContext = useCallback((
+    chatId: string | null,
+    overrides?: {
+      session?: AgentChatSessionSummary | null;
+      laneId?: string | null;
+      machineName?: string | null;
+    },
+  ): UnsentChatContext => {
+    const scope = chatScopeRef.current;
+    const summary = overrides?.session
+      ?? (chatId ? sessionsRef.current.find((entry) => entry.sessionId === chatId) ?? null : null);
+    const isProjectScout = !scope && !isBoundScopePaneRef.current && isPersistentIdentitySurfaceRef.current;
+    const chatTitle = scope?.kind === "bot" || isProjectScout
+      ? (scope?.scoutName?.trim() || presentationTitleRef.current?.trim() || summary?.title?.trim() || null)
+      : (summary?.title?.trim() || presentationTitleRef.current?.trim() || null);
+    const targetLaneId = !isBoundScopePaneRef.current && !isProjectScout
+      ? (overrides?.laneId ?? summary?.laneId ?? laneIdRef.current ?? null)
+      : null;
+    const lane = targetLaneId
+      ? (handoffLaneSourceLanesRef.current.find((entry) => entry.id === targetLaneId)
+        ?? lanesRef.current.find((entry) => entry.id === targetLaneId)
+        ?? null)
+      : null;
+    const laneName = !isBoundScopePaneRef.current && !isProjectScout
+      ? (lane ? laneDisplayName(lane) : (laneLabelRef.current?.trim() || null))
+      : null;
+    const laneColor = lane?.color ?? null;
+    const machineName = overrides?.machineName ?? chatMachineNameRef.current ?? scope?.machineName ?? null;
+    const openTarget = scope?.openChatTarget
+      ? (chatId ? scope.openChatTarget(chatId) : null)
+      : isProjectScout
+        ? { kind: "route" as const, route: "/cto" }
+        : (!isBoundScopePaneRef.current && chatId
+            ? { kind: "work" as const, sessionId: chatId, ...(targetLaneId ? { laneId: targetLaneId } : {}) }
+            : null);
+    return {
+      sessionId: chatId,
+      chatTitle,
+      laneName,
+      laneColor,
+      machineName,
+      openTarget,
+    };
   }, []);
+
+  /** A toast about a chat this pane no longer shows, naming the chat with the way back to it. */
+  const toastForOtherChat = useCallback((
+    chatId: string | null,
+    title: string,
+    message: string,
+    contextOverride?: UnsentChatContext,
+  ) => {
+    showToast(buildUnsentMessageToast({
+      context: contextOverride ?? resolveChatToastContext(chatId),
+      title,
+      noticeMessage: message,
+    }));
+  }, [resolveChatToastContext]);
   /**
    * What became of something sent to a chat: above the composer while the pane
    * still shows that chat, else a toast. A note set for a chat that is not
@@ -20513,15 +20614,28 @@ function AgentChatPaneContent({
       || appControlContextItems.length > 0
       || builtInBrowserContextItems.length > 0;
     if (sideCommand && openSideChatFromComposer(sideCommand.prompt, draft, sideCommandCarriesContext)) return;
+    // Capture the chat's identity before any await so switching chats/lanes
+    // never drops which chat or machine failed, and Open chat lands right back on it.
+    let chatContextAtSend = resolveChatToastContext(selectedSessionId, {
+      session: selectedSession ?? null,
+      laneId: selectedSession?.laneId ?? laneId ?? null,
+      machineName: chatMachineNameRef.current,
+    });
     // A send that stopped after the person opened another chat. The note can't
     // go above that chat's composer: it is not about that chat.
-    const noteUnsentElsewhere = () => toastForOtherChat(
-      selectedSessionId,
-      "A message did not send",
-      selectedSessionId
-        ? "It is saved in its chat. Open the chat to send it again."
-        : "It is saved in the new chat box. Open a new chat to send it again.",
-    );
+    const noteUnsentElsewhere = (options?: {
+      reason?: string | null;
+      typedText?: string | null;
+      commentCount?: number;
+      error?: unknown;
+    }) => showToast(buildUnsentMessageToast({
+      context: chatContextAtSend,
+      savedInDraft: true,
+      typedText: options?.typedText !== undefined ? options.typedText : draft.trim(),
+      commentCount: options?.commentCount ?? 0,
+      reason: options?.reason ?? (options?.error !== undefined ? describeUnsentSendReason(options.error, chatContextAtSend.machineName) : null),
+      technicalDetail: options?.error !== undefined ? unsentSendTechnicalDetail(options.error) : null,
+    }));
     const readAmbientPrefix = () => {
       const context = ambientTurnContext?.()?.trim();
       return context ? `${context}\n\n` : "";
@@ -21227,7 +21341,10 @@ function AgentChatPaneContent({
             sessionId: selectedSessionId,
           });
         } else {
-          noteUnsentElsewhere();
+          noteUnsentElsewhere({
+            reason: "your comment didn't finish saving",
+            commentCount: Math.max(1, countCommentsForNextSend(currentThreadComments(selectedSessionId))),
+          });
         }
       }
       return;
@@ -21378,7 +21495,10 @@ function AgentChatPaneContent({
       // attachments while the declines were in flight: send nothing then.
       if (renderSelectedSessionIdRef.current !== selectedSessionId) {
         clearPreWaitOptimistic();
-        noteUnsentElsewhere();
+        noteUnsentElsewhere({
+          reason: "you switched chats while answering the pending card",
+          commentCount: includeThreadComments ? threadCommentCountForSend : 0,
+        });
         return;
       }
       // Context added meanwhile is not in this send either, and the clear below would drop it.
@@ -21482,23 +21602,52 @@ function AgentChatPaneContent({
         } : {}),
       };
     };
-    const toastLostMessage = (lostText: string) => showToast({
-      tone: "warning",
-      title: "A message did not send",
-      message: `“${summarizeInlineText(lostText, 80)}” never reached its chat.`,
-      durationMs: 0,
-      actions: [{ label: "Copy message", onClick: () => { void navigator.clipboard?.writeText(lostText).catch(() => undefined); } }],
-      // The person's words stay out of the report; only the fact travels.
-      report: { surface: "chat_send_lost", code: "message_not_delivered" },
-    });
+    const toastUnsentSend = (options: {
+      savedInDraft: boolean;
+      unconfirmed?: boolean;
+      error?: unknown;
+      reason?: string | null;
+      chatId?: string | null;
+      report?: Parameters<typeof buildUnsentMessageToast>[0]["report"];
+    }) => {
+      const resolvedChatId = options.chatId ?? chatContextAtSend.sessionId;
+      const context = resolvedChatId && resolvedChatId !== chatContextAtSend.sessionId
+        ? {
+            ...chatContextAtSend,
+            sessionId: resolvedChatId,
+            openTarget: resolveChatToastContext(resolvedChatId, { machineName: chatContextAtSend.machineName }).openTarget,
+          }
+        : chatContextAtSend;
+      const reason = options.reason ?? describeUnsentSendReason(options.error, context.machineName);
+      showToast(buildUnsentMessageToast({
+        context,
+        typedText: draftSnapshot.trim(),
+        commentCount: includeThreadComments ? threadCommentCountForSend : 0,
+        savedInDraft: options.savedInDraft,
+        unconfirmed: options.unconfirmed,
+        reason,
+        technicalDetail: unsentSendTechnicalDetail(options.error) ?? options.reason ?? null,
+        report: options.report,
+      }));
+    };
     // The same for a failure whose chat is not open here: the saved draft of
     // that chat takes the send. It joins a newer draft there only when it
     // certainly never reached the chat (`neverLeft`): nothing in this pane
-    // sees it arrive later. Else a toast hands the words back.
-    const keepFailedSendElsewhere = (clientSendId: string | null | undefined, neverLeft: boolean) => {
+    // sees it arrive later. Always tell the person which chat and why, with
+    // a clickable Open chat button.
+    const keepFailedSendElsewhere = (
+      clientSendId: string | null | undefined,
+      neverLeft: boolean,
+      failure?: { error?: unknown; reason?: string | null; chatId?: string | null; report?: Parameters<typeof buildUnsentMessageToast>[0]["report"] },
+    ) => {
       const kept = putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, clientSendId, composerReleased && neverLeft);
-      if (kept || !composerReleased) noteUnsentElsewhere();
-      else toastLostMessage(draftSnapshot.trim() || optimisticDisplayText);
+      toastUnsentSend({
+        savedInDraft: kept || !composerReleased,
+        error: failure?.error,
+        reason: failure?.reason,
+        chatId: failure?.chatId,
+        report: failure?.report,
+      });
     };
     // A send to a saved chat wakes its sleeping cloud computer first. The pane
     // and the Work row say so until the turn shows live or this submit
@@ -21557,7 +21706,15 @@ function AgentChatPaneContent({
 
     // Set once the message is handed to the chat, so a transport timeout can
     // tell "may still arrive" from "never left".
-    let handedOff: { sessionId: string; submittedAt: string; texts: string[]; alreadyThere: number; identityKey: string; clientSendId: string } | null = null;
+    let handedOff: {
+      sessionId: string;
+      submittedAt: string;
+      texts: string[];
+      alreadyThere: number;
+      includesThreadComments?: boolean;
+      identityKey: string;
+      clientSendId: string;
+    } | null = null;
     // The send's identity (chat + payload) and client id, once a send (not a steer) went out.
     let sendIdentity: { identityKey: string; record: UnconfirmedSend } | null = null;
     // Read before the first await: the person can open another chat while it waits.
@@ -21679,6 +21836,11 @@ function AgentChatPaneContent({
         }
         sendTiming.mark("sessionCreated");
         justCreatedSession = true;
+        chatContextAtSend = {
+          ...chatContextAtSend,
+          sessionId,
+          openTarget: resolveChatToastContext(sessionId, { machineName: chatContextAtSend.machineName }).openTarget,
+        };
         if (isBoundScopePane) {
           // The new chat now owns this text under its own key; the "new chat"
           // draft must not offer it again the next time New chat is opened.
@@ -21724,7 +21886,10 @@ function AgentChatPaneContent({
       // Identical messages already in the chat, so only a new one counts as
       // arrived. Only id-less rows: this send carries an id, and a row that
       // names another send is a different message.
-      const alreadyThere = countSentMessages(sessionId, sentTexts, submittedAt, { withoutClientSendId: true });
+      const alreadyThere = countSentMessages(sessionId, sentTexts, submittedAt, {
+        withoutClientSendId: true,
+        includesThreadComments: includeThreadComments,
+      });
       // A retry reuses the id only while the earlier send is still in doubt.
       // It may have arrived while this pane was closed, and a message that is
       // already in the chat must not swallow the new one as its repeat.
@@ -21745,9 +21910,18 @@ function AgentChatPaneContent({
           texts: sentTexts,
           submittedAt,
           alreadyThere,
+          ...(includeThreadComments ? { includesThreadComments: true } : {}),
         },
       };
-      handedOff = { sessionId, submittedAt, texts: sentTexts, alreadyThere, identityKey: sendIdentity.identityKey, clientSendId: sendIdentity.record.clientSendId };
+      handedOff = {
+        sessionId,
+        submittedAt,
+        texts: sentTexts,
+        alreadyThere,
+        ...(includeThreadComments ? { includesThreadComments: true } : {}),
+        identityKey: sendIdentity.identityKey,
+        clientSendId: sendIdentity.record.clientSendId,
+      };
       if (optimisticTimestamp) noteCloudQueuedSendBubble(sendIdentity.record.clientSendId, optimisticTimestamp);
       // The bubble and the cleared composer draw first. Re-sorting the list
       // and marking the chat as running re-render every surface that reads
@@ -21940,7 +22114,11 @@ function AgentChatPaneContent({
         // not get this chat's words and files: they go back in the sending
         // chat's saved draft instead.
         if (draftStorageKeyAtSend !== composerDraftStorageKeyRef.current) {
-          keepFailedSendElsewhere(null, true);
+          keepFailedSendElsewhere(null, true, {
+            reason: "the chat's message queue was full",
+            chatId: sessionId,
+            report: false,
+          });
           return null;
         }
         putSendBackInComposer();
@@ -21998,7 +22176,7 @@ function AgentChatPaneContent({
       if (!paneMountedRef.current) {
         if (!arrivedAnyway) {
           if (mayStillArrive) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
-          else keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null);
+          else keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, { error: submitError, chatId: handedOff?.sessionId ?? selectedSessionId });
         }
         return null;
       }
@@ -22015,6 +22193,24 @@ function AgentChatPaneContent({
           setError({ message: waitingMessage, kind: "status", sessionId: pending.sessionId });
         }
         const arrived = () => sendArrived(pending);
+        // Checking only in-memory events misses messages delivered after a
+        // reconnect or after switching to another chat (`refreshSessions` only
+        // lists summaries). Read a small tail from the host before declaring
+        // the send lost so loaded machines don't trigger false-lost banners.
+        const verifyArrivedFromHistory = async (): Promise<boolean> => {
+          if (arrived()) return true;
+          if (typeof agentChatApiRef.current.getEventHistory !== "function") return false;
+          try {
+            const snapshot = await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.getEventHistory({
+              sessionId: pending.sessionId,
+              maxEvents: 25,
+            }, chatPin));
+            if (!snapshot?.events?.length) return false;
+            return sendArrivedInEnvelopes(snapshot.events, pending);
+          } catch {
+            return false;
+          }
+        };
         sendsInDoubtRef.current.set(pending.clientSendId, {
           storageKey: draftStorageKeyAtSend,
           ...unsentRestoreAtSend,
@@ -22034,61 +22230,84 @@ function AgentChatPaneContent({
         const check = (index: number, delayMs = checkDelays[index]) => {
           const timer = window.setTimeout(() => {
             sendRecoveryTimersRef.current.delete(timer);
-            if (!paneMountedRef.current) return;
-            const final = index === checkDelays.length - 1;
-            if (final && !arrived() && sendMachineTargetId && Date.now() < linkWaitUntil) {
-              const linkMark = remoteConnectionMarkNow(sendMachineTargetId);
-              const linkSettled = linkMark !== "" && linkMark === lastLinkMark;
-              lastLinkMark = linkMark;
-              if (!linkSettled) {
-                if (linkMark) void refreshSessions({ force: true }).catch(() => {});
-                check(index, 15_000);
+            void (async () => {
+              if (!paneMountedRef.current) return;
+              const final = index === checkDelays.length - 1;
+              if (final && !arrived() && sendMachineTargetId && Date.now() < linkWaitUntil) {
+                const linkMark = remoteConnectionMarkNow(sendMachineTargetId);
+                const linkSettled = linkMark !== "" && linkMark === lastLinkMark;
+                lastLinkMark = linkMark;
+                if (!linkSettled) {
+                  if (linkMark) void refreshSessions({ force: true }).catch(() => {});
+                  check(index, 15_000);
+                  return;
+                }
+              }
+              let confirmed = arrived();
+              if (!confirmed && (final || selectedSessionIdRef.current !== pending.sessionId)) {
+                confirmed = await verifyArrivedFromHistory();
+                if (!paneMountedRef.current) return;
+              }
+              if (final || confirmed) sendsInDoubtRef.current.delete(pending.clientSendId);
+              if (confirmed) {
+                // It did arrive after all: an identical message later today is a
+                // message of its own, not a repeat of this one.
+                markSendDelivered({
+                  ...pending,
+                  draftText: draftSnapshot,
+                  restore: { attachments: attachmentsSnapshot, contextAttachments: contextAttachmentsSnapshot },
+                });
+                forgetUnconfirmedSend(pending.identityKey, pending.clientSendId);
+                setError((current) => (current === waitingMessage ? null : current));
                 return;
               }
-            }
-            if (final || arrived()) sendsInDoubtRef.current.delete(pending.clientSendId);
-            if (arrived()) {
-              // It did arrive after all: an identical message later today is a
-              // message of its own, not a repeat of this one.
-              markSendDelivered({
-                ...pending,
-                draftText: draftSnapshot,
-                restore: { attachments: attachmentsSnapshot, contextAttachments: contextAttachmentsSnapshot },
-              });
-              forgetUnconfirmedSend(pending.identityKey, pending.clientSendId);
-              setError((current) => (current === waitingMessage ? null : current));
-              return;
-            }
-            if (index < checkDelays.length - 1) {
-              void refreshSessions({ force: true }).catch(() => {});
-              check(index + 1);
-              return;
-            }
-            setError((current) => (current === waitingMessage ? null : current));
-            if (selectedSessionIdRef.current !== pending.sessionId || draftValueRef.current.trim().length) {
-              // Another chat is open, or a new draft took the composer: the
-              // note is a toast, so the submission itself goes back in its own
-              // chat's saved draft (files and context included) before this
-              // entry is forgotten.
-              if (selectedSessionIdRef.current !== pending.sessionId) {
-                putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, pending.clientSendId);
+              if (index < checkDelays.length - 1) {
+                void refreshSessions({ force: true }).catch(() => {});
+                check(index + 1);
+                return;
               }
-              toastLostMessage(pending.texts[0] || optimisticDisplayText || "");
-              return;
-            }
-            const putBack = putSendBackInComposer(true);
-            setError({
-              message: "Message not sent. It is back in the composer.",
-              kind: "failure",
-              sessionId: pending.sessionId,
-              unsent: {
-                clientSendId: pending.clientSendId,
-                texts: pending.texts,
-                submittedAt: pending.submittedAt,
-                alreadyThere: pending.alreadyThere,
-                putBack,
-              },
-            });
+              setError((current) => (current === waitingMessage ? null : current));
+              if (includeThreadComments && threadCommentsSessionAtSend) {
+                void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
+              }
+              if (selectedSessionIdRef.current !== pending.sessionId || draftValueRef.current.trim().length) {
+                // Another chat is open, or a new draft took the composer: the
+                // note is a toast, so the submission itself goes back in its own
+                // chat's saved draft (files and context included) before this
+                // entry is forgotten.
+                const kept = selectedSessionIdRef.current !== pending.sessionId
+                  && putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, pending.clientSendId);
+                toastUnsentSend({
+                  savedInDraft: kept,
+                  unconfirmed: true,
+                  error: submitError,
+                  chatId: pending.sessionId,
+                });
+                return;
+              }
+              const putBack = putSendBackInComposer(true);
+              const failReason = describeUnsentSendReason(submitError, chatContextAtSend.machineName);
+              const commentOnlyFail = !draftSnapshot.trim() && includeThreadComments && threadCommentCountForSend > 0;
+              setError({
+                message: commentOnlyFail
+                  ? (failReason
+                      ? `${threadReviewCountLabel(threadCommentCountForSend)} could not be confirmed — ${failReason}. Check the chat and resend if needed.`
+                      : `${threadReviewCountLabel(threadCommentCountForSend)} could not be confirmed. Check the chat and resend if needed.`)
+                  : (failReason
+                      ? `Message not sent — ${failReason}. It is back in the composer.`
+                      : "Message not sent. It is back in the composer."),
+                kind: "failure",
+                sessionId: pending.sessionId,
+                unsent: {
+                  clientSendId: pending.clientSendId,
+                  texts: pending.texts,
+                  submittedAt: pending.submittedAt,
+                  alreadyThere: pending.alreadyThere,
+                  ...(pending.includesThreadComments ? { includesThreadComments: true } : {}),
+                  putBack,
+                },
+              });
+            })();
           }, delayMs);
           sendRecoveryTimersRef.current.add(timer);
         };
@@ -22101,7 +22320,15 @@ function AgentChatPaneContent({
       // first send that created the chat is that chat, not a switch.
       const submittingChatOpen = draftStorageKeyAtSend === composerDraftStorageKeyRef.current
         || (handedOff != null && selectedSessionIdRef.current === handedOff.sessionId);
-      if (!submittingChatOpen && !arrivedAnyway) keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null);
+      if (includeThreadComments && threadCommentsSessionAtSend && !arrivedAnyway) {
+        void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
+      }
+      if (!submittingChatOpen && !arrivedAnyway) {
+        keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
+          error: submitError,
+          chatId: handedOff?.sessionId ?? selectedSessionId,
+        });
+      }
       const putBack = submittingChatOpen && !arrivedAnyway ? putSendBackInComposer() : undefined;
       showOutgoing(null);
       inPlaceFirstSendHandoffRef.current = null;
@@ -22128,6 +22355,7 @@ function AgentChatPaneContent({
               texts: unsentRecord.texts,
               submittedAt: unsentRecord.submittedAt,
               alreadyThere: unsentRecord.alreadyThere,
+              ...(unsentRecord.includesThreadComments ? { includesThreadComments: true } : {}),
               putBack,
             }
             // Refused before the send was put together: nothing to find in the chat, but a reconnect still clears it.
@@ -22157,13 +22385,14 @@ function AgentChatPaneContent({
     setChatSending,
     buildDeferredSessionUpdate,
     countSentMessages,
+    sendArrivedInEnvelopes,
+    resolveChatToastContext,
     onParallelLaunched,
     initialNativeControls,
     noteCloudQueuedSendBubble,
     putUnsentSendInSavedDraft,
     takeSentTextFromDraft,
     noteForChat,
-    toastForOtherChat,
     startFreedLaneChat,
     sendThroughCloudQueue,
     chatForeignPin,

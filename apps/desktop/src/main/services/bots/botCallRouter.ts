@@ -25,6 +25,7 @@ import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { HEAVY_REMOTE_READ_TIMEOUT_MS, SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
 import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
@@ -39,6 +40,69 @@ export const BOTS_CALL_METHOD = "bots.call";
 /** A plain chat made a scout, on the chat's machine (`botAdoptChat.ts`); the sync action has the same name. */
 export const BOTS_ADOPT_CHAT_METHOD = "bots.adoptChat";
 
+/** Light metadata/status reads on a scout's home (15 s): fail fast when a home machine is wedged. */
+const BOTS_CALL_LIGHT_READ_METHODS: ReadonlySet<string> = new Set([
+  "getState",
+  "getNeeds",
+  "getAttention",
+  "computerView",
+  "getScreenControl",
+  "listEventTriggers",
+  "chat.list",
+  "chat.getSummary",
+  "chat.pendingInputs",
+  "chat.listChildren",
+  "chat.listScheduledWork",
+  "chat.getFallbackChain",
+  "chat.models",
+  "chat.slashCommands",
+  "chat.heldStart",
+  "chat.streamEvents",
+]);
+
+/** Heavier reads and session bootstrap on a scout's home (25 s). */
+const BOTS_CALL_HEAVY_READ_METHODS: ReadonlySet<string> = new Set([
+  "ensureSession",
+  "getMemory",
+  "searchMemoryArchive",
+  "previewSystemPrompt",
+  "chat.getEventHistory",
+  "chat.getEventHistoryPage",
+  "chat.listOutputs",
+  "chat.modelCatalog",
+  "chat.getImageDataUrl",
+]);
+
+/** Writes/maintenance that may compress memory, transfer files, or flush account copies. */
+const BOTS_CALL_HEAVY_WRITE_METHODS: ReadonlySet<string> = new Set([
+  "tidyMemory",
+  "refreshContext",
+  "adoptAccountCopy",
+  "flushAccountCopy",
+  "chat.saveTempAttachment",
+]);
+
+export const BOTS_CALL_WRITE_TIMEOUT_MS = 45_000;
+export const BOTS_CALL_HEAVY_WRITE_TIMEOUT_MS = 60_000;
+/** Starting a new DAEX Cloud scout provisions and boots a cloud VM. */
+export const BOTS_CALL_START_SCOUT_TIMEOUT_MS = 12 * 60_000;
+
+/**
+ * Bounded per-method RPC timeout for `bots.call`.
+ * Without an explicit timeout, `RuntimeRpcClient` falls back to its 600 s
+ * default — leaving a scout stuck on "Opening…" for 5–21 minutes when its
+ * home Mac is under heavy CPU/memory load.
+ */
+export function botsCallRpcTimeoutMs(method: string): number {
+  if (method === "chat.startScout") return BOTS_CALL_START_SCOUT_TIMEOUT_MS;
+  if (BOTS_CALL_LIGHT_READ_METHODS.has(method)) return SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS;
+  if (BOTS_CALL_HEAVY_READ_METHODS.has(method)) return HEAVY_REMOTE_READ_TIMEOUT_MS;
+  if (BOTS_CALL_HEAVY_WRITE_METHODS.has(method)) return BOTS_CALL_HEAVY_WRITE_TIMEOUT_MS;
+  return BOTS_CALL_WRITE_TIMEOUT_MS;
+}
+
+export type BotCallRpcOptions = { timeoutMs?: number };
+
 /** What the account queue answered for one send (`CloudChatSendAnswer`, cut down). */
 export type BotQueueAnswer =
   | { state: "sent"; messageId: string; wake: { state: BotQueuedSend["wake"]["state"]; launchId?: string | null } }
@@ -49,7 +113,7 @@ export type BotCallRouterDeps = {
   /** This computer's account machine key, or null before it has one. */
   localMachineKey: () => string | null;
   /** The local brain's `bots.call`, or null when this desktop has no brain. */
-  callLocal: ((params: Record<string, unknown>) => Promise<unknown>) | null;
+  callLocal: ((params: Record<string, unknown>, options?: BotCallRpcOptions) => Promise<unknown>) | null;
   /** The saved connection for a target id or an account machine key, or null. */
   savedTargetId: (machineId: string) => string | null;
   /** A saved connection's display name (never a cloud instance id). */
@@ -57,7 +121,7 @@ export type BotCallRouterDeps = {
   isConnected: (targetId: string) => boolean;
   /** Connects (waking a resting DAEX Cloud computer) and resolves once connected; throws otherwise. */
   connect: (targetId: string) => Promise<void>;
-  callRemote: (targetId: string, params: Record<string, unknown>) => Promise<unknown>;
+  callRemote: (targetId: string, params: Record<string, unknown>, options?: BotCallRpcOptions) => Promise<unknown>;
   /** The account machine key a saved connection reaches, or null. */
   machineKeyOf: (targetId: string) => string | null;
   /**
@@ -73,9 +137,9 @@ export type BotCallRouterDeps = {
   queueCloudSend?: (() => ((args: { machineKey: string; chatId: string; messageId: string; text: string }) => Promise<BotQueueAnswer>) | null) | null;
   newMessageId: () => string;
   /** Another machine method on the local brain (`bots.adoptChat`); absent where there is no local brain. */
-  callLocalMethod?: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | null;
+  callLocalMethod?: ((method: string, params: Record<string, unknown>, options?: BotCallRpcOptions) => Promise<unknown>) | null;
   /** Another machine method on a saved machine's brain; absent: only `bots.call` reaches it. */
-  callRemoteMethod?: ((targetId: string, method: string, params: Record<string, unknown>) => Promise<unknown>) | null;
+  callRemoteMethod?: ((targetId: string, method: string, params: Record<string, unknown>, options?: BotCallRpcOptions) => Promise<unknown>) | null;
 };
 
 /** `window.ade.bots.adoptChat`'s request: the chat's machine, the chat, the new scout's name and look. */
@@ -194,6 +258,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
     targetId: string,
     params: Record<string, unknown>,
     cloud: boolean,
+    rpcOptions: BotCallRpcOptions,
   ): Promise<unknown> => {
     const name = deps.targetName(targetId) || (cloud ? `your ${BRAND.CLOUD_NAME} computer` : "that computer");
     const wasConnected = deps.isConnected(targetId);
@@ -202,7 +267,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
       await deps.connect(targetId);
     }
     try {
-      return await callOn(name, () => deps.callRemote(targetId, params));
+      return await callOn(name, () => deps.callRemote(targetId, params, rpcOptions));
     } catch (error) {
       // The machine itself did not answer (as opposed to its brain refusing
       // the call): one of the person's own computers is off.
@@ -248,7 +313,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
           if (!callLocal) {
             throw new AdeExpectedError(`${BRAND.NAME}'s background service isn't running on this computer, so it can't make this chat a ${BRAND.BOT_NOUN} right now.`, "environment");
           }
-          return await callOn("this computer", () => callLocal(BOTS_ADOPT_CHAT_METHOD, params));
+          return await callOn("this computer", () => callLocal(BOTS_ADOPT_CHAT_METHOD, params, { timeoutMs: BOTS_CALL_WRITE_TIMEOUT_MS }));
         }
         const targetId = deps.savedTargetId(machineId);
         const callRemote = deps.callRemoteMethod;
@@ -257,7 +322,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
         }
         const name = deps.targetName(targetId) || "That computer";
         if (!deps.isConnected(targetId)) refuse(`${name} is offline. Make this chat a ${BRAND.BOT_NOUN} once that computer is back.`);
-        return await callOn(name, () => callRemote(targetId, BOTS_ADOPT_CHAT_METHOD, params));
+        return await callOn(name, () => callRemote(targetId, BOTS_ADOPT_CHAT_METHOD, params, { timeoutMs: BOTS_CALL_WRITE_TIMEOUT_MS }));
       })();
       const record = answer && typeof answer === "object" ? answer as Record<string, unknown> : {};
       if (!isBotId(record.botId)) throw new Error(`The computer didn't say which ${BRAND.BOT_NOUN} it made.`);
@@ -278,6 +343,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
       const here = machineId === THIS_MACHINE_ID || sameMachineKey(deps.localMachineKey(), machineId);
       const req = withOrigin(asked, here);
       const params = req as unknown as Record<string, unknown>;
+      const rpcOptions: BotCallRpcOptions = { timeoutMs: botsCallRpcTimeoutMs(req.method) };
 
       if (here) {
         const callLocal = deps.callLocal;
@@ -287,7 +353,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
             "environment",
           );
         }
-        return await callOn("this computer", () => callLocal(params));
+        return await callOn("this computer", () => callLocal(params, rpcOptions));
       }
 
       let targetId = deps.savedTargetId(machineId);
@@ -314,7 +380,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
             if (queued) return queued;
           }
         }
-        return await callRemoteTarget(targetId, params, cloud);
+        return await callRemoteTarget(targetId, params, cloud, rpcOptions);
       }
 
       if (!cloud) {
@@ -334,7 +400,7 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
           "environment",
         );
       }
-      return await callRemoteTarget(targetId, params, true);
+      return await callRemoteTarget(targetId, params, true, rpcOptions);
     },
   };
 }

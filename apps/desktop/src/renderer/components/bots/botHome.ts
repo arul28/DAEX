@@ -129,6 +129,43 @@ function keepLocalDeviceId(id: string | null): void {
 let localDeviceIdCache: string | null = null;
 const localDeviceIdListeners = new Set<(id: string | null) => void>();
 let localDeviceIdRead: Promise<void> | null = null;
+let localDeviceIdRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let localDeviceIdRetryDelayMs = 2_000;
+const LOCAL_DEVICE_ID_RETRY_MAX_MS = 15_000;
+
+function requestLocalDeviceId(): void {
+  if (localDeviceIdCache || localDeviceIdRead || typeof window === "undefined" || typeof window.ade?.sync?.getLocalStatus !== "function") {
+    return;
+  }
+  const scheduleRetry = () => {
+    localDeviceIdRead = null;
+    if (localDeviceIdListeners.size === 0 || localDeviceIdRetryTimer != null) return;
+    const wait = localDeviceIdRetryDelayMs;
+    localDeviceIdRetryDelayMs = Math.min(localDeviceIdRetryDelayMs * 2, LOCAL_DEVICE_ID_RETRY_MAX_MS);
+    localDeviceIdRetryTimer = setTimeout(() => {
+      localDeviceIdRetryTimer = null;
+      if (localDeviceIdListeners.size > 0) requestLocalDeviceId();
+    }, wait);
+  };
+  localDeviceIdRead = readLocalSyncStatus().then(
+    (status) => {
+      // A machine too busy to answer names no device: back off and retry while
+      // a scout screen still waits, so mounted scout pages never hang forever
+      // in the pending ("Opening…") state.
+      if (isDegradedSyncSnapshot(status)) {
+        scheduleRetry();
+        return;
+      }
+      localDeviceIdRetryDelayMs = 2_000;
+      localDeviceIdCache = status?.localDevice?.deviceId?.trim() || null;
+      keepLocalDeviceId(localDeviceIdCache);
+      for (const listener of localDeviceIdListeners) listener(localDeviceIdCache);
+    },
+    () => {
+      scheduleRetry();
+    },
+  );
+}
 
 /** This computer's sync device id, read once per window (null until it answers, or on the web client). */
 export function useLocalDeviceId(): string | null {
@@ -139,25 +176,13 @@ export function useLocalDeviceId(): string | null {
       return undefined;
     }
     localDeviceIdListeners.add(setId);
-    if (!localDeviceIdRead && typeof window !== "undefined" && typeof window.ade?.sync?.getLocalStatus === "function") {
-      localDeviceIdRead = readLocalSyncStatus().then(
-        (status) => {
-          // A machine too busy to answer names no device: the next page asks again.
-          if (isDegradedSyncSnapshot(status)) {
-            localDeviceIdRead = null;
-            return;
-          }
-          localDeviceIdCache = status?.localDevice?.deviceId?.trim() || null;
-          keepLocalDeviceId(localDeviceIdCache);
-          for (const listener of localDeviceIdListeners) listener(localDeviceIdCache);
-        },
-        () => {
-          localDeviceIdRead = null;
-        },
-      );
-    }
+    requestLocalDeviceId();
     return () => {
       localDeviceIdListeners.delete(setId);
+      if (localDeviceIdListeners.size === 0 && localDeviceIdRetryTimer != null) {
+        clearTimeout(localDeviceIdRetryTimer);
+        localDeviceIdRetryTimer = null;
+      }
     };
   }, []);
   return id;

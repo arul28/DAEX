@@ -1671,7 +1671,7 @@ export function registerRuntimeBridge({
   const botCallRouter = createBotCallRouter({
     localMachineKey: botLocalMachineKey,
     callLocal: localRuntimeConnectionPool
-      ? (params) => localRuntimeConnectionPool.callSync<unknown>(BOTS_CALL_METHOD, params)
+      ? (params, options) => localRuntimeConnectionPool.callSync<unknown>(BOTS_CALL_METHOD, params, options)
       : null,
     savedTargetId: botSavedTargetId,
     targetName: (targetId) => {
@@ -1682,11 +1682,11 @@ export function registerRuntimeBridge({
     connect: async (targetId) => {
       await remoteConnectionService.connect(targetId, { explicit: true });
     },
-    callRemote: (targetId, params) => remoteConnectionService.callMachineMethod<unknown>(targetId, BOTS_CALL_METHOD, params),
+    callRemote: (targetId, params, options) => remoteConnectionService.callMachineMethod<unknown>(targetId, BOTS_CALL_METHOD, params, options),
     callLocalMethod: localRuntimeConnectionPool
-      ? (method, params) => localRuntimeConnectionPool.callSync<unknown>(method, params)
+      ? (method, params, options) => localRuntimeConnectionPool.callSync<unknown>(method, params, options)
       : null,
-    callRemoteMethod: (targetId, method, params) => remoteConnectionService.callMachineMethod<unknown>(targetId, method, params),
+    callRemoteMethod: (targetId, method, params, options) => remoteConnectionService.callMachineMethod<unknown>(targetId, method, params, options),
     machineKeyOf: (targetId) => remoteConnectionService.getTarget(targetId)?.pairedMachine?.machineKey ?? null,
     pairMachineKey: () => botCallDeps.pairMachineKey ?? null,
     queueCloudSend: () => botCallDeps.queueCloudSend ?? null,

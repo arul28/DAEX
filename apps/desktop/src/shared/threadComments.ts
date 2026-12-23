@@ -370,6 +370,11 @@ function sentReviewBlock(text: string): string | null {
   return block && parseThreadReviewBlock(block) ? block : null;
 }
 
+/** True when a sent user message carries a leading thread-review block (even under host wrappers). */
+export function hasSentThreadReview(text: string): boolean {
+  return sentReviewBlock(text) !== null;
+}
+
 /**
  * The start of a block whose end a bounded transcript read cut off, closed
  * again, or null. Everything after the opening tag is still the block.

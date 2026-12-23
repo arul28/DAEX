@@ -1,5 +1,5 @@
 import React, { createContext, useContext } from "react";
-import type { ComputerUseArtifactView } from "../../../shared/types";
+import type { AppNavigationTarget, ComputerUseArtifactView } from "../../../shared/types";
 import type { AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 
 /**
@@ -80,6 +80,8 @@ export type ChatPaneScope = {
   cloudMachine?: AdeCloudMachineRef | null;
   /** A scout's name: its cards say who asks. */
   scoutName?: string;
+  /** Where an off-chat toast's "Open chat" button should navigate for a session in this scope. */
+  openChatTarget?: (sessionId: string) => AppNavigationTarget | null;
   /**
    * Proof its messages cite, read from the place the chat lives. Null while
    * that place can't answer; absent where a project runtime serves it.

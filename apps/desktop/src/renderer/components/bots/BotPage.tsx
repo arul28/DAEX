@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { isRemoteMachineAwayError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
 import type { AgentChatSessionSummary, ChatSurfacePresentation } from "../../../shared/types";
 import { botActivityLine, markBotRead, refreshBots, useBot, useBotSendQueued, useBotsLoad } from "../../state/botsStore";
@@ -58,7 +59,10 @@ const BOT_SHOW_SURFACES: readonly WorkToolShowSurface[] = ["browser", "apple", "
  */
 
 const PANEL_OPEN_KEY = "ade.bots.panelOpen.v1";
-const MAX_WAKE_RETRIES = 3;
+/** At most one quick retry for fast transient startup races; timeouts surface immediately with Try again. */
+const MAX_WAKE_RETRIES = 1;
+/** After this long on the Opening… card, tell the person which computer is slow and offer Try again. */
+const SLOW_OPEN_HINT_MS = 6_000;
 
 function readPanelOpen(): boolean {
   try {
@@ -267,6 +271,7 @@ function BotPageBody({
       : null,
     resting: home.resting,
     scoutName: bot.name,
+    openChatTarget: () => ({ kind: "route", route: botPath(botId) }),
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.
@@ -282,6 +287,7 @@ function BotPageBody({
   const [liveSummary, setLiveSummary] = useState<AgentChatSessionSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [slowOpen, setSlowOpen] = useState(false);
   const brainModelId = bot.brain?.modelId ?? null;
   const brainEffort = bot.brain?.reasoningEffort ?? null;
   // A page opened straight into Settings opens no chat (a project CTO's first
@@ -294,11 +300,15 @@ function BotPageBody({
   useEffect(() => {
     setLiveSummary(null);
     setError(null);
+    setSlowOpen(false);
     if (!home.live || !home.target || !chatWanted) return undefined;
     const target = home.target;
     let cancelled = false;
     let retries = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const slowTimer = setTimeout(() => {
+      if (!cancelled) setSlowOpen(true);
+    }, SLOW_OPEN_HINT_MS);
     let settle = () => {};
     const opening = new Promise<void>((resolve) => { settle = resolve; });
     openingRef.current = opening;
@@ -312,16 +322,22 @@ function BotPageBody({
           if (cancelled) return;
           const summary = summaryOf(result, bot);
           if (!summary) throw new Error(`The ${BRAND.BOT_NOUN}'s chat didn't open.`);
+          clearTimeout(slowTimer);
+          setSlowOpen(false);
           setLiveSummary(summary);
           settle();
         })
         .catch((err) => {
           if (cancelled) return;
-          if (retries < MAX_WAKE_RETRIES) {
+          // Don't multiply a timeout or unreachable-machine wait across silent retries.
+          const timedOutOrAway = isRuntimeTransportTimeoutError(err) || isRemoteMachineAwayError(err);
+          if (!timedOutOrAway && retries < MAX_WAKE_RETRIES) {
             retries += 1;
             timer = setTimeout(run, 800);
             return;
           }
+          clearTimeout(slowTimer);
+          setSlowOpen(false);
           setError(err instanceof Error ? err.message : String(err));
           settle();
         });
@@ -329,6 +345,7 @@ function BotPageBody({
     run();
     return () => {
       cancelled = true;
+      clearTimeout(slowTimer);
       settle();
       if (openingRef.current === opening) openingRef.current = null;
       if (timer) clearTimeout(timer);
@@ -493,7 +510,16 @@ function BotPageBody({
       );
     }
     if (!lockedSummary) {
-      return <CtoStateCard look={bot.look} name={bot.name} avatar="thinking" status="Opening…" />;
+      return (
+        <CtoStateCard
+          look={bot.look}
+          name={bot.name}
+          avatar="thinking"
+          status={slowOpen ? `Waiting for ${home.label}…` : "Opening…"}
+          statusHint={slowOpen ? `${home.label} is taking longer than usual to respond.` : undefined}
+          action={slowOpen && home.live ? { label: "Try again", onClick: () => setAttempt((n) => n + 1) } : undefined}
+        />
+      );
     }
     return (
       <AgentChatPane

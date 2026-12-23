@@ -11,6 +11,7 @@ import type {
   CtoSnapshot,
 } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
+import { isRemoteMachineAwayError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { AgentChatPane, type AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 import { openWorkDraftFromScout, StartModeSwitch } from "../work/StartModeSwitch";
@@ -69,7 +70,9 @@ import type { PopoutTarget } from "../../../shared/popout";
 import { useMachineLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { useGatedReadEffect } from "../app/pageReadGate";
 
-const MAX_WAKING_RETRIES = 4;
+/** At most one short retry for non-timeout startup races; timeouts surface immediately with Try again. */
+const MAX_WAKING_RETRIES = 1;
+const SLOW_WAKE_HINT_MS = 6_000;
 
 /** Says what came along when the CTO moved and its new home restored it from the account copy. */
 function announceCtoMove(adopted: CtoAdoptAccountCopyResult | null): void {
@@ -237,9 +240,10 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
   const [session, setSession] = useState<AgentChatSession | null>(() => ctoPrimarySessions.get(sessionCacheKey) ?? null);
   const [error, setError] = useState<string | null>(null);
-  // Bumped by "Try again" on the failure pane; re-runs the wake effect from a
-  // clean retry budget instead of leaving the user stranded on the error.
+  // Bumped by "Try again" on the failure pane; re-runs both state and session
+  // wakes from a clean retry budget instead of leaving the user stranded.
   const [wakeAttempt, setWakeAttempt] = useState(0);
+  const [slowWaking, setSlowWaking] = useState(false);
   const [ctoIdentity, setCtoIdentity] = useState<CtoIdentity | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string>("look");
@@ -312,20 +316,34 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   ctoPinRef.current = ctoPin;
   const ctoPinKey = ctoPin?.key ?? null;
 
-  const loadSummary = useCallback(async () => {
+  const loadSummary = useCallback(async (signal?: { cancelled: boolean }) => {
     const pin = ctoPinRef.current;
     const ctoApi = window.ade?.cto;
     if (!ctoApi || !pin) return;
     const key = sessionCacheKey;
-    try {
-      const snapshot = await ctoApi.getState({}, pin);
-      if (isCurrentCto(key)) {
+    const run = async (attemptIndex: number): Promise<void> => {
+      try {
+        const snapshot = await ctoApi.getState({}, pin);
+        if (signal?.cancelled || !isCurrentCto(key)) return;
         setCtoIdentity((prev) => reuseStructurallyEqualValue(snapshot.identity, prev));
         setHomeCrossMachine(readCrossMachineCapability(snapshot));
+      } catch (err) {
+        if (signal?.cancelled || !isCurrentCto(key)) return;
+        const timedOutOrAway = isRuntimeTransportTimeoutError(err) || isRemoteMachineAwayError(err);
+        if (!timedOutOrAway && attemptIndex < MAX_WAKING_RETRIES) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          if (signal?.cancelled || !isCurrentCto(key)) return;
+          return run(attemptIndex + 1);
+        }
+        // Without an identity the session effect never runs (`!identityLoaded`),
+        // so swallowing this error would strand the page on "Waking up…" forever.
+        setCtoIdentity((current) => {
+          if (!current) setError(err instanceof Error ? err.message : String(err));
+          return current;
+        });
       }
-    } catch {
-      // Non-fatal: keep the waking state and let the session/lane effects retry.
-    }
+    };
+    await run(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto and ctoPinRef read refs; keyed on ctoPinKey
   }, [ctoPinKey, sessionCacheKey]);
 
@@ -367,10 +385,14 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   }, [isCurrentCto]);
 
   useGatedReadEffect(() => {
-    void loadSummary();
-    if (!settingsOpen || !ctoPin || !ctoPrimarySessions.has(sessionCacheKey)) return;
+    const signal = { cancelled: false };
+    void loadSummary(signal);
+    if (!settingsOpen || !ctoPin || !ctoPrimarySessions.has(sessionCacheKey)) {
+      return () => { signal.cancelled = true; };
+    }
     rereadSession(sessionCacheKey, ctoPin);
-  }, [ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen], active, Boolean(ctoPin));
+    return () => { signal.cancelled = true; };
+  }, [ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen, wakeAttempt], active, Boolean(ctoPin));
 
   // The CTO keeps the person's clock: routines and "now" use this zone even
   // when it lives on a computer in another one (ADE Cloud runs on UTC). Written
@@ -438,7 +460,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         })
         .catch((err) => {
           if (cancelled || !read.stillShown()) return;
-          if (wakingRetriesRef.current < MAX_WAKING_RETRIES) {
+          const timedOutOrAway = isRuntimeTransportTimeoutError(err) || isRemoteMachineAwayError(err);
+          if (!timedOutOrAway && wakingRetriesRef.current < MAX_WAKING_RETRIES) {
             wakingRetriesRef.current += 1;
             retryTimer = setTimeout(() => {
               retryTimer = null;
@@ -1005,6 +1028,24 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     ? <CtoAccountCopyView origin={ctoHome.origin} active={active} homeOnAdeCloud={stage !== "away"} onSavedName={setCopyName} />
     : null;
 
+  const isWaitingStage = stage === "loading" || stage === "waking";
+  useEffect(() => {
+    if (!isWaitingStage || !active) {
+      setSlowWaking(false);
+      return undefined;
+    }
+    setSlowWaking(false);
+    const timer = setTimeout(() => setSlowWaking(true), SLOW_WAKE_HINT_MS);
+    return () => clearTimeout(timer);
+  }, [active, isWaitingStage, sessionCacheKey, wakeAttempt]);
+
+  const retryWake = () => {
+    wakingRetriesRef.current = 0;
+    setError(null);
+    setSlowWaking(false);
+    setWakeAttempt((n) => n + 1);
+  };
+
   const renderStage = (): React.ReactNode => {
     switch (stage) {
       case "bridgeMissing":
@@ -1027,7 +1068,15 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           />
         );
       case "loading":
-        return <CtoStateCard look={drawnLook} name={ctoDisplayName} avatar="thinking" status="Waking up…" />;
+        return (
+          <CtoStateCard
+            look={drawnLook}
+            name={ctoDisplayName}
+            avatar="thinking"
+            status={slowWaking && ctoHome.homeName ? `Waiting for ${ctoHome.homeName}…` : "Waking up…"}
+            statusHint={slowWaking ? `${ctoHome.homeName ?? "Its computer"} is taking longer than usual to respond.` : undefined}
+          />
+        );
       case "cloudGone":
         return (
           <CtoStateCard
@@ -1132,16 +1181,21 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             detail={error}
             action={{
               label: "Try again",
-              onClick: () => {
-                wakingRetriesRef.current = 0;
-                setError(null);
-                setWakeAttempt((n) => n + 1);
-              },
+              onClick: retryWake,
             }}
           />
         );
       case "waking":
-        return <CtoStateCard look={drawnLook} name={ctoDisplayName} avatar="thinking" status="Waking up…" />;
+        return (
+          <CtoStateCard
+            look={drawnLook}
+            name={ctoDisplayName}
+            avatar="thinking"
+            status={slowWaking && ctoHome.homeName ? `Waiting for ${ctoHome.homeName}…` : "Waking up…"}
+            statusHint={slowWaking ? `${ctoHome.homeName ?? "Its computer"} is taking longer than usual to respond.` : undefined}
+            action={slowWaking ? { label: "Try again", onClick: retryWake } : undefined}
+          />
+        );
     }
   };
 

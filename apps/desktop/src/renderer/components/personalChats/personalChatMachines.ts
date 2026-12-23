@@ -236,7 +236,7 @@ export function usePersonalChatsAcrossMachines(
       && machinesRef.current.some((entry) => entry.id === machineId);
     try {
       const read = callPersonalOn<AgentChatSessionSummary[]>(machineId, "list", { includeArchived: archived });
-      const rows = machine.isThisMachine ? await read : await withMachineTimeout(read, machine.name);
+      const rows = await withMachineTimeout(read, machine.name, machine.isThisMachine ? "heavy" : "light");
       if (!current()) return;
       // Not a list (a peer on another version, a malformed reply) is not "no
       // chats": keep what is shown.
