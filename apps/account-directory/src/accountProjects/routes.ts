@@ -3,6 +3,7 @@ import { artifactsGitHost } from "../artifacts/binding";
 import { HOSTED_ACTIONS, HOSTED_PATH, type HostedAction } from "../artifacts/contract";
 import { handleHosted } from "../artifacts/hostedRepos";
 import { waitForRegistration } from "../artifacts/tokens";
+import type { CloudWaitUntil } from "../cloud/analytics";
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
@@ -177,6 +178,7 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
   if (signedOut) return signedOut;
   const userId = caller.userId;
   const now = Date.now();
+  const waitUntil: CloudWaitUntil = ctx && ((promise) => ctx.waitUntil(promise));
   try {
     if (request.method === "GET" && (route.kind === "collection" || route.kind === "changes")
       && await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) return notFound();
@@ -189,16 +191,15 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         return await handleHosted(request, env, userId, route.action, route.id, body, now, ctx);
       }
       case "collection":
-        return request.method === "GET" ? await handleList(env, userId, url) : await handleAdd(request, env, userId, now);
+        return request.method === "GET" ? await handleList(env, userId, url) : await handleAdd(request, env, userId, now, waitUntil);
       case "copies":
-        return await handleCopies(request, env, userId, now);
+        return await handleCopies(request, env, userId, now, waitUntil);
       case "changes": {
         const channel = env.PROJECT_CHANGES;
         if (!channel) return notFound();
-        const readCursor = () => readAccountProjectsCursor(env.DB, userId);
-        const cursor = await readCursor();
+        const cursor = await readAccountProjectsCursor(env.DB, userId);
         if (parseSince(url) !== cursor) return json({ cursor });
-        return json({ cursor: await waitForProjectChange(channel, userId, cursor, readCursor, request.signal) });
+        return json({ cursor: await waitForProjectChange(channel, env.DB, userId, cursor, request.signal) });
       }
       case "metadata": {
         const body = await readBody(request);
@@ -212,13 +213,11 @@ async function routeRequest(request: Request, env: AccountProjectEnv, route: Rou
         if ("iconSource" in patch && patch.iconSource === "detected" && project.storageKind === "local") {
           return fail("local_project_icon", "Choose a custom icon for a local project.", 403);
         }
-        const notify = notifyProjectChanges(env, userId, cursor);
-        if (ctx) ctx.waitUntil(notify);
-        else await notify;
+        await notifyProjectChanges(env, userId, cursor, waitUntil);
         return json({ project, cursor });
       }
       case "remove":
-        return await handleRemove(env, userId, route.id, now);
+        return await handleRemove(env, userId, route.id, now, waitUntil);
     }
   } catch (error) {
     if (error instanceof HostedProjectMissingError) return badRequest("Create a new project through the hosted project endpoint.");
@@ -369,7 +368,7 @@ async function handleList(env: AccountProjectEnv, userId: string, url: URL): Pro
   return json(page satisfies AccountProjectListResponse);
 }
 
-async function handleAdd(request: Request, env: AccountProjectEnv, userId: string, now: number): Promise<Response> {
+async function handleAdd(request: Request, env: AccountProjectEnv, userId: string, now: number, waitUntil: CloudWaitUntil): Promise<Response> {
   const body = await readBody(request);
   if (body === "too_large") return fail("too_large", "That request is too large.", 413);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -395,11 +394,11 @@ async function handleAdd(request: Request, env: AccountProjectEnv, userId: strin
     revived: added.revived,
     cursor: await readAccountProjectsCursor(env.DB, userId),
   };
-  await notifyProjectChanges(env, userId, response.cursor);
+  await notifyProjectChanges(env, userId, response.cursor, waitUntil);
   return json(response, added.created ? 201 : 200);
 }
 
-async function handleRemove(env: AccountProjectEnv, userId: string, id: string, now: number): Promise<Response> {
+async function handleRemove(env: AccountProjectEnv, userId: string, id: string, now: number, waitUntil: CloudWaitUntil): Promise<Response> {
   if (!ACCOUNT_PROJECT_ID_PATTERN.test(id)) return notFound();
   const removedId = await removeProject(env.DB, userId, id, now);
   if (!removedId) return notFound();
@@ -407,11 +406,11 @@ async function handleRemove(env: AccountProjectEnv, userId: string, id: string, 
   if (!project) throw new Error("account_project_row_missing");
   logAccountProject({ event: "account_project.removed", userId, projectId: removedId });
   const response: AccountProjectRemoveResponse = { project, cursor: await readAccountProjectsCursor(env.DB, userId) };
-  await notifyProjectChanges(env, userId, response.cursor);
+  await notifyProjectChanges(env, userId, response.cursor, waitUntil);
   return json(response);
 }
 
-async function handleCopies(request: Request, env: AccountProjectEnv, userId: string, now: number): Promise<Response> {
+async function handleCopies(request: Request, env: AccountProjectEnv, userId: string, now: number, waitUntil: CloudWaitUntil): Promise<Response> {
   const body = await readBody(request);
   if (body === "too_large") return fail("too_large", "That request is too large.", 413);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -452,6 +451,6 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
   }
   const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now, new URL(request.url).searchParams.get("hosted") === "1");
   const response: AccountProjectCopiesResponse = { copies: results, cursor: await readAccountProjectsCursor(env.DB, userId) };
-  await notifyProjectChanges(env, userId, response.cursor);
+  await notifyProjectChanges(env, userId, response.cursor, waitUntil);
   return json(response);
 }
