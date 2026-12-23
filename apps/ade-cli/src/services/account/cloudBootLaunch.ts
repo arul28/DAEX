@@ -86,7 +86,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
 import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
-import { CLOUD_LAUNCH_HOLD, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { providerFieldsNameAccess, type SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
 
 type Logger = {
@@ -149,8 +149,6 @@ export type CloudBootLaunchDeps = {
   holdFor?: HoldCloudWork;
   /** Told when the provider sign-in wait begins and ends: the first remote work during it goes to the server at once. */
   onSignInWait?: (waiting: boolean) => void;
-  /** Whether nothing but this launch used the computer since the brain started (`CloudKeepAwake.usedOnlyByLaunch`). */
-  usedOnlyByLaunch?: () => boolean;
   /**
    * Resolves once the launch's chat ended its run (its turn finished, or it
    * stopped). For an automation's run (C9) the computer then reports the
@@ -816,11 +814,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
             stages: [...startStages, { id: SIGN_IN_STAGE, status: "failed", error: waited.error }],
             error: waited.error,
           };
-          // Said fresh with each try, and only by the brain that ran the whole launch: one that restarted can't know
-          // what ran before. Never kept with an unsent report either. Without the word a Mac is kept.
-          const landed = await reportFinal(
-            (last) => report(!known && deps.usedOnlyByLaunch?.() ? { ...last, computerUnused: true } : last), update, sleep,
-          );
+          const landed = await reportFinal(report, update, sleep);
           if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "sign_in_failed" });
           writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId, ...(landed ? {} : { unsent: update }) });
           return;
@@ -1276,7 +1270,6 @@ export type CloudBootLaunchHost = {
   holdCloudWork: HoldCloudWork | null;
   /** Told when the provider sign-in wait begins and ends (`CloudComputerRest.noteSignInWait`). */
   onSignInWait?: (waiting: boolean) => void;
-  usedOnlyByLaunch?: CloudBootLaunchDeps["usedOnlyByLaunch"];
   /** An automation's run (C9): resolves when the run's chat ends (`CloudBootLaunchDeps.waitForChatEnd`). */
   waitForChatEnd?: CloudBootLaunchDeps["waitForChatEnd"];
   /** A chat whose provider isn't signed in waits for the person's sign-in (`CloudBootLaunchDeps`). */
@@ -1390,11 +1383,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         if (snapshotSync && !/^[0-9a-f]{40}$/.test(snapshotSync.commitSha ?? "")) {
           throw new Error("Missing snapshot revision. Start a fresh computer to preserve the existing checkout.");
         }
-        // The launch's own clone runs under the launch's name: a clone under any other is someone's use (`cloudKeepAwake.ts`).
-        const hold: HoldCloudWork | null = host.holdCloudWork
-          ? async (_reason, ttlMs, run) => await host.holdCloudWork!(CLOUD_LAUNCH_HOLD, ttlMs, run)
-          : null;
-        return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, hold, {
+        return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
           partialClone,
           ...(snapshotSync ? { snapshotSync } : {}),
         });
@@ -1460,10 +1449,9 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         });
         await Promise.all([sleepSetup, recordKey]);
       },
-      hold: host.holdCloudWork ? (run) => host.holdCloudWork!(CLOUD_LAUNCH_HOLD, 30 * 60_000, run) : undefined,
+      hold: host.holdCloudWork ? (run) => host.holdCloudWork!("lane_launch", 30 * 60_000, run) : undefined,
       holdFor: host.holdCloudWork ?? undefined,
       ...(host.onSignInWait ? { onSignInWait: host.onSignInWait } : {}),
-      ...(host.usedOnlyByLaunch ? { usedOnlyByLaunch: host.usedOnlyByLaunch } : {}),
     });
   })().catch((error: unknown) => {
     logger.warn("cloud_boot_launch.failed", { error: errorText(error) });

@@ -171,38 +171,4 @@ describe("cloud busy-state freshness & live RPC", () => {
       fs.rmSync(macHome, { recursive: true, force: true });
     }
   });
-
-  it.each(["an action", "a clone beside the launch"])("a Mac says that only its launch works on it, until someone uses it once: %s", async (use) => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-mac-launch-"));
-    let clock = 5_000_000;
-    let reasons = ["lane_launch"];
-    const reports: boolean[] = [];
-    const keepAwake = createCloudKeepAwake({
-      env: { ADE_CLOUD_INSTANCE_ID: `mac${"a".repeat(32)}` },
-      adeHome: home,
-      intervalMs: 60_000,
-      now: () => clock,
-      readBusy: async () => ({ busy: true, reasons }),
-      reportBusy: async ({ launchOnly }) => { reports.push(launchOnly); },
-    });
-    const check = async (minutes: number, next: string[]) => {
-      clock += minutes * 60_000;
-      reasons = next;
-      await keepAwake.tick();
-    };
-    try {
-      await check(0, ["lane_launch", "project_opening"]);
-      await check(5, ["provider_sign_in"]);
-      expect(reports).toEqual([true, true]);
-      // Told at once, and never taken back.
-      if (use === "an action") await keepAwake.noteUse();
-      else await check(1, ["lane_launch", "provider_sign_in", "first_clone"]);
-      expect(reports).toEqual([true, true, false]);
-      await check(5, ["lane_launch", "provider_sign_in"]);
-      expect(reports).toEqual([true, true, false, false]);
-    } finally {
-      keepAwake.dispose();
-      fs.rmSync(home, { recursive: true, force: true });
-    }
-  });
 });

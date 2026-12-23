@@ -26,7 +26,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { CLOUD_LAUNCH_HOLD, isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { BOTS_CALL_NON_WAKING_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActionAccess";
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
@@ -242,14 +242,6 @@ export const CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS = 15 * 60_000;
 /** A busy Mac's use report goes this often (the server runs a command at most every 10 minutes; NoMac waits an hour). */
 export const CLOUD_MAC_BUSY_REPORT_MS = 5 * 60_000;
 
-/** A project still boots here. It runs no agent work yet; the next check reads it. */
-export const CLOUD_PROJECT_OPENING_BUSY_REASON = "project_opening";
-/**
- * A new computer's launch holds it with these two names, and nothing else does (its clone runs under the first).
- * Work under any other name is someone's use of the computer: when in doubt, it is use, and the computer is kept.
- */
-export const CLOUD_LAUNCH_HOLDS: ReadonlySet<string> = new Set([CLOUD_LAUNCH_HOLD, "provider_sign_in"]);
-
 /** What the busy list reads, per runtime on this brain. */
 export type CloudBusyTerminal = {
   /** A tracked agent CLI session, or a terminal (a shell, or a command run in one). */
@@ -455,7 +447,7 @@ export function decideCloudBusy(
 
 export type CloudKeepAwakeBusy = {
   busy: boolean;
-  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "setup", "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "project_opening" (a project still boots at the brain's start), "unknown" (a read that failed). */
+  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "setup", "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "unknown" (a read that failed, or a project still opening at the brain's start). */
   reasons: string[];
   /** When the machine's next timer is due (a scheduled wake-up, an automation), or null. */
   nextWakeAt?: number | null;
@@ -592,10 +584,8 @@ export type CloudKeepAwakeOptions = {
    * A DAEX Cloud Mac has no wake URL: while busy, the brain reports use to the
    * server every {@link CLOUD_MAC_BUSY_REPORT_MS} instead, and the server runs
    * a command NoMac's idle clock counts. Never awaited by a check.
-   * `launchOnly`: since the brain started, only its launch's own work ran, so
-   * nobody used the computer yet. Any other reason, once, ends that for good.
    */
-  reportBusy?: (busy: { launchOnly: boolean }) => Promise<void>;
+  reportBusy?: () => Promise<void>;
   /** The idle clock after each check (and after a boot report moves it). Never throws. */
   onIdleFacts?: (facts: CloudIdleFacts) => void;
   /** Each check's moment and busy reasons, for the sustained-CPU watch (`cloudSustainedCpu.ts`). Never throws. */
@@ -627,10 +617,6 @@ export type CloudKeepAwake = {
    * them. Pings at once unless one went out within the interval.
    */
   noteUse(): Promise<void>;
-  /** Someone may have used the machine: no work to stay awake for, but {@link usedOnlyByLaunch} is false from here on. */
-  noteMaybeUsed(): void;
-  /** Since the brain started, nothing but its launch's own work ran here, as far as it can see. */
-  usedOnlyByLaunch(): boolean;
   /**
    * Someone is typing in a chat of this machine. Counts as use (the machine
    * sleeps three minutes after the last keystroke) only within
@@ -745,8 +731,6 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   /** A DAEX Cloud Mac: no wake URL, a busy report to the server instead. */
   const onMac = isAdeCloudMac(env);
   let lastBusyReportAt: number | null = null;
-  /** Something besides the launch's own work ran here (`reportBusy`). */
-  let usedBesidesLaunch = false;
   /** A Mac: when the current wait on the person began (null while none, or once real work ran since). */
   let waitingOnPersonSince: number | null = null;
   /** Consecutive `readBusy` failures; capped so a permanently broken reader cannot keep a box billing forever. */
@@ -1395,16 +1379,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         lastPingOk = await ping(url);
         lastPingAt = now();
       }
-      // A project that opens beside the launch runs no work yet. Alone it counts as use: no launch holds the computer.
-      const work = state.reasons.filter((reason) => reason !== CLOUD_PROJECT_OPENING_BUSY_REASON);
-      if (state.busy && !usedBesidesLaunch && (work.length === 0 || work.some((reason) => !CLOUD_LAUNCH_HOLDS.has(reason)))) {
-        usedBesidesLaunch = true;
-        // The server hears it at once.
-        lastBusyReportAt = null;
-      }
       if (state.busy && onMac && options.reportBusy && (lastBusyReportAt == null || now() - lastBusyReportAt >= CLOUD_MAC_BUSY_REPORT_MS)) {
         lastBusyReportAt = now();
-        void options.reportBusy({ launchOnly: !usedBesidesLaunch }).catch((error: unknown) => {
+        void options.reportBusy().catch((error: unknown) => {
           // The next check tries again.
           lastBusyReportAt = null;
           options.logger?.warn("cloud.mac_busy_report_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -1626,16 +1603,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       lastWorkAt = lastBusyAt;
       lastUseAt = lastBusyAt;
       lastNonTypingActivityAt = lastBusyAt;
-      // A Mac that only its launch used so far: the server hears of the first use now, before a sweep could delete it.
-      if (pingIsDue() || (onMac && !usedBesidesLaunch)) await tick();
+      if (pingIsDue()) await tick();
     },
-    noteMaybeUsed() {
-      if (usedBesidesLaunch) return;
-      usedBesidesLaunch = true;
-      // The next check tells the server.
-      lastBusyReportAt = null;
-    },
-    usedOnlyByLaunch: () => !usedBesidesLaunch && !usedSinceTick,
     noteTyping() {
       if (!enabled) return false;
       const at = now();

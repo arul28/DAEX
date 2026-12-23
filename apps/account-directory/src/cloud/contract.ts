@@ -4453,8 +4453,6 @@ export type CloudLaunchStagesUpdate = {
   error?: string | null;
   /** With `waiting_for_sign_in`: what the person does. Any other state clears it. */
   signIn?: CloudLaunchSignIn | null;
-  /** With a sign-in timeout from a Mac: nobody used it, so the server may delete it. Left out when the Mac can't be sure: then it is kept. */
-  computerUnused?: true;
 };
 
 /* ---- Provider sign-ins on a cloud computer from a phone or the web (C8) ---- */

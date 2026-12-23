@@ -2427,11 +2427,6 @@ export async function deleteComputerAsAsked(
   return json({ deleted: true });
 }
 
-/** A command or a look at a Mac's screen goes past its brain, which then can't say that nobody used it. */
-async function noteUseBesideBrain(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
-  if (isMacRow(computer)) await noteLaunchComputerUse(env, computer.instance_id, now);
-}
-
 async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now }: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -2476,7 +2471,6 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
   // A person's command during an idle cleanup's save calls its delete off.
   const refused = await idleUseRefusal(env, computer, now);
   if (refused) return refused;
-  await noteUseBesideBrain(env, computer, now);
   if (computer.status === "sleeping" || computer.status === "stopped") {
     // A command wakes a sleeping computer: woken here and its status saved, so the awake cap counts it.
     await recordStatus(env, computer, await provider.startInstance(computer.instance_id, "exec"), now, "exec");
@@ -2781,7 +2775,6 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   "POST mac-view": async (request, env, computer, _provider, { now }) => {
     const body = await readJson(request);
     if (!body || (body.control !== undefined && typeof body.control !== "boolean")) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-    await noteUseBesideBrain(env, computer, now);
     return json(await viewMac(env, computer, body.control === true, now));
   },
   "POST backups": async (_request, _env, computer, provider) => json(await provider.createBackup(computer.instance_id)),
@@ -3154,11 +3147,12 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
  * calls an idle cleanup's delete off (`cameBack`, `claimDelete`), and marks
  * the use during a save like a person's start (`recordIdleUse`).
  *
- * A Mac's brain also sends it while it is busy. `launchOnly`: only with its
- * launch's own clone or sign-in wait, so nobody used the computer yet.
+ * `busy`: a Mac's brain keeps it awake, also for the launch's own clone and
+ * sign-in wait. That is no person's use: their first work during the wait is
+ * its own report (`noteRemoteWork` in cloudComputerRest.ts).
  */
 async function handleComputerUse(request: Request, env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
-  const launchOnly = (await readJson(request))?.launchOnly === true;
+  const busy = (await readJson(request))?.busy === true;
   await env.DB.prepare("update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?) where instance_id = ? and deleted_at is null")
     .bind(now, computer.instance_id).run();
   // A Mac's busy brain: a command keeps NoMac's idle clock from stopping it (`touchMac`). Never holds the answer.
@@ -3169,7 +3163,7 @@ async function handleComputerUse(request: Request, env: CloudEnv, computer: Comp
     if (waitUntil) waitUntil(touch);
     else await touch;
   }
-  if (!launchOnly) {
+  if (!busy) {
     // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
     if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
     // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).

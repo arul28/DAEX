@@ -78,7 +78,6 @@ export async function launchComputerInUse(env: CloudEnv, row: LaunchComputerRow,
           or exists (select 1 from cloud_ad_targets where target = ? and user_id = ? and (outside_at is not null or full_work_at is not null))
           or exists (select 1 from cloud_computer_activity where instance_id = ? and running_agents > 0)
           or exists (select 1 from cloud_automation_runs where user_id = ? and instance_id = ? and run_id <> ? and created_at > ?)
-          or exists (select 1 from cloud_launches where launch_id = ? and (computer_used_at is not null or sign_in_used_at is not null))
         ) as used
       `).bind(
         row.user_id, row.instance_id, ownChats,
@@ -86,8 +85,6 @@ export async function launchComputerInUse(env: CloudEnv, row: LaunchComputerRow,
         row.instance_id, row.user_id,
         row.instance_id,
         row.user_id, row.instance_id, row.launch_id, row.created_at,
-        // Noted since the caller read the row.
-        row.launch_id,
       ).first<{ used: number }>();
       used = Boolean(found?.used);
     } catch (error) {

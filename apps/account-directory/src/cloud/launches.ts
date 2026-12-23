@@ -86,7 +86,7 @@ import type { GravityEnv } from "./gravity";
 import { ACCOUNT_BLOCKED_MESSAGE } from "./blocks";
 import { freePlanGithubOf } from "./freePlanGithub";
 import { FILE_ID, handleGetFile, handlePutFile, r2KeyOf, r2PrefixOf } from "./launchFiles";
-import { LAUNCH_AGENT_STAGE, launchComputerInUse, noteLaunchComputerUse } from "./launchComputerUse";
+import { LAUNCH_AGENT_STAGE, launchComputerInUse } from "./launchComputerUse";
 import {
   boughtPlanIdOf,
   LAUNCH_COMPUTER_DELETED,
@@ -2435,11 +2435,6 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
-  // A Mac has a person's screen and apps, and a lost report can hide their work. So a failed one is kept as used,
-  // unless it gave up on the sign-in itself and says that nobody used it. A Mac from before that word is kept.
-  if (state === "failed" && isMacLaunch(row) && !(error === SIGN_IN_NEVER_FINISHED && body.computerUnused === true)) {
-    await noteLaunchComputerUse(env, row.instance_id, now);
-  }
   const report = env.DB.prepare(`
     update cloud_launches set
       state = coalesce(?, state), lane_id = coalesce(?, lane_id),
@@ -3316,13 +3311,17 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   // or the one a rejoin saw), the same rejoin count, the code, its time, the
   // computer, and a launch still joining (a cancel during the provider check
   // above wins). A rejoin counts against `MAX_REJOINS`.
+  // A Mac that joins is the person's from here: its screen and apps go past its brain, so nothing could say later
+  // that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
   const rejoinCount = rejoin ? 1 : 0;
+  const usedAt = row.computer_used_at ?? (isMacLaunch(row) ? now : null);
   const claimed = await env.DB.prepare(`
     update cloud_launches set join_used_at = ?, join_user_code = ?, approval_url = null, join_rejoins = join_rejoins + ?,
+      computer_used_at = coalesce(computer_used_at, ?),
       state = case when state = 'needs_approval' then 'joining' else state end, updated_at = ?
     where launch_id = ? and coalesce(join_used_at, 0) = ? and join_rejoins = ? and join_hash = ? and join_expires_at > ? and instance_id = ?
       and state in ('joining', 'needs_approval')
-  `).bind(now, userCode, rejoinCount, now, launchId, row.join_used_at ?? 0, row.join_rejoins, row.join_hash, now, instanceId).run();
+  `).bind(now, userCode, rejoinCount, usedAt, now, launchId, row.join_used_at ?? 0, row.join_rejoins, row.join_hash, now, instanceId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) {
     const latest = await readLaunch(env, launchId);
     return latest && latest.state !== "joining" && latest.state !== "needs_approval"
@@ -3333,8 +3332,8 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   if (!link.ok) {
     // Back to what the claim found: an unspent code stays unspent, and a rejoin that minted nothing isn't counted.
     logCloud("cloud.launch_join_mint_failed", { launchId, error: link.error, rejoin });
-    await env.DB.prepare("update cloud_launches set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where launch_id = ? and join_used_at = ?")
-      .bind(row.join_used_at, row.join_user_code, rejoinCount, launchId, now).run();
+    await env.DB.prepare("update cloud_launches set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ?, computer_used_at = ? where launch_id = ? and join_used_at = ?")
+      .bind(row.join_used_at, row.join_user_code, rejoinCount, row.computer_used_at ?? null, launchId, now).run();
     return fail(link.error, MINT_FAILED[link.error] ?? MINT_UNAVAILABLE, link.status);
   }
   // The computer signs in to Clerk next, from this address: Clerk's "new device" email for that sign-in isn't sent
@@ -3581,8 +3580,6 @@ export async function failUnjoinedLaunches(
     logCloud("cloud.launch_sign_in_never_finished", { userId: row.user_id, launchId: row.launch_id, instanceId: row.instance_id });
     await failQueuedMessagesStatement(env, row.launch_id, SIGN_IN_NEVER_FINISHED, now).run();
     try {
-      // A Mac that stopped answering can't say that nobody used it.
-      if (isMacLaunch(row) && row.instance_id) await noteLaunchComputerUse(env, row.instance_id, now);
       // A computer the person used meanwhile stays (a terminal, another chat): only the chat didn't start.
       if (await launchComputerInUse(env, row, now)) logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId: row.instance_id, why: "sign_in" });
       else await deleteLaunchComputer(env, provider, row, now, { who: "launch_sign_in", reason: "launch_sign_in_never_finished" });

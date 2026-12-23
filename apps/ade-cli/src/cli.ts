@@ -36533,7 +36533,7 @@ async function runServe(
         // one goes to the account server, which wakes the machine for it.
         return {
           busy: busy || opening,
-          reasons: opening ? [...reasons, cloudKeepAwakeModule.CLOUD_PROJECT_OPENING_BUSY_REASON] : reasons,
+          reasons: opening ? [...reasons, "unknown"] : reasons,
           nextWakeAt,
           waitingOnPerson,
           laneSetups: facts.laneSetups ?? 0,
@@ -36924,7 +36924,7 @@ async function runServe(
         // Idle and behind its channel's checked image: update now (it restarts), not sleep.
         updateIfBehind: async (stillIdle) => await cloudComputerReports?.updateIfBehind(stillIdle) ?? false,
         reportBooted: async () => await cloudComputerReports?.reportBooted() ?? { sleepWhenIdle: false },
-        reportBusy: async (busy) => { await cloudComputerReports?.reportBusy(busy); },
+        reportBusy: async () => { await cloudComputerReports?.reportBusy(); },
         sampleCpu: cloudCpuWatch ? (at, reasons) => cloudCpuWatch.sample(at, reasons) : undefined,
         careForDrive: cloudMacDriveCare
           ? (reasons) => cloudMacDriveCare.check(reasons)
@@ -36964,28 +36964,28 @@ async function runServe(
   /**
    * A phone's command or terminal typing over the sync channel: the same rule
    * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard.
+   * typing, counted only within the keep-awake's guard. Work also goes to the
+   * server when it waits for it (a launch's sign-in wait, an idle cleanup).
    */
-  const SYNC_READ_COMMAND = /^(?:list|get|read|preview|refresh|status|search|query|index|suggest|check|inspect|poll|watch|subscribe|unsubscribe)/;
   const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
     if (use === "terminal_input") {
       noteRemoteInteraction();
       if (cloudKeepAwake) void cloudKeepAwake.noteUse();
+      void cloudRest?.noteRemoteWork();
       return;
     }
     if (!cloudKeepAwakeModule) return;
     const dot = use.action.indexOf(".");
     if (dot <= 0) return;
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(use.action.slice(0, dot), use.action.slice(dot + 1), use.args);
+    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
+    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
     if (kind === "work") {
       noteRemoteInteraction();
       if (cloudKeepAwake) void cloudKeepAwake.noteUse();
+      void cloudRest?.noteRemoteWork({ signInUse: !cloudKeepAwakeModule.isStillWatchingCall(domain, action) });
     } else if (kind === "typing") {
       noteRemoteInteraction();
       if (cloudKeepAwake) cloudKeepAwake.noteTyping();
-    } else if (!SYNC_READ_COMMAND.test(use.action.slice(dot + 1))) {
-      // Not known as work that keeps a computer awake (a new lane, a quick command), and not a read either.
-      cloudKeepAwake?.noteMaybeUsed();
     }
   };
   // Work the busy list can't see (a first clone, a push). Held while it runs
@@ -37004,9 +37004,6 @@ async function runServe(
       ): Promise<T> => {
         const release = cloudKeepAwakeModule.holdCloudBusy(layout.adeDir, reason, ttlMs);
         cloudWorkRunning.set(reason, (cloudWorkRunning.get(reason) ?? 0) + 1);
-        // A new computer's own launch is no use of it. Any other hold is, from its start.
-        const launchWork = cloudKeepAwakeModule.CLOUD_LAUNCH_HOLDS.has(reason);
-        if (!launchWork && options?.noteUse !== false) cloudKeepAwake.noteMaybeUsed();
         cloudKeepAwake.refreshState();
         let ranOk = false;
         let outcome: T;
@@ -37023,7 +37020,7 @@ async function runServe(
           }
           cloudKeepAwake.refreshState();
           const shouldNoteUse = options?.noteUse === undefined
-            ? !launchWork
+            ? true
             : typeof options.noteUse === "function"
               ? (ranOk ? options.noteUse(outcome!) : false)
               : options.noteUse;
@@ -37078,8 +37075,6 @@ async function runServe(
     // A first clone can take many minutes; the machine stays awake for it.
     return {
       ...service,
-      createLocalProject: (input: Parameters<typeof service.createLocalProject>[0]) =>
-        holdCloudWork("project_create", 5 * 60_000, () => service.createLocalProject(input)),
       cloneRepository: (input: Parameters<typeof service.cloneRepository>[0]) =>
         holdCloudWork("first_clone", 30 * 60_000, () => cloneWithHydration(input)),
     };
@@ -39383,7 +39378,6 @@ async function runServe(
       chatLaunchService: async (projectId) => (await scopeRegistry.get(projectId)).runtime.chatLaunchService,
       cloudClient: async () => await (await getCloudBrainAccess()).client(),
       holdCloudWork: holdCloudWork ?? null,
-      ...(cloudKeepAwake ? { usedOnlyByLaunch: () => cloudKeepAwake.usedOnlyByLaunch() } : {}),
       // The wait is free on the server until someone uses the computer: the first remote work is told at once.
       ...(cloudRest ? { onSignInWait: (waiting: boolean) => cloudRest.noteSignInWait(waiting) } : {}),
       providerReady: cloudProviderReady,

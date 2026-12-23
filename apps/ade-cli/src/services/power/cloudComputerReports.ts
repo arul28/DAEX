@@ -169,11 +169,11 @@ export function createCloudComputerReports(deps: {
       await client.reportSustainedCpu(instanceId, report);
     },
     // A DAEX Cloud Mac's busy brain, every few minutes: NoMac's idle stop counts commands, which the server runs (`touchMac`).
-    reportBusy: async ({ launchOnly }: { launchOnly: boolean }) => {
+    reportBusy: async () => {
       if (!instanceId) return;
       const client = await (await getCloudBrainAccess()).client();
       if (!client?.reportComputerUse) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
-      await client.reportComputerUse(instanceId, { launchOnly });
+      await client.reportComputerUse(instanceId);
     },
     reportBooted: async () => {
       if (!instanceId) return { sleepWhenIdle: false };

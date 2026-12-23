@@ -23,9 +23,6 @@ import { CLOUD_MAC_SHAPE } from "../../../../../account-directory/src/cloud/cont
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { cloudMemoryKillResizeHint } from "./cloudMemoryKillNotice";
 
-/** What keeps a new computer awake while its own launch runs (`cloudBootLaunch.ts`), from the first step to the chat's start. */
-export const CLOUD_LAUNCH_HOLD = "lane_launch";
-
 /** Whether a cloud computer's id is a DAEX Cloud Mac's. */
 export function isCloudMacId(id: string): boolean {
   return isCloudMacInstanceId(id);

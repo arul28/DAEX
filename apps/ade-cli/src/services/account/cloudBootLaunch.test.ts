@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { materializePrimaryPaths } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
@@ -889,32 +889,6 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.map((r) => r.state)).toEqual(["joined", "done"]);
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
     expect(refreshes).toHaveLength(0);
-  });
-
-  it.each([["ran the whole launch", true], ["restarted in the middle", undefined]] as const)("a sign-in timeout says that nobody used the computer only from a brain that %s", async (_label, said) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    const stateFile = path.join(dir, "cloud-launch.json");
-    if (!said) fs.writeFileSync(stateFile, JSON.stringify({ launchId: LAUNCH, phase: "joining" }));
-    const reports: CloudLaunchStagesUpdate[] = [];
-    try {
-      await runCloudBootLaunch({
-        launchId: LAUNCH, joinCode: null, instanceId: "bgunused1234", stateFile, logger, approveHeadless: null,
-        api: () => ({
-          launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request: makeRequest(), stages: [] }),
-          reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => { reports.push(update); return {}; },
-        }) as unknown as CloudApiClient,
-        account: { isSignedIn: () => true } as unknown as CloudBootLaunchDeps["account"],
-        setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
-        launches: async () => ({ start: async () => null as never, get: async () => null, subscribe: () => () => {} }),
-        providerReady: async () => "missing",
-        usedOnlyByLaunch: () => true,
-        sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(reports.at(-1)?.state).toBe("failed");
-    expect(reports.at(-1)?.computerUnused).toBe(said);
   });
 });
 
