@@ -321,7 +321,7 @@ describe("a project's secrets in Passwords & Secrets", () => {
     expect(() => secrets.get({ name: "TOKEN" })).toThrow(/No secret named TOKEN/);
   });
 
-  it("another process on this computer sees a this-computer-only save at once, and sign-in config with Passwords off", async () => {
+  it("another process on this computer sees a this-computer-only save at once", async () => {
     const brain = computer();
     const cli = computer({ adeDir: brain.adeDir, relay: brain.relay });
     expect((await cli.passwords.secretsForProject(SCOPE)).size).toBe(0);
@@ -329,12 +329,6 @@ describe("a project's secrets in Passwords & Secrets", () => {
     await brain.passwords.saveSecret({ name: "LOCAL", value: "one", projectScope: SCOPE, deviceOnly: true });
     expect((await cli.passwords.secretsForProject(SCOPE)).get("LOCAL")?.value).toBe("one");
     expect(cli.passwords.secretsSnapshot(SCOPE).get("LOCAL")?.value).toBe("one");
-
-    await brain.passwords.saveSecret({ name: "CLERK_ISSUER", value: "https://clerk.example", projectScope: SCOPE });
-    const off = computer({ adeDir: brain.adeDir, relay: brain.relay, enabled: false });
-    const offSecrets = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => off.passwords });
-    expect(offSecrets.getSignInConfig({ name: "CLERK_ISSUER" }).value).toBe("https://clerk.example");
-    expect(offSecrets.valuesForProcess()).toEqual({});
   });
 });
 

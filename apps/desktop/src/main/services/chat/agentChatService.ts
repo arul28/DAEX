@@ -12758,7 +12758,7 @@ import {
   mapPermissionToCodex
 } from "./permissionMapping";
 import { BRAND } from "../../../shared/brand";
-import { resolveDefaultAdeHome, resolveLaneAdeDir } from "../../../shared/adeDirNames";
+import { isAtOwnPlace, resolveDefaultAdeHome, resolveLaneAdeDir } from "../../../shared/adeDirNames";
 
 /** The stale-run sweep's notes for a spawned chat that only went quiet: its card says done. */
 const SWEEP_STOP_SUMMARIES: ReadonlySet<string> = new Set([
@@ -18304,6 +18304,7 @@ export function createAgentChatService(args: {
   // Once, well after boot: apps left by chats another brain deleted.
   const mcpAppOrphanSweepTimer = setTimeout(() => {
     try {
+      if (!isAtOwnPlace(projectRoot, path.join(transcriptsDir, "chat-apps"))) return;
       const removed = mcpApps.sweepOrphans((sessionId) =>
         // A chat whose lane row is gone no longer answers `get`, yet its
         // transcript may still be restorable; an app folder is an orphan only
@@ -111128,7 +111129,7 @@ ${schedule.prompt}`
           ), (filePath) => path.resolve(filePath)))
           : new Set<string>();
         const cleanupDir = (dirPath: string) => {
-          if (!fs.existsSync(dirPath)) return;
+          if (!isAtOwnPlace(projectRoot, dirPath)) return;
           const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
           for (const entry of fs.readdirSync(dirPath)) {
             try {

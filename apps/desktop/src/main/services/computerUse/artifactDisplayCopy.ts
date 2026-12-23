@@ -93,7 +93,8 @@ export function createArtifactDisplayCopies(cacheDir: string): ArtifactDisplayCo
 }
 
 async function prune(dir: string): Promise<void> {
-  const names = (await fs.promises.readdir(dir)).filter((name) => name.endsWith(".jpg"));
+  // Only the names this cache gives (`key` in `pathFor`): another picture is not a copy.
+  const names = (await fs.promises.readdir(dir)).filter((name) => /^[0-9a-f]{32}\.jpg$/.test(name));
   if (names.length <= DISPLAY_COPIES_KEPT) return;
   const now = Date.now();
   const dated = await Promise.all(names.map(async (name) => {

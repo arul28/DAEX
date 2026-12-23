@@ -218,6 +218,13 @@ describe("a chat on another machine releasing its copies here", () => {
     const mineInOtherRepo = await makeCopy(elsewhere, owner, other.head);
     const theirsInSandbox = await makeCopy(sandbox, otherOwner, repo.head);
 
+    // A list written while the project was in another folder: the copy is still the one beside the list.
+    const oldPlace = path.join(root, "old-place");
+    fs.mkdirSync(oldPlace);
+    const listFile = path.join(path.dirname(mineInSandbox), "copies.json");
+    fs.writeFileSync(listFile, fs.readFileSync(listFile, "utf8").replace(JSON.stringify(mineInSandbox), JSON.stringify(oldPlace)));
+    expect(fs.readFileSync(listFile, "utf8")).toContain("old-place");
+
     // What `find_remote_work_copy` answers: this repository's checkouts holding this chat's copy, this one first.
     expect(remoteWorkCopiesInRepo(here, owner, adeHome).map((copy) => copy.projectRoot)).toEqual([here, sandbox]);
 
@@ -227,6 +234,7 @@ describe("a chat on another machine releasing its copies here", () => {
     expect(kept).toEqual([]);
     expect(fs.existsSync(mineHere)).toBe(false);
     expect(fs.existsSync(mineInSandbox)).toBe(false);
+    expect(fs.existsSync(oldPlace)).toBe(true);
     // Another repository's copy, and another chat's, are not this call's to delete.
     expect(fs.existsSync(mineInOtherRepo)).toBe(true);
     expect(serviceFor(elsewhere).get(owner)).not.toBeNull();

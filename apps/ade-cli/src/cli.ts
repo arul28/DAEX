@@ -922,7 +922,7 @@ import {
   shouldRejectDevelopmentEnvCredential,
   syncAccountAnalyticsIdentity,
 } from "./services/account/accountAuthService";
-import { getSharedAccountAttestationConfig, getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl, setAccountConfigRootSkip } from "./services/account/sharedAccountAuthService";
+import { getSharedAccountAttestationConfig, getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "./services/account/sharedAccountAuthService";
 import {
   finishMachineWipe,
   otherDaexHomesOnThisComputer,
@@ -12161,22 +12161,16 @@ function buildDiffPlan(args: string[]): CliPlan {
  */
 async function createHostedPrProofUploader(): Promise<HostedPrProofUploader | null> {
   try {
-    const [{ resolveMachineAdeLayout }, { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl }, { getSignedInAccountAccessToken }, { DEFAULT_ADE_ACCOUNT_DIRECTORY_URL, resolveTrustedAccountDirectoryBaseUrl }] = await Promise.all([
+    const [{ resolveMachineAdeLayout }, { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl }, { getSignedInAccountAccessToken }] = await Promise.all([
       import("./services/projects/machineLayout"),
       import("./services/account/sharedAccountAuthService"),
       import("./services/account/accountAuthService"),
-      import("../../desktop/src/shared/accountDirectory"),
     ]);
     const secretsDir = resolveMachineAdeLayout().secretsDir;
     const auth = getSharedAccountAuthService({ secretsDir });
     if (!auth.getStatus().signedIn) return null;
-    const baseUrl = (() => {
-      try {
-        return getSharedAccountDirectoryBaseUrl({ secretsDir })?.trim() || null;
-      } catch {
-        return null;
-      }
-    })() ?? resolveTrustedAccountDirectoryBaseUrl(process.env.DAEX_ACCOUNT_DIRECTORY_URL ?? process.env.ADE_ACCOUNT_DIRECTORY_URL) ?? DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
+    const baseUrl = getSharedAccountDirectoryBaseUrl();
+    if (!baseUrl) return null;
     return async (filePath, contentType) => {
       const { uploadProofFileToDaexCloud } = await loadProofPublish();
       return uploadProofFileToDaexCloud(filePath, contentType, {
@@ -12218,7 +12212,7 @@ async function resolveCliProofGithubToken(owner: string | null): Promise<string 
       },
       getAccountDirectoryBaseUrl: () => {
         try {
-          return getSharedAccountDirectoryBaseUrl({ secretsDir }) || null;
+          return getSharedAccountDirectoryBaseUrl() || null;
         } catch {
           return null;
         }
@@ -35920,19 +35914,16 @@ async function runServe(
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
-  // A refused project's folder is not read for account settings, nor counted
-  // for this cloud computer's disk report.
+  // A refused project's folder is not counted for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
-    // Asked on every account-settings read; with no refusal the project list is not needed.
+    // With no refusal the project list is not needed.
     if (!projectOpenStrikes.anyBlocked()) return false;
     const resolved = path.resolve(rootPath);
     const record = projectRegistry.list().find((entry) => entry.rootPath === resolved);
     return Boolean(record && projectOpenStrikes.blocked(record.projectId));
   };
-  setAccountConfigRootSkip(refusedRoot, layout.secretsDir);
   const brainAccountAuthService = getSharedAccountAuthService({
     secretsDir: layout.secretsDir,
-    projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
     logger: headlessProjectLogger,
   });
   // The account signed in on this machine, for the account project link the
@@ -38046,7 +38037,7 @@ async function runServe(
         readAccountToken: async () => (brainAccountAuthService.getStatus().signedIn
           ? await brainAccountAuthService.getAccessToken().catch(() => null)
           : null),
-        relayBaseUrl: () => resolveWebhookRelayBaseUrl({ getJson: () => null }),
+        relayBaseUrl: resolveWebhookRelayBaseUrl,
         fetchImpl: (input, init) => fetch(input, init),
         logger: headlessProjectLogger,
       },
@@ -38598,7 +38589,6 @@ async function runServe(
     agentMachineBridge ??= import("./services/account/agentMachineBridge").then(
       ({ createAgentMachineBridge }) => createAgentMachineBridge({
         appVersion: VERSION,
-        projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
         logger: headlessProjectLogger,
         // A checkout there under an earlier address of the repository (a rename) is its copy.
         accountProjects: () => accountProjectsOnThisComputer(brainAccountUserId()),
@@ -40886,14 +40876,6 @@ async function runServe(
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
     );
-    // Match the active sync-host/desktop project priority so a project Clerk
-    // issuer cannot send the brain to a different directory Worker.
-    const accountProjectRoots = () => {
-      const activeProjectId = scopeRegistry.getActiveSyncHostProjectId();
-      if (!activeProjectId) return [];
-      const activeProject = projectRegistry.get(activeProjectId);
-      return activeProject ? [activeProject.rootPath] : [];
-    };
     // Publishing this machine to the account directory advertises "reach me
     // here", so like the relay tunnel it belongs to whichever brain actually
     // holds the machine-wide sync host lease. A second brain publishing its own
@@ -41068,7 +41050,6 @@ async function runServe(
       accountMachinePublisher = createBrainAccountMachinePublisherService({
         secretsDir: layout.secretsDir,
         runningVersion: VERSION,
-        projectRoots: accountProjectRoots,
         isSyncEnabled: () => syncEnabled,
         logger: headlessProjectLogger,
         getSnapshot: async () => {
@@ -41122,7 +41103,6 @@ async function runServe(
             return [];
           }
         },
-        directoryBaseUrl: () => process.env.ADE_ACCOUNT_DIRECTORY_URL?.trim() || undefined,
         // Only with sync on: a brain started with --no-sync keeps the account
         // list out of it, like every other account store.
         onPublished: (event) => {
@@ -41642,7 +41622,7 @@ async function runServe(
           nextScheduledWakeAtMs: summary.nextScheduledWakeAtMs ?? null,
         };
       },
-      trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: layout.secretsDir }),
+      trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       getTrafficCopAuth: async () => {
         const tc = await resolveSharedTrafficCopContext({
           secretsDir: layout.secretsDir,
@@ -41776,9 +41756,7 @@ async function runServe(
     const readAccountOtherMachines = createAccountOtherMachinesReader({
       account: brainAccountAuthService,
       secretsDir: layout.secretsDir,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-      }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     });
     const readFacts = () => readBrainCleanIdleExitFacts({
       supervised: () => serviceSupervised,
@@ -49596,12 +49574,6 @@ async function runAccountLogin(
     return result;
   };
 
-  // Register the invoking project's root so the daemon can read this project's
-  // CLERK_* secrets when it starts the login. `ade login` connects with
-  // autoRegisterProject:false, so the config root is otherwise never registered
-  // and startLogin reports "unconfigured" even when the project has the secrets.
-  const { projectRoot } = resolveRoots(options);
-
   // Track either pending flow so every non-success exit drops daemon-held
   // verifier/secret state. Cleared on success so a completed login is not cancelled.
   let pendingSessionId: string | null = null;
@@ -49707,7 +49679,6 @@ async function runAccountLogin(
       onStarted?: () => Promise<void>,
     ): Promise<{ output: string; exitCode: number }> => {
       const answer = await runAccountAction("startDeviceLogin", {
-        projectRoot,
         ignoreEnvCredential: plan.explicitHeadless || options.headless,
         // Nobody can click Retry here (a fresh ADE Cloud computer signs in this
         // way seconds after boot, before its network is up): the brain keeps
@@ -49748,7 +49719,7 @@ async function runAccountLogin(
 
     if (mode === "device") return await runDeviceFlow();
 
-    const start = await runAccountAction("startLogin", { projectRoot });
+    const start = await runAccountAction("startLogin");
     const sessionId = asString(start.sessionId);
     // A sign-up on DAEX Web's sign-in page records the CLI as where it came from, and goes through daex.dev
     // first so a sign-up after a Gravity ad on the site is counted (`withSiteAttributionHop`).
@@ -49792,7 +49763,7 @@ async function runAccountLogin(
     let otherDevice: DeviceSignInStart | null = null;
     if (!deviceSignInUnavailable) {
       try {
-        otherDevice = readDeviceSignInStart(await runAccountAction("startDeviceLogin", { projectRoot }));
+        otherDevice = readDeviceSignInStart(await runAccountAction("startDeviceLogin"));
         otherDeviceSessionId = otherDevice?.sessionId ?? null;
       } catch {
         // Fixed fallback only: the browser sign-in below needs none of this.

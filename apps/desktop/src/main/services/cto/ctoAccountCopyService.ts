@@ -394,6 +394,11 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const now = () => args.now?.() ?? Date.now();
   const ctoDir = path.join(args.adeDir, "cto");
   const carriedTailPath = path.join(ctoDir, "carried-conversation.json");
+  /**
+   * Set while a move's routines still wait for a CTO thread. Only that it is
+   * there counts: the routines themselves are read from the account's copy
+   * (`carriedRoutines`). It still lists them for an older DAEX on this computer.
+   */
   const carriedRoutinesPath = path.join(ctoDir, "carried-routines.json");
   /** The last copy from another machine this one took: its owner and when it was saved. */
   const takenCopyPath = path.join(ctoDir, "account-copy-taken.json");
@@ -496,6 +501,10 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     }
   };
 
+  /** The routines a move brought that wait for a CTO thread, from the account's copy; null when none wait. */
+  const carriedRoutines = (): CtoAccountCopyRoutine[] | null =>
+    fs.existsSync(carriedRoutinesPath) ? readCopyRow().copy?.routines ?? null : null;
+
   /** The story as it travels: its summary only (turns a move carried here ride in the tail). */
   const readPortableStory = (): CtoAccountCopyStory | null => {
     try {
@@ -540,7 +549,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       skills: skillsTravel() ? readAllSkills() : undefined,
       undone: args.ctoMemory.readUndone(),
       // Routines a move brought that have no CTO thread to land on yet.
-      routines: readJson<{ routines?: CtoAccountCopyRoutine[] }>(carriedRoutinesPath)?.routines ?? sources.routines,
+      routines: carriedRoutines() ?? sources.routines,
       tail,
       story: readPortableStory(),
       ...(sources.fallbackChain ? { fallbackChain: sources.fallbackChain } : {}),
@@ -645,7 +654,18 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (!scope || !args.vault || !self || disposed) return;
     const home = readHome();
     if (!homeIsHere(home)) return;
-    const existing = readCopyRow();
+    let existing = readCopyRow();
+    if (!existing.copy && !existing.unreadable && fs.existsSync(carriedRoutinesPath)) {
+      // Routines wait for a CTO thread, and the copy that lists them is not on
+      // this computer now. A save would write a copy without them: ask the
+      // account first. When it holds no copy, nothing waits.
+      if (await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS) !== "ready") {
+        logger.info?.("cto.account_copy_routines_wait", { reason });
+        return;
+      }
+      existing = readCopyRow();
+      if (!existing.copy && !existing.unreadable) fs.rmSync(carriedRoutinesPath, { force: true });
+    }
     if (existing.unreadable) {
       hold("unreadable");
       return;
@@ -884,9 +904,9 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
 
   /** Puts routines from a copy on this machine's CTO thread, now or once it exists. */
   const applyCarriedRoutines = async (): Promise<void> => {
-    const pending = readJson<{ routines?: CtoAccountCopyRoutine[] }>(carriedRoutinesPath);
-    if (!pending || !Array.isArray(pending.routines)) return;
-    const applied = await args.replaceRoutines(pending.routines).catch((error: unknown) => {
+    const routines = carriedRoutines();
+    if (!routines) return;
+    const applied = await args.replaceRoutines(routines).catch((error: unknown) => {
       logger.warn("cto.account_copy_routines_failed", { error: error instanceof Error ? error.message : String(error) });
       return false;
     });

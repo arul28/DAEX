@@ -8,7 +8,7 @@ import type {
   GitHubAccountAppSignOutResult,
 } from "../../../shared/types";
 import { createAccountAppTokenClient, type AccountAppTokenClient } from "../../../shared/github/accountAppTokenClient";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { GITHUB_ACCOUNT_APP_TOKEN_KEY } from "../../../shared/github/accountAppTokenClient";
 import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import { isTrustedAdeRendererSender } from "../ipc/trustedRendererSender";
@@ -53,7 +53,7 @@ export function registerGithubAccountAppIpc(args: {
     getAccountUserId: args.getAccountUserId,
     getDirectoryBaseUrl: () => {
       try {
-        return resolveTrustedAccountDirectoryBaseUrl(args.getDirectoryBaseUrl());
+        return parseTrustedAccountDirectoryBaseUrl(args.getDirectoryBaseUrl());
       } catch {
         return null;
       }
