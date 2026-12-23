@@ -3820,6 +3820,14 @@ describe("registerIpc sync bridge", () => {
     expect(localBotsTimeout).toBeLessThan(120_000);
     expect(cloudBotsTimeout).toBeGreaterThan(localBotsTimeout);
     expect(cloudBotsTimeout).toBeLessThan(cloudBotsWakeTimeout);
+    const tidyRpc = botsCallRpcTimeoutMs("tidyMemory");
+    const uploadArgs = { data: "x".repeat(1_000_000) };
+    const uploadRpc = botsCallRpcTimeoutMs("chat.saveTempAttachment", uploadArgs);
+    expect(tidyRpc).toBeGreaterThan(90_000);
+    expect(uploadRpc).toBeGreaterThan(60_000);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "tidyMemory" }, { machineId: "__local__" }])).toBeGreaterThan(tidyRpc);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.saveTempAttachment", args: uploadArgs }, { machineId: "__local__" }])).toBeGreaterThan(uploadRpc);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.startScout" }, { machineId: "m1", cloudInstanceId: "inst-1" }])).toBeGreaterThan(botsCallRpcTimeoutMs("chat.startScout"));
   });
 
   it("does not count a cold runtime connect against the sync status read budget", async () => {

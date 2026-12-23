@@ -4,11 +4,14 @@ import {
   isThreadCommentsOnlyMetaEvent,
   parseThreadReviewBlock,
   prependThreadReview,
+  sentThreadReviewSignature,
   splitLeadingThreadReview,
+  threadReviewBatchSignature,
   userMessageTextWithReview,
   type ChatThreadComment,
   type ChatThreadCommentAnchor,
 } from "./threadComments";
+import { MESSAGE_SOURCE_NOTE } from "./messageSourceNote";
 
 function textComment(overrides: {
   excerpt?: string;
@@ -66,6 +69,17 @@ describe("formatThreadReviewBlock / parseThreadReviewBlock", () => {
     const combined = prependThreadReview("please look", block);
     expect(splitLeadingThreadReview(combined).block).toBe(block);
     expect(splitLeadingThreadReview(combined).rest).toBe("please look");
+  });
+
+  it("matches only the exact sent comment batch under host wrappers", () => {
+    const firstBatch = [textComment({ quote: "step two", body: "Do step three first." })];
+    const otherBatch = [textComment({ quote: "step two", body: "Different note." })];
+    const firstSig = threadReviewBatchSignature(firstBatch);
+    const wrapped = `${MESSAGE_SOURCE_NOTE.cto}\n\n${formatThreadReviewBlock(firstBatch)!}`;
+    expect(firstSig).not.toBeNull();
+    expect(sentThreadReviewSignature(wrapped)).toBe(firstSig);
+    expect(sentThreadReviewSignature(formatThreadReviewBlock(otherBatch)!)).not.toBe(firstSig);
+    expect(sentThreadReviewSignature("plain message without review")).toBeNull();
   });
 });
 

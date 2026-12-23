@@ -239,7 +239,9 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   }, [isCurrentCto, noteSessionWrite]);
 
   const [session, setSession] = useState<AgentChatSession | null>(() => ctoPrimarySessions.get(sessionCacheKey) ?? null);
-  const [error, setError] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const error = sessionError ?? summaryError;
   // Bumped by "Try again" on the failure pane; re-runs both state and session
   // wakes from a clean retry budget instead of leaving the user stranded.
   const [wakeAttempt, setWakeAttempt] = useState(0);
@@ -328,7 +330,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         if (signal?.cancelled || !isCurrentCto(key)) return;
         setCtoIdentity((prev) => reuseStructurallyEqualValue(snapshot.identity, prev));
         setHomeCrossMachine(readCrossMachineCapability(snapshot));
-        setError(null);
+        setSummaryError(null);
       } catch (err) {
         if (signal?.cancelled || !isCurrentCto(key)) return;
         const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
@@ -339,7 +341,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         }
         // Without an identity the session effect never runs (`!identityLoaded`),
         // so swallowing this error would strand the page on "Waking up…" forever.
-        if (!ctoIdentityRef.current) setError(err instanceof Error ? err.message : String(err));
+        if (!ctoIdentityRef.current) setSummaryError(err instanceof Error ? err.message : String(err));
       }
     };
     await run(0);
@@ -354,7 +356,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     setSession(ctoPrimarySessions.get(sessionCacheKey) ?? null);
     setCtoIdentity(null);
     setHomeCrossMachine(null);
-    setError(null);
+    setSummaryError(null);
+    setSessionError(null);
     setWelcomeWaking(false);
     wakingRetriesRef.current = 0;
   }, [sessionCacheKey]);
@@ -444,7 +447,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     if (cached) {
       setSession((prev) => (prev === cached ? prev : cached));
     }
-    setError(null);
+    setSessionError(null);
 
     const attempt = () => {
       if (cancelled || !read.stillShown()) return;
@@ -455,6 +458,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           if (cancelled || sessionWriteVersionRef.current !== writeVersion) return;
           ctoPrimarySessions.set(sessionCacheKey, next);
           wakingRetriesRef.current = 0;
+          setSessionError(null);
           setSession((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         })
         .catch((err) => {
@@ -467,7 +471,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
               attempt();
             }, 800);
           } else {
-            setError(err instanceof Error ? err.message : String(err));
+            setSessionError(err instanceof Error ? err.message : String(err));
           }
         });
     };
@@ -570,7 +574,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     // bring back the model (or the chain) this change replaces.
     noteSessionWrite();
     setSwitchingModel(true);
-    setError(null);
+    setSessionError(null);
     try {
       const saved = await window.ade.cto.updateIdentity({
         patch: {
@@ -629,7 +633,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       setCtoIdentity(saved.identity);
       return true;
     } catch (err) {
-      if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't switch the model.");
+      if (isCurrentCto(key)) setSessionError(err instanceof Error ? err.message : "Couldn't switch the model.");
       return false;
     } finally {
       setSwitchingModel(false);
@@ -685,7 +689,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     const key = sessionCacheKey;
     noteSessionWrite();
     setSwitchingModel(true);
-    setError(null);
+    setSessionError(null);
     try {
       const { instanceId: _previous, ...rest } = current;
       const saved = await window.ade.cto.updateIdentity({
@@ -696,7 +700,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       if (!isCurrentCto(key)) return;
       setCtoIdentity(saved.identity);
     } catch (err) {
-      if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't switch the account.");
+      if (isCurrentCto(key)) setSessionError(err instanceof Error ? err.message : "Couldn't switch the account.");
     } finally {
       setSwitchingModel(false);
     }
@@ -785,7 +789,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     const key = sessionCacheKey;
     noteSessionWrite();
     setSwitchingModel(true);
-    setError(null);
+    setSessionError(null);
     try {
       const targetSession = session ?? await refreshSession();
       if (!isCurrentCto(key)) return;
@@ -796,7 +800,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       }, ctoPin);
       applyWrittenSession(key, updated);
     } catch (err) {
-      if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't update Fast mode.");
+      if (isCurrentCto(key)) setSessionError(err instanceof Error ? err.message : "Couldn't update Fast mode.");
     } finally {
       setSwitchingModel(false);
     }
@@ -1032,7 +1036,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
   const retryWake = () => {
     wakingRetriesRef.current = 0;
-    setError(null);
+    setSummaryError(null);
+    setSessionError(null);
     setWakeAttempt((n) => n + 1);
   };
 
