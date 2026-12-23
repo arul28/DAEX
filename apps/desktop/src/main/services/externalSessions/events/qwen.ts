@@ -1,5 +1,12 @@
 import { EnvelopeSink, isRecord, str, toIso, type JsonRecord, type JsonlConverter } from "./common";
+import type { SessionRecordTree } from "../../chat/sessionEntryChain";
 import { isQwenPromptRecord } from "../discoverQwen";
+
+/** A rewind goes on from an older record; the turns it replaced stay in the file. */
+export const qwenSessionTree: SessionRecordTree = {
+  idOf: (record) => str(record.uuid),
+  parentOf: (record) => str(record.parentUuid),
+};
 
 /**
  * Qwen Code chat JSONL (`~/.qwen/projects/<slug>/chats/<id>.jsonl`), a Gemini

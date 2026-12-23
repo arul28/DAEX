@@ -1082,6 +1082,42 @@ describe("lane share guest command policy", () => {
   });
 });
 
+describe("lanes.getDetail", () => {
+  it("neither lists nor counts the CTO's chat and the terminal it opened", async () => {
+    const row = (id: string, toolType: string, chatSessionId: string | null = null) =>
+      ({ id, laneId: "lane-1", toolType, chatSessionId, status: "running", runtimeState: "running" });
+    const { service } = createService({
+      laneService: { getSummary: vi.fn().mockResolvedValue({ id: "lane-1" }), getStateSnapshot: vi.fn().mockReturnValue(null) },
+      sessionService: {
+        list: vi.fn().mockReturnValue([row("shell-1", "shell"), row("cto-chat", "claude-chat"), row("cto-shell", "shell", "cto-chat")]),
+        listHiddenChatIds: vi.fn().mockReturnValue(["cto-chat"]),
+      },
+    });
+    expect(await service.execute(makePayload("lanes.getDetail", { laneId: "lane-1" })))
+      .toMatchObject({ sessions: [{ id: "shell-1" }], runtime: { sessionCount: 1, runningCount: 1 } });
+  });
+});
+
+describe("work.getSession", () => {
+  // DAEX Web lists Work from these replies, and no list returns these chats.
+  it.each([
+    { chat: "running", status: "running", summary: true },
+    { chat: "closed", status: "completed", summary: true },
+    { chat: "unreadable", status: "running", summary: false },
+  ])("says whose chat a $chat scout chat is", async ({ status, summary }) => {
+    const marker = { identityKey: "cto", botId: "scout-1" };
+    const chat = { sessionId: "scout-chat", laneId: "lane-1", provider: "codex", status: "idle", ...marker };
+    const { service } = createService({
+      sessionService: { get: vi.fn().mockReturnValue({ id: "scout-chat", laneId: "lane-1", toolType: "codex-chat", status }) },
+      agentChatService: {
+        getSessionSummary: vi.fn().mockResolvedValue(summary ? chat : null),
+        getHiddenChatMarker: vi.fn().mockResolvedValue(marker),
+      },
+    });
+    expect(await service.execute(makePayload("work.getSession", { sessionId: "scout-chat" }))).toMatchObject(marker);
+  });
+});
+
 describe("web-reachable settings and lane-risk commands", () => {
   it("answers lane delete/reclaim risk from the brain instead of an all-clear default", async () => {
     // With no handler the web client fell back to dirty:false /

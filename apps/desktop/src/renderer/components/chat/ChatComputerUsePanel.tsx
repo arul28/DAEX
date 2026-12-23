@@ -44,6 +44,7 @@ import {
 } from "../../../shared/proofDrawerModel";
 import { Banner } from "../ui/notice/Banner";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { ProofVideoPoster } from "./ProofVideoPoster";
 import {
   externalArtifactUrl,
@@ -418,6 +419,7 @@ function DrawerProofTile({
   const hasPreviewProblem = storedFileMissing || failed;
   const failureText = externalUrl ? "Stored at its source." : explanation;
   const recoverable = recoverableArtifactSource(artifact) !== null;
+  const openChatLink = useChatLinkOpener();
   const pullRequest = proofArtifactPullRequest(artifact);
 
   return (
@@ -532,7 +534,7 @@ function DrawerProofTile({
             <button
               type="button"
               title={`Posted to ${pullRequest.label}`}
-              onClick={() => void window.ade.app.openExternal(pullRequest.url)}
+              onClick={(event) => openChatLink(pullRequest.url, event)}
               className="shrink-0 rounded-full border border-emerald-300/[0.16] bg-emerald-400/[0.07] px-1.5 font-mono text-[8.5px] leading-[14px] text-emerald-200/75 transition-colors hover:text-emerald-100"
             >
               {pullRequest.label}

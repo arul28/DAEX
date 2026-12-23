@@ -82,7 +82,7 @@
 .ade-apple-plan-question {
   margin: 0;
   font-size: 17px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-weight: 650;
   line-height: 1.25;
   letter-spacing: -0.015em;
@@ -105,7 +105,7 @@
   font-size: 13.5px;
   line-height: 1.5;
   color: var(--ap-ink-2);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* Sections (ship card: what's missing, then how to build). */

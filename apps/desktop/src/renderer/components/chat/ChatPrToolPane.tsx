@@ -31,8 +31,10 @@ type ChatPrToolPaneProps = {
   laneId: string;
   branchName: string | null;
   sessionTitle: string | null;
-  /** The chat the Work tools pane serves: the host of a visiting PR. */
+  /** The chat the Work tools pane serves; null for a CLI session. */
   sessionId: string | null;
+  /** The chat or CLI session on screen: the host of a visiting PR. */
+  hostSessionId: string | null;
   runtimePin: OpenProjectBinding | null;
 };
 
@@ -45,27 +47,27 @@ const TAB_ON = "bg-fg/[0.09] text-fg";
  * or another reachable one), or from GitHub when none does. Only the shown tab
  * is mounted.
  */
-export function ChatPrToolPane({ laneId, branchName, sessionTitle, sessionId, runtimePin }: ChatPrToolPaneProps) {
-  const visiting = useVisitingPr(sessionId, runtimePin);
+export function ChatPrToolPane({ laneId, branchName, sessionTitle, sessionId, hostSessionId, runtimePin }: ChatPrToolPaneProps) {
+  const visiting = useVisitingPr(hostSessionId, runtimePin);
   // A GitHub-only PR's lane, if any, is another machine's: never resolve its
   // id against this chat's lists; the names read at the click stand.
   const facts = useVisitingFacts(visiting, visiting?.github ? null : visiting?.prPin ?? runtimePin);
   // The own PR's number, for the first tab's label; known once that tab has shown it.
   // A null (the pane still loading) keeps the last number rather than flicker.
-  const [ownPr, setOwnPr] = useState<{ sessionId: string | null; number: number } | null>(null);
+  const [ownPr, setOwnPr] = useState<{ hostSessionId: string | null; number: number } | null>(null);
   const onOwnPr = useCallback((pr: PrSummary | null) => {
-    if (pr) setOwnPr({ sessionId, number: pr.githubPrNumber });
-  }, [sessionId]);
+    if (pr) setOwnPr({ hostSessionId, number: pr.githubPrNumber });
+  }, [hostSessionId]);
 
   // This chat's own PR asked for (its header pill, a same-lane chip): show the
   // own tab, whose pane then takes the held selection on mount.
   const showingVisiting = visiting?.showing === "visiting";
   useEffect(() => {
-    if (!sessionId || !showingVisiting) return undefined;
+    if (!hostSessionId || !showingVisiting) return undefined;
     return subscribeChatPrSelections((requestedLaneId) => {
-      if (requestedLaneId === laneId) showVisitingPrTab(sessionId, "own");
+      if (requestedLaneId === laneId) showVisitingPrTab(hostSessionId, "own");
     });
-  }, [laneId, sessionId, showingVisiting]);
+  }, [hostSessionId, laneId, showingVisiting]);
 
   const own = (
     <ChatPrPane
@@ -78,9 +80,10 @@ export function ChatPrToolPane({ laneId, branchName, sessionTitle, sessionId, ru
       onPrChange={onOwnPr}
     />
   );
-  if (!visiting || !facts || !sessionId) return own;
+  if (!visiting || !facts || !hostSessionId) return own;
 
-  const ownNumber = ownPr && ownPr.sessionId === sessionId ? ownPr.number : null;
+  const ownLabel = sessionId ? "This chat" : "This session";
+  const ownNumber = ownPr && ownPr.hostSessionId === hostSessionId ? ownPr.number : null;
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
       <div className={WORK_TOOL_CHROME_ROW} role="tablist" aria-label="Pull requests">
@@ -89,15 +92,15 @@ export function ChatPrToolPane({ laneId, branchName, sessionTitle, sessionId, ru
           role="tab"
           aria-selected={visiting.showing === "own"}
           className={cn(WORK_TOOL_CHROME_CHIP, "shrink-0", visiting.showing === "own" && TAB_ON)}
-          onClick={() => showVisitingPrTab(sessionId, "own")}
+          onClick={() => showVisitingPrTab(hostSessionId, "own")}
         >
-          {ownNumber ? `This chat · #${ownNumber}` : "This chat"}
+          {ownNumber ? `${ownLabel} · #${ownNumber}` : ownLabel}
         </button>
-        <VisitingTab hostSessionId={sessionId} visiting={visiting} facts={facts} />
+        <VisitingTab hostSessionId={hostSessionId} visiting={visiting} facts={facts} />
       </div>
       <div className="min-h-0 min-w-0 flex-1">
         {visiting.showing === "own" ? own : (
-          <VisitingPrBody hostSessionId={sessionId} visiting={visiting} facts={facts} runtimePin={runtimePin} />
+          <VisitingPrBody hostSessionId={hostSessionId} visiting={visiting} facts={facts} runtimePin={runtimePin} />
         )}
       </div>
     </div>

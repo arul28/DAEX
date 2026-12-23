@@ -1699,6 +1699,8 @@ export type LaneDeleteTeardownDeps = {
   agentChatService?: {
     countActiveForLane: (laneId: string) => number;
     listArchivedWorkingChats?: (laneId: string) => TerminalSessionSummary[];
+    /** Set for the chat of the CTO or a scout. */
+    sessionIdentityKeyNow?: (sessionId: string) => string | null;
     /** Writes the lane's live chats to their record files (each one's own agent session) before a stop. */
     persistChatRecordsForLane?: (laneId: string) => number;
     /** `deleting`: the lane is going, so each closed chat writes nothing after its close. */
@@ -2970,7 +2972,7 @@ export function createLaneService({
   };
 
   const getActiveWorkForLane = (laneId: string): LaneBranchActiveWorkItem[] => {
-    const terminalRows = db.all<{ id: string; title: string; status: string; tool_type: string | null }>(
+    const liveRows = db.all<{ id: string; title: string; status: string; tool_type: string | null }>(
       `
         select id, title, status, tool_type
         from terminal_sessions
@@ -2978,10 +2980,16 @@ export function createLaneService({
           and archived_at is null
           and ended_at is null
         order by started_at desc
-        limit 10
       `,
       [laneId],
     );
+    // The chat of the CTO or a scout never ends, so it would ask before every
+    // switch. A terminal it is running does count, like any other.
+    const terminalRows: typeof liveRows = [];
+    for (const row of liveRows) {
+      if (terminalRows.length === 10) break;
+      if (!teardownDeps?.agentChatService?.sessionIdentityKeyNow?.(row.id)) terminalRows.push(row);
+    }
     const archivedWorkingChats = teardownDeps?.agentChatService?.listArchivedWorkingChats?.(laneId) ?? [];
     const additionalLiveSessions = teardownDeps?.ptyService?.listAdditionalLiveSessionsForLane?.(laneId) ?? [];
     return [

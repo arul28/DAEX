@@ -158,24 +158,39 @@ type LogicalLine = {
   text: string;
   /** Where each terminal row starts in `text`, in order. */
   rows: { y: number; offset: number }[];
+  /** The wrapped line goes on above or below the rows read (`MAX_WRAPPED_ROWS`). */
+  cutAbove: boolean;
+  cutBelow: boolean;
 };
 
-/** The row under the pointer plus the rows it wraps onto, as one string. */
-function readLogicalLine(term: Terminal, lineIndex: number): LogicalLine | null {
+/** The row under the pointer plus the rows it wraps from and onto, as one string. */
+export function readLogicalLine(term: Terminal, lineIndex: number): LogicalLine | null {
   const buffer = term.buffer.active;
   let first = lineIndex;
   while (first > 0 && lineIndex - first < MAX_WRAPPED_ROWS && buffer.getLine(first)?.isWrapped) first -= 1;
   const rows: LogicalLine["rows"] = [];
   let text = "";
-  for (let y = first; y - first < MAX_WRAPPED_ROWS; y += 1) {
+  let cutBelow = true;
+  for (let y = first; y - lineIndex < MAX_WRAPPED_ROWS; y += 1) {
     const line = buffer.getLine(y);
-    if (!line) break;
+    if (!line) {
+      cutBelow = false;
+      break;
+    }
     const continues = Boolean(buffer.getLine(y + 1)?.isWrapped);
     rows.push({ y, offset: text.length });
     text += line.translateToString(!continues);
-    if (!continues) break;
+    if (!continues) {
+      cutBelow = false;
+      break;
+    }
   }
-  return rows.length ? { text, rows } : null;
+  return rows.length ? { text, rows, cutAbove: Boolean(first > 0 && buffer.getLine(first)?.isWrapped), cutBelow } : null;
+}
+
+/** Text that reaches the end of what was read, where the line goes on: the rest of a link there is unknown. */
+export function isCutText(line: LogicalLine, start: number, end: number): boolean {
+  return (line.cutAbove && start === 0) || (line.cutBelow && end >= line.text.length);
 }
 
 /**
@@ -207,6 +222,27 @@ function cellForOffset(term: Terminal, line: LogicalLine, offset: number): { x: 
   return { x: fallback, y: row.y + 1, lastColumn: fallback };
 }
 
+/**
+ * The cells of the link at `start`..`end` (exclusive) when it touches the row
+ * under the pointer. A link that is only on other rows of the same wrapped line
+ * is left out: xterm drops a link that meets one of another row in the same
+ * columns, and the link under the pointer then does nothing.
+ */
+export function linkRangeOnRow(
+  term: Terminal,
+  line: LogicalLine,
+  start: number,
+  end: number,
+  bufferLineNumber: number,
+): ILink["range"] | null {
+  const first = cellForOffset(term, line, start);
+  const last = cellForOffset(term, line, end - 1);
+  if (first.y > bufferLineNumber || last.y < bufferLineNumber) return null;
+  return { start: { x: first.x, y: first.y }, end: { x: last.lastColumn, y: last.y } };
+}
+
+export type TerminalWebLinkOpener = (url: string, event: MouseEvent) => void;
+
 export type TerminalPathLinkContext = {
   runtimePin: OpenProjectBinding | null;
   /** Set from the session on the first hover. */
@@ -215,6 +251,8 @@ export type TerminalPathLinkContext = {
   cwd: string | null;
   openWorkspacePath: ChatWorkspacePathOpener | null;
   ensureLaneId: (() => Promise<string | null>) | null;
+  /** Opens a web link: the plain route, until `TerminalPathLinkBridge` gives the chat's. */
+  openWebLink: TerminalWebLinkOpener;
 };
 
 type ProbeResult = { openable: boolean; path: string };
@@ -260,7 +298,11 @@ export function createTerminalPathLinkProvider(term: Terminal, context: Terminal
         callback(undefined);
         return;
       }
-      const tokens = scanTerminalPathTokens(line.text).slice(0, MAX_PROBED_TOKENS);
+      const tokens = scanTerminalPathTokens(line.text).flatMap((token) => {
+        if (isCutText(line, token.start, token.end)) return [];
+        const range = linkRangeOnRow(term, line, token.start, token.end, bufferLineNumber);
+        return range ? [{ ...token, range }] : [];
+      }).slice(0, MAX_PROBED_TOKENS);
       if (tokens.length === 0) {
         callback(undefined);
         return;
@@ -286,12 +328,9 @@ export function createTerminalPathLinkProvider(term: Terminal, context: Terminal
             tokens.forEach((token, index) => {
               const result = results[index];
               if (!result?.openable) return;
-              const start = cellForOffset(term, line, token.start);
-              const last = cellForOffset(term, line, token.end - 1);
-              const end = { x: last.lastColumn, y: last.y };
               links.push({
                 text: line.text.slice(token.start, token.end),
-                range: { start: { x: start.x, y: start.y }, end },
+                range: token.range,
                 decorations: { underline: true, pointerCursor: true },
                 activate(event: MouseEvent) {
                   event.preventDefault();

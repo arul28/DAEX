@@ -117,6 +117,9 @@ export function connectAppleStream(source: AppleStreamSource): AppleStreamUpstre
       response.on("error", (error: Error) => finish(error));
     },
   );
+  request.on("socket", (socket) => {
+    socket.setNoDelay?.(true);
+  });
   request.on("error", (error: Error) => finish(error));
   return {
     onData: (listener) => {

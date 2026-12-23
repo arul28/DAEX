@@ -2834,9 +2834,12 @@ struct WorkNewChatScreen: View {
     return "Pick a lane first"
   }
 
-  /// Where the import browser starts: the picked lane, else the main
-  /// checkout. The browser itself can look at another computer.
+  /// Where the import browser starts: the picked lane on a live computer, else
+  /// the focused main checkout. Another computer's sessions can be imported too.
   private var importLane: LaneSummary? {
+    if !isCloudSelected, selectedMachineKey != nil, let lane = selectedConcreteLane {
+      return lane
+    }
     guard !syncService.isAccountProjectScope, !focusedIsCloudComputer else { return nil }
     return shellLane ?? workNewChatPrimaryLane(lanes)
   }
@@ -2846,7 +2849,9 @@ struct WorkNewChatScreen: View {
     if let importLane {
       WorkImportSessionScreen(
         lane: importLane,
-        lanes: lanes,
+        lanes: selectedMachineKey == nil ? visibleLanes : lanes,
+        machineKey: selectedMachineKey,
+        machineLanes: visibleLanes,
         onCliImported: onCliStarted,
         onChatImported: onChatImported
       )
@@ -2919,18 +2924,22 @@ struct WorkNewChatScreen: View {
   /// existing worktree.
   @ViewBuilder
   private var sessionActionChips: some View {
-    if let lane = shellLane {
+    if !isCloudSelected, let lane = selectedConcreteLane {
       let chipsDisabled = busy || shellLaunchBusy
       let shellQueued = queuedShellLaneIds.contains(lane.id)
       let shellDisabled = chipsDisabled || shellQueued
       HStack(spacing: 8) {
-        Button {
-          Task { await launchShell(in: lane) }
-        } label: {
-          shellSessionAffordance(isBusy: shellLaunchBusy, isQueued: shellQueued, disabled: shellDisabled)
+        // Another machine's shells do not start from the phone; its sessions
+        // can still be imported.
+        if selectedMachineKey == nil {
+          Button {
+            Task { await launchShell(in: lane) }
+          } label: {
+            shellSessionAffordance(isBusy: shellLaunchBusy, isQueued: shellQueued, disabled: shellDisabled)
+          }
+          .buttonStyle(.plain)
+          .disabled(shellDisabled)
         }
-        .buttonStyle(.plain)
-        .disabled(shellDisabled)
 
         Button { importPresented = true } label: {
           importSessionAffordance(disabled: chipsDisabled)

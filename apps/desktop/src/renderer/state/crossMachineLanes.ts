@@ -1140,6 +1140,24 @@ export function useSessionsForPin(
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
 }
 
+/** What `useLanesForPin` and `useSessionsForPin` answer, read once: for a click, not for a render. */
+export function readMachineRowsForPin(
+  tabState: AppState,
+  pin: OpenProjectBinding | null | undefined,
+): { lanes: LaneSummary[] | null; sessions: TerminalSessionSummary[] | null } {
+  if (!pin) return { lanes: null, sessions: null };
+  const entry = machineEntryForBinding(rootAppStoreApi.getState(), pin);
+  return {
+    lanes: (pin.key === tabState.projectBinding?.key ? tabState.lanes : null)
+      ?? entry?.lanes
+      ?? tabState.laneCacheByProject[laneCacheKeyForPin(pin)]?.lanes
+      ?? EMPTY_LANES,
+    sessions: entry?.sessions
+      ?? tabState.sessionsCacheByProject[projectStateKeyForBinding(pin)]
+      ?? EMPTY_SESSIONS,
+  };
+}
+
 const NOOP_STORE_SUBSCRIBE = () => () => {};
 
 /** Look up a session by id across all cross-machine / DAEX Cloud project slices. */

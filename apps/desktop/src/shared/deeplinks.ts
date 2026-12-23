@@ -11,6 +11,8 @@ import { isBotId } from "./types/bots";
 //   ade://commit/<sha>[?lane=<uuid>]
 //   ade://artifact/<id>
 //   ade://bot/<scout id>          (DAEX Scouts; opens /bots/<id>)
+//   ade://call/bot/<scout id>     (starts a live DAEX Voice call with a Scout)
+//   ade://call/session/<id>[?lane=<uuid>] (starts a live DAEX Voice call with a chat)
 //   ade://repo/<owner>/<repo>/branch/<branch>[?pr=<n>]
 //   ade://pr/<owner>/<repo>/<number>[?tab=overview|files|checks]
 //   ade://linear-issue/<ADE-123>[?branch=<branch>]
@@ -141,10 +143,16 @@ export function isAccountProjectId(value: unknown): value is string {
 }
 
 /** Link kinds that name the computer and project they belong to. */
-export type OwnedDeeplinkTarget = Extract<DeeplinkTarget, { kind: "lane" | "session" | "pr" | "automation-run" }>;
+export type OwnedDeeplinkTarget =
+  | Extract<DeeplinkTarget, { kind: "lane" | "session" | "pr" | "automation-run" }>
+  | Extract<DeeplinkCallTarget, { targetKind: "session" }>;
 
 export function deeplinkTargetTakesOwnership(target: DeeplinkTarget): target is OwnedDeeplinkTarget {
-  return target.kind === "lane" || target.kind === "session" || target.kind === "pr" || target.kind === "automation-run";
+  return target.kind === "lane"
+    || target.kind === "session"
+    || target.kind === "pr"
+    || target.kind === "automation-run"
+    || (target.kind === "call" && target.targetKind === "session");
 }
 
 /** The ownership a target carries, or null for a link any project can open. */
@@ -180,8 +188,12 @@ export function accountProjectIdOfTarget(target: DeeplinkTarget | null | undefin
 
 /** A session link's lone computer (`accountMachineKey` without `projectId`), or null. */
 function machineHintOfTarget(target: DeeplinkTarget | null | undefined): string | null {
-  if (target?.kind !== "session" || target.ownership) return null;
-  return target.accountMachineKey?.trim() || null;
+  if (!target) return null;
+  if (target.kind === "session" && !target.ownership) return target.accountMachineKey?.trim() || null;
+  if (target.kind === "call" && target.targetKind === "session" && !target.ownership) {
+    return target.accountMachineKey?.trim() || null;
+  }
+  return null;
 }
 
 /**
@@ -369,6 +381,29 @@ export type DeeplinkBotTarget = {
   botId: string;
 };
 
+/**
+ * Start a live DAEX Voice call directly with a Scout (`daex://call/bot/<botId>`,
+ * `https://ade-app.dev/open?type=call&bot=<botId>`) or a chat session
+ * (`daex://call/session/<sessionId>`, `https://ade-app.dev/open?type=call&session=<sessionId>`).
+ * Shared across desktop, web, iMessage ("Call <Scout>") links, and iPhone CallKit.
+ */
+export type DeeplinkCallTarget =
+  | {
+      kind: "call";
+      targetKind: "bot";
+      botId: string;
+    }
+  | {
+      kind: "call";
+      targetKind: "session";
+      sessionId: string;
+      laneId?: string;
+      envelope?: DeeplinkEnvelope;
+      ownership?: DeeplinkOwnership;
+      accountProjectId?: string;
+      accountMachineKey?: string;
+    };
+
 /** The renderer route a scout opens at (the Scouts tab's page for one scout). */
 export const BOT_ROUTE_PREFIX = "/bots/";
 
@@ -379,6 +414,7 @@ export function botRoutePath(botId: string): string {
 export type DeeplinkTarget =
   | DeeplinkSettingsTarget
   | DeeplinkBotTarget
+  | DeeplinkCallTarget
   | DeeplinkLaneShareTarget
   | DeeplinkLaneShareLinkTarget
   | DeeplinkOpenPlaceTarget
@@ -517,7 +553,10 @@ function isAccountMachineKey(value: string): boolean {
 }
 
 /** A session link's lone `accountMachineKey` (no `projectId`): the computer that holds a chat no project owns. */
-function appendSessionMachineHint(params: URLSearchParams, target: DeeplinkSessionTarget): void {
+function appendSessionMachineHint(
+  params: URLSearchParams,
+  target: { ownership?: DeeplinkOwnership; accountMachineKey?: string },
+): void {
   const key = target.accountMachineKey?.trim() ?? "";
   if (target.ownership || params.has("accountMachineKey") || !isAccountMachineKey(key)) return;
   params.set("accountMachineKey", key);
@@ -733,6 +772,19 @@ function buildAdeUrl(target: DeeplinkTarget): string {
       return `${ADE_DEEPLINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
     case "bot":
       return `${ADE_DEEPLINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
+    case "call": {
+      if (target.targetKind === "bot") {
+        return `${ADE_DEEPLINK_SCHEME}://call/bot/${encodeURIComponent(target.botId)}`;
+      }
+      const params = new URLSearchParams();
+      if (target.laneId) params.set("lane", target.laneId);
+      appendEnvelopeParams(params, target.envelope);
+      appendOwnershipParams(params, target.ownership, target.accountProjectId);
+      appendSessionMachineHint(params, target);
+      const qs = params.toString();
+      const base = `${ADE_DEEPLINK_SCHEME}://call/session/${encodeURIComponent(target.sessionId)}`;
+      return qs ? `${base}?${qs}` : base;
+    }
     case "open":
       return `${ADE_DEEPLINK_SCHEME}://open/${encodeURIComponent(target.place)}`;
     case "invite":
@@ -819,6 +871,18 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
     case "bot":
       params.set("type", "bot");
       params.set("id", target.botId);
+      break;
+    case "call":
+      params.set("type", "call");
+      if (target.targetKind === "bot") {
+        params.set("bot", target.botId);
+      } else {
+        params.set("session", target.sessionId);
+        if (target.laneId) params.set("lane", target.laneId);
+        appendEnvelopeParams(params, target.envelope);
+        appendOwnershipParams(params, target.ownership, target.accountProjectId);
+        appendSessionMachineHint(params, target);
+      }
       break;
   }
   return `${ADE_DEEPLINK_HTTPS_BASE_URL}?${params.toString()}`;
@@ -980,6 +1044,14 @@ function parseAdeUrl(url: URL, rawUrl: string): ParseResult {
     return buildBotTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
   }
 
+  if (host === "call") {
+    const subkind = pathSegments[0]?.toLowerCase() ?? "";
+    const targetId = pathSegments.length === 2 ? safeDecode(pathSegments[1]) : "";
+    if (subkind === "bot") return buildCallBotTarget(targetId, rawUrl);
+    if (subkind === "session") return buildCallSessionTarget(targetId, url.searchParams, rawUrl);
+    return { ok: false, error: { kind: "malformed", reason: "expected call/bot/<id> or call/session/<id>" }, rawUrl };
+  }
+
   if (host === "open") {
     const place = pathSegments[0] ? safeDecode(pathSegments[0]).toLowerCase() : "";
     if (pathSegments.length !== 1 || !OPEN_PLACE_RE.test(place)) {
@@ -995,6 +1067,41 @@ function buildBotTarget(botIdRaw: string, rawUrl: string): ParseResult {
   const botId = botIdRaw.trim();
   if (!isBotId(botId)) return { ok: false, error: { kind: "malformed", reason: "invalid scout id" }, rawUrl };
   return { ok: true, target: { kind: "bot", botId }, rawUrl };
+}
+
+function buildCallBotTarget(botIdRaw: string, rawUrl: string): ParseResult {
+  const botId = botIdRaw.trim();
+  if (!isBotId(botId)) return { ok: false, error: { kind: "malformed", reason: "invalid scout id" }, rawUrl };
+  return { ok: true, target: { kind: "call", targetKind: "bot", botId }, rawUrl };
+}
+
+function buildCallSessionTarget(sessionIdRaw: string, searchParams: URLSearchParams, rawUrl: string): ParseResult {
+  const sessionId = sessionIdRaw.trim();
+  if (!isValidOpaqueId(sessionId)) {
+    return { ok: false, error: { kind: "malformed", reason: "invalid session id" }, rawUrl };
+  }
+  const laneId = searchParams.get("lane") ?? undefined;
+  if (laneId != null && !isUuid(laneId)) {
+    return { ok: false, error: { kind: "malformed", reason: "invalid lane id" }, rawUrl };
+  }
+  const envelope = readEnvelopeParams(searchParams);
+  const ownershipResult = readOwnershipParams(searchParams, rawUrl, { machineHintAllowed: true });
+  if (!ownershipResult.ok) return ownershipResult;
+  const machineHint = ownershipResult.accountMachineKey ?? null;
+  return {
+    ok: true,
+    target: {
+      kind: "call",
+      targetKind: "session",
+      sessionId,
+      ...(laneId ? { laneId } : {}),
+      ...(envelope ? { envelope } : {}),
+      ...(ownershipResult.ownership ? { ownership: ownershipResult.ownership } : {}),
+      ...(ownershipResult.accountProjectId ? { accountProjectId: ownershipResult.accountProjectId } : {}),
+      ...(machineHint ? { accountMachineKey: machineHint } : {}),
+    },
+    rawUrl,
+  };
 }
 
 function buildLaneShareLinkTarget(tokenRaw: string, rawUrl: string): ParseResult {
@@ -1084,6 +1191,16 @@ function parseHttpsParams(url: URL, rawUrl: string): ParseResult {
   if (type === "lane-share") return buildLaneShareTarget(url.searchParams.get("id") ?? "", rawUrl);
   if (type === "lane-share-link") return buildLaneShareLinkTarget(url.searchParams.get("id") ?? "", rawUrl);
   if (type === "bot") return buildBotTarget(url.searchParams.get("id") ?? "", rawUrl);
+  if (type === "call") {
+    const botId = url.searchParams.get("bot")?.trim() ?? "";
+    const sessionId = url.searchParams.get("session")?.trim() ?? "";
+    if (botId && sessionId) {
+      return { ok: false, error: { kind: "malformed", reason: "call link cannot name both bot and session" }, rawUrl };
+    }
+    if (botId) return buildCallBotTarget(botId, rawUrl);
+    if (sessionId) return buildCallSessionTarget(sessionId, url.searchParams, rawUrl);
+    return { ok: false, error: { kind: "malformed", reason: "expected bot or session param for call link" }, rawUrl };
+  }
   return { ok: false, error: { kind: "unknown_type", type }, rawUrl };
 }
 
@@ -1331,6 +1448,8 @@ export function describeTarget(target: DeeplinkTarget): string {
       return "share link";
     case "bot":
       return BRAND.BOT_NOUN;
+    case "call":
+      return target.targetKind === "bot" ? `call ${BRAND.BOT_NOUN}` : "voice call";
     case "open":
       return `${BRAND.NAME} ${target.place}`;
     case "invite":
@@ -1430,6 +1549,20 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
       // The Scouts tab's page for one scout (W5's route). Account-level: no
       // project or machine to open first.
       return { kind: "route", route: botRoutePath(target.botId) };
+    case "call":
+      if (target.targetKind === "bot") {
+        return { kind: "route", route: `${botRoutePath(target.botId)}?call=1` };
+      }
+      return {
+        kind: "work",
+        sessionId: target.sessionId,
+        laneId: target.laneId ?? null,
+        envelope: target.envelope ?? null,
+        startVoiceCall: true,
+        ...(target.ownership ? { ownership: target.ownership } : {}),
+        ...(target.accountProjectId ? { accountProjectId: target.accountProjectId } : {}),
+        ...(!target.ownership && target.accountMachineKey ? { accountMachineKey: target.accountMachineKey } : {}),
+      };
     case "open":
       return { kind: "open-place", place: target.place };
     case "invite":

@@ -16,6 +16,7 @@ import {
   type AcpExecutableResolution,
 } from "./acpExecutables";
 import { parseStructuredOutput } from "./utils";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { openProviderTaskMcpOff } from "../mcp/providerTaskMcpOff";
 import {
@@ -59,7 +60,7 @@ async function runAcpOneShotTask(
   const env = providerSelfUpdateEnv(config.provider);
   // Kimi and Grok start their config's MCP servers at launch, and a trusted
   // project's too, so they run on a copy without them in the scratch cwd.
-  // Qwen's safe mode starts none.
+  // Qwen's safe mode starts none, and it may find its key in the project's `.env`.
   const mcpOff = config.provider === "qwen"
     ? null
     : openProviderTaskMcpOff(config.provider, { ...userProcessEnv(), ...env });
@@ -192,7 +193,7 @@ function combinedTaskPrompt(args: ProviderTaskRunnerArgs): string {
  * everything in its prompt has no workspace to read.
  */
 function oneShotScratchCwd(): string {
-  const dir = path.join(os.tmpdir(), "ade-provider-task");
+  const dir = path.join(os.tmpdir(), HELPER_RUN_FOLDERS.providerTask);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

@@ -26,6 +26,7 @@ export const APPLE_PLAN_PREF_SLOTS = [
   "phone_delivery",
   "share_channel",
   "release_host",
+  /** No longer read or written (the agent names the app). Kept so rows older builds saved stay valid. */
   "target_app",
   "physical_iphone_udid",
   "apple_team_id",
@@ -422,6 +423,13 @@ export type MobilePlanChosen = {
   recentPick?: boolean;
 };
 
+/**
+ * The repository holds several apps and the request named none. Never a
+ * question for the person: the agent knows its task, so it names the app with
+ * `--path`. The plan's options are the apps, each with the command to run.
+ */
+export const APPLE_PLAN_SEVERAL_APPS = "several_apps" as const;
+
 export type MobilePlanBlock = {
   code: string;
   message: string;
@@ -467,6 +475,8 @@ export type MobilePlan = {
   explainer?: string | null;
   /** The card's "Simulator: <model> · Change" line (see ApplePlanSimulatorModel). */
   simulatorModel?: ApplePlanSimulatorModel;
+  /** The app's folder (`admin-ios`, `customer/ios`) when the agent chose the app: the card says it, so the person sees which app they approve. */
+  appName?: string;
   /**
    * A ship plan's release readiness, line by line. While any line is not ok,
    * nothing uploads: the card's Send stays off and an upload pick is refused.
@@ -634,6 +644,8 @@ export type ApplePlanCardMetadata = {
    * one line at the smallest heading size. Wide cards use `question` as is.
    */
   questionNarrow?: string;
+  /** The app the agent chose, when the repository can hold more than one: a message the card sends names it. */
+  appName?: string;
   /** Optional warm 1-line note, e.g. "Mac Studio is offline". */
   notice?: string | null;
   /** One plain sentence on what this is ("TestFlight is Apple's app for testing…"). */
@@ -718,6 +730,7 @@ export function readApplePlanCard(
   const intent = isMobilePlanIntent(entry.intent) ? entry.intent : null;
   const question = typeof entry.question === "string" ? entry.question.trim() : "";
   const questionNarrow = typeof entry.questionNarrow === "string" ? entry.questionNarrow.trim() : "";
+  const appName = typeof entry.appName === "string" ? entry.appName.trim() : "";
   if (!planId || !intent || !question) return null;
 
   const rawOptions = Array.isArray(entry.options) ? entry.options : [];
@@ -788,6 +801,7 @@ export function readApplePlanCard(
     intent,
     question,
     ...(questionNarrow ? { questionNarrow } : {}),
+    ...(appName ? { appName } : {}),
     ...(notice ? { notice } : {}),
     ...(explainer ? { explainer } : {}),
     ...(checklist.length ? { checklist } : {}),

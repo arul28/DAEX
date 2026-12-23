@@ -111,6 +111,7 @@ extension WorkRootListScreen {
       activeLaunches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : [],
       sideChatPointerOverrides: syncService.sideChatPointerOverrides,
       knownSideChatSessionIds: syncService.knownSideChatSessionIds,
+      knownIdentitySessionIds: syncService.knownIdentitySessionIds,
       deletingLaneIds: syncService.pendingLaneDeletionIds,
       focusedRosterLive: localProjectionIsCurrent && focusedListed && activeRoster != nil
         && syncService.connectionState == .connected && syncService.rosterLiveOnConnection,
@@ -831,15 +832,7 @@ extension WorkRootListScreen {
       // Same menu-dismissal wait as goToLane so the cross-tab request isn't
       // published while the context menu is still animating away.
       try? await Task.sleep(for: .milliseconds(450))
-      if let prId = tag.prId, !prId.isEmpty {
-        syncService.requestedPrNavigation = PrNavigationRequest(
-          prId: prId,
-          prNumber: tag.githubPrNumber,
-          laneId: laneId.isEmpty ? nil : laneId
-        )
-      } else {
-        syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber)
-      }
+      syncService.requestedPrNavigation = PrNavigationRequest(tag: tag, laneId: laneId)
     }
   }
 
@@ -847,17 +840,8 @@ extension WorkRootListScreen {
   /// section's primary PR in the PRs tab (no owning session row). Reuses the
   /// same `requestedPrNavigation` cross-tab handoff.
   func openLanePullRequest(tag: LanePrTag, laneId: String?) {
-    let trimmedLaneId = laneId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     Task { @MainActor in
-      if let prId = tag.prId, !prId.isEmpty {
-        syncService.requestedPrNavigation = PrNavigationRequest(
-          prId: prId,
-          prNumber: tag.githubPrNumber,
-          laneId: trimmedLaneId.isEmpty ? nil : trimmedLaneId
-        )
-      } else {
-        syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber)
-      }
+      syncService.requestedPrNavigation = PrNavigationRequest(tag: tag, laneId: laneId)
     }
   }
 
@@ -1832,6 +1816,7 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var activeLaunches: [ChatLaunchEntry]
   var sideChatPointerOverrides: [String: SyncSideChatPointer]
   var knownSideChatSessionIds: Set<String>
+  var knownIdentitySessionIds: Set<String> = []
   var deletingLaneIds: Set<String>
   var focusedRosterLive: Bool
   var pullRequests: [PullRequestListItem]
@@ -1870,7 +1855,8 @@ func workPrepareAndBuildRootSessionPresentation(
 ) -> WorkRootPreparedPresentationResult {
   var chatSummariesSnapshot = input.localChatSummaries
   let knownChatSummaries = input.syncChatSummaryCache.merging(chatSummariesSnapshot) { _, current in current }
-  var identitySessionIds = Set<String>(knownChatSummaries.compactMap { sessionId, summary in
+  var identitySessionIds = input.knownIdentitySessionIds
+  identitySessionIds.formUnion(knownChatSummaries.compactMap { sessionId, summary in
     guard let identityKey = summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines),
           !identityKey.isEmpty else { return nil }
     return sessionId

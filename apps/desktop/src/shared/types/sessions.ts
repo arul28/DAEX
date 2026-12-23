@@ -259,6 +259,12 @@ export type TerminalResumeTargetKind = "session" | "thread";
 export type TerminalResumeLaunchConfig = {
   permissionMode?: AgentChatPermissionMode | null;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  /**
+   * The highest mode a Droid session that an agent imported may run in. Droid
+   * opens a saved session in the mode saved with it, so each start sends this.
+   * A mode picked later replaces it.
+   */
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   musePermissionMode?: AgentChatMusePermissionMode | null;
 
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
@@ -610,6 +616,16 @@ export type TerminalSessionSummary = {
   parentIdentityKey?: string | null;
   /** The scout whose chat started this one (`parentIdentityKey` is then `cto`); absent for a project's CTO. */
   parentBotId?: string | null;
+  /**
+   * What the chat itself is, when it is not a Work chat: a CTO's or scout's
+   * chat (`identityKey`, and `botId` for a scout) or a side chat. A terminal
+   * such a chat opened carries its chat's. A session list leaves these rows
+   * out; a read by id still answers, so it carries this and the reader can tell
+   * (`isHiddenFromWork`). Absent on every Work row.
+   */
+  identityKey?: string | null;
+  botId?: string | null;
+  sideChatParentSessionId?: string | null;
   /** Cursor Cloud agent id when this chat is a live view of a cloud agent. */
   cursorCloudAgentId?: string | null;
   /**
@@ -698,6 +714,26 @@ export function isTerminalSessionDone(
 ): boolean {
   return Boolean(row.settledAt) || Boolean(row.archivedAt)
     || row.status === "completed" || row.status === "failed" || row.status === "disposed";
+}
+
+/** Whose a hidden row is; see the same fields on `TerminalSessionSummary`. */
+export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+
+/** The marker a chat gives its row (and its terminals' rows): null for a Work chat. */
+export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
+  if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
+  return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
+}
+
+/**
+ * A chat with a place of its own, never a Work row: a CTO's or scout's chat
+ * (its own page) or a side chat (inside its main chat). Also a terminal one of
+ * them opened, which may be an open tab but is never a row.
+ */
+export function isHiddenFromWork(
+  row: { identityKey?: string | null; sideChatParentSessionId?: string | null },
+): boolean {
+  return Boolean(row.identityKey || row.sideChatParentSessionId);
 }
 
 /**

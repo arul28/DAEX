@@ -921,6 +921,16 @@ opens the account copy.
 - **The phone never decides CI**: every surface reads the host's `checksStatus`
   (`passing | failing | pending | none | not_run`).
 - Pasting a complete GitHub PR link over the whole PR search opens it by owner, repository and number. A PR with no row opens as `gh:owner/repo#number` via `prs.getMobileGithubDetail`. Wait for a matching result before enabling actions. On a coordinate-only route, writes and lane links require a confirmed project repository. Direct GitHub mode can open links for the active repository.
+- **A GitHub PR or issue link opens in the app, or on GitHub; never on an error.**
+  `workOpenGitHubLink` (`WorkGitHubLinks.swift`) shows the page in a sheet above
+  the thread, by its GitHub address: through the connected computer, or for a PR
+  through the phone's own GitHub sign-in. With neither, the tap opens GitHub.
+  Send every web link in a thread, a scene, a source or a terminal through it.
+- A PR request for a row this phone does not have (`prNavigationRowIsLoaded`)
+  opens by its GitHub address (`prNavigationGitHubRoute`), not after a list
+  refresh. A page that does not load offers **Open on GitHub**. Give a
+  `PrNavigationRequest` its `githubUrl` when you know it: a `prId` can be a row
+  on another computer.
 - Derived models are built in `recomputeDerivedModels()`, never in `body`.
 - Merge, close, reopen, comment and edit go through
   `SyncService.runDurablePrAction`. Sidecars reload behind a 25 s freshness

@@ -5,7 +5,7 @@
  */
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import type { AgentChatEventEnvelope } from "../../../../shared/types/chat";
-import type { ImportSurface } from "../../../../shared/externalSessionPolicy";
+import type { ImportPlanAction, ImportSurface } from "../../../../shared/externalSessionPolicy";
 import {
   getDefaultModelDescriptor,
   resolveModelDescriptor,
@@ -15,6 +15,7 @@ import {
 import { branchNameFromRef } from "../../prs/shared/laneBranchTargets";
 import type { LaneComboboxLane } from "../LaneCombobox";
 import type {
+  ExternalSessionImportArgs,
   ExternalSessionMessage,
   ExternalSessionProvider,
   ExternalSessionSummary,
@@ -27,6 +28,9 @@ export const ALL_LANES_ID = "all";
 
 /** Must stay resolvable through the shared model registry; see the guard test. */
 export const DEFAULT_FORK_MODEL = "anthropic/claude-sonnet-5";
+
+/** How long "Continue anyway" stays armed after the first click on a live session. */
+export const LIVE_CONFIRM_MS = 4000;
 
 export type ProviderFilter = ExternalSessionProvider | "all";
 
@@ -199,6 +203,24 @@ export function defaultForkModel(summary: ExternalSessionSummary): string {
     ?? findProviderModelByRecordedName(summary.provider, summary.launch?.model);
   if (recorded) return recorded.id;
   return getDefaultModelDescriptor(summary.provider)?.id ?? DEFAULT_FORK_MODEL;
+}
+
+/** What pressing `action` asks the host for. `model` counts only for an action that lets the person pick one. */
+export function importRequest(
+  summary: ExternalSessionSummary,
+  action: ImportPlanAction,
+  laneId: string,
+  choice: { model?: string | null; accountId?: string | null } = {},
+): ExternalSessionImportArgs {
+  return {
+    provider: summary.provider,
+    sessionId: summary.id,
+    laneId,
+    target: action.target,
+    mode: action.mode,
+    ...(action.needsModel && choice.model ? { model: choice.model } : {}),
+    ...(choice.accountId ? { accountId: choice.accountId } : {}),
+  };
 }
 
 export function modelDisplayName(model: string | null | undefined): string | null {

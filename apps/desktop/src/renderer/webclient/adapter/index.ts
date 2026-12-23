@@ -38,6 +38,7 @@ import { createDiagnosticsNamespace } from "./diagnostics";
 import { createAnalyticsNamespace } from "./analytics";
 import { createAttentionNamespace } from "./attention";
 import { createAppNamespace, webKeepAwakeMethods, webUpdateMethods } from "./app";
+import { createExternalSessionsNamespace } from "./externalSessions";
 import { createFilesNamespace } from "./files";
 import { createGitNamespaces } from "./git";
 import { createJiraNamespace } from "./jira";
@@ -255,6 +256,7 @@ export function createAdeWebAdapter(
     diff,
     files: createFilesNamespace(infra),
     search: createSearchNamespace(infra),
+    externalSessions: createExternalSessionsNamespace(infra),
     git,
     conflicts,
     prs: createPrsNamespace(infra),

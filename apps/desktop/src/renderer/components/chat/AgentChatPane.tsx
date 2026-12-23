@@ -23499,7 +23499,10 @@ function AgentChatPaneContent({
     });
     return sources;
   }, [availableLanes, boundLaneMachineId, crossMachineLanesByMachineId, lanes, projectBinding]);
-  const importTargetSource = importSources.find((source) => source.machineId === THIS_MACHINE_ID)
+  // Import opens on the computer and lane the prompt box is set to. An offline
+  // computer cannot be scanned, so it falls back to this one.
+  const importTargetSource = importSources.find((source) => source.machineId === selectedDraftMachineId && source.online)
+    ?? importSources.find((source) => source.machineId === THIS_MACHINE_ID)
     ?? importSources[0]
     ?? null;
   const importTargetLanes = importTargetSource?.lanes ?? [];
@@ -28962,7 +28965,9 @@ function AgentChatPaneContent({
                                         label: "Import session",
                                         description: draftLaunchTargetIsAutoCreate
                                           ? "Choose the destination lane after opening the importer."
-                                          : "Continue a Claude, Codex, Cursor, Droid, OpenCode, or Pi chat here.",
+                                          : !importTargetLane && isWebClientMode()
+                                            ? "Connect a computer to import its sessions."
+                                            : "Continue a session from Claude Code, Codex or another CLI here.",
                                       }}
                                     >
                                       <button
@@ -29175,7 +29180,9 @@ function AgentChatPaneContent({
           laneId={importTargetLane.id}
           laneName={laneDisplayName(importTargetLane)}
           lanes={importTargetLanes}
+          filterToLane={!draftLaunchTargetIsAutoCreate && importTargetLane.id === laneId}
           sources={importSources}
+          sourceId={importTargetSource?.machineId ?? null}
           onImported={onImportedSession}
           onOpenExisting={onOpenExistingImportedSession}
         />

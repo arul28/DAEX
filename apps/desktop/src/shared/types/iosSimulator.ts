@@ -918,6 +918,12 @@ export type IosSimulatorStreamStatus = {
   pointHeight?: number | null;
   /** Measured by the helper's encoder. */
   bitrateKbps?: number | null;
+  /**
+   * The encoder this start used. `remote` is the isolated one for phones and
+   * web tabs; absent or `local` is the shared one, also when a caller asked for
+   * `remote` and the helper has no profiles. The caller stops the one it got.
+   */
+  profile?: "local" | "remote" | null;
 };
 
 /**
@@ -1090,6 +1096,16 @@ export type IosSimulatorStartStreamArgs = {
   compressionQuality?: number | null;
   /** Caps the encoder's bitrate. Defaults to the `apple.remoteBitrateKbpsCap` setting. */
   bitrateKbps?: number | null;
+  /**
+   * Stream encoder profile (`local` for on-Mac viewers, `remote` for phones/web).
+   * When the helper supports isolated profiles, remote bitrate/scaling/HEVC
+   * adjustments never disturb local desktop viewers.
+   */
+  profile?: "local" | "remote" | null;
+  /** Preferred hardware video codec for this stream profile (`hevc` falls back to `h264`). */
+  preferredCodec?: "h264" | "hevc" | null;
+  /** Optional cap on the encoded frame's long edge in pixels (e.g. 1600 for remote phones). */
+  maxLongEdge?: number | null;
   /**
    * Set by the desktop preload when a renderer on this machine is the caller.
    *
@@ -1495,6 +1511,12 @@ export type AppleSetPostureArgs = {
    * the stream's posture notes say where each one landed.
    */
   follow?: boolean | null;
+  /**
+   * Optional physical orientation to apply atomically alongside the fold,
+   * avoiding a separate multi-second `rotate` poll when a phone mirrors both
+   * hinge and rotation at once.
+   */
+  orientation?: AppleDeviceOrientation | null;
 };
 
 /**
@@ -1517,6 +1539,8 @@ export type AppleSetPostureResult = {
    * when the fold did not wait (`follow`).
    */
   settled?: boolean;
+  /** True when an atomic `orientation` passed alongside the fold was applied in the same helper turn. */
+  orientationApplied?: boolean;
 };
 
 /**

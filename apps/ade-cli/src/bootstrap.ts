@@ -4985,6 +4985,7 @@ export async function createAdeRuntime(args: {
       laneTeardownDeps.agentChatService = {
         countActiveForLane: (laneId) => agentChatService.countActiveForLane(laneId),
         listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
+        sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
         persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),

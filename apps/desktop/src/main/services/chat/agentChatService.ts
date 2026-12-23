@@ -101,6 +101,7 @@ import {
   isExternalSessionProvider,
   type ExternalSessionHistoryLoss,
 } from "../../../shared/types/externalSessions";
+import { PROVIDER_IMPORT_RULES } from "../../../shared/externalSessionPolicy";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -1423,7 +1424,7 @@ import type {
   ChatMentionSuggestResult,
   ChatMentionSuggestion,
 } from "../../../shared/types/chatMentions";
-import type { RuntimeProcessSummary } from "../../../shared/types/sessions";
+import { hiddenChatMarker, type HiddenChatMarker, type RuntimeProcessSummary } from "../../../shared/types/sessions";
 import { formatWorkingDuration } from "../../../shared/sessionStatusPresentation";
 import { isStatusLineNonAnswer, normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
@@ -1469,6 +1470,7 @@ import {
   getLocalProviderDefaultEndpoint,
   isLocalProviderFamily,
   createDynamicAcpModelDescriptor,
+  acpRegistryIdFor,
   listAcpModelDescriptorsForProvider,
   hasLiveAcpModelCatalog,
   listModelDescriptorsForProvider,
@@ -24115,6 +24117,10 @@ export function createAgentChatService(args: {
    * than at each caller: a title writer added later inherits the protection
    * instead of having to remember it. Cursor's own name arrives through
    * `adoptCursorCloudSessionTitle`, which writes past this guard.
+   *
+   * A CTO's or scout's chat is called by who it is, and any chat or terminal
+   * can send it a message, so nothing names it on its own: only a person's
+   * rename, or clearing one back to the placeholder, is written.
    */
   const persistSessionTitleMetadata = (
     managed: ManagedChatSession,
@@ -24124,6 +24130,11 @@ export function createAgentChatService(args: {
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return null;
     const title = rawTitle.trim();
     if (!title) return null;
+    if (
+      managed.session.identityKey
+      && !manuallyNamed
+      && title !== defaultChatSessionTitle(managed.session.provider)
+    ) return null;
 
     sessionService.updateMeta({ sessionId: managed.session.id, title, manuallyNamed });
     managed.sessionMetadataTitleRevision += 1;
@@ -24287,6 +24298,7 @@ export function createAgentChatService(args: {
     rawTitle: unknown,
     source: string,
   ): string | null => {
+    if (managed.session.identityKey) return null;
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) {
       return adoptCursorCloudSessionTitle(managed, rawTitle, source);
     }
@@ -24329,7 +24341,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
   ): void => {
-    if (managed.runtimeTitleAdopted || sessionIsManuallyNamed(managed)) return;
+    if (managed.session.identityKey || managed.runtimeTitleAdopted || sessionIsManuallyNamed(managed)) return;
     const defaultTitle = defaultChatSessionTitle("claude");
     const currentTitle = sessionService.get(managed.session.id)?.title?.trim() ?? "";
     if (currentTitle !== defaultTitle) return;
@@ -24505,6 +24517,8 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const stage = args.mode === "initial" ? "initial" : "final";
     if (managed.deleted) return;
+    // `persistSessionTitleMetadata` refuses these titles; no model is asked for one.
+    if (managed.session.identityKey) return;
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return;
     if (sessionIsManuallyNamed(managed)) return;
     if (managed.runtimeTitleAdopted) return;
@@ -24887,6 +24901,12 @@ export function createAgentChatService(args: {
     const requestedFields = args.fields ?? ["title", "laneName", "statusLine"];
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && requestedFields.includes("title")) {
       throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
+    }
+    if (managed.session.identityKey && requestedFields.includes("title")) {
+      throw new AdeExpectedError(
+        `A CTO's or ${BRAND.BOT_NOUN}'s chat is not named from its conversation. Rename it instead.`,
+        "user",
+      );
     }
     sessionMetadataRegenerator ??= createSessionMetadataRegenerator<ManagedChatSession>({
       ensureManagedSession,
@@ -28667,6 +28687,7 @@ export function createAgentChatService(args: {
     let claudePointersBatch: Map<string, NonNullable<ReturnType<typeof getClaudeSessionPointerForChat>>> | null | undefined;
     const claudePointers = new Map<string, ReturnType<typeof getClaudeSessionPointerForChat>>();
     const parentsPresent = new Map<string, boolean>();
+    const parentIdentities = new Map<string, Pick<AgentChatSessionSummary, "parentIdentityKey" | "parentBotId">>();
     let activePrWatches: ReadonlyMap<string, SessionActivePrWatch> | null = null;
     let movedSessionIds: ReadonlySet<string> | null | undefined;
     return {
@@ -28706,6 +28727,19 @@ export function createAgentChatService(args: {
           parentsPresent.set(parentSessionId, present);
         }
         return present;
+      },
+      // A child of the CTO or a scout says so: that parent is in no session
+      // list, so its own chat is the only place a reader could learn it.
+      parentIdentity: (parentSessionId: string): Pick<AgentChatSessionSummary, "parentIdentityKey" | "parentBotId"> => {
+        let identity = parentIdentities.get(parentSessionId);
+        if (!identity) {
+          const parent = managedSessions.get(parentSessionId)?.session ?? readPersistedStateReadOnly(parentSessionId);
+          identity = parent?.identityKey
+            ? { parentIdentityKey: parent.identityKey, ...(parent.botId ? { parentBotId: parent.botId } : {}) }
+            : {};
+          parentIdentities.set(parentSessionId, identity);
+        }
+        return identity;
       },
       // Which chats have a move record, from one read of the key range: most
       // chats have none, and asking each row for its record is a query per row.
@@ -68189,14 +68223,8 @@ export function createAgentChatService(args: {
         ...(context.model ? { sourceModel: context.model } : {}),
       }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false });
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
-      // The import creates the chat with the project's defaults. An agent may
-      // not start a chat with more access than its own, so cap it before
-      // anything (the handoff note) runs in it, as chat creation does.
-      const ceiling = resolvePermissionCeiling({ actor: args.runtimeActor ?? null });
-      if (ceiling) {
-        const clamp = permissionCeilingClamp(ensureManagedSession(imported.chatSessionId).session, ceiling);
-        if (clamp) await updateSession({ sessionId: imported.chatSessionId, ...clamp.patch });
-      }
+      // Before anything (the handoff note) runs in it.
+      await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
       if (handoffNote) {
         await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
       }
@@ -72902,25 +72930,25 @@ export function createAgentChatService(args: {
     EXTERNAL_SESSION_PROVIDER_LABELS[provider] ?? provider;
 
   /**
-   * Providers whose own session an ADE chat continues in place, by seeding the
-   * provider pointer the chat already restores from after a restart. Each one
-   * is here because its runtime opens that pointer from the store the CLI
-   * writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
+   * Whether an ADE chat continues this provider's own session in place, by
+   * seeding the provider pointer the chat already restores from after a
+   * restart. The rule table says so where the chat's runtime opens that pointer
+   * from the store the CLI writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
    * `~/.factory/sessions`), OpenCode's `session.get` on the user-env server
    * (same data dir as the CLI), Pi's `SessionManager.list(cwd)` over the one
    * store chat and CLI share. Copilot's SDK `resumeSession` opens a
    * CLI-created session from the same `~/.copilot/session-state` (verified
    * live on runtime 1.0.98, 2026-10-18); the events it returns are not
-   * replayed, since ADE already holds the transcript. Qwen, Kimi and Grok are
-   * left out until the same is shown for them.
+   * replayed, since ADE already holds the transcript. Qwen, Kimi, Grok and
+   * Antigravity open a CLI session with ACP `session/resume` under the same id
+   * and with its history (checked 2026-12-22 on DAEX's pinned copies: a session
+   * from qwen 0.22.3 in 0.29.10, kimi 2.5.3 in 2.10.0, agy 1.6.2 in 1.5.32, and
+   * grok 1.0.116; Grok and agy also from their full-screen mode). Cursor is
+   * out: the SDK's agent store holds no `cursor-agent` chat.
    */
-  const NATIVE_CHAT_CONTINUE_PROVIDERS: ReadonlySet<AgentChatImportProvider> = new Set<AgentChatImportProvider>([
-    "droid",
-    "opencode",
-    "pi",
-    "muse",
-    "copilot",
-  ]);
+  const continuesNativeSession = (provider: AgentChatImportProvider): boolean =>
+    // Claude and Codex have import paths of their own; nothing here seeds their pointer.
+    provider !== "claude" && provider !== "codex" && PROVIDER_IMPORT_RULES[provider].chatContinue !== "none";
 
   const importedChatTitle = (
     envelopes: AgentChatEventEnvelope[],
@@ -72953,10 +72981,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * A model of `provider`'s own family named by `value` (a catalog id, an
-   * alias, or the provider's native model string), or null.
-   */
-  /**
    * The source session's thinking level, when the chat keeps the source's own
    * model and that model accepts the level. A continue of a low-effort session
    * otherwise resumed on the default (medium).
@@ -72978,6 +73002,22 @@ export function createAgentChatService(args: {
     return tiers.length === 0 || tiers.includes(effort) ? effort : null;
   };
 
+  /** The launch settings an imported chat keeps from the session it comes from. */
+  const importedLaunchSettings = (
+    args: AgentChatImportExternalSessionArgs,
+    targetDescriptor: ReturnType<typeof getModelById> | null | undefined,
+  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode"> => {
+    const reasoningEffort = importedReasoningEffort(args, targetDescriptor);
+    return {
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(args.sourcePermissionMode ? { permissionMode: args.sourcePermissionMode } : {}),
+    };
+  };
+
+  /**
+   * A model of `provider`'s own family named by `value` (a catalog id, an
+   * alias, or the provider's native model string), or null.
+   */
   const resolveImportFamilyModel = (
     provider: AgentChatImportProvider,
     value: string | null | undefined,
@@ -72993,6 +73033,29 @@ export function createAgentChatService(args: {
     }
     // A name another provider also registers (Pi's `openai/gpt-5.2`).
     return findProviderModelByRecordedName(provider, trimmed) ?? null;
+  };
+
+  /**
+   * The model a continued session ran on. The provider recorded the name, so
+   * a list that misses it can be old: read the list again before giving up on
+   * the model. With no list at all, the recorded name is still what to run.
+   */
+  const resolveContinuedSessionModel = async (
+    provider: AgentChatImportProvider,
+    sourceModel: string | null | undefined,
+  ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
+    const recorded = sourceModel?.trim();
+    if (!recorded || !isAcpChatProvider(provider)) return resolveImportFamilyModel(provider, recorded);
+    const plainId = acpDialectFor(provider).modelIdFromAgent;
+    const listed = () => resolveImportFamilyModel(provider, recorded)
+      // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
+      ?? (plainId ? listAcpModelDescriptorsForProvider(provider).find((row) => plainId(row.providerModelId) === recorded) : undefined)
+      ?? null;
+    const row = listed();
+    if (row) return row;
+    await refreshAcpModelCatalog(provider, { logger, force: true });
+    return listed()
+      ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
 
   /**
@@ -73248,7 +73311,7 @@ export function createAgentChatService(args: {
           : defaultClaudeModel(),
         ...(targetDescriptor ? { modelId: targetDescriptor.id } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(importedReasoningEffort(args, targetDescriptor) ? { reasoningEffort: importedReasoningEffort(args, targetDescriptor) } : {}),
+        ...importedLaunchSettings(args, targetDescriptor),
         ...(accountId ? { instanceId: accountId } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
       });
@@ -73418,7 +73481,7 @@ export function createAgentChatService(args: {
           : defaultCodexModel(),
         ...(targetDescriptor ? { modelId: targetDescriptor.id } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(importedReasoningEffort(args, targetDescriptor) ? { reasoningEffort: importedReasoningEffort(args, targetDescriptor) } : {}),
+        ...importedLaunchSettings(args, targetDescriptor),
         ...(accountId ? { instanceId: accountId } : {}),
         ...importedCreateTimestampFields(preliminaryTimestamps),
       });
@@ -73867,8 +73930,8 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Continue a Droid, OpenCode, Pi, Muse or Copilot session as an ADE chat: a
-   * chat in the session's own lane whose provider pointer is the external session id, so
+   * Continue a session of a provider `continuesNativeSession` accepts as an ADE
+   * chat: a chat in the session's own lane whose provider pointer is the external session id, so
    * the first turn opens that session the same way a restart reopens one of
    * ADE's own chats. The history is written for display only — the provider
    * already holds it, so nothing is replayed into the prompt.
@@ -73884,7 +73947,7 @@ export function createAgentChatService(args: {
     const provider = args.provider;
     const label = importProviderLabel(provider);
     const externalSessionId = args.externalSessionId;
-    if (!NATIVE_CHAT_CONTINUE_PROVIDERS.has(provider)) {
+    if (!continuesNativeSession(provider)) {
       throw externalChatImportError(
         "EXTERNAL_CHAT_SESSION_INVALID_ARGS",
         `${label} sessions can't be continued as a ${BRAND.NAME} chat. Open a copy instead.`,
@@ -73909,7 +73972,7 @@ export function createAgentChatService(args: {
       );
     }
     const descriptor = requestedDescriptor
-      ?? resolveImportFamilyModel(provider, args.sourceModel)
+      ?? await resolveContinuedSessionModel(provider, args.sourceModel)
       ?? getDefaultModelDescriptor(provider)
       ?? null;
     if (!descriptor) {
@@ -73937,7 +74000,7 @@ export function createAgentChatService(args: {
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
         ...(provider === "pi" ? { piSessionId: externalSessionId } : {}),
-        ...(importedReasoningEffort(args, descriptor) ? { reasoningEffort: importedReasoningEffort(args, descriptor) } : {}),
+        ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
       });
@@ -73953,6 +74016,8 @@ export function createAgentChatService(args: {
         seedForkedProviderPointer(managed, { museSessionId: externalSessionId });
       } else if (provider === "copilot") {
         seedForkedProviderPointer(managed, { copilotSdkSessionId: externalSessionId });
+      } else if (isAcpChatProvider(provider)) {
+        seedForkedProviderPointer(managed, { acpSessionId: externalSessionId });
       }
       const events = loaded.events.map((envelope) => ({ ...envelope, sessionId: created.id }));
       applyImportedChatMetadata(managed, args, events, importedAt, "continue");
@@ -74023,7 +74088,7 @@ export function createAgentChatService(args: {
         provider: "opencode",
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
-        ...(importedReasoningEffort(args, descriptor) ? { reasoningEffort: importedReasoningEffort(args, descriptor) } : {}),
+        ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
       });
       createdSessionId = created.id;
@@ -74061,6 +74126,36 @@ export function createAgentChatService(args: {
       await dropCreated();
       throw error;
     }
+  };
+
+  /**
+   * An import opens the chat with the access of its source or the project. An
+   * agent may not start a chat with more access than its own, so this caps it,
+   * as chat creation does. The mark keeps it capped: a cloud computer gives
+   * full access to each Codex chat that a person started. True when it changed
+   * the access. A chat that cannot be capped is not left behind.
+   */
+  const capImportedChatAccess = async (sessionId: string, ceiling: PermissionLevel | null): Promise<boolean> => {
+    if (!ceiling || ceiling === "full-auto") return false;
+    const managed = ensureManagedSession(sessionId);
+    managed.session.agentLaunched = true;
+    const clamp = permissionCeilingClamp(managed.session, ceiling);
+    if (!clamp) {
+      persistChatState(managed);
+      return false;
+    }
+    try {
+      await updateSession({ sessionId, ...clamp.patch });
+      if (permissionCeilingClamp(ensureManagedSession(sessionId).session, ceiling)) {
+        throw new Error(`The imported chat could not be held to "${permissionLevelLabel(ceiling)}" access.`);
+      }
+    } catch (error) {
+      await deleteSession({ sessionId }).catch((cleanupError) => {
+        logger.warn("agent_chat.external_import_cleanup_failed", { sessionId, error: getErrorMessage(cleanupError) });
+      });
+      throw error;
+    }
+    return true;
   };
 
   /**
@@ -74125,6 +74220,7 @@ export function createAgentChatService(args: {
       sourceReasoningEffort: typeof args.sourceReasoningEffort === "string" && args.sourceReasoningEffort.trim()
         ? args.sourceReasoningEffort.trim()
         : null,
+      ...(args.sourcePermissionMode ? { sourcePermissionMode: args.sourcePermissionMode } : {}),
     };
     const importedAt = Date.now();
     const recovered = internalOptions?.recovery;
@@ -74334,6 +74430,7 @@ export function createAgentChatService(args: {
     const result = await importExternalChatSessionWithOptions(args, undefined, {
       recovery: { envelopes: withRecoveredHistoryEnd(history.events), replay: source.replay },
     });
+    await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
     if (parentSessionId) {
       try {
         // The link is made after the old turns are written, so none of them is
@@ -74360,10 +74457,14 @@ export function createAgentChatService(args: {
     };
   };
 
-  const importExternalChatSession = (
+  const importExternalChatSession = async (
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
-  ): Promise<AgentChatImportExternalSessionResult> => importExternalChatSessionWithOptions(args, reopen);
+  ): Promise<AgentChatImportExternalSessionResult> => {
+    const result = await importExternalChatSessionWithOptions(args, reopen);
+    const capped = await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
+    return capped ? { ...result, chatSummary: await getSessionSummary(result.chatSessionId) ?? result.chatSummary } : result;
+  };
 
   const materializePastedTextPrompt = async <T extends {
     sessionId: string;
@@ -74912,9 +75013,10 @@ export function createAgentChatService(args: {
     const cleanAutoTitleSeed = autoTitleSeed ? stripAttachmentTokens(autoTitleSeed).trim() : "";
     if (!managed.autoTitleSeed && (cleanAutoTitleSeed || titleImagePaths.length > 0)) {
       managed.autoTitleSeed = cleanAutoTitleSeed || ATTACHED_IMAGE_TITLE_SEED;
-      // A chat the person or its runtime already named gets no title call, so
-      // its opening turn still writes a status line.
-      managed.statusLineCoveredByTitle = !sessionIsManuallyNamed(managed)
+      // A chat the person or its runtime already named, or a CTO's or scout's,
+      // gets no title call, so its opening turn still writes a status line.
+      managed.statusLineCoveredByTitle = !managed.session.identityKey
+        && !sessionIsManuallyNamed(managed)
         && !managed.runtimeTitleAdopted
         && !cursorOwnsSessionName(managed.session.cursorCloudAgentId);
       void maybeAutoTitleSession(managed, {
@@ -91665,7 +91767,8 @@ export function createAgentChatService(args: {
       ...(() => {
         const parentId = (liveSession?.orchestrationParentSessionId ?? persisted?.orchestrationParentSessionId)?.trim();
         if (!parentId) return {};
-        return { orchestrationParentReachable: scope.parentChatExists(parentId) };
+        const reachable = scope.parentChatExists(parentId);
+        return { orchestrationParentReachable: reachable, ...(reachable ? scope.parentIdentity(parentId) : {}) };
       })(),
     } satisfies AgentChatSessionSummary;
   };
@@ -92800,45 +92903,20 @@ export function createAgentChatService(args: {
     ctoAccountCopyHooks = hooks;
   };
 
-  const getSessionIdentityKey = async (sessionId: string): Promise<AgentChatIdentityKey | null> => {
+  /**
+   * Whose chat this is when it is never a Work row (`isHiddenFromWork`): the
+   * CTO's, a scout's or a side chat; null for a Work chat. Read without
+   * summarizing it, for a chat outside the list's window or whose summary
+   * could not be read.
+   */
+  const getHiddenChatMarker = async (sessionId: string): Promise<HiddenChatMarker | null> => {
     await scheduledWorkReady;
     const trimmed = sessionId.trim();
     if (!trimmed.length) return null;
     const row = sessionService.get(trimmed);
     if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.identityKey || readPersistedStateReadOnly(trimmed)?.identityKey || null;
-  };
-
-  /**
-   * The main chat a side chat belongs to, read like `getSessionIdentityKey`:
-   * the session list hides a side chat that falls outside its window by this,
-   * without summarizing it.
-   */
-  const getSessionSideChatParentId = async (sessionId: string): Promise<string | null> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return null;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.sideChatParentSessionId || readPersistedStateReadOnly(trimmed)?.sideChatParentSessionId || null;
-  };
-
-  /**
-   * Single-read visibility check for session projection (`chatSessionProjection.ts`):
-   * true when the chat is either an identity chat (e.g. CTO) or a side chat.
-   */
-  const isSessionHiddenFromList = async (sessionId: string): Promise<boolean> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return false;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return false;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    if (liveSession?.identityKey || liveSession?.sideChatParentSessionId) return true;
-    const persisted = readPersistedStateReadOnly(trimmed);
-    return Boolean(persisted?.identityKey || persisted?.sideChatParentSessionId);
+    return hiddenChatMarker(managedSessions.get(trimmed)?.session ?? {})
+      ?? hiddenChatMarker(readPersistedStateReadOnly(trimmed) ?? {});
   };
 
   /**
@@ -96129,6 +96207,13 @@ export function createAgentChatService(args: {
       if (args.identityKey === "cto" && managed.session.laneId !== canonicalLaneId) {
         managed.session.laneId = canonicalLaneId;
         sessionService.updateMeta({ sessionId: managed.session.id, laneId: canonicalLaneId });
+      }
+      // Older builds named this chat after a message it was sent; that name goes.
+      if (
+        !sessionIsManuallyNamed(managed)
+        && hasCustomChatSessionTitle(sessionService.get(managed.session.id)?.title, managed.session.provider)
+      ) {
+        persistSessionTitleMetadata(managed, defaultChatSessionTitle(managed.session.provider), false);
       }
       managed.session.capabilityMode = inferCapabilityMode(managed.session.provider);
       if (args.reasoningEffort) {
@@ -109611,9 +109696,7 @@ ${schedule.prompt}`
         queueNoteForNextTurn(managed, note);
       }
     },
-    getSessionIdentityKey,
-    getSessionSideChatParentId,
-    isSessionHiddenFromList,
+    getHiddenChatMarker,
     getSessionOrchestrationParentId,
     /** The current turn's start, or the latest one's. Null when none ran in this process. */
     getTurnStartedAt: (sessionId: string): string | null => {

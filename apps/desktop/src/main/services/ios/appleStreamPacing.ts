@@ -6,19 +6,42 @@
  * its `bufferedAmount` stays near zero while frames queue up somewhere between
  * the Mac and the phone. A viewer that sends `{t:"ack",n}` (records received
  * so far) gives the one honest measure of that queue: how long the oldest
- * unacked record has been out, over the best round trip seen lately.
+ * unacked record has been out, over the best round trip seen lately. On a
+ * direct socket, and on a tunnel pipe this process holds itself, the send
+ * buffer says the same, so it counts too, also for a viewer that never acks.
  *
- * Past `APPLE_STREAM_LAG_BUDGET_MS` the viewer stops getting delta frames, and
- * once it is back within `APPLE_STREAM_RESUME_LAG_MS` it resumes at a keyframe
- * the relay asks the helper for. A stall also lowers the lane's encoder cap;
- * a quiet spell raises it back. A viewer that never acks is never paced.
+ * Three steps, so a slow link does not fill with queued frames:
+ * 1. Lag that stays past `APPLE_STREAM_SOFT_LAG_MS` lowers the lane's encoder
+ *    cap a little. The viewer loses no frame.
+ * 2. Past `APPLE_STREAM_LAG_BUDGET_MS` the viewer stops getting delta frames,
+ *    and the cap comes down more.
+ * 3. Back within `APPLE_STREAM_RESUME_LAG_MS` it resumes at a keyframe the
+ *    relay asks the helper for.
+ * A quiet spell raises the cap back.
  *
  * Kept apart from the relay, which owns tickets, sockets and upstreams: this
  * file only does arithmetic on send and ack times.
  */
 
 /** How far behind its best round trip a paced viewer may fall before deltas are skipped. */
-export const APPLE_STREAM_LAG_BUDGET_MS = 250;
+export const APPLE_STREAM_LAG_BUDGET_MS = 120;
+/** Lag that stays past this lowers the encoder cap before a frame is lost. */
+export const APPLE_STREAM_SOFT_LAG_MS = 60;
+/** How long the lag must stay past the soft limit: one late ack is not a slow link. */
+const SOFT_LAG_SUSTAIN_MS = 50;
+/**
+ * A keyframe is many times a delta, so it takes longer than the budget to cross
+ * a slow link, and the deltas behind it wait too. For this long after one goes
+ * out the viewer gets the wider budget. Without it every resume keyframe reads
+ * as a new stall, which asks for the next keyframe, and the picture never moves.
+ */
+const KEYFRAME_SETTLE_MS = 600;
+const KEYFRAME_SETTLE_BUDGET_MS = 250;
+/**
+ * More than this in the socket's own send buffer means the link is not keeping
+ * up. How long it stays there is the lag.
+ */
+const SEND_BUFFER_BUSY_BYTES = 64 * 1024;
 /** A skipping viewer resumes, at a keyframe, once it is back within this. */
 export const APPLE_STREAM_RESUME_LAG_MS = 60;
 /**
@@ -32,6 +55,12 @@ const STATS_INTERVAL_MS = 1_000;
 const RTT_WINDOW_MS = 5_000;
 /** A lowered cap gets this long to take effect before the next step down. */
 const BITRATE_LOWER_INTERVAL_MS = 2_000;
+/** Soft steps are smaller and need less time to show their effect. */
+const BITRATE_SOFT_LOWER_INTERVAL_MS = 500;
+/** What a soft step leaves of the cap: 18% off. */
+const BITRATE_SOFT_LOWER_FACTOR = 0.82;
+/** How long without soft lag before a lowered cap may step back up. */
+const BITRATE_SOFT_RAISE_QUIET_MS = 5_000;
 /** How long without a stall before a lowered cap steps back up, and how often. */
 const BITRATE_RAISE_QUIET_MS = 15_000;
 const BITRATE_RAISE_MAX_QUIET_MS = 45_000;
@@ -63,6 +92,8 @@ export type AppleStreamAdmission = {
   send: boolean;
   /** This call began a stall: the lane's cap should come down. */
   stalled: boolean;
+  /** The lag stays past the soft limit: the cap should come down a little. */
+  lagging: boolean;
 };
 
 export type AppleStreamViewerPacer = {
@@ -70,7 +101,7 @@ export type AppleStreamViewerPacer = {
   recordSent(bytes?: number): void;
   /** `{t:"ack",n}`. Returns false for an ack that cannot be true, which changes nothing. */
   ack(received: number): boolean;
-  /** Whether the viewer has acked at all. One that never does is forwarded everything. */
+  /** Whether the viewer has acked at all. One that never does is paced by its send buffer alone. */
   readonly acking: boolean;
   /** True while dropping deltas until a keyframe can land on time. */
   readonly skipping: boolean;
@@ -90,7 +121,11 @@ export type AppleStreamViewerPacer = {
   reset(): void;
 };
 
-export function createAppleStreamViewerPacer(now: () => number): AppleStreamViewerPacer {
+export function createAppleStreamViewerPacer(
+  now: () => number,
+  /** Bytes the viewer's socket holds and has not sent. Omit it when the socket cannot say. */
+  bufferedBytes: () => number = () => 0,
+): AppleStreamViewerPacer {
   /** Sent and not yet acked, oldest at `inflightHead`. */
   let inflight: Array<{ seq: number; at: number; bytes: number }> = [];
   let inflightHead = 0;
@@ -111,6 +146,11 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
   let skipping = false;
   let skipped = 0;
   let lastStatsAt = now();
+  /** Since when the send buffer has held more than `SEND_BUFFER_BUSY_BYTES`. */
+  let bufferBusySince: number | null = null;
+  /** Since when the lag has been past the soft limit. */
+  let softLagSince: number | null = null;
+  let lastKeyframeAt: number | null = null;
 
   const compactInflight = (): void => {
     if (inflightHead === 0) return;
@@ -134,6 +174,23 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     if (!oldest) return 0;
     return Math.max(0, now() - oldest.at - (rttFloor() ?? 0));
   };
+
+  /**
+   * The acks' lag or the send buffer's, whichever is worse. Acks count only
+   * once a round trip is measured: without a floor every link slower than the
+   * budget would look like a stall on its first frame.
+   */
+  const behindMs = (): number => {
+    if (bufferedBytes() > SEND_BUFFER_BUSY_BYTES) bufferBusySince ??= now();
+    else bufferBusySince = null;
+    return Math.max(
+      acking && rttFloor() != null ? lag() : 0,
+      bufferBusySince == null ? 0 : now() - bufferBusySince,
+    );
+  };
+
+  const settlingKeyframe = (): boolean =>
+    lastKeyframeAt != null && now() - lastKeyframeAt < KEYFRAME_SETTLE_MS + (rttFloor() ?? 0);
 
   const recordThroughputSample = (at: number): void => {
     if (busyAnchorAt == null) return;
@@ -226,28 +283,36 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     },
 
     get wantsKeyframe() {
-      return skipping && lag() <= APPLE_STREAM_RESUME_LAG_MS;
+      return skipping && behindMs() <= APPLE_STREAM_RESUME_LAG_MS;
     },
 
     admit(keyframe) {
-      // No acks, or no round trip measured yet: there is nothing to pace
-      // against. Without a floor every link slower than the budget would look
-      // like a stall on its first frame.
-      if (!acking || rttFloor() == null) return { send: true, stalled: false };
-      const behind = lag();
+      const behind = behindMs();
+      const settling = settlingKeyframe();
+      if (behind <= APPLE_STREAM_SOFT_LAG_MS || settling) softLagSince = null;
+      else softLagSince ??= now();
       if (!skipping) {
-        if (behind <= APPLE_STREAM_LAG_BUDGET_MS) return { send: true, stalled: false };
-        skipping = true;
-        skipped += 1;
-        return { send: false, stalled: true };
+        if (behind > (settling ? KEYFRAME_SETTLE_BUDGET_MS : APPLE_STREAM_LAG_BUDGET_MS)) {
+          skipping = true;
+          skipped += 1;
+          softLagSince = null;
+          return { send: false, stalled: true, lagging: false };
+        }
+        if (keyframe) lastKeyframeAt = now();
+        return {
+          send: true,
+          stalled: false,
+          lagging: softLagSince != null && now() - softLagSince >= SOFT_LAG_SUSTAIN_MS,
+        };
       }
       // Caught up. Only a keyframe can restart a decoder that missed frames.
       if (keyframe && behind <= APPLE_STREAM_RESUME_LAG_MS) {
         skipping = false;
-        return { send: true, stalled: false };
+        lastKeyframeAt = now();
+        return { send: true, stalled: false, lagging: false };
       }
       skipped += 1;
-      return { send: false, stalled: false };
+      return { send: false, stalled: false, lagging: false };
     },
 
     takeStats(bitrateKbps) {
@@ -273,6 +338,9 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
       estimatedKbps = null;
       estimatedAt = null;
       skipping = false;
+      bufferBusySince = null;
+      softLagSince = null;
+      lastKeyframeAt = null;
     },
   };
 }
@@ -340,6 +408,12 @@ export type AppleStreamBitrateAdapter = {
   /** A viewer stalled: step the cap down, at most once per `BITRATE_LOWER_INTERVAL_MS`. */
   stalled(estimatedKbps?: number | null): void;
   /**
+   * A viewer's lag stays past the soft limit: step the cap down a little, at
+   * most once per `BITRATE_SOFT_LOWER_INTERVAL_MS`. A stall right after still
+   * takes its full step.
+   */
+  lagging(estimatedKbps?: number | null): void;
+  /**
    * Align a recovering lane's cap directly with a freshly measured bottleneck
    * delivery rate before asking for a resume keyframe. Returns true when a cap
    * change was requested (the caller keeps a keyframe fallback until confirmed).
@@ -380,12 +454,15 @@ export function createAppleStreamBitrateAdapter(deps: {
   /** Single in-flight cap RPC awaiting helper settlement, or null when idle. */
   let inFlightRequest: { generation: number; kbps: number | null; raised: boolean } | null = null;
   /** Latest queued cap target (including restore as `kbps: null`) waiting on `inFlightRequest`. */
-  let queuedRequest: { kbps: number | null; raised: boolean } | null = null;
+  let queuedRequest: { kbps: number | null; raised: boolean; soft: boolean } | null = null;
   let nextGeneration = 0;
   let lastStallAt: number | null = null;
   let lastChangeAt: number | null = null;
   /** True when the most recent confirmed or in-flight cap change was an upward probe. */
   let lastChangeWasRaise = false;
+  let lastSoftLagAt: number | null = null;
+  /** The last cap change was a soft step, which does not hold back a stall's step. */
+  let lastChangeWasSoft = false;
   /** Backoff quiet period after an upward probe stalls, to curb oscillation. */
   let raiseQuietMs = BITRATE_RAISE_QUIET_MS;
   /** Most recent throughput-derived sustainable cap, if any. */
@@ -397,13 +474,14 @@ export function createAppleStreamBitrateAdapter(deps: {
     return confirmedAdaptiveKbps;
   };
 
-  const dispatch = (kbps: number | null, raised = false): void => {
+  const dispatch = (kbps: number | null, raised = false, soft = false): void => {
     if (inFlightRequest !== null) {
       // Serialize helper cap RPCs: keep only the latest target (including restore)
       // so an in-flight lower cap cannot be forgotten or raced by a newer request.
-      queuedRequest = { kbps, raised };
+      queuedRequest = { kbps, raised, soft };
       lastChangeAt = deps.now();
       lastChangeWasRaise = raised;
+      lastChangeWasSoft = soft;
       return;
     }
     if (kbps === confirmedAdaptiveKbps) return;
@@ -414,6 +492,7 @@ export function createAppleStreamBitrateAdapter(deps: {
     inFlightRequest = { generation, kbps, raised };
     lastChangeAt = deps.now();
     lastChangeWasRaise = raised;
+    lastChangeWasSoft = soft;
     deps.apply(target, generation);
   };
 
@@ -421,7 +500,7 @@ export function createAppleStreamBitrateAdapter(deps: {
     if (inFlightRequest !== null || queuedRequest === null) return;
     const next = queuedRequest;
     queuedRequest = null;
-    dispatch(next.kbps, next.raised);
+    dispatch(next.kbps, next.raised, next.soft);
   };
 
   const targetFromThroughput = (estimatedKbps: number | null | undefined): number | null => {
@@ -429,19 +508,39 @@ export function createAppleStreamBitrateAdapter(deps: {
     return Math.max(APPLE_STREAM_MIN_ADAPTIVE_KBPS, Math.round(estimatedKbps * THROUGHPUT_HEADROOM_FACTOR));
   };
 
+  /** The last raise went past what the link holds: wait longer before the next one. */
+  const noteOvershoot = (at: number): void => {
+    if (!lastChangeWasRaise) return;
+    lastStallAt = at;
+    raiseQuietMs = Math.min(BITRATE_RAISE_MAX_QUIET_MS, Math.round(raiseQuietMs * 1.75));
+    lastChangeWasRaise = false;
+  };
+
   return {
     get kbps() {
       return confirmedAdaptiveKbps ?? deps.ceilingKbps();
     },
 
+    lagging(estimatedKbps = null) {
+      const at = deps.now();
+      lastSoftLagAt = at;
+      noteOvershoot(at);
+      if (lastChangeAt != null && at - lastChangeAt < BITRATE_SOFT_LOWER_INTERVAL_MS) return;
+      const ceiling = deps.ceilingKbps();
+      if (ceiling == null) return;
+      const current = activeAdaptiveKbps() ?? ceiling;
+      // The link carries more than the cap, so the lag is the radio, not the rate.
+      const throughputTarget = targetFromThroughput(estimatedKbps);
+      if (throughputTarget != null && throughputTarget >= current) return;
+      const next = Math.max(APPLE_STREAM_MIN_ADAPTIVE_KBPS, Math.round(current * BITRATE_SOFT_LOWER_FACTOR));
+      if (next < current) dispatch(next, false, true);
+    },
+
     stalled(estimatedKbps = null) {
       const at = deps.now();
+      noteOvershoot(at);
       lastStallAt = at;
-      if (lastChangeWasRaise) {
-        raiseQuietMs = Math.min(BITRATE_RAISE_MAX_QUIET_MS, Math.round(raiseQuietMs * 1.75));
-        lastChangeWasRaise = false;
-      }
-      if (lastChangeAt != null && at - lastChangeAt < BITRATE_LOWER_INTERVAL_MS) return;
+      if (lastChangeAt != null && !lastChangeWasSoft && at - lastChangeAt < BITRATE_LOWER_INTERVAL_MS) return;
       const ceiling = deps.ceilingKbps();
       if (ceiling == null) return;
       const current = activeAdaptiveKbps() ?? ceiling;
@@ -500,6 +599,7 @@ export function createAppleStreamBitrateAdapter(deps: {
       if (inFlightRequest != null || queuedRequest != null || confirmedAdaptiveKbps == null) return;
       const at = deps.now();
       if (lastStallAt != null && at - lastStallAt < raiseQuietMs) return;
+      if (lastSoftLagAt != null && at - lastSoftLagAt < BITRATE_SOFT_RAISE_QUIET_MS) return;
       if (lastChangeAt != null && at - lastChangeAt < BITRATE_RAISE_INTERVAL_MS) return;
       const ceiling = deps.ceilingKbps();
       if (ceiling == null) return;
@@ -532,6 +632,8 @@ export function createAppleStreamBitrateAdapter(deps: {
       lastStallAt = null;
       lastChangeAt = null;
       lastChangeWasRaise = false;
+      lastSoftLagAt = null;
+      lastChangeWasSoft = false;
       raiseQuietMs = BITRATE_RAISE_QUIET_MS;
       knownThroughputCapKbps = null;
     },

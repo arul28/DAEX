@@ -9791,6 +9791,10 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
   var home: ExternalSessionHome?
   /// Size of the provider's session store entry on disk, when the host has it.
   var sizeBytes: Double?
+  /// In the list of one ended shell: how the host knows the session ran in it
+  /// ("output": the shell printed its text; "time": it started while the shell
+  /// was open). Nil in every other list, and from an older host.
+  var ranInTerminal: String?
 
   private enum CodingKeys: String, CodingKey {
     case provider
@@ -9810,6 +9814,7 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
     case capabilities
     case home
     case sizeBytes
+    case ranInTerminal
   }
 
   init(
@@ -9881,6 +9886,7 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
     // field, never the row.
     home = try? container.decodeIfPresent(ExternalSessionHome.self, forKey: .home)
     sizeBytes = try? container.decodeIfPresent(Double.self, forKey: .sizeBytes)
+    ranInTerminal = try? container.decodeIfPresent(String.self, forKey: .ranInTerminal)
     importedBefore = (try? container.decodeIfPresent(Bool.self, forKey: .importedBefore)) ?? false
   }
 }

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   buildTrackedCliResumeCommand,
   buildTrackedCliResumeLaunchCommand,
@@ -13,6 +14,7 @@ import {
   type TrackedCliUserMcp,
 } from "../../../shared/cliLaunch";
 import type {
+  AgentChatDroidPermissionMode,
   AgentChatSessionSummary,
   AgentChatImportExternalSessionArgs,
   AgentChatImportExternalSessionResult,
@@ -42,8 +44,17 @@ import { EXTERNAL_SESSION_DISCOVERERS } from "./discoverers";
 import { discoverRecoverableSessions } from "./discoverRecovery";
 import { parseClaudeChildSessionId, validateExternalSessionId, validateRecoverySessionId } from "./sessionIds";
 import { loadExternalSessionDetail } from "./externalSessionDetail";
+import { fillMissingPromptCounts } from "./promptCounts";
 import { createSessionHomeResolver, type SessionHomeLane, type SessionHomeResolver } from "./sessionHome";
+import {
+  comparableShellOutput,
+  SHELL_CLOCK_SLACK_MS,
+  SHELL_OUTPUT_MAX_BYTES,
+  shellSessionEvidence,
+  type ShellSessionEvidence,
+} from "./shellAgentSessions";
 import { importRejectionReason } from "../../../shared/externalSessionPolicy";
+import { clampCliNativePermissionModes, clampGenericPermissionMode, type PermissionLevel } from "../../../shared/permissionLadder";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import {
   EXTERNAL_SESSION_PROVIDER_CAPABILITIES,
@@ -67,6 +78,7 @@ import { isRoutePresetId } from "../../../shared/harnessRoutes";
 import { getMachineProviderInstanceStore, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { createImportedSessionStore, type ImportedSessionStore } from "./importedSessionStore";
 import {
+  createBatchYielder,
   commandArrayToLine,
   cwdIsInScope,
   directShellLaunchForCommandLine,
@@ -80,6 +92,7 @@ import {
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
+  type ExternalSessionDiscoveryStats,
 } from "./discoveryUtils";
 import { ADE_HARNESS_HOME_ENV_KEY, isAdeHarnessHomeProvider, isAdeLaunchConfigHome } from "./adeConfigHomes";
 import { pathsEqual } from "../shared/pathCompare";
@@ -170,6 +183,7 @@ type SessionServiceLike = {
 type PtyServiceLike = {
   create: (args: PtyCreateArgs) => Promise<PtyCreateResult>;
   listLiveTrackedCliPids?: () => number[];
+  readTranscriptTail?: (args: { sessionId: string; maxBytes: number; raw?: boolean }) => Promise<string>;
 };
 
 type ExternalSessionsServiceArgs = {
@@ -208,8 +222,11 @@ export type ExternalSessionImportOutcome = {
   outcome: "completed" | "failed";
 };
 
+/** What the runtime adds to an agent's import; a caller's own value never gets here. */
 type LaneScopedExternalSessionImportArgs = ExternalSessionImportArgs & {
   enforceLaneScopeCwd?: string | null;
+  /** The agent's own access: what it imports runs with no more. */
+  permissionCeiling?: PermissionLevel | null;
 };
 
 const PROVIDERS: ExternalSessionProvider[] = [...EXTERNAL_SESSION_PROVIDERS];
@@ -455,6 +472,7 @@ type LaunchOverrides = {
   codexApprovalPolicy: TerminalResumeMetadata["launch"]["codexApprovalPolicy"];
   codexSandbox: TerminalResumeMetadata["launch"]["codexSandbox"];
   codexConfigSource: TerminalResumeMetadata["launch"]["codexConfigSource"];
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   /** The user's own MCP servers for this launch; never stored in the metadata. */
   userMcp?: TrackedCliUserMcp | null;
 };
@@ -489,6 +507,7 @@ function metadataForImport(args: {
     ...(overrides.codexApprovalPolicy ? { codexApprovalPolicy: overrides.codexApprovalPolicy } : {}),
     ...(overrides.codexSandbox ? { codexSandbox: overrides.codexSandbox } : {}),
     ...(overrides.codexConfigSource ? { codexConfigSource: overrides.codexConfigSource } : {}),
+    ...(overrides.droidPermissionCeiling ? { droidPermissionCeiling: overrides.droidPermissionCeiling } : {}),
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
@@ -542,16 +561,14 @@ async function forkCommandFor(args: {
     return withCodexNoAltScreen(resume.replace(/\bresume\b/u, "fork"));
   }
 
-  if (args.provider === "droid") {
-    return commandArrayToLine(["droid", "--fork", validateExternalSessionId("droid", args.targetId)]);
+  // Droid and Pi copy with `--fork` in place of their resume flag, so the copy
+  // starts with the same mode, model and effort as a resume.
+  if (args.provider === "droid" || args.provider === "pi") {
+    return buildTrackedCliResumeLaunchCommand(forkMetadata, args.overrides, { platform: "linux", fork: true }).startupCommand;
   }
 
   if (args.provider === "opencode") {
     return `${buildTrackedCliResumeCommand(forkMetadata, args.overrides)} --fork`;
-  }
-
-  if (args.provider === "pi") {
-    return commandArrayToLine(["pi", "--fork", validateExternalSessionId("pi", args.targetId)]);
   }
 
   // Qwen and Grok both copy with `--fork-session` on top of their resume
@@ -978,7 +995,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
             },
             logger: args.logger,
           });
-          const rows = found.map((session) => withCopiedChildIds(session, imported)).filter(listed);
+          const candidates = found.map((session) => withCopiedChildIds(session, imported)).filter(listed);
+          await fillMissingPromptCounts(candidates);
+          // A long session shows only now that it holds no prompt.
+          const rows = candidates.filter(listed);
           if (rows.length >= limit || found.length < ask || sessionId || ask >= MAX_EXTERNAL_SESSION_LIMIT) return rows;
         }
       } catch (error) {
@@ -1003,19 +1023,38 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       .slice(0, limit);
   };
 
+  /** A plain shell's lifetime, lane and output, for the sessions the person ran in it. Null for any other row. */
+  const loadShellRun = async (terminalId: string) => {
+    const session = args.sessionService.get?.(terminalId) ?? null;
+    const startedAt = Date.parse(session?.startedAt ?? "");
+    if (!session || !Number.isFinite(startedAt) || (session.toolType && session.toolType !== "shell")) return null;
+    const endedAt = Date.parse(session.endedAt ?? "");
+    const raw = await args.ptyService.readTranscriptTail?.({ sessionId: terminalId, maxBytes: SHELL_OUTPUT_MAX_BYTES, raw: true });
+    return {
+      run: { startedAt, endedAt: Number.isFinite(endedAt) ? endedAt : null },
+      laneId: session.laneId,
+      output: await comparableShellOutput(raw ?? ""),
+    };
+  };
+
   const list = async (rawArgs: ExternalSessionListArgs = {}): Promise<ExternalSessionSummary[]> => {
     if (rawArgs.recover === true) return listRecoverable(rawArgs);
+    const shell = rawArgs.ranInTerminal === true ? await loadShellRun(rawArgs.sessionId?.trim() ?? "") : null;
+    if (rawArgs.ranInTerminal === true && !shell) return [];
     if (rawArgs.parentSessionId) throw recoveryRefusal("`parentSessionId` needs `recover: true`.");
-    const hasRequestedSessionId = rawArgs.sessionId != null;
-    const requestedSessionId = rawArgs.sessionId?.trim() || null;
+    const hasRequestedSessionId = !shell && rawArgs.sessionId != null;
+    const requestedSessionId = hasRequestedSessionId ? rawArgs.sessionId?.trim() || null : null;
     if (hasRequestedSessionId && !requestedSessionId) return [];
     const limit = requestedSessionId ? 1 : normalizeExternalSessionLimit(rawArgs.limit);
     const projectScoped = rawArgs.scope !== "all";
     const discoveryLimit = requestedSessionId
       ? 1
-      : projectScoped
-        ? Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT)
-        : limit;
+      : shell
+        // An old shell's sessions are behind every newer one.
+        ? MAX_EXTERNAL_SESSION_LIMIT
+        : projectScoped
+          ? Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT)
+          : limit;
     const requestedProviders = providerSet(rawArgs.providers);
     const providers = requestedSessionId
       ? requestedProviders.filter((provider) => {
@@ -1028,7 +1067,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         })
       : requestedProviders;
     if (providers.length === 0) return [];
-    const requestedLaneCwd = rawArgs.laneId ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
+    // A shell outlives its lane, and its output still names its sessions.
+    const requestedLaneCwd = rawArgs.laneId && !shell ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
     const requestedCwd = rawArgs.cwd?.trim() ? realishPath(rawArgs.cwd) : requestedLaneCwd;
     const scopeRoots = projectScoped ? await projectScopeRoots() : [];
     const discoveryArgs: ExternalSessionDiscoveryArgs = {
@@ -1040,37 +1080,60 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       sessionId: requestedSessionId,
       scopeRoots: projectScoped ? scopeRoots : null,
       logger: args.logger,
+      ...(shell ? { updatedSinceMs: shell.run.startedAt - SHELL_CLOCK_SLACK_MS } : {}),
     };
 
+    // The dialog scans each provider in its own call, and each call used to
+    // redo the same machine-wide work (every chat record, a `ps` + `lsof`
+    // sweep, the lane list): ten calls took ~11 s. Concurrent calls now share
+    // one in-flight load, begun beside the scan; an import drops it at once.
+    const listInputsLoad = sharedListInputs();
+    // Awaited below; a failed scan must not leave its rejection unhandled.
+    listInputsLoad.catch(() => {});
+    const scanScope = projectScoped ? "project" : "all";
+    let unreadableFiles = 0;
     const settled = await Promise.all(providers.map(async (provider) => {
+      const startedAt = performance.now();
+      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
+      const scanFields = (rows: number) => ({
+        provider,
+        scope: scanScope,
+        ms: Math.round(performance.now() - startedAt),
+        rows,
+        filesRead: scanStats.filesRead,
+        unreadable: scanStats.unreadable,
+        longestBlockMs: Math.round(scanStats.longestBlockMs),
+      });
       try {
         // OpenCode is the one provider with two stores: the user's own and
         // ADE's managed server. Both hold sessions the person expects to see.
-        return await EXTERNAL_SESSION_DISCOVERERS[provider]({
+        const rows = await EXTERNAL_SESSION_DISCOVERERS[provider]({
           ...discoveryArgs,
+          scanStats,
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
+        await fillMissingPromptCounts(rows);
+        unreadableFiles += scanStats.unreadable;
+        // Files that exist but give no session at all: the provider may have changed its format.
+        if (!rows.length && scanStats.unreadable > 0) args.logger.warn("external_sessions.scan", scanFields(0));
+        else args.logger.info?.("external_sessions.scan", scanFields(rows.length));
+        return rows;
       } catch (error) {
-        args.logger.warn("external_sessions.discovery_failed", {
-          provider,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        const message = error instanceof Error ? error.message : String(error);
+        args.logger.warn("external_sessions.scan", { ...scanFields(0), error: message });
         if (providers.length === 1) throw error;
         return [] as ExternalSessionDiscoveryRecord[];
       }
     }));
 
-    // The dialog scans each provider in its own call, and each call used to
-    // redo the same machine-wide work (every chat record, a `ps` + `lsof`
-    // sweep, the lane list): ten calls took ~11 s. Concurrent calls now share
-    // one in-flight load; an import drops it at once.
-    const { imported, extraPids, liveHandles } = await sharedListInputs();
+    const { imported, extraPids, liveHandles } = await listInputsLoad;
     const liveClaudeIds = providers.includes("claude")
       ? liveClaudeSessionIds({ homeDir: args.homeDir, env: args.env })
       : null;
     const cwdExistenceCache = new Map<string, boolean>();
     const homeOf = await sharedHomeResolver();
-    const discovered = sortDiscoveryRecords(settled.flat(), discoveryLimit * providers.length);
+    // Not cut here: some rows are empty, and only the filters below know which.
+    const discovered = sortDiscoveryRecords(settled.flat(), Number.POSITIVE_INFINITY);
     // `scopeRoots` is non-empty whenever `projectScoped`, so the util's
     // empty-roots-means-everything behaviour is never reached here.
     const inScope = projectScoped
@@ -1099,13 +1162,33 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     ): boolean => session.messageCount === 0;
     // An exact lookup names the session the caller wants and must resolve even
     // when that session is ADE-tracked or empty.
+    const ranInShell = new Map<ExternalSessionDiscoveryRecord, ShellSessionEvidence>();
+    if (shell) {
+      // Each session is searched for in up to 16 MB of output.
+      const yielder = createBatchYielder();
+      for (const session of inScope) {
+        const y = yielder.maybeYield();
+        if (y) await y;
+        const evidence = shellSessionEvidence(session, {
+          run: shell.run,
+          output: shell.output,
+          // By the lane that owns the folder: the main checkout also holds every lane's worktree.
+          inShellLane: homeOf(session.cwd)?.laneId === shell.laneId,
+        });
+        // A session DAEX holds stays on its shell's list, and its row opens it.
+        // One DAEX started itself beside the shell only shares its time and folder.
+        if (!evidence || (evidence === "time" && isLiveAdeTracked(session))) continue;
+        ranInShell.set(session, evidence);
+      }
+    }
+    const candidates = shell ? [...ranInShell.keys()] : inScope;
     const scoped = requestedSessionId
-      ? inScope
-      : inScope.filter((session) => (
+      ? candidates
+      : candidates.filter((session) => (
         // OpenCode rows stay visible even when ADE already tracks them: the
         // import dialog marks them "Already in ADE" and opens the existing
         // chat/terminal. The other providers keep the duplicate guard.
-        (!isLiveAdeTracked(session) || session.provider === "opencode")
+        (shell !== null || !isLiveAdeTracked(session) || session.provider === "opencode")
         && !isEmptyOfUserPrompts(session)
         && !isAdeContinuitySession(session)
         && !isAdeProbeSession(session)
@@ -1117,7 +1200,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // vanished from the list. An original with a copy receipt (a null ref: it
     // was imported as a copy, never continued) is looked up on its own again.
     // A folded ancestor the user *continued* has a live ref and stays folded.
-    if (!requestedSessionId) {
+    if (!requestedSessionId && !shell) {
       const listed = new Set(scoped.map((session) => `${session.provider}:${session.id}`));
       const rescued: Array<{ provider: ExternalSessionProvider; id: string }> = [];
       for (const session of inScope) {
@@ -1137,8 +1220,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           return null;
         }
       }));
-      for (const record of found) {
-        if (!record) continue;
+      const originals = found.filter((record) => record !== null);
+      await fillMissingPromptCounts(originals);
+      for (const record of originals) {
         if (projectScoped && !cwdIsInScope(record.cwd, scopeRoots)) continue;
         if (isLiveAdeTracked(record) || isEmptyOfUserPrompts(record)) continue;
         scoped.push(record);
@@ -1169,9 +1253,15 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           home: homeOf(session.cwd),
           sizeBytes: session.sizeBytes ?? null,
           accountId: session.configHome?.instanceId ?? null,
+          ...(shell ? { ranInTerminal: ranInShell.get(session) ?? null } : {}),
         };
       })
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    // The session the person wants can be in the file that gave no answer, so
+    // this is not "no sessions": the dialog tries again, then names the agent.
+    if (!summaries.length && unreadableFiles > 0 && providers.length === 1) {
+      throw new Error("Some session files could not be read, and no other session was found.");
+    }
     // Every provider discovers up to `discoveryLimit` of its own, so an unscoped
     // union would otherwise hand back `limit x providers` rows for a caller that
     // asked for `limit`.
@@ -1327,7 +1417,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
    * The CLI finds a session by id only inside the home it runs with, so using
    * another account means placing the transcript there first (`moveProviderThread`
    * copies; the source account keeps its copy). Call it only after every
-   * refusal check, so a rejected import mutates nothing.
+   * refusal check here. The chat service can still refuse; the copy then stays,
+   * and the next import uses it.
    */
   const placeTranscriptInAccount = async (
     provider: "claude" | "codex",
@@ -1675,6 +1766,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
       sourceModel: record.launch?.model?.trim() || null,
       sourceReasoningEffort: record.launch?.reasoningEffort?.trim() || null,
+      ...(importArgs.permissionCeiling ? { permissionCeiling: importArgs.permissionCeiling } : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(record.configHome?.dir ? { configHome: record.configHome.dir } : {}),
     }, { record, replay, parentChatSessionId });
@@ -1818,6 +1910,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
         sourceModel: summary.launch?.model?.trim() || null,
         sourceReasoningEffort: summary.launch?.reasoningEffort?.trim() || null,
+        ...(summary.launch?.permissionMode ? { sourcePermissionMode: summary.launch.permissionMode } : {}),
+        ...(importArgs.permissionCeiling ? { permissionCeiling: importArgs.permissionCeiling } : {}),
         // The chat resumes from its account's home, and the importer reads the
         // source transcript from the home it was discovered in. A session from
         // an account home defaults to that account, not ADE's own default.
@@ -1948,7 +2042,19 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // chose. Normalized once so a blank string arriving over IPC counts as "no
     // explicit mode" for both decisions rather than discarding the discovered
     // triple and then falling back to defaults anyway.
-    const requestedPermissionMode = importArgs.permissionMode?.trim() || null;
+    const askedPermissionMode = importArgs.permissionMode?.trim() || null;
+    // A CLI started with no mode uses its own settings, which DAEX does not see,
+    // so an agent with less than full access always names one.
+    const ceiling = importArgs.permissionCeiling;
+    const requestedPermissionMode = ceiling && ceiling !== "full-auto"
+      ? clampGenericPermissionMode(askedPermissionMode ?? summary.launch?.permissionMode?.trim() ?? "full-auto", ceiling)
+      : askedPermissionMode;
+    const droidPermissionCeiling = provider === "droid" && ceiling
+      ? clampCliNativePermissionModes({ droidPermissionMode: "auto-high" }, ceiling).droidPermissionMode ?? null
+      : null;
+    if (droidPermissionCeiling === "read-only") {
+      throw new Error("Droid opens a saved session in its own mode, so an agent with plan-only access can't open it in a terminal. Import it as a chat.");
+    }
     const preserveDiscoveredCodexPermissions = provider === "codex" && requestedPermissionMode == null;
     const overrides: LaunchOverrides = {
       model: importArgs.model?.trim() || summary.launch?.model?.trim() || null,
@@ -1958,9 +2064,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       fastMode: typeof importArgs.fastMode === "boolean"
         ? importArgs.fastMode
         : summary.launch?.fastMode ?? summary.launch?.codexFastMode ?? null,
+      // Pi records no mode, and its launch reads "none" as read-only. The
+      // person's own Pi settings are what the session ran with.
       permissionMode: (requestedPermissionMode
         || summary.launch?.permissionMode?.trim()
-        || null) as TerminalResumeMetadata["launch"]["permissionMode"],
+        || (provider === "pi" ? "config-toml" : null)) as TerminalResumeMetadata["launch"]["permissionMode"],
       codexApprovalPolicy: preserveDiscoveredCodexPermissions
         ? summary.launch?.codexApprovalPolicy ?? null
         : null,
@@ -1970,6 +2078,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       codexConfigSource: preserveDiscoveredCodexPermissions
         ? summary.launch?.codexConfigSource ?? null
         : null,
+      ...(droidPermissionCeiling ? { droidPermissionCeiling } : {}),
     };
     const metadata = metadataForImport({
       provider,
@@ -2016,14 +2125,20 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // shape that is genuinely a shell script rather than a command, so take the
     // platform-aware structured launch when one exists and recover argv from the
     // canonical line otherwise.
-    const structuredResumeLaunch = resumeOverrides
+    const structuredLaunch = resumeOverrides
       ? buildTrackedCliResumeLaunchCommand(metadata, resumeOverrides, { platform: process.platform })
-      : null;
-    const launchFields = structuredResumeLaunch?.command
+      : provider === "droid"
+        ? buildTrackedCliResumeLaunchCommand(
+            { ...metadata, targetId: launchTargetId },
+            overrides,
+            { platform: process.platform, fork: true },
+          )
+        : null;
+    const launchFields = structuredLaunch?.command
       ? {
-          command: structuredResumeLaunch.command,
-          args: structuredResumeLaunch.args,
-          ...(structuredResumeLaunch.env ? { env: structuredResumeLaunch.env } : {}),
+          command: structuredLaunch.command,
+          args: structuredLaunch.args,
+          ...(structuredLaunch.env ? { env: structuredLaunch.env } : {}),
         }
       : directShellLaunchForCommandLine(startupCommand);
     // A preset or API-key home is only usable with the environment that goes
@@ -2067,9 +2182,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       resumeMetadata: metadata,
       ...launchFields,
       ...(Object.keys(launchEnv).length ? { env: launchEnv } : {}),
-      // A resumed Droid's settings, as data: the PTY host adds DAEX's MCP
-      // servers to them. A copy (`droid --fork`) writes none.
-      ...(structuredResumeLaunch?.droidSettings ? { droidSettings: structuredResumeLaunch.droidSettings } : {}),
+      // Droid's settings, as data: the PTY host adds DAEX's MCP servers to them.
+      ...(structuredLaunch?.droidSettings ? { droidSettings: structuredLaunch.droidSettings } : {}),
     };
 
     const created = await args.ptyService.create(ptyArgs);

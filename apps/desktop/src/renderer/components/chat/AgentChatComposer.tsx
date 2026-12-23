@@ -338,6 +338,7 @@ import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../s
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import type { VoiceSurfaceKind } from "../../../shared/types";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
+import { hasPendingVoiceCall, subscribePendingVoiceCall, takePendingVoiceCall } from "./pendingVoiceCallRequests";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
@@ -4102,6 +4103,39 @@ function AgentChatComposerImpl({
     },
     onError: setVoiceError,
   });
+
+  const voiceBotId = chatPaneScope?.kind === "bot" && chatPaneScope.modelCatalogScopeKey.startsWith("bot:")
+    ? chatPaneScope.modelCatalogScopeKey.slice(4)
+    : null;
+  const codexVoiceStartRef = useRef(codexVoice.start);
+  codexVoiceStartRef.current = codexVoice.start;
+  useEffect(() => {
+    if (!voiceHostEligible) return;
+    const alreadyInCall = codexVoice.phase !== "idle";
+    if (!alreadyInCall && !codexVoice.canStart) return;
+    const handlePending = () => {
+      let consumed = false;
+      if (sessionId && hasPendingVoiceCall({ kind: "session", sessionId }) && takePendingVoiceCall({ kind: "session", sessionId })) {
+        consumed = true;
+      }
+      if (voiceBotId && hasPendingVoiceCall({ kind: "bot", botId: voiceBotId }) && takePendingVoiceCall({ kind: "bot", botId: voiceBotId })) {
+        consumed = true;
+      }
+      if (!consumed) return;
+      // Treat duplicate call links arriving while already connecting/live as fulfilled
+      // so they do not linger and auto-redial immediately after hang-up.
+      if (!alreadyInCall) {
+        codexVoiceStartRef.current();
+      }
+    };
+    handlePending();
+    const unsubs: Array<() => void> = [];
+    if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, handlePending));
+    if (voiceBotId) unsubs.push(subscribePendingVoiceCall({ kind: "bot", botId: voiceBotId }, handlePending));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [codexVoice.canStart, codexVoice.phase, sessionId, voiceBotId, voiceHostEligible]);
 
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {

@@ -494,8 +494,12 @@ built by `apps/ade-cli/src/services/workTools/workToolsStateService.ts`:
 
 - `activeTool` / `openTools` from the desktop renderer
   (`work_tools.setActiveTool`, in memory only); unknown tool ids drop.
-- `browser` proxied from the desktop bridge (`built_in_browser.getStatus`,
-  scoped by `projectRoot`); without a desktop, `browserUnavailable` explains.
+- `browser` proxied from the desktop bridge
+  (`built_in_browser.getStatusForRuntime`, scoped by `projectRoot`); without a
+  desktop, `browserUnavailable` explains. Every open chat polls this state, and a
+  phone's later requests wait behind that poll. So the read stops after 3.5 s, and
+  a desktop that did not answer is not asked again for 15 s. A person's tap that
+  opens or closes a tab always asks (`askDesktopNow`).
 - `appControl` read in-process.
 - Frames never travel with state; clients fetch the newest observation through
   `workTools.readObservationPreview` (only inside the observation cache roots,
@@ -1212,7 +1216,11 @@ maximum context; the running thread's reported limit is authoritative. See
   (`session.list` and the phone and web `work.listSessions`) check each chat
   row by id (`chatRowsHiddenAfterFailedRead`). A row stays listed unless its
   check finds an identity session or a side chat; a row whose check fails
-  also stays.
+  also stays. A read by id (`sessions.get`, `work.getSession`) still answers
+  for both, so that row carries `identityKey`, `botId` or
+  `sideChatParentSessionId`. Code that builds a list from by-id reads must drop
+  such a row (`isHiddenFromWork`); Work opens the chat's own page instead
+  (`hiddenChatRedirect`).
 
 ### Audio, video and PDF attachments
 
@@ -1403,7 +1411,18 @@ panes flush. A flush never overwrites a newer stored snapshot.
   Encryption). Safari needs Full Disk Access (checked via `EPERM`).
 - **Link rules:** `browser.linkOpenMode` (`in-app` | `external`, in
   `.ade/local.yaml`); Mod+Click always external, Shift+Click always in DAEX
-  (`resolveLinkOpenTarget`, `openLinkFromUi`).
+  (`resolveLinkOpenTarget`, `openLinkFromUi`). In a chat, `useChatLinkOpener`
+  sends a plain click on a pull request to the PR view and on an issue to the
+  issue viewer; use it for every web link in a transcript. A terminal's links
+  take the same route (`useTerminalLinkOpener`), read over wrapped rows.
+- **A clicked link opens in the pane's own tabs.** `openUrlInAdeBrowser` brings
+  the Work Browser pane on screen and holds the link
+  (`lib/pendingBrowserLinkOpens.ts`); the pane takes it when it shows, because
+  only the pane knows which project's tabs it draws. After 3 s with no pane, the
+  opener makes the tab in the tabs of the chat's project. A window with no pane
+  (a popped-out chat, the quick prompt) uses the system browser.
+- **Restored tabs never block a new one.** `restorePersistedTabs` resolves when
+  the saved tabs exist, not when their pages load.
 - **Per-tab capabilities** (renderer and `daex browser`, per-chat scoped):
   emulation presets (`shared/builtInBrowserEmulation.ts`), zoom (0.25–5), find,
   DevTools (excludes network logging), a 500-entry network log with auth headers
@@ -2162,7 +2181,8 @@ Rules:
   restrictions, host policies and the ceiling still apply.
 - **Decisions** go to the parent in the closing summary. A child's own
   `daex chat ask` is reported with `daex chat ask --clear --session <child>`.
-- `parentIdentityKey` (`"cto"`) is host-stamped on summaries.
+- `parentIdentityKey` (`"cto"`), and `parentBotId` for a scout, are host-stamped
+  on summaries and rows. A link to such a parent opens its page, never its chat.
 - **Work list:** same-lane `subagent` chats and tracked CLI subagents are filed
   under their parent row; peers stay top-level. `daex chat list` stays flat. See
   [Session sidebar](../terminals-and-sessions/ui-surfaces.md#session-sidebar-sessionlistpanetsx).

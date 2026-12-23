@@ -230,6 +230,10 @@ export function createMockExternalSessionsApi(getLanes: () => MockLane[]) {
     const rows = summaries(getLanes(), now);
     const providers = args?.providers?.length ? new Set(args.providers) : null;
     await new Promise((resolve) => setTimeout(resolve, 250));
+    // An ended shell: the first two seeds stand in for the sessions run in it.
+    if (args?.ranInTerminal) {
+      return rows.slice(0, 2).map((row, index) => ({ ...row, ranInTerminal: index ? "time" : "output", possiblyActive: false }));
+    }
     return rows.filter((row) => !providers || providers.has(row.provider));
   };
   const getDetail = async (args: ExternalSessionDetailArgs): Promise<ExternalSessionDetail> => {

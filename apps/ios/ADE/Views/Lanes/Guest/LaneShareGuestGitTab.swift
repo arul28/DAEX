@@ -122,7 +122,7 @@ struct LaneShareGuestGitTab: View {
         .frame(width: 32, height: 32)
         .background(Circle().fill(ADEColor.accent.opacity(0.12)))
       VStack(alignment: .leading, spacing: 4) {
-        Text("#\(pr.githubPrNumber) \(pr.title)")
+        Text(verbatim: "#\(pr.githubPrNumber) \(pr.title)")
           .font(.system(size: 14.5, weight: .medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
