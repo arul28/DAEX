@@ -510,7 +510,10 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   once the chat is used there again. With the computer deleted, the saved copy itself
   is changed, or deleted for good: the client asks first and sends `permanent`,
   and a delete without it gets `409 computer_gone`. `cron.ts` finishes edits
-  whose computer is gone for a day.
+  whose computer is gone for a day. A chat that moves to a new computer takes
+  its waiting edits along (`movePendingEditsStatement`). Fix this server forward
+  rather than rolling it back past `0142`: an older one lists the chats that are
+  waiting to be deleted again.
 
 ### Send to an asleep or deleted computer (the message queue)
 
