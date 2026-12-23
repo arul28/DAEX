@@ -65,16 +65,26 @@ export async function pendingValuesAtSave(
   computer: Pick<ComputerRow, "ade_version_at" | "ade_features">,
   saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null },
   now: number,
-): Promise<SummaryPatch> {
+): Promise<{ values: SummaryPatch; editedAt: number | null }> {
   const { userId, machineKey, sessionId } = saved;
   const row = await pendingEdit(env, userId, machineKey, sessionId);
-  if (!row) return {};
+  if (!row) return { values: {}, editedAt: null };
   const olderDaex = computer.ade_version_at != null && !namesFeature(computer.ade_features, SESSION_EDITS_FEATURE);
   if (olderDaex && row.deleted_at != null && (saved.lastActivityMs ?? 0) > row.deleted_at) {
     await takeBackDelete(env, userId, machineKey, row.deleted_with ?? sessionId, now);
     logCloud("cloud.session_delete_outlived", { userId, machineKey, sessionId });
   }
-  return await editValues(keys, row);
+  return { values: await editValues(keys, row), editedAt: row.updated_at };
+}
+
+/**
+ * What the pending edit sets when it came after a save read it (`editedAt`),
+ * else null. An edit writes itself before the saved row, so a save that asks
+ * this after its own write never leaves the older values standing.
+ */
+export async function editedSinceSave(env: Pick<CloudEnv, "DB">, keys: UserKeys, userId: string, machineKey: string, sessionId: string, editedAt: number | null): Promise<SummaryPatch | null> {
+  const row = await pendingEdit(env, userId, machineKey, sessionId);
+  return row && row.updated_at !== editedAt ? await editValues(keys, row) : null;
 }
 
 /** Takes back a delete the computer has not read yet, the chat's subagents with it. False when there is none, or it is too late. */

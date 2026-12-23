@@ -242,18 +242,22 @@ async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, compu
 }
 
 /** `GET /cloud/chats/:machine/edits`: what the computer has yet to do. A subagent goes with the chat it was deleted with. */
-async function handlePending(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, now: number): Promise<Response> {
+async function handlePending(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, after: string, now: number): Promise<Response> {
   // The deletes it reads now are its own to do: an undo from here on is too late.
-  await env.DB.prepare("update cloud_session_edits set taken_at = ? where user_id = ? and machine_key = ? and deleted_at is not null and taken_at is null")
-    .bind(now, userId, machineKey).run();
+  // One that comes between the two statements isn't taken, so it isn't handed out: the next read has it.
+  await env.DB.prepare("update cloud_session_edits set taken_at = ? where user_id = ? and machine_key = ? and session_id > ? and deleted_at is not null and taken_at is null")
+    .bind(now, userId, machineKey, after).run();
   const rows = (await env.DB.prepare(`
-    select * from cloud_session_edits where user_id = ? and machine_key = ? and (deleted_with is null or deleted_at is null) order by updated_at limit ?
-  `).bind(userId, machineKey, CLOUD_PENDING_EDITS_MAX).all<EditRow>()).results ?? [];
+    select * from cloud_session_edits
+    where user_id = ? and machine_key = ? and session_id > ? and (deleted_at is null or (deleted_with is null and taken_at is not null)) order by session_id limit ?
+  `).bind(userId, machineKey, after, CLOUD_PENDING_EDITS_MAX).all<EditRow>()).results ?? [];
   const edits = await Promise.all(rows.map(async (row): Promise<CloudPendingSessionEdit> => {
     const base = { sessionId: row.session_id, updatedAt: row.updated_at };
     return row.deleted_at != null ? { ...base, deleted: true } : { ...base, ...await editValues(keys, row) };
   }));
-  return json({ edits } satisfies CloudPendingSessionEdits);
+  // By page, not "the rest once these are done": edits of sessions the computer no longer has are never done.
+  const nextCursor = rows.length === CLOUD_PENDING_EDITS_MAX ? rows[rows.length - 1]!.session_id : null;
+  return json({ edits, nextCursor } satisfies CloudPendingSessionEdits);
 }
 
 /** Ends one edit its computer has done (or can't: it is gone). A change made since stays for the next read. */
@@ -316,7 +320,7 @@ export async function routeSessionEdits(
   if (computer?.machine_key?.toLowerCase() !== machineKey.toLowerCase()) return fail("not_found", "DAEX Cloud has no such computer.", 404);
   if (step) return handleApplied(request, env, userId, machineKey, now);
   const keys = await userKeys(env, userId, now);
-  return keys ? handlePending(env, keys, userId, machineKey, now) : fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+  return keys ? handlePending(env, keys, userId, machineKey, new URL(request.url).searchParams.get("after") ?? "", now) : fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
 }
 
 /** The minute tick: finishes the edits whose computer was deleted before it could do them, so a deleted chat's copy goes too. */

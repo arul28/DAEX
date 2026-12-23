@@ -313,6 +313,7 @@ describe("the saved copy of a cloud chat", () => {
     const done: string[] = [];
     const answers: unknown[] = [];
     let serverHears = false;
+    let deleteFails = true;
     const make = () => createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
       adeDir: path.join(root, ".ade"),
@@ -323,18 +324,19 @@ describe("the saved copy of a cloud chat", () => {
       readChatRow: async () => null,
       applySavedEdit: async (edit) => {
         if (!here.has(edit.sessionId)) return false;
+        if (deleteFails) throw new Error("busy");
         done.push(edit.sessionId);
         return true;
       },
       flushTranscript: async () => {},
       redactSecrets: (text) => text,
       fetch: (async (url: string, init?: RequestInit) => {
-        const { pathname } = new URL(String(url));
+        const { pathname, searchParams } = new URL(String(url));
         if (pathname.endsWith("/edits")) {
-          return new Response(JSON.stringify({ edits: [
-            { sessionId: "chat-1", deleted: true, updatedAt: 5 },
-            { sessionId: "another-projects-chat", deleted: true, updatedAt: 6 },
-          ] }));
+          // A first page with nothing for this project never hides the next one.
+          return new Response(JSON.stringify(searchParams.get("after") === "another-projects-chat"
+            ? { edits: [{ sessionId: "chat-1", deleted: true, updatedAt: 5 }], nextCursor: null }
+            : { edits: [{ sessionId: "another-projects-chat", deleted: true, updatedAt: 6 }], nextCursor: "another-projects-chat" }));
         }
         if (pathname.endsWith("/edits/applied")) {
           answers.push(JSON.parse(String(init?.body)));
@@ -345,7 +347,13 @@ describe("the saved copy of a cloud chat", () => {
     });
 
     const first = make();
+    // A delete that fails holds that chat's timers and sends, and no other chat's, until a later pass does it.
+    expect(await first.applySavedChanges()).toBe(0);
+    expect(first.savedChangesHold("chat-1")).not.toBeNull();
+    expect(first.savedChangesHold("chat-2")).toBeNull();
+    deleteFails = false;
     expect(await first.applySavedChanges()).toBe(1);
+    expect(first.savedChangesHold("chat-1")).toBeNull();
     first.dispose();
     // The brain starts again. The person has reopened the chat from Recently deleted since: it stays.
     serverHears = true;

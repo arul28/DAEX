@@ -156,6 +156,19 @@ export function noteCloudSavedChatsDeleted(deleted: { laneIds?: readonly string[
   }
 }
 
+/** The delete clock now, for `forgetCloudSavedChatsDeleted`: take it before an undo is asked. */
+export function savedChatsDeleteTick(): number {
+  return deleteTick;
+}
+
+/** An undo brought these chats back: a read on its way may list them again. A delete made after `upTo` stands. */
+export function forgetCloudSavedChatsDeleted(chatIds: Iterable<string>, upTo: number): void {
+  for (const chatId of chatIds) {
+    const key = deletedChatKey(chatId);
+    if ((deletedSince.get(key) ?? Infinity) <= upTo) deletedSince.delete(key);
+  }
+}
+
 /** The account took a change to these saved chats: every row this window holds of them shows it. */
 export function patchCloudSavedChatRows(chatIds: ReadonlySet<string>, patch: Partial<CloudSavedChatRow>): void {
   patchSavedChatLocations(chatIds, patch);

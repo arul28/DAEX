@@ -4100,7 +4100,7 @@ export async function createAdeRuntime(args: {
         // The CTO's getBudgetStatus tool reads the same caps and spend.
         getBudgetService: () => spendCapServiceRef,
         // An ADE Cloud computer that the server deletes now takes no new turn (`cloudDeleteFreeze.ts`).
-        ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal(), timedWorkHold: () => cloudChatUploader?.savedChangesHold() ?? null } : {}),
+        ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal(), timedWorkHold: (sessionId) => cloudChatUploader?.savedChangesHold(sessionId) ?? null } : {}),
         // A scheduled wake on an ADE Cloud computer that just started: when the chat's provider isn't
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
         // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail

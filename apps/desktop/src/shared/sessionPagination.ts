@@ -35,6 +35,11 @@ export function settledRoomFor(
     : Math.min(settledLimit, Math.max(0, effectiveLimit - unsettledCount));
 }
 
+/** A parent kept for its listed subagents stays before others when a page is cut. */
+const byPageRight = (left: SettledRecencyRow, right: SettledRecencyRow): number => (
+  (Number(right.rescuedSubagentParent === true) - Number(left.rescuedSubagentParent === true)) || compareSettledRecencyDesc(left, right)
+);
+
 /**
  * One page out of several reads merged newest first, each already a page of
  * its own: the page rule (`resolveSessionPageLimits`) applies again.
@@ -50,16 +55,18 @@ export function pageOfMergedSessions<T extends SettledRecencyRow>(
     return room === null ? sorted : sorted.slice(0, room);
   }
   if (effectiveSettledLimit === null) {
-    return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
+    if (effectiveLimit === null || rows.length <= effectiveLimit) return rows;
+    const kept = new Set([...rows.filter((row) => row.rescuedSubagentParent), ...rows.filter((row) => !row.rescuedSubagentParent)].slice(0, effectiveLimit));
+    return rows.filter((row) => kept.has(row));
   }
   const unsettled = rows.filter((row) => !row.settledAt);
   // With settledAt null on both sides, this is the order of the last activity.
   const keptUnsettled = effectiveLimit !== null && unsettled.length > effectiveLimit
-    ? unsettled.sort(compareSettledRecencyDesc).slice(0, effectiveLimit)
+    ? unsettled.sort(byPageRight).slice(0, effectiveLimit)
     : unsettled;
   const settled = rows
     .filter((row) => row.settledAt)
-    .sort(compareSettledRecencyDesc)
+    .sort(byPageRight)
     .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
   const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
   return rows.filter((row) => keptIds.has(row.id));

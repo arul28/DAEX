@@ -42,6 +42,7 @@ import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
 import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
+import { sessionDeleted } from "./sessionEditRows";
 import { MOVE_HOLDS_MESSAGES_SQL, MOVE_JOB_KIND, moveMessageRouteOf } from "./moves";
 import { MAC_TEMPLATE_VERSION, channelTemplate, readUpdateTargets } from "./updates";
 
@@ -463,6 +464,8 @@ function chatTarget(chat: CopyRow): QueueTarget {
  * took (`movedChatTarget`) or a scout launch made (`scoutChatTarget`).
  */
 async function resolveTarget(env: CloudEnv, userId: string, machineKey: string, chatId: string): Promise<QueueTarget | null> {
+  // Deleted, and its computer has yet to do it: a message would run it again.
+  if (await sessionDeleted(env, userId, chatId)) return null;
   const direct = await copyRow(env, userId, machineKey, chatId);
   if (direct) return chatTarget(direct);
   const moved = await env.DB.prepare(`

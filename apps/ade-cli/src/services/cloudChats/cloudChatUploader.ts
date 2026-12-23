@@ -27,7 +27,7 @@ import {
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 
-/** A server that keeps listing edits it was told are done never holds a pass open. */
+/** A server that keeps naming a next page never holds a pass open. */
 const EDIT_PAGES_PER_PASS = 20;
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
@@ -38,6 +38,9 @@ const MAX_LINE_DEPTH = 40;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** The chats' timers and queued messages wait for these reads (`applySavedCloudChanges`): a slow account gives up sooner. */
 const SAVED_CHANGES_READ_TIMEOUT_MS = 10_000;
+/** A delete that failed here is tried again this soon, then half as often each time. */
+const FAILED_DELETE_RETRY_MS = 30_000;
+const FAILED_DELETE_RETRIES = 6;
 /** How long the timers of a starting project wait for its first pass at most. */
 const FIRST_PASS_WAIT_MS = 60_000;
 const STATE_FILE = "saved-chats.json";
@@ -147,9 +150,10 @@ export type CloudChatUploader = {
   /**
    * Set from the project's start until its first pass of them ends, and during
    * each later one: a chat's timer and a scheduled send wait for it, so a chat
-   * deleted while the computer rested never runs again.
+   * deleted while the computer rested never runs again. For a chat whose
+   * delete failed here (`sessionId`), set until a later pass has done it.
    */
-  savedChangesHold(): Promise<unknown> | null;
+  savedChangesHold(sessionId?: string | null): Promise<unknown> | null;
   /** Uploads everything pending now; resolves when done or after `timeoutMs`. */
   uploadPending(timeoutMs?: number): Promise<CloudChatUploadPendingResult>;
   /**
@@ -530,6 +534,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
   let disposed = false;
   let deletesRunning: Promise<void> | null = null;
   let changesRunning: Promise<number> | null = null;
+  let changesAskedAgain = false;
   /** Until the first pass ends (`savedChangesHold`). */
   let firstPass: Promise<unknown> | null = null;
   let endFirstPass = (): void => {};
@@ -543,6 +548,10 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       };
     }).then(() => { firstPass = null; });
   }
+  /** Chats a client deleted whose delete failed here; tried again soon, and nothing timed runs in them meanwhile. */
+  const failedDeletes = new Set<string>();
+  let failedDeleteTries = 0;
+  let failedDeleteTimer: ReturnType<typeof setTimeout> | null = null;
   const settlesDoneWithoutEntry = new Set<string>();
 
   function readState(): StateFile {
@@ -834,74 +843,95 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     return applied;
   }
 
-  /** The edits a client made to this computer's sessions while it rested, done here and then answered for. */
-  async function applySavedEdits(): Promise<number> {
-    let done = 0;
-    for (let pages = 0; pages < EDIT_PAGES_PER_PASS && !disposed; pages += 1) {
-      const page = await applySavedEditsPage();
-      done += page.done;
-      if (!page.more) break;
-    }
-    return done;
+  function retryFailedDeletes(): void {
+    if (failedDeletes.size === 0) failedDeleteTries = 0;
+    if (failedDeletes.size === 0 || disposed || failedDeleteTimer || failedDeleteTries >= FAILED_DELETE_RETRIES) return;
+    failedDeleteTimer = setTimeout(() => {
+      failedDeleteTimer = null;
+      void uploader.applySavedChanges();
+    }, FAILED_DELETE_RETRY_MS * 2 ** failedDeleteTries);
+    failedDeleteTimer.unref?.();
+    failedDeleteTries += 1;
   }
 
-  /** One read of them; `more` when it was full and answered for, so the next read has others. */
-  async function applySavedEditsPage(): Promise<{ done: number; more: boolean }> {
-    const none = { done: 0, more: false };
+  /** Every edit the account keeps for this computer; not `whole` when a read failed part way. */
+  async function readSavedEdits(url: string, headers: Record<string, string>): Promise<{ edits: CloudPendingSessionEdit[]; whole: boolean }> {
+    const edits: CloudPendingSessionEdit[] = [];
+    try {
+      let after: string | null = null;
+      for (let pages = 0; pages < EDIT_PAGES_PER_PASS && !disposed; pages += 1) {
+        const response = await fetcher(after ? `${url}?after=${encodeURIComponent(after)}` : url, { headers, signal: AbortSignal.timeout(SAVED_CHANGES_READ_TIMEOUT_MS) });
+        // A server from before edits has none.
+        if (response.status === 404) return { edits, whole: true };
+        if (!response.ok) throw new Error(`status_${response.status}`);
+        const page = await response.json() as CloudPendingSessionEdits;
+        edits.push(...page.edits ?? []);
+        after = page.nextCursor || null;
+        if (!after) return { edits, whole: true };
+      }
+    } catch (error) {
+      log?.warn("cloud.session_edits_read_failed", { error: error instanceof Error ? error.message : "unknown" });
+    }
+    return { edits, whole: false };
+  }
+
+  /** The edits a client made to this computer's sessions while it rested, done here and then answered for. */
+  async function applySavedEdits(): Promise<number> {
     const apply = deps.applySavedEdit;
     const base = deps.directoryBaseUrl();
     const machineKey = deps.getMachineKey();
     const auth = await authHeaders();
-    if (!apply || !base || !machineKey || !auth || !instanceId) return none;
+    if (!apply || !base || !machineKey || !auth || !instanceId) return 0;
     // The server hands a computer's edits to that computer only.
     const headers = { ...auth, [CLOUD_INSTANCE_HEADER]: instanceId };
-    let edits: CloudPendingSessionEdit[];
-    try {
-      const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey), { headers, signal: AbortSignal.timeout(SAVED_CHANGES_READ_TIMEOUT_MS) });
-      // A server from before edits has none.
-      if (response.status === 404) return none;
-      if (!response.ok) throw new Error(`status_${response.status}`);
-      edits = (await response.json() as CloudPendingSessionEdits).edits ?? [];
-    } catch (error) {
-      log?.warn("cloud.session_edits_read_failed", { error: error instanceof Error ? error.message : "unknown" });
-      return none;
+    const { edits, whole } = await readSavedEdits(cloudSavedSessionEditsUrl(base, machineKey), headers);
+    const keyOf = (edit: { sessionId: string; updatedAt: number }) => `${edit.sessionId} ${edit.updatedAt}`;
+    let applied = state.doneEdits ?? [];
+    if (whole) {
+      // What the account no longer asks for is over, done or not.
+      const asked = new Set(edits.map(keyOf));
+      applied = applied.filter((done) => asked.has(keyOf(done)));
+      const deletes = new Set(edits.filter((edit) => edit.deleted).map((edit) => edit.sessionId));
+      for (const id of failedDeletes) if (!deletes.has(id)) failedDeletes.delete(id);
     }
-    const isEdit = (edit: CloudPendingSessionEdit) => (done: { sessionId: string; updatedAt: number }) =>
-      done.sessionId === edit.sessionId && done.updatedAt === edit.updatedAt;
-    const applied = (state.doneEdits ?? []).filter((done) => edits.some((edit) => isEdit(edit)(done)));
+    const doneBefore = new Set(applied.map(keyOf));
     let doneNow = 0;
     for (const edit of edits) {
       if (disposed) break;
-      if (applied.some(isEdit(edit))) continue;
+      if (doneBefore.has(keyOf(edit))) continue;
       try {
         // Another project's session, or one that is gone: not this project's to answer for.
-        if (!await apply(edit)) continue;
-        applied.push({ sessionId: edit.sessionId, updatedAt: edit.updatedAt });
+        const mine = await apply(edit);
+        failedDeletes.delete(edit.sessionId);
+        if (!mine) continue;
+        applied = [...applied, { sessionId: edit.sessionId, updatedAt: edit.updatedAt }];
         doneNow += 1;
         state.doneEdits = applied;
         persist();
         if (!edit.deleted) uploader.noteRowChanged(edit.sessionId);
       } catch (error) {
+        if (edit.deleted) failedDeletes.add(edit.sessionId);
         log?.warn("cloud.session_edit_apply_failed", { sessionId: edit.sessionId, error: error instanceof Error ? error.name : "unknown" });
       }
     }
-    if (!applied.length) return none;
+    if (!applied.length) return 0;
     try {
-      const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey, "applied"), {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ applied } satisfies CloudSessionEditsAppliedRequest),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      if (!response.ok) throw new Error(`status_${response.status}`);
+      for (let start = 0; start < applied.length; start += CLOUD_PENDING_EDITS_MAX) {
+        const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey, "applied"), {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ applied: applied.slice(start, start + CLOUD_PENDING_EDITS_MAX) } satisfies CloudSessionEditsAppliedRequest),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error(`status_${response.status}`);
+      }
       state.doneEdits = [];
       persist();
-      return { done: doneNow, more: edits.length >= CLOUD_PENDING_EDITS_MAX };
     } catch (error) {
       // Done here but not told: the next pass answers for them again.
       log?.warn("cloud.session_edits_answer_failed", { error: error instanceof Error ? error.message : "unknown" });
-      return { done: doneNow, more: false };
     }
+    return doneNow;
   }
 
   /**
@@ -1072,23 +1102,30 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     },
     applySavedChanges() {
       if (disposed) return Promise.resolve(0);
-      // A wake and the server's own word for it come together: one pass serves both.
+      // Word of a change while a pass runs: that pass may have read the list before it, so it reads again.
+      if (changesRunning) changesAskedAgain = true;
       changesRunning ??= (async () => {
-        const [settles, edits] = await Promise.all([
-          applySavedSettles().catch((error: unknown) => {
-            log?.warn("cloud.chat_settles_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
-            return 0;
-          }),
-          applySavedEdits(),
-        ]);
-        return settles + edits;
+        let done = 0;
+        do {
+          changesAskedAgain = false;
+          const [settles, edits] = await Promise.all([
+            applySavedSettles().catch((error: unknown) => {
+              log?.warn("cloud.chat_settles_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
+              return 0;
+            }),
+            applySavedEdits(),
+          ]);
+          done += settles + edits;
+        } while (changesAskedAgain && !disposed);
+        return done;
       })().finally(() => {
         changesRunning = null;
         endFirstPass();
+        retryFailedDeletes();
       });
       return changesRunning;
     },
-    savedChangesHold: () => changesRunning ?? firstPass,
+    savedChangesHold: (sessionId) => changesRunning ?? firstPass ?? (sessionId && failedDeletes.has(sessionId) ? Promise.resolve() : null),
     async uploadPending(timeoutMs = 45_000) {
       const started = Date.now();
       const deadline = started + timeoutMs;
@@ -1185,6 +1222,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     },
     dispose() {
       disposed = true;
+      if (failedDeleteTimer) clearTimeout(failedDeleteTimer);
       uploaders.delete(uploader);
     },
   };

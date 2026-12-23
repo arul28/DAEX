@@ -13,7 +13,7 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
 import { cloudConnectionMachineKey, savedChatLocation } from "./cloudSavedChats";
-import { machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows } from "./cloudSavedChatsSync";
+import { forgetCloudSavedChatsDeleted, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
 import { savedTerminalAddress } from "./cloudSavedTerminals";
 
 /** `/settle` and `/edits` under `/cloud/chats/:m` take at most 200 ids; a group of rows can be larger. */
@@ -146,6 +146,7 @@ export async function editSavedCloudSessions(
     return readKey && readKey.toLowerCase() !== machineKey.toLowerCase() ? [own, { ...own, machineKey: readKey, extra: true }] : [own];
   });
   if (addresses.length === 0) return [];
+  const askedAt = savedChatsDeleteTick();
   const { changed, failed, error } = await sendForSavedRows(addresses, async (key, sessionIds) => (
     (await api({ machineKey: key, sessionIds, edit })).sessionIds
   ));
@@ -156,8 +157,10 @@ export async function editSavedCloudSessions(
     } else if (edit.deleted === false) {
       const back = new Set(roots.map((root) => root.sessionId));
       for (const [sessionId, waiting] of deletesWaiting) {
-        if (back.has(sessionId) || (waiting.deletedWith && back.has(waiting.deletedWith))) deletesWaiting.delete(sessionId);
+        if (waiting.deletedWith && back.has(waiting.deletedWith)) back.add(sessionId);
       }
+      for (const sessionId of back) deletesWaiting.delete(sessionId);
+      forgetCloudSavedChatsDeleted(back, askedAt);
     } else {
       const settledAt = edit.settled === undefined ? undefined : edit.settled ? new Date().toISOString() : null;
       const patch = {

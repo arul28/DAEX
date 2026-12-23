@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { routeSavedChats } from "../src/cloud/chats";
-import { CLOUD_INSTANCE_HEADER, type CloudPendingSessionEdits, type CloudChatRow } from "../src/cloud/contract";
+import { CLOUD_INSTANCE_HEADER, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdits, type CloudChatRow } from "../src/cloud/contract";
 import { finishOrphanedSessionEdits, routeSessionEdits } from "../src/cloud/sessionEdits";
 import type { CloudEnv } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
@@ -67,8 +67,13 @@ async function sleepingComputer() {
     return (await response.json() as { chats: CloudChatRow[] }).chats;
   };
   const ids = async () => (await list()).map((chat) => chat.chatId).sort();
-  const pending = async () => (await call("GET", "") as unknown as CloudPendingSessionEdits).edits;
-  return { env, exec, r2, save, call, list, ids, pending, nudged };
+  const pendingPage = async (after = "") => {
+    const url = new URL(`https://dir.test/cloud/chats/mk-1/edits?after=${after}`);
+    const response = await routeSessionEdits(new Request(url, { headers: { [CLOUD_INSTANCE_HEADER]: "inst1" } }), url.pathname, env, "user-1", NOW + 1000, undefined, async () => {});
+    return await response!.json() as CloudPendingSessionEdits;
+  };
+  const pending = async () => (await pendingPage()).edits;
+  return { env, exec, r2, save, call, list, ids, pending, pendingPage, nudged };
 }
 
 describe("changes to a chat whose cloud computer is not awake", () => {
@@ -121,13 +126,28 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.call("POST", "", { sessionIds: ["peer"], edit: { snoozedUntil: until, settled: true } });
     expect((await box.list()).find((chat) => chat.chatId === "peer")).toMatchObject({ title: "New name", pinned: true, snoozedUntil: until, settledAt: new Date(NOW + 1000).toISOString() });
     expect(await box.pending()).toMatchObject([{ sessionId: "peer", title: "New name", pinned: true, snoozedUntil: until }]);
+
+    // Older changes to sessions the computer no longer has are never answered for, and never in the way.
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) with recursive n(i) as (select 1 union all select i + 1 from n where i < ?) select 'user-1', 'mk-1', 'gone-' || i, 1, i from n", CLOUD_PENDING_EDITS_MAX);
+    const first = await box.pendingPage();
+    expect(first.edits).toHaveLength(CLOUD_PENDING_EDITS_MAX);
+    expect(await box.pendingPage(first.nextCursor!)).toMatchObject({ edits: [{ sessionId: "peer" }], nextCursor: null });
   });
 
   it("keeps a client's changes through a save by a computer that has yet to do them", async () => {
     const box = await sleepingComputer();
-    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name", pinned: true } });
-    await box.save("peer", { title: "Old name", pinned: false }, 2);
-    expect((await box.list()).find((chat) => chat.chatId === "peer")).toMatchObject({ title: "New name", pinned: true });
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name", pinned: true, settled: false } });
+    await box.save("peer", { title: "Old name", pinned: false, settledAt: new Date(NOW).toISOString() }, 2);
+    const peer = async () => (await box.list()).find((chat) => chat.chatId === "peer");
+    expect(await peer()).toMatchObject({ title: "New name", pinned: true, settledAt: null });
+
+    // Settled again since, by the other route: that is the newer word, for the computer and for its next save.
+    const url = new URL("https://dir.test/cloud/chats/mk-1/settle");
+    await routeSavedChats(new Request(url, { method: "POST", body: JSON.stringify({ chatIds: ["peer"], settled: true }) }), url, url.pathname, box.env, "user-1", NOW + 5000);
+    await box.save("peer", { title: "Old name", settledAt: null }, 3);
+    const settledAt = new Date(NOW + 5000).toISOString();
+    expect(await peer()).toMatchObject({ title: "New name", settledAt });
+    expect(await box.pending()).toMatchObject([{ sessionId: "peer", settledAt }]);
   });
 
   it("ends a delete an older computer never does once the chat is used there again, never one a current computer will do", async () => {

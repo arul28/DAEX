@@ -14995,7 +14995,7 @@ export function createAgentChatService(args: {
    */
   turnStartRefusal?: (() => string | null) | null;
   /** Set while a chat's timers and scheduled sends must wait (a DAEX Cloud computer that has yet to do the deletes made while it rested). */
-  timedWorkHold?: (() => Promise<unknown> | null) | null;
+  timedWorkHold?: ((sessionId: string | null) => Promise<unknown> | null) | null;
   /**
    * The spend cap (`budgetCapService.checkSpendCap`), asked before a send
    * starts a turn on an idle chat. A steer into a running turn is never
@@ -107793,7 +107793,7 @@ export function createAgentChatService(args: {
       // A computer that the server deletes now refuses every turn: wait quietly, the same way.
       if (turnStartRefusal?.()) return true;
       // Its chat may be deleted in a moment: the row stays armed for the scheduler's next try.
-      if (timedWorkHold?.()) return true;
+      if (timedWorkHold?.(schedule.sessionId)) return true;
       const liveManaged = managedSessions.get(schedule.sessionId);
       // A mirrored Droid loop is still Droid's own while this chat's Droid
       // process lives: its daemon sends the prompt itself. DAEX sends it only
@@ -108385,7 +108385,9 @@ ${schedule.prompt}`
       return store ? nextWakeableDraftFireAt(store, localDraftMachineKey(), nowMs, minAt) : null;
     },
     deliver: async (entry) => {
-      await timedWorkHold?.();
+      const targetSessionId = entry.targetSessionId ?? null;
+      await timedWorkHold?.(targetSessionId);
+      if (timedWorkHold?.(targetSessionId)) return { status: "skipped", error: "This chat is being deleted." };
       const store = draftDb();
       // Claim before sending: only the runtime whose flip matched a row
       // delivers it, so an overlapping sweep or a restart cannot send twice.

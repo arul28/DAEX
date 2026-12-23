@@ -19,7 +19,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, type CloudEnv, type ComputerRow } from "./store";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload, type SweepTarget } from "./storageSweeps";
 import { readBoundedBytes } from "../sinkUtils";
-import { inComputerLane, laneRowsSql, notDeletedSql, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * CLI-session and shell copies (README, "ADE without a computer"). A cloud
@@ -250,7 +250,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (plain.byteLength > CLOUD_SESSION_MAX_BYTES) return fail("copy_too_large", "That session copy is too large to save.", 413);
   if (!keys) return unavailable();
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
-  const edited = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
   const [sealed, summary] = await Promise.all([
     sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text }))),
     sealJson(keys, summaryAad(userId, machineKey, sessionId), {
@@ -264,7 +264,7 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       ...(input.pinned ? { pinned: true } : {}),
       ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
       ...(input.settledAt ? { settledAt: input.settledAt } : {}),
-      ...edited,
+      ...pending.values,
     }),
   ]);
   const key = newObjectKey(userId, machineKey, sessionId);
@@ -334,6 +334,10 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
     // Never published: no row reads it.
     await sweep(env, [objectOf(key)]);
     return fail("session_changed", "This session's saved copy changed while it was saved. Try again.", 409);
+  }
+  // An edit that came while this save was on its way: the save wrote what it read before.
+  if (await editedSinceSave(env, keys, userId, machineKey, sessionId, pending.editedAt)) {
+    await patchSessionSummary(env, keys, { user_id: userId, machine_key: machineKey, session_id: sessionId, summary_sealed: summary }, () => pendingValues(env, keys, userId, machineKey, sessionId));
   }
   await pruneComputer(env, userId, computer.instance_id);
   return json({ ok: true, updatedAt: now });

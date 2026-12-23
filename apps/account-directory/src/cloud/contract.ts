@@ -2344,8 +2344,8 @@ export type CloudPendingSessionEdit = {
   updatedAt: number;
 };
 
-/** `GET /cloud/chats/:machine/edits`: at most `CLOUD_PENDING_EDITS_MAX`; the rest come once these are answered for. */
-export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[] };
+/** `GET /cloud/chats/:machine/edits?after=`: at most `CLOUD_PENDING_EDITS_MAX`; `nextCursor` is the next page's `after`, null on the last. */
+export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
 export const CLOUD_PENDING_EDITS_MAX = 500;
 
 /** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */

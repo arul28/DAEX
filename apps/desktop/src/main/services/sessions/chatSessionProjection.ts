@@ -673,9 +673,7 @@ export async function listInCloudLane(
   if (laneIds.length < 2) return filedInCloudLane(laneService, await read(args));
   const [own, fromMainCheckout] = await Promise.all(laneIds.map((laneId) => read({ ...args, laneId })));
   const rows = mergeSessionsByStartedAtDesc(own ?? [], fromMainCheckout ?? []);
-  // A parent kept for its subagents is extra to the page, as in each read.
-  const page = pageOfMergedSessions(rows.filter((row) => !row.rescuedSubagentParent), args);
-  return filedInCloudLane(laneService, [...page, ...rows.filter((row) => row.rescuedSubagentParent)]);
+  return filedInCloudLane(laneService, pageOfMergedSessions([...rows], args));
 }
 
 async function projectSessionList(

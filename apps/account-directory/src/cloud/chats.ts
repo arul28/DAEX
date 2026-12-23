@@ -39,7 +39,7 @@ import { deleteAllAccountPrProof } from "./prProof";
 import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { inComputerLane, laneRowsSql, notDeletedSql, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -329,7 +329,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     updatedAt: now,
   };
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
-  const { settledAt: _ownColumn, ...edited } = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs }, now);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs }, now);
+  const { settledAt: editedSettle, ...edited } = pending.values;
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -346,8 +347,9 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
     ...edited,
   })));
-  const hasSettledAt = rowInput.settledAt !== undefined;
-  const settledAtMs = rowInput.settledAt ? Date.parse(rowInput.settledAt) : null;
+  const settledAt = editedSettle !== undefined ? editedSettle : rowInput.settledAt;
+  const hasSettledAt = settledAt !== undefined;
+  const settledAtMs = settledAt ? Date.parse(settledAt) : null;
   // The row this part was read against, and only it: a copy deleted or made again since takes
   // nothing of this part. The computer then starts its copy over.
   const written = existing
@@ -390,6 +392,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     logCloud("cloud.chat_part_conflict", { userId, machineKey, chatId, seq, lastSeq, changed: true });
     return fail("sequence_conflict", "This chat's saved copy changed while that part was saved.", 409);
   }
+  await showEditSinceSave(env, keys, userId, machineKey, chatId, pending.editedAt);
   // A saved part is the server's proof a chat ran on an ADE Cloud computer: it pays an
   // invited friend's pending referral (`referrals.ts`). Every save asks, not only a chat's
   // first, so a reward that failed is retried by the next save; with nothing pending that is
@@ -652,6 +655,18 @@ export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyR
     current = await copyRow(env, row.user_id, row.machine_key, row.chat_id);
   }
   return false;
+}
+
+/** Shows an edit that came while a save of this chat was on its way: the save wrote what it read before. */
+async function showEditSinceSave(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, chatId: string, editedAt: number | null): Promise<void> {
+  const values = await editedSinceSave(env, keys, userId, machineKey, chatId, editedAt);
+  if (!values) return;
+  if (values.settledAt !== undefined) {
+    await env.DB.prepare("update cloud_chat_copies set settled_at = ? where user_id = ? and machine_key = ? and chat_id = ?")
+      .bind(values.settledAt ? Date.parse(values.settledAt) : null, userId, machineKey, chatId).run();
+  }
+  const row = await copyRow(env, userId, machineKey, chatId);
+  if (row) await patchChatSummary(env, keys, row, () => pendingValues(env, keys, userId, machineKey, chatId));
 }
 
 /** The parsed value, or undefined when it isn't JSON. */
@@ -1284,14 +1299,19 @@ async function handleSettleChats(
     return json({ ok: true, chatIds: [], settledAt: settled ? new Date(now).toISOString() : null } satisfies CloudChatSettleResponse);
   }
   const nextSettledAt = settled ? now : null;
-  const results = await env.DB.batch(
-    chatIds.map((chatId) =>
+  const results = await env.DB.batch([
+    ...chatIds.map((chatId) =>
       env.DB.prepare(`
         update cloud_chat_copies
         set settled_at = ?, updated_at = max(updated_at, ?)
         where user_id = ? and machine_key = ? and chat_id = ?
       `).bind(nextSettledAt, now, userId, machineKey, chatId)),
-  );
+    // An earlier settle its computer has yet to do (`sessionEdits.ts`) takes this newer word.
+    env.DB.prepare(`
+      update cloud_session_edits set settled_at = ?, updated_at = max(updated_at + 1, ?)
+      where user_id = ? and machine_key = ? and session_id in (select value from json_each(?)) and settled_at is not null and deleted_at is null
+    `).bind(nextSettledAt ?? 0, now, userId, machineKey, JSON.stringify(chatIds)),
+  ]);
   const changed = chatIds.filter((_, index) => (results[index]?.meta?.changes ?? 0) > 0);
   logCloud("cloud.chats_settled", { userId, machineKey, settled, requested: chatIds.length, changed: changed.length });
   return json({
