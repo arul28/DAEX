@@ -51,7 +51,7 @@ export function createChatEventWaitRegistry(deps: {
   logger: Logger;
   recoverPr?: (repo: string, number: number) => ReturnType<NonNullable<WaitOwner["readPr"]>>;
   changed: (sessionId: string) => void;
-  deliver: (wait: ChatEventWait, recovering: boolean) => Promise<"delivered" | "deferred" | "cancelled">;
+  deliver: (wait: ChatEventWait, recovering: boolean) => Promise<"delivered" | "deferred" | "cancelled" | "pending">;
 }) {
   const { db, projectId } = deps;
   let checkAdmission: (() => void) | null = null;
@@ -237,6 +237,9 @@ export function createChatEventWaitRegistry(deps: {
         try {
           const result = await deps.deliver(claimed, wait.status === "delivering");
           if (stopped) return;
+          // A chat accepted the send. Its transcript flush acknowledges the
+          // claim independently, without blocking delivery to other chats.
+          if (result === "pending") continue;
           // A fresh owner must still verify the previous delivery against the
           // transcript. Keep the claim and use the normal recovery delay.
           if (wait.status === "delivering" && result === "deferred") continue;
@@ -548,6 +551,13 @@ export function createChatEventWaitRegistry(deps: {
       endpoints = service;
       beginCatchUp();
       schedule();
+    },
+    messageSaved(sessionId: string, id: string) {
+      if (stopped) return;
+      const wait = read(id);
+      if (wait?.sessionId === sessionId && wait.status === "delivering") {
+        change(wait, { ...wait, status: "delivered" });
+      }
     },
     /**
      * The chat took the wake, but its provider then refused the turn. Final:

@@ -443,10 +443,12 @@ function failureText(value: unknown, result: Record<string, unknown> | null): st
   return str(record(blocks.find((block) => record(block)?.type === "text"))?.text) ?? "";
 }
 
-/** The spawn a "Started a new task" row stands for, by the title its call asked for. */
-export function ctoSpawnObjective(title: string | null | undefined): string | null {
+/** A title alone on a local card cannot confirm a launch on a specific machine or a different task. */
+export function ctoSpawnObjective(title: string | null | undefined, args: Record<string, unknown> = {}): string | null {
   const text = objectiveText(title);
-  return text ? `spawnChat:${text}` : null;
+  if (!text) return null;
+  return `spawnChat:${JSON.stringify([text, str(args.machine), str(args.project), str(args.laneId),
+    str(args.instanceId), str(args.modelId), str(args.initialPrompt)])}`;
 }
 
 /** An error about when a schedule runs. Its retry must name another time. */
@@ -533,7 +535,7 @@ function buildCtoChip(entry: ChatWorkLogEntry): CtoToolChip | null {
     // that failed, on any machine, says so in the thread.
     if (!spawn && !failed) return null;
     const title = spawn ? spawn.title : spawnTitle(args, result);
-    const objective = ctoSpawnObjective(title);
+    const objective = ctoSpawnObjective(title, args);
     return {
       id: entry.id,
       kind: "started",

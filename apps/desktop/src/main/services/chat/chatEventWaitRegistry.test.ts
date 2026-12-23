@@ -14,7 +14,7 @@ describe("one-shot chat event delivery", () => {
   let dir: string;
   let db: Awaited<ReturnType<typeof openFreshKvDb>>;
   let registry: ChatEventWaitRegistry;
-  const deliver = vi.fn(async () => "delivered" as "deferred" | "delivered");
+  const deliver = vi.fn(async () => "delivered" as "deferred" | "delivered" | "pending");
   function start() {
     registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver });
     registry.start(null);
@@ -65,14 +65,19 @@ describe("one-shot chat event delivery", () => {
     expect(readPr).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps crash recovery required across a deferred handoff to another owner", async () => {
+  it.each(["during dispatch", "during login"])("keeps recovery across a deferred handoff after a crash %s", async (stage) => {
     await registry.arm({ ...input, numbers: [3608] }, { repo });
     deliver.mockImplementationOnce(async () => {
+      if (stage === "during login") return "pending";
       registry.dispose(); // Exit before the original owner can commit delivery.
       return "delivered";
     });
     registry.signal(merge(3608));
     await vi.advanceTimersByTimeAsync(0);
+    if (stage === "during login") {
+      expect(registry.list()[0]?.status).toBe("delivering");
+      registry.dispose(); // Exit before the transcript receipt.
+    }
     start();
     deliver.mockResolvedValueOnce("deferred");
     await vi.advanceTimersByTimeAsync(240_000);

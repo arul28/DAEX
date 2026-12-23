@@ -29352,7 +29352,19 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.transcript_tail_healed", details);
       }, { liveBroadcast: options?.liveBroadcast === true });
       if (envelope.event.type === "user_message" && !options?.deferFlush) {
-        flushQueuedTranscriptWrite(transcriptFile);
+        const wake = envelope.event.metadata?.hostContinuation;
+        if (wake?.reason === "event_wait" && wake.eventWaitId) {
+          const id = wake.eventWaitId;
+          // Only the durable transcript receipt closes the claim. A crash
+          // while waiting for provider login leaves it recoverable.
+          void flushQueuedTranscriptWrite(transcriptFile, { throwOnError: true }).then(() => {
+            if (!serviceDisposed) getAutomationService?.()?.eventWaits?.messageSaved(sessionId, id);
+          }, () => failDispatchedEventWait(sessionId, id)).catch((error) => {
+            logger.warn("agent_chat.event_wait_receipt_failed", { sessionId, id, error: getErrorMessage(error) });
+          });
+        } else {
+          flushQueuedTranscriptWrite(transcriptFile);
+        }
       }
       return Buffer.byteLength(line, "utf8");
     } catch {
@@ -92382,7 +92394,7 @@ export function createAgentChatService(args: {
     }
   }
 
-  const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled"> => {
+  const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled" | "pending"> => {
     const { sessionId } = wait;
     const row = sessionService.get(sessionId);
     if (!row || row.archivedAt || !isSchedulableAgentSession(row)) return "cancelled";
@@ -92426,10 +92438,13 @@ export function createAgentChatService(args: {
     const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
     const text = `Event wait satisfied: ${facts}. ${wait.prompt ?? wait.title}`;
     try {
-      return await deliverWakeToSession({
+      const result = await deliverWakeToSession({
         sessionId, text, kind: "wake", clientSendId: wait.id,
         metadata: { hostContinuation: { reason: "event_wait", eventWaitId: wait.id } },
       });
+      // Terminal input has no chat receipt. For a chat, acceptance can
+      // precede even the first user message by a provider sign-in.
+      return !cli && result === "delivered" ? "pending" : result;
     } catch (error) {
       if (error instanceof ScheduledWakeRetryableRefusalError) return "deferred";
       if (error instanceof ChatWakeDeferredError || error instanceof ChatRuntimeOwnedElsewhereError
