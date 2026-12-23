@@ -4005,12 +4005,16 @@ describe("adeRpcServer", () => {
     // access check agent browser commands keep: person-only, CTO included.
     const readBrowserTabFrame = vi.fn(async () => ({ tabId: "tab-1", frame: null }));
     const sendBrowserTabInput = vi.fn(async () => ({ ok: true }));
+    const surfaceStreamTicket = vi.fn(async () => ({ viewerId: "viewer-1" }));
+    const surfaceControlGrant = vi.fn(async () => ({ ok: true }));
     fixture.runtime.workToolsStateService = {
       getLaneState,
       setActiveTool,
       readObservationPreview,
       readBrowserTabFrame,
       sendBrowserTabInput,
+      surfaceStreamTicket,
+      surfaceControlGrant,
     };
 
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
@@ -4033,20 +4037,12 @@ describe("adeRpcServer", () => {
     expect(write.isError).toBe(true);
     expect(setActiveTool).not.toHaveBeenCalled();
 
-    const watch = await callTool(handler, "run_ade_action", {
-      domain: "work_tools",
-      action: "readBrowserTabFrame",
-      args: { tabId: "tab-1" },
-    });
-    const drive = await callTool(handler, "run_ade_action", {
-      domain: "work_tools",
-      action: "sendBrowserTabInput",
-      args: { tabId: "tab-1", event: { type: "text", text: "hi" } },
-    });
-    expect(watch.isError).toBe(true);
-    expect(drive.isError).toBe(true);
-    expect(readBrowserTabFrame).not.toHaveBeenCalled();
-    expect(sendBrowserTabInput).not.toHaveBeenCalled();
+    const personOnly = { readBrowserTabFrame, sendBrowserTabInput, surfaceStreamTicket, surfaceControlGrant };
+    for (const [action, call] of Object.entries(personOnly)) {
+      const args = { tabId: "tab-1", event: { type: "text", text: "hi" }, surface: "browser", clientId: "window-1", viewerId: "viewer-1" };
+      expect((await callTool(handler, "run_ade_action", { domain: "work_tools", action, args })).isError, action).toBe(true);
+      expect(call, action).not.toHaveBeenCalled();
+    }
 
     // The human's own desktop is elevated too but carries no run/step/chat
     // identity, so it is still a user client and still owns the write.
