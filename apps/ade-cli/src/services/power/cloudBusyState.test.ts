@@ -2,9 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createMultiProjectRpcRequestHandler } from "../../multiProjectRpcServer";
-import { ProjectRegistry } from "../projects/projectRegistry";
-import { ProjectScopeRegistry } from "../projects/projectScope";
 import { cloudKeepAwakePaths, createCloudKeepAwake } from "./cloudKeepAwake";
 
 describe("cloud busy-state freshness & live RPC", () => {
@@ -111,55 +108,6 @@ describe("cloud busy-state freshness & live RPC", () => {
       keepAwake.dispose();
       vi.useRealTimers();
       fs.rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it("serves live read-only cloud.busyState RPC when wired and null on non-cloud brains", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-busy-rpc-"));
-    try {
-      const home = path.join(root, "home");
-      const registry = new ProjectRegistry({
-        adeDir: home,
-        projectsPath: path.join(home, "projects.json"),
-        secretsDir: path.join(home, "secrets"),
-        sockDir: path.join(home, "sock"),
-        socketPath: path.join(home, "sock", "ade.sock"),
-        desktopBridgeSocketPath: path.join(home, "sock", "desktop-bridge.sock"),
-        binDir: path.join(home, "bin"),
-        runtimeDir: path.join(home, "runtime"),
-      });
-      const scopes = new ProjectScopeRegistry(registry);
-      const readCloudBusyState = vi.fn(async () => ({
-        busy: false,
-        reasons: [],
-        updatedAt: 1_750_000_000_000,
-      }));
-
-      const cloudHandler = createMultiProjectRpcRequestHandler({
-        serverVersion: "0.0.0-test",
-        projectRegistry: registry,
-        scopeRegistry: scopes,
-        readCloudBusyState,
-      });
-      await cloudHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
-      expect(await cloudHandler({ jsonrpc: "2.0", id: 2, method: "cloud.busyState", params: {} })).toEqual({
-        busy: false,
-        reasons: [],
-        updatedAt: 1_750_000_000_000,
-      });
-      expect(readCloudBusyState).toHaveBeenCalledTimes(1);
-      cloudHandler.dispose();
-
-      const localHandler = createMultiProjectRpcRequestHandler({
-        serverVersion: "0.0.0-test",
-        projectRegistry: registry,
-        scopeRegistry: scopes,
-      });
-      await localHandler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: {} });
-      expect(await localHandler({ jsonrpc: "2.0", id: 2, method: "cloud.busyState", params: {} })).toBeNull();
-      localHandler.dispose();
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

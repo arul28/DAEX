@@ -193,8 +193,15 @@ export function attachRemoteChatEventFilter(
           } else if (filter.current() !== null) {
             // Repeated filter-update failures must never strand the host on a
             // stale narrow allow-list: fail open once so active chats keep streaming.
+            console.warn("[chat-filter] remote chat filter retries exhausted; failing open", {
+              error: error instanceof Error ? error.message : String(error),
+            });
             consecutiveFailures = 0;
-            void sendFilter(null, false).catch(() => {});
+            void sendFilter(null, false).catch((fallbackError: unknown) => {
+              console.warn("[chat-filter] remote chat filter fail-open failed", {
+                error: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+              });
+            });
           }
         }
         throw error;
@@ -268,10 +275,6 @@ function pushRemoteChatEventFiltersByWebContentsId(webContentsId: number): void 
   for (const entry of [...entries]) {
     void entry.filter.onChange?.(chatSessionIds)?.catch(() => {});
   }
-}
-
-export function pushRemoteChatEventFilters(sender: WebContents): void {
-  pushRemoteChatEventFiltersByWebContentsId(sender.id);
 }
 
 /** Test-only reset for unit tests sharing one process. */

@@ -60,18 +60,14 @@ export function registerCloudLaneLifeIpc(args: {
   const readLiveAgentWork = async (machineKey: string): Promise<"idle" | "busy" | "setup" | "unknown"> => {
     const address = args.machineConnector.addressFor(machineKey);
     if (!address || address.kind !== "remote") return "unknown";
-    try {
-      const answer = await remote.callConnectedMachineMethod<{ busy?: unknown; reasons?: unknown } | null>(
-        address.targetId,
-        "cloud.busyState",
-        {},
-        { timeoutMs: 3_000 },
-      );
-      if (!answer.connected || !answer.value || typeof answer.value !== "object") return "unknown";
-      return keepAwakeOf(JSON.stringify(answer.value));
-    } catch {
-      return "unknown";
-    }
+    const answer = await remote.callConnectedMachineMethod<{ busy?: unknown; reasons?: unknown } | null>(
+      address.targetId,
+      "cloud.busyState",
+      {},
+      { timeoutMs: 3_000 },
+    );
+    if (!answer.connected || !answer.value || typeof answer.value !== "object") return "unknown";
+    return keepAwakeOf(JSON.stringify(answer.value));
   };
   const life = createCloudLaneLife({
     recordsDir: path.join(app.getPath("userData"), "cloud-lane-jobs"),

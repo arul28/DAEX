@@ -6174,14 +6174,16 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
       : {}),
     chatResumedSince: async (chatSessionId: string, requestId: string) => {
       const holder = await chatHolding(chatSessionId);
-      if (!holder) return false;
-      const summary = await holder.chat.getSessionSummary(chatSessionId).catch(() => null);
-      if (summary?.status === "active" || Boolean(summary?.turnAcceptedAt)) return true;
-      if (typeof holder.chat.getChatEventHistory !== "function") return false;
+      if (!holder || typeof holder.chat.getChatEventHistory !== "function") return false;
       // Host-local clock & transcript sequence only (zero cross-machine clock skew):
       // check for any non-host human `user_message` written AFTER both the size-request
-      // card and this host process's boot time (after a resize/move reboot).
-      const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch(() => null);
+      // card and this host process's boot time (after a resize/move reboot). Do NOT
+      // short-circuit on `summary.status === "active"` / `turnAcceptedAt`, because host
+      // auto-resume after a reboot can mark the chat active without a human message.
+      const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch((error: unknown) => {
+        runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
+        return null;
+      });
       const events = history?.events ?? [];
       if (!events.length) return false;
       const targetCardId = `cloud_tier_request:${requestId}`;

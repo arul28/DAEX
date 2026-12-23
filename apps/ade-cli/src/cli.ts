@@ -39931,17 +39931,7 @@ async function runServe(
         : null,
       readCloudBusyState: cloudKeepAwake
         ? () => cloudKeepAwake.readBusyState()
-        : readCloudBusy
-          ? async () => {
-              const state = await readCloudBusy();
-              return {
-                busy: state.busy,
-                reasons: state.reasons,
-                ...(state.waitingOnPerson ? { waitingOnPerson: true } : {}),
-                updatedAt: Date.now(),
-              };
-            }
-          : null,
+        : null,
       prepareCloudStop: cloudKeepAwake
         ? async ({ timeoutMs, diskGrowToGb, growId, forDelete, forSleep, chatsOnly }) => {
             const { prepareCloudComputerToStop } = await import("./services/power/cloudPrepareStop");

@@ -48269,11 +48269,12 @@ export function createAgentChatService(args: {
     });
     // Snapshot whether this chat already ran a prior ACP session BEFORE
     // `showTurnBeforeRuntime` / `ensureAcpSessionRuntime` seed and persist a new
-    // `acpSessionId` for turn 1.
+    // `acpSessionId` for turn 1. Do NOT check `lastModelStepAt`, which any
+    // previous provider sets (switching Claude -> Antigravity must still show
+    // Antigravity's limits notice).
     const hadPriorAcpSession = Boolean(
       readPersistedState(managed.session.id)?.acpSessionId
-      || managed.seededAcpSessionId
-      || managed.lastModelStepAt != null,
+      || managed.seededAcpSessionId,
     );
     // The agent process can take a second to start (and to resume the session):
     // the turn shows as working meanwhile.

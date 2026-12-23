@@ -1,4 +1,4 @@
-import { isSubagentPlaceholderSummary } from "./chatSubagents";
+import { isSubagentPlaceholderSummary, isSubagentStandbySummary } from "./chatSubagents";
 import type { AgentChatStopSource } from "./types";
 
 /**
@@ -140,7 +140,7 @@ export function decideOrphanSubagentTerminal(args: {
   if (childState == null) {
     if (row.standby === true) {
       const report = reportedSummary(row);
-      const summary = report && report.toLowerCase() !== "standing by on swarm board" && report.toLowerCase() !== "standing by"
+      const summary = report && !isSubagentStandbySummary(report)
         ? report
         : ORPHAN_SUBAGENT_STANDBY_SUMMARY;
       return { status: "completed", summary, finalSummary: summary };

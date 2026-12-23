@@ -72,6 +72,15 @@ export { navigateToSpawnedChat };
 
 type SubagentCardStatus = SubagentDisplayStatus;
 
+const SUBAGENT_CARD_STATUS_WORD: Record<SubagentCardStatus, string> = {
+  running: "running",
+  standby: "standing by",
+  paused: "paused",
+  completed: "done",
+  failed: "failed",
+  stopped: "stopped",
+};
+
 /**
  * The agent's primary mark with its state drawn directly on it: provider logo
  * for spawned chats and general workers, a crisp Phosphor role icon for
@@ -421,15 +430,7 @@ export function SubagentSpawnCard({
     computerGone: scope.computerGone,
   });
   const isRunning = status === "running";
-  const statusWord = status === "running"
-    ? "running"
-    : status === "standby"
-      ? "standing by"
-      : status === "paused"
-        ? "paused"
-        : status === "completed"
-          ? "done"
-          : status;
+  const statusWord = SUBAGENT_CARD_STATUS_WORD[status];
   const liveMs = useLiveDurationMs(event.startedAt, isRunning);
   const frozenMs = !isRunning && event.updatedAt
     ? Math.max(0, Date.parse(event.updatedAt) - Date.parse(event.startedAt))

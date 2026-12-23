@@ -990,7 +990,10 @@ export function clearCloudTranscriptDiskCache(): void {
   pendingDeletes.clear();
   hydratedGeneration = null;
   hydrationInFlight = null;
-  if (canUseIndexedDb()) {
+  // Always attempt an IndexedDB wipe on sign-out / account switch even if an
+  // earlier quota or open error disabled writes (`diskDisabled`).
+  if (typeof indexedDB !== "undefined") {
+    diskDisabled = false;
     void clearIndexedDbStore(cacheGeneration);
   }
   notifyHydrated();

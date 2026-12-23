@@ -229,7 +229,8 @@ const SCENE_FONT_FACES_BY_SLUG = new Map<string, SceneFontFace>(
   SCENE_FONT_FACES.map((face) => [face.slug, face]),
 );
 
-const fontBytesByRootCache = new Map<string, Map<string, Uint8Array<ArrayBuffer> | null>>();
+const fontBytesByRootCache = new Map<string, Map<string, Uint8Array<ArrayBuffer>>>();
+const warnedMissingSceneFonts = new Set<string>();
 
 function readBundledSceneFontBytes(face: SceneFontFace, roots: SceneFontRoots): Uint8Array<ArrayBuffer> | null {
   const rootKey = `${roots.appPath}\0${roots.rendererDir}`;
@@ -254,6 +255,7 @@ function readBundledSceneFontBytes(face: SceneFontFace, roots: SceneFontRoots): 
     : path.join(roots.appPath, "node_modules", ...face.packageFile.split("/"));
 
   let loaded: Uint8Array<ArrayBuffer> | null = null;
+  let readError: unknown = null;
   try {
     const raw = fs.readFileSync(candidate);
     if (isWoff2(raw)) {
@@ -261,11 +263,24 @@ function readBundledSceneFontBytes(face: SceneFontFace, roots: SceneFontRoots): 
       copy.set(raw);
       loaded = copy;
     }
-  } catch {
+  } catch (error) {
+    readError = error;
     loaded = null;
   }
-  perRoot.set(face.slug, loaded);
-  return loaded;
+  if (loaded) {
+    perRoot.set(face.slug, loaded);
+    return loaded;
+  }
+  const warnKey = `${rootKey}\0${face.slug}`;
+  if (!warnedMissingSceneFonts.has(warnKey)) {
+    warnedMissingSceneFonts.add(warnKey);
+    console.warn("[scene-font] bundled scene font unavailable", {
+      slug: face.slug,
+      candidate,
+      error: readError instanceof Error ? readError.message : "invalid_woff2",
+    });
+  }
+  return null;
 }
 
 /**

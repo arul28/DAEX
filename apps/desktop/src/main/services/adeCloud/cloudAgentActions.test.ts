@@ -1114,7 +1114,6 @@ describe("ADE Cloud agent actions: approvals", () => {
       requestId,
       answer: "idle",
       outcome: "online",
-      jobEndedAt: "2026-12-23T02:00:00.000Z",
     });
     expect(skipped).toEqual({ answered: true, toldAgent: false });
     expect(tellAgent).not.toHaveBeenCalled();
@@ -1140,7 +1139,6 @@ describe("ADE Cloud agent actions: approvals", () => {
       requestId: "req_normal_wake",
       answer: "idle",
       outcome: "online",
-      jobEndedAt: "2026-12-23T02:00:00.000Z",
     });
     expect(woke).toEqual({ answered: true, toldAgent: true });
     expect(tellAgent).toHaveBeenCalledTimes(1);

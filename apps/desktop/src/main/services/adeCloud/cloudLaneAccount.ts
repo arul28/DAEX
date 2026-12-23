@@ -157,14 +157,16 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
    */
   const agentWork = async (instanceId: string, machineKey?: string | null): Promise<"idle" | "busy" | "setup" | "unknown"> => {
     const liveReader = deps.readLiveAgentWork ?? null;
-    const knownKey = rememberMachineKey(instanceId, machineKey) ?? machineKeyByInstance.get(instanceId) ?? null;
-    if (liveReader && knownKey) {
-      const live = await liveReader(knownKey).catch((error: unknown) => {
+    const probeLive = async (key: string | null): Promise<"idle" | "busy" | "setup" | "unknown"> => {
+      if (!liveReader || !key) return "unknown";
+      return await liveReader(key).catch((error: unknown) => {
         logger.warn?.("cloud.lane_live_agent_work_failed", { instanceId, error: getErrorMessage(error) });
         return "unknown" as const;
       });
-      if (live !== "unknown") return live;
-    }
+    };
+    const knownKey = rememberMachineKey(instanceId, machineKey) ?? machineKeyByInstance.get(instanceId) ?? null;
+    const liveFromKnown = await probeLive(knownKey);
+    if (liveFromKnown !== "unknown") return liveFromKnown;
     const client = await deps.client().catch((error: unknown) => {
       logger.warn?.("cloud.lane_keep_awake_client_failed", { instanceId, error: getErrorMessage(error) });
       return null;
@@ -177,12 +179,9 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     if (!instance) return "unknown";
     const discoveredKey = rememberMachineKey(instanceId, instance.metadata[CLOUD_MACHINE_KEY_METADATA]);
     if (instance.status !== "running") return "idle";
-    if (liveReader && discoveredKey && discoveredKey !== knownKey) {
-      const live = await liveReader(discoveredKey).catch((error: unknown) => {
-        logger.warn?.("cloud.lane_live_agent_work_failed", { instanceId, error: getErrorMessage(error) });
-        return "unknown" as const;
-      });
-      if (live !== "unknown") return live;
+    if (discoveredKey && discoveredKey !== knownKey) {
+      const liveFromDiscovered = await probeLive(discoveredKey);
+      if (liveFromDiscovered !== "unknown") return liveFromDiscovered;
     }
     const read = await client.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, { timeoutMs: 30_000, onlyIfRunning: true }).catch((error: unknown) => {
       logger.warn?.("cloud.lane_keep_awake_read_failed", { instanceId, error: getErrorMessage(error) });

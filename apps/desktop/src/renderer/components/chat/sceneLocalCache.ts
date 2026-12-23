@@ -585,7 +585,11 @@ export function clearSceneLocalCache(): void {
   pendingDeletes.clear();
   hydratedGeneration = null;
   hydrationInFlight = null;
-  if (canUseIndexedDb()) {
+  // Always attempt an IndexedDB wipe on sign-out / account switch even if an
+  // earlier quota or open error disabled writes (`diskDisabled`), so signed-out
+  // scene stills never linger on disk.
+  if (typeof indexedDB !== "undefined") {
+    diskDisabled = false;
     void clearIndexedDbStore(cacheGeneration);
   }
   notifyListeners();

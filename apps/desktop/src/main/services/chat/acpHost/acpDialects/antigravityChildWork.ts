@@ -618,10 +618,10 @@ export function createAntigravityBackgroundWork(args: {
     turnStarting() {
       if (disposed) return;
       // A launch or result written while idle is reported before the turn's own stream.
-      // Do not register in-flight commands here — the turn is starting now and
-      // `turnEnded()` will check what actually outlived the turn.
+      // Track in-flight commands here too so a command started while idle is never
+      // skipped past the cursor; `turnEnded()` re-checks and clears completed ones.
       const events: AcpBackgroundEvent[] = [];
-      readParent(events, { trackCommands: false });
+      readParent(events, { trackCommands: true });
       readSwarmRoster(events);
       if (events.length) args.emit(events);
       inTurn = true;

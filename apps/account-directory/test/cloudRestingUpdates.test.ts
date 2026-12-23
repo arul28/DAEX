@@ -184,5 +184,17 @@ describe("a wake update whose computer went to rest", () => {
     const blocked = await rollbackFailedRestingUpdate(env, provider, await computer(), NOW + 30 * MINUTE);
     expect(blocked.outcome).toBe("blocked_db_compat");
     expect(updates).toEqual(["ade@70"]);
+
+    // Unconfirmed wake_rollback timeout (still holding in_flight_started_at) restores template_version so a later wake can retry rolling back.
+    const startedAt = NOW + 40 * MINUTE;
+    await run("update cloud_computers set status = 'sleeping', template_version = 'ade@60', previous_template = 'ade@60', update_state = 'failed', update_reason = 'wake_rollback', update_started_at = ?, update_failed_template = 'ade@70' where instance_id = ?", startedAt, ID);
+    await run("update cloud_computer_update_meta set db_compat_level = 1, previous_db_compat_level = 1, in_flight_started_at = ?, updated_at = ? where instance_id = ?", startedAt, startedAt, ID);
+    await runCloudAutoUpdates(env, provider, [await computer()], startedAt + 21 * MINUTE);
+    const afterTimeout = await computer();
+    expect(afterTimeout).toMatchObject({ template_version: "ade@70", update_reason: "wake", update_started_at: null });
+    expect(needsFailedUpdateRollbackOnWake(afterTimeout)).toBe(true);
+    // Inside the 5-minute cooldown right after timeout, rapid wakes fall through instead of hammering the provider.
+    const cooling = await rollbackFailedRestingUpdate(env, provider, afterTimeout, startedAt + 22 * MINUTE);
+    expect(cooling.outcome).toBe("cooldown");
   });
 });

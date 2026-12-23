@@ -106,33 +106,36 @@ describe("brain chat subscriptions", () => {
       disposeAll: vi.fn(),
     } as unknown as ProjectScopeRegistry;
     const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry });
-    const forwarded: string[] = [];
-    handler.setNotifier((method, params) => {
-      if (method !== "runtime/event") return;
-      const p = (typeof params === "string" ? JSON.parse(params) : params) as {
-        event: { payload: { sessionId?: string; event?: { type?: string } } };
+    try {
+      const forwarded: string[] = [];
+      handler.setNotifier((method, params) => {
+        if (method !== "runtime/event") return;
+        const p = (typeof params === "string" ? JSON.parse(params) : params) as {
+          event: { payload: { sessionId?: string; event?: { type?: string } } };
+        };
+        forwarded.push(`${p.event.payload.sessionId}:${p.event.payload.event?.type}`);
+      });
+      const init = (await handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: {} })) as {
+        capabilities: { chatEventFilter?: boolean };
       };
-      forwarded.push(`${p.event.payload.sessionId}:${p.event.payload.event?.type}`);
-    });
-    const init = (await handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: {} })) as {
-      capabilities: { chatEventFilter?: boolean };
-    };
-    expect(init.capabilities.chatEventFilter).toBe(true);
-    const sub = (await handler({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "runtimeEvents.subscribe",
-      params: { projectId: added.projectId, replay: false, chatSessionIds: ["sess-open"] },
-    })) as { subscriptionId: string };
-    eventBuffer.push({ timestamp: "t1", category: "runtime", payload: { sessionId: "sess-open", timestamp: "t1", event: { type: "text", text: "hi" } } });
-    eventBuffer.push({ timestamp: "t2", category: "runtime", payload: { sessionId: "sess-bg", timestamp: "t2", event: { type: "text", text: "drop" } } });
-    eventBuffer.push({ timestamp: "t3", category: "runtime", payload: { sessionId: "sess-bg", timestamp: "t3", event: { type: "done" } } });
-    await handler({ jsonrpc: "2.0", id: 2, method: "runtimeEvents.setChatEventFilter", params: { subscriptionId: sub.subscriptionId, chatSessionIds: ["sess-bg"] } });
-    eventBuffer.push({ timestamp: "t4", category: "runtime", payload: { sessionId: "sess-bg", timestamp: "t4", event: { type: "reasoning", text: "ok" } } });
-    eventBuffer.push({ timestamp: "t5", category: "runtime", payload: { sessionId: "sess-open", timestamp: "t5", event: { type: "text", text: "drop" } } });
-    await handler({ jsonrpc: "2.0", id: 3, method: "runtimeEvents.setChatEventFilter", params: { subscriptionId: sub.subscriptionId, chatSessionIds: null } });
-    eventBuffer.push({ timestamp: "t6", category: "runtime", payload: { sessionId: "sess-open", timestamp: "t6", event: { type: "text", text: "all" } } });
-    expect(forwarded).toEqual(["sess-open:text", "sess-bg:done", "sess-bg:reasoning", "sess-open:text"]);
-    handler.dispose();
+      expect(init.capabilities.chatEventFilter).toBe(true);
+      const sub = (await handler({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "runtimeEvents.subscribe",
+        params: { projectId: added.projectId, replay: false, chatSessionIds: ["sess-open"] },
+      })) as { subscriptionId: string };
+      eventBuffer.push({ timestamp: "t1", category: "runtime", payload: { sessionId: "sess-open", timestamp: "t1", event: { type: "text", text: "hi" } } });
+      eventBuffer.push({ timestamp: "t2", category: "runtime", payload: { sessionId: "sess-bg", timestamp: "t2", event: { type: "text", text: "drop" } } });
+      eventBuffer.push({ timestamp: "t3", category: "runtime", payload: { sessionId: "sess-bg", timestamp: "t3", event: { type: "done" } } });
+      await handler({ jsonrpc: "2.0", id: 2, method: "runtimeEvents.setChatEventFilter", params: { subscriptionId: sub.subscriptionId, chatSessionIds: ["sess-bg"] } });
+      eventBuffer.push({ timestamp: "t4", category: "runtime", payload: { sessionId: "sess-bg", timestamp: "t4", event: { type: "reasoning", text: "ok" } } });
+      eventBuffer.push({ timestamp: "t5", category: "runtime", payload: { sessionId: "sess-open", timestamp: "t5", event: { type: "text", text: "drop" } } });
+      await handler({ jsonrpc: "2.0", id: 3, method: "runtimeEvents.setChatEventFilter", params: { subscriptionId: sub.subscriptionId, chatSessionIds: null } });
+      eventBuffer.push({ timestamp: "t6", category: "runtime", payload: { sessionId: "sess-open", timestamp: "t6", event: { type: "text", text: "all" } } });
+      expect(forwarded).toEqual(["sess-open:text", "sess-bg:done", "sess-bg:reasoning", "sess-open:text"]);
+    } finally {
+      handler.dispose();
+    }
   });
 });

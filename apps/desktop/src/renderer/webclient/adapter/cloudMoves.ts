@@ -53,8 +53,7 @@ const moveRequestFields = (request: WebTierRequest | null) =>
 /** True while a server move is parked waiting for the agent on the old computer to finish its turn. */
 function isWaitingForIdle(record: CloudMoveRecord): boolean {
   if (!isLive(record)) return false;
-  const step = (record as CloudMoveRecord & { step?: unknown }).step;
-  if (step === "wait_idle") return true;
+  if (record.step === "wait_idle") return true;
   return record.state === "making"
     && record.timing === "idle"
     && typeof record.message === "string"

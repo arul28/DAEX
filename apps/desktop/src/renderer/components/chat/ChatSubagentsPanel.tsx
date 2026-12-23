@@ -1789,7 +1789,12 @@ export function ChatSubagentsPanel({
   // a run whose runtime died must not stay "Active" with a live Stop.
   const workflowTaskIds = useMemo(() => workflowRunTaskIds(healedSnapshots), [healedSnapshots]);
   const workflowRunningCount = useMemo(
-    () => (scope.machineRests ? 0 : healedSnapshots.filter((snap) => snap.taskType === "local_workflow" && snap.status === "running" && !snap.standby).length),
+    () => healedSnapshots.filter((snap) => snap.taskType === "local_workflow" && resolveSubagentDisplayStatus({
+      status: snap.status,
+      standby: snap.standby,
+      childSessionId: paneRowChildSessionId(snap),
+      machineRests: scope.machineRests,
+    }) === "running").length,
     [healedSnapshots, scope.machineRests],
   );
   const healedBackgroundItems = useMemo(
@@ -1822,10 +1827,16 @@ export function ChatSubagentsPanel({
       const managedChildId = paneRowChildSessionId(snap);
       if (managedChildId != null && managedChildIds.has(managedChildId)) managedList.push(snap);
       else list.push(snap);
-      if (snap.status === "running" && !snap.standby && !scope.machineRests) {
+      const displayStatus = resolveSubagentDisplayStatus({
+        status: snap.status,
+        standby: snap.standby,
+        childSessionId: managedChildId,
+        machineRests: scope.machineRests,
+      });
+      if (displayStatus === "running") {
         running += 1;
         if (snap.background) bgRunning += 1;
-      } else if (snap.status === "completed") {
+      } else if (displayStatus === "completed") {
         completed += 1;
       }
     }

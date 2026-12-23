@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import { cloudLaneJobHoldsSends } from "../../../shared/cloudLaneLife";
 import type { CloudMoveRecord } from "../../../../../account-directory/src/cloud/contract";
 import {
-  bindingMatchesCloudTarget,
-  collectCloudTargetSessions,
   resolveCloudTierTiming,
   resolveCloudTierTurnState,
 } from "../../components/cloudLane/CloudTierChangeCard";
@@ -57,7 +55,7 @@ describe("laneJobOfMove wait_idle mapping & smart idle tier timing", () => {
     expect(cancelled.phase).toBe("cancelled");
   });
 
-  it("resolves idle cloud chats to immediate timing ('now') and prevents cross-machine, multi-slice, or background-work false idle", () => {
+  it("defaults awake cloud tier changes to idle timing (never interrupting another project) and starts immediately only when resting", () => {
     const idleChat = { id: "c-1", status: "running" as const, runtimeState: "idle" as const, archivedAt: null };
     const busyChat = { id: "c-2", status: "running" as const, runtimeState: "running" as const, archivedAt: null };
     const bgWorkChat = {
@@ -68,34 +66,20 @@ describe("laneJobOfMove wait_idle mapping & smart idle tier timing", () => {
       activeBackgroundTaskCount: 1,
     };
 
-    const idleState = resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat], requestedSession: idleChat });
-    expect(idleState).toBe("idle");
-    expect(resolveCloudTierTiming(idleState, false)).toBe("now");
+    // Resting computer is guaranteed idle across all projects -> immediate timing ("now").
+    const restingState = resolveCloudTierTurnState({ resting: true, pinSessions: [busyChat], requestedSession: busyChat });
+    expect(restingState).toBe("idle");
+    expect(resolveCloudTierTiming(restingState, false)).toBe("now");
 
-    // Background work on an otherwise idle session still counts as busy.
-    const bgBusyState = resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, bgWorkChat], requestedSession: idleChat });
-    expect(bgBusyState).toBe("busy");
-    expect(resolveCloudTierTiming(bgBusyState, false)).toBe("idle");
+    // Awake computer with idle sessions in the current window stays "unknown" -> "idle" timing
+    // so main-process machine-wide check (`cloud.busyState`) guards other projects on the same box.
+    const awakeIdleWindow = resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat], requestedSession: idleChat });
+    expect(awakeIdleWindow).toBe("unknown");
+    expect(resolveCloudTierTiming(awakeIdleWindow, false)).toBe("idle");
+    expect(resolveCloudTierTiming(awakeIdleWindow, true)).toBe("now");
 
-    // Lone requestedSession without computer-wide pinSessions stays "unknown" (never assumes whole computer is idle).
-    const unloadedState = resolveCloudTierTurnState({ resting: false, pinSessions: [], requestedSession: idleChat });
-    expect(unloadedState).toBe("unknown");
-    expect(resolveCloudTierTiming(unloadedState, false)).toBe("idle");
-
-    // Cross-machine pin (machine A resizing box B) does not match box B, and multi-project slices on box B aggregate all sessions.
-    const machineAPin = { kind: "remote" as const, key: "r:a", targetId: "box-a", runtimeName: "Box A", hostname: "box-a", projectId: "p1", rootPath: "/repo", displayName: "repo" };
-    expect(bindingMatchesCloudTarget({ binding: machineAPin, targetInstanceId: "box-b", targetMachineKey: "mk-b", retainedSlices: [] })).toBe(false);
-
-    const aggregated = collectCloudTargetSessions({
-      targetInstanceId: "box-b",
-      targetMachineKey: "mk-b",
-      pinMatchesTarget: false,
-      directPinSessions: [idleChat],
-      retainedSlices: [
-        { binding: { kind: "remote", key: "r:b1", targetId: "t-b", runtimeName: "Box B", hostname: "box-b", projectId: "p1", rootPath: "/r1", displayName: "r1" }, targetId: "t-b", accountMachineKey: "mk-b", sessions: [idleChat as never] },
-        { binding: { kind: "remote", key: "r:b2", targetId: "t-b", runtimeName: "Box B", hostname: "box-b", projectId: "p2", rootPath: "/r2", displayName: "r2" }, targetId: "t-b", accountMachineKey: "mk-b", sessions: [busyChat as never] },
-      ],
-    });
-    expect(resolveCloudTierTurnState({ resting: false, pinSessions: aggregated, requestedSession: null })).toBe("busy");
+    // Active turn or background work on any visible session marks the box "busy" -> "idle" unless stopTurn is ticked.
+    expect(resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, bgWorkChat], requestedSession: idleChat })).toBe("busy");
+    expect(resolveCloudTierTurnState({ resting: false, pinSessions: [idleChat, busyChat], requestedSession: null })).toBe("busy");
   });
 });

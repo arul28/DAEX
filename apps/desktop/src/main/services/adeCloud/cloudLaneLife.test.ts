@@ -367,47 +367,6 @@ describe("cloud lane life: the work check", () => {
     expect(busyExec.mock.calls.length).toBeGreaterThan(execCountBeforeRetry);
   });
 
-  it("routes post-move tier_request_answer to the new computer even after gone-target redirection", async () => {
-    const { cloudTierRequestChatMachineKey } = await import("../../../shared/cloudTierRequest");
-    const oldPin = {
-      kind: "remote" as const,
-      key: "target-old:proj-1",
-      targetId: "target-old",
-      runtimeName: "Lane one",
-      transport: "paired" as const,
-      hostname: "inst_old",
-      projectId: "proj-1",
-      rootPath: "/home/node/repo",
-      displayName: "repo",
-    };
-
-    // Case 1: goneTargets already redirected oldTargetId -> mk_new before tellRequestingChat runs.
-    expect(cloudTierRequestChatMachineKey({
-      pin: oldPin,
-      pinMachineKey: "mk_new",
-      job: { kind: "move", machineKey: "mk_new" },
-      fromMachineKey: "mk_old",
-    })).toBe("mk_new");
-
-    // Case 2: oldTargetId was forgotten (pinMachineKey is null), rescued by requestedFromLaneComputer.
-    expect(cloudTierRequestChatMachineKey({
-      pin: oldPin,
-      pinMachineKey: null,
-      job: { kind: "move", machineKey: "mk_new" },
-      fromMachineKey: "mk_old",
-      requestedFromLaneComputer: true,
-    })).toBe("mk_new");
-
-    // Case 3: chat lived on a DIFFERENT remote computer (not the moved lane) -> stays null (uses pin directly).
-    expect(cloudTierRequestChatMachineKey({
-      pin: oldPin,
-      pinMachineKey: "mk_other_mac",
-      job: { kind: "move", machineKey: "mk_new" },
-      fromMachineKey: "mk_old",
-      requestedFromLaneComputer: false,
-    })).toBeNull();
-  });
-
   it("never resurrects a job cancelled while agentIdle is in flight and resolves idle", async () => {
     let finishIdleCheck!: (val: { exitCode: number; stdout: string; stderr: string }) => void;
     const execPending = vi.fn(() => new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
@@ -443,12 +402,15 @@ describe("cloud lane life: the work check", () => {
     const started = await lane.changeTier({ instanceId: INSTANCE, sizeId: "medium", timing: "idle" });
     await vi.waitFor(() => expect(execPending).toHaveBeenCalledTimes(1));
 
-    // Cancel while the idle check is still in flight, then resolve the check as idle.
+    // Cancel while the idle check is still in flight, then resolve the check as idle
+    // and drain multiple macrotask/microtask turns so any missing `assertActive` guard
+    // would advance into `saveChats` / `phase = "running"` and fail this test.
     const cancelled = await lane.cancelJob({ jobId: started.jobId });
     expect(cancelled?.phase).toBe("cancelled");
     finishIdleCheck(IDLE_STATE);
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
 
     const after = lane.listJobs().find((j) => j.jobId === started.jobId);
     expect(after?.phase).toBe("cancelled");

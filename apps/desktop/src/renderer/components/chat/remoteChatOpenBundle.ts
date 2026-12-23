@@ -227,14 +227,6 @@ export async function consumePendingOpenBundleThreadComments(
   return result;
 }
 
-export function clearCachedBundledThreadComments(
-  sessionId: string,
-  pin: OpenProjectBinding | null | undefined,
-): void {
-  if (!sessionId || !pin) return;
-  cachedBundledThreadCommentsByKey.delete(bundledKey(pin.key, sessionId));
-}
-
 function storeCachedBundledThreadComments(key: string, comments: ChatThreadComment[]): void {
   const now = Date.now();
   for (const [existingKey, entry] of cachedBundledThreadCommentsByKey) {

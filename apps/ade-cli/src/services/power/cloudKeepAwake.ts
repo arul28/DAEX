@@ -1407,6 +1407,42 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /**
+   * Pure derivation of effective busy state + reasons from a raw `readBusy()`
+   * reading, applying in-use, upcoming schedule, and Mac waiting-on-person
+   * grace without mutating any timer state (safe for read-only RPC callers).
+   */
+  const deriveBusy = (
+    raw: CloudKeepAwakeBusy,
+    opts: { includeInUse: boolean; serverHoldsSchedule: boolean; waitingSince: number | null; at: number },
+  ): { busy: boolean; reasons: string[]; waitingOnPerson: boolean } => {
+    const reasons = [...raw.reasons];
+    let busy = raw.busy;
+    if (opts.includeInUse && usedSinceTick && !reasons.includes("in_use")) {
+      busy = true;
+      reasons.push("in_use");
+    }
+    const nextWakeAt = liveWakeAt(raw.nextWakeAt);
+    if (nextWakeAt != null) {
+      const heldWindow = onMac ? CLOUD_MAC_KEEP_AWAKE_SCHEDULE_WINDOW_MS : CLOUD_KEEP_AWAKE_SCHEDULE_WINDOW_MS;
+      const window = opts.serverHoldsSchedule ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
+      if (nextWakeAt - opts.at < window && !reasons.includes("schedule")) {
+        busy = true;
+        reasons.push("schedule");
+      }
+    }
+    if (
+      onMac
+      && raw.waitingOnPerson === true
+      && !busy
+      && (opts.waitingSince == null || opts.at - opts.waitingSince < CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS)
+    ) {
+      busy = true;
+      if (!reasons.includes("waiting_on_person")) reasons.push("waiting_on_person");
+    }
+    return { busy, reasons, waitingOnPerson: raw.waitingOnPerson === true };
+  };
+
+  /**
    * Lightweight file-only refresh: reads live busy state and updates
    * `keep-awake.json` with zero side effects on pings, maintenance, or idle
    * sleep timers. Safe to run even while `tick()` awaits slow maintenance.
@@ -1434,33 +1470,13 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
           return;
         }
         if (disposed) return;
-        const reasons = [...state.reasons];
-        let busy = state.busy;
-        if (usedSinceTick && !reasons.includes("in_use")) {
-          busy = true;
-          reasons.push("in_use");
-        }
-        const nextWakeAt = liveWakeAt(state.nextWakeAt);
-        if (nextWakeAt != null) {
-          const heldWindow = onMac ? CLOUD_MAC_KEEP_AWAKE_SCHEDULE_WINDOW_MS : CLOUD_KEEP_AWAKE_SCHEDULE_WINDOW_MS;
-          const serverHolds = sentWake != null && sentWake !== "none";
-          const window = serverHolds ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
-          if (nextWakeAt - now() < window && !reasons.includes("schedule")) {
-            busy = true;
-            reasons.push("schedule");
-          }
-        }
-        if (
-          onMac
-          && state.waitingOnPerson === true
-          && !busy
-          && waitingOnPersonSince != null
-          && now() - waitingOnPersonSince < CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS
-        ) {
-          busy = true;
-          reasons.push("waiting_on_person");
-        }
-        persistState(busy, reasons, url != null, state.waitingOnPerson === true, true, readSeq);
+        const derived = deriveBusy(state, {
+          includeInUse: true,
+          serverHoldsSchedule: sentWake != null && sentWake !== "none",
+          waitingSince: waitingOnPersonSince,
+          at: now(),
+        });
+        persistState(derived.busy, derived.reasons, url != null, derived.waitingOnPerson, true, readSeq);
       } while (refreshPending && !disposed);
     } finally {
       refreshing = false;
@@ -1474,20 +1490,18 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     updatedAt: number;
   }> => {
     const state = await options.readBusy();
-    const reasons = [...state.reasons];
-    let busy = state.busy;
-    if (onMac && state.waitingOnPerson === true) {
-      if (busy || waitingOnPersonSince == null) waitingOnPersonSince = now();
-      if (!busy && now() - waitingOnPersonSince < CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS) {
-        busy = true;
-        if (!reasons.includes("waiting_on_person")) reasons.push("waiting_on_person");
-      }
-    }
+    const at = now();
+    const derived = deriveBusy(state, {
+      includeInUse: true,
+      serverHoldsSchedule: sentWake != null && sentWake !== "none",
+      waitingSince: waitingOnPersonSince,
+      at,
+    });
     return {
-      busy,
-      reasons,
-      ...(state.waitingOnPerson ? { waitingOnPerson: true } : {}),
-      updatedAt: now(),
+      busy: derived.busy,
+      reasons: derived.reasons,
+      ...(derived.waitingOnPerson ? { waitingOnPerson: true } : {}),
+      updatedAt: at,
     };
   };
 

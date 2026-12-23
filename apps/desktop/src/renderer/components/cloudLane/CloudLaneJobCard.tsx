@@ -400,6 +400,7 @@ export const CloudLaneJobBar = React.memo(function CloudLaneJobBar({
 }) {
   const [closing, setClosing] = useState(false);
   const [promoting, setPromoting] = useState(false);
+  const [promoteError, setPromoteError] = useState<string | null>(null);
   const failed = job.phase === "failed";
   const promotable = canPromoteNow(job);
   const live = cloudLaneJobIsLive(job);
@@ -433,10 +434,13 @@ export const CloudLaneJobBar = React.memo(function CloudLaneJobBar({
   const promoteNow = async () => {
     if (promoting) return;
     setPromoting(true);
+    setPromoteError(null);
     try {
       await promoteCloudLaneJobNow(job.jobId);
     } catch (promoteError) {
-      console.warn("[cloud] promoting a waiting lane job failed", ipcErrorMessage(promoteError));
+      const message = ipcErrorMessage(promoteError) || "Couldn't start the change right now. Try again in a moment.";
+      setPromoteError(message);
+      console.warn("[cloud] promoting a waiting lane job failed", message);
     } finally {
       setPromoting(false);
     }
@@ -489,6 +493,20 @@ export const CloudLaneJobBar = React.memo(function CloudLaneJobBar({
           <X size={10} weight="bold" aria-hidden />
         </button>
       </div>
+      {promoteError ? (
+        <div className="adecl-jobbar-steps">
+          <Banner
+            layout="inline"
+            model={{
+              id: "cloud-lane-job-bar-promote-error",
+              tone: "error",
+              title: promoteError,
+              report: { surface: "cloud_lane_job_action" },
+              dismiss: { onDismiss: () => setPromoteError(null) },
+            }}
+          />
+        </div>
+      ) : null}
       {open ? (
         <div id={bodyId} className="adecl-jobbar-steps">
           <CloudLaneJobSteps job={job} account={account} />

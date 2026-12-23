@@ -178,10 +178,11 @@ export function readProjectRoots(stdout: string): string[] {
  * route) keeps its agent's conversation in that account's home under
  * `~/.ade/provider-homes`, and without it the agent can't resume its own
  * session on the new machine. So a second archive follows the first inside
- * the same gzip stream, with only those conversation files: Claude's
- * `projects/<cwd slug>/<session id>.jsonl` and the folder of the same name
- * beside it, and Codex's `rollout-*.jsonl` files under `sessions` and
- * `archived_sessions`. Nothing else in those homes (logins, settings) goes.
+ * the same gzip stream, with only those conversation/session files (Claude
+ * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
+ * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
+ * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
+ * in those homes (logins, auth tokens, settings) goes.
  * The home path is the same on both machines, so the cwd in each file and in
  * Claude's folder name stays correct. The second archive is made in full
  * before the stream starts, so a failure there leaves only the first.

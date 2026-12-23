@@ -18,7 +18,7 @@ import { projectStateKeyForBinding, useAppStore } from "../../state/appStore";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { isBackgroundShellCommand } from "../../../shared/chatSubagents";
-import { paneRowChildSessionId, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
+import { paneRowChildSessionId, resolveSubagentDisplayStatus, selfHealSubagentSnapshots } from "./chatPaneSelfHeal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 /**
@@ -380,12 +380,16 @@ export function runningSubagentRowCount(
   rows: readonly ChatSubagentSnapshot[],
   options?: { machineRests?: boolean },
 ): number {
-  if (options?.machineRests) return 0;
   let count = 0;
   for (const row of rows) {
-    if (row.status !== "running" || row.standby === true) continue;
     if (isBackgroundShellCommand({ taskType: row.taskType, agentType: row.agentType, description: row.description })) continue;
-    count += 1;
+    const displayStatus = resolveSubagentDisplayStatus({
+      status: row.status,
+      standby: row.standby,
+      childSessionId: paneRowChildSessionId(row),
+      machineRests: options?.machineRests,
+    });
+    if (displayStatus === "running") count += 1;
   }
   return count;
 }

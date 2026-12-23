@@ -145,9 +145,14 @@ export function collectCloudTargetSessions(input: {
 }
 
 /**
- * Resolves whether the target cloud computer is currently running a turn
- * (`"busy"`), known idle (`"idle"`), or unknown (`"unknown"`, e.g. before
- * computer-wide sessions are loaded).
+ * Resolves whether the target cloud computer is currently known resting
+ * (`"idle"`), known running a turn (`"busy"`), or awake with machine-wide idle
+ * state left to the main-process live check (`"unknown"`).
+ *
+ * Renderer session slices only cover projects open in this window, so an idle
+ * list on an awake computer never skips the main-process machine-wide idle
+ * check (`cloud.busyState` / `keep-awake.json`) — another project on the same
+ * computer could still be mid-turn.
  */
 export function resolveCloudTierTurnState(input: {
   resting: boolean;
@@ -156,9 +161,7 @@ export function resolveCloudTierTurnState(input: {
 }): CloudTierTurnState {
   if (input.resting) return "idle";
   if (input.requestedSession && isCloudTierSessionBusy(input.requestedSession)) return "busy";
-  if (input.pinSessions && input.pinSessions.length > 0) {
-    return input.pinSessions.some(isCloudTierSessionBusy) ? "busy" : "idle";
-  }
+  if (input.pinSessions?.some(isCloudTierSessionBusy)) return "busy";
   return "unknown";
 }
 

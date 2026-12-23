@@ -131,7 +131,7 @@ const SAVE_FRESH_MS = 2 * 60_000;
 /** How long a cancel of a move waits for ADE's answer (the server ends a step first) before it answers with the job as it is. */
 const MOVE_CANCEL_WAIT_MS = 30_000;
 /** A chat that couldn't be told how its change ended (its machine restarting or pairing) is retried quickly first, then backs off. */
-const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000] as const;
+const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000] as const;
 /** A disk-only job that stopped after its save: its own note goes (a newer grow's note stays). */
 const clearGrowNoteCommand = (jobId: string): string =>
   `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`;
@@ -1071,7 +1071,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         }
         jobs.set(record.job.jobId, record);
         if (!cloudLaneJobIsLive(record.job)) {
-          // An end the chat wasn't told of before the quit.
+          // An end the chat wasn't told of before the quit (restart clears an earlier retry exhaustion).
+          if (record.request?.tellFailed) record.request.tellFailed = false;
           tellRequestingChat(record);
           continue;
         }

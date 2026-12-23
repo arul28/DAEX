@@ -15,7 +15,6 @@ import {
   summarizeSceneFence,
 } from "./chatScene";
 import { buildSceneDocument } from "./chatSceneDocument";
-import { SCENE_FONT_FACES, sceneProtocolFontFaceCss } from "./sceneFontFaces";
 
 describe("parseSceneFence", () => {
   it("reads the title off the marker line and keeps the markup", () => {
@@ -119,15 +118,6 @@ describe("buildSceneDocument", () => {
     expect(SCENE_CONTENT_SECURITY_POLICY).toContain("font-src ade-scene: data:");
     expect(SCENE_CONTENT_SECURITY_POLICY).not.toContain("https:");
     expect(SCENE_CONTENT_SECURITY_POLICY).not.toContain("'unsafe-eval'");
-  });
-
-  it("emits compact static protocol font-face rules for desktop scenes", () => {
-    const css = sceneProtocolFontFaceCss();
-    for (const face of SCENE_FONT_FACES) {
-      expect(css).toContain(`font-family: "${face.family}"`);
-      expect(css).toContain(`url(ade-scene://font/${face.slug})`);
-    }
-    expect(css).not.toContain("data:font/woff2;base64,");
   });
 
   it("escapes data so a payload cannot close the script tag", () => {

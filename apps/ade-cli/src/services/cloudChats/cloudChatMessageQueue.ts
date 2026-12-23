@@ -52,7 +52,7 @@ type Logger = {
 /** Chats whose messages go side by side. */
 const CHAT_PARALLEL = 4;
 /** A round that left messages runs again after these waits (then the next wake drains). */
-const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 2 * 60_000] as const;
+const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 2 * 60_000, 5 * 60_000] as const;
 const MESSAGE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export type CloudChatQueueDeps = {

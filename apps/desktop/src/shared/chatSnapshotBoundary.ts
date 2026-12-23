@@ -193,14 +193,7 @@ function hasClippedLeadingAssistantMessageFrom(
       break;
     }
     if (candidate.type !== "text") continue;
-    const sameIdentity = first.messageId
-      ? candidate.messageId === first.messageId || samePhasedTextItem(candidate, first)
-      : first.itemId
-        ? !candidate.messageId && candidate.itemId === first.itemId
-        : first.turnId
-          ? !candidate.messageId && !candidate.itemId && candidate.turnId === first.turnId
-          : !candidate.messageId && !candidate.itemId && !candidate.turnId;
-    if (!sameIdentity || candidate.phase !== first.phase) {
+    if (!sameMessageText(candidate, first)) {
       ended = true;
       break;
     }
