@@ -24,8 +24,10 @@ import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
 import { useAppleRecordings } from "./appleRecording";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
+import { useAppleLiveTouch } from "./useAppleLiveTouch";
 import { describeAppleError, isAppleDeviceOffError } from "./appleErrors";
-import { appleDuoDisplayOrientation, appleDuoInnerPanelLive, useAppleDuoPosture } from "./useAppleDuoPosture";
+import { appleDuoDisplayOrientation, useAppleDuoPosture } from "./useAppleDuoPosture";
+import { appleOrientationFamily } from "../../../shared/appleOrientation";
 
 /**
  * The device, floating over the chat.
@@ -172,7 +174,7 @@ function AppleMiniPlayerFrameView({
    * while it is the live panel the picture is drawn turned (as the pane draws
    * it for a portrait phone), and the box takes the panel's landscape shape.
    */
-  const { posture } = useAppleDuoPosture({
+  const { posture, showNote } = useAppleDuoPosture({
     enabled: streaming,
     deviceUdid: target.deviceUdid,
     laneId: target.laneId,
@@ -180,15 +182,15 @@ function AppleMiniPlayerFrameView({
     runtimePinRef: pinRef,
     pinKey: target.runtimePin?.key ?? null,
   });
-  const displayOrientation = appleDuoDisplayOrientation("portrait", posture);
-  const innerPanelLive = appleDuoInnerPanelLive(posture);
+  const displayOrientation = appleDuoDisplayOrientation("portrait", posture, stream.frameMeta);
+  const turnedWide = appleOrientationFamily(displayOrientation) === "landscape";
 
   // The poster is a stand-in for frames, so the first real frame retires it.
   useEffect(() => {
     if (stream.hasFrame) setPoster(null);
   }, [stream.hasFrame]);
 
-  const source = appleMiniPlayerSourceSize(innerPanelLive && screen ? { width: screen.height, height: screen.width } : screen);
+  const source = appleMiniPlayerSourceSize(turnedWide && screen && screen.height > screen.width ? { width: screen.height, height: screen.width } : screen);
   const { hostRef, frame, startDrag, startResize } = useFloatingPlayerFrame({
     source,
     slot: { id: `apple:${target.deviceUdid}`, shown: streaming && !pipActive },
@@ -220,12 +222,24 @@ function AppleMiniPlayerFrameView({
    * way to keep it is to share the implementation rather than to write a
    * second tap sender that drifts.
    */
+  const inputEnabled = stream.state === "live" && !pipActive;
+  const liveTouch = useAppleLiveTouch({
+    stream,
+    deviceUdid: target.deviceUdid,
+    laneId: target.laneId,
+    chatSessionId: target.chatSessionId,
+    enabled: inputEnabled,
+    runtimePinRef: pinRef,
+    pinKey: target.runtimePin?.key ?? null,
+  });
   const input = useAppleDeviceInput({
     deviceUdid: target.deviceUdid,
     laneId: target.laneId,
     chatSessionId: target.chatSessionId,
-    enabled: stream.state === "live",
+    enabled: inputEnabled,
     runtimePinRef: pinRef,
+    live: liveTouch,
+    screenSize: stream.devicePointSize,
   });
 
   /*
@@ -392,6 +406,9 @@ function AppleMiniPlayerFrameView({
           onReaderStatus={stream.handleReaderStatus}
           onDimensions={handleDimensions}
           onFrame={stream.noteFrame}
+          onFrameMeta={stream.handleFrameMeta}
+          onNote={showNote}
+          playerRef={stream.playerRef}
           frames={stream.frames}
         />
       </div>

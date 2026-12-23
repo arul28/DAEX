@@ -910,6 +910,11 @@ export type IosSimulatorStreamStatus = {
   /** Where a viewer connects, and with what token. Minted by `startStream`. */
   transport?: IosSimulatorStreamTransport | null;
   /**
+   * The web client only: names this viewer to `controlGrant`, when its stream
+   * socket can carry live input. The name alone allows nothing.
+   */
+  liveViewerId?: string | null;
+  /**
    * The screen in points, the plane `tap`, `drag` and `swipe` take: the
    * transport's numbers, lifted to the top for `stream-status`. Null while
    * no stream runs.
@@ -1195,6 +1200,26 @@ export type IosSimulatorDragArgs = {
   source?: AppleInputSource;
   /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
   noRecord?: boolean | null;
+};
+
+/** One phase of a finger that is down now, in device points on the raw frame. */
+export type IosSimulatorTouchArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  deviceUdid?: string | null;
+  phase: "begin" | "move" | "end";
+  x: number;
+  y: number;
+};
+
+/** Asks the host to take one web viewer's live input for a while, or (`revoke`) to stop. */
+export type AppleControlGrantRequest = {
+  laneId: string;
+  chatSessionId?: string | null;
+  /** From this viewer's own `startStream` (`liveViewerId`). */
+  viewerId: string;
+  deviceUdid: string;
+  revoke?: boolean;
 };
 
 /**

@@ -17,6 +17,12 @@ export type StreamTicket = {
   codec: string | null;
   width: number | null;
   height: number | null;
+  /** Device points. Absent from an older host. */
+  pointWidth?: number | null;
+  pointHeight?: number | null;
+  /** Names this viewer to `controlGrant`; the socket takes its live input only while that holds. */
+  viewerId?: string;
+  liveInput?: boolean;
   expiresAt: string;
 };
 

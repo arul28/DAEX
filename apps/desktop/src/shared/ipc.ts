@@ -777,6 +777,7 @@ export const IPC = {
   iosSimulatorScroll: "ade.iosSimulator.scroll",
   iosSimulatorTypeText: "ade.iosSimulator.typeText",
   iosSimulatorDrag: "ade.iosSimulator.drag",
+  iosSimulatorTouch: "ade.iosSimulator.touch",
   iosSimulatorSwipe: "ade.iosSimulator.swipe",
   iosSimulatorSelectPoint: "ade.iosSimulator.selectPoint",
   iosSimulatorOpenDevice: "ade.iosSimulator.openDevice",

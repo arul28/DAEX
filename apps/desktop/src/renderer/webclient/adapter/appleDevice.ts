@@ -8,6 +8,7 @@ import {
   type StreamTicket,
 } from "./streamTicket";
 import { BRAND } from "../../../shared/brand";
+import type { AppleControlGrantRequest, IosSimulatorTouchArgs } from "../../../shared/types/iosSimulator";
 
 /** Kept here for the existing importers; the helpers live in `streamTicket.ts`. */
 export { APPLE_STREAM_PIPE_KIND, resolveAppleStreamUrl } from "./streamTicket";
@@ -106,7 +107,10 @@ export function createAppleDeviceNamespace(
           codec: ticket.codec,
           width: ticket.width,
           height: ticket.height,
+          pointWidth: ticket.pointWidth ?? null,
+          pointHeight: ticket.pointHeight ?? null,
         },
+        liveViewerId: ticket.liveInput === true ? ticket.viewerId ?? null : null,
       };
     }) as never,
 
@@ -198,6 +202,16 @@ export function createAppleDeviceNamespace(
     )) as never,
     recordDelete: (async (args?: unknown) => invoke("recordDelete", args ?? {}, false)) as never,
 
+    // Live input goes up the stream's own socket (`useAppleLiveTouch`), and the
+    // host takes it only from a controller that holds this. Never repeated by
+    // itself: one that lands after a revoke would open control again.
+    controlGrant: (async (args: AppleControlGrantRequest) => call(
+      "apple.controlGrant",
+      args,
+      unavailable(NO_HOST),
+      false,
+    )) as never,
+
     /* Input. One action on the wire, in DEVICE POINTS, ownership-guarded. */
     tap: (async (args: { x: number; y: number }) => call(
       "apple.input",
@@ -227,6 +241,12 @@ export function createAppleDeviceNamespace(
     drag: (async (args: Record<string, unknown>) => call(
       "apple.input",
       { kind: "drag", laneId: laneOf(args), chatSessionId: chatOf(args), ...args },
+      unavailable(NO_HOST),
+      false,
+    )) as never,
+    touch: (async (args: IosSimulatorTouchArgs) => call(
+      "apple.input",
+      { kind: "touch", laneId: laneOf(args), chatSessionId: chatOf(args), phase: args.phase, x: args.x, y: args.y },
       unavailable(NO_HOST),
       false,
     )) as never,

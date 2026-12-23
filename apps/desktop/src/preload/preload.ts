@@ -1274,6 +1274,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -12080,6 +12081,16 @@ const adeBridge = {
       const stamped = asUserInput(args);
       return callIosSimulatorActionOr(pin, "drag", { args: stamped }, () =>
         ipcRenderer.invoke(IPC.iosSimulatorDrag, stamped),
+      );
+    },
+    /** One phase of a finger that is down now: the device moves under a drag instead of after it. */
+    touch: async (
+      args: IosSimulatorTouchArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ ok: true }> => {
+      const stamped = asUserInput(args);
+      return callIosSimulatorActionOr(pin, "touch", { args: stamped }, () =>
+        ipcRenderer.invoke(IPC.iosSimulatorTouch, stamped),
       );
     },
     swipe: async (
