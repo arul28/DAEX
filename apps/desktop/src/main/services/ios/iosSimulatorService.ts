@@ -94,6 +94,7 @@ import type {
   IosSimulatorDrawerMode,
   IosSimulatorEventPayload,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorInspectPointArgs,
   IosSimulatorInspectResult,
   IosSimulatorLaunchProgress,
@@ -9260,13 +9261,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the gesture once it lifts. Automatic idle lift guarantees a touch never
    * sticks down.
    */
-  const touch = async (input: {
-    laneId?: string | null;
-    chatSessionId?: string | null;
-    deviceUdid?: string | null;
-    phase: "begin" | "move" | "end";
-    x: number;
-    y: number;
+  const touch = async (input: IosSimulatorTouchArgs & {
     second?: { x: number; y: number };
     space?: HelperPointSpace;
     source?: AppleInputSource;

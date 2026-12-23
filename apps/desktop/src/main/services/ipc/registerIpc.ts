@@ -11605,6 +11605,7 @@ export function registerIpc({
   handle(IPC.iosSimulatorTypeText, async (_event, arg) => ensureIosSimulator().typeText(arg));
 
   handle(IPC.iosSimulatorDrag, async (_event, arg) => ensureIosSimulator().drag(arg));
+  handle(IPC.iosSimulatorTouch, async (_event, arg) => ensureIosSimulator().touch(arg));
 
   handle(IPC.iosSimulatorSwipe, async (_event, arg) => ensureIosSimulator().swipe(arg));
 

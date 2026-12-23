@@ -119,6 +119,7 @@ export function createAndroidStreamServer(deps: AndroidStreamServerDeps) {
   const write = (stream: DeviceStream, reader: Reader, record: Uint8Array): boolean =>
     writeWithBacklog(reader, reader.response, record, (reason) => dropReader(stream, reader, reason));
 
+  /** One restart of the encoder at a time: a request while one is on its way changes nothing. */
   const requestKeyframe = (stream: DeviceStream): void => {
     const at = stream.keyframeRequestedAtMs;
     if (at !== null && now() - at < KEYFRAME_REQUEST_RETRY_MS) return;
@@ -292,6 +293,14 @@ export function createAndroidStreamServer(deps: AndroidStreamServerDeps) {
       for (const reader of [...stream.readers]) {
         if (!reader.waitingForKeyframe) write(stream, reader, output.record);
       }
+    },
+
+    /** Asks the encoder for a keyframe for the readers that are attached. False when the device is not served. */
+    requestKeyframe(key: string): boolean {
+      const stream = streams.get(key);
+      if (!stream) return false;
+      requestKeyframe(stream);
+      return true;
     },
 
     getTransport(key: string): AndroidStreamServerTransport | null {

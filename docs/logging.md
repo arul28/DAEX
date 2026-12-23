@@ -438,7 +438,10 @@ desktop's Send to my iPhone; `iosSimulatorService.ts`), and AppDrop `appdrop_sha
 published or updated) and `appdrop_revoked` (a link deleted on AppDrop by
 `share revoke`; `appDropShareService.ts`). Never a project, app, bundle id, path or
 SDK. One event per outcome per installation per UTC day, under the existing
-`ade_feature_used` budget.
+`ade_feature_used` budget. DAEX Mobile sends `feature: "simulator_control"`,
+`outcome: "started"` when the person takes over a simulator, an emulator or the
+Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
+which.
 
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):

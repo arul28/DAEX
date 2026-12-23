@@ -60,6 +60,7 @@ import {
   type ReadyAndroidSdk,
 } from "./androidSdk";
 import { createAndroidPosture } from "./androidPosture";
+import { createAndroidLiveInput } from "./androidLiveInput";
 import { createAndroidStoreShots } from "./androidStoreShots";
 import { createAndroidWindows } from "./androidWindows";
 import { createAndroidComposePreviews } from "./androidComposePreviews";
@@ -502,7 +503,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   /* ---------- P3 fold: the hinge of a foldable (`androidPosture.ts`) ---------- */
 
-  const posture = createAndroidPosture({
+  const laneAvd = (laneId: string): string | null => deps.laneDevices.get(laneId)?.avdName ?? null;
+  const { followHinge, ...posture } = createAndroidPosture({
+    laneAvd,
     requireBooted,
     onScreenChanged: (laneId) => {
       agent.invalidateUi(laneId);
@@ -513,8 +516,39 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       emit({ type: "android.device.posture", laneId, posture: next });
     },
     captureAnalytics: deps.captureAnalytics,
+    onFollowFailed: (laneId, error) => logger?.warn("android.live_hinge_failed", { laneId, error: getErrorMessage(error) }),
     signal: lifetime.signal,
     now: () => now().getTime(),
+  });
+
+  /* ---------- live input on a viewer's stream socket (`androidLiveInput.ts`) ---------- */
+
+  const liveInput = createAndroidLiveInput({
+    streams,
+    laneAvd,
+    laneOf: (avdName) => deps.laneDevices.holder(avdName),
+    liveStreamSerial,
+    servesAvd: (serial, avdName) => runningFor(avdName)?.serial === serial,
+    leaseOwner: agent.leaseOwner,
+    followHinge,
+    onTouched: (laneId) => agent.invalidateUi(laneId),
+    onGesture: (laneId, { frame, from, to, dragged, startedAtMs }) => {
+      const serial = agent.isRecording(laneId) ? liveStreamSerial(laneId) : null;
+      const screen = serial ? streams.screenSize(serial) : null;
+      // A gesture that ended in a fold was made on another screen.
+      if (!screen || (screen.width > screen.height) !== (frame.width > frame.height)) return;
+      const at = (point: { x: number; y: number }) => ({ x: point.x * screen.width, y: point.y * screen.height });
+      agent.autoRecord.note({
+        laneId,
+        chatSessionId: null,
+        source: "user",
+        atMs: startedAtMs,
+        ...at(from),
+        ...(dragged
+          ? { kind: "drag" as const, to: at(to), seconds: (Date.now() - startedAtMs) / 1000 }
+          : { kind: "tap" as const }),
+      });
+    },
   });
 
   /* ---------- parity: Play Store screenshots and window layout (`androidStoreShots.ts`, `androidWindows.ts`) ---------- */
@@ -970,7 +1004,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       }
       return makeResult(false, "adb", stableSince, samples, null, lastHash);
     },
-    streamRelaySource: laneStreams.relaySource,
+    streamRelaySource: { ...laneStreams.relaySource, ...liveInput.relay },
     streamRemoteBitrateKbpsCap: laneStreams.remoteBitrateKbpsCap,
     deviceLeaseHoldingChats: agent.leaseHoldingChats,
 
@@ -1156,6 +1190,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       renders.dispose();
       setup.dispose();
       crashWatch.dispose();
+      liveInput.dispose();
       // Recordings end (and are filed) while their stream still runs.
       await agent.dispose().catch((error: unknown) => {
         logger?.warn("android.agent_dispose_failed", { error: getErrorMessage(error) });

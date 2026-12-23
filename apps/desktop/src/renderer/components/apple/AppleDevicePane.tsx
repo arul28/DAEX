@@ -86,7 +86,7 @@ import { APPLE_DEVICE_POSE_TARGETS, APPLE_ROTATE_NOT_ADOPTED_CODE, isAdeOwnedLan
 import { useAppleInspect } from "./useAppleInspect";
 import { openAppleMiniPlayer } from "./appleMiniPlayerStore";
 import { AppleDuoDock } from "./AppleDuoDock";
-import { appleDuoDisplayOrientation, useAppleDuoPosture } from "./useAppleDuoPosture";
+import { appleDuoDisplayOrientation, appleDuoScreenOn, useAppleDuoPosture } from "./useAppleDuoPosture";
 import { appleDuoHeldOrientation, appleDuoInTent, appleDuoScreenName } from "../../../shared/appleOrientation";
 import { useAppleRenderRequests } from "./useAppleRenderRequests";
 import type { AppleRenderedPreview } from "./drawer/sections/PreviewLabSection";
@@ -780,6 +780,7 @@ function AppleDevicePaneOnMachine({
     sendPosture: sendDuoPostureNow,
     sendAngleSoon: sendDuoAngleSoon,
     showPosture: showDuoPosture,
+    showNote: showDuoNote,
   } = useAppleDuoPosture({
     enabled: duoCapable && state === "live",
     deviceUdid,
@@ -875,19 +876,16 @@ function AppleDevicePaneOnMachine({
     });
   }, [deviceUdid, laneDevice, laneId, sessionId]);
 
-  /**
-   * Pointer, wheel and keys → the device.
-   *
-   * Unit F owns this: the hook recognises the gesture and sends ONE action for
-   * it (`tap` or `drag`), which is what makes a swipe scroll and what stopped a
-   * burst of taps from becoming a burst of 25-second runtime calls.
-   */
+  /** Pointer, wheel and keys → the device. */
+  const inputEnabled = appleInputAllowed(state) && !inspectOn;
   const input = useAppleDeviceInput({
     deviceUdid,
     laneId,
     chatSessionId: sessionId,
-    enabled: appleInputAllowed(state) && !inspectOn,
+    enabled: inputEnabled,
     runtimePinRef,
+    pinKey: runtimePin.key,
+    stream,
     onError: setError,
   });
 
@@ -1009,7 +1007,8 @@ function AppleDevicePaneOnMachine({
     held: duoHeld ? appleOrientationFamily(duoHeld) : null,
     tableMode: duoTent,
   });
-  const duoLiveScreen = appleDuoScreenName(duoPosture?.activeScreenId);
+  const duoScreenId = duoCapable ? appleDuoScreenOn(duoPosture, stream.frameMeta) : null;
+  const duoLiveScreen = appleDuoScreenName(duoScreenId);
   /** Whether the live panel's picture runs wide (both framebuffers are portrait). */
   const duoWide = duoPosture?.displayOrientation
     ? appleOrientationFamily(duoPosture.displayOrientation) === "landscape"
@@ -1025,7 +1024,7 @@ function AppleDevicePaneOnMachine({
         enabled: true,
         angle: duoState.pose.angle,
         model: duoModel,
-        activeScreenId: duoPosture?.activeScreenId ?? null,
+        activeScreenId: duoScreenId,
         physicalOrientation: duoPosture?.orientation ?? null,
         tableMode: duoTent,
         onHingeChange: (angle) => {
@@ -1035,7 +1034,7 @@ function AppleDevicePaneOnMachine({
       }
     : undefined;
   // The posture is null for a device without a hinge, which draws as held.
-  const displayOrientation = appleDuoDisplayOrientation(orientation, duoPosture);
+  const displayOrientation = appleDuoDisplayOrientation(orientation, duoPosture, stream.frameMeta);
 
   /* ── 3D renders ────────────────────────────────────────────────────────── */
 
@@ -1191,7 +1190,7 @@ function AppleDevicePaneOnMachine({
                * The input hook already refuses to send while inspecting
                * (`enabled` above); this is the other half of that gate.
                */
-              interactive={appleInputAllowed(state) && !inspectOn}
+              interactive={inputEnabled}
               duo={duoProps}
               rendererRef={rendererRef}
               onDeviceInput={input.send}
@@ -1212,6 +1211,9 @@ function AppleDevicePaneOnMachine({
               onReaderStatus={stream.handleReaderStatus}
               onDimensions={stream.handleDimensions}
               onFrame={stream.noteFrame}
+              onFrameMeta={stream.handleFrameMeta}
+              onNote={showDuoNote}
+              playerRef={stream.playerRef}
               frames={stream.frames}
               onThreeUnavailable={handleThreeUnavailable}
               renderScreenOverlay={renderInspectOverlay}

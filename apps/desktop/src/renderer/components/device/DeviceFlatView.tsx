@@ -3,7 +3,7 @@
 // mapping, keyboard forwarding from a focused `role="application"` surface,
 // and (round 5 §V1) the `rotation`/`sideways` handling that draws the raw
 // PORTRAIT framebuffer inside a transposed landscape box.
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type WheelEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type WheelEvent } from "react";
 import type { DeviceOrientation } from "../../../shared/types/deviceOrientation";
 import { cn } from "../ui/cn";
 import { noteDeviceInput } from "./deviceInputSignal";
@@ -379,7 +379,9 @@ export function DeviceFlatView({
     return { ...box, scale: contentSize.width / box.width, rotation };
   }, [box, contentSize, rotation]);
 
-  useEffect(() => {
+  // Before the paint: the host places the picture by this, and a turn painted
+  // a frame late is the picture on its side.
+  useLayoutEffect(() => {
     onGeometryChange?.(geometry);
   }, [geometry, onGeometryChange]);
 

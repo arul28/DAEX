@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { cn } from "../ui/cn";
 import {
   createH264StreamPlayer,
+  type H264StreamPlayer,
   type H264StreamSource,
   type H264StreamStatus,
 } from "./h264StreamPlayer";
+import type { VideoFrameMeta } from "./videoRecordParser";
 
 /**
  * The live H.264 picture: a canvas over `createH264StreamPlayer`. The Apple
@@ -32,6 +34,12 @@ export type H264StreamViewProps = {
   onCanvas?: (canvas: HTMLCanvasElement | null) => void;
   /** Fired once per frame actually drawn. See `H264StreamPlayerOptions.onFrame`. */
   onFrame?: () => void;
+  /** See `H264StreamPlayerOptions.onFrameMeta`. */
+  onFrameMeta?: (meta: VideoFrameMeta | null) => void;
+  /** See `H264StreamPlayerOptions.onNote`. */
+  onNote?: (note: Record<string, unknown>) => void;
+  /** The player that runs now, for live input on its socket. */
+  playerRef?: MutableRefObject<H264StreamPlayer | null>;
 };
 
 export function H264StreamView({
@@ -44,6 +52,9 @@ export function H264StreamView({
   onDimensions,
   onCanvas,
   onFrame,
+  onFrameMeta,
+  onNote,
+  playerRef,
 }: H264StreamViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [status, setStatus] = useState<H264StreamStatus>("connecting");
@@ -55,6 +66,10 @@ export function H264StreamView({
   dimensionsRef.current = onDimensions;
   const frameRef = useRef(onFrame);
   frameRef.current = onFrame;
+  const frameMetaRef = useRef(onFrameMeta);
+  frameMetaRef.current = onFrameMeta;
+  const noteRef = useRef(onNote);
+  noteRef.current = onNote;
   const sourceRef = useRef(source);
   sourceRef.current = source;
 
@@ -90,9 +105,15 @@ export function H264StreamView({
       onStatus: report,
       onDimensions: (size) => dimensionsRef.current?.(size),
       onFrame: () => frameRef.current?.(),
+      onFrameMeta: (meta) => frameMetaRef.current?.(meta),
+      onNote: (note) => noteRef.current?.(note),
     });
-    return () => player.stop();
-  }, [kind, url, bearerToken, subscribe, reconnectNonce, streamName, streamGoneCode]);
+    if (playerRef) playerRef.current = player;
+    return () => {
+      if (playerRef?.current === player) playerRef.current = null;
+      player.stop();
+    };
+  }, [kind, url, bearerToken, subscribe, reconnectNonce, streamName, streamGoneCode, playerRef]);
 
   return (
     <canvas
