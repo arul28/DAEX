@@ -192,12 +192,12 @@ describePosix("laneEnvironmentService setup steps", () => {
 const LEFT_JOB = `
 import fs from "node:fs";
 const name = process.argv[2];
-fs.writeFileSync(name + ".pid", String(process.pid));
+fs.writeFileSync(name + ".pid.part", String(process.pid));
+fs.renameSync(name + ".pid.part", name + ".pid");
 console.log("up " + name);
 setInterval(() => {
   if (!fs.existsSync(name + ".say")) return;
   const word = fs.readFileSync(name + ".say", "utf8");
-  if (!word) return;
   fs.rmSync(name + ".say");
   process.stdout.write(word + " ".repeat(1 << 20) + "\\n", (error) => { if (!error) fs.writeFileSync(name + ".said", word); });
 }, 10);
@@ -212,25 +212,33 @@ process.exitCode = Number(process.argv[3]);
 /** The platform shell's own way to leave a process running. */
 const shellLeavesJob = (name: string) => (process.platform === "win32" ? `start /b node job.mjs ${name}` : `node job.mjs ${name} &`);
 
+/** The real one: the suite below fakes the service's timers. */
+const realSetTimeout = setTimeout;
+
 describe("a setup command that leaves a process running", () => {
   let f: ReturnType<typeof fixture>;
   let service: ReturnType<ReturnType<typeof fixture>["make"]>;
   const spawned: ChildProcess[] = [];
   const onSpawn = (message: unknown) => { spawned.push((message as { process: ChildProcess }).process); };
   const file = (name: string) => path.join(f.worktreePath, name);
+  /** Whole at once: the job must never read half a word. */
+  const say = (name: string, word: string) => {
+    fs.writeFileSync(file(`${name}.say.part`), word);
+    fs.renameSync(file(`${name}.say.part`), file(`${name}.say`));
+  };
   // The files and processes are real: only the service's own timers are fake.
   const until = async (what: string, check: () => boolean) => {
     const giveUpAt = Date.now() + 15_000;
     while (!check()) {
       if (Date.now() > giveUpAt) throw new Error(`Never came: ${what}`);
-      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => realSetTimeout(resolve, 5));
     }
   };
   /** The shell of `line` has exited, its job is up, and the service has read that. */
   const leftBehind = async (line: string, name: string) => {
     const shell = () => spawned.find((child) => child.spawnargs?.some((arg) => arg.includes(line)));
     await until(`the shell of "${line}"`, () => shell() !== undefined);
-    if (shell()!.exitCode === null) await once(shell()!, "exit");
+    if (shell()!.exitCode === null && shell()!.signalCode === null) await once(shell()!, "exit");
     await until(`"up ${name}"`, () => service.getProgress(LANE_ID)?.steps[0]?.detail === `up ${name}`);
   };
 
@@ -249,9 +257,12 @@ describe("a setup command that leaves a process running", () => {
     spawned.length = 0;
     for (const name of fs.readdirSync(f.worktreePath).filter((entry) => entry.endsWith(".pid"))) {
       const pid = Number(fs.readFileSync(file(name), "utf8"));
-      const alive = () => { try { return process.kill(pid, 0); } catch { return false; } };
-      if (alive()) process.kill(pid, "SIGKILL");
-      await until(`the end of process ${pid}`, () => !alive());
+      // 0 is this test run's own group.
+      if (!(pid > 0)) throw new Error(`No process number in ${name}`);
+      /** False when the process has ended. */
+      const signal = (sent: NodeJS.Signals | 0) => { try { return process.kill(pid, sent); } catch { return false; } };
+      signal("SIGKILL");
+      await until(`the end of process ${pid}`, () => !signal(0));
     }
   });
 
@@ -267,7 +278,7 @@ describe("a setup command that leaves a process running", () => {
     expect(step.commands?.map((command) => command.status)).toEqual(["completed", "failed"]);
     expect(step.error).toContain("exited with code 7");
 
-    for (const name of ["server", "detached"]) fs.writeFileSync(file(`${name}.say`), "again");
+    for (const name of ["server", "detached"]) say(name, "again");
     await until("both prints after the end", () => ["server", "detached"].every((name) => fs.existsSync(file(`${name}.said`))));
   });
 
@@ -278,7 +289,7 @@ describe("a setup command that leaves a process running", () => {
     await leftBehind(line, "job");
     for (const word of ["one", "two"]) {
       vi.advanceTimersByTime(59_000);
-      fs.writeFileSync(file("job.say"), word);
+      say("job", word);
       await until(`"${word}"`, () => service.getProgress(LANE_ID)?.steps[0]?.detail === word);
     }
     vi.advanceTimersByTime(59_000);

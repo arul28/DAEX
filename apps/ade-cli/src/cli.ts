@@ -36521,6 +36521,7 @@ async function runServe(
         ]);
         const { busy, reasons, waitingOnPerson } = cloudKeepAwakeModule.decideCloudBusy({
           ...facts,
+          setupRunning: cloudKeepAwakeModule.cloudReadySetupRunning(layout.adeDir),
           holds: [
             ...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir),
             ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : []),

@@ -43,6 +43,7 @@ export const MOVE_DELETE_WAITS_FOR = {
   chat: true,
   agent_cli: true,
   shell_agent_cli: true,
+  setup: true,
   lane_setup: true,
   lane_launch: true,
   first_clone: true,
@@ -104,6 +105,7 @@ const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set<CloudBusyR
 const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set<CloudBusyReason>([
   "terminal",
   "shell_agent_cli",
+  "setup",
   "lane_setup",
   "move",
   "copy",
@@ -274,6 +276,7 @@ export type CloudBusyChat = {
 export type CloudBusyFacts = {
   chats: CloudBusyChat[];
   terminals: CloudBusyTerminal[];
+  setupRunning: boolean;
   /**
    * New-lane launches still setting up (fetch, checkout, environment). They
    * run git and setup commands outside any terminal or chat turn.
@@ -421,7 +424,7 @@ export function cloudChatWorks(chat: CloudBusyChat, now: number): boolean {
 
 /**
  * The busy list. Busy: a running chat turn, a real running command, an agent CLI
- * actually working, a new lane setting up, first clone, move, copy, resize. Idle: a shell at its
+ * actually working, setup, a new lane setting up, first clone, move, copy, resize. Idle: a shell at its
  * prompt, an agent CLI at its prompt, a chat waiting on approval (answering wakes
  * it) with no subagent still at work, and a command or turn with no output and
  * no touch for an hour. A
@@ -440,6 +443,7 @@ export function decideCloudBusy(
     const reason = terminalBusyReason(terminal, now);
     if (reason) reasons.add(reason);
   }
+  if (facts.setupRunning) reasons.add("setup");
   if ((facts.laneSetups ?? 0) > 0) reasons.add("lane_setup");
   if ((facts.watchedTerminals ?? 0) > 0) reasons.add("terminal_watch");
   for (const hold of facts.holds) reasons.add(hold);
@@ -448,7 +452,7 @@ export function decideCloudBusy(
 
 export type CloudKeepAwakeBusy = {
   busy: boolean;
-  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "unknown" (a read that failed, or a project still opening at the brain's start). */
+  /** What is running, for the state file and logs: "chat", "terminal", "agent_cli", "shell_agent_cli" (one started by hand in a shell), "disk_grow_command" (an `ade` command waiting on its own disk grow), "terminal_watch" (a live terminal a chat watches), "waiting_on_person" (a DAEX Cloud Mac holding a chat's approval card, {@link CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS}), "setup", "lane_setup", "move", "copy", "first_clone", "lane_launch", "schedule", "in_use", "cloud_phone" (a live cloud iPhone this brain drives), "unknown" (a read that failed, or a project still opening at the brain's start). */
   reasons: string[];
   /** When the machine's next timer is due (a scheduled wake-up, an automation), or null. */
   nextWakeAt?: number | null;
@@ -765,13 +769,15 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   const heldReasons = new Map<string, { since: number; lastSeenAt: number; reported: boolean }>();
   /** One check's reasons (none at a wake: every hold ended with the sleep). */
   const noteHeldReasons = (reasons: readonly string[], at: number): void => {
+    // A hold file can hold any text, so the line names only the reasons DAEX knows.
+    const named = (reason: string): string => (Object.hasOwn(MOVE_DELETE_WAITS_FOR, reason) ? reason : "other");
     const report = (reason: string, held: { since: number; lastSeenAt: number }, ended: boolean): void => {
       options.logger?.warn("cloud.long_hold", {
-        reason,
+        reason: named(reason),
         since: new Date(held.since).toISOString(),
         minutes: Math.round((held.lastSeenAt - held.since) / 60_000),
         ended,
-        otherReasons: [...heldReasons.keys()].filter((other) => other !== reason),
+        otherReasons: reasons.filter((other) => other !== reason).map(named),
       });
     };
     for (const [reason, held] of heldReasons) {
@@ -1711,4 +1717,21 @@ export function cloudBusyHolds(adeHome: string, now: number = Date.now()): strin
     }
   }
   return reasons;
+}
+
+/** The desktop that starts the setup job waits 30 minutes for it at most. */
+const CLOUD_READY_SETUP_COUNTS_MS = 60 * 60_000;
+
+/**
+ * The template's setup job is running (`$ADE_HOME/ready/job.sh`, which the entrypoint runs). Only an older
+ * ADE's ready machines wrote one; ADE no longer does, so on a new computer this is false.
+ * It counts for an hour after its start: a job that was cut off never writes `job.exit`, and it would keep
+ * the computer awake for good.
+ * Remove after 2026-12-31, with the template's `ready/job.sh` hook
+ * (`infra/ade-cloud/template/ade-entrypoint.sh`): by then no computer an older ADE prepared is left.
+ */
+export function cloudReadySetupRunning(adeHome: string, now: number = Date.now()): boolean {
+  const dir = path.join(adeHome, "ready");
+  const started = fs.statSync(path.join(dir, "job.started"), { throwIfNoEntry: false });
+  return started !== undefined && now - started.mtimeMs < CLOUD_READY_SETUP_COUNTS_MS && !fs.existsSync(path.join(dir, "job.exit"));
 }

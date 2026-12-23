@@ -87,7 +87,7 @@ export IS_SANDBOX=1
 # Check for a resume (a wake from sleep) every second instead of every 15, so
 # the brain reconnects to the relay right after the provider wakes the machine.
 export ADE_SUSPEND_GAP_TICK_MS=1000
-mkdir -p "$ADE_HOME/sock" "$ADE_HOME/logs"
+mkdir -p "$ADE_HOME/sock" "$ADE_HOME/logs" "$ADE_HOME/ready"
 sudo -n /usr/local/bin/ade-entrypoint.sh --root-setup 2>/dev/null || true
 # Default Node.js heap cap sized to this cloud box's RAM + swap (including zram)
 # so Node builds (vite, next, tsc, vitest, eslint) in any user project run GC
@@ -119,6 +119,22 @@ if [ -d /opt/android-sdk/platform-tools ]; then
   export ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk
   export PATH="$PATH:/opt/android-sdk/platform-tools:/opt/android-sdk/emulator"
 fi
+
+# A ready machine's setup (clone, install, start the project's services) runs
+# here rather than over exec, so what it starts is part of this process tree
+# and survives a sleep. ADE writes `job.sh`; this runs it once and records the
+# exit code. See cloudReadyMachines.ts.
+jobs="$ADE_HOME/ready"
+(
+  while true; do
+    if [ -f "$jobs/job.sh" ] && [ ! -f "$jobs/job.started" ]; then
+      date +%s > "$jobs/job.started"
+      ( cd "$HOME" && sh "$jobs/job.sh" ) > "$jobs/job.log" 2>&1 < /dev/null
+      echo $? > "$jobs/job.exit"
+    fi
+    sleep 1
+  done
+) &
 
 # This loop is the brain's supervisor. `ade brain update` (and any brain
 # restart) reads this to stop the brain and let the loop start it again,

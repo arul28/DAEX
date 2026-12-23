@@ -2046,7 +2046,7 @@ describe("cloud busy terminals", () => {
     ["`ade cloud resize --request`, which grows nothing itself: a command", terminal({ foreground: "node", foregroundArgs: ["node", "cli.cjs", "cloud", "resize", "--request", "--size", "large"] }), ["terminal"]],
     ["a command untouched for an hour: idle", terminal({ foreground: "sleep", foregroundArgs: ["sleep", "9999"], lastOutputAt: now - 61 * 60_000 }), []],
   ])("%s", (_label, busyTerminal, reasons) => {
-    const decided = decideCloudBusy({ chats: [], terminals: [busyTerminal], holds: [] }, now);
+    const decided = decideCloudBusy({ chats: [], terminals: [busyTerminal], setupRunning: false, holds: [] }, now);
 
     expect(decided.reasons).toEqual(reasons);
     expect(decided.busy).toBe(reasons.length > 0);
@@ -2059,7 +2059,7 @@ describe("cloud busy terminals", () => {
     ["subagents at work", { backgroundWork: true, lastActivityAt: now }, true],
     ["subagents silent for an hour", { backgroundWork: true, lastActivityAt: now - 61 * 60_000 }, false],
   ])("a chat waiting on the person with %s", (_label, chat, busy) => {
-    expect(decideCloudBusy({ chats: [{ waitingOnPerson: true, ...chat }], terminals: [], holds: [] }, now))
+    expect(decideCloudBusy({ chats: [{ waitingOnPerson: true, ...chat }], terminals: [], setupRunning: false, holds: [] }, now))
       .toEqual({ busy, reasons: busy ? ["chat"] : [], waitingOnPerson: true });
   });
 
@@ -2069,9 +2069,9 @@ describe("cloud busy terminals", () => {
     ["at its prompt", terminal({ atPrompt: true })],
     ["quiet for an hour", terminal({ foreground: "sleep", foregroundArgs: ["sleep", "9999"], lastOutputAt: now - 61 * 60_000 })],
   ])("a watched terminal %s keeps the computer up", (_label, busyTerminal) => {
-    expect(decideCloudBusy({ chats: [], terminals: [busyTerminal], watchedTerminals: 1, holds: [] }, now).reasons)
+    expect(decideCloudBusy({ chats: [], terminals: [busyTerminal], watchedTerminals: 1, setupRunning: false, holds: [] }, now).reasons)
       .toEqual(["terminal_watch"]);
-    expect(decideCloudBusy({ chats: [], terminals: [busyTerminal], watchedTerminals: 0, holds: [] }, now).busy)
+    expect(decideCloudBusy({ chats: [], terminals: [busyTerminal], watchedTerminals: 0, setupRunning: false, holds: [] }, now).busy)
       .toBe(false);
   });
 });
@@ -2781,7 +2781,7 @@ describe("cloud Mac drive care", () => {
 
   it.each<[string, string[], boolean, { minutesAgo: number; held: boolean } | null]>([
     ["a drive with room", [], false, null],
-    ["a setup in progress", ["lane_setup"], false, null],
+    ["a setup in progress", ["setup"], false, null],
     ["a low drive", ["chat"], true, null],
     // The last run, from its report on the drive (a restart keeps it): an hour apart, or 10 minutes after one a running tool held.
     ["a low drive 11 minutes after a run that left nothing", ["chat"], false, { minutesAgo: 11, held: false }],

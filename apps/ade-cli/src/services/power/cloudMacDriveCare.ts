@@ -729,7 +729,7 @@ export function createCloudMacDriveCare(options: {
         const space = readSpace(drive);
         if (space) warnIfLower(space);
         // A setup may be installing into these caches right now.
-        if (running || reasons.includes("lane_setup")) return null;
+        if (running || reasons.includes("setup") || reasons.includes("lane_setup")) return null;
         if (lastRunAt == null) {
           const last = readLastRun();
           lastRunAt = last?.at ?? null;

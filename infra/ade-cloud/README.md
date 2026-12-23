@@ -36,9 +36,12 @@ Debian 12, and its main process is the ADE brain.
   dockerd as root through a single sudoers rule (`ade-entrypoint.sh
   --root-setup`), after loading the netfilter modules the VM kernel ships
   unloaded; a sandboxed box (gVisor) skips it. It also sets `IS_SANDBOX=1`
-  and `ADE_SUSPEND_GAP_TICK_MS=1000`. The root step also keeps Supabase's
-  ports (54320-54329) out of the kernel's range for outgoing connections, so a
-  busy setup can not take one before Docker binds it.
+  and `ADE_SUSPEND_GAP_TICK_MS=1000`. It still runs a setup job that an
+  older ADE wrote (`$ADE_HOME/ready/job.sh`) inside its own process tree, so
+  what the setup starts survives sleep; current ADE writes none. The root step
+  also keeps Supabase's ports (54320-54329) out of the kernel's range for
+  outgoing connections, so a busy setup can not take one before Docker binds
+  it.
 - The Android SDK for the Android tool on a VM (`/opt/android-sdk`:
   platform-tools, emulator, cmdline-tools, the API 34 x86_64 image). The
   entrypoint sets `ANDROID_HOME`, and the root step gives `/dev/kvm` to group

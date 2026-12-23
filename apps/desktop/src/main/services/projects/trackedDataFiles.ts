@@ -20,7 +20,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
-import { ADE_LAYOUT_DEFINITIONS, buildAdeGitignore } from "../../../shared/adeLayout";
+import { buildAdeGitignore } from "../../../shared/adeLayout";
 import { foldsCase } from "../../../shared/pathCase";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { knownGitExecutable, resolveGitExecutable, runGit } from "../git/git";
@@ -47,11 +47,9 @@ type KnownFiles = {
   /** Null when git could not say. */
   files: ReadonlySet<string> | null;
   at: number;
-  /** What `gitShows` heard from git, and what it heard it for. */
-  shows?: { rules: string; answer: GitShows };
+  /** What `gitWouldShowSecrets` heard from git, and what it heard it for. */
+  shows?: { rules: string; answer: boolean };
 };
-/** What a commit of everything would carry of DAEX's own files in the data folder: the person's keys come before the rest. */
-type GitShows = "nothing" | "state" | "keys";
 const known = new Map<string, KnownFiles>();
 
 /** The kept answer for this index; none when a failed read is older than a minute. */
@@ -190,6 +188,8 @@ export function gitWouldShow(projectRoot: string, target: string): boolean {
 
 /** Rules an older build wrote in the data folder's `.gitignore`; they show none of these. */
 const RETIRED_SHOW_RULES = ["!ade.yaml", "!cto/", "!cto/identity.yaml"];
+/** Every rule a build of DAEX wrote in the data folder's `.gitignore`. */
+const DAEX_RULES: ReadonlySet<string> = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
 /** What a commit of everything must never carry. */
 const NEVER_IN_GIT = [
   "secrets/key.json",
@@ -203,22 +203,17 @@ const NEVER_IN_GIT = [
   "local.yaml",
   "ade.db",
 ];
-/** The rest of DAEX's own state: one file for each place, and one with a name that no list of today's names has. */
-const DAEX_STATE = [
-  ...ADE_LAYOUT_DEFINITIONS.filter((entry) => entry.kind === "ignored")
-    .map((entry) => (entry.pathType === "file" ? entry.relativePath : `${entry.relativePath}/state`)),
-  "cto/state",
-  "state",
-];
 
-/** The texts of the two `.gitignore` files that decide it: the project's and the data folder's. */
-const ignoreTexts = (projectRoot: string, adeDir: string): string[] => [projectRoot, adeDir].map((dir) => {
-  try {
-    return fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
-  } catch {
-    return "";
-  }
-});
+/**
+ * Whether a data folder's `.gitignore` with this text hides all of DAEX's
+ * state, also state a later build adds: `*` hides everything, and nothing is
+ * taken back in but what DAEX's own rules share. No other ignore file can win
+ * over it: git gives the deepest one the last word.
+ */
+export function hidesAllState(ignoreText: string): boolean {
+  const lines = ignoreText.split(/\r?\n/).map((line) => line.trimEnd());
+  return lines.includes("*") && lines.every((line) => !line.startsWith("!") || DAEX_RULES.has(line));
+}
 
 /**
  * Whether the repository's own ignore rules let git see the person's keys and
@@ -230,48 +225,38 @@ const ignoreTexts = (projectRoot: string, adeDir: string): string[] => [projectR
  */
 export function gitWouldShowSecrets(projectRoot: string, adeDir: string, excluded: boolean): boolean {
   if (!resolveGitMetadataDirectory(projectRoot)) return true;
-  const usual = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
-  const texts = ignoreTexts(projectRoot, adeDir);
-  if (excluded && !texts.some((text) => text.split(/\r?\n/).some((line) => line.startsWith("!") && !usual.has(line.trim())))) return false;
-  return gitShows(projectRoot, adeDir, [excluded, ...texts].join("\0")) === "keys";
-}
-
-/**
- * Whether git already hides all of DAEX's own files in `adeDir`: the keys and
- * every other state, also state a later build adds. False also when git could
- * not say.
- */
-export function gitHidesAllState(projectRoot: string, adeDir: string): boolean {
-  return gitShows(projectRoot, adeDir, [false, ...ignoreTexts(projectRoot, adeDir)].join("\0")) === "nothing";
-}
-
-/** Asks git, once for the same `rules` and index. "keys" also when git could not say. */
-function gitShows(projectRoot: string, adeDir: string, rules: string): GitShows {
+  const texts = [projectRoot, adeDir].map((dir) => {
+    try {
+      return fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
+    } catch {
+      return "";
+    }
+  });
+  if (excluded && !texts.some((text) => text.split(/\r?\n/).some((line) => line.startsWith("!") && !DAEX_RULES.has(line.trim())))) return false;
   const tracked = trackedDataFiles(projectRoot);
-  if (!tracked) return "keys";
+  if (!tracked) return true;
   const index = indexIdentity(projectRoot);
   const kept = index === null ? null : knownFiles(projectRoot, index);
+  const rules = [excluded, ...texts].join("\0");
   if (kept?.shows?.rules === rules) return kept.shows.answer;
   // An ignore rule does nothing for a file the repository tracks.
-  const asked = [...NEVER_IN_GIT, ...DAEX_STATE].filter((file) => !tracked.has(comparable(`${path.basename(adeDir)}/${file}`)));
+  const asked = NEVER_IN_GIT.filter((file) => !tracked.has(comparable(`${path.basename(adeDir)}/${file}`)));
   let heard: SpawnSyncReturns<string>;
   try {
     // From inside the folder: git answers nothing behind a link or a submodule from the project's root.
     heard = runGitNow(fs.realpathSync(adeDir), ["check-ignore", "--no-index", "-z", "--stdin"], asked.map((file) => `${file}\0`).join(""));
   } catch (error) {
     reportUnreadable("check_ignore", projectRoot, getErrorMessage(error));
-    return "keys";
+    return true;
   }
   // A link to a folder that is in no repository: nothing behind it can be committed, until someone makes one there.
-  if (heard.status === 128 && /not a git repository/i.test(heard.stderr)) return "nothing";
+  if (heard.status === 128 && /not a git repository/i.test(heard.stderr)) return false;
   // 0: some are ignored, 1: none is.
   if (heard.error || (heard.status !== 0 && heard.status !== 1)) {
     reportUnreadable("check_ignore", projectRoot, heard.error?.message ?? heard.stderr.trim());
-    return "keys";
+    return true;
   }
-  const hidden = new Set(heard.stdout.split("\0"));
-  const shown = asked.filter((file) => !hidden.has(file));
-  const answer = shown.length === 0 ? "nothing" : shown.some((file) => NEVER_IN_GIT.includes(file)) ? "keys" : "state";
+  const answer = heard.stdout.split("\0").filter(Boolean).length < asked.length;
   if (kept) kept.shows = { rules, answer };
   return answer;
 }
