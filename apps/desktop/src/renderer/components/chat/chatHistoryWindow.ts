@@ -14,6 +14,7 @@ import {
   recordAgentChatLiveAppend,
 } from "../../../shared/chatHistoryMerge";
 import { retainUnresolvedApprovalRequests } from "../../../shared/chatPendingInputRetention";
+import { messageAlignedSnapshotStart } from "../../../shared/chatSnapshotBoundary";
 import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import { isParentVisibleTranscriptEnvelope, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
@@ -257,7 +258,20 @@ export function trimChatEventHistory(
     }
     keptBytesAtByteStart = estimatedBytes;
   }
-  const start = Math.max(countStart, byteStart);
+  let start = Math.max(countStart, byteStart);
+  if (start <= 0) return events;
+  // Never slice mid-assistant-message (or mid-scene fence) when trimming a
+  // background or oversized window: extend backward to the start of the
+  // leading reply within a bounded extra budget.
+  const alignBudget = Number.isFinite(maxBytes)
+    ? Math.max(64 * 1024, Math.floor(maxBytes / 2))
+    : 512 * 1024;
+  start = messageAlignedSnapshotStart(
+    events,
+    start,
+    alignBudget,
+    (index) => estimatedChatEventResidentBytes(events[index]!),
+  );
   if (start <= 0) return events;
   const sliced = events.slice(start);
   const retained = retainUnresolvedApprovalRequests(events, sliced);
@@ -560,6 +574,21 @@ function sitsAtLaterSend(held: AgentChatEventEnvelope, send: AgentChatEventEnvel
     && eventTimeOrder(send, held) <= 0;
 }
 
+/**
+ * An older page at the resident cap makes room by dropping the newest rows.
+ * It may only drop rows the reader is not looking at: those after `roomFrom`,
+ * the time of the first row past what is on screen or close below it
+ * (null: the end of the chat is that close, so nothing may go).
+ *
+ * A turn of many megabytes can fold to one row. The top and the end of the
+ * chat are then on screen together, and a page loaded for the top took the
+ * newest messages away; the way back to them loaded the next page, and the
+ * thread jumped between an old turn and the latest one.
+ */
+export function olderPageMayDrop(droppedFrom: string | null, roomFrom: number | null): boolean {
+  return droppedFrom != null && roomFrom != null && Date.parse(droppedFrom) > roomFrom;
+}
+
 export function mergeOlderChatHistoryPageWithCap(args: {
   older: AgentChatEventEnvelope[];
   existing: AgentChatEventEnvelope[];
@@ -575,13 +604,17 @@ export function mergeOlderChatHistoryPageWithCap(args: {
    * page back down to them; null when that is not known.
    */
   droppedNewerCursor: number | null;
+  /** After a capped merge: the time of the oldest row it dropped (`olderPageMayDrop`). */
+  droppedFrom: string | null;
 } {
   const merged = prependOlderChatHistoryPage(args.older, args.existing, args.dedupeAll);
   const events = trimChatEventHistoryFromStart(merged, args.maxEvents, args.maxBytes);
   const hitResidentCap = events.length < merged.length;
+  const kept = hitResidentCap ? new Set(events) : null;
   return {
     events,
     hitResidentCap,
+    droppedFrom: kept ? merged.find((entry) => !kept.has(entry))?.timestamp ?? null : null,
     droppedNewerCursor: hitResidentCap ? newerHistoryCursorAfterTailTrim(merged, events) : null,
   };
 }
@@ -1007,6 +1040,8 @@ export async function readOlderHistoryBatch(args: {
   for (let attempt = 0; attempt < maxPages; attempt += 1) {
     const page = await args.readPage(currentOffset);
     if (!args.isCurrent()) return null;
+    // A full window drops its newest rows for this page: their place lets it page back down.
+    noteChatHistoryRowOffsets(page.events, page.envelopeStartOffsets);
     if (page.unavailable === true) {
       throw new Error("Chat runtime is temporarily unavailable.");
     }

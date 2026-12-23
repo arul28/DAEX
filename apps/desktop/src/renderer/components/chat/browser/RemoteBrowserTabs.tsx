@@ -7,13 +7,14 @@
  * chat runs on another machine and its agent used *that* machine's browser —
  * a chat started from the phone, a Mac Studio doing the dev work — its tabs
  * are listed under one button named for that machine, at the end of the tab
- * strip, so they never read as this computer's tabs. Picking one streams it: a few
- * frames a second, only while you watch (each poll renews a short watch on
- * that machine; stop polling and it stops capturing). Two buttons sit on the
- * picture:
+ * strip, so they never read as this computer's tabs. Picking one streams it as
+ * live video, only while you watch. A machine that has no live video sends a
+ * few pictures a second instead (each poll renews a short watch there; stop
+ * polling and it stops capturing). Two buttons sit on the picture:
  *
- * - **Take over**: your clicks, scrolls and typing go to that tab. The tab
- *   becomes yours, so ADE will not close it on its own.
+ * - **Take over**: your pointer, scrolls and typing go to that tab, over the
+ *   video's own socket. The tab becomes yours, so agents stop closing it.
+ *   Another device that takes over ends control here.
  * - **Open here**: load the page in this computer's browser instead (a
  *   localhost page goes through a tunnel, as any remote localhost does).
  *
@@ -41,7 +42,12 @@ import { browserHostLabel } from "../../../lib/browserUrl";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SEPARATOR_CLASS } from "../../ui/paneMenuTokens";
 import { captureBrowserFact } from "./browserAnalytics";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
-import { isInParkedSurface, observeSurfaceUnparked } from "../../../lib/parkedSurface";
+import { isInParkedSurface, observeSurfaceUnparked, usePaneOffScreen } from "../../../lib/parkedSurface";
+import { isTypingTarget } from "../../../lib/typingTarget";
+import { useToolHoldTakenHere } from "../../../state/toolHoldStore";
+import { attachLiveSurfaceInput } from "../../device/liveSurfaceInput";
+import { LiveSurfaceCanvas } from "../../device/LiveSurfaceCanvas";
+import { useLiveSurface } from "../../device/useLiveSurface";
 import { BRAND } from "../../../../shared/brand";
 
 type RemotePin = Extract<OpenProjectBinding, { kind: "remote" }>;
@@ -50,6 +56,10 @@ type RemotePin = Extract<OpenProjectBinding, { kind: "remote" }>;
 const REMOTE_TABS_POLL_MS = 5_000;
 /** Frames a second while watching. The other machine's capture loop runs at the same rate. */
 const FRAME_POLL_MS = 250;
+/** With live video on screen the poll reads only what the tab says about itself, and keeps its layout. */
+const LIVE_META_POLL_MS = 1_000;
+/** A reconnect shorter than this keeps its last picture and says nothing. */
+const RECONNECT_NOTICE_MS = 1_000;
 /** With no fresh frame for this long, the picture is called lost and input stops. */
 const FRAME_LOST_AFTER_MS = 3_000;
 /** Reads that fail in a row before the list is dropped: that machine is not answering. */
@@ -68,15 +78,25 @@ type RemoteTabsList = {
    * Before it, an empty list means "not read yet", so a watched tab is kept.
    */
   settled: boolean;
+  /** Why a settled list is empty when that machine did not list its tabs; null when it did. */
+  silence: RemoteBrowserSilence | null;
 };
 
-const UNSETTLED_REMOTE_TABS: RemoteTabsList = { tabs: [], presence: [], settled: false };
+/** `desktop`: it answers, but its app (which holds the browser) is not open. `machine`: it does not answer. */
+type RemoteBrowserSilence = "desktop" | "machine";
+
+const UNSETTLED_REMOTE_TABS: RemoteTabsList = { tabs: [], presence: [], settled: false, silence: null };
 
 export type RemoteBrowserTabsState = {
   tabs: WorkToolsBrowserTab[];
   presence: WorkToolsAgentBrowserPresence[];
+  /** The list is that machine's answer; before it, an empty list means "not read yet". */
+  settled: boolean;
+  silence: RemoteBrowserSilence | null;
   /** The tab being watched live, or null. Its viewer covers the local page. */
   watchedTabId: string | null;
+  /** The watched tab is the person's now: this window took the chat's browser over, or the agent gave them the tab for a sign-in. */
+  watchedIsYours: boolean;
   /** Watch a tab, or stop watching (null). Stable. */
   watch: (tabId: string | null) => void;
 };
@@ -90,7 +110,8 @@ export type RemoteBrowserTabsState = {
  * there, when that machine stops answering, or when the pane loses its pin:
  * the viewer covers the local page, so a watch whose viewer has nothing to
  * show would leave the pane blank. An agent of `chatSessionId` starting work
- * in a tab over there is watched once per tab, so you see what it does.
+ * in a tab over there is watched once per tab, so you see what it does; a tab
+ * it gives to you for a sign-in is watched at once.
  */
 export function useRemoteBrowserTabs(
   pin: RemotePin | null,
@@ -117,13 +138,17 @@ export function useRemoteBrowserTabs(
       timer = null;
       const readPin = pinRef.current;
       if (readPin && document.visibilityState === "visible") {
+        let silence: RemoteBrowserSilence = "machine";
         try {
           const lane = await getLaneState(laneId, readPin);
+          if (lane?.browserUnavailable === "desktop_not_attached") silence = "desktop";
           // No lane state, or no browser in it, is that machine not answering
           // for its browser right now (its desktop is busy or away), not a
           // browser with no tabs: it counts as a failed read, so a blip does
           // not end a watch.
-          const browser = lane?.browser;
+          // An open app with no pages for this owner yet is an answer: no tabs.
+          const noPagesYet = lane?.browserUnavailable === "browser_pane_not_opened" || lane?.browserUnavailable === "desktop_not_attached_for_project";
+          const browser = lane?.browser ?? (noPagesYet ? { tabs: [] } : null);
           if (!lane || !browser) throw new Error("that machine did not report its browser");
           failedReads = 0;
           if (!cancelled) {
@@ -131,11 +156,12 @@ export function useRemoteBrowserTabs(
               const tabs = browser.tabs ?? [];
               const presence = lane.agentBrowserPresence ?? [];
               const same = current.settled
+                && current.silence === null
                 && current.tabs.length === tabs.length
                 && current.tabs.every((tab, index) => tab.id === tabs[index]?.id && tab.title === tabs[index]?.title && tab.url === tabs[index]?.url)
                 && current.presence.length === presence.length
                 && current.presence.every((entry, index) => entry.chatSessionId === presence[index]?.chatSessionId && entry.tabId === presence[index]?.tabId);
-              return same ? current : { tabs, presence, settled: true };
+              return same ? current : { tabs, presence, settled: true, silence: null };
             });
           }
         } catch (error) {
@@ -146,9 +172,11 @@ export function useRemoteBrowserTabs(
             logRendererDebugEvent("built_in_browser.remote_tabs_unreachable", {
               err: error instanceof Error ? error.message : String(error),
             });
-            setList((current) => (current.settled && current.tabs.length === 0 && current.presence.length === 0
+          }
+          if (!cancelled && failedReads >= REMOTE_TABS_MAX_FAILED_READS) {
+            setList((current) => (current.settled && current.silence === silence
               ? current
-              : { tabs: [], presence: [], settled: true }));
+              : { tabs: [], presence: [], settled: true, silence }));
           }
         }
       }
@@ -177,7 +205,26 @@ export function useRemoteBrowserTabs(
     setWatchedTabId(tabId);
   }, [chatSessionId, list.presence, list.tabs]);
 
-  return { tabs: list.tabs, presence: list.presence, watchedTabId, watch };
+  const handedTabId = chatSessionId
+    ? list.tabs.find((tab) => tab.handoffReason != null && tab.ownerChatSessionId === chatSessionId)?.id ?? null
+    : null;
+  useEffect(() => {
+    if (handedTabId) setWatchedTabId(handedTabId);
+  }, [handedTabId]);
+
+  const browserHeld = useToolHoldTakenHere(chatSessionId, null, "browser") != null;
+  const watchedTab = watchedTabId == null ? null : list.tabs.find((tab) => tab.id === watchedTabId) ?? null;
+
+  return {
+    tabs: list.tabs,
+    presence: list.presence,
+    settled: list.settled,
+    silence: list.silence,
+    watchedTabId,
+    watchedIsYours: watchedTab != null
+      && (watchedTab.id === handedTabId || (browserHeld && watchedTab.ownerChatSessionId === chatSessionId)),
+    watch,
+  };
 }
 
 function hostLabel(url: string | null): string {
@@ -327,9 +374,11 @@ function sameRemoteTabFrameMeta(
 /**
  * The live picture of one tab on another machine, over the stage.
  *
- * Polls one frame at a time (never two in flight), so a slow link lowers the
- * frame rate instead of queueing. Watching is passive; Take over turns the
- * picture into an input surface until Esc or the button again. Input goes only
+ * Live video where that machine has it. Otherwise it polls one frame at a time
+ * (never two in flight), so a slow link lowers the frame rate instead of
+ * queueing. Watching is passive; Take over turns the picture into an input
+ * surface until Esc or the button again. A tab that is the person's already
+ * starts in control, and control ends with the hand back. Input goes only
  * to a picture that is fresh: with no frame for a few seconds the viewer says
  * the link is lost and stops control until frames come back. The caller keys
  * this by machine and tab, so a different tab starts from a blank picture.
@@ -338,12 +387,21 @@ export function RemoteBrowserTabViewer({
   pin,
   machineName,
   tabId,
+  laneId,
+  yours = false,
+  takeOverAbove = false,
   onClose,
   onOpenHere,
 }: {
   pin: RemotePin;
   machineName: string;
   tabId: string;
+  /** Whose tab it is: the lane, or the scout. */
+  laneId: string | null;
+  /** The tab is the person's (`watchedIsYours`): it starts in control, until the hand back. */
+  yours?: boolean;
+  /** The row above has a Take over for this tab now, so the picture needs none of its own. */
+  takeOverAbove?: boolean;
   onClose: () => void;
   onOpenHere: (url: string) => void;
 }) {
@@ -357,6 +415,15 @@ export function RemoteBrowserTabViewer({
   const imageRef = useRef<HTMLImageElement | null>(null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
+  const video = useLiveSurface({
+    target: gone ? null : { surface: "browser", tabId, laneId },
+    pin,
+    paused: usePaneOffScreen(surfaceRef, { parked: true }),
+    control: "held",
+    onControlTaken: () => setControlling(false),
+  });
+  const videoShownRef = useRef(false);
+  videoShownRef.current = video.showing;
   // The stage's size in CSS pixels, for the page's layout on that machine. A
   // ref, so a resize changes the next read without restarting the poll.
   const stageSizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -404,7 +471,9 @@ export function RemoteBrowserTabViewer({
     // stage's size goes only to one whose frame says it lays out desktop pages.
     let hostSupportsDesktopViewport = false;
     const isActiveSurface = (): boolean => {
-      if (document.visibilityState !== "visible") return false;
+      // Live video goes on behind another window (`usePaneOffScreen`), so the
+      // read that keeps its page laid out for this stage does too.
+      if (document.visibilityState !== "visible" && !videoShownRef.current) return false;
       const surfaceNode = surfaceRef.current;
       return !surfaceNode || !isInParkedSurface(surfaceNode);
     };
@@ -419,7 +488,7 @@ export function RemoteBrowserTabViewer({
       if (cancelled || !isActiveSurface()) return;
       timer = window.setTimeout(() => {
         void tick();
-      }, FRAME_POLL_MS);
+      }, videoShownRef.current ? LIVE_META_POLL_MS : FRAME_POLL_MS);
     };
     const tick = async () => {
       clearTimer();
@@ -443,9 +512,12 @@ export function RemoteBrowserTabViewer({
           const next = await read(
             {
               tabId,
+              laneId,
               maxWidth: 1_440,
               ...(viewport ? { viewport } : {}),
-              ...(ifNoneMatch ? { ifNoneMatchCapturedAt: ifNoneMatch } : {}),
+              ...(videoShownRef.current
+                ? { live: true }
+                : ifNoneMatch ? { ifNoneMatchCapturedAt: ifNoneMatch } : {}),
             },
             pinRef.current,
           );
@@ -522,7 +594,7 @@ export function RemoteBrowserTabViewer({
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") resume();
-      else clearTimer();
+      else if (!isActiveSurface()) clearTimer();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     const stopUnpark = surfaceRef.current
@@ -535,18 +607,66 @@ export function RemoteBrowserTabViewer({
       stopUnpark();
       clearTimer();
     };
-  }, [pin.key, tabId]);
+  }, [laneId, pin.key, tabId]);
 
   useEffect(() => {
-    if (controlling) surfaceRef.current?.focus();
+    // Control that starts with a hand-off never takes the caret from a message being typed.
+    if (controlling && !isTypingTarget(document.activeElement)) surfaceRef.current?.focus();
   }, [controlling]);
 
   // A closed tab or a lost link ends control; it comes back only by choice.
   // A failed load shows a message, not the page, so there is nothing to click.
-  const canControl = Boolean(snapshot?.frame) && !gone && !lost && !snapshot?.loadError;
+  const canControl = (video.showing || Boolean(snapshot?.frame)) && !gone && !lost && !snapshot?.loadError;
   useEffect(() => {
     if (!canControl) setControlling(false);
   }, [canControl]);
+  // Once per take-over: Esc or a lost link ends control, and it comes back only by choice.
+  const startedYoursRef = useRef(false);
+  useEffect(() => {
+    if (yours ? !canControl || startedYoursRef.current : !startedYoursRef.current) return;
+    startedYoursRef.current = yours;
+    setControlling(yours);
+  }, [canControl, yours]);
+
+  const { canvas: videoCanvas, needsFallback: videoUnavailable, setControl: setVideoControl, send: sendVideoInput } = video;
+  useEffect(() => {
+    if (!controlling || videoUnavailable) return undefined;
+    setVideoControl(true);
+    return () => setVideoControl(false);
+    // A tab that moved to another lane is a new live view, and it starts without control.
+  }, [controlling, laneId, setVideoControl, videoUnavailable]);
+
+  // Input goes on the video's socket. Where that machine refuses it, the
+  // commands below carry it, and that machine decides on each one.
+  const drivesVideo = video.showing && !video.controlRefused;
+  const videoInputRef = useRef(false);
+  videoInputRef.current = drivesVideo && controlling && canControl;
+  useEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return undefined;
+    return attachLiveSurfaceInput(surface, {
+      picture: () => videoCanvas,
+      enabled: () => videoInputRef.current,
+      keysOnFocus: true,
+      send: sendVideoInput,
+      onKey: (event) => {
+        if (event.key !== "Escape") return false;
+        setControlling(false);
+        return true;
+      },
+    });
+  }, [sendVideoInput, videoCanvas]);
+
+  const [slowReconnect, setSlowReconnect] = useState(false);
+  useEffect(() => {
+    if (video.phase !== "reconnecting") {
+      setSlowReconnect(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setSlowReconnect(true), RECONNECT_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [video.phase]);
+  const linkLost = lost || slowReconnect;
 
   // A lost link hides the form: an answer could not reach that machine, and
   // the form must not trap the person. It comes back with the frames.
@@ -563,26 +683,26 @@ export function RemoteBrowserTabViewer({
       ? { type: "httpAuth", challengeId: challenge.id, username: credentials.username, password: credentials.password }
       : { type: "httpAuth", challengeId: challenge.id, cancel: true };
     try {
-      const result = await sendInput({ tabId, event }, pinRef.current);
+      const result = await sendInput({ tabId, laneId, event }, pinRef.current);
       if (!result?.ok) return false;
       setAnsweredAuthId(challenge.id);
       return true;
     } catch {
       return false;
     }
-  }, [tabId]);
+  }, [laneId, tabId]);
 
   const send = useCallback((event: BuiltInBrowserRemoteInputEvent) => {
-    void window.ade?.workTools?.sendBrowserTabInput?.({ tabId, event }, pinRef.current).catch(() => {
+    void window.ade?.workTools?.sendBrowserTabInput?.({ tabId, laneId, event }, pinRef.current).catch(() => {
       // The next frame read decides whether the link is lost.
     });
-  }, [tabId]);
+  }, [laneId, tabId]);
 
   /** Where in the picture (0–1 each way) the pointer is; null outside it. */
   const fractionAt = (event: { clientX: number; clientY: number }): { x: number; y: number } | null => {
-    const image = imageRef.current;
-    if (!image) return null;
-    const rect = image.getBoundingClientRect();
+    const picture = video.showing ? videoCanvas : imageRef.current;
+    if (!picture) return null;
+    const rect = picture.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const x = (event.clientX - rect.left) / rect.width;
     const y = (event.clientY - rect.top) / rect.height;
@@ -591,17 +711,17 @@ export function RemoteBrowserTabViewer({
   };
 
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (!controlling || !canControl) return;
+    if (!controlling || !canControl || drivesVideo) return;
     const at = fractionAt(event);
     if (at) send({ type: "click", ...at });
   };
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (!controlling || !canControl) return;
+    if (!controlling || !canControl || drivesVideo) return;
     const at = fractionAt(event);
     if (at) send({ type: "scroll", ...at, deltaY: event.deltaY });
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (!controlling || !canControl) return;
+    if (!controlling || !canControl || drivesVideo) return;
     if (event.key === "Escape") {
       event.preventDefault();
       setControlling(false);
@@ -630,31 +750,33 @@ export function RemoteBrowserTabViewer({
       <div className="flex h-8 shrink-0 items-center gap-2 px-3 text-[11.5px]">
         <span
           className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-muted-fg/75"
-          title={[lost ? `Lost the link to ${machineName}` : `Watching a tab on ${machineName}`, snapshot?.title].filter(Boolean).join(" · ")}
+          title={[linkLost ? `Lost the link to ${machineName}` : `Watching a tab on ${machineName}`, snapshot?.title].filter(Boolean).join(" · ")}
         >
-          <span aria-hidden="true" className={cn("h-[6px] w-[6px] shrink-0 rounded-full", lost ? "bg-amber-400/90" : "bg-emerald-400/90")} />
-          <span className="min-w-0 truncate">{lost ? `Lost the link to ${machineName} · reconnecting…` : `Watching a tab on ${machineName}`}</span>
+          <span aria-hidden="true" className={cn("h-[6px] w-[6px] shrink-0 rounded-full", linkLost ? "bg-amber-400/90" : "bg-emerald-400/90")} />
+          <span className="min-w-0 truncate">{linkLost ? `Lost the link to ${machineName} · reconnecting…` : `Watching a tab on ${machineName}`}</span>
           {snapshot?.title ? <span className="min-w-0 truncate text-fg/80">· {snapshot.title}</span> : null}
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            if (!controlling) captureBrowserFact("remote_tab_controlled");
-            setControlling((value) => !value);
-          }}
-          disabled={!canControl}
-          aria-pressed={controlling}
-          className={cn(
-            "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2",
-            controlling ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]" : "text-fg/75 hover:bg-fg/[0.06]",
-            "disabled:opacity-40",
-            TOOLBAR_FOCUS,
-          )}
-          title={controlling ? "Stop controlling (Esc)" : `Click and type in this tab on ${machineName} from here. The tab becomes yours, so agents stop closing it.`}
-        >
-          {controlling ? <HandPointing size={12} weight="fill" /> : <CursorClick size={12} />}
-          {controlling ? "In control" : "Take over"}
-        </button>
+        {takeOverAbove && !controlling ? null : (
+          <button
+            type="button"
+            onClick={() => {
+              if (!controlling) captureBrowserFact("remote_tab_controlled");
+              setControlling((value) => !value);
+            }}
+            disabled={!canControl}
+            aria-pressed={controlling}
+            className={cn(
+              "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2",
+              controlling ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]" : "text-fg/75 hover:bg-fg/[0.06]",
+              "disabled:opacity-40",
+              TOOLBAR_FOCUS,
+            )}
+            title={controlling ? "Stop controlling (Esc)" : `Click and type in this tab on ${machineName} from here. The tab becomes yours, so agents stop closing it.`}
+          >
+            {controlling ? <HandPointing size={12} weight="fill" /> : <CursorClick size={12} />}
+            {controlling ? "In control" : "Take over"}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => url && onOpenHere(url)}
@@ -684,11 +806,18 @@ export function RemoteBrowserTabViewer({
         className={cn(
           "relative mx-2 mb-2 flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-[10px] outline-none",
           "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-fg)_8%,transparent)]",
-          controlling ? "cursor-pointer shadow-[inset_0_0_0_2px_var(--color-accent)]" : "cursor-default",
+          controlling && !drivesVideo && "cursor-pointer",
+          controlling ? "shadow-[inset_0_0_0_2px_var(--color-accent)]" : "cursor-default",
         )}
         aria-label={controlling ? `Controlling a tab on ${machineName}. Press Escape to stop.` : `Live picture of a tab on ${machineName}`}
       >
-        {frame ? (
+        {video.showing && !gone && !loadError ? (
+          <LiveSurfaceCanvas
+            canvas={videoCanvas}
+            label={`Live picture of a tab on ${machineName}`}
+            canvasClassName="max-h-full max-w-full select-none object-contain"
+          />
+        ) : frame ? (
           <img
             ref={imageRef}
             src={frame.dataUrl}

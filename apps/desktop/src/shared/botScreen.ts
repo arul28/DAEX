@@ -34,6 +34,48 @@ export function isBotsScopeRootPath(rootPath: string | null | undefined): boolea
   return typeof rootPath === "string" && rootPath.trim() === BOTS_SCOPE_ROOT_PATH;
 }
 
+/**
+ * The lane commands a scout's tools take over sync, through the one runtime
+ * command `bots.toolCall { botId, action, args }`. A home with no project open
+ * serves them too, and each runs the lane's own handler on the scout's screen,
+ * browser tabs and take-overs. The live picture of its screen is
+ * `bots.screenSubscribe`; of a tab, the lane's own ticket and control grant.
+ * The iPhone's `botToolCallActions` names the ones it sends.
+ */
+export const BOT_TOOL_ACTIONS = [
+  "macDesktop.getStatus",
+  "macDesktop.start",
+  "macDesktop.setup",
+  "macDesktop.stop",
+  "macDesktop.listWindows",
+  "macDesktop.open",
+  "macDesktop.claimWindow",
+  "macDesktop.releaseWindow",
+  "macDesktop.closeWindow",
+  "macDesktop.screenshot",
+  "macDesktop.startRecording",
+  "macDesktop.stopRecording",
+  "macDesktop.takeControl",
+  "macDesktop.returnControl",
+  "macDesktop.renewLease",
+  "macDesktop.input",
+  "workTools.getLaneState",
+  "workTools.noteWatching",
+  "workTools.readBrowserTabFrame",
+  "workTools.sendBrowserTabInput",
+  "workTools.browserStreamTicket",
+  "workTools.browserControlGrant",
+  "workTools.closeBrowserTab",
+  "workTools.listHolds",
+  "workTools.takeOver",
+  "workTools.handBack",
+] as const;
+export type BotToolAction = (typeof BOT_TOOL_ACTIONS)[number];
+
+export function isBotToolAction(action: string): action is BotToolAction {
+  return (BOT_TOOL_ACTIONS as readonly string[]).includes(action);
+}
+
 const screenPins = new Map<string, OpenProjectBinding>();
 
 /**
@@ -81,13 +123,21 @@ export type BotComputerScreenWindow = {
   minimized: boolean;
 };
 
-export type BotComputerScreen = {
-  /** The `laneId` every `mac_desktop` action takes for this screen. */
+/**
+ * Where a scout's tools live, open or not (`computerView` `owner`): what to name
+ * to start its screen, list its tabs or take one over. Homes that predate it
+ * leave it out.
+ */
+export type BotComputerSeat = {
+  /** The `laneId` every `mac_desktop` action and `work_tools.getLaneState` takes for this scout. */
   ownerId: string;
-  /** `bot`: the scout's own screen (bots scope). `lane`: a CTO's project lane screen. */
+  /** `bot`: the scout's own (bots scope). `lane`: a CTO's project lane's. */
   ownerKind: "bot" | "lane";
-  /** The runtime on the home that holds the screen (pin it with the home's machine). */
+  /** The runtime on the home that holds them (pin it with the home's machine). */
   projectId: string;
+};
+
+export type BotComputerScreen = BotComputerSeat & {
   /** "Linux Desktop", "Mac Desktop" or "Windows Desktop". */
   product: string;
   seat: DesktopSeatKind;
@@ -102,7 +152,7 @@ export type BotComputerScreen = {
 /** The screen from the seat service's status of its owner; null when it has no display. */
 export function botComputerScreenOf(
   status: Pick<MacDesktopStatus, "platform" | "display" | "windows" | "stream" | "recording" | "windowsDesktop"> | null,
-  owner: { ownerId: string; ownerKind: "bot" | "lane"; projectId: string },
+  owner: BotComputerSeat,
 ): BotComputerScreen | null {
   const display = status?.display ?? null;
   if (!status || !display || display.laneId !== owner.ownerId) return null;

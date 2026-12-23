@@ -1,20 +1,15 @@
-import { randomUUID } from "node:crypto";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, ipcMain, Notification, powerMonitor } from "electron";
 import {
-  cloudKindLabel,
-  cloudMadeByMetadata,
   type CloudAccountState,
   type CloudAgentLimits,
   type CloudComputerStatus,
-  type CloudShapeId,
   isCloudInstanceId,
   isPaidPlanId,
   cloudMachineState,
-  type CloudCreateProgress,
   type CloudMachineActionArgs,
   type CloudMachineActionKind,
   type CloudMachineActionResult,
@@ -67,7 +62,7 @@ import {
   type CloudAccessDeps,
 } from "./cloudAccess";
 import { accountAppConnection, cloudGitPreflight } from "./cloudGitCredential";
-import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
+import type { CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { openCloudApprovalWindow } from "./cloudApprovalWindow";
 import { createCloudMachines } from "./cloudMachines";
 import { registerCloudLaneBackupIpc } from "./cloudLaneBackupIpc";
@@ -75,8 +70,7 @@ import type { CloudProvider } from "./cloudProvider";
 import { setCloudAsleepCheck, setCloudRestChanged, setCloudUpdateBlocker, setCloudWakeForUse } from "./cloudWakeHook";
 import { startCloudSleepWatch } from "./cloudSleepWatch";
 import { setCloudDesktopActions } from "./cloudDesktopActions";
-import { CLOUD_STOP_FOLLOWING, copyCloudMachine, moveCloudMachine, type CloudCopyDeps } from "./cloudMachineCopy";
-import { reconnectCloudMachine } from "./cloudReconnect";
+import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { sendToAllWindows } from "./broadcast";
 import {
   CLOUD_AGENT_LIMITS_VAULT_KEY,
@@ -92,6 +86,7 @@ import { createLaneFollower } from "./cloudLaneFollow";
 import { isCloudMacId } from "./cloudComputerRules";
 import type { MachineConnector, MachineWakeResult } from "../machines/machineConnector";
 import { BRAND } from "../../../shared/brand";
+import { liveProjectWindows } from "../../projectWindows";
 
 type Logger = {
   info(event: string, meta?: Record<string, unknown>): void;
@@ -660,7 +655,15 @@ export function registerCloudIpc(args: {
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
-    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, reason: use.reason, adProof: use.adProof ?? null, ...(use.cause ? { cause: use.cause } : {}), ...(use.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use.notConnected === true }).catch((error: unknown) => {
+    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, {
+      logger,
+      reason: use.reason,
+      adProof: use.adProof ?? null,
+      ...(use.cause ? { cause: use.cause } : {}),
+      ...(use.onStarting ? { onStarting: use.onStarting } : {}),
+      notConnected: use.notConnected === true,
+      listInstances: () => machines.readInstances({ client, timeoutMs: 5_000 }),
+    }).catch((error: unknown) => {
       logger.warn("cloud.wake_for_use_failed", { error: getErrorMessage(error) });
       return null;
     });
@@ -679,23 +682,19 @@ export function registerCloudIpc(args: {
   });
 
   // A call to a sleeping computer times out on a relay tunnel that still looks
-  // open. One bounded read of the account's computers says whether that is why.
+  // open. One bounded, coalesced read of the account's computers says whether
+  // that is why, reusing recent snapshots and recording fresh reads so
+  // concurrent/subsequent checks do not stampede `/cloud/instances`.
   setCloudAsleepCheck((target) => {
     const machineKey = target.pairedMachine?.machineKey?.trim();
     if (!machineKey) return null;
     return (async () => {
       // Not a cloud computer: null, so the caller takes the normal failure path.
       if (!(await machines.knowsBox(machineKey))) return false;
-      // A read `knowsBox` just made is fresh enough: no second read in a row.
-      let instances = machines.recentInstances(5_000);
-      if (!instances) {
-        const client = await savedClient();
-        if (!client) return false;
-        instances = await Promise.race([
-          client.listInstances(),
-          new Promise<null>((resolve) => { setTimeout(() => resolve(null), 5_000).unref?.(); }),
-        ]);
-      }
+      // Keep the snapshot window tight (1.5s) so a recently-slept computer is
+      // never masked by a stale "running" cache; conditional ETag turns
+      // unchanged provider checks into cheap 304s.
+      const instances = await machines.readInstances({ maxAgeMs: 1_500, timeoutMs: 5_000 });
       if (!instances) return null;
       const instance = cloudInstanceForMachine(instances, machineKey, target.hostname);
       if (!instance) return false;
@@ -1018,8 +1017,6 @@ export function registerCloudIpc(args: {
   });
 
 
-  const creates = new Map<string, AbortController>();
-
   const copyDeps: CloudCopyDeps = {
     ...machineCreatorDeps,
     removeAccountMachine: args.removeAccountMachine,
@@ -1049,7 +1046,7 @@ export function registerCloudIpc(args: {
           body: first.body.slice(0, 160),
         });
         notification.on("click", () => {
-          const target = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
+          const target = liveProjectWindows()[0];
           if (target) {
             if (target.isMinimized()) target.restore();
             target.show();
@@ -1112,143 +1109,11 @@ export function registerCloudIpc(args: {
     },
   );
 
-  // The CLI and agents make, copy and move machines through this app (the
-  // new machine signs in through its approval window), over the desktop bridge.
+  // Forward pending out-of-chat approval cards from the runtime daemon to desktop windows.
   setCloudDesktopActions({
-    create: async (machine) => {
-      const { madeByChat, madeByAgent, ...shape } = machine;
-      const madeBy = cloudMadeByMetadata({ madeByChat, madeByAgent });
-      try {
-        const result = await createCloudMachine(machineCreatorDeps, randomUUID(), shape, () => undefined, {
-          ...(Object.keys(madeBy).length ? { metadata: madeBy } : {}),
-        });
-        args.recordMachineCreate?.(result.joined ? "completed" : "partial");
-        sendToAllWindows(IPC.cloudStatusChanged);
-        return result;
-      } catch (error) {
-        args.recordMachineCreate?.("failed");
-        throw error;
-      }
-    },
-    copy: async (input) => {
-      const result = await copyCloudMachine(copyDeps, input, () => undefined);
-      sendToAllWindows(IPC.cloudStatusChanged);
-      return result;
-    },
-    move: async (input) => {
-      const result = await moveCloudMachine(copyDeps, input, () => undefined);
-      sendToAllWindows(IPC.cloudStatusChanged);
-      return result;
-    },
     notifyExternalApprovals: (approvals) => {
       publishExternalApprovals(approvals);
     },
-  });
-
-  /**
-   * A copy or move from the machine card: answers at once and reports like a
-   * create (`cloudCreateProgress`, ending in done or failed), since a fork
-   * or a move runs for minutes. When the window that asked goes away, one
-   * run here stops, and one ADE's server runs goes on there (only this app
-   * stops following it); only Cancel (`cloudCancelCreate`) cancels that.
-   */
-  const startLongAction = (
-    event: Electron.IpcMainInvokeEvent,
-    requestId: string,
-    run: (signal: AbortSignal, send: (progress: CloudCreateProgress) => void) => Promise<{ message: string; result?: CloudCreateProgress["result"] }>,
-  ) => {
-    if (creates.has(requestId)) return { started: true };
-    const sender = event.sender;
-    const controller = new AbortController();
-    creates.set(requestId, controller);
-    const onSenderGone = () => controller.abort(CLOUD_STOP_FOLLOWING);
-    sender.once("destroyed", onSenderGone);
-    const send = (progress: CloudCreateProgress) => {
-      if (sender.isDestroyed()) return;
-      try {
-        sender.send(IPC.cloudCreateProgress, { ...progress, requestId });
-      } catch {
-        // The window closed mid-action.
-      }
-    };
-    void run(controller.signal, send).then(
-      (done) => send({ requestId, stage: "done", message: done.message, ...(done.result ? { result: done.result } : {}) }),
-      (error: unknown) => {
-        const message = getErrorMessage(error);
-        logger.warn("cloud.long_action_failed", { error: message });
-        send({ requestId, stage: "failed", message, error: message });
-      },
-    ).finally(() => {
-      creates.delete(requestId);
-      if (!sender.isDestroyed()) sender.removeListener("destroyed", onSenderGone);
-      sendToAllWindows(IPC.cloudStatusChanged);
-    });
-    return { started: true };
-  };
-
-  ipcMain.handle(IPC.cloudCopyMachine, async (event, arg: { requestId?: unknown; instanceId?: unknown; name?: unknown; shape?: unknown }) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudCopyMachine)) return { started: false };
-    const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
-    if (!isCloudInstanceId(instanceId)) throw new Error(`${BRAND.NAME} doesn't know that computer.`);
-    const requestId = typeof arg?.requestId === "string" && arg.requestId ? arg.requestId : randomUUID();
-    return startLongAction(event, requestId, async (signal, send) => {
-      const result = await copyCloudMachine(copyDeps, {
-        instanceId,
-        requestId,
-        name: typeof arg?.name === "string" ? arg.name : null,
-        shape: typeof arg?.shape === "string" ? arg.shape as CloudShapeId : null,
-      }, send, { signal });
-      args.recordMachineAction?.("copy");
-      return { message: `${result.name} is ready: a copy with the same files.`, result };
-    });
-  });
-
-  ipcMain.handle(IPC.cloudMoveMachine, async (event, arg: { requestId?: unknown; instanceId?: unknown; machineKey?: unknown; to?: unknown; shape?: unknown }) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudMoveMachine)) return { started: false };
-    const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
-    if (!isCloudInstanceId(instanceId)) throw new Error(`${BRAND.NAME} doesn't know that computer.`);
-    if (arg?.to !== "vm" && arg?.to !== "box") throw new Error("Move it to a standard or a full computer.");
-    const to = arg.to;
-    const requestId = typeof arg?.requestId === "string" && arg.requestId ? arg.requestId : randomUUID();
-    return startLongAction(event, requestId, async (signal, send) => {
-      const result = await moveCloudMachine(copyDeps, {
-        instanceId,
-        requestId,
-        to,
-        machineKey: typeof arg?.machineKey === "string" ? arg.machineKey : null,
-        shape: typeof arg?.shape === "string" ? arg.shape as CloudShapeId : null,
-      }, send, { signal });
-      args.recordMachineAction?.("move");
-      return {
-        message: result.sourceDeleted
-          ? `${result.name} is now a ${cloudKindLabel(to)}, with all its files.`
-          : `${result.name} has all its files on the new ${cloudKindLabel(to)}. ${BRAND.NAME} couldn't delete the old one; delete it from its card.`,
-        result,
-      };
-    });
-  });
-
-  ipcMain.handle(IPC.cloudReconnectMachine, async (event, arg: { requestId?: unknown; instanceId?: unknown }) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudReconnectMachine)) return { started: false };
-    const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
-    if (!isCloudInstanceId(instanceId)) throw new Error(`${BRAND.NAME} doesn't know that computer.`);
-    const requestId = typeof arg?.requestId === "string" && arg.requestId ? arg.requestId : randomUUID();
-    return startLongAction(event, requestId, async (signal, send) => {
-      const result = await reconnectCloudMachine(machineCreatorDeps, { instanceId, requestId }, send, { signal });
-      args.recordMachineAction?.("reconnect");
-      return {
-        message: result.joined ? `${result.name} is back in ${BRAND.NAME}.` : `${result.name} is signed in again. It shows up in a minute.`,
-        result,
-      };
-    });
-  });
-
-  ipcMain.handle(IPC.cloudCancelCreate, async (event, arg: { requestId?: unknown }): Promise<{ cancelled: boolean }> => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudCancelCreate)) return { cancelled: false };
-    const controller = typeof arg?.requestId === "string" ? creates.get(arg.requestId) : undefined;
-    if (!controller) return { cancelled: false };
-    controller.abort();
-    return { cancelled: true };
   });
 
   // The ADE Cloud lane launch makes its computer with these same pieces.

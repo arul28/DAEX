@@ -105,6 +105,9 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from account_lane_index_state where user_id = ?").bind(userId),
     // The model picker's favorites (model ids only).
     env.DB.prepare("delete from account_model_favorites where user_id = ?").bind(userId),
+    // DAEX Upstream: the issues it started and its place on the testers list. The pull requests are the person's own, on GitHub.
+    env.DB.prepare("delete from cloud_upstream_tasks where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_upstream_testers where user_id = ?").bind(userId),
     // The spend cap's counted turns (repository addresses, providers, costs) and day counts.
     env.DB.prepare("delete from account_spend_turns where user_id = ?").bind(userId),
     env.DB.prepare("delete from account_spend_days where user_id = ?").bind(userId),
@@ -258,8 +261,9 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     // `or ignore` only keeps a clash from failing the whole deletion.
     env.DB.prepare("update or ignore cloud_account_days set user_id = ? where user_id = ?").bind(gone, userId),
     env.DB.prepare("delete from cloud_account_days where user_id = ?").bind(userId),
-    // A deleted computer's bot link (`cloud_bot_computers`) goes: it holds the account ID, and only a live computer's counts.
+    // A deleted computer's bot/runner links go: they hold the account ID, and only live computers' count.
     env.DB.prepare("delete from cloud_bot_computers where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
+    env.DB.prepare("delete from cloud_chat_runners where user_id = ? and instance_id not in (" + liveComputers + ")").bind(userId, userId),
     // Last: the day rows above tell the live computers by the account ID.
     env.DB.prepare(`
       update cloud_computers set user_id = ?, name = null, machine_key = null, request_id = null, moving_from = null,

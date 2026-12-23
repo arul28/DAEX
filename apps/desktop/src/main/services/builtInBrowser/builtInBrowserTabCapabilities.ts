@@ -941,6 +941,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         // A phone's phone-size layout is not the person's ask either: it comes
         // off (and stays off while DevTools is open) instead of refusing.
         await remoteViewport.release(tab);
+        // Someone driving the tab from another device keeps plain clicks, which
+        // need no debugger (`builtInBrowserLiveView.ts`).
+        if (tab.debuggerHolds.has("live-input")) releaseDebuggerHold(tab, "live-input");
         if (tab.debuggerHolds.size > 0) {
           const owner = tab.debuggerHolds.has("network") ? "network" : "emulation";
           const fix = owner === "network"

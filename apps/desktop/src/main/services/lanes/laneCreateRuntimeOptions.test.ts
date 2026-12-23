@@ -69,7 +69,8 @@ async function setup(options: { fileCount?: number; fileBytes?: number; onDelete
 
 afterEach(() => {
   vi.mocked(removeTreeOffProcess).mockImplementation(removeTreeForReal);
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  // An aborted checkout's git can still write for a moment.
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 describe("laneService.create runtime options", () => {

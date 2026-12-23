@@ -375,6 +375,8 @@ final class WorkLaneToolsModel: ObservableObject {
     case toolSheet(WorkToolsSheet.Tool)
     /// Live App Control frames, when the host is streaming.
     case appControl
+    /// The browser's live picture, when the host serves one.
+    case browser
     /// A device the chat drives on another machine (`WorkToolChip.remote`).
     case remote(WorkToolChip)
   }
@@ -400,9 +402,10 @@ final class WorkLaneToolsModel: ObservableObject {
   /// The host streams App Control frames, read at the last refresh. `open`
   /// has no sync service, so the chip's target is decided from this.
   private(set) var appControlStream = false
+  private(set) var browserStream = false
   /// The last lane state the Mac answered with. A read that fails or times
   /// out keeps it, so one slow reply does not blank every chip.
-  private var lastTools: WorkToolsLaneState?
+  private(set) var lastTools: WorkToolsLaneState?
   /// The chat's work copies on other machines whose devices it drives.
   private var remoteDevices: [WorkRemoteWorkDevice] = []
   /// The last read of each of those, by namespaced lane id: the seed of a
@@ -434,7 +437,7 @@ final class WorkLaneToolsModel: ObservableObject {
     case .simulator: presented = .appleDevice
     case .android: presented = .androidDevice
     case .macDesktop: presented = macDesktopStream ? .macDesktop : .toolSheet(.macDesktop)
-    case .browser: presented = .toolSheet(.browser)
+    case .browser: presented = browserStream ? .browser : .toolSheet(.browser)
     case .appControl: presented = appControlStream ? .appControl : .toolSheet(.appControl)
     }
   }
@@ -522,6 +525,7 @@ final class WorkLaneToolsModel: ObservableObject {
       macDesktopState = tools?.macDesktop
       appControlState = tools?.appControl
       appControlStream = syncService.supportsAppControlStream
+      browserStream = syncService.supportsWorkToolsBrowserTabFrame(laneId: laneId)
       localChips = workToolChips(
         state: tools,
         appleDevice: shownApple,
@@ -622,6 +626,8 @@ final class WorkLaneToolsModel: ObservableObject {
     appControlState = state?.appControl
     // The fixture's app streams from a drawn stand-in, as a streaming host's would.
     appControlStream = state?.appControl != nil
+    lastTools = state
+    browserStream = state?.browser != nil
     localChips = workToolChips(state: state, appleDevice: appleStatus, android: androidStatus)
     publishChips()
   }
@@ -737,6 +743,8 @@ struct WorkLaneToolsPresenter: ViewModifier {
           appControl: model.appControlState,
           appControlStream: model.appControlStream,
           macDesktopStream: syncService.supportsMacDesktopStream(laneId: laneId),
+          laneState: model.lastTools,
+          browserStream: model.browserStream,
           androidStatus: model.androidStatus
         )
         #if DEBUG
@@ -745,6 +753,7 @@ struct WorkLaneToolsPresenter: ViewModifier {
         if preview != nil {
           seed.macDesktopStream = true
           seed.appControlStream = true
+          seed.browserStream = true
         }
         #endif
         duoPane?.setToolSeed(seed, chipCount: allChips.count)
@@ -785,6 +794,7 @@ struct WorkLaneToolsPresenter: ViewModifier {
         case .androidDevice: seed = .android(model.androidStatus)
         case .macDesktop: seed = .macDesktop(model.macDesktopState)
         case .appControl: seed = .appControl(model.appControlState)
+        case .browser: seed = .browser(model.lastTools)
         case .toolSheet, .remote, nil: return
         }
         model.presented = nil

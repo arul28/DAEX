@@ -63,6 +63,13 @@ import {
   type AgentEffectFingerprint,
 } from "../../../shared/agentObservation";
 import type { ComputerUseActionEffect } from "../../../shared/types/agentObservation";
+import {
+  keyMayBuy,
+  purchaseStepFor,
+  takesPayment,
+  type PurchaseCheck,
+  type PurchaseStep,
+} from "../../../shared/purchaseGuard";
 import { sleep } from "../shared/utils";
 import type { Logger } from "../logging/logger";
 import {
@@ -1011,15 +1018,75 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     }
   };
 
+  // ── A scout asks before it buys (`shared/purchaseGuard.ts`) ──────────────
+
+  const namesOf = (element: MacDesktopElement): string[] =>
+    [element.title, element.label, element.value, element.help].filter((name): name is string => Boolean(name?.trim()));
+  const pressable = (element: MacDesktopElement): boolean =>
+    /button|link|menuitem|hyperlink/i.test(element.role) || element.actions.some((action) => /press|click|invoke|jump|activate/i.test(action));
+
+  /** What the newest observation says is on the window, as one text, and the window's title. */
+  const windowText = (laneId: string, windowId: number | null) => {
+    const seen = observations.latest(laneId);
+    const elements = (seen?.elements ?? []).filter((element) => windowId == null || element.windowId == null || element.windowId === windowId);
+    return {
+      elements,
+      text: elements.flatMap(namesOf).join(" "),
+      where: seen?.windows.find((window) => window.id === windowId)?.title ?? null,
+    };
+  };
+
+  /**
+   * What a click would buy, by the names the screen last showed: the element
+   * itself, every pressable one a text target names, or the smallest ones
+   * under a point.
+   */
+  const purchaseOfClick = (
+    laneId: string,
+    target: { payload: Record<string, unknown>; element: MacDesktopElement | null },
+    text: string | null | undefined,
+  ): PurchaseStep | null => {
+    const all = observations.latest(laneId)?.elements ?? [];
+    const point = pointOf(target.payload);
+    const wanted = text?.trim().toLowerCase();
+    const hits = target.element
+      ? [target.element]
+      : wanted
+        ? all.filter((element) => pressable(element) && namesOf(element).some((name) => name.toLowerCase().includes(wanted)))
+        : point
+          ? all
+            .filter(({ frame }) => point.x >= frame.x && point.y >= frame.y && point.x < frame.x + frame.width && point.y < frame.y + frame.height)
+            .sort((a, b) => a.frame.width * a.frame.height - b.frame.width * b.frame.height)
+            .slice(0, 4)
+          : [];
+    const page = windowText(laneId, hits[0]?.windowId ?? null);
+    return purchaseStepFor({ labels: [...hits.flatMap(namesOf), text], where: page.where, text: page.text });
+  };
+
+  /**
+   * What Return or Space would buy: the focused button, or, with the keyboard
+   * in a field of a window that takes a payment, that window's own buy button.
+   */
+  const purchaseOfKey = (laneId: string, key: string, field: MacDesktopElement | null): PurchaseStep | null => {
+    const focused = field ?? observations.latest(laneId)?.elements.find((element) => element.focused) ?? null;
+    const page = windowText(laneId, focused?.windowId ?? null);
+    if (focused && pressable(focused) && !/text|search|combo/i.test(focused.role)) {
+      return purchaseStepFor({ labels: namesOf(focused), where: page.where, text: page.text });
+    }
+    if (/space|^ $/i.test(key) || !takesPayment(page.text) || /search/i.test(`${focused?.role ?? ""} ${focused?.subrole ?? ""}`)) return null;
+    return purchaseStepFor({ labels: page.elements.filter(pressable).flatMap(namesOf), where: page.where, text: page.text });
+  };
+
   return {
     postRealInput,
     claimSharedSeatForeground,
     /** The one capture path. The service's `observe` is this plus the gate. */
     observe: observeInternal,
 
-    async click(args: MacDesktopClickArgs): Promise<MacDesktopInputResult> {
+    async click(args: MacDesktopClickArgs, checkPurchase: PurchaseCheck): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
       const target = resolveTarget(laneId, args);
+      await checkPurchase(() => purchaseOfClick(laneId, target, args.text));
       const mode = resolveMode(laneId, args.mode, target.needsPointer);
       if (args.guardedPress && (!target.element || mode !== "accessibility" || !observations.latest(laneId)?.guardedPress
           || args.button || args.count)) throw new Error("Guarded press requires an observed Mac button.");
@@ -1048,9 +1115,11 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       });
     },
 
-    async type(args: MacDesktopTypeArgs): Promise<MacDesktopInputResult> {
+    async type(args: MacDesktopTypeArgs, checkPurchase: PurchaseCheck): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
       const target = args.target ? resolveTarget(laneId, args.target) : { payload: {}, element: null, needsPointer: false };
+      // Return sends the form the words go into. Asked before the words are typed: a run after a yes types them once.
+      if (args.submit === true || /[\r\n]$/.test(args.text)) await checkPurchase(() => purchaseOfKey(laneId, "return", target.element));
       // Typing has no pointer form: keys already go to the app alone, so a
       // point target is real input on every seat. `--clear` on the Windows
       // main desktop is a real Ctrl+A.
@@ -1149,11 +1218,12 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       });
     },
 
-    async press(args: MacDesktopPressArgs): Promise<MacDesktopInputResult> {
+    async press(args: MacDesktopPressArgs, checkPurchase: PurchaseCheck): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
       if (deps.platform !== "win32" && deps.platform !== "linux" && (args.modifiers ?? []).includes("win")) {
         throw new Error("A Mac has no Windows key. Use --cmd, --ctrl, --alt or --shift.");
       }
+      if (keyMayBuy(args.key)) await checkPurchase(() => purchaseOfKey(laneId, args.key, null));
       // On the Windows main desktop a key is posted in the background first,
       // and sent as real input when the app needs it. A chord cannot be
       // posted (the app reads modifiers from the keyboard state), so with no

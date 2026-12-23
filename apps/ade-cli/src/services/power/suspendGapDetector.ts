@@ -24,6 +24,15 @@ export const SUSPEND_GAP_TICK_MS = 15_000;
  */
 export const SUSPEND_GAP_THRESHOLD_MS = 60_000;
 
+/**
+ * Tighter suspend-gap threshold for DAEX Cloud computers: cloud containers are
+ * frequently frozen/paused for short intervals (< 60 s), and detecting a >= 5 s
+ * freeze triggers an immediate 3 s relay control probe instead of waiting up to
+ * 40 s for the next scheduled keepalive ping.
+ */
+export const CLOUD_SUSPEND_GAP_THRESHOLD_MS = 5_000;
+export const CLOUD_SUSPEND_GAP_TICK_MS = 1_000;
+
 export type SuspendGapDetectorOptions = {
   /** Called once per detected gap, with how long the machine was out. */
   onGap: (gapMs: number) => void;

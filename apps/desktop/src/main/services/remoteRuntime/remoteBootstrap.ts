@@ -253,6 +253,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
       ...(capabilities.threadCommentClientDedupe === true ? { threadCommentClientDedupe: true } : {}),
       ...(capabilities.agentCliTypeNow === true ? { agentCliTypeNow: true } : {}),
       ...(capabilities.ptyDataFilter === true ? { ptyDataFilter: true } : {}),
+      ...(capabilities.chatEventFilter === true ? { chatEventFilter: true } : {}),
       ...(capabilities.chatAttachmentParts === true ? { chatAttachmentParts: true } : {}),
       ...(capabilities.backgroundActionJobs === true ? { backgroundActionJobs: true } : {}),
       ...(capabilities.chatCreateAndSend === true ? { chatCreateAndSend: true } : {}),

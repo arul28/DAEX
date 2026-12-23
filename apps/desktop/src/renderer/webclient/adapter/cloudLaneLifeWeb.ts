@@ -79,7 +79,7 @@ const DELETE_CONFIRM_ATTEMPTS = 15;
 const DELETE_CONFIRM_POLL_MS = 2_000;
 const FREE_POLL_MS = 2_500;
 const FREE_WAIT_MAX_MS = 15 * 60_000;
-const IDLE_POLL_MS = 30_000;
+const IDLE_POLL_MS = [2_000, 3_000, 5_000, 10_000] as const;
 const IDLE_WAIT_MAX_MS = 24 * 60 * 60_000;
 const RESTART_WAIT_MS = 15 * 60_000;
 const RESTART_POLL_MS = 5_000;
@@ -447,8 +447,8 @@ export type WebTierRequestReach = {
   pinOnMachine: (machineKey: string, ref: MachineProjectRef) => Promise<OpenProjectBinding>;
 };
 
-/** A chat this tab couldn't tell how its change ended is tried again after these waits. */
-const TELL_CHAT_RETRY_MS = [15_000, 60_000];
+/** A chat this tab couldn't tell how its change ended is retried quickly first, then backs off. */
+const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000] as const;
 
 /**
  * The request a change carries, or null without one. Its pin is rebuilt
@@ -560,6 +560,25 @@ export function createWebCloudResizes(deps: {
   teller: WebTierRequestTeller;
 }) {
   const jobs = new Map<string, ResizeRecord>();
+  const waitWakers = new Map<string, () => void>();
+  const wakeWait = (jobId: string): void => {
+    const wake = waitWakers.get(jobId);
+    if (!wake) return;
+    waitWakers.delete(jobId);
+    wake();
+  };
+  const waitForJob = (jobId: string, ms: number): Promise<void> => new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (waitWakers.get(jobId) === done) waitWakers.delete(jobId);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    waitWakers.set(jobId, done);
+  });
   const listeners = new Set<(job: CloudLaneJobSnapshot) => void>();
   const nowIso = () => new Date().toISOString();
 
@@ -601,17 +620,23 @@ export function createWebCloudResizes(deps: {
       if (!api) throw new Error(`Sign in to ${BRAND.NAME} to change your ${BRAND.CLOUD_NAME} lanes.`);
       // Save work: wait for the agent (or stop its turn), then write the chats' saved copy.
       const growOnly = cloudLaneJobGrowsDiskOnly(job);
-      setStage(record, "save", "running", growOnly ? "Saving the chats" : job.timing === "now" ? "Stopping the running turn" : "Waiting for the agent to finish. Keep this page open.");
+      const activeSaveDetail = growOnly ? "Saving the chats" : "Stopping the running turn";
+      setStage(record, "save", "running", job.timing === "idle" ? "Waiting for the agent to finish. Keep this page open." : activeSaveDetail);
       if (job.timing === "idle") {
         const since = Date.now();
-        while ((await deps.agentWork(job.instanceId).catch(() => "unknown" as const)) !== "idle") {
+        let pollIndex = 0;
+        while (job.timing === "idle" && (await deps.agentWork(job.instanceId).catch(() => "unknown" as const)) !== "idle") {
           assertActive(record);
+          if (job.timing !== "idle") break;
           if (Date.now() - since > IDLE_WAIT_MAX_MS) throw new Error("The agent didn't finish within a day. Change the size now, or try again later.");
-          await wait(IDLE_POLL_MS);
+          const delayMs = IDLE_POLL_MS[Math.min(pollIndex, IDLE_POLL_MS.length - 1)]!;
+          pollIndex += 1;
+          await waitForJob(job.jobId, delayMs);
           assertActive(record);
         }
+        assertActive(record);
         job.phase = "running";
-        publish(record);
+        setStage(record, "save", "running", activeSaveDetail);
       }
       assertActive(record);
       const before = await api.computer(job.instanceId);
@@ -766,7 +791,23 @@ export function createWebCloudResizes(deps: {
       record.job.endedAt = nowIso();
       const save = stageOf(record, "save");
       if (save && save.status === "running") Object.assign(save, { status: "skipped", endedAt: nowIso() });
+      wakeWait(jobId);
       publish(record);
+      return structuredClone(record.job);
+    },
+    /** Promotes a waiting ("when idle") resize to run right now, waking its idle wait at 0 ms. */
+    promoteNow(jobId: string): CloudLaneJobSnapshot | null {
+      const record = jobs.get(jobId);
+      if (!record) return null;
+      if (record.job.phase !== "waiting") return structuredClone(record.job);
+      record.job.timing = "now";
+      record.job.phase = "running";
+      const save = stageOf(record, "save");
+      if (save && save.status === "running") {
+        save.detail = cloudLaneJobGrowsDiskOnly(record.job) ? "Saving the chats" : "Stopping the running turn";
+      }
+      publish(record);
+      wakeWait(jobId);
       return structuredClone(record.job);
     },
     /** A change that ended without changing: the same change again, as a new job. */

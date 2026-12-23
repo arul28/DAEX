@@ -95,6 +95,11 @@ final class BackgroundInput {
         }
     }
 
+    /// Makes the window its app's key window, for keys that follow, and nothing else.
+    func makeKeyWindow(_ target: Target) {
+        _ = deliver(target) { _ in pause(0.03) }
+    }
+
     func scroll(target: Target, at point: CGPoint, direction: String, amount: Int) throws -> Report {
         let (vertical, horizontal) = try ScrollDelta.lines(direction: direction, amount: amount)
         return deliver(target) { report in
@@ -290,6 +295,24 @@ final class BackgroundInput {
 
     /// The window server's frontmost process, for the caller's checks.
     func frontmostPid() -> pid_t? { symbols.frontmostPid() }
+
+    /// Watches an app that just started. Some (Chrome) put themselves in front
+    /// although the launch asked them not to, and the user's next keys would go
+    /// to a window they cannot see. As in `guardFrontmost`, any other change is
+    /// the user switching apps, and ends the watch.
+    func keepFront(_ user: pid_t, from launched: pid_t, seconds: TimeInterval = 5, while watched: @escaping () -> Bool) {
+        guard user != launched, symbols.readsFrontmostDirectly else { return }
+        let deadline = Date().addingTimeInterval(seconds)
+        var restored = 0
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [symbols, log] timer in
+            guard Date() < deadline, restored < 3, watched() else { return timer.invalidate() }
+            guard let front = symbols.frontmostPid(), front != user else { return }
+            guard front == launched, symbols.restoreFrontmost(user) else { return timer.invalidate() }
+            restored += 1
+            log("launch: pid \(launched) took the front; gave it back to pid \(user)")
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
 
     /// A click or scroll sleeps through its gaps (about a fifth of a second in
     /// all): pumping the run loop there would run another request — a lane's

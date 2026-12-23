@@ -3468,6 +3468,7 @@ struct WorkPlanReviewCard: View {
   var fallbackProvider: String? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.ctoBotAvatar) private var scout
 
   /// True while the "Reject & Revise" flow is open.
   @State private var rejectFlowVisible = false
@@ -3538,7 +3539,7 @@ struct WorkPlanReviewCard: View {
     .workTranscriptSurface(stripe: ADEColor.warningText)
     .animation(reduceMotion ? nil : .snappy, value: rejectFlowVisible)
     .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(workChatSurfaceProviderName(resolvedProvider)) · Plan ready. \(plan.title). \(plan.planText.prefix(120))")
+    .accessibilityLabel("\(workCardAskerName(scout, provider: resolvedProvider)) · Plan ready. \(plan.title). \(plan.planText.prefix(120))")
   }
 }
 

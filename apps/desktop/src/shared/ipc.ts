@@ -634,6 +634,9 @@ export const IPC = {
   chatEventSubscriptions: "ade.agentChat.eventSubscriptions",
   agentChatUpdateSession: "ade.agentChat.updateSession",
   agentChatRegenerateSessionMetadata: "ade.agentChat.regenerateSessionMetadata",
+  agentChatCreateEventWait: "ade.agentChat.eventWait.create",
+  agentChatListEventWaits: "ade.agentChat.eventWait.list",
+  agentChatCancelEventWait: "ade.agentChat.eventWait.cancel",
   agentChatCreateScheduledWork: "ade.agentChat.scheduledWork.create",
   agentChatListScheduledWork: "ade.agentChat.scheduledWork.list",
   agentChatCancelScheduledWork: "ade.agentChat.scheduledWork.cancel",
@@ -1399,8 +1402,6 @@ export const IPC = {
   /** the provider: the account-wide key, and new machines made on it. */
   cloudGetAccess: "ade.cloud.getAccess",
   cloudGetStatus: "ade.cloud.getStatus",
-  cloudCreateProgress: "cloud:createProgress",
-  cloudCancelCreate: "ade.cloud.cancelCreate",
   cloudStatusChanged: "cloud:statusChanged",
   /** Native out-of-chat approval cards (terminal CLI and DAEX MCP). */
   cloudListExternalApprovals: "ade.cloud.externalApprovals.list",
@@ -1493,9 +1494,6 @@ export const IPC = {
   cloudFollowLane: "ade.cloud.followLane",
   /** A lane's computer changed (`LaneMovedEvent`), to every window. */
   cloudLaneMoved: "cloud:laneMoved",
-  cloudCopyMachine: "ade.cloud.copyMachine",
-  cloudMoveMachine: "ade.cloud.moveMachine",
-  cloudReconnectMachine: "ade.cloud.reconnectMachine",
   /** C4: can a new cloud computer clone this repository with the account's GitHub sign-in? Account-level, no pin. The launch runs the same check itself; no renderer surface calls this yet. */
   cloudGitPreflight: "ade.cloud.gitPreflight",
   cloudLaunchSignInCode: "ade.cloud.launchSignInCode",

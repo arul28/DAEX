@@ -888,6 +888,13 @@ export function isAwaitedCancelledWork(work: RestartCancelledWork): boolean {
 export const BACKGROUND_WORK_LOST_RESUME_PROMPT =
   `Background work you were waiting on was stopped before it reported back (${BRAND.NAME}'s notice above lists it). Re-run what you still need, then carry on; do not redo work that already finished.`;
 
+/**
+ * Sent as the turn that starts when a person hands a tool back to a scout that
+ * waited on it. The hand back itself, with what they said, rides the same note.
+ */
+export const HAND_BACK_WAKE_PROMPT =
+  `The person handed a tool back to you (${BRAND.NAME}'s note above says which one). Look at it, then continue the work that waited for it and tell them the result. If no work waited for it, call noReply() and end your turn.`;
+
 export const BACKGROUND_WORK_LOST_RESUME_REASON = "Resume after background work was lost";
 
 /**

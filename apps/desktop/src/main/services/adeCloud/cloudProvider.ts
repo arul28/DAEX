@@ -105,6 +105,11 @@ export type CloudProvider = {
   /** Plan, hours, disk and billing state (`/cloud/account`). */
   getAccount(): Promise<CloudAccountState>;
   listInstances(): Promise<CloudInstance[]>;
+  /**
+   * Authoritative lowercased machine keys of the account's live DAEX Cloud computers
+   * from `/cloud/bootstrap?instances=0` (allowed even for blocked/read-only accounts).
+   */
+  listCloudMachineKeys?(): Promise<Set<string>>;
   getInstance(id: string): Promise<CloudInstance>;
   /** Resolves once the machine is running. `signal` stops waiting; the caller finds the machine by its `ade_request_id` tag and deletes it. */
   createInstance(input: CloudCreateInstanceInput, signal?: AbortSignal): Promise<CloudInstance>;

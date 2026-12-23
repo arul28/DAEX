@@ -50,6 +50,10 @@ import {
   type WorkToolsObservationPreview,
 } from "../../../../desktop/src/shared/types/workTools";
 import type { WorkToolShowResult } from "../../../../desktop/src/shared/types/workToolShow";
+import type { SurfaceControlGrant, SurfaceStreamTicket } from "../../../../desktop/src/shared/types/surfaceStream";
+import { surfaceUnavailable } from "../surfaceStream/surfaceStreamErrors";
+import { desktopPeerId } from "../surfaceStream/surfaceStreamRequests";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AgentDeviceActivity, WorkToolShowRequests } from "./workToolShowRequests";
 import { createToolHoldActions, type ToolHoldActions, type ToolHolds, type ToolOpenForHandoff } from "./toolHolds";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
@@ -191,10 +195,13 @@ export type WorkToolsStateServiceArgs = {
     tabId: string;
     maxWidth: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    live?: boolean;
     ifNoneMatchCapturedAt?: string | null;
   }) => Promise<BuiltInBrowserRemoteTabFrame | null>) | null;
   /** A person's input into one browser tab from another machine (Take control). */
   sendBrowserTabInput?: ((input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>) | null;
+  /** Live video of browser tabs and apps. Absent on a runtime with neither. */
+  surfaceStreams?: Pick<SurfaceStreamService, "loopbackTicket" | "loopbackGrant" | "runCommand"> | null;
   /** The daemon's own App Control service, when it has one. */
   getAppControlStatus?: WorkToolsAppControlStatusReader | null;
   /**
@@ -216,6 +223,8 @@ export type WorkToolsStateServiceArgs = {
   toolHolds: ToolHolds;
   /** Whether the chat has the tool it hands over open; see {@link ToolOpenForHandoff}. */
   toolOpenForHandoff?: ToolOpenForHandoff | null;
+  /** The bots scope: the scout whose tools a chat acts on. A `laneId` here is then that scout's id. */
+  seatOwnerOfChat?: ((chatSessionId: string) => string | null) | null;
   /**
    * Dev servers this runtime's lanes are running. Read by every desktop on the
    * project, including one on another machine, which has no other way to know.
@@ -299,10 +308,23 @@ export type WorkToolsStateService = ToolHoldActions & {
     tabId?: unknown;
     maxWidth?: unknown;
     viewport?: unknown;
+    /** True: the caller has the tab as live video, so only what the tab says about itself. */
+    live?: unknown;
     ifNoneMatchCapturedAt?: unknown;
   } | null): Promise<BuiltInBrowserRemoteTabFrame | null>;
+  /**
+   * A browser tab or a lane's app as live video, for a desktop viewer: the
+   * ticket names a loopback socket on this machine.
+   */
+  surfaceStreamTicket(args: Record<string, unknown> | null): Promise<SurfaceStreamTicket>;
+  /** Lets that viewer's socket carry a person's input for a short time, or ends it. */
+  surfaceControlGrant(args: Record<string, unknown> | null): Promise<SurfaceControlGrant>;
   /** A person's click, scroll or typing into a browser tab from another machine. */
-  sendBrowserTabInput(args: { tabId?: unknown; event?: unknown } | null): Promise<{ ok: boolean }>;
+  /** `peerId`: the sync device that asks. A desktop names its window in `clientId`. */
+  sendBrowserTabInput(
+    args: { tabId?: unknown; event?: unknown; clientId?: unknown } | null,
+    peerId?: string | null,
+  ): Promise<{ ok: boolean }>;
   /**
    * Ask the desktop showing this chat to open a surface, and report what it
    * did: shown, held until the user opens the chat, or no desktop at all.
@@ -478,9 +500,21 @@ async function findLatestObservation(
   };
 }
 
+/**
+ * Whether a tab or a browsing chat is `owner`'s. A lane's go by the lane. In
+ * the bots scope every scout's chat has one lane, so theirs go by the scout
+ * (`seatOwnerOfChat`) and `owner` is its id. No owner at all is shared browsing.
+ */
+type BrowserOwnerCheck = (entry: { laneId: string | null; chatSessionId: string | null }) => boolean;
+
+function browserOwnerCheck(owner: string, seatOwnerOfChat: ((chatSessionId: string) => string | null) | null | undefined): BrowserOwnerCheck {
+  if (seatOwnerOfChat) return ({ chatSessionId }) => !chatSessionId || seatOwnerOfChat(chatSessionId) === owner;
+  return ({ laneId }) => !laneId || laneId === owner;
+}
+
 function summarizeBrowser(
   status: BuiltInBrowserRuntimeStatus,
-  laneId: string,
+  isOwn: BrowserOwnerCheck,
 ): WorkToolsBrowserState {
   // A tab claimed by ANOTHER lane belongs to that lane's pane, not this one.
   // Unclaimed tabs are shared browsing and stay visible everywhere.
@@ -488,17 +522,23 @@ function summarizeBrowser(
   // so fall back to the lane whose lease is waiting to be restored. Otherwise
   // the tab the lane is actually blocked on would leak into every other pane.
   const tabs = status.tabs
-    .map((tab) => ({ tab, laneOwner: tab.ownerLaneId ?? tab.handoff?.previousOwner.laneId ?? null }))
-    .filter(({ laneOwner }) => !laneOwner || laneOwner === laneId)
-    .map(({ tab }) => ({
+    .map((tab) => ({
+      tab,
+      laneId: tab.ownerLaneId ?? tab.handoff?.previousOwner.laneId ?? null,
+      chatSessionId: trimmedOrNull(tab.ownerChatSessionId) ?? trimmedOrNull(tab.handoff?.previousOwner.chatSessionId),
+    }))
+    .filter(isOwn)
+    .map(({ tab, chatSessionId }) => ({
       id: tab.id,
       title: trimmedOrNull(tab.title),
       url: trimmedOrNull(tab.url),
-      ownerChatSessionId: trimmedOrNull(tab.ownerChatSessionId)
-        ?? trimmedOrNull(tab.handoff?.previousOwner.chatSessionId),
+      ownerChatSessionId: chatSessionId,
       recording: tab.recording,
       active: tab.id === status.activeTabId,
       handoffReason: trimmedOrNull(tab.handoff?.reason),
+      ...(tab.handoff?.requestedByChatSessionId && tab.handoff.startedAt
+        ? { handoff: { chatSessionId: tab.handoff.requestedByChatSessionId, startedAt: tab.handoff.startedAt } }
+        : {}),
       pendingHttpAuth: tab.pendingHttpAuth ?? null,
     }));
   return {
@@ -522,13 +562,10 @@ function summarizeBrowser(
  */
 function summarizeAgentPresence(
   status: BuiltInBrowserRuntimeStatus,
-  laneId: string,
+  isOwn: BrowserOwnerCheck,
 ): WorkToolsAgentBrowserPresence[] {
   return (status.presence ?? [])
-    .filter((entry) => {
-      const entryLane = trimmedOrNull(entry?.laneId);
-      return !entryLane || entryLane === laneId;
-    })
+    .filter((entry) => isOwn({ laneId: trimmedOrNull(entry?.laneId), chatSessionId: trimmedOrNull(entry?.chatSessionId) }))
     .flatMap((entry) => {
       const chatSessionId = trimmedOrNull(entry?.chatSessionId);
       const since = trimmedOrNull(entry?.since);
@@ -777,9 +814,11 @@ export function createWorkToolsStateService(
     if (status.unavailable) {
       return { browser: null, unavailable: status.unavailable, presence: [] };
     }
-    const browser = summarizeBrowser(status, laneId);
-    browser.latestObservation = await findLatestObservation(browserObservationRoot, laneId);
-    return { browser, unavailable: null, presence: summarizeAgentPresence(status, laneId) };
+    const isOwn = browserOwnerCheck(laneId, args.seatOwnerOfChat);
+    const browser = summarizeBrowser(status, isOwn);
+    // An observation's file names a lane, which every scout shares: none is shown rather than another scout's.
+    browser.latestObservation = args.seatOwnerOfChat ? null : await findLatestObservation(browserObservationRoot, laneId);
+    return { browser, unavailable: null, presence: summarizeAgentPresence(status, isOwn) };
   };
 
   const readAppControl = async (laneId: string): Promise<WorkToolsAppControlState | null> => {
@@ -1035,6 +1074,7 @@ export function createWorkToolsStateService(
           tabId,
           maxWidth: Number.isFinite(maxWidth) && maxWidth > 0 ? Math.min(1_920, Math.round(maxWidth)) : null,
           ...(viewport ? { viewport } : {}),
+          ...(input?.live === true ? { live: true } : {}),
           ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
         });
       } catch (error) {
@@ -1043,17 +1083,34 @@ export function createWorkToolsStateService(
       }
     },
 
-    async sendBrowserTabInput(input) {
+    async sendBrowserTabInput(input, peerId) {
       const tabId = trimmedOrNull(input?.tabId);
       const sender = args.sendBrowserTabInput;
       const event = input?.event;
       if (!tabId || !sender || !event || typeof event !== "object") return { ok: false };
+      // A sign-in answer and a hand back name what they answer, so they are
+      // nobody's driving and work from any device.
+      const kind = (event as { type?: unknown }).type;
+      const driving = kind !== "httpAuth" && kind !== "handBack";
+      const send = () => sender({ tabId, event: event as BuiltInBrowserRemoteInputEvent });
       try {
-        return await sender({ tabId, event: event as BuiltInBrowserRemoteInputEvent });
+        if (!args.surfaceStreams || !driving) return await send();
+        const asker = peerId ?? (input?.clientId == null ? null : desktopPeerId(input));
+        return await args.surfaceStreams.runCommand({ surface: "browser", tabId }, asker, send);
       } catch (error) {
         if (error instanceof DesktopBridgeUnavailableError) return { ok: false };
         throw error;
       }
+    },
+
+    async surfaceStreamTicket(input) {
+      if (!args.surfaceStreams) throw surfaceUnavailable();
+      return await args.surfaceStreams.loopbackTicket(input ?? {});
+    },
+
+    async surfaceControlGrant(input) {
+      if (!args.surfaceStreams) throw surfaceUnavailable();
+      return await args.surfaceStreams.loopbackGrant(input ?? {});
     },
 
     async readObservationPreview(input) {
@@ -1156,7 +1213,7 @@ export function createWorkToolsStateService(
       return args.showRequests?.noteAgentAndroidActivity(input) ?? false;
     },
 
-    ...createToolHoldActions(args.toolHolds, args.toolOpenForHandoff ?? null, args.logger),
+    ...createToolHoldActions(args.toolHolds, args.toolOpenForHandoff ?? null, args.logger, args.seatOwnerOfChat),
 
     flushPendingEvents() {
       for (const [laneId, timer] of [...pendingEventTimers]) {

@@ -273,7 +273,7 @@ export function buildPasswordsDomainService(runtime: Partial<Pick<AdeRuntime, "p
           signin: (args?: unknown) => counted("agent_signed_in", () => signInWithPasswords({
             browser,
             passwords,
-            noteUse: (use) => noteAgentUse(use, `Signed in to ${use.site}${use.username ? ` as ${use.username}` : ""} with a saved login.`),
+            noteUse: (use) => noteAgentUse(use, `Filled in the saved login for ${use.site}${use.username ? ` (${use.username})` : ""}.`),
             requestLogin: askForLogin,
           }, objectArg(args)), (result) => (result.signin?.filled.length ? "completed" : null)),
           signup: (args?: unknown) => counted("agent_signed_up", () => signUpWithPasswords({

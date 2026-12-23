@@ -17,6 +17,9 @@
  *   live `chat_subscribe` (`chatScope: "bot"`) kept here, the way a
  *   project-less chat's events are; any other home's buffer is read through
  *   `bots.call` as before.
+ * - `onChatEvent` pushes that same live feed's events to the scout's page as
+ *   they arrive, and follows the home through a reconnect or a new chat. A
+ *   home that can't serve the feed answers `older_home`, and the page reads.
  * - `onEvent`: the `bots_event` envelopes every connected machine pushes (any
  *   one brain of the account hears every scout's rows change), each change
  *   once however many machines are connected, plus a notice after this tab's
@@ -36,7 +39,7 @@ import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
 import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
 import type { PersonalChatStreamEventsResult, RemoteRuntimeBufferedEvent } from "../../../shared/types";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
-import type { BotEvent, BotId, BotMachineTarget, BotRegistryChange, BotRegistryParse, BotsCallRequest } from "../../../shared/types/bots";
+import type { BotChatPushPayload, BotEvent, BotId, BotMachineTarget, BotRegistryChange, BotRegistryParse, BotsCallRequest } from "../../../shared/types/bots";
 // Pure modules (shared imports only) that the desktop's main process runs too.
 // The coordinator moves both to `shared/` in the quality pass.
 import { createBotCallRouter, readBotsCallRequest, type BotCallRouterDeps, type BotQueueAnswer } from "../../../main/services/bots/botCallRouter";
@@ -106,6 +109,8 @@ const isRecordObject = (value: unknown): value is Record<string, unknown> =>
 type LiveFeed = {
   botId: BotId;
   sessionId: string;
+  /** This buffer's id: a feed made again counts from 1, so its cursors are another buffer's. */
+  epoch: string;
   events: RemoteRuntimeBufferedEvent[];
   nextId: number;
   /** Event keys already in the buffer, without the stream's own numbering, so a live event and its buffered copy count once. */
@@ -118,6 +123,15 @@ type LiveFeed = {
   stop: (() => void) | null;
   /** A client whose home answered that it can't serve this scope: read through `bots.call` until it is replaced. */
   refused: AdeSyncClient | null;
+};
+
+/** One scout page listening to its scout's live feed (`onChatEvent`). */
+type ChatWatcher = {
+  /** Joins the scout's feed when its home is connected and its chat is known. */
+  follow: () => void;
+  pushed: (feed: LiveFeed, cursor: number, payload: Record<string, unknown>) => void;
+  /** The home can't serve the feed: the page reads its buffer instead. */
+  refused: () => void;
 };
 
 /** The chat event envelope a buffered payload carries (the shapes the pane's drain reads). */
@@ -247,6 +261,9 @@ export function createWebBots(
   /** The scout's chat id as its home's answers last named it. */
   const sessionByBot = new Map<BotId, string>();
   const feeds = new Map<BotId, LiveFeed>();
+  let feedCount = 0;
+  const chatWatchers = new Map<BotId, Set<ChatWatcher>>();
+  const watchersOf = (botId: BotId): ChatWatcher[] => [...(chatWatchers.get(botId) ?? [])];
   const noteSession = (botId: BotId, sessionId: string) => {
     const known = sessionByBot.get(botId);
     if (known === sessionId) return;
@@ -254,6 +271,7 @@ export function createWebBots(
     // A new chat for the scout (a fresh start on its home): follow that one.
     const feed = feeds.get(botId);
     if (feed && feed.sessionId !== sessionId) closeFeed(feed);
+    for (const watcher of watchersOf(botId)) watcher.follow();
   };
 
   const pushEvent = (feed: LiveFeed, payload: Record<string, unknown>) => {
@@ -264,13 +282,15 @@ export function createWebBots(
       feed.seenOrder.push(key);
       while (feed.seenOrder.length > LIVE_BUFFER_MAX) feed.seen.delete(feed.seenOrder.shift()!);
     }
+    const cursor = feed.nextId++;
     feed.events.push({
-      id: feed.nextId++,
+      id: cursor,
       timestamp: typeof payload.timestamp === "string" ? payload.timestamp : new Date().toISOString(),
       category: "runtime",
       payload,
     });
     while (feed.events.length > LIVE_BUFFER_MAX) feed.events.shift();
+    for (const watcher of watchersOf(feed.botId)) watcher.pushed(feed, cursor, payload);
   };
 
   const stopLive = (feed: LiveFeed) => {
@@ -290,11 +310,11 @@ export function createWebBots(
   const feedFor = (botId: BotId, sessionId: string): LiveFeed => {
     let feed = feeds.get(botId);
     if (!feed) {
-      feed = { botId, sessionId, events: [], nextId: 1, seen: new Set(), seenOrder: [], homeCursor: 0, client: null, stop: null, refused: null };
+      feed = { botId, sessionId, epoch: `tab:${++feedCount}`, events: [], nextId: 1, seen: new Set(), seenOrder: [], homeCursor: 0, client: null, stop: null, refused: null };
       feeds.set(botId, feed);
       for (const other of [...feeds.values()]) {
         if (feeds.size <= LIVE_FEEDS_MAX) break;
-        if (other !== feed) closeFeed(other);
+        if (other !== feed && !chatWatchers.get(other.botId)?.size) closeFeed(other);
       }
     } else {
       // Most recently read last, so the oldest is the first to stop.
@@ -311,6 +331,11 @@ export function createWebBots(
     const onPayload = (payload: unknown) => {
       if (isRecordObject(payload)) pushEvent(feed, payload);
     };
+    const refuse = () => {
+      stopLive(feed);
+      feed.refused = client;
+      for (const watcher of watchersOf(feed.botId)) watcher.refused();
+    };
     feed.client = client;
     feed.stop = client.subscribeChat(
       feed.sessionId,
@@ -320,17 +345,13 @@ export function createWebBots(
           // A home whose DAEX can't serve this scope answers "unavailable":
           // its buffer is read through `bots.call` instead.
           if (snapshot.unavailable) {
-            stopLive(feed);
-            feed.refused = client;
+            refuse();
             return;
           }
           for (const event of snapshot.events) onPayload(event);
         },
         event: onPayload,
-        error: () => {
-          stopLive(feed);
-          feed.refused = client;
-        },
+        error: refuse,
       },
     );
   };
@@ -338,7 +359,7 @@ export function createWebBots(
   const readFeed = (feed: LiveFeed, cursor: number, limit: number): PersonalChatStreamEventsResult => {
     const pending = feed.events.filter((event) => event.id > cursor);
     const events = pending.slice(0, limit);
-    return { events, nextCursor: events.at(-1)?.id ?? Math.max(cursor, feed.nextId - 1), hasMore: pending.length > events.length };
+    return { events, nextCursor: events.at(-1)?.id ?? Math.max(cursor, feed.nextId - 1), hasMore: pending.length > events.length, eventEpoch: feed.epoch };
   };
 
   /**
@@ -380,6 +401,57 @@ export function createWebBots(
       if (isRecordObject(entry?.payload)) pushEvent(feed, entry.payload);
     }
     return readFeed(feed, cursor, limit);
+  };
+
+  const onChatEvent: Window["ade"]["bots"]["onChatEvent"] = (botId, target, cb, onState) => {
+    let stopped = false;
+    let followed: LiveFeed | null = null;
+    let offClientsHere: (() => void) | null = null;
+    const mark = (feed: LiveFeed): BotChatPushPayload => ({ cursor: feed.nextId - 1, epoch: feed.epoch, envelope: null });
+    const watcher: ChatWatcher = {
+      follow: () => {
+        const sessionId = sessionByBot.get(botId);
+        const client = live?.clientFor(target) ?? null;
+        // Not connected, or no chat id yet: the connection or the scout's status calls again.
+        if (stopped || !sessionId || !client) return;
+        const feed = feedFor(botId, sessionId);
+        ensureLive(feed, client);
+        if (!feed.stop) watcher.refused();
+        else if (feed !== followed) {
+          followed = feed;
+          onState?.("live");
+          cb(mark(feed));
+        }
+      },
+      pushed: (feed, cursor, payload) => {
+        if (feed === followed) cb({ cursor, epoch: feed.epoch, envelope: payload });
+      },
+      refused: () => {
+        if (stopped) return;
+        stop();
+        onState?.("unsupported", "older_home");
+      },
+    };
+    const stop = () => {
+      stopped = true;
+      offClientsHere?.();
+      const watchers = chatWatchers.get(botId);
+      watchers?.delete(watcher);
+      if (watchers?.size === 0) chatWatchers.delete(botId);
+    };
+    chatWatchers.set(botId, (chatWatchers.get(botId) ?? new Set()).add(watcher));
+    // Never answers before it returned its stop.
+    queueMicrotask(() => {
+      if (stopped) return;
+      if (!live) {
+        watcher.refused();
+        return;
+      }
+      offClientsHere = live.onClientsChanged(() => watcher.follow());
+      if (stopped) offClientsHere();
+      else watcher.follow();
+    });
+    return stop;
   };
 
   /* ── Registry ── */
@@ -458,6 +530,7 @@ export function createWebBots(
       }
       return result as T;
     },
+    onChatEvent,
     onEvent: (cb: (event: BotEvent) => void) => {
       listeners.add(cb);
       offSettings ??= registry.settings.onChanged?.(() => {
@@ -484,6 +557,7 @@ export function createWebBots(
       offSettings?.();
       offSettings = null;
       stopMachineEvents();
+      chatWatchers.clear();
       for (const feed of [...feeds.values()]) closeFeed(feed);
       sessionByBot.clear();
       statusSeen.clear();

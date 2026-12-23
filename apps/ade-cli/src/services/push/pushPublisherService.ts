@@ -214,6 +214,8 @@ const CHAT_REPORT_EVENT_TYPES: ReadonlySet<string> = new Set([
   "linear_issue",
   "github_issue",
   "jira_issue",
+  // A card of DAEX, not of the agent: a pull request got merged, checked or reviewed.
+  "ade_card",
 ]);
 /**
  * How often a live run re-reads its own session summary — its title and its

@@ -248,7 +248,6 @@ describe("dialect capability declarations", () => {
 // Spawn plans
 // ─────────────────────────────────────────────────────────────────────────────
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Handshake and lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
@@ -527,11 +526,19 @@ describe("session entry policy", () => {
     });
   });
 
-
-
-
-
-
+  it("opens a stored session on a fresh process when the agent hangs, and leaves the other chat on the first one alone", async () => {
+    const agents: MockAcpAgent[] = [];
+    const spawnOverride = () => {
+      const hangs = agents.push(createMockAcpAgent()) === 1;
+      agents.at(-1)!.on(ACP_METHOD.sessionNew, respondWithSession("other-chat"));
+      agents.at(-1)!.on(ACP_METHOD.sessionResume, hangs ? () => new Promise(() => {}) : () => ({ result: {} }));
+      return agents.at(-1)!.child;
+    };
+    const harness = makeHarness({ ...acpDialectFor("antigravity"), sessionOpenTriesMs: [20, 5_000] });
+    await withDeadline("other chat", harness.open({ spawnOverride }));
+    expect(await withDeadline("open", harness.open({ existingSessionId: "kept-session", spawnOverride }))).toMatchObject({ sessionId: "kept-session", entryPlan: { mode: "resume" } });
+    expect([agents.length, harness.exits.length]).toEqual([2, 0]);
+  });
 
   it("sends the grok auto-mode neutralizer after session/new, not before", async () => {
     const harness = makeHarness(grokDialect);
@@ -1156,6 +1163,23 @@ describe("tool call translation", () => {
     expect(events.some((event) => event.type === "tool_result")).toBe(true);
   });
 
+  it("says the agent took the prompt at its first update, while the turn still runs", async () => {
+    const harness = makeHarness(grokDialect);
+    let endTurn = (): void => undefined;
+    harness.agent.on(ACP_METHOD.sessionPrompt, async (_params, agent) => {
+      const ended = new Promise<void>((resolve) => { endTurn = resolve; });
+      agent.emitUpdate("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "On it" } });
+      await ended;
+      return { result: { stopReason: "end_turn" } };
+    });
+    const session = await withDeadline("open", harness.open());
+    const order: string[] = [];
+    await withDeadline("turn", session.prompt({
+      turnId: "t1", blocks: [textPromptBlock("go")], onTaken: () => { order.push("taken"); endTurn(); },
+    }).then(() => order.push("ended")));
+    expect(order).toEqual(["taken", "ended"]);
+  });
+
   it("keeps a tool call whose kind and status come from a newer schema", async () => {
     const harness = makeHarness(grokDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, (_params, agent) => {
@@ -1272,8 +1296,6 @@ describe("slash command advertisement", () => {
     expect(seen[1]).toHaveLength(2);
   });
 
-
-
   it("reports config options and mode changes through the typed callback", () => {
     const snapshots: Array<{ currentModeId: string | null; count: number }> = [];
     const translator = createAcpEventTranslator({
@@ -1347,8 +1369,6 @@ describe("session config", () => {
     // As the runtime sets it: the dialect's value, else the ladder word.
     expect(kimiDialect.nativeModeValue?.(acpWord) ?? acpWord).toBe(chatMode);
   });
-
-
 
 });
 
@@ -1846,7 +1866,6 @@ describe("unsupervised session invariant", () => {
     expect(notices(harness)).toHaveLength(0);
   });
 
-
   it("stays silent for a read-only turn, because reads never prompt anywhere", async () => {
     const harness = makeHarness(grokDialect);
     writingTurn(harness, "read");
@@ -2153,7 +2172,6 @@ describe("cancel", () => {
     expect(outcome.interrupted).toBe(true);
   });
 
-
   it("reports an uncancelled turn as not interrupted", async () => {
     const harness = makeHarness(qwenDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, () => ({ result: { stopReason: "end_turn" } }));
@@ -2324,7 +2342,6 @@ describe("close and eviction", () => {
     await withDeadline("close again", session.close("second"));
     expect(harness.agent.methodsReceived().filter((method) => method === ACP_METHOD.sessionClose)).toHaveLength(1);
   });
-
 
 });
 

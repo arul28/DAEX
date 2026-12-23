@@ -2574,6 +2574,7 @@ struct ADEPreviewScreenHost: View {
       WorkToolsSheet(
         laneId: WorkProofPreviewData.laneId,
         tool: .browser,
+        stage: WorkToolsBrowserStageHost(),
         previewState: WorkProofPreviewData.toolsState,
         previewFrame: WorkProofPreviewData.toolsFrame,
         previewLiveBrowser: true
@@ -2582,6 +2583,7 @@ struct ADEPreviewScreenHost: View {
       WorkToolsSheet(
         laneId: WorkProofPreviewData.laneId,
         tool: .browser,
+        stage: WorkToolsBrowserStageHost(),
         previewState: WorkProofPreviewData.toolsState,
         previewFrame: WorkProofPreviewData.toolsFrame,
         previewLiveBrowser: true,
@@ -5861,6 +5863,18 @@ private struct WorkToolHandoffCardsPreviewHost: View {
       "reason": "Sign in to the App Store Connect account, then hand it back.",
       "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 1), "expiresAt": Self.iso(minutesAgo: -14),
     ]),
+    // A long address must wrap at its "/", and never push the button aside.
+    Self.card("waiting-url", state: "live", title: "The agent handed you the browser", hold: [
+      "holdId": "hold-waiting-url", "kind": "browser", "origin": "agent", "phase": "waiting",
+      "reason": "Sign in at https://the-internet.herokuapp.com/login so I can continue",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 0.2), "expiresAt": Self.iso(minutesAgo: -14),
+    ]),
+    Self.card("held-reason", state: "live", title: "You have the browser", hold: [
+      "holdId": "hold-held-reason", "kind": "browser", "origin": "agent", "phase": "held",
+      "reason": "Sign in at https://the-internet.herokuapp.com/login so I can continue",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 2), "takenAt": Self.iso(minutesAgo: 1),
+      "expiresAt": Self.iso(minutesAgo: -27),
+    ]),
     Self.card("held", state: "live", title: "You have the iOS Simulator", hold: [
       "holdId": "hold-held", "kind": "ios", "origin": "person", "phase": "held",
       "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 3), "takenAt": Self.iso(minutesAgo: 3),
@@ -5891,6 +5905,9 @@ private struct WorkToolHandoffCardsPreviewHost: View {
       .padding(16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+    // The phone can open these tools, so the held cards show both buttons.
+    .environment(\.workHeldTools, WorkHeldTools(kinds: ["browser", "screen", "ios", "android"]))
+    .environment(\.ctoBotAvatar, CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
   }
 }
 #endif

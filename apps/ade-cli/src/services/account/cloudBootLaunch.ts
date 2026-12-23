@@ -664,20 +664,34 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       return;
     }
     const record = await api.launchStatus(launchId);
-    if (record.kind === "machine" || record.kind === "bot") {
-      // A computer with nothing on it (a move's new computer, a new one from
-      // the phone) or a scout's own computer (its brain restores the scout
-      // from the account copy): signed in and named on the computer above, it
-      // is done. The server takes it from here; a launch left joining would be
-      // failed and its computer deleted by the minute cron.
+    if (record.kind === "machine" || record.kind === "bot" || record.kind === "runner") {
+      // A computer with nothing on it (a move's new computer), a scout's home,
+      // or a borrowed local-chat runner: sign in and publish `ade_machine_key`
+      // first, then (for a runner naming a repository) warm-clone the repo from
+      // its snapshot before reporting `done` so the calling chat can drive it.
       await afterJoinDone;
       if (record.state === "cancelled" || record.state === "done" || record.state === "failed") {
         writeState(deps.stateFile, { launchId, phase: "ended" });
         return;
       }
-      const update: CloudLaunchStagesUpdate = { state: "done", stages: [doneStage("computer"), doneStage("join")] };
+      const stages: CloudLaunchStage[] = [doneStage("computer"), doneStage("join")];
+      const runnerOrigin = record.kind === "runner" ? record.runner?.projectOrigin?.trim() || null : null;
+      if (runnerOrigin) {
+        const repoLabel = runnerOrigin.replace(/^github\.com\//, "");
+        await report({ state: "joined", stages: [...stages, { id: "clone", status: "running", detail: repoLabel }] });
+        try {
+          const cloned = await deps.setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
+          if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
+          stages.push({ id: "clone", status: "done", detail: repoLabel });
+        } catch (error) {
+          // Best effort: the local chat can still push its work copy even if
+          // GitHub warm-clone failed (e.g. a local-only or non-GitHub repo).
+          logger.warn("cloud_boot_launch.runner_clone_skipped", { launchId, origin: runnerOrigin, error: errorText(error) });
+        }
+      }
+      const update: CloudLaunchStagesUpdate = { state: "done", stages };
       const landed = await reportFinal(report, update, sleep);
-      if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "machine" });
+      if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: record.kind });
       writeState(deps.stateFile, { launchId, phase: "ended", ...(landed ? {} : { unsent: update }) });
       return;
     }

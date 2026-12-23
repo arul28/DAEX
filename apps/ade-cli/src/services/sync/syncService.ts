@@ -90,6 +90,7 @@ import type { MacDesktopService } from "../../../../desktop/src/main/services/ma
 import { createMacDesktopSyncStreamFor } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import { createAppControlSyncStream, type AppControlSyncSource } from "./appControlSyncStream";
 import type { AppleDeviceRemoteService, AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AndroidDeviceRemoteService } from "./androidRemoteCommands";
 import {
   buildAddressCandidates,
@@ -225,6 +226,8 @@ type SyncServiceArgs = {
   androidDeviceService?: AndroidDeviceRemoteService | null;
   /** The brain's stream relay for Android (phone and web live view). */
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /** Live video of App Control apps and browser tabs. */
+  surfaceStreams?: SurfaceStreamService | null;
   /** Webhook automations for remote surfaces (read-only). */
   getWebhookAutomations?: () => WebhookRemoteSource | null;
   /** Auto-handoff rules for the phone's session menu; null when automations are off. */
@@ -1221,6 +1224,7 @@ export function createSyncService(args: SyncServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     getWebhookAutomations: args.getWebhookAutomations,
     getAutomationRules: args.getAutomationRules,
     projectConfigService: args.projectConfigService,
@@ -1429,6 +1433,7 @@ export function createSyncService(args: SyncServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     projectConfigService: args.projectConfigService,
     portAllocationService: args.portAllocationService,
     laneEnvironmentService: args.laneEnvironmentService,

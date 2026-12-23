@@ -158,6 +158,47 @@ describe("runSyncHostStartupLoop", () => {
     expect(events).toEqual(expected);
   });
 
+  // Something that restarts the owner under a new pid each time (`wrangler dev`
+  // and its `workerd`) had it killed every 160 ms with no end (December 2026).
+  it("stops a respawning owner three times per half hour, then waits and hosts sync once it exits", async () => {
+    const killedAt: number[] = [];
+    const sleeps: number[] = [];
+    const suspended: Array<Record<string, unknown>> = [];
+    const minute = 60_000;
+    let clock = 0;
+    let starts = 0;
+    let started = false;
+    await runSyncHostStartupLoop({
+      startSyncHost: () => {
+        starts += 1;
+        if (clock < 45 * minute) return Promise.reject(conflictError(makeOwner({ pid: 5000 + starts })));
+        started = true;
+        return Promise.resolve();
+      },
+      // Bounded, so a loop that never waits fails instead of hanging the run.
+      isDone: () => starts > 500,
+      log: () => {},
+      logEvent: (event, meta) => {
+        if (event === "sync.host_takeover_suspended") suspended.push(meta);
+      },
+      getServiceMainPid: () => process.pid,
+      kill: () => { killedAt.push(clock); },
+      pidAlive: () => false,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      env: betaEnv,
+      platform: "darwin",
+    });
+    expect(killedAt).toEqual([0, 0, 0, 30 * minute, 30 * minute, 30 * minute]);
+    expect(new Set(sleeps)).toEqual(new Set([30_000]));
+    expect(suspended).toHaveLength(2);
+    expect(suspended[0]).toMatchObject({ ownerPid: 5004, ownerPort: 8807, stoppedPids: [5001, 5002, 5003] });
+    expect(started).toBe(true);
+  });
+
   // On Windows `kill(pid, "SIGTERM")` is TerminateProcess, so the stale brain never flushes. The
   // takeover asks it to leave over RPC first and force-kills only when that request is refused.
   it.each([

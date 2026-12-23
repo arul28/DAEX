@@ -19,7 +19,7 @@ import {
 import { parseDeeplink } from "../../../shared/deeplinks";
 import type { SceneDataPayload } from "../../../shared/sceneDataProjection";
 import { markFoundHere } from "../../onboarding/foundFeatures";
-import { isWebClientMode } from "../../lib/webClientMode";
+import { isCssZoomedBrowserSurface, isWebClientMode } from "../../lib/webClientMode";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
@@ -53,11 +53,12 @@ import {
   rememberPreparedUrl,
   rememberSceneHeight,
 } from "./sceneDocumentCache";
-import { loadSceneFontFaceCss, sceneFontFaceCssNow } from "./sceneFonts";
+import { loadSceneFontFaceCss, sceneFontFaceCssNow, sceneProtocolFontFaceCss } from "./sceneFonts";
+import { rememberLocalSceneStill } from "./sceneLocalCache";
 import { readSceneStill, rememberSceneStill } from "./sceneStillStore";
 import { claimThreeFrameSlot, loadSceneThreeSource, sceneThreeSourceNow } from "./sceneThree";
 import { useSceneTheme } from "./sceneTheme";
-import { useSceneOnScreen } from "./useSceneOnScreen";
+import { useSceneViewportState } from "./useSceneOnScreen";
 import { useSceneStillLatch } from "./useSceneStillLatch";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
@@ -213,10 +214,16 @@ export function SceneFrame({
   /** Consecutive captures that came back empty; see `SCENE_CAPTURE_MAX_EMPTY_ATTEMPTS`. */
   const emptyCapturesRef = useRef(0);
 
-  const { rehydrated, undecided, storedStillSrc } = useSceneStillLatch({
+  const theme = useSceneTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const themeKey = sceneThemeSignature(theme);
+
+  const { rehydrated, undecided, storedStillSrc, localStillSrc, stillPending } = useSceneStillLatch({
     sessionId,
     scopeKey: expandedVariant ? null : scopeKey,
     live,
+    themeKey,
   });
   /**
    * The picture, in order of how close it is to what the user last saw: this
@@ -236,27 +243,36 @@ export function SceneFrame({
   const [attempt, setAttempt] = useState(0);
   const collapsed = drawFailed && !showAnyway && !expandedVariant;
 
-  const theme = useSceneTheme();
-  const themeRef = useRef(theme);
-  themeRef.current = theme;
-  const themeKey = sceneThemeSignature(theme);
-
-  const [fontFaceCss, setFontFaceCss] = useState<string | null>(sceneFontFaceCssNow);
+  // Desktop Electron serves bundled fonts directly over `ade-scene://font/*`
+  // (synchronous, ~360 B, cached immutably). Hosted web client (`__adeWebClient`),
+  // Vite browser preview (`__adeBrowserMock`), and any host whose `scene.prepare`
+  // falls back to a non-`ade-scene:` URL inline the faces as `data:` URLs instead.
+  const [protocolFontsFallback, setProtocolFontsFallback] = useState(false);
+  const prepareRejectedRef = useRef(false);
+  const canUseSceneProtocolFonts = !protocolFontsFallback
+    && !isCssZoomedBrowserSurface()
+    && isAdeAvailable(window.ade?.scene?.prepare);
+  const [fallbackFontFaceCss, setFallbackFontFaceCss] = useState<string | null>(sceneFontFaceCssNow);
   useEffect(() => {
-    if (fontFaceCss !== null) return;
+    if (canUseSceneProtocolFonts || fallbackFontFaceCss !== null) return;
     let cancelled = false;
-    void loadSceneFontFaceCss().then((css) => { if (!cancelled) setFontFaceCss(css); });
+    void loadSceneFontFaceCss().then((css) => { if (!cancelled) setFallbackFontFaceCss(css); });
     return () => { cancelled = true; };
-  }, [fontFaceCss]);
+  }, [canUseSceneProtocolFonts, fallbackFontFaceCss]);
+  const fontFaceCss = canUseSceneProtocolFonts ? sceneProtocolFontFaceCss() : fallbackFontFaceCss;
 
   // Up while on screen (during its own turn too: a scene drawn and then
   // scrolled past during a ten-minute turn must not run all that time), and
-  // always as the expanded view. During its turn the scroll-pause gate is off,
-  // since a streaming transcript scrolls itself on every delta.
-  // Off while collapsed: the collapsed banner has no wrapper, and the observer
-  // must re-attach to the scene's wrapper when Retry or Show anyway brings it back.
-  const onScreen = useSceneOnScreen(wrapperRef, !expandedVariant && !failed && !streaming && !collapsed, { ignoreScroll: live });
+  // always as the expanded view. `nearScreen` starts `scene.prepare` and
+  // three.js prefetch as soon as the scene enters the 240 px margin, while the
+  // iframe itself mounts only once `onScreen` turns true.
+  const { onScreen, nearScreen } = useSceneViewportState(
+    wrapperRef,
+    !expandedVariant && !failed && !streaming && !collapsed,
+    { ignoreScroll: live },
+  );
   const wantsLive = (expandedVariant || onScreen) && !collapsed;
+  const wantsPrepared = (expandedVariant || onScreen || nearScreen) && !collapsed;
 
   // A 3D scene also needs one of the few live-3D slots (`sceneThree.ts`). Told
   // to stand down, it shows its still until it next leaves and re-enters the
@@ -270,6 +286,7 @@ export function SceneFrame({
     return claimThreeFrameSlot(() => setThreeEvicted(true));
   }, [usesThree, wantsLive, threeEvicted]);
   const wantFrame = wantsLive && !threeEvicted;
+  const wantPrepared = wantsPrepared && !threeEvicted;
 
   // three.js is loaded the first time a 3D scene is about to run, not before.
   const [threeSource, setThreeSource] = useState<string | null>(sceneThreeSourceNow);
@@ -279,11 +296,11 @@ export function SceneFrame({
     if (attempt > 0) setThreeSource((current) => (current === "" ? null : current));
   }, [attempt]);
   useEffect(() => {
-    if (!usesThree || !wantFrame || threeSource !== null) return;
+    if (!usesThree || !wantPrepared || threeSource !== null) return;
     let cancelled = false;
     void loadSceneThreeSource().then((source) => { if (!cancelled) setThreeSource(source); });
     return () => { cancelled = true; };
-  }, [usesThree, wantFrame, threeSource]);
+  }, [usesThree, wantPrepared, threeSource]);
 
   /**
    * Whether the document should skip its entrance. Read at build time through
@@ -296,12 +313,12 @@ export function SceneFrame({
   // A fence that is still arriving draws nothing: one placeholder now beats a
   // frame that reloads on every tick.
   const doc = useMemo(() => {
-    if (failed || streaming || undecided || !wantFrame || fontFaceCss === null) return null;
+    if (failed || streaming || undecided || !wantPrepared || fontFaceCss === null) return null;
     if (usesThree && threeSource === null) return null;
     const builtTheme = themeRef.current;
     const restored = restoredRef.current;
     const withThree = usesThree ? threeSource ?? "" : "";
-    const key = `${scopeKey ?? ""}|${attempt}|${restored ? 1 : 0}|${sceneThemeSignature(builtTheme)}|${fontFaceCss.length}|${withThree.length}|${source}`;
+    const key = `${scopeKey ?? ""}|${attempt}|${restored ? 1 : 0}|${canUseSceneProtocolFonts ? "p" : "d"}|${sceneThemeSignature(builtTheme)}|${fontFaceCss.length}|${withThree.length}|${source}`;
     const { html, nonce } = cachedSceneDocument(key, (fresh) => buildSceneDocument({
       html: parsed.html,
       title: parsed.title,
@@ -312,9 +329,9 @@ export function SceneFrame({
       fontFaceCss,
       ...(withThree ? { threeSource: withThree } : {}),
     }));
-    return { html, nonce, theme: builtTheme, restored };
+    return { html, nonce, theme: builtTheme, restored, usesProtocolFonts: canUseSceneProtocolFonts };
     // `source` is in the key, so `parsed` adds nothing; theme is applied live.
-  }, [failed, streaming, undecided, wantFrame, fontFaceCss, usesThree, threeSource, parsed, scopeKey, source, attempt]);
+  }, [failed, streaming, undecided, wantPrepared, canUseSceneProtocolFonts, fontFaceCss, usesThree, threeSource, parsed, scopeKey, source, attempt]);
 
   /**
    * The document the frame is currently showing, and the nonce that document
@@ -324,6 +341,8 @@ export function SceneFrame({
    */
   const [prepared, setPrepared] = useState<{ url: string; nonce: string; theme: SceneTheme; restored: boolean } | null>(null);
   const src = doc && prepared && prepared.nonce === doc.nonce ? prepared.url : null;
+  const frameMounted = wantFrame && Boolean(src);
+  const mountedSrc = frameMounted ? src : null;
   const srcRef = useRef<string | null>(null);
   const nonceRef = useRef<string | null>(null);
   /** The document the frame is showing, for the web client's scene page to ask for. */
@@ -331,14 +350,14 @@ export function SceneFrame({
   /** The theme the frame currently has: built in, or last posted. */
   const frameThemeRef = useRef<SceneTheme | null>(null);
   useEffect(() => {
-    srcRef.current = src;
-    nonceRef.current = src ? prepared?.nonce ?? null : null;
-    docHtmlRef.current = src ? doc?.html ?? null : null;
-    frameThemeRef.current = src ? prepared?.theme ?? null : null;
-  }, [src, prepared, doc]);
+    srcRef.current = mountedSrc;
+    nonceRef.current = mountedSrc ? prepared?.nonce ?? null : null;
+    docHtmlRef.current = mountedSrc ? doc?.html ?? null : null;
+    frameThemeRef.current = mountedSrc ? prepared?.theme ?? null : null;
+  }, [mountedSrc, prepared, doc]);
 
   const [stage, setStage] = useState<FrameStage | null>(null);
-  const current = stage && src !== null && stage.src === src ? stage : null;
+  const current = stage && mountedSrc !== null && stage.src === mountedSrc ? stage : null;
   const ready = Boolean(current?.ready);
   // An agent answered with a live chart, view or form, and it drew here.
   useEffect(() => {
@@ -365,8 +384,8 @@ export function SceneFrame({
     stillTakenRef.current = false;
     captureMissesRef.current = 0;
     emptyCapturesRef.current = 0;
-    if (src === null) setStage(null);
-  }, [src]);
+    if (mountedSrc === null) setStage(null);
+  }, [mountedSrc]);
 
   // Prefer the real scheme; blob is the preview path. Both give the frame an
   // origin of its own, which is the property that matters.
@@ -397,20 +416,40 @@ export function SceneFrame({
       show(revoked);
     };
     const prepare = window.ade?.scene?.prepare;
-    if (typeof prepare === "function") {
+    if (typeof prepare === "function" && !prepareRejectedRef.current) {
       // A non-string answer is a failure, not a URL: on the hosted web client
       // `scene.prepare` is a generic fallback proxy that resolves `null`.
       void prepare(doc.html)
         .then((url) => {
           if (cancelled) return;
           if (typeof url === "string" && url.length > 0) {
+            // A non-`ade-scene:` URL (e.g. browser preview returning a `blob:`
+            // URL) cannot fetch `ade-scene://font/*`; rebuild once with inlined
+            // `data:` fonts so Geist & JetBrains Mono still render.
+            if (doc.usesProtocolFonts && !url.startsWith("ade-scene:")) {
+              setProtocolFontsFallback(true);
+              return;
+            }
             rememberPreparedUrl(doc.html, url);
             show(url);
           } else {
+            prepareRejectedRef.current = true;
+            if (doc.usesProtocolFonts) {
+              setProtocolFontsFallback(true);
+              return;
+            }
             fallBackToBlob();
           }
         })
-        .catch(() => { if (!cancelled) fallBackToBlob(); });
+        .catch(() => {
+          if (cancelled) return;
+          prepareRejectedRef.current = true;
+          if (doc.usesProtocolFonts) {
+            setProtocolFontsFallback(true);
+            return;
+          }
+          fallBackToBlob();
+        });
     } else {
       fallBackToBlob();
     }
@@ -517,7 +556,7 @@ export function SceneFrame({
       if (message.payload.height) {
         const next = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, message.payload.height));
         setHeight(next);
-        rememberSceneHeight(scopeKey, next);
+        rememberSceneHeight(scopeKey, next, { isRemote: chatScope.isRemote });
       }
       // A document that has settled has loaded, whether or not its ready
       // arrived first.
@@ -529,14 +568,14 @@ export function SceneFrame({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [scopeKey, openFromScene, replyFromScene, advanceStage]);
+  }, [scopeKey, chatScope.isRemote, openFromScene, replyFromScene, advanceStage]);
 
   // Live ADE data, for a scene that asked for it, while its frame is up.
   const sendData = useCallback((payload: SceneDataPayload) => {
     latestDataRef.current = payload;
     if (readyRef.current) postToFrame({ type: "data", payload });
   }, [postToFrame]);
-  const dataFeed = !failed && src && parsed.data.length
+  const dataFeed = !failed && frameMounted && parsed.data.length
     ? <SceneDataFeed sources={parsed.data} send={sendData} />
     : null;
 
@@ -568,21 +607,27 @@ export function SceneFrame({
     setShowAnyway(false);
     setPictureTheme(null);
     latestDataRef.current = null;
+    const savedHeight = knownSceneHeight(scopeKey);
+    if (savedHeight !== null) setHeight(savedHeight);
   }, [source, scopeKey]);
 
   /**
    * The theme a picture was drawn in. A still from before a theme switch must
    * not cover the frame (the reader would see the old palette flash) and is
    * taken again once the scene is live in the new one. A capture made in this
-   * window remembers its theme across mounts (`sceneStillStore`); a still known
-   * only from disk has no recorded theme and is taken as current.
+   * window remembers its theme across mounts (`sceneStillStore`), and a local
+   * IndexedDB cache hit is already matched to `themeKey`; a still known only
+   * from disk has no recorded theme and is taken as current.
    */
   const [pictureTheme, setPictureTheme] = useState<string | null>(null);
+  const usingLocalThemeStill = !still && Boolean(localStillSrc) && pictureSrc === localStillSrc;
   useEffect(() => {
     if (!pictureSrc) { setPictureTheme(null); return; }
+    if (usingLocalThemeStill) { setPictureTheme(themeKey); return; }
     setPictureTheme((existing) => existing ?? readSceneStill(scopeKey)?.theme ?? sceneThemeSignature(themeRef.current));
-  }, [pictureSrc, scopeKey]);
-  const stillStale = Boolean(pictureSrc) && pictureTheme !== null && pictureTheme !== themeKey;
+  }, [pictureSrc, usingLocalThemeStill, scopeKey, themeKey]);
+  const effectivePictureTheme = usingLocalThemeStill ? themeKey : pictureTheme;
+  const stillStale = Boolean(pictureSrc) && effectivePictureTheme !== null && effectivePictureTheme !== themeKey;
   // A stale picture releases the one-capture latch.
   useEffect(() => {
     if (!stillStale) return;
@@ -598,34 +643,42 @@ export function SceneFrame({
    * live view shows no blank and no replayed entrance. A frame with nothing
    * over it shows at once: its entrance is the point.
    */
-  const coveredByStill = Boolean(visiblePicture) && Boolean(prepared?.restored);
+  const coveredByStill = Boolean(visiblePicture) && (Boolean(prepared?.restored) || !live);
   useEffect(() => {
-    if (!src || frameShown) return;
-    if (!coveredByStill) { advanceStage(src, { revealed: true }); return; }
-    if (!ready) return;
-    let second = 0;
-    const first = window.requestAnimationFrame(() => {
-      second = window.requestAnimationFrame(() => advanceStage(src, { revealed: true }));
-    });
-    return () => {
-      window.cancelAnimationFrame(first);
-      if (second) window.cancelAnimationFrame(second);
-    };
-  }, [src, ready, frameShown, coveredByStill, advanceStage]);
+    if (!mountedSrc || frameShown) return;
+    if (coveredByStill) {
+      if (!ready) return;
+      let second = 0;
+      const first = window.requestAnimationFrame(() => {
+        second = window.requestAnimationFrame(() => advanceStage(mountedSrc, { revealed: true }));
+      });
+      return () => {
+        window.cancelAnimationFrame(first);
+        if (second) window.cancelAnimationFrame(second);
+      };
+    }
+    // While a background remote still lookup is still in flight for a settled
+    // frame that has not reported `ready` yet, wait for `ready` (or lookup
+    // completion) before latching `revealed`: the iframe is already visible
+    // (`!visiblePicture`), and a still arriving before `ready` can still cover
+    // the booting frame seamlessly until paint.
+    if (!live && stillPending && !ready) return;
+    advanceStage(mountedSrc, { revealed: true });
+  }, [mountedSrc, ready, frameShown, coveredByStill, live, stillPending, advanceStage]);
 
   // A scene that never reports ready is not necessarily broken — it may simply
   // not call ade.ready() — so this stops the wait rather than the scene. A
   // prepared URL that never came up may have been evicted in main; it is
   // forgotten so the next mount prepares it again.
   useEffect(() => {
-    if (ready || !src) return;
-    const armedSrc = src;
+    if (ready || !mountedSrc) return;
+    const armedSrc = mountedSrc;
     const timer = window.setTimeout(() => {
       forgetPreparedUrl(armedSrc);
       advanceStage(armedSrc, { ready: true });
     }, SCENE_LIMITS.readyTimeoutMs);
     return () => window.clearTimeout(timer);
-  }, [ready, src, advanceStage]);
+  }, [ready, mountedSrc, advanceStage]);
 
   /**
    * The host's own settle deadline, for a frame that never reports one. One
@@ -633,14 +686,14 @@ export function SceneFrame({
    * report gets to do it first.
    */
   useEffect(() => {
-    if (!ready || settled || !src) return;
-    const armedSrc = src;
+    if (!ready || settled || !mountedSrc) return;
+    const armedSrc = mountedSrc;
     const timer = window.setTimeout(
       () => advanceStage(armedSrc, { settled: true }),
       SCENE_SETTLE_MAX_MS + SCENE_SETTLE_QUIET_MS,
     );
     return () => window.clearTimeout(timer);
-  }, [ready, settled, src, advanceStage]);
+  }, [ready, settled, mountedSrc, advanceStage]);
 
   /**
    * Take the still, for a scene with none (or one from another theme).
@@ -652,7 +705,7 @@ export function SceneFrame({
    * it scrolls back, and each capture is a window grab, a PNG encode and a file.
    */
   useEffect(() => {
-    if (expandedVariant || !settled || stillTakenRef.current || !src || visiblePicture) return;
+    if (expandedVariant || !settled || stillTakenRef.current || !mountedSrc || visiblePicture) return;
     const capture = window.ade?.scene?.snapshot;
     const shell = shellRef.current;
     // The hosted web client cannot grab a window, so it takes no still at all.
@@ -721,9 +774,16 @@ export function SceneFrame({
         const capturedTheme = sceneThemeSignature(themeRef.current);
         setStill(dataUrl);
         setPictureTheme(capturedTheme);
-        if (scopeKey) rememberSceneStill(scopeKey, { dataUrl, theme: capturedTheme });
+        if (scopeKey) {
+          rememberSceneStill(scopeKey, { dataUrl, theme: capturedTheme });
+          rememberLocalSceneStill(scopeKey, capturedTheme, dataUrl, { isRemote: chatScope.isRemote });
+        }
+        // Only write stills into the bound local project's artifact folder when
+        // the chat runs on this computer; remote chats keep stills in the local
+        // account-scoped IndexedDB cache above rather than leaking unowned PNGs
+        // onto this machine's disk.
         const store = window.ade?.scene?.storeStill;
-        if (typeof store !== "function" || !scopeKey) return;
+        if (!canFileProof || typeof store !== "function" || !scopeKey) return;
         const record = await store({ dataUrl, title, sessionId, scopeKey }).catch(() => null);
         // Not gated on `cancelled`: the still this effect just set re-runs it
         // (a picture now exists), and the record is the same fact either way.
@@ -738,7 +798,7 @@ export function SceneFrame({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       stopResumeListeners();
     };
-  }, [expandedVariant, settled, src, stillAttempt, scopeKey, title, sessionId, visiblePicture]);
+  }, [expandedVariant, settled, mountedSrc, stillAttempt, scopeKey, title, sessionId, visiblePicture, canFileProof, chatScope.isRemote]);
 
   /**
    * File the view as proof: a fresh grab of what is on screen now, so a scene
@@ -806,7 +866,7 @@ export function SceneFrame({
     return (
       <div className="h-full w-full" data-testid="chat-scene-expanded">
         {dataFeed}
-        {src ? (
+        {frameMounted && mountedSrc ? (
           <iframe
             ref={frameRef}
             title={title}
@@ -814,7 +874,7 @@ export function SceneFrame({
             data-scene-nonce={prepared?.nonce}
             sandbox="allow-scripts"
             referrerPolicy="no-referrer"
-            src={src}
+            src={mountedSrc}
             className="block h-full w-full border-0 bg-transparent"
           />
         ) : null}
@@ -847,7 +907,6 @@ export function SceneFrame({
     );
   }
 
-  const frameMounted = Boolean(src);
   const dataStatus = frameMounted ? (frameShown ? "running" : "loading") : pictureSrc ? "still" : "idle";
   const toolbarPinned = Boolean(sceneError) || proofState === "saving" || proofState === "failed";
   let toolbarVisibility = "pointer-events-none opacity-0 group-hover/scene:pointer-events-auto group-hover/scene:opacity-100 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100";
@@ -888,7 +947,7 @@ export function SceneFrame({
             data-scene-nonce={prepared?.nonce}
             sandbox="allow-scripts"
             referrerPolicy="no-referrer"
-            src={src ?? undefined}
+            src={mountedSrc ?? undefined}
             className="block w-full border-0 bg-transparent"
             style={{
               height,

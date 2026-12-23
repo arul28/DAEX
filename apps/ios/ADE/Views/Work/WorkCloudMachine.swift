@@ -397,7 +397,7 @@ struct CloudLaneStateLinesContent: View {
         line(
           symbol: "moon",
           title: "Going to sleep",
-          detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
+          detail: "You're reading the saved copy. Sending a message wakes the computer."
         )
       case .waking? where showsRestingState:
         CloudComputerWakeBanner(
@@ -420,7 +420,7 @@ struct CloudLaneStateLinesContent: View {
         line(
           symbol: "moon.zzz",
           title: "Asleep on \(Brand.cloudName)",
-          detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
+          detail: "You're reading the saved copy. Sending a message wakes the computer."
         )
       case .deleted?:
         deletedLine

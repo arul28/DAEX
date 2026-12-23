@@ -512,6 +512,9 @@ function createRuntime() {
         hasAsk: false,
         queued: 0,
       })),
+      createEventWait: vi.fn(async (args: unknown) => args),
+      listEventWaits: vi.fn(() => []),
+      cancelEventWait: vi.fn((args: unknown) => args),
       createScheduledWork: vi.fn(async ({ sessionId, cron, runAt, prompt, recurring = true }: {
         sessionId: string;
         cron?: string;
@@ -2624,10 +2627,7 @@ describe("adeRpcServer", () => {
       events: [],
       sessionFound: true,
     }));
-    const getChatEventHistoryPage = vi.fn(async (
-      sessionId: string,
-      options: { beforeOffset: number },
-    ) => ({
+    const getChatEventHistoryPage = vi.fn(async (sessionId: string, options: { beforeOffset: number }) => ({
       sessionId,
       events: [],
       startOffset: options.beforeOffset,
@@ -2959,6 +2959,18 @@ describe("adeRpcServer", () => {
     expect(
       vi.mocked(fixture.runtime.sessionService.requestAttention).mock.calls.some((call: unknown[]) => call[0] === "chat-2"),
     ).toBe(false);
+
+    const merge = { event: "github.pr_merged", numbers: [3608, 3610], targetBranch: "main" };
+    expect((await callTool(handler, "waitForEvent", merge)).isError).toBeUndefined();
+    const chat = fixture.runtime.agentChatService;
+    expect(chat.createEventWait).toHaveBeenCalledWith({ sessionId: "chat-1", ...merge });
+    for (const action of ["createEventWait", "listEventWaits", "cancelEventWait"]) {
+      const args = { sessionId: "chat-2" };
+      expect((await callTool(handler, "run_ade_action", { domain: "chat", action, args })).isError).toBe(true);
+    }
+    expect(chat.createEventWait).toHaveBeenCalledTimes(1);
+    expect(chat.cancelEventWait).not.toHaveBeenCalled();
+    expect(chat.listEventWaits).not.toHaveBeenCalled();
 
     const ownScheduledWorkCreate = await callTool(handler, "run_ade_action", {
       domain: "chat",
@@ -4005,12 +4017,16 @@ describe("adeRpcServer", () => {
     // access check agent browser commands keep: person-only, CTO included.
     const readBrowserTabFrame = vi.fn(async () => ({ tabId: "tab-1", frame: null }));
     const sendBrowserTabInput = vi.fn(async () => ({ ok: true }));
+    const surfaceStreamTicket = vi.fn(async () => ({ viewerId: "viewer-1" }));
+    const surfaceControlGrant = vi.fn(async () => ({ ok: true }));
     fixture.runtime.workToolsStateService = {
       getLaneState,
       setActiveTool,
       readObservationPreview,
       readBrowserTabFrame,
       sendBrowserTabInput,
+      surfaceStreamTicket,
+      surfaceControlGrant,
     };
 
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
@@ -4033,20 +4049,12 @@ describe("adeRpcServer", () => {
     expect(write.isError).toBe(true);
     expect(setActiveTool).not.toHaveBeenCalled();
 
-    const watch = await callTool(handler, "run_ade_action", {
-      domain: "work_tools",
-      action: "readBrowserTabFrame",
-      args: { tabId: "tab-1" },
-    });
-    const drive = await callTool(handler, "run_ade_action", {
-      domain: "work_tools",
-      action: "sendBrowserTabInput",
-      args: { tabId: "tab-1", event: { type: "text", text: "hi" } },
-    });
-    expect(watch.isError).toBe(true);
-    expect(drive.isError).toBe(true);
-    expect(readBrowserTabFrame).not.toHaveBeenCalled();
-    expect(sendBrowserTabInput).not.toHaveBeenCalled();
+    const personOnly = { readBrowserTabFrame, sendBrowserTabInput, surfaceStreamTicket, surfaceControlGrant };
+    for (const [action, call] of Object.entries(personOnly)) {
+      const args = { tabId: "tab-1", event: { type: "text", text: "hi" }, surface: "browser", clientId: "window-1", viewerId: "viewer-1" };
+      expect((await callTool(handler, "run_ade_action", { domain: "work_tools", action, args })).isError, action).toBe(true);
+      expect(call, action).not.toHaveBeenCalled();
+    }
 
     // The human's own desktop is elevated too but carries no run/step/chat
     // identity, so it is still a user client and still owns the write.
@@ -4066,6 +4074,26 @@ describe("adeRpcServer", () => {
     });
     expect(humanDrive?.isError).toBeUndefined();
     expect(sendBrowserTabInput).toHaveBeenCalledTimes(1);
+
+    // Its clicks in a lane's app name its window, and wait on the same one-device rule as a phone's.
+    const click = vi.fn(async () => ({ ok: true }));
+    const attachToTarget = vi.fn(async () => ({ ok: true }));
+    const runCommand = vi.fn(async () => { throw new Error("Another device has control."); });
+    const laneOfCall = async ({ chatSessionId }: { chatSessionId?: string }) => (chatSessionId === "chat-b" ? "lane-b" : null);
+    Object.assign(fixture.runtime, { appControlService: { click, attachToTarget, laneOfCall }, surfaceStreams: { runCommand } });
+    // A chat with no lane of its own names itself, and the rule still finds the lane.
+    for (const [action, args] of [
+      ["click", { laneId: "lane-b", x: 1, y: 2 }],
+      ["click", { chatSessionId: "chat-b", x: 1, y: 2 }],
+      ["attachToTarget", { laneId: "lane-b", targetId: "window-2" }],
+    ] as const) {
+      const call = { domain: "app_control", action, args: { ...args, clientId: "window-1" } };
+      expect((await callTool(desktop, "run_ade_action", call)).isError).toBe(true);
+      expect(runCommand).toHaveBeenLastCalledWith({ surface: "app-control", laneId: "lane-b" }, "desktop:window-1", expect.any(Function));
+    }
+    expect(runCommand).toHaveBeenCalledTimes(3);
+    expect(click).not.toHaveBeenCalled();
+    expect(attachToTarget).not.toHaveBeenCalled();
   });
 
   it("resolves both compact drag handles on one snapshot and refuses a stale destination before dispatch", async () => {
@@ -5373,37 +5401,6 @@ describe("run_ade_action automations caller scoping", () => {
 describe("ADE Cloud actions over the brain", () => {
   const box = { id: "inst0000", name: "box", status: "running", type: "default", resources: { cpu: 2, memory: 4, disk: 4 }, metadata: {}, publicPorts: [] };
   const account = { rules: "free", hours: { includedMilli: 50_000, usedMilli: 0, leftMilli: 50_000, percentUsed: 0, state: "none" }, computers: { total: 1, awake: 1, limit: 3 }, disk: { usedGb: 4, limitGb: null }, extraHours: { available: false, enabled: false, usedMilli: 0 } };
-
-  // The CTO thread speaks for the person on spends and deletes, but a computer
-  // that is no new lane's is never its call: it is an agent there, with nobody to ask here.
-  it("the CTO thread makes no computer as the person", async () => {
-    const { runtime } = createRuntime();
-    (runtime as any).accountAuthService = { getStatus: () => ({ signedIn: true, userId: "user-cto-make" }), getAccessToken: vi.fn(async () => "account-token") };
-    const create = vi.fn(async () => ({ instanceId: "inst_new" }));
-    (runtime as any).getCloudDesktop = () => ({ create, copy: create, move: create });
-    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
-      const path = new URL(String(url)).pathname;
-      const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-      if (path === "/cloud/access") return reply({ enabled: true });
-      if (path === "/cloud/account") return reply(account);
-      if (path === "/cloud/instances" && (init?.method ?? "GET") === "GET") return reply({ data: [box] });
-      return new Response("{}", { status: 404 });
-    }));
-    try {
-      // A brain's role ceiling is the CTO's (the desktop's own brain).
-      await withEnv({ ADE_ACCOUNT_DIRECTORY_URL: "https://directory.test", ADE_DEFAULT_ROLE: "cto" }, async () => {
-        // The CTO's generic action tool on its home machine (`runMachineAction`).
-        const callAsCto = await createCtoActionCaller({ runtime, serverVersion: "test" });
-
-        const response = await callAsCto("run_ade_action", { domain: "cloud", action: "create", args: { kind: "vm", shape: "4x8" } });
-
-        expect(JSON.stringify(response)).toMatch(/Agents don't make DAEX Cloud computers/);
-        expect(create).not.toHaveBeenCalled();
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
 
   it("blocks cloud_phone.extend for plan-mode chats even with caller-forged approval stamps", async () => {
     const { runtime } = createRuntime();

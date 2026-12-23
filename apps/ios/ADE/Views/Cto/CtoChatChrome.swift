@@ -246,13 +246,15 @@ func ctoClipWords(_ text: String, max: Int = 48) -> String {
 }
 
 enum CtoChipKind: String {
-  case scheduled, cancelled, paused, resumed, tracking, done
+  case scheduled, cancelled, paused, resumed, tracking, done, waiting, waitStopped
   /// A chat `spawnChat` started on another machine or ADE Cloud: no subagent
   /// card lands here for it, so the call draws the row itself.
   case started
 
   var verb: String {
     switch self {
+    case .waiting: return "Waiting"
+    case .waitStopped: return "Stopped waiting"
     case .scheduled: return "Scheduled"
     case .cancelled: return "Cancelled"
     case .paused: return "Paused"
@@ -265,6 +267,8 @@ enum CtoChipKind: String {
 
   var failedVerb: String {
     switch self {
+    case .waiting: return "Couldn't wait"
+    case .waitStopped: return "Couldn't stop waiting"
     case .scheduled: return "Couldn't schedule"
     case .cancelled: return "Couldn't cancel"
     case .paused: return "Couldn't pause"
@@ -277,6 +281,8 @@ enum CtoChipKind: String {
 
   var symbol: String {
     switch self {
+    case .waiting: return "bell"
+    case .waitStopped: return "bell.slash"
     case .scheduled: return "alarm"
     case .cancelled: return "calendar.badge.minus"
     case .paused: return "pause.circle"
@@ -298,6 +304,8 @@ struct CtoToolChip: Identifiable, Hashable {
   var full: String? = nil
   var fullDetail: String? = nil
   let failed: Bool
+  /// Display labels alone omit the time, conditions and target of a job.
+  var retryIdentity: Data? = nil
   /// `started` on another machine or ADE Cloud only: where the chat runs, so
   /// its row can open it there. Nil for every other chip.
   var remote: CtoRemoteSpawn? = nil
@@ -331,6 +339,7 @@ struct CtoRemoteSpawn: Hashable {
 /// list. Notes, rules and skills draw none: the turn's "Learned" card lists
 /// each of those changes with its Undo (desktop `CHIP_TOOL_NAMES`).
 private let ctoChipToolNames: Set<String> = [
+  "waitForEvent", "cancelEventWait",
   "scheduleWork", "cancelScheduledWork", "setScheduledWorkPaused", "trackWork", "finishWork",
 ]
 
@@ -453,12 +462,16 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
   var detail: String? = nil
   var fullDetail: String? = nil
   switch name {
+  case "waitForEvent", "cancelEventWait":
+    kind = name == "waitForEvent" ? .waiting : .waitStopped
+    text = ctoStr(payload?["title"]) ?? ctoStr(args["title"]) ?? ctoStr(args["event"])
   case "scheduleWork":
     kind = .scheduled
     text = ctoStr(payload?["title"]) ?? ctoStr(args["reason"]) ?? ctoStr(args["prompt"])
   case "cancelScheduledWork":
     kind = .cancelled
-    text = ctoStr(payload?["title"]) ?? ctoStr(payload?["reason"]) ?? ctoStr(payload?["prompt"])
+    let schedule = (payload?["schedule"] as? [String: Any]) ?? payload
+    text = ctoStr(schedule?["title"]) ?? ctoStr(schedule?["reason"]) ?? ctoStr(schedule?["prompt"]) ?? "Scheduled job"
   case "setScheduledWorkPaused":
     kind = (args["paused"] as? Bool) == false ? .resumed : .paused
     text = ctoStr(payload?["title"]) ?? (args["scheduleId"] == nil ? "every routine on that chat" : nil)
@@ -479,6 +492,10 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
   default:
     return nil
   }
+  // A corrected tracking description can still refer to the same title and target.
+  var objective = args
+  if name == "trackWork", ctoStr(args["title"]) != nil { objective.removeValue(forKey: "text") }
+  let identity = try? JSONSerialization.data(withJSONObject: [name: objective], options: .sortedKeys)
   return CtoToolChip(
     id: card.id,
     kind: kind,
@@ -487,7 +504,8 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
     detail: detail,
     full: text,
     fullDetail: fullDetail,
-    failed: failed
+    failed: failed,
+    retryIdentity: args.isEmpty ? nil : identity
   )
 }
 
@@ -713,6 +731,9 @@ struct CtoNotesModel: Hashable {
       return "Tidied memory · \(tidy.sizes)"
     }
     let changes = learned.flatMap(\.changes)
+    if changes.isEmpty, quiet.count > 1, quiet.allSatisfy({ $0.kind == .cancelled }) {
+      return "Cancelled \(quiet.count) schedules"
+    }
     if quiet.count + changes.count == 1 {
       if let chip = quiet.first { return [chip.verb, chip.text].compactMap { $0 }.joined(separator: " · ") }
       if let change = changes.first {
@@ -724,6 +745,7 @@ struct CtoNotesModel: Hashable {
     func add(_ area: String) { if !areas.contains(area) { areas.append(area) } }
     for chip in quiet {
       switch chip.kind {
+      case .waiting, .waitStopped: add("event waits")
       case .tracking, .done: add("to-dos")
       case .scheduled, .cancelled, .paused, .resumed: add("schedule")
       case .started: break
@@ -822,6 +844,29 @@ func ctoThreadEntries(
     drawn.append((entry, source, chips))
   }
 
+  // Collect actions at the last ordinary tool row of their turn. Keep
+  // remote tasks and scout handoffs where their interactive cards belong.
+  var turns: [String: [Int]] = [:]
+  for index in drawn.indices {
+    guard let source = drawn[index].source, let turn = source.turnId, !turn.isEmpty,
+          let chips = drawn[index].chips, !chips.isEmpty, !asksScout(source),
+          !chips.contains(where: { $0.remote != nil }) else { continue }
+    turns[turn, default: []].append(index)
+  }
+  var folded = Set<Int>()
+  for indices in turns.values {
+    guard let last = indices.last else { continue }
+    var later = Set<Data>()
+    let actions = indices.flatMap { drawn[$0].chips ?? [] }
+    let kept = actions.reversed().filter { chip in
+      guard let key = chip.retryIdentity else { return true }
+      let first = later.insert(key).inserted
+      return !chip.failed || first
+    }
+    drawn[last].chips = Array(kept.reversed())
+    folded.formUnion(indices.dropLast())
+  }
+
   var rows: [WorkTimelineRenderEntry] = []
   var run: (first: WorkTimelineRenderEntry, source: WorkTimelineEntry, notes: CtoNotesModel)?
   func flush() {
@@ -831,7 +876,8 @@ func ctoThreadEntries(
     let entry = WorkTimelineEntry(id: id, timestamp: open.source.timestamp, rank: open.source.rank, payload: .ctoNotes(open.notes), turnId: open.source.turnId)
     rows.append(WorkTimelineRenderEntry(id: id, sourceEntryId: open.first.sourceEntryId, timestamp: open.first.timestamp, payload: .entry(entry)))
   }
-  for (entry, source, chips) in drawn {
+  for (index, row) in drawn.enumerated() where !folded.contains(index) {
+    let (entry, source, chips) = row
     var notes = CtoNotesModel()
     switch source?.payload {
     case .scheduledWork(let snapshot):

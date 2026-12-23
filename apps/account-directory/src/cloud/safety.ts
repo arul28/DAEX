@@ -1,4 +1,5 @@
 import { OWNER_MAC_TESTERS_PATH, handleOwnerMacTesters } from "./macSwitch";
+import { OWNER_UPSTREAM_PATH, handleOwnerUpstream } from "./upstream";
 import { OWNER_MAC_TEMPLATE_PATH, handleOwnerMacTemplate } from "./macDrives";
 import { stopAccountMacs } from "./macProvider";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
@@ -46,6 +47,7 @@ import {
  * - `POST /cloud/owner/unblock` `{ userId?, githubUserId?, cardFingerprint? }`
  * - `POST /cloud/owner/promo` `{ code?, credits?, enabled?, maxUses? }`: the promo codes (`promoCodes.ts`)
  * - `POST /cloud/owner/phone-beta` `{ email? | userId?, enabled? }`: the ADE Cloud iPhone's beta list (`phoneBeta.ts`)
+ * - `POST /cloud/owner/upstream` `{ email? | userId? | repo?, enabled? }`: DAEX Upstream's testers and projects (`upstream.ts`)
  * - `POST /cloud/owner/account` and `/cloud/owner/settings`: the account test tool and the instant switches (`ownerAccounts.ts`)
  */
 
@@ -328,7 +330,7 @@ export async function unblockAccount(env: CloudEnv, provider: CloudProvider | nu
 /* ---- The owner routes ---- */
 
 export const isCloudOwnerRequest = (path: string): boolean =>
-  path === OWNER_BLOCK_PATH || path === OWNER_UNBLOCK_PATH || path === OWNER_PHONE_BETA_PATH || path === OWNER_ACCOUNT_PATH || path === OWNER_COMPS_PATH || path === OWNER_SETTINGS_PATH || path === OWNER_AB_PATH || path === OWNER_AD_PRICE_PATH || path === OWNER_MAC_TESTERS_PATH || path === OWNER_MAC_TEMPLATE_PATH || path === OWNER_LEDGER_PATH || path === OWNER_PROMO_PATH;
+  path === OWNER_BLOCK_PATH || path === OWNER_UNBLOCK_PATH || path === OWNER_PHONE_BETA_PATH || path === OWNER_ACCOUNT_PATH || path === OWNER_COMPS_PATH || path === OWNER_SETTINGS_PATH || path === OWNER_AB_PATH || path === OWNER_AD_PRICE_PATH || path === OWNER_MAC_TESTERS_PATH || path === OWNER_MAC_TEMPLATE_PATH || path === OWNER_LEDGER_PATH || path === OWNER_PROMO_PATH || path === OWNER_UPSTREAM_PATH;
 
 /** Compares the bearer with `CLOUD_OWNER_TOKEN` in constant time (both hashed first, so length leaks nothing). */
 async function ownerTokenMatches(env: Pick<CloudEnv, "CLOUD_OWNER_TOKEN">, request: Request): Promise<boolean | null> {
@@ -388,6 +390,8 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   if (path === OWNER_LEDGER_PATH) return handleOwnerLedger(env, body, deps.now);
   // Promo codes: their credits, on/off switch and cap (`promoCodes.ts`).
   if (path === OWNER_PROMO_PATH) return handleOwnerPromo(env, body, deps.now);
+  // DAEX Upstream: its testers and its approved projects (`upstream.ts`).
+  if (path === OWNER_UPSTREAM_PATH) return handleOwnerUpstream(env, body, deps.now);
   const userId = textField(body.userId, 200);
   const githubUserId = typeof body.githubUserId === "number" && Number.isSafeInteger(body.githubUserId) && body.githubUserId > 0 ? body.githubUserId : null;
   const cardFingerprint = textField(body.cardFingerprint, 100);

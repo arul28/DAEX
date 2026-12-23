@@ -230,7 +230,7 @@ struct GitHubIssueListRow: View {
         .foregroundStyle(GitHubIssueBrand.color(state: issue.state, reason: issue.stateReason))
         .padding(.top, 1)
       VStack(alignment: .leading, spacing: 4) {
-        Text(issue.title)
+        issueTitleText(issue.title)
           .font(.subheadline.weight(.medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
@@ -431,7 +431,7 @@ struct GitHubIssueDetailScreen: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text(issue.title)
+      issueTitleText(issue.title)
         .font(.title3.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)

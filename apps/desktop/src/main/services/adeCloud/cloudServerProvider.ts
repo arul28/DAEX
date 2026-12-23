@@ -375,11 +375,30 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async listInstances(): Promise<CloudInstance[]> {
-      const data = record(await request("GET", INSTANCES, { coalesce: true }))?.data;
+      const data = record(await request("GET", INSTANCES, {
+        conditional: true,
+        coalesce: true,
+        validate: (candidate) => Array.isArray(record(candidate)?.data),
+      }))?.data;
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
       return data.map(readInstance);
+    },
+
+    async listCloudMachineKeys(): Promise<Set<string>> {
+      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true }));
+      const machines = record(body?.machines)?.machines;
+      if (!Array.isArray(machines)) {
+        throw new Error(`${BRAND.CLOUD_NAME} sent a machine list ${BRAND.NAME} couldn't read.`);
+      }
+      const keys = new Set<string>();
+      for (const entry of machines) {
+        const row = record(entry);
+        const key = typeof row?.machineKey === "string" ? row.machineKey.trim().toLowerCase() : "";
+        if (key && record(row?.cloud)) keys.add(key);
+      }
+      return keys;
     },
 
     async getInstance(id: string): Promise<CloudInstance> {

@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
 import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
@@ -22,7 +23,7 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -1363,6 +1364,12 @@ import type {
   WorkToolsLaneState,
   WorkToolsObservationPreview,
 } from "../shared/types/workTools";
+import type {
+  SurfaceControlGrant,
+  SurfaceControlGrantArgs,
+  SurfaceStreamTicket,
+  SurfaceStreamTarget,
+} from "../shared/types/surfaceStream";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
   ToolHold,
@@ -2066,9 +2073,9 @@ declare global {
          * One scout's chat events pushed from its home (`target`), each a
          * `BotChatPushPayload`. `onState` is `live`, `ended` (the connection
          * dropped), or `unsupported` with why (`older_home`: keep the buffer
-         * read). Absent on the hosted web client.
+         * read).
          */
-        onChatEvent?: (
+        onChatEvent: (
           botId: BotId,
           target: BotMachineTarget,
           cb: (payload: BotChatPushPayload) => void,
@@ -3444,6 +3451,9 @@ declare global {
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatRegenerateSessionMetadataResult>;
+        createEventWait: (args: CreateEventWaitArgs, pin: OpenProjectBinding) => Promise<CreatedEventWait>;
+        listEventWaits: (args: ListEventWaitsArgs | undefined, pin: OpenProjectBinding) => Promise<ChatEventWait[]>;
+        cancelEventWait: (args: CancelEventWaitArgs, pin: OpenProjectBinding) => Promise<ChatEventWait>;
         createScheduledWork: (
           args: AgentChatCreateScheduledWorkArgs,
           pin: OpenProjectBinding,
@@ -3703,6 +3713,8 @@ declare global {
             includeLeadingMessage?: boolean;
             maxEvents?: number;
             maxBytes?: number;
+            afterOffset?: number;
+            historyGeneration?: number;
           },
           pin: OpenProjectBinding,
         ) => Promise<AgentChatEventHistorySnapshot>;
@@ -5809,10 +5821,6 @@ declare global {
           readProof: (args: CloudSavedChatProofArgs) => Promise<CloudSavedChatProofResult | null>;
         };
         getStatus: () => Promise<CloudStatus | null>;
-        /** A copy or move reports through `onCreateProgress`, ending in `done` or `failed`. */
-        onCreateProgress: (cb: (progress: CloudCreateProgress) => void) => () => void;
-        /** Stops a create and deletes the box it made, unless it already signed in. */
-        cancelCreate: (requestId: string) => Promise<{ cancelled: boolean }>;
         /**
          * The account's boxes with state, size, price and spend. Account-level
          * (cloud access is the account's), so no pin: it answers the same on
@@ -5952,15 +5960,6 @@ declare global {
         openBillingPortal?: () => Promise<{ opened: boolean }>;
         /** Save a card with no charge so a too-new GitHub account gets the free hours now (`unlocked`: a card on file did it). Account level: no pin. */
         openFreeUnlock?: () => Promise<{ opened: boolean; unlocked: boolean }>;
-        /**
-         * Copy (fork) or move (box ↔ VM) one box. Both answer at once and
-         * report through `onCreateProgress` with this request id. Account
-         * level (they act on the account's cloud machines), so no pin.
-         */
-        copyMachine?: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }) => Promise<{ started: boolean }>;
-        moveMachine?: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }) => Promise<{ started: boolean }>;
-        /** Signs a box that was removed from the account ("Not in ADE") back in, as the same machine. Reports like a copy. */
-        reconnectMachine?: (args: { requestId: string; instanceId: string }) => Promise<{ started: boolean }>;
         personIsHere?: () => Promise<boolean>;
         pushAllWork?: (instanceId: string) => Promise<CloudMachineActionResult>;
         /** The account's lane backups (`laneBackups.ts`); the web reads them too. */
@@ -6419,20 +6418,37 @@ declare global {
         /**
          * A browser tab's newest frame on the pinned machine; renews a short
          * watch there. `viewport`: lay the page out at the viewer's size while
-         * it watches (an older machine ignores it).
+         * it watches (an older machine ignores it). `laneId`: whose tab it is
+         * (a scout's id for a scout's), which a scout's home needs over sync.
          */
         readBrowserTabFrame: (
           args: {
             tabId: string;
+            laneId?: string | null;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
+            /** The live view shows the picture: answer everything else, with `frame: null`. */
+            live?: boolean;
           },
           pin?: OpenProjectBinding | null,
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;
+        /**
+         * A single-use address for live video of a browser tab or the lane's
+         * app. Rejects where that machine has none; feature-detect before use.
+         */
+        surfaceStreamTicket?: (
+          args: SurfaceStreamTarget,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceStreamTicket>;
+        /** Takes, renews or gives back control of what a ticket's viewer watches. */
+        surfaceControlGrant?: (
+          args: SurfaceControlGrantArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceControlGrant>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
-          args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+          args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
           pin?: OpenProjectBinding | null,
         ) => Promise<{ ok: boolean }>;
         /** Dev servers on the lane's machine, for the Browser on any machine. */

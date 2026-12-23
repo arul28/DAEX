@@ -95,6 +95,8 @@ export type ChatPaneScope = {
    * account's queue as "On its way" with the composer free for the next one.
    */
   resting?: boolean;
+  /** While resting: the account says it works or waits for the person, so the open turn in the saved copy still runs. */
+  busy?: boolean;
 };
 
 const AgentChatApiContext = createContext<AgentChatApi | null>(null);

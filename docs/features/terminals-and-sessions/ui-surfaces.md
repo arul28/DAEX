@@ -37,6 +37,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 
 | File | Owns |
 |---|---|
+| `WorkToolsPane.tsx` | `useWorkToolsPane` (the tools pane's openness, width, tool requests and terminal pane, and the hosts of a visiting pull request or issue) and `WorkToolsFrame` (the chat with that pane beside it), for the Work page and DAEX Upstream's chat page. |
 | `WorkViewArea.tsx`, `WorkGridView.tsx` | Single session, grid, or draft; `SessionSurface`; `ClosedCliSessionSurface` for ended CLIs. |
 | `WorkStartSurface.tsx` | The empty draft surface (`AgentChatPane` in draft mode); `inline` sizes it to its content for the new-chat page's widgets layouts. |
 | `components/projectDashboard/` | The new-chat page around it: Focus or widgets ([new-chat-page.md](./new-chat-page.md)). |

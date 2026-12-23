@@ -196,7 +196,8 @@ describe("projectIconResolver", () => {
 
     expect(icon.sourcePath).toBe(iconPath);
     expect(fs.readFileSync(path.join(root, ".ade", "local.yaml"), "utf8")).toContain("iconPath: assets/icon.svg");
-    expect(fs.statSync(path.join(root, ".ade", "local.yaml")).mode & 0o777).toBe(0o600);
+    // Windows has no POSIX file modes.
+    if (process.platform !== "win32") expect(fs.statSync(path.join(root, ".ade", "local.yaml")).mode & 0o777).toBe(0o600);
   });
 
   it("persists a project-relative icon path when the root is spelled non-canonically", () => {

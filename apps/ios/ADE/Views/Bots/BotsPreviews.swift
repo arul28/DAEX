@@ -240,7 +240,8 @@ enum BotsPreviewData {
         ],
         streaming: false,
         recording: false
-      )
+      ),
+      owner: BotToolSeat(ownerId: id, ownerKind: "bot", projectId: "daex-bots-scope")
     )
     model.outputs = BotOutputs(
       prs: [

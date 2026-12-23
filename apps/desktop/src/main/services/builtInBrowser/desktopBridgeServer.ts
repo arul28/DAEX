@@ -60,6 +60,9 @@ import {
   type DemoPlan,
 } from "../../../shared/demoVideo/demoContract";
 import { DEMO_ENGINE_INPUT_EXTENSIONS } from "../demoVideo/demoMp4Source";
+import { LIVE_VIDEO_BRIDGE_PREFIX } from "../../../shared/types/liveVideoBridge";
+import { createLiveVideoBridgeSession, type LiveVideoBridgeSession } from "../liveVideo/liveVideoBridge";
+import type { LiveVideoEncoderHost } from "../liveVideo/liveVideoEncoderHost";
 import {
   ELEVATED_DESKTOP_MESSAGE,
   ELEVATED_DESKTOP_TITLE,
@@ -76,12 +79,13 @@ import { BRAND } from "../../../shared/brand";
 import { isAdeDirName } from "../../../shared/adeDirNames";
 
 /**
- * Per connection: the App Control recordings it started and the demo jobs it
- * runs, both cancelled when it closes.
+ * Per connection: the App Control recordings it started, the demo jobs it
+ * runs and its live views, all ended when it closes.
  */
 type BridgeConnectionState = {
   recorderKeys: Set<string>;
   demoJobs: Map<string, AbortController>;
+  liveVideo: LiveVideoBridgeSession | null;
   closed: boolean;
 };
 
@@ -192,6 +196,11 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
    */
   demoEngine?: DemoEngine | null;
   /**
+   * Live video of a browser tab or an App Control app, served to the runtime
+   * daemon as `live_video.*`. Absent: those methods are not found.
+   */
+  liveVideo?: LiveVideoEncoderHost | null;
+  /**
    * This app's updater, served to the runtime daemon as `app_update.install`
    * (and `app_update.status` for `daex update status`)
    * so "Update & restart" pressed on another machine installs this app's
@@ -247,7 +256,18 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
 
   const handleConnection = (conn: net.Socket): void => {
     activeSockets.add(conn);
-    const connection: BridgeConnectionState = { recorderKeys: new Set(), demoJobs: new Map(), closed: false };
+    const connection: BridgeConnectionState = {
+      recorderKeys: new Set(),
+      demoJobs: new Map(),
+      liveVideo: args.liveVideo
+        ? createLiveVideoBridgeSession({
+            host: args.liveVideo,
+            service,
+            invalidParams: (message) => new JsonRpcError(JsonRpcErrorCode.invalidParams, message),
+          })
+        : null,
+      closed: false,
+    };
     const transport: JsonRpcTransport = {
       onData(callback) {
         conn.on("data", callback);
@@ -276,7 +296,7 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
       // A runtime that exited or crashed mid-recording never sends its stop.
       // Drop what it started, or the lane's key stays taken and the hidden
       // encoder window, file handle and drain timer live on.
-      releaseConnectionRecordings(connection);
+      releaseConnectionWork(connection);
     });
     conn.on("error", () => {
       // ignore per-connection errors; they are surfaced via the JSON-RPC frame.
@@ -395,9 +415,10 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     throw error;
   }
 
-  function releaseConnectionRecordings(connection: BridgeConnectionState): void {
+  function releaseConnectionWork(connection: BridgeConnectionState): void {
     const recorder = args.appControlScreencastRecorder ?? null;
     connection.closed = true;
+    connection.liveVideo?.dispose();
     // Nobody is left to receive a demo job's answer; stop its hidden renderer.
     for (const controller of connection.demoJobs.values()) controller.abort();
     connection.demoJobs.clear();
@@ -423,6 +444,7 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     { prefix: APP_CONTROL_RECORDER_BRIDGE_PREFIX, handle: (name, params, connection) => handleAppControlRecorder(name, params, connection) },
     { prefix: DEMO_ENGINE_BRIDGE_PREFIX, handle: (name, params, connection) => handleDemoEngine(name, params, connection) },
     { prefix: SCENE_PREVIEW_BRIDGE_PREFIX, handle: (name, params) => handleScenePreview(name, params) },
+    { prefix: LIVE_VIDEO_BRIDGE_PREFIX, handle: (name, params, connection) => handleLiveVideo(name, params, connection) },
     { prefix: CLOUD_BRIDGE_PREFIX, handle: (name, params) => handleCloud(name, params) },
     { prefix: DESKTOP_SETTINGS_BRIDGE_PREFIX, handle: (name, params) => handleDesktopSettings(name, params) },
   ];
@@ -518,6 +540,8 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
           handoff: tab.handoff
             ? {
               reason: tab.handoff.reason,
+              requestedByChatSessionId: tab.handoff.requestedByChatSessionId,
+              startedAt: tab.handoff.startedAt,
               previousOwner: {
                 laneId: tab.handoff.previousOwner.laneId,
                 chatSessionId: tab.handoff.previousOwner.chatSessionId,
@@ -543,6 +567,7 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
         maxWidth: Number.isFinite(maxWidth) ? maxWidth : null,
         // Normalized by the service: this is the phone's picture size, untrusted.
         viewport: rawParams.viewport,
+        ...(rawParams.live === true ? { live: true } : {}),
         ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
       });
     }
@@ -569,6 +594,19 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
       );
     }
     return await dispatchBuiltInBrowserAgentCall(service, name, rawParams);
+  }
+
+  async function handleLiveVideo(
+    name: string,
+    params: Record<string, unknown>,
+    connection: BridgeConnectionState,
+  ): Promise<unknown> {
+    const result = await connection.liveVideo?.handle(name, params);
+    if (result !== undefined) return result;
+    throw new JsonRpcError(
+      JsonRpcErrorCode.methodNotFound,
+      `Action '${LIVE_VIDEO_BRIDGE_PREFIX}${name}' is not exposed by the desktop bridge.`,
+    );
   }
 
   /**
@@ -633,8 +671,8 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
    * the screenshot comes back in the answer for the daemon to file.
    */
   /**
-   * cloud machine making, for the runtime daemon: the brain decided and
-   * asked for approval; this app signs the new machine in through its window.
+   * DAEX Cloud notifications from the runtime daemon to the desktop window
+   * (out-of-chat approval cards).
    */
   async function handleCloud(name: string, params: Record<string, unknown>): Promise<unknown> {
     const actions = cloudDesktopActions();
@@ -644,12 +682,6 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     const input = isRecord(params.input) ? params.input : {};
     try {
       switch (name) {
-        case "create":
-          return await actions.create(input as Parameters<typeof actions.create>[0]);
-        case "copy":
-          return await actions.copy(input as Parameters<typeof actions.copy>[0]);
-        case "move":
-          return await actions.move(input as Parameters<typeof actions.move>[0]);
         case "notifyExternalApprovals": {
           const approvals = Array.isArray(input.approvals) ? input.approvals : [];
           await actions.notifyExternalApprovals?.(approvals as Parameters<NonNullable<typeof actions.notifyExternalApprovals>>[0]);

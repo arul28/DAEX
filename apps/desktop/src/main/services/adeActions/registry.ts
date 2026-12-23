@@ -387,7 +387,7 @@ import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
-import { noteCloudComputerMade, observeCloudComputerLists, observeCloudComputerMakes } from "../providerLogins/providerLoginCloudComputers";
+import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
 import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
@@ -409,12 +409,12 @@ import { createCloudLaneAccount } from "../adeCloud/cloudLaneAccount";
 import { cloudDiskGrowHost } from "../adeCloud/cloudDiskGrowHost";
 import type { KeptLaneRestoreProject } from "../../../../../ade-cli/src/services/cloudChats/keptLaneRestore";
 import { pickKeptLaneRestoreArgs, type CloudKeptLaneRestorePreview, type CloudKeptLaneRestoreRecord } from "../../../shared/cloudKeptLaneRestore";
-import { createCloudBrainMaker, type CloudBrainMaker, type CloudBrainMakerBase } from "../adeCloud/cloudBrainMaker";
 import {
   cloudLaneLaunchRecordsDir,
   cloudLaneLaunchTransportSet,
   createCloudLaneLaunchBrainHost,
   hasCloudLaneLaunchRecords,
+  type CloudBrainMakerBase,
   type CloudLaneLaunchBrainHost,
 } from "../adeCloud/cloudLaneLaunchBrainHost";
 import { accountAppConnection, cloudGitPreflight } from "../adeCloud/cloudGitCredential";
@@ -1981,6 +1981,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const includeAiStatus = record.includeAiStatus === true;
       const includeProjectConfig = record.includeProjectConfig === true;
       const includeSlashCommands = record.includeSlashCommands === true;
+      const includeThreadComments = record.includeThreadComments === true;
       const rawProvider = typeof record.provider === "string" && record.provider.trim() ? record.provider.trim() : undefined;
       const provider = rawProvider && isProfileProvider(rawProvider) ? rawProvider : undefined;
 
@@ -2014,14 +2015,18 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
             }),
           ).catch(() => undefined)
         : Promise.resolve(undefined);
+      const threadCommentsPromise = includeThreadComments && typeof agentChatService.listThreadComments === "function"
+        ? Promise.resolve().then(() => agentChatService.listThreadComments({ sessionId })).catch(() => undefined)
+        : Promise.resolve(undefined);
 
-      const [history, summary, sessions, aiStatus, projectConfig, slashCommands] = await Promise.all([
+      const [history, summary, sessions, aiStatus, projectConfig, slashCommands, threadComments] = await Promise.all([
         historyPromise,
         summaryPromise,
         sessionsPromise,
         aiStatusPromise,
         projectConfigPromise,
         slashCommandsPromise,
+        threadCommentsPromise,
       ]);
       return {
         history,
@@ -2030,6 +2035,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         ...(aiStatus !== undefined ? { aiStatus } : {}),
         ...(projectConfig !== undefined ? { projectConfig } : {}),
         ...(slashCommands !== undefined ? { slashCommands } : {}),
+        ...(threadComments !== undefined ? { threadComments } : {}),
       };
     };
   }
@@ -5202,20 +5208,6 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
 }
 
 /**
- * One maker per runtime: the domain services are rebuilt per call, and a
- * background make (the phone's) is read back by a later `make_status`.
- */
-const cloudBrainMakers = new WeakMap<AccountDomainRuntime, CloudBrainMaker | null>();
-
-function cloudBrainMakerFor(runtime: AccountDomainRuntime, machines: ReturnType<typeof createCloudMachines>): CloudBrainMaker | null {
-  if (cloudBrainMakers.has(runtime)) return cloudBrainMakers.get(runtime) ?? null;
-  const base = cloudBrainMakerBase(runtime, machines);
-  const maker = base ? createCloudBrainMaker({ base, logger: runtime.logger }) : null;
-  cloudBrainMakers.set(runtime, maker);
-  return maker;
-}
-
-/**
  * The brain's ADE Cloud lane launches. One per process, not per runtime: the
  * records live in the machine's ADE folder, and two owners would resume each
  * launch twice. Built on first use, or at the brain's start when a quit left
@@ -6180,6 +6172,92 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
           },
         }
       : {}),
+    chatResumedSince: async (chatSessionId: string, requestId: string) => {
+      const holder = await chatHolding(chatSessionId);
+      if (!holder || typeof holder.chat.getChatEventHistory !== "function") return false;
+      // Host-local clock & transcript sequence only (zero cross-machine clock skew):
+      // check for any non-host human `user_message` written AFTER both the size-request
+      // card and this host process's boot time (after a resize/move reboot). Do NOT
+      // short-circuit on `summary.status === "active"` / `turnAcceptedAt`, because host
+      // auto-resume after a reboot can mark the chat active without a human message.
+      // If a long active turn pushed the triggering `user_message` past the 250-event
+      // tail while still within this boot window, page backward via `getChatEventHistoryPage`
+      // until we reach the card, a human `user_message`, or pre-boot timestamps.
+      const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch((error: unknown) => {
+        runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
+        return null;
+      });
+      const initialEvents = history?.events ?? [];
+      if (!initialEvents.length) return false;
+      const targetCardId = `cloud_tier_request:${requestId}`;
+      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
+      type ChatEventList = typeof initialEvents;
+      const chunks: ChatEventList[] = [initialEvents];
+      const findCard = (list: ChatEventList): boolean =>
+        list.some((entry) => entry.event.type === "ade_card" && entry.event.cardId === targetCardId);
+      const oldestTimestampOf = (list: ChatEventList): number => {
+        for (const entry of list) {
+          const ts = Date.parse(entry.timestamp);
+          if (Number.isFinite(ts)) return ts;
+        }
+        return Number.NEGATIVE_INFINITY;
+      };
+      if (
+        !findCard(initialEvents)
+        && oldestTimestampOf(initialEvents) >= hostBootMs
+        && history?.hasOlderHistory === true
+        && typeof history.tailStartOffset === "number"
+        && history.tailStartOffset > 0
+        && typeof holder.chat.getChatEventHistoryPage === "function"
+      ) {
+        let cursor: number | null = history.tailStartOffset;
+        for (let pageIndex = 0; pageIndex < 16 && cursor != null && cursor > 0; pageIndex += 1) {
+          const page: Awaited<ReturnType<typeof holder.chat.getChatEventHistoryPage>> | null = await holder.chat
+            .getChatEventHistoryPage(chatSessionId, { beforeOffset: cursor })
+            .catch((error: unknown) => {
+              runtime.logger.warn("cloud.tier_request_resume_page_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
+              return null;
+            });
+          const pageEvents = page?.events ?? [];
+          if (!pageEvents.length) break;
+          chunks.unshift(pageEvents);
+          if (
+            findCard(pageEvents)
+            || oldestTimestampOf(pageEvents) < hostBootMs
+            || !page?.hasMore
+            || page.startOffset >= cursor
+          ) {
+            break;
+          }
+          cursor = page.startOffset;
+        }
+      }
+      const events = chunks.length === 1 ? initialEvents : chunks.flat();
+      let cardIndex = -1;
+      let cardTs = Number.NEGATIVE_INFINITY;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const entry = events[i]!;
+        if (entry.event.type === "ade_card" && entry.event.cardId === targetCardId) {
+          cardIndex = i;
+          const parsed = Date.parse(entry.timestamp);
+          if (Number.isFinite(parsed)) cardTs = parsed;
+          break;
+        }
+      }
+      const anchorMs = Math.max(cardTs, hostBootMs);
+      const tail = cardIndex >= 0 ? events.slice(cardIndex + 1) : events;
+      return tail.some((entry) => {
+        const ts = Date.parse(entry.timestamp);
+        if (!Number.isFinite(ts) || ts < anchorMs) return false;
+        if (entry.event.type === "user_message") {
+          const meta = (entry.event as { metadata?: { hostContinuation?: unknown } }).metadata;
+          return !meta?.hostContinuation;
+        }
+        // If even after bounded paging the card scrolled off and a turn completed
+        // after this container booted without a hostContinuation marker, treat as resumed.
+        return cardIndex === -1 && entry.event.type === "done";
+      });
+    },
     notice: (chatSessionId, message) => {
       void chatHolding(chatSessionId)
         .then((holder) => holder?.chat.recordSystemNotice?.({ sessionId: chatSessionId, message }))
@@ -6226,7 +6304,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     },
     logger: runtime.logger,
   }));
-  const maker = observeCloudComputerMakes(cloudBrainMakerFor(runtime, machines));
   // The account side of a lane's life, shared with the desktop (`cloudLaneAccount.ts`).
   // A brain holds no connections to the computers, and the desktop reads the list again on its own.
   const laneAccount = createCloudLaneAccount({
@@ -6242,10 +6319,9 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     logger: runtime.logger,
   });
   const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
+    accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
     limits: agentLimits,
-    desktop: () => runtime.getCloudDesktop?.() ?? null,
-    maker,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),

@@ -21,6 +21,13 @@
 import { stills as MANIFEST_STILLS, states as MANIFEST_STATES, tiers as MANIFEST_TIERS } from "../../../assets/bots/manifest.json";
 import type { BotAnimal, BotAvatarState } from "../../../../shared/types/bots";
 
+/**
+ * The faces with art: a scout's animals, and the otter that speaks for the
+ * agents of DAEX Upstream. The otter has files like theirs and is not in
+ * `BOT_ANIMALS`: no scout can pick it, and the iPhone does not have it.
+ */
+export type BotAvatarAnimal = BotAnimal | "otter";
+
 /** At this size and under the avatar is the 48 px still and never moves. */
 export const BOT_AVATAR_STILL_MAX_SIZE = 24;
 
@@ -62,7 +69,7 @@ const STILL_48_BY_ANIMAL = byAnimal(STILL_48);
 const STILL_192_BY_ANIMAL = byAnimal(STILL_192);
 
 /** The resting picture: the 48 px crop for 24 px and under, else the aligned 192 px frame 0. */
-export function botStillUrl(animal: BotAnimal, size: number): string {
+export function botStillUrl(animal: BotAvatarAnimal, size: number): string {
   const table = size <= BOT_AVATAR_STILL_MAX_SIZE ? STILL_48_BY_ANIMAL : STILL_192_BY_ANIMAL;
   return table.get(animal) ?? table.get("lion") ?? "";
 }
@@ -108,7 +115,7 @@ function sheetUrls(): Promise<typeof import("./botSheetUrls")> {
 }
 
 /** Where one sheet is and how to step it. Loads the sheet URL table on first use; never the sheet itself. */
-export async function loadBotSheet(animal: BotAnimal, clip: BotClip, tier: BotSheetTier): Promise<BotSheet | null> {
+export async function loadBotSheet(animal: BotAvatarAnimal, clip: BotClip, tier: BotSheetTier): Promise<BotSheet | null> {
   const { botSheetUrl } = await sheetUrls();
   const state = MANIFEST_STATES[clip];
   const grid = MANIFEST_TIERS[String(tier) as "96" | "160"];

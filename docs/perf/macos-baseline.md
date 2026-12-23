@@ -1232,7 +1232,7 @@ New surfaces, signed in with a new account against a local account server
 | Surface / metric | Baseline | Ceiling | How |
 | --- | ---: | ---: | --- |
 | Web Home with no computer: account-server requests per idle minute | 0 | 0 | Network log, 2 min idle on Home with the Get started card |
-| Setup card: launch reads while a launch runs | 1 per 3–10 s | 1 per 3 s | Backoff from 3 s to 10 s in `renderer/state/accountCloudLaunches.ts`; paused while the page is hidden, stopped when no launch is in progress. From the code, not measured live (the local server has no cloud computer provider) |
+| Setup card: launch reads while a launch runs | 1 per 3–10 s | 1 per 3 s | Backoff from 3 s to 10 s in `renderer/webclient/adapter/cloudChatLaunches.ts`; paused while the page is hidden, stopped when no launch is in progress. From the code, not measured live (the local server has no cloud computer provider) |
 
 The account project page (`ProjectWelcomeNoMachine`) and its rows are gone: a
 project tab with no own computer online now binds to DAEX Cloud and uses the

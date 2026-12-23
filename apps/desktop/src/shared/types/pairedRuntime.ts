@@ -146,6 +146,12 @@ export type PairedRuntimeFeatureFlags = {
    * them while connected.
    */
   connectionProbe?: boolean;
+  /**
+   * The host parses inbound ADE1 binary sync frames (`parseSyncEnvelopeFrame`),
+   * so the desktop client may send compressed outbound envelopes as binary
+   * frames after `hello_ok` instead of base64-inside-JSON text frames.
+   */
+  binaryEnvelopes?: boolean;
 };
 
 export type PairedRuntimeHelloOkPayload = Omit<SyncHelloOkPayload, "features"> & {

@@ -265,6 +265,10 @@ export const CLOUD_PATHS = {
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
   snapshots: "/cloud/snapshots",
+  /** DAEX Upstream (`upstream.ts`): `GET` its page, one issue (`?repo=&number=`), and `POST CloudUpstreamStart`. 404 for an account it does not reach. */
+  upstream: "/cloud/upstream",
+  upstreamIssue: "/cloud/upstream/issue",
+  upstreamTasks: "/cloud/upstream/tasks",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -620,6 +624,14 @@ export type CloudInstance = {
    * and never as asleep. Absent from an older server: null.
    */
   botId?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for
+   * (`CloudRunnerLaunchRequest`); null for any other computer. Shown in that
+   * chat's header card and Settings › DAEX Cloud, never as a lane.
+   */
+  runnerChatId?: string | null;
+  /** Optional repository origin cloned into this borrowed runner at boot. */
+  runnerProjectOrigin?: string | null;
 };
 
 /* ---- The DAEX Cloud Mac ---- */
@@ -1041,7 +1053,7 @@ export type CloudIdleHeldKind =
 export type CloudUpdateChannel = "stable" | "beta";
 export type CloudUpdateState = "updating" | "failed";
 /** Why an update started: a person, the idle computer itself, a wake of a resting computer, the cron while it slept, or the rollback. */
-export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback";
+export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback" | "wake_rollback";
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {
@@ -1232,6 +1244,12 @@ export type CloudDiskRefusalReason = "plan_disk" | "needs_approval" | "extra_off
 
 export type CloudAccountState = {
   freeGithubGate?: "on" | "open";
+  /**
+   * DAEX Upstream reaches this account (`upstream.ts`): the client shows its
+   * page. `chats` are its latest tasks, so a click on one of their chats
+   * anywhere opens it on that page. Absent: it does not reach it, or an older server.
+   */
+  upstream?: { chats: CloudUpstreamChat[] };
   /**
    * Pricing v3: the ad price, what each computer and the iPhone cost now, and
    * the ads switch (`adPrice.ts`). Sent only when the server's `pricing_v3`
@@ -3224,6 +3242,95 @@ export type CloudProjectOverview = {
   checkedAt: number;
 };
 
+/* ---- DAEX Upstream (`upstream.ts`): a person's own AI plan on the issues of open source projects ---- */
+
+export type CloudUpstreamPerson = { login: string; avatarUrl: string | null };
+
+export type CloudUpstreamProject = {
+  /** GitHub's own spelling of `owner/name`. */
+  repo: string;
+  name: string;
+  owner: CloudUpstreamPerson;
+  description: string | null;
+};
+
+/** Why an issue is not offered: a pull request is open for it, somebody has it, or another person works on it with Upstream. */
+export type CloudUpstreamTaken =
+  | { by: "pull"; number: number; url: string }
+  | { by: "person"; login: string }
+  | { by: "upstream" };
+
+export type CloudUpstreamIssue = {
+  repo: string;
+  number: number;
+  title: string;
+  /** The start of the issue in plain words, one line. */
+  excerpt: string;
+  url: string;
+  author: CloudUpstreamPerson;
+  /** `color` is GitHub's hex without `#`. */
+  labels: Array<{ name: string; color: string }>;
+  assignees: CloudUpstreamPerson[];
+  milestone: string | null;
+  comments: number;
+  createdAt: number;
+  updatedAt: number;
+  taken: CloudUpstreamTaken | null;
+};
+
+export type CloudUpstreamPullState = "open" | "draft" | "merged" | "closed";
+
+/** Which chat works on which issue. The chat and its lane have the id of the launch that made them. */
+export type CloudUpstreamChat = { laneId: string; repo: string; number: number };
+
+/** One issue this account started. */
+export type CloudUpstreamTask = {
+  /** The task's lane, which has the id of the launch that made it. */
+  laneId: string;
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  startedAt: number;
+  pull: { number: number; url: string; state: CloudUpstreamPullState; closedAt: number | null } | null;
+  /** How its launch stands until the agent runs: `failed` can be tried again from its chat, and holds the issue for nobody. Null once it ran. */
+  launch: "starting" | "failed" | null;
+  /** Its lane and chats were deleted. Only a task with a pull request outlives them. */
+  gone: boolean;
+};
+
+/** `GET /cloud/upstream`. */
+export type CloudUpstreamHome = {
+  projects: CloudUpstreamProject[];
+  /** Newest first in each project. The taken ones are here too, each with its reason. */
+  issues: CloudUpstreamIssue[];
+  /** Newest first. */
+  tasks: CloudUpstreamTask[];
+  /** Projects GitHub did not answer for yet: the client asks again. */
+  waiting: string[];
+};
+
+export type CloudUpstreamComment = { id: number; author: CloudUpstreamPerson; body: string; createdAt: number };
+
+/** `GET /cloud/upstream/issue?repo=&number=`. `body` and the comments are GitHub Markdown, cut when very long (`shortened`). */
+export type CloudUpstreamIssueDetail = {
+  issue: CloudUpstreamIssue;
+  project: CloudUpstreamProject;
+  body: string;
+  comments: CloudUpstreamComment[];
+  shortened: boolean;
+};
+
+/**
+ * `POST /cloud/upstream/tasks`: takes the issue for a launch that is about to
+ * begin, before it does. Refused (409) when the issue is closed or somebody has
+ * it. The launch must start its lane with the same id. The same launch again
+ * answers the same task; one that never starts gives the issue back.
+ */
+export type CloudUpstreamStart = { repo: string; number: number; launchId: string };
+/** How long an issue waits for the launch that took it. */
+export const CLOUD_UPSTREAM_CLAIM_MS = 30 * 60_000;
+
 /* ---- The account lane index (every machine; used only where something mentions a lane) ---- */
 
 export const ACCOUNT_LANE_INDEX_MAX_PER_MACHINE = 500;
@@ -3480,6 +3587,8 @@ export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
+/** Extra join window for a DAEX Cloud Mac, which may wait in line for a free Mac up to an hour before booting. */
+export const CLOUD_MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
 /** A started launch's record stays this long; a draft (files, no start) one day. */
 export const CLOUD_LAUNCH_RECORD_TTL_MS = 7 * 24 * 60 * 60_000;
 export const CLOUD_LAUNCH_DRAFT_TTL_MS = 24 * 60 * 60_000;
@@ -3501,7 +3610,7 @@ export const CLOUD_LAUNCH_MAX_PROMPT_CHARS = 100_000;
  * `launch.kind`: a server or computer that predates it runs the lane alone
  * instead of refusing the launch.
  */
-export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot";
+export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot" | "runner";
 /**
  * The most an ADE app's full launch args (`CloudServerLaunchRequest.launch`)
  * may weigh, as JSON. The whole start is one request body of at most 256 KB,
@@ -3781,6 +3890,8 @@ export type CloudLaunchRecord = {
   machine?: CloudMachineLaunchFacts | null;
   /** A `bot` launch's bot; null for any other kind. Absent from an older server. */
   bot?: CloudBotLaunchFacts | null;
+  /** A `runner` launch's owning chat & spec; null for any other kind. Absent from an older server. */
+  runner?: CloudRunnerLaunchFacts | null;
   /**
    * Someone used this launch's computer before its chat started (a terminal,
    * another chat, an outside agent's turn). The server never deletes it for
@@ -3909,6 +4020,54 @@ export const CLOUD_BOT_COMPUTER_GONE_CODE = "bot_computer_gone";
 export const CLOUD_BOT_HAS_COMPUTER_CODE = "bot_has_computer";
 export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
 
+/* ---- A borrowed DAEX Cloud runner for a local chat (`kind: "runner"`) ---- */
+
+/**
+ * `POST /cloud/launches` with `kind: "runner"`: a private DAEX Cloud computer
+ * (Linux in any tier, or Mac) borrowed by an existing local chat to offload
+ * App Control, screens, shells, or emulators while the agent stays local.
+ * Counts toward the account's plan computer limit per tier (no 1-per-account cap).
+ */
+export type CloudRunnerLaunchRequest = {
+  launchId: string;
+  kind: "runner";
+  /** The local chat session id that owns this borrowed runner. */
+  chatSessionId: string;
+  /** `"linux"` (default) or `"mac"` (when Cloud Mac is offered to the account). */
+  os?: CloudComputerOs;
+  /** Linux tier size (`small`, `medium`, `large`, `xlarge`); defaults to `small`. Ignored for Mac. */
+  sizeId?: CloudTierId;
+  /** Optional GitHub origin (`github.com/owner/repo`) to warm-clone from a per-repo snapshot at boot. */
+  projectOrigin?: string | null;
+  /** Optional display label (e.g. chat title or project name). */
+  name?: string | null;
+  channel?: CloudUpdateChannel;
+  /** Optional Pricing v3 proof from the user's message that asked for this runner. */
+  adProof?: { chatId: string; messageId: string };
+  /** Recorded on the created computer's metadata so daily agent limits and delete ownership stay accurate across restarts. */
+  madeBy?:
+    | { kind: "person" }
+    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+};
+
+/** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
+export type CloudRunnerLaunchFacts = {
+  chatSessionId: string;
+  os: CloudComputerOs;
+  sizeId: CloudTierId | null;
+  projectOrigin: string | null;
+  name: string;
+};
+
+/** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
+export const CLOUD_RUNNER_METADATA = {
+  chatId: "ade_runner_chat_id",
+  projectOrigin: "ade_runner_project_origin",
+} as const;
+export const CLOUD_RUNNER_ENV = { chatId: "ADE_CLOUD_RUNNER_CHAT_ID" } as const;
+/** 409 on a create that would give a chat a second live runner for the same OS. */
+export const CLOUD_RUNNER_HAS_COMPUTER_CODE = "runner_has_computer";
+
 /* ---- A computer moved to the other kind, run by the server ---- */
 
 /** Standard (`default`) or Full (`vm`), as a person names them. */
@@ -3983,6 +4142,8 @@ export type CloudMoveRecord = {
   /** The new computer's size; null when it isn't one of the four sizes. */
   sizeId: CloudTierId | null;
   state: CloudMoveState;
+  /** The server job's current step (e.g. `wait_idle`, `make`, `copy`, `register`). Left out by an older server. */
+  step?: string;
   /** One plain sentence for the UI. */
   message: string;
   approvalUrl: string | null;
@@ -5037,9 +5198,9 @@ export const CLOUD_EVENT_WAKE_TOPIC_KINDS = ["linear-org", "linear-account", "ho
 export type CloudEventWakeTopicKind = (typeof CLOUD_EVENT_WAKE_TOPIC_KINDS)[number];
 /**
  * Event filter checks the server runs for one account in a day
- * (`routineEventFiltersMatch` per listening computer per delivery). Past it,
- * that account's listeners wake on every event of their topics, as with no
- * filter: the bound caps the server's work, never a routine.
+ * (`routineEventFiltersMatch` per listening computer per delivery of an event
+ * type one of its filters names). Past it, that account's listeners with
+ * filters stay asleep until the next UTC day.
  */
 export const CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY = 20_000;
 /** One event wake per computer in this long, however many deliveries arrive. */
@@ -5058,8 +5219,14 @@ export const CLOUD_EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
  * its facts. A topic with no entry (or a server that predates filters) wakes
  * on every event, as before; an entry the server cannot read counts as none.
  */
-export type CloudEventWakesRequest = { topics: string[]; filters?: Record<string, RoutineEventFilter[]> };
-export type CloudEventWakesResult = { topics: string[] };
+export type CloudEventWakesRequest = {
+  topics: string[];
+  filters?: Record<string, RoutineEventFilter[]>;
+  /** Separate, independently bounded filters. Older servers see only the saved rules, never a broadened wait. */
+  waitFilters?: Record<string, RoutineEventFilter[]>;
+};
+/** Topics actually installed, with explicit support for wait restrictions and expiry. */
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is
@@ -6093,6 +6260,8 @@ export type CloudSponsoredSidebarContext = {
   instanceId: string | null;
   phoneId?: string | null;
   laneName: string | null;
+  /** Non-null when this background computer is a borrowed chat runner. */
+  runnerChatId?: string | null;
   /** Total background computers/phones due. */
   count?: number;
 };

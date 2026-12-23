@@ -4,13 +4,14 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
-import { BOTS_SCOPE_PROJECT_ID, botsScopePersonScreenRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
+import { BOTS_SCOPE_PROJECT_ID, PERSON_TOOL_EVENT_TYPES, chatSeatOwnerId, botsScopePersonToolRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
 import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
 import { recordMachinesForgotten } from "../../desktop/src/main/services/remoteRuntime/machinesForgottenMarker";
 import { readGitOriginUrl as readCheckoutOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
+import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import type { BrainKeepAwakeService } from "./services/power/brainKeepAwakeService";
 import { brainPingReply } from "./services/runtime/brainLoopWatchdog";
 import { CHAT_LAUNCH_KINDS } from "../../desktop/src/shared/types/chatLaunch";
@@ -68,7 +69,9 @@ import type {
 import { getSerializedBufferedEventJson, type BufferedEvent } from "./eventBuffer";
 import {
   isHighVolumeRuntimeEvent,
+  passesChatEventFilter,
   passesPtyDataFilter,
+  readChatEventFilter,
   readPtyDataIds,
   runtimeEventFrameLaneId,
 } from "./runtimeEventVolume";
@@ -276,6 +279,12 @@ type RuntimeEventSubscription = {
    * `runtimeEvents.setPtyDataFilter` changes it; personal-chat streams have none.
    */
   ptyDataFilter?: { ids: Set<string> | null };
+  /**
+   * The chat sessions whose streaming deltas this subscription sends, or null
+   * for all (fail-open wildcard). Lifecycle/attention edges always pass.
+   * `runtimeEvents.setChatEventFilter` changes it.
+   */
+  chatEventFilter?: { ids: Set<string> | null };
 };
 
 function decodeSearchQueryResult(
@@ -530,6 +539,13 @@ export type MultiProjectRpcHandlerOptions = {
   saveCloudForRest?: ((args: { capsules: boolean }) => Promise<unknown>) | null;
   /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). */
   drainCloudMessages?: (() => Promise<unknown>) | null;
+  /** On a cloud computer: reads live in-memory busy state for wait-for-idle probes (`cloud.busyState`). */
+  readCloudBusyState?: (() => Promise<{
+    busy: boolean;
+    reasons: string[];
+    waitingOnPerson?: boolean;
+    updatedAt: number;
+  }>) | null;
   /** On a cloud computer: keeps it awake while `run` works (a first clone), and counts the end as use. */
   holdCloudWork?: (<T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>) | null;
   /** `ade providers sign-in --remote` and its code and status companions (remoteProviderSignIn.ts). */
@@ -1028,6 +1044,7 @@ export async function readMachineUpdateImpact(args: BootedRuntimeSources & {
 const RUNTIME_METHODS = new Set([
   "chats.locate",
   "chats.foreignMachine",
+  "chats.browserHandoff",
   "machines.call",
   "machines.list",
   "machines.deliverWake",
@@ -1050,6 +1067,7 @@ const RUNTIME_METHODS = new Set([
   "cloud.workState",
   "cloud.saveForRest",
   "cloud.drainMessages",
+  "cloud.busyState",
   "providers.remoteSignInStart",
   "providers.remoteSignInStatus",
   "providers.remoteSignInCode",
@@ -1120,6 +1138,7 @@ const RUNTIME_METHODS = new Set([
   "runtimeEvents.subscribe",
   "runtimeEvents.unsubscribe",
   "runtimeEvents.setPtyDataFilter",
+  "runtimeEvents.setChatEventFilter",
   "appControl.setFrameDemand",
   "sync.switchHost",
   "sync.getStatus",
@@ -3144,17 +3163,17 @@ export function createMultiProjectRpcRequestHandler(
   };
 
   /**
-   * A scout's screen events (`mac_desktop_event`) for the person's client
-   * watching it through the bots scope's pin, live only: nothing else the
-   * scope does (its chats) rides this feed, and no replay. Never boots the
-   * scope.
+   * The events of a scout's tools (`PERSON_TOOL_EVENT_TYPES`: its screen, a
+   * take-over) for the person's client showing them through the bots scope's
+   * pin, live only: nothing else the scope does (its chats) rides this feed,
+   * and no replay. Never boots the scope.
    */
-  const subscribeBotsScopeScreenEvents = async () => {
+  const subscribeBotsScopeToolEvents = async () => {
     const { runtime, person } = await botsScopeCaller();
     if (!person) {
       throw new JsonRpcError(
         JsonRpcErrorCode.policyDenied,
-        `Only your own ${BRAND.NAME} can watch a ${BRAND.BOT_NOUN}'s screen.`,
+        `Only your own ${BRAND.NAME} can use a ${BRAND.BOT_NOUN}'s tools.`,
         { kind: "session_scope_denied", method: "runtimeEvents.subscribe", callerSessionId: callerChatSessionId() },
       );
     }
@@ -3162,7 +3181,7 @@ export function createMultiProjectRpcRequestHandler(
     const eventEpoch = runtime.eventBuffer.epoch();
     const unsubscribe = runtime.eventBuffer.subscribe((event) => {
       const payload = event.payload && typeof event.payload === "object" ? event.payload as Record<string, unknown> : null;
-      if (payload?.type === "mac_desktop_event") emitRuntimeEvent(subscriptionId, BOTS_SCOPE_PROJECT_ID, event, eventEpoch);
+      if (PERSON_TOOL_EVENT_TYPES.has(payload?.type)) emitRuntimeEvent(subscriptionId, BOTS_SCOPE_PROJECT_ID, event, eventEpoch);
     });
     if (disposed) {
       unsubscribe();
@@ -3191,7 +3210,7 @@ export function createMultiProjectRpcRequestHandler(
         "runtimeEvents.subscribe requires projectId.",
       );
     }
-    if (projectId === BOTS_SCOPE_PROJECT_ID) return await subscribeBotsScopeScreenEvents();
+    if (projectId === BOTS_SCOPE_PROJECT_ID) return await subscribeBotsScopeToolEvents();
     const category =
       params.category == null ? null : readEventCategory(params.category);
     if (params.category != null && !category) {
@@ -3211,6 +3230,8 @@ export function createMultiProjectRpcRequestHandler(
     const includeHighVolumeEvents = params.includeHighVolumeEvents === true;
     // Terminal output only for the terminals the client shows (null: all).
     const ptyDataFilter = { ids: readPtyDataIds(params.ptyDataIds) };
+    // Streaming chat deltas only for sessions the client shows/retains (null: all).
+    const chatEventFilter = { ids: readChatEventFilter(params.chatSessionIds) };
     // The machine scope (a computer's own settings) streams its runtime's
     // events the same way (`scopeFor`); it has no App Control frames.
     const scope = await scopeFor(projectId);
@@ -3226,7 +3247,8 @@ export function createMultiProjectRpcRequestHandler(
       // picture of the same screen, so a dropped frame costs nothing and a
       // buffered one costs the transport.
       if (!includeHighVolumeEvents && isHighVolumeRuntimeEvent(event)) return false;
-      return passesPtyDataFilter(event, ptyDataFilter.ids);
+      return passesPtyDataFilter(event, ptyDataFilter.ids)
+        && passesChatEventFilter(event, chatEventFilter.ids);
     };
     const unsubscribe = scope.runtime.eventBuffer.subscribe((event) => {
       if (shouldForward(event))
@@ -3258,6 +3280,7 @@ export function createMultiProjectRpcRequestHandler(
         releaseLegacyFrameDemand?.();
       },
       ptyDataFilter,
+      chatEventFilter,
     });
 
     const replayResult = replay
@@ -3414,6 +3437,27 @@ export function createMultiProjectRpcRequestHandler(
     const filter = eventSubscriptions.get(subscriptionId)?.ptyDataFilter;
     if (!filter) return { applied: false };
     filter.ids = readPtyDataIds(params.ptyDataIds);
+    return { applied: true };
+  };
+
+  /**
+   * Changes which chat sessions' streaming deltas a subscription sends.
+   * Lifecycle/meta/attention edges always pass; passing null fails open.
+   */
+  const setRuntimeEventChatEventFilter = (params: Record<string, unknown>) => {
+    const subscriptionId =
+      typeof params.subscriptionId === "string"
+        ? params.subscriptionId.trim()
+        : "";
+    if (!subscriptionId) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "runtimeEvents.setChatEventFilter requires subscriptionId.",
+      );
+    }
+    const filter = eventSubscriptions.get(subscriptionId)?.chatEventFilter;
+    if (!filter) return { applied: false };
+    filter.ids = readChatEventFilter(params.chatSessionIds);
     return { applied: true };
   };
 
@@ -3872,9 +3916,10 @@ export function createMultiProjectRpcRequestHandler(
   /**
    * Who is asking the bots scope: refuses another machine's agents and
    * brains, and a computer that hosts no scout (never boots it). `person` is
-   * the person's own client: no chat and the trusted role, on this computer
-   * or over one of their computers' paired links (the desktop watching a
-   * scout's screen from anywhere); it may only watch and stop a screen.
+   * the person's own app: no chat and the trusted role, on this computer or
+   * over one of their computers' paired links; it gets a scout's tools only
+   * (`botsScopePersonToolRefusal`). A shell with no chat may be an agent's, so
+   * it is not the person here.
    */
   const botsScopeCaller = async (): Promise<{ runtime: AdeRuntime; callerChat: string | null; scoutChat: boolean; person: boolean }> => {
     const clientName = callerClientName();
@@ -3887,7 +3932,10 @@ export function createMultiProjectRpcRequestHandler(
     }
     const callerChat = callerChatSessionId();
     const scoutChat = Boolean(callerChat && runtime.sessionService.get(callerChat));
-    const person = !callerChat && !callerIdentityIsAgent(callerIdentity()) && callerHasRoleAtLeast(callerRole(), "cto");
+    const person = !callerChat
+      && !callerIdentityIsAgent(callerIdentity())
+      && callerHasRoleAtLeast(callerRole(), "cto")
+      && isDesktopClientName(clientName);
     return { runtime, callerChat, scoutChat, person };
   };
 
@@ -3902,9 +3950,12 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
     if (!scoutChat) {
-      // The person's client: a scout's screen to watch or stop, and nothing else here.
+      // The person's client: a scout's screen, browser and take-overs, and nothing else here.
       const envelope = method === "ade/actions/call" && params.name === "run_ade_action" ? safeParams(params.arguments) : null;
-      const refusal = botsScopePersonScreenRefusal(envelope, (botId) => options.botsScopeRuntime?.hostsScout(botId) === true);
+      const refusal = botsScopePersonToolRefusal(envelope, {
+        hostsScout: (botId) => options.botsScopeRuntime?.hostsScout(botId) === true,
+        hasChat: (sessionId) => Boolean(sessionId && runtime.sessionService.get(sessionId)),
+      });
       if (refusal) {
         throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal, { kind: "session_scope_denied", method, callerSessionId: null });
       }
@@ -3990,6 +4041,10 @@ export function createMultiProjectRpcRequestHandler(
           // (send only these terminals' output), and
           // `runtimeEvents.setPtyDataFilter` changes the list of a subscription.
           ptyDataFilter: true,
+          // `runtimeEvents.subscribe` takes `chatSessionIds` and
+          // `runtimeEvents.setChatEventFilter` changes a subscription's list
+          // (always forwarding lifecycle/attention edges).
+          chatEventFilter: true,
           // `ade/actions/call` takes `backgroundJob: { id, waitMs }`: a long
           // action runs once per id, and a call sent again joins it.
           backgroundActionJobs: true,
@@ -4075,7 +4130,10 @@ export function createMultiProjectRpcRequestHandler(
     // agents may ask: a brain that started before the computer woke kept its
     // memory; one that started after booted cold.
     if (method === "machine.bootIdentity") {
+      // A resumed brain can answer reads before it accepts the first write.
+      // Observe the same guard as remote work, without lifting it on a probe.
       return {
+        workRefusal: cloudDeleteFreezeRefusal(),
         version: options.serverVersion,
         buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
         pid: process.pid,
@@ -4796,6 +4854,12 @@ export function createMultiProjectRpcRequestHandler(
     if (method === "cloud.drainMessages") {
       if (!options.drainCloudMessages) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "This runtime can't send queued chat messages.");
       return await options.drainCloudMessages();
+    }
+    // Lightweight read-only live busy probe for wait-for-idle clients (0 ms
+    // staleness, zero exec overhead). Returns null on non-cloud brains.
+    if (method === "cloud.busyState") {
+      if (!options.readCloudBusyState) return null;
+      return await options.readCloudBusyState();
     }
 
     if (method === "keepAwake.call") {
@@ -5571,7 +5635,7 @@ export function createMultiProjectRpcRequestHandler(
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
       if (callerChat && toolCall) {
-        const laneId = located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
+        const laneId = located ? chatSeatOwnerId(located.runtime, callerChat) : null;
         const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
         if (hold) {
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
@@ -5852,6 +5916,32 @@ export function createMultiProjectRpcRequestHandler(
         ...(summary?.archivedAt ? { archived: true } : {}),
         scope: { kind: "project", projectId: scope.projectId, name: record?.displayName ?? null, rootPath: record?.rootPath ?? null },
       };
+    }
+
+    // This computer's desktop holds the browser and this brain holds the
+    // chats: a tab handed to the person for a sign-in, and its hand-back, put
+    // the card and the raised hand in the chat that asked. Never boots a
+    // project: the chat that asked is running.
+    if (method === "chats.browserHandoff") {
+      // By client name too: a shell with no chat can be an agent's.
+      if (!callerHasRoleAtLeast(callerRole(), "cto") || callerIdentityIsAgent(callerIdentity())
+        || !isDesktopClientName(callerClientName()) || options.peerDeviceId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "Only the DAEX app reports a browser hand-off.");
+      }
+      const { createBuiltInBrowserHandoffSessionListener, readBuiltInBrowserHandoffEvent } =
+        await import("../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoffSession");
+      const event = readBuiltInBrowserHandoffEvent(params.event);
+      if (!event) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chats.browserHandoff requires a hand-off event.");
+      const located = await options.crossScopeChats?.locateChat(event.handoff.requestedByChatSessionId!, { boot: false }) ?? null;
+      if (!located) return { delivered: false };
+      createBuiltInBrowserHandoffSessionListener({
+        getLogger: () => machineProjectLogger,
+        resolveServices: () => ({
+          sessionService: located.runtime.sessionService,
+          agentChatService: located.runtime.agentChatService ?? null,
+        }),
+      })(event);
+      return { delivered: true };
     }
 
     // The account machine a `remote:<device>:<chat>` caller came from, as
@@ -6312,6 +6402,10 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "runtimeEvents.setPtyDataFilter") {
       return setRuntimeEventPtyDataFilter(params);
+    }
+
+    if (method === "runtimeEvents.setChatEventFilter") {
+      return setRuntimeEventChatEventFilter(params);
     }
 
     if (method === "appControl.setFrameDemand") {

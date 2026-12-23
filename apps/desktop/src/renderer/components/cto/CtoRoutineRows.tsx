@@ -12,6 +12,7 @@ import { confirmDialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { CtoEmptyLine } from "./ctoSettingsUi";
 import { useCtoHomeBridge, type CtoHomeBridge } from "./ctoHomeBridge";
+import { useChatEventWaitRows } from "../chat/useChatEventWaitRows";
 import { CtoEventTriggerRows } from "./CtoEventTriggerRows";
 
 /**
@@ -376,6 +377,7 @@ export function CtoRoutineRows({ sessionId, pin, variant }: CtoRoutineRowsProps)
   const [freshIds, setFreshIds] = useState<ReadonlySet<string>>(() => new Set());
   // Only rows show a relative time; with none, nothing ticks.
   const nowMs = useMinuteClock(items.length > 0);
+  const waitRows = useChatEventWaitRows(sessionId, pin);
   const bridge = useCtoHomeBridge(pin);
   const bridgeRef = useRef(bridge);
   bridgeRef.current = bridge;
@@ -579,6 +581,7 @@ export function CtoRoutineRows({ sessionId, pin, variant }: CtoRoutineRowsProps)
           {renderList(finished)}
         </>
       ) : null}
+      {waitRows}
       <CtoEventTriggerRows sessionId={sessionId} pin={pin} variant={variant} />
       {error ? <CtoEmptyLine tone="crit" hint={error}>{error}</CtoEmptyLine> : null}
     </div>

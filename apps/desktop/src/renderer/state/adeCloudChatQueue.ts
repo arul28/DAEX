@@ -39,7 +39,7 @@ import type { CloudChatSendAnswer } from "../../shared/adeCloudMachine";
 import type { CloudTierId } from "../../shared/cloudTiers";
 import type { AgentChatSendArgs } from "../../shared/types/chat";
 import type { OpenProjectBinding } from "../../shared/types/core";
-import { noteQueuedChatPicksSent, pickedChatProvider, queuedSendSettings, savedChatLocation, savedChatLocationForSession, type SavedChatQueueTarget } from "./cloudSavedChats";
+import { noteQueuedChatPicksSent, pickedChatProvider, queuedSendSettings, savedChatLocation, savedChatLocationForSession, subscribeSavedChatLocations, type SavedChatQueueTarget } from "./cloudSavedChats";
 import { BRAND } from "../../shared/brand";
 import { cloudMachineWakeSettled, refreshCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
@@ -57,6 +57,8 @@ export type AdeCloudChatQueueState = {
   failed: CloudChatQueuedMessage[];
   /** What the last send did to the computer; null before any send from this window. */
   wake: CloudWakeOutcome | null;
+  /** When this window last requested a wake via a queued send; null for messages loaded from an earlier session. */
+  wakeRequestedAtMs?: number | null;
   /** The last read of the queue failed: the rows may be out of date. */
   readFailed: boolean;
 };
@@ -67,6 +69,8 @@ const EMPTY: AdeCloudChatQueueState = { messages: [], failed: [], wake: null, re
 const QUEUE_REREAD_MS = [5_000, 10_000, 20_000, 30_000];
 /** Those reads stop this long after the wait began (the next focus or send reads again). */
 const QUEUE_REREAD_LIMIT_MS = 5 * 60_000;
+/** How long a queued send keeps the chat's "Waking…" spinner alive while the computer still reads asleep. */
+export const QUEUE_WAKE_FRESH_MS = QUEUE_REREAD_LIMIT_MS;
 /** A message waiting for a new computer is read until its launch could still join. */
 const LAUNCH_REREAD_LIMIT_MS = CLOUD_LAUNCH_JOIN_TTL_MS;
 
@@ -274,6 +278,7 @@ export function noteAdeCloudQueuedSend(
     messages: [...others, optimistic],
     failed: current.failed.filter((entry) => entry.messageId !== answer.messageId),
     wake: { state: answer.wake.state, launchId: answer.wake.launchId ?? null },
+    wakeRequestedAtMs: now,
     readFailed: false,
   });
   void refreshAdeCloudChatQueue(address.machineKey, address.chatId);
@@ -389,6 +394,22 @@ export function subscribeAdeCloudChatQueue(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/** The key of the computer a chat is queued under: its saved copy's, else the one a send from this window went to. */
+function queueMachineKeyOf(pin: OpenProjectBinding | null | undefined, sessionId: string | null | undefined): string | null {
+  if (!sessionId) return null;
+  const location = savedChatLocation(pin, sessionId, () => false) ?? savedChatLocationForSession(sessionId);
+  return location?.machineKey ?? queuedAddresses.get(sessionId) ?? null;
+}
+
+function subscribeQueueMachineKey(listener: () => void): () => void {
+  const offQueue = subscribeAdeCloudChatQueue(listener);
+  const offCopies = subscribeSavedChatLocations(listener);
+  return () => {
+    offQueue();
+    offCopies();
+  };
+}
+
 /** A send still in the queue and able to proceed without the person. */
 export function pendingCloudSend(chatId: string, messageId: string): CloudChatQueuedMessage | null {
   const machineKey = queuedAddresses.get(chatId);
@@ -466,9 +487,9 @@ export function useAdeCloudChatQueue(args: {
   dismiss: (messageId: string) => void;
 } {
   const { pin, sessionId, onScreen } = args;
-  const location = sessionId ? savedChatLocation(pin, sessionId, () => false) ?? savedChatLocationForSession(sessionId) : null;
-  const machineKey = location?.machineKey ?? (sessionId ? queuedAddresses.get(sessionId) : undefined) ?? null;
-  const chatId = location?.chatId ?? (machineKey ? sessionId ?? null : null);
+  // Subscribed, not only read: the list with the saved copy, or a send, can come after the pane last rendered.
+  const machineKey = useSyncExternalStore(subscribeQueueMachineKey, () => queueMachineKeyOf(pin, sessionId), () => null);
+  const chatId = machineKey ? sessionId ?? null : null;
   const key = machineKey && chatId ? keyOf(machineKey, chatId) : null;
   const state = useSyncExternalStore(subscribeAdeCloudChatQueue, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
   const refresh = useCallback(() => {

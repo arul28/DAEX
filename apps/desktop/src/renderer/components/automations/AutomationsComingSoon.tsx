@@ -1,3 +1,6 @@
+import { useTabCopyPin } from "../../state/repositoryScope";
+import { EventWaitRows } from "./EventWaitRows";
+import { useActiveWaitSnapshot } from "./useActiveWaitSnapshot";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight } from "@phosphor-icons/react";
 import { Button } from "../ui/Button";
@@ -36,6 +39,29 @@ export function ProductionAutomationsComingSoon() {
   );
 }
 
+/** The active waits of every chat on the tab's computer. No push reaches here, so it has a Refresh. */
+function WebActiveWaits() {
+  const pin = useTabCopyPin();
+  const { snapshot, refresh, cancel } = useActiveWaitSnapshot(pin ? {
+    key: pin.key,
+    read: () => window.ade.agentChat.listEventWaits({}, pin),
+    cancel: ({ sessionId, id }) => window.ade.agentChat.cancelEventWait({ sessionId, id }, pin),
+  } : null);
+  if (!pin) return null;
+  return (
+    <section className="flex flex-col gap-2">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-semibold">Active waits</h2>
+        <Button size="sm" onClick={refresh}>Refresh</Button>
+      </div>
+      {snapshot ? <EventWaitRows waits={snapshot.rows} onCancel={cancel} onRetry={snapshot.failed ? refresh : undefined} /> : null}
+      {snapshot && !snapshot.failed && !snapshot.rows.length ? (
+        <p className="text-xs text-muted-fg">No chats are waiting for events.</p>
+      ) : null}
+    </section>
+  );
+}
+
 /**
  * The web client cannot build or run automations (they run on the user's
  * computer), but it can show what each webhook URL is doing.
@@ -52,6 +78,7 @@ export function WebAutomationsOverview() {
             including the ones {BRAND.NAME} skipped and why. To make or change one, open Automations in {BRAND.NAME} on your computer.
           </p>
         </div>
+        <WebActiveWaits />
         <WebhookOverview />
       </div>
     </div>

@@ -1,5 +1,6 @@
 import type { CloudScoutTexts } from "../../../account-directory/src/cloud/contract";
 import { BRAND } from "../shared/brand";
+import { installBrowserMockCards } from "./browserMockCards";
 import { SCOUT_TEXTING_ASK, SCOUT_TEXTING_QUESTION_ID, SCOUT_TEXTING_REQUEST_METADATA_KEY } from "../shared/scoutTexting";
 
 /**
@@ -14,6 +15,7 @@ export function installBrowserMockScoutTexts(ade: any, { scoutId, otherScoutId, 
   sessionIdOf: (botId: string) => string;
   emit: (sessionId: string, event: Record<string, unknown>) => void;
 }): void {
+  installBrowserMockCards((kind, event) => emit(sessionIdOf(scoutId), { ...event, itemId: `mock-card-${kind}` }));
   const mode = new URLSearchParams(window.location.search).get("mockScoutTexts");
   if (!mode) return;
   const line = { number: "+14155550142", phoneLast4: "0199", link: "sms:+14155550142&body=Hi%20Release%20Scout%2C%20it's%20me%20(482913)" };

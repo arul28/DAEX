@@ -416,14 +416,17 @@ installation, under the existing `ade_feature_used` budget. The screen control
 mode is in `copilot_session`, which also counts a Scout's window that opens by
 itself.
 
-**Scouts.** The brain records two content-free facts as `ade_feature_used`
+**Scouts.** The brain records three content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready
-on this computer, deduped to one a day, and `scout_ask` (`completed`) when a
+on this computer, deduped to one a day; `scout_ask` (`completed`) when a
 scout's home accepts an ask (`acceptBotAsk`), `mode` `automatic` from an agent
-and `manual` from a terminal, one an hour per mode. Never the scout, its name,
-project or model, the question, the asker or the machine. At most 49 a day per
-installation, under the existing `ade_feature_used` budget.
+and `manual` from a terminal, one an hour per mode; and `scout_purchase` when a
+scout's "Buy this?" card ends (`purchaseQuestions.ts`): the person said yes
+(`approved`) or no (`declined`), or it closed with no answer (`timeout`,
+automatic), one per outcome every four hours. Never the scout, its name,
+project or model, the question, the asker, the button, the site, the total or
+the machine. At most 67 a day per installation, under the existing `ade_feature_used` budget.
 
 **Take over and hand back.** The brain records one content-free fact per
 change to its machine-wide hold table as `ade_feature_used` with `feature:
@@ -451,6 +454,15 @@ SDK. One event per outcome per installation per UTC day, under the existing
 `outcome: "started"` when the person takes over a simulator, an emulator or the
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
+
+**Live view of an app or a browser tab.** `ade_feature_used` with `feature:
+"work"`, `action: "app_control"` or `"browser_live_view"`, and one of
+`viewed_video`, `viewed_pictures` (this machine had no video encoder) or
+`took_control` (`captureLiveSurfaceAnalytics`, called by the brain for every
+client). One event per outcome per installation per UTC day, six at most. Never
+the app, the page, the lane or the viewer. `live_video.stream_closed` in the
+desktop log carries each stream's fps and kbps; `surface_stream.live_input_failed`
+is one warning for each outage and not for each input.
 
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
@@ -539,6 +551,11 @@ No notes, emails, or free-form strings are ever sent.
 use and spots in use can be read), `offline`, `warned`, `off` (with a closed
 `reason`), `seats` (spots ran low or out) or `missed` (a day someone was not offered
 it because every spot was taken). Never a phone number, a name or a word of a text.
+
+**Upstream.** The account server sends `ade_upstream_task` with a closed `step`:
+`started`, `pull_open`, `merged` or `closed`. One event per task and step, so a
+task sends at most four. Never the project, the issue, the pull request or a
+name. The chat and its computer are counted like any other.
 
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`

@@ -88,7 +88,7 @@ export function ruleOriginFilterCounts(
 const FILTER_CHIP_GRID_CLASS = "grid min-w-0 flex-1 gap-0.5 [grid-template-columns:repeat(auto-fit,minmax(2.4rem,1fr))]";
 const FILTER_CHIP_CLASS = "ade-chat-drawer-row min-w-0 truncate rounded-md px-1.5 py-1 text-center text-[10px] font-medium";
 
-const TOOLBAR_ICON_BUTTON_CLASS =
+export const TOOLBAR_ICON_BUTTON_CLASS =
   "flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-fg transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50";
 
 function defaultRuleKey(rule: AutomationRuleSummary): string {

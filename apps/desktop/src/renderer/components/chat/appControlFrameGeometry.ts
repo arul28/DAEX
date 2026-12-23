@@ -74,6 +74,12 @@ export function appControlDisplayedMetrics(args: {
   };
 }
 
+/** The same metrics for live video, whose config names the picture and the page. */
+export function appControlVideoDims(video: Pick<LiveFrameDims, "width" | "height" | "viewportWidth" | "viewportHeight">): LiveFrameDims {
+  const scaleX = video.width / video.viewportWidth;
+  return { ...video, scale: scaleX, scaleX, scaleY: video.height / video.viewportHeight };
+}
+
 /** A client point on the painted image → app viewport, image and percent coords. */
 export function mapClientPointToFrame(args: {
   clientX: number;

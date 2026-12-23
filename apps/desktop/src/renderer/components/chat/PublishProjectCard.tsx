@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Warning, X } from "@phosphor-icons/react";
-import { BrandMark } from "../terminals/workToolBrandMarks";
+import { Warning } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import {
   publishToGithubAnswers,
   type PublishToGithubRequestCard,
 } from "../../../shared/publishToGithubRequest";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import type { AgentChatApprovalDecision, PendingInputRequest } from "../../../shared/types";
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { validateGithubOwner, validateGithubRepoName } from "../../lib/projectActions";
@@ -19,7 +17,9 @@ import {
 import { GithubConnectBox, GithubRepoFields } from "../projects/GithubRepoFields";
 import { GithubRepoApprovalBanner, githubRepoApprovalOf } from "../projects/GithubRepoApprovalBanner";
 import { Banner } from "../ui/notice";
-import { CardError, cardEscapeHandler } from "./composerCardParts";
+import { CardError, cardEscapeHandler, useCardAsker } from "./composerCardParts";
+import { PromptCard, PromptCardFact, usePromptCardAsker } from "./PromptCard";
+import { GithubSignArt } from "./promptCardArt";
 
 export type PublishProjectCardProps = {
   request: PendingInputRequest;
@@ -36,8 +36,8 @@ export type PublishProjectCardProps = {
 
 /**
  * In-chat native card rendered for `nativeInputCards` `kind === "project-publish"`
- * (`daexProjectPublishCard`): a floating `.kit-card` beside the composer with
- * the same repository fields as Add a project, and a second press to confirm.
+ * (`daexProjectPublishCard`): the same repository fields as Add a project, and
+ * a second press to confirm.
  * With no GitHub account connected it offers the connect instead.
  */
 export function PublishProjectCard({
@@ -158,8 +158,7 @@ export function PublishProjectCard({
   }, [canSubmit, card.currentStorageKind, credentialSource, description, error, isPrivate, onAnswer, resolvedOwner, trimmedName]);
 
   const approval = error ? githubRepoApprovalOf(error, trimmedName || card.suggestedName) : null;
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const askerName = providerDisplayName(askerFamily);
+  const asker = usePromptCardAsker(useCardAsker(request.source, chatProvider).family);
   const onKeyDown = cardEscapeHandler({ responding: busy, onDecline: handleDecline });
 
   const sizeWarningDetail = card.sizeWarning
@@ -177,37 +176,20 @@ export function PublishProjectCard({
     ? `github.com/${resolvedOwner}/${trimmedName}`
     : null;
   return (
-    <section
-      role="group"
-      aria-label="Publish to GitHub"
-      data-testid="publish-project-card"
-      className="kit-card ade-project-flow ade-project-publish-card"
-      data-float="true"
+    <PromptCard
+      testId="publish-project-card"
+      label="Publish to GitHub"
+      asker={asker}
+      question="Publish this project to GitHub?"
+      art={<GithubSignArt word={isPrivate ? "Private" : "Public"} />}
+      sky="10% 36%"
+      onClose={handleDecline}
+      closeLabel="Not now (Esc)"
+      closeDisabled={busy}
       onKeyDown={onKeyDown}
-      tabIndex={-1}
     >
-      <div className="ade-project-publish-head">
-        <div className="ade-project-publish-title">
-          <BrandMark brand="github" size={20} />
-          <div>
-            <strong>Publish to GitHub</strong>
-            <small>{card.reason || `${askerName} wants to publish this project.`}</small>
-          </div>
-        </div>
-        <button
-          type="button"
-          className="kit-icon-btn"
-          disabled={busy}
-          title="Not now (Esc)"
-          aria-label="Not now"
-          data-testid="publish-project-card-decline"
-          onClick={handleDecline}
-        >
-          <X size={13} weight="bold" aria-hidden />
-        </button>
-      </div>
-
-      <div className="ade-project-publish-details">
+      {card.reason ? <PromptCardFact>{card.reason}</PromptCardFact> : null}
+      <div className="ade-project-flow ade-pc-publish">
         {sizeWarningDetail ? (
           <Banner
             layout="inline"
@@ -266,8 +248,8 @@ export function PublishProjectCard({
           <GithubRepoApprovalBanner approval={approval} retryLabel={confirming ? (isPrivate ? "Confirm publish" : "Confirm public") : "Publish"} />
         ) : error ? <CardError id="publish-project-card-error" message={error} /> : null}
 
-        <div className="ade-project-actions ade-project-footer">
-          <p data-tone={confirming && !isPrivate ? "warn" : undefined}>
+      </div>
+      <PromptCardFact tone={confirming && !isPrivate ? "warn" : undefined}>
             {confirming && destinationLabel
               ? isPrivate
                 ? "Creates this private repository and pushes all committed branches and tags."
@@ -275,45 +257,47 @@ export function PublishProjectCard({
               : githubConnected
                 ? "Publishes all committed branches and tags. Chats and lanes stay here."
                 : "Nothing is published until you confirm it."}
-          </p>
-          {confirming ? (
-            <>
-              <button type="button" className="kit-btn" disabled={busy} onClick={() => setConfirming(false)}>
-                Edit
-              </button>
-              <button
-                type="button"
-                className="kit-btn ade-project-primary"
-                disabled={!canSubmit}
-                aria-busy={busy}
-                data-testid="publish-project-card-confirm"
-                onClick={handlePublish}
-              >
-                {busy ? "Publishing..." : isPrivate ? "Confirm publish" : "Confirm public"}
-              </button>
-            </>
-          ) : githubConnected ? (
+      </PromptCardFact>
+      <div className="ade-pc-actions">
+        {confirming ? (
+          <>
             <button
               type="button"
-              className="kit-btn ade-project-primary"
-              disabled={busy}
-              data-testid="publish-project-card-review"
-              onClick={handleReview}
+              className="ade-pc-btn"
+              data-kind="primary"
+              disabled={!canSubmit}
+              aria-busy={busy}
+              data-testid="publish-project-card-confirm"
+              onClick={handlePublish}
             >
-              Publish
+              {busy ? "Publishing…" : isPrivate ? "Confirm publish" : "Confirm public"}
             </button>
-          ) : (
-            <button
-              type="button"
-              className="kit-btn ade-project-primary"
-              disabled={busy || githubApp.connecting}
-              onClick={() => connectGithubForCloud("tool_gate")}
-            >
-              {githubApp.connecting ? "Finish on GitHub" : "Connect GitHub"}
-            </button>
-          )}
-        </div>
+            <button type="button" className="ade-pc-btn" disabled={busy} onClick={() => setConfirming(false)}>Edit</button>
+          </>
+        ) : githubConnected ? (
+          <button
+            type="button"
+            className="ade-pc-btn"
+            data-kind="primary"
+            disabled={busy}
+            data-testid="publish-project-card-review"
+            onClick={handleReview}
+          >
+            Publish
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="ade-pc-btn"
+            data-kind="primary"
+            disabled={busy || githubApp.connecting}
+            onClick={() => connectGithubForCloud("tool_gate")}
+          >
+            {githubApp.connecting ? "Finish on GitHub" : "Connect GitHub"}
+          </button>
+        )}
+        {confirming ? null : <button type="button" className="ade-pc-btn" disabled={busy} onClick={handleDecline}>Not now</button>}
       </div>
-    </section>
+    </PromptCard>
   );
 }

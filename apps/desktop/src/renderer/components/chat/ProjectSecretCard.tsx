@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { Check, Copy, Eye, EyeSlash, FileLock, LockKey, Prohibit, Sparkle, SpinnerGap, X } from "@phosphor-icons/react";
+import { Check, Copy, Eye, EyeSlash, LockKey, Prohibit, Sparkle, SpinnerGap } from "@phosphor-icons/react";
 import type { OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { requireChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -18,10 +18,10 @@ import {
   type ProjectSecretRequestCard,
 } from "../../../shared/projectSecretRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
-import { integrationThemeVars } from "../settings/integrations/integrationBrand";
-import { CardError, CardHeading } from "./composerCardParts";
+import { CardError, useCardAsker } from "./composerCardParts";
+import { PromptCard, PromptCardFact, usePromptCardAsker } from "./PromptCard";
+import { SafeArt, secretAppMark } from "./promptCardArt";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { Dialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
@@ -50,12 +50,7 @@ import { personErrorText } from "../../lib/format";
  * state until Save.
  */
 
-/** The secret card's accent (the frame's `--ig-accent`). */
-const SECRETS_ACCENT = "#a78bfa";
-const ACCENT_TEXT = "text-[color:color-mix(in_srgb,var(--chat-accent)_78%,white_22%)]";
 const HAIRLINE = "border-[color:color-mix(in_srgb,white_6.5%,transparent)]";
-const ICON_BUTTON = "inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-fg/40 transition-colors hover:bg-fg/[0.05] hover:text-fg/72 disabled:opacity-40";
-
 /**
  * The value field: one row with the password input and its tools (generate,
  * copy, show/hide). Controlled, so both the composer card and the dialog own
@@ -91,13 +86,7 @@ function SecretValueField({
   }, [copied]);
 
   return (
-    <div
-      className={cn(
-        "flex h-8 min-w-0 items-center gap-0.5 rounded-lg border bg-black/20 pl-2.5 pr-1",
-        HAIRLINE,
-        "focus-within:border-[color:color-mix(in_srgb,var(--chat-accent)_40%,transparent)]",
-      )}
-    >
+    <span className="ade-icc-input" data-secret="true">
       <input
         ref={inputRef}
         id={inputId}
@@ -117,7 +106,6 @@ function SecretValueField({
           event.preventDefault();
           onSubmit();
         }}
-        className="min-w-0 flex-1 bg-transparent font-mono text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/88 outline-none placeholder:font-sans placeholder:text-fg/58"
       />
       {tools?.(mask)}
       <button
@@ -132,9 +120,10 @@ function SecretValueField({
           // (a webhook form, a provider dashboard), so show it.
           setRevealed(true);
         }}
-        className={cn(ICON_BUTTON, suggestGenerate && ACCENT_TEXT)}
+        className="ade-icc-icon-button"
+        data-suggested={suggestGenerate ? "true" : undefined}
       >
-        <Sparkle size={12} weight={suggestGenerate ? "fill" : "regular"} />
+        <Sparkle size={14} weight={suggestGenerate ? "fill" : "regular"} />
       </button>
       {value ? (
         <button
@@ -144,9 +133,9 @@ function SecretValueField({
           aria-label="Copy the value"
           data-testid="project-secret-copy"
           onClick={() => { void copyTextToClipboard(value).then((ok) => setCopied(ok)); }}
-          className={ICON_BUTTON}
+          className="ade-icc-icon-button"
         >
-          {copied ? <Check size={12} weight="bold" /> : <Copy size={12} weight="regular" />}
+          {copied ? <Check size={14} weight="bold" /> : <Copy size={14} weight="regular" />}
         </button>
       ) : null}
       <button
@@ -157,25 +146,11 @@ function SecretValueField({
         aria-pressed={revealed}
         data-testid="project-secret-reveal"
         onClick={() => setRevealed((prev) => !prev)}
-        className={ICON_BUTTON}
+        className="ade-icc-icon-button"
       >
-        {revealed ? <EyeSlash size={13} weight="regular" /> : <Eye size={13} weight="regular" />}
+        {revealed ? <EyeSlash size={14} weight="regular" /> : <Eye size={14} weight="regular" />}
       </button>
-    </div>
-  );
-}
-
-function WhereItGoes({ className, delivery = "secrets" }: { className?: string; delivery?: ProjectSecretDelivery }) {
-  const Icon = delivery === "file" ? FileLock : LockKey;
-  return (
-    <div
-      data-testid="project-secret-where"
-      data-delivery={delivery}
-      className={cn("flex items-start gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] leading-[1.45] text-fg/62", className)}
-    >
-      <Icon size={11} weight="regular" className="mt-[2px] flex-none" />
-      {delivery === "file" ? PROJECT_SECRET_FILE_WHERE_IT_GOES : PROJECT_SECRET_WHERE_IT_GOES}
-    </div>
+    </span>
   );
 }
 
@@ -200,7 +175,7 @@ function DeliveryChoice({
       role="radiogroup"
       aria-label={`Where ${BRAND.NAME} keeps it`}
       data-testid="project-secret-delivery"
-      className="inline-flex flex-none rounded-md bg-fg/[0.04] p-0.5"
+      className="ade-icc-tabs"
     >
       {PROJECT_SECRET_DELIVERY_OPTIONS.map((option) => {
         const selected = option.value === value;
@@ -214,10 +189,7 @@ function DeliveryChoice({
             title={option.value === suggested ? `${option.description} The agent asked for this.` : option.description}
             data-testid={`project-secret-delivery-${option.value}`}
             onClick={() => onChange(option.value)}
-            className={cn(
-              "rounded-[5px] px-2 py-0.5 text-[length:calc(var(--chat-font-size)*11/14)] transition-colors disabled:opacity-40",
-              selected ? "bg-fg/[0.09] text-fg/85" : "text-fg/62 hover:text-fg/80",
-            )}
+            className="ade-icc-tab"
           >
             {option.value === "file" ? "Temporary file" : `${BRAND.NAME} secrets`}
           </button>
@@ -328,142 +300,97 @@ export function ProjectSecretRequestComposer({
     }
   };
 
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const { family } = useCardAsker(request.source, chatProvider);
+  const asker = usePromptCardAsker(family);
   const keeping = responding && pressed !== "save";
   const saving = responding && pressed === "save";
 
-  // The card frame DAEX's own cards share (`composerCardParts.tsx`): who
-  // asks and for what in the banner, then the reason, one row with the field
-  // and its buttons, the error, and where the value goes.
   return (
-    <div
-      role="group"
-      aria-label={`${asker} asks for the secret ${card.name}`}
-      data-testid="project-secret-request-composer"
+    <PromptCard
+      testId="project-secret-request-composer"
+      label={`${asker.name} asks for the secret ${card.name}`}
+      asker={asker}
+      question={<span data-testid="project-secret-name">Add <code>{card.name}</code></span>}
+      art={<SafeArt app={secretAppMark(card.name, 36)} />}
+      sky="28% 20%"
+      chips={fileDeliveryAvailable ? (
+        <DeliveryChoice value={delivery} onChange={setDelivery} disabled={responding} suggested={card.delivery} />
+      ) : null}
+      onClose={onDecline}
+      closeLabel="Not now (Esc)"
+      closeTestId="project-secret-decline"
+      closeDisabled={responding}
       onKeyDown={onKeyDown}
-      tabIndex={-1}
       onMouseDown={(event) => {
         const target = event.target as HTMLElement | null;
         if (!target || target.closest("button, a, input, textarea, select")) return;
         event.currentTarget.focus({ preventScroll: true });
       }}
-      className="ade-icc outline-none"
-      style={integrationThemeVars(SECRETS_ACCENT)}
     >
-      <div className="ade-icc-banner">
-        <span className="ade-icc-logo" aria-hidden><LockKey size={20} weight="duotone" /></span>
-        <span data-testid="project-secret-name" title={card.name} className="min-w-0">
-          <CardHeading askerFamily={askerFamily} asker={asker} verb="asks for the secret" title={card.name} mono />
-        </span>
-        <span className="ade-icc-banner-tools">
-          {fileDeliveryAvailable ? (
-            <DeliveryChoice value={delivery} onChange={setDelivery} disabled={responding} suggested={card.delivery} />
-          ) : null}
-          <button
-            type="button"
-            className="ade-icc-close"
-            disabled={responding}
-            title="Not now (Esc)"
-            aria-label="Not now"
-            data-testid="project-secret-decline"
-            onClick={onDecline}
-          >
-            <X size={13} weight="bold" />
-          </button>
-        </span>
-      </div>
-
-      <div className="ade-icc-body">
-        {/* The whole reason (up to 500 characters): the person decides on it. */}
-        {card.reason ? <p className="ade-icc-reason ade-acf-note">{card.reason}</p> : null}
-        <div className="ade-icc-row">
-          {replacing ? (
-            <div className="min-w-0 flex-1">
-              <SecretValueField
-                value={value}
-                onChange={setValue}
-                onSubmit={save}
-                disabled={responding}
-                suggestGenerate={card.generate}
-                inputRef={inputRef}
-                tools={(mask) => (
-                  <SavedValueKeyButton
-                    pin={pin}
-                    mode="secret"
-                    disabled={responding}
-                    fieldRef={inputRef}
-                    ensureMasked={mask}
-                    onPick={answerWithSaved}
-                    className={ICON_BUTTON}
-                    testIdPrefix="project-secret"
-                  />
-                )}
-              />
-            </div>
-          ) : (
-            <div
-              data-testid="project-secret-exists"
-              className="min-w-0 flex-1 truncate text-[length:calc(var(--chat-font-size)*12/14)] text-fg/62"
-            >
-              {card.name} already has a value in this project.
-            </div>
-          )}
-          {card.exists && !replacing ? (
-            <>
-              <button
-                type="button"
-                disabled={responding}
-                data-testid="project-secret-replace"
-                onClick={() => {
-                  setReplacing(true);
-                  requestAnimationFrame(() => inputRef.current?.focus());
-                }}
-                className="ade-icc-link ade-icc-link-dim"
-              >
-                Replace
-              </button>
-              <button
-                type="button"
-                disabled={responding}
-                data-testid="project-secret-keep"
-                onClick={keepExisting}
-                className="ade-icc-primary"
-              >
-                {keeping ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : null}
-                {keeping ? "Sending…" : "Keep existing"}
-              </button>
-            </>
-          ) : (
-            <>
-              {card.exists && delivery !== "file" ? (
-                <button
-                  type="button"
+      {/* The whole reason (up to 500 characters): the person decides on it. */}
+      {card.reason ? <PromptCardFact>{card.reason}</PromptCardFact> : null}
+      {replacing ? (
+        <div className="ade-pc-row">
+          <span className="ade-icc-fields">
+            <SecretValueField
+              value={value}
+              onChange={setValue}
+              onSubmit={save}
+              disabled={responding}
+              suggestGenerate={card.generate}
+              inputRef={inputRef}
+              tools={(mask) => (
+                <SavedValueKeyButton
+                  pin={pin}
+                  mode="secret"
                   disabled={responding}
-                  data-testid="project-secret-keep"
-                  onClick={keepExisting}
-                  className="ade-icc-link ade-icc-link-dim"
-                >
-                  {keeping ? "Sending…" : "Keep existing"}
-                </button>
-              ) : null}
-              <button
-                type="button"
-                disabled={!canSave}
-                data-testid="project-secret-save"
-                onClick={save}
-                className="ade-icc-primary"
-              >
-                {saving ? <SpinnerGap size={12} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
-                {saveLabel(saving, delivery, card.exists)}
-              </button>
-            </>
-          )}
+                  fieldRef={inputRef}
+                  ensureMasked={mask}
+                  onPick={answerWithSaved}
+                  className="ade-icc-icon-button"
+                  testIdPrefix="project-secret"
+                />
+              )}
+            />
+          </span>
+          {card.exists && delivery !== "file" ? (
+            <button type="button" className="ade-pc-btn" disabled={responding} data-testid="project-secret-keep" onClick={keepExisting}>
+              {keeping ? "Sending…" : "Keep existing"}
+            </button>
+          ) : null}
+          <button type="button" className="ade-pc-btn" data-kind="primary" disabled={!canSave} data-testid="project-secret-save" onClick={save}>
+            {saving ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+            {saveLabel(saving, delivery, card.exists)}
+          </button>
         </div>
-        {error ? <CardError id="project-secret-error" message={error} /> : null}
-        <WhereItGoes delivery={delivery} />
+      ) : (
+        <>
+          <PromptCardFact testId="project-secret-exists"><b>It already has a value in this project.</b></PromptCardFact>
+          <div className="ade-pc-actions">
+            <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding} data-testid="project-secret-keep" onClick={keepExisting}>
+              {keeping ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+              {keeping ? "Sending…" : "Keep existing"}
+            </button>
+            <button
+              type="button"
+              className="ade-pc-btn"
+              disabled={responding}
+              data-testid="project-secret-replace"
+              onClick={() => {
+                setReplacing(true);
+                requestAnimationFrame(() => inputRef.current?.focus());
+              }}
+            >
+              Replace
+            </button>
+          </div>
+        </>
+      )}
+      {error ? <CardError id="project-secret-error" message={error} /> : null}
+      <div className="ade-pc-foot" data-testid="project-secret-where" data-delivery={delivery}>
+        {delivery === "file" ? PROJECT_SECRET_FILE_WHERE_IT_GOES : PROJECT_SECRET_WHERE_IT_GOES}
       </div>
-    </div>
+    </PromptCard>
   );
 }
 

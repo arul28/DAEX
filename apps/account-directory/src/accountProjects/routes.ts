@@ -6,6 +6,7 @@ import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
+import { upstreamReposOfComputer } from "../cloud/upstream";
 import { parseMachineKey, parseRepoKey } from "../laneShares/shareRows";
 import { logAccountProject } from "../logging";
 import { readBoundedBody } from "../sinkUtils";
@@ -435,6 +436,13 @@ async function handleCopies(request: Request, env: AccountProjectEnv, userId: st
     const add = record.add === undefined || record.add === "none" ? "none" : record.add === "auto" ? "auto" : null;
     if (!add) return badRequest(`Copy ${index + 1}: the add mode isn't one DAEX reads.`);
     copies.push({ ...identity, checkoutId, rootPath, isMain: record.isMain === true, add });
+  }
+  // Somebody else's project, on a computer made to work on one of its issues: it stays off the person's list.
+  const upstream = copies.some((copy) => copy.add === "auto") ? await upstreamReposOfComputer(env, userId, machineKey) : null;
+  if (upstream?.size) {
+    for (const copy of copies) {
+      if (copy.add === "auto" && upstream.has(`${copy.owner}/${copy.name}`.toLowerCase())) copy.add = "none";
+    }
   }
   const results = await replaceMachineCopies(env.DB, userId, machineKey, copies, now, new URL(request.url).searchParams.get("hosted") === "1");
   const response: AccountProjectCopiesResponse = { copies: results, cursor: await readAccountProjectsCursor(env.DB, userId) };

@@ -69,14 +69,15 @@ export function FitList({
         row.style.visibility = "";
         row.removeAttribute("aria-hidden");
       }
-      const height = box.clientHeight;
-      const top = box.getBoundingClientRect().top;
+      // Under the app's zoom a rect is larger than `clientHeight`, so everything here is read from rects.
+      const { top, height } = box.getBoundingClientRect();
+      const zoom = box.offsetHeight ? height / box.offsetHeight : 1;
       const bottoms = rows.map((row) => row.getBoundingClientRect().bottom - top);
       // Left-out rows always need the "N more" line.
       const allFit = unrenderedRef.current === 0 && bottoms.every((bottom) => bottom <= height + 0.5);
       let shown = rows.length;
       if (!allFit) {
-        const limit = height - reserveRef.current;
+        const limit = height - reserveRef.current * zoom;
         shown = 0;
         while (shown < rows.length && bottoms[shown]! <= limit + 0.5) shown += 1;
         // A heading with nothing visible under it goes with its rows.

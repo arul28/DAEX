@@ -38,6 +38,7 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
 import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
@@ -80,6 +81,8 @@ import {
   CLOUD_COMPUTER_LIMIT_CODE,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_METADATA,
+  CLOUD_RUNNER_HAS_COMPUTER_CODE,
+  CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
@@ -141,6 +144,7 @@ import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
+import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
@@ -201,9 +205,14 @@ import {
   channelOfComputer,
   channelTemplate,
   followAccountTrack,
+  isRollbackInFlight,
+  isUpdateOrRollbackInFlight,
+  isWakeBootUpdateInFlight,
+  needsFailedUpdateRollbackOnWake,
   readUpdateChannel,
   readUpdateTargets,
   recordBootReport,
+  rollbackFailedRestingUpdate,
   startCloudUpdate,
   updateCheckOf,
   withUpdateFacts,
@@ -524,8 +533,14 @@ function stringMap(value: unknown, maxEntries: number): Record<string, string> |
   return out;
 }
 
-/** Metadata only the server writes: its environment tag, and which bot a computer is home to (a `bot` launch's). */
-const SERVER_METADATA_KEYS: readonly string[] = [CLOUD_ENV_METADATA, CLOUD_BOT_METADATA.botId, CLOUD_BOT_METADATA.projectOrigin];
+/** Metadata only the server writes: its environment tag, bot home, and borrowed chat runner ownership. */
+const SERVER_METADATA_KEYS: readonly string[] = [
+  CLOUD_ENV_METADATA,
+  CLOUD_BOT_METADATA.botId,
+  CLOUD_BOT_METADATA.projectOrigin,
+  CLOUD_RUNNER_METADATA.chatId,
+  CLOUD_RUNNER_METADATA.projectOrigin,
+];
 
 /**
  * A client's metadata. The server's own entries (`SERVER_METADATA_KEYS`) are
@@ -876,6 +891,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
    * already has a live computer; a CTO home an older desktop makes is not, and records no bot then.
    */
   bot?: CloudBotFacts | null;
+  /** The local chat borrowing this runner computer (`runnerComputers.ts`), if any. */
+  runner?: CloudRunnerFacts | null;
   /**
    * Pricing v3: the create's gate priced it at the ad price for a person's first message: it runs at
    * those rates from its first minute, and keeps the message until it counts (`countStoredFirstProof`).
@@ -905,6 +922,13 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const botId = args.bot?.botId ?? null;
   const liveBot = botId ? { sql: LIVE_BOT_COMPUTER_SQL, binds: liveBotComputerBinds(account.user_id, botId, args.moveFromInstanceId, args.now) } : null;
   const botGuard = liveBot && !args.bot?.legacyCto ? { sql: `and not ${liveBot.sql}`, binds: liveBot.binds } : { sql: "", binds: [] };
+  // One live runner computer per (chat, OS), in this same write (a move leaves its source out).
+  const runnerChatId = args.runner?.chatId ?? null;
+  const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
+  const liveRunner = runnerChatId
+    ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
+    : null;
+  const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -915,6 +939,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
       ${botGuard.sql}
+      ${runnerGuard.sql}
       ${proofGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
@@ -927,16 +952,24 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
     ...botGuard.binds,
+    ...runnerGuard.binds,
     ...proofGuard.binds,
   );
-  // Its bot link, in the same batch (`cloud_bot_computers`: `cloud_computers` is at D1's column cap): only when the
-  // insert above made the row, and only while no other live computer holds the bot. A bot's own create was refused
-  // above in that case; a legacy CTO home's goes ahead and records no bot.
-  const link = liveBot && botId ? env.DB.prepare(`
-    insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
-    select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
-  `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds) : null;
-  const [result] = link ? await env.DB.batch([insert, link]) : [await insert.run()];
+  // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
+  const batchStatements: D1PreparedStatement[] = [insert];
+  if (liveBot && botId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
+      select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
+    `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
+  }
+  if (liveRunner && runnerChatId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
+      select ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
+    `).bind(pendingId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+  }
+  const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
   // A twin request with this id got its row in first (D1 runs one write at a
   // time, so only one insert can pass the check): answer as a repeat. A
@@ -952,6 +985,10 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
+  }
+  if (runnerGuard.sql && liveRunner) {
+    const held = await env.DB.prepare(`select ${liveRunner.sql} as held`).bind(...liveRunner.binds).first<{ held: number }>();
+    if (held?.held) return { ok: false, response: fail(CLOUD_RUNNER_HAS_COMPUTER_CODE, RUNNER_HAS_COMPUTER_MESSAGE, 409), refusal: null };
   }
   if (adPriceRefused && taken && room) {
     // Why the ad price went: the message was taken, or the account's room for a window-opening message was
@@ -985,6 +1022,7 @@ async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("delete from cloud_computers where instance_id = ?").bind(pendingId),
     env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(pendingId),
+    env.DB.prepare("delete from cloud_chat_runners where instance_id = ?").bind(pendingId),
   ]);
 }
 
@@ -1149,10 +1187,11 @@ async function wakeOrUpdateComputer(
   computer: ComputerRow,
   now: number,
   wakeReason: string,
+  waitUntil?: CloudWaitUntil,
 ): Promise<{ status: string; updated: boolean }> {
-  // Already mid-update: if coming up/running, don't issue a competing start;
+  // Already mid-update or mid-rollback: if coming up/running, don't issue a competing start;
   // if left asleep after the provider swapped the image, finish booting it.
-  if (computer.update_state === "updating") {
+  if (isUpdateOrRollbackInFlight(computer)) {
     if (AWAKE_OR_WAKING_STATUSES.has(computer.status)) {
       return { status: computer.status, updated: true };
     }
@@ -1163,6 +1202,39 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
+    // Stranded on a failed update image whose computer went to rest before rolling back:
+    // roll it back to its compatible `previous_template` instead of booting the dead image again.
+    if (needsFailedUpdateRollbackOnWake(computer)) {
+      const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
+      if (rolled.outcome === "already_in_flight") {
+        const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+        return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+      }
+      if (rolled.outcome === "rolled_back") {
+        let status = rolled.status;
+        if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+          status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+        }
+        return { status, updated: true };
+      }
+      if (rolled.outcome === "rollback_failed") {
+        const providerError = rolled.providerError;
+        if (
+          providerError
+          && (providerError.code === "instance_suspended"
+            || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
+        ) {
+          throw providerError;
+        }
+        logCloud("cloud.wake_rollback_fallback", {
+          instanceId: computer.instance_id,
+          wakeReason,
+          code: providerError?.code ?? "unknown",
+        });
+      }
+      // `blocked_db_compat`, `cooldown`, or transient `rollback_failed`: fall through to check
+      // whether a newer channel image can rescue it, or fall back to a normal wake.
+    }
     const targets = await readUpdateTargets(env);
     await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
@@ -1174,6 +1246,7 @@ async function wakeOrUpdateComputer(
           target,
           expectsReport: true,
           now,
+          waitUntil,
           onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
         });
       } catch (error) {
@@ -1263,8 +1336,8 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const name = computerName(body.name) ?? "DAEX computer";
   const sentMetadata = clientMetadataOf(body.metadata);
-  // The bot a computer is home to comes from the `bot` launch only, never a client's metadata.
-  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot) } : null;
+  // Bot and runner ownership come from the server launcher only, never client metadata.
+  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner) } : null;
   const requestedEnv = stringMap(body.env, MAX_ENV_ENTRIES);
   const publicPorts = onlyWakePorts(body.publicPorts);
   if (!clientMetadata || !requestedEnv || !publicPorts) return refused(badRequest(UNREADABLE_REQUEST_MESSAGE));
@@ -1372,6 +1445,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
+  let runner: CloudRunnerFacts | null = extras.runner ?? null;
   if (isMove) {
     const source = typeof body.moveFromInstanceId === "string" ? await ownedComputer(env, userId, body.moveFromInstanceId) : null;
     if (!source) return refused(notFound());
@@ -1388,12 +1462,13 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
     if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+    if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1994,7 +2069,7 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   const reason = body.cause === "machine_call" ? "machine_call" : "user";
   let status: string;
   try {
-    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason));
+    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason, waitUntil));
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
@@ -2041,7 +2116,7 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     reportCloudFailure("cloud.update_refused_no_template_version", { userId: computer.user_id, instanceId: computer.instance_id, channel });
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
-  if (computer.update_state === "updating") return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.
@@ -2490,8 +2565,8 @@ async function buildInstancesPayload(
   };
 }
 
-async function handleList(env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
-  return json(await buildInstancesPayload(env, userId, provider));
+async function handleList(request: Request, env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
+  return await jsonWithEtag(request, await buildInstancesPayload(env, userId, provider));
 }
 
 async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
@@ -2740,6 +2815,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const metadata: Record<string, string> = {
       ...sent,
       ...botMetadataOf(computer.bot_id ? { botId: computer.bot_id, projectOrigin: computer.bot_project_origin ?? null } : null),
+      ...runnerMetadataOf(computer.runner_chat_id ? { chatId: computer.runner_chat_id, projectOrigin: computer.runner_project_origin ?? null } : null),
       [CLOUD_ENV_METADATA]: cloudEnvironmentOf(env),
     };
     await provider.setInstanceMetadata(computer.instance_id, metadata);
@@ -3133,7 +3209,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     check: async (computer, { outsideAgent, message }) => {
       const planRefused = await planRefusal(computer, outsideAgent, computer.multiplier_milli, message);
       if (planRefused) return planRefused;
-      const wakeUpdating = computer.update_state === "updating" && computer.update_reason === "wake";
+      const wakeUpdating = isWakeBootUpdateInFlight(computer);
       if (computer.update_state === "updating" && !wakeUpdating) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
       // A computer whose boot report didn't list `chat_queue` can't drain, and the image a
       // wake would update it to may have no drain either: the client wakes it and sends.
@@ -3161,7 +3237,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
-      if (computer.update_state === "updating" && computer.update_reason === "wake") {
+      if (isWakeBootUpdateInFlight(computer)) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to
         // drain in case its startup drain ran just before this message arrived;
@@ -3261,7 +3337,10 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isDeletedAccountsListRequest(path)) return handleDeletedAccountsList(request, env);
   // The webhook relay's event wake: its shared secret is the proof, no account token.
   if (isInternalEventWakeRequest(path)) {
-    return providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now()));
+    const answered = providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now(), waitUntil));
+    // The relay hangs up after 10 s and a computer can take longer to start: held, so a wake it began still finishes.
+    waitUntil?.(answered.catch(() => undefined));
+    return answered;
   }
   const caller = await authenticate(request, env);
   if (!caller.ok) {
@@ -3482,6 +3561,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     const freeModels = await routeFreeModels(request, path, env, caller.userId, now, waitUntil);
     if (freeModels) return freeModels;
   }
+  // DAEX Upstream (`upstream.ts`): rows and GitHub's public API only, no provider.
+  const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
+  if (upstream) return upstream;
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
   const writeBucket = writeBucketOf(path, request.method);
   if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
@@ -3618,7 +3700,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   return providerCall(async () => {
     if (path === CLOUD_PATHS.instances) {
-      if (request.method === "GET") return handleList(env, caller.userId, provider);
+      if (request.method === "GET") return handleList(request, env, caller.userId, provider);
       if (request.method === "POST") return handleCreate(request, env, caller.userId, provider, ctx);
       return notFound();
     }

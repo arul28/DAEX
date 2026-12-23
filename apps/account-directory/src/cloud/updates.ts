@@ -60,7 +60,48 @@ const UPDATE_TIMEOUTS_PER_TICK = 10;
 const AUTO_RETRY_AFTER_MS = 60 * 60_000;
 
 /** `asleep` stays for rows an older server wrote. */
-const AUTOMATIC_REASONS = new Set<CloudUpdateReason>(["idle", "asleep", "wake", "rollback"]);
+const AUTOMATIC_REASONS = new Set<CloudUpdateReason>(["idle", "asleep", "wake", "rollback", "wake_rollback"]);
+
+export const isRollbackReason = (reason: string | null | undefined): boolean =>
+  reason === "rollback" || reason === "wake_rollback";
+
+export const isRollbackInFlight = (
+  computer: Pick<ComputerRow, "update_state" | "update_reason" | "update_started_at">,
+): boolean =>
+  computer.update_state === "failed" && isRollbackReason(computer.update_reason) && computer.update_started_at != null;
+
+export const isUpdateOrRollbackInFlight = (
+  computer: Pick<ComputerRow, "update_state" | "update_reason" | "update_started_at">,
+): boolean =>
+  computer.update_state === "updating" || isRollbackInFlight(computer);
+
+export const isWakeBootUpdateInFlight = (
+  computer: Pick<ComputerRow, "update_state" | "update_reason" | "update_started_at">,
+): boolean =>
+  (computer.update_state === "updating" && computer.update_reason === "wake")
+  || (isRollbackInFlight(computer) && computer.update_reason === "wake_rollback");
+
+/** Cooldown before retrying a failed wake-rollback on a subsequent wake. */
+export const ROLLBACK_RETRY_COOLDOWN_MS = 5 * 60_000;
+
+const UPDATE_OR_ROLLBACK_IN_FLIGHT_SQL = "(update_state = 'updating' or (update_state = 'failed' and update_reason in ('rollback', 'wake_rollback')))";
+
+/**
+ * True when a resting Linux computer is stranded on a failed update image
+ * (`template_version === update_failed_template`) with an earlier known-good
+ * image (`previous_template`) it has not tried rolling back to yet.
+ */
+export function needsFailedUpdateRollbackOnWake(
+  computer: Pick<ComputerRow, "provider" | "status" | "update_state" | "update_started_at" | "update_reason" | "template_version" | "previous_template" | "update_failed_template">,
+): boolean {
+  if (hasNoImage(computer)) return false;
+  if (computer.status !== "sleeping" && computer.status !== "stopped") return false;
+  if (computer.update_state !== "failed" || computer.update_started_at != null) return false;
+  if (isRollbackReason(computer.update_reason)) return false;
+  const failed = computer.update_failed_template;
+  const previous = computer.previous_template;
+  return Boolean(failed && previous && computer.template_version === failed && previous !== failed);
+}
 
 const ROLLED_BACK = "It didn't start on the new version, so DAEX put it back on the version before.";
 const ROLLBACK_FAILED = "It didn't start on the new version, and going back to the version before didn't work either.";
@@ -94,12 +135,6 @@ export type CloudUpdateTargets = {
   macStableVersion?: string | null;
   /** Optional DB_COMPAT_LEVEL supported by Stable Cloud Macs (`mac_db_compat_stable`, separate from Linux templates). */
   macStableDbCompat?: number | null;
-  /**
-   * Oldest Linux `ade@N` a warm repo snapshot may be built on (`snapshot_min_template_build`).
-   * Raise it on a breaking VM/entrypoint change to retire older snapshots without a deploy;
-   * never weakens `LAUNCH_BOOT_MIN_BUILD` (`isSnapshotBaseCompatible`).
-   */
-  snapshotMinBuild?: number | null;
 };
 
 const TARGET_KEYS = [
@@ -114,7 +149,6 @@ const TARGET_KEYS = [
   "template_db_compat_beta",
   "mac_min_version_stable",
   "mac_db_compat_stable",
-  "snapshot_min_template_build",
 ];
 
 function parsePositiveIntSetting(raw: string | null | undefined): number | null {
@@ -141,7 +175,6 @@ export async function readUpdateTargets(env: Pick<CloudEnv, "DB">): Promise<Clou
     betaDbCompat: parsePositiveIntSetting(value.get("template_db_compat_beta")),
     macStableVersion: value.get("mac_min_version_stable") ?? null,
     macStableDbCompat: parsePositiveIntSetting(value.get("mac_db_compat_stable")),
-    snapshotMinBuild: parsePositiveIntSetting(value.get("snapshot_min_template_build")),
   };
 }
 
@@ -236,9 +269,7 @@ export async function evaluateSafeReturnToStable(
     ? (targets.macStableDbCompat ?? LEGACY_DB_COMPAT_LEVEL)
     : (targets.stableDbCompat ?? LEGACY_DB_COMPAT_LEVEL);
 
-  const rollbackInFlight = computer.update_state === "failed"
-    && computer.update_reason === "rollback"
-    && computer.update_started_at != null;
+  const rollbackInFlight = isRollbackInFlight(computer);
   if (computer.update_state === "updating" || rollbackInFlight) {
     return { safe: false, reason: "update_in_progress", diskDbCompat, stableDbCompat };
   }
@@ -372,15 +403,14 @@ export function parseAdeTemplateBuild(template: string | null | undefined): numb
   return match ? Number(match[1]) : null;
 }
 
-/** Oldest `ade@N` a warm repo snapshot may be built on: `snapshot_min_template_build`, never below `LAUNCH_BOOT_MIN_BUILD`. */
-export function snapshotBaseFloor(minBuild: number | null): number {
-  return Math.max(LAUNCH_BOOT_MIN_BUILD, minBuild ?? LAUNCH_BOOT_MIN_BUILD);
-}
-
-/** Whether an `ade@N` base is under the snapshot floor (a snapshot on it would never be used). */
-export function snapshotBaseBelowFloor(base: string, minBuild: number | null): boolean {
+/**
+ * Whether a warm repo snapshot made on `base` holds the DAEX a new computer of the channel gets now
+ * (`channelTemplate`). A snapshot carries the DAEX of the image it was made on, so only the channel's
+ * current image counts: not an older one, and not a newer one the channel was moved back from.
+ */
+export function isSnapshotBaseCurrent(base: string | null | undefined, channelImage: string | null | undefined): boolean {
   const build = parseAdeTemplateBuild(base);
-  return build != null && build < snapshotBaseFloor(minBuild);
+  return build != null && build === parseAdeTemplateBuild(channelImage);
 }
 
 function templateBuild(template: string | null): number | null {
@@ -534,7 +564,7 @@ function freeWindowStatements(
     env.DB.prepare(`
       update cloud_computers set status = ?, status_changed_at = ?, awake_since = ?, last_awake_at = ?,
         free_wake_started_at = ?, free_wake_until = ?, delete_warned_7d_at = ?, delete_warned_1d_at = ?, cold_storage = 0
-      where instance_id = ?${requireUpdating ? " and update_state = 'updating' and update_started_at = ?" : ""}
+      where instance_id = ?${requireUpdating ? ` and ${UPDATE_OR_ROLLBACK_IN_FLIGHT_SQL} and update_started_at = ?` : ""}
     `).bind(
       status, now, freeUntil, lastAwakeAt, freeStart, freeUntil, warned7d, warned1d, computer.instance_id,
       ...(requireUpdating ? [options!.requireUpdatingAt!] : []),
@@ -553,7 +583,7 @@ function freeWindowStatements(
  * for any other wake, which `statusChangeStatements` meters as usual.
  */
 export function updateBootStatements(env: CloudEnv, computer: ComputerRow, status: string, now: number): D1PreparedStatement[] | null {
-  if (computer.update_state !== "updating" || computer.update_started_at == null) return null;
+  if (!isUpdateOrRollbackInFlight(computer) || computer.update_started_at == null) return null;
   if (!computer.update_reason || !AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason)) return null;
   if (computer.awake_since != null || !isMeteredStatus(status)) return null;
   // The same end the boot report looks for, so the report closes this window too.
@@ -561,7 +591,7 @@ export function updateBootStatements(env: CloudEnv, computer: ComputerRow, statu
   if (now >= windowEnd) return null;
   return [
     ...freeWindowStatements(env, computer, status, now, windowEnd, {
-      countAsUse: computer.update_reason === "wake",
+      countAsUse: computer.update_reason === "wake" || computer.update_reason === "wake_rollback",
       requireUpdatingAt: computer.update_started_at,
     }),
     powerLogStatement(env, computer, "wake", "update_boot", now),
@@ -589,7 +619,7 @@ function startedStatements(env: CloudEnv, computer: ComputerRow, status: string,
   // A computer the provider left asleep with the new image boots on its next wake: the
   // tick opens the free window then, if that boot comes inside the update's window (`updateBootStatements`).
   if (AUTOMATIC_REASONS.has(reason) && isMeteredStatus(status)) {
-    return [...freeWindowStatements(env, computer, status, now, undefined, { countAsUse: reason === "wake" }), log];
+    return [...freeWindowStatements(env, computer, status, now, undefined, { countAsUse: reason === "wake" || reason === "wake_rollback" }), log];
   }
   return [...statusChangeStatements(env, computer, status, now, "update"), log];
 }
@@ -615,7 +645,7 @@ export async function startCloudUpdate(
   provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "getInstance">>,
   computer: ComputerRow,
   args: {
-    reason: Exclude<CloudUpdateReason, "rollback">;
+    reason: Exclude<CloudUpdateReason, "rollback" | "wake_rollback">;
     target: string;
     expectsReport: boolean;
     now: number;
@@ -626,15 +656,32 @@ export async function startCloudUpdate(
   const { reason, target, now } = args;
   const expects = args.expectsReport ? 1 : 0;
   const beforeMeta = await readComputerUpdateMeta(env, computer.instance_id);
-  // The image a deferred update left never reported, so a rollback still goes to the one before it, at that image's disk level.
-  const deferred = computer.update_state === DEFERRED;
-  const previousDbCompat = deferred ? beforeMeta?.previous_db_compat_level ?? null : null;
+  // The image a deferred or failed resting update left never reported, so a rollback still goes to the last known-good image, at that image's disk level.
+  const preservePrevious = computer.update_state === DEFERRED
+    || (computer.update_state === "failed"
+      && computer.update_failed_template != null
+      && computer.template_version === computer.update_failed_template
+      && computer.previous_template != null);
+  const previousDbCompat = preservePrevious ? beforeMeta?.previous_db_compat_level ?? null : null;
+  const rollbackClaimGuard = reason === "manual"
+    ? ` and not (coalesce(update_state, '') = 'failed' and coalesce(update_reason, '') = 'wake_rollback' and update_started_at is not null)
+        and not exists (
+          select 1 from cloud_computer_update_meta
+           where instance_id = cloud_computers.instance_id
+             and in_flight_started_at is not null
+             and ? - in_flight_started_at < ${IN_FLIGHT_UPDATE_LEASE_MS}
+        )`
+    : " and not (coalesce(update_state, '') = 'failed' and coalesce(update_reason, '') in ('rollback', 'wake_rollback') and update_started_at is not null)";
   const claimed = await env.DB.prepare(`
-    update cloud_computers set previous_template = case when update_state = '${DEFERRED}' then previous_template else template_version end,
+    update cloud_computers set previous_template = case
+      when update_state = '${DEFERRED}'
+        or (update_state = 'failed' and update_failed_template is not null and template_version = update_failed_template and previous_template is not null)
+      then previous_template else template_version end,
       template_version = ?, update_state = 'updating',
       update_started_at = ?, update_reason = ?, update_error = null, update_expects_report = ?
-    where instance_id = ? and deleted_at is null and (update_state is null or update_state <> 'updating')
-  `).bind(target, now, reason, expects, computer.instance_id).run();
+    where instance_id = ? and deleted_at is null
+      and coalesce(update_state, '') <> 'updating'${rollbackClaimGuard}
+  `).bind(target, now, reason, expects, computer.instance_id, ...(reason === "manual" ? [now] : [])).run();
   if (claimed.meta.changes !== 1) throw new CloudUpdateInProgressError();
   const before = { ...computer };
   // An automatic update of an awake computer — or a wake-triggered update of a
@@ -729,7 +776,7 @@ export async function startCloudUpdate(
         `).bind(
           before.template_version, before.previous_template, before.update_state,
           automatic ? now : before.update_started_at,
-          automatic && before.update_reason === "rollback" ? reason : before.update_reason,
+          automatic && isRollbackReason(before.update_reason) ? reason : before.update_reason,
           before.update_error, before.update_expects_report ?? null,
           computer.instance_id, now,
         ),
@@ -741,7 +788,7 @@ export async function startCloudUpdate(
       throw error;
     }
   }
-  if (!deferred) computer.previous_template = computer.template_version;
+  if (!preservePrevious) computer.previous_template = computer.template_version;
   computer.template_version = target;
   computer.update_state = "updating";
   computer.update_started_at = now;
@@ -823,7 +870,7 @@ function undoEarlyStartStatements(env: CloudEnv, before: ComputerRow, early: Com
   return [
     env.DB.prepare(`
       delete from cloud_power_log where instance_id = ? and action = 'update' and reason = ? and created_at = ?
-        and exists (select 1 from cloud_computers where instance_id = ? and update_state = 'updating' and update_started_at = ?
+        and exists (select 1 from cloud_computers where instance_id = ? and ${UPDATE_OR_ROLLBACK_IN_FLIGHT_SQL} and update_started_at = ?
           and awake_since = ? and free_wake_until = ?)
     `).bind(before.instance_id, `update_${reason}`, now, before.instance_id, now, early.awake_since, early.free_wake_until),
     env.DB.prepare(`
@@ -831,7 +878,7 @@ function undoEarlyStartStatements(env: CloudEnv, before: ComputerRow, early: Com
         status_changed_at = case when status = 'updating' then ? else status_changed_at end,
         awake_since = ?, free_wake_started_at = ?, free_wake_until = ?, last_awake_at = ?,
         delete_warned_7d_at = ?, delete_warned_1d_at = ?
-      where instance_id = ? and update_state = 'updating' and update_started_at = ? and awake_since = ? and free_wake_until = ?
+      where instance_id = ? and ${UPDATE_OR_ROLLBACK_IN_FLIGHT_SQL} and update_started_at = ? and awake_since = ? and free_wake_until = ?
     `).bind(
       before.status, before.status_changed_at, meter.awake_since, meter.free_wake_started_at, meter.free_wake_until, meter.last_awake_at,
       before.delete_warned_7d_at, before.delete_warned_1d_at,
@@ -937,7 +984,7 @@ export async function recordBootReport(
   }
   await recordBootHealthMeta(env, computer.instance_id, computer.update_started_at, options?.health, now);
   const updating = computer.update_state === "updating";
-  const rollingBack = computer.update_state === "failed" && computer.update_reason === "rollback" && computer.update_started_at != null;
+  const rollingBack = isRollbackInFlight(computer);
   const automatic = computer.update_reason != null && AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason);
 
   if (options?.health?.dbHealthy === false) {
@@ -1042,7 +1089,7 @@ export async function recordBootReport(
   }
   logCloud("cloud.update_booted", { instanceId: computer.instance_id, reason: computer.update_reason, adeVersion, rollback: rollingBack });
   return {
-    sleepWhenIdle: automatic && computer.update_reason !== "idle" && computer.update_reason !== "wake",
+    sleepWhenIdle: automatic && computer.update_reason !== "idle" && computer.update_reason !== "wake" && computer.update_reason !== "wake_rollback",
     closedFreeWindow: automatic,
     dbHealthy: true,
     rollbackOutcome: "none",
@@ -1084,7 +1131,7 @@ async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Prom
   const tries = await env.DB.prepare(`
     select count(*) as count from cloud_power_log
     where instance_id = ?1 and action = 'update' and reason = 'update_wake' and created_at > ?2
-      and id > coalesce((select max(id) from cloud_power_log where instance_id = ?1 and action = 'update' and reason = 'update_rollback'), 0)
+      and id > coalesce((select max(id) from cloud_power_log where instance_id = ?1 and action = 'update' and reason in ('update_rollback', 'update_wake_rollback')), 0)
   `).bind(computer.instance_id, computer.updated_at ?? 0).first<{ count: number }>();
   if ((tries?.count ?? 0) >= UNREPORTED_WAKE_UPDATES_MAX) return true;
   const { results = [] } = await env.DB.prepare(`
@@ -1146,19 +1193,26 @@ async function failUpdate(
   }
   const previous = computer.previous_template;
   if (!previous || previous === failed) {
-    await env.DB.prepare(`
+    const marked = await env.DB.prepare(`
       update cloud_computers set update_state = 'failed', update_started_at = null, update_failed_template = ?, update_error = ?
       where instance_id = ? and update_state = 'updating' and update_started_at = ?
     `).bind(failed, NO_EARLIER_VERSION, computer.instance_id, startedAt).run();
+    if (marked.meta.changes !== 1) return "none";
+    computer.update_state = "failed";
+    computer.update_started_at = null;
+    computer.update_failed_template = failed;
+    computer.update_error = NO_EARLIER_VERSION;
     reportCloudFailure("cloud.update_failed_no_rollback", { instanceId: computer.instance_id, template: failed });
     return "no_earlier_version";
   }
   // Never wake a sleeping or stopped computer just to roll back an update: mark it failed in place.
+  // Its next authorized wake (`rollbackFailedRestingUpdate`) rolls it back to `previous_template`.
   if (resting) {
-    await env.DB.prepare(`
+    const marked = await env.DB.prepare(`
       update cloud_computers set update_state = 'failed', update_started_at = null, update_failed_template = ?, update_error = ?
-      where instance_id = ? and update_state = 'updating' and update_started_at = ?
-    `).bind(failed, STOPPED_BEFORE_REPORT, computer.instance_id, startedAt).run();
+      where instance_id = ? and update_state = 'updating' and update_started_at = ? and status = ?
+    `).bind(failed, STOPPED_BEFORE_REPORT, computer.instance_id, startedAt, computer.status).run();
+    if (marked.meta.changes !== 1) return "none";
     computer.update_state = "failed";
     computer.update_started_at = null;
     computer.update_failed_template = failed;
@@ -1253,6 +1307,224 @@ async function failUpdate(
   }
 }
 
+export type WakeRollbackResult =
+  | { outcome: "rolled_back"; status: string; previous: string }
+  | { outcome: "already_in_flight" }
+  | { outcome: "cooldown" }
+  | { outcome: "blocked_db_compat" }
+  | { outcome: "rollback_failed"; error: string; providerError?: CloudProviderError };
+
+/**
+ * Rolls a stranded resting Linux computer back from its failed update image
+ * (`template_version === update_failed_template`) to its compatible
+ * `previous_template` on the next authorized wake, preserving its persistent
+ * disk and failed-template exclusion so the broken image is never booted again.
+ */
+export async function rollbackFailedRestingUpdate(
+  env: CloudEnv,
+  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "getInstance">>,
+  computer: ComputerRow,
+  now: number,
+  options?: { waitUntil?: CloudWaitUntil },
+): Promise<WakeRollbackResult> {
+  if (!needsFailedUpdateRollbackOnWake(computer)) return { outcome: "already_in_flight" };
+  const failed = computer.template_version!;
+  const previous = computer.previous_template!;
+  const before = { ...computer };
+  const beforeMeta = await readComputerUpdateMeta(env, computer.instance_id);
+  if (
+    computer.update_error === ROLLBACK_FAILED
+    && beforeMeta != null
+    && now - beforeMeta.updated_at < ROLLBACK_RETRY_COOLDOWN_MS
+  ) {
+    return { outcome: "cooldown" };
+  }
+
+  // Atomically claim the resting failure only when DB compatibility allows rolling back.
+  const claimed = await env.DB.prepare(`
+    update cloud_computers
+       set update_reason = 'wake_rollback',
+           template_version = ?,
+           update_started_at = ?,
+           update_error = ?
+     where instance_id = ?
+       and deleted_at is null
+       and update_state = 'failed'
+       and update_started_at is null
+       and coalesce(update_reason, '') not in ('rollback', 'wake_rollback')
+       and template_version = ?
+       and update_failed_template = ?
+       and previous_template = ?
+       and status in ('sleeping', 'stopped')
+       and not exists (
+         select 1 from cloud_computer_update_meta
+          where instance_id = ?
+            and db_compat_level is not null
+            and previous_db_compat_level is not null
+            and db_compat_level > previous_db_compat_level
+       )
+  `).bind(previous, now, ROLLED_BACK, computer.instance_id, failed, failed, previous, computer.instance_id).run();
+
+  if (claimed.meta.changes !== 1) {
+    const meta = await readComputerUpdateMeta(env, computer.instance_id);
+    const diskDbCompat = meta?.db_compat_level ?? null;
+    const previousDbCompat = meta?.previous_db_compat_level ?? null;
+    if (diskDbCompat != null && previousDbCompat != null && diskDbCompat > previousDbCompat) {
+      const blocked = await env.DB.prepare(`
+        update cloud_computers
+           set update_reason = 'wake_rollback',
+               update_started_at = null,
+               update_error = ?
+         where instance_id = ?
+           and deleted_at is null
+           and update_state = 'failed'
+           and update_started_at is null
+           and template_version = ?
+           and update_failed_template = ?
+      `).bind(ROLLBACK_BLOCKED_DB_COMPAT, computer.instance_id, failed, failed).run();
+      if (blocked.meta.changes === 1) {
+        computer.update_reason = "wake_rollback";
+        computer.update_started_at = null;
+        computer.update_error = ROLLBACK_BLOCKED_DB_COMPAT;
+        reportCloudFailure("cloud.update_rollback_blocked_db_compat", {
+          instanceId: computer.instance_id,
+          template: failed,
+          previous,
+          diskDbCompat,
+          previousDbCompat,
+        });
+        captureUpdateControl(
+          env,
+          options?.waitUntil,
+          computer.user_id,
+          { action: "cloud_rollback_blocked", track: channelOfComputer(computer), reason: "blocked_db_compat" },
+          computer.instance_id,
+          now,
+        );
+        return { outcome: "blocked_db_compat" };
+      }
+    }
+    return { outcome: "already_in_flight" };
+  }
+
+  computer.update_reason = "wake_rollback";
+  computer.template_version = previous;
+  computer.update_started_at = now;
+  computer.update_error = ROLLED_BACK;
+
+  let earlyWritten = false;
+  let metaWritten = false;
+  let status: string;
+  try {
+    await env.DB.prepare(`
+      insert into cloud_computer_update_meta (
+        instance_id, db_compat_level, previous_db_compat_level,
+        last_boot_db_healthy, last_boot_health_error, last_boot_update_started_at,
+        in_flight_started_at, updated_at
+      )
+      values (?, ?, ?, null, null, null, ?, ?)
+      on conflict(instance_id) do update set
+        in_flight_started_at = excluded.in_flight_started_at,
+        updated_at = excluded.updated_at
+    `).bind(
+      computer.instance_id,
+      beforeMeta?.db_compat_level ?? LEGACY_DB_COMPAT_LEVEL,
+      beforeMeta?.previous_db_compat_level ?? LEGACY_DB_COMPAT_LEVEL,
+      now,
+      now,
+    ).run();
+    metaWritten = true;
+    await env.DB.batch([
+      ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: true }),
+      powerLogStatement(env, computer, "update", "update_wake_rollback", now),
+    ]);
+    earlyWritten = true;
+    status = await provider.updateInstance(computer.instance_id, previous);
+  } catch (error) {
+    const originTimeout = error instanceof CloudProviderError && (error.status === 524 || error.code === "timeout");
+    const seen = originTimeout && provider.getInstance
+      ? await provider.getInstance(computer.instance_id).catch(() => null)
+      : null;
+    const acceptedOnTimeout = seen != null && (
+      seen.status === "updating"
+      || seen.status === "running"
+      || seen.status === "starting"
+      || seen.status === "waking"
+    );
+    if (acceptedOnTimeout) {
+      logCloud("cloud.update_wake_rollback_origin_timeout_accepted", { instanceId: computer.instance_id, previous, providerStatus: seen.status });
+      status = seen.status;
+    } else {
+      const clearMetaStatements = metaWritten
+        ? [env.DB.prepare("update cloud_computer_update_meta set in_flight_started_at = null, updated_at = ? where instance_id = ? and in_flight_started_at = ?")
+          .bind(now, computer.instance_id, now)]
+        : [];
+      // Restore the stranded resting failure so a later retry (once the provider recovers) can try rolling back again.
+      await env.DB.batch([
+        ...(earlyWritten ? undoEarlyStartStatements(env, before, computer, "wake_rollback", now) : []),
+        ...clearMetaStatements,
+        env.DB.prepare(`
+          update cloud_computers
+             set template_version = ?,
+                 update_started_at = null,
+                 update_reason = ?,
+                 update_error = ?
+           where instance_id = ?
+             and update_state = 'failed'
+             and update_reason = 'wake_rollback'
+             and update_started_at = ?
+        `).bind(failed, before.update_reason, ROLLBACK_FAILED, computer.instance_id, now),
+      ]);
+      Object.assign(computer, before, earlyWritten ? restoredMeter(before, now) : {}, { update_error: ROLLBACK_FAILED });
+      reportCloudFailure("cloud.update_rollback_failed", {
+        instanceId: computer.instance_id,
+        code: error instanceof CloudProviderError ? error.code : "unknown",
+      });
+      captureUpdateControl(
+        env,
+        options?.waitUntil,
+        computer.user_id,
+        { action: "cloud_rollback_failed", track: channelOfComputer(computer), reason: "provider_failed" },
+        computer.instance_id,
+        now,
+      );
+      return {
+        outcome: "rollback_failed",
+        error: ROLLBACK_FAILED,
+        ...(error instanceof CloudProviderError ? { providerError: error } : {}),
+      };
+    }
+  }
+
+  await env.DB.prepare(
+    "update cloud_computer_update_meta set in_flight_started_at = null where instance_id = ? and in_flight_started_at = ?",
+  ).bind(computer.instance_id, now).run();
+
+  const currentRow = await env.DB.prepare(
+    "select update_state, update_reason, update_started_at from cloud_computers where instance_id = ?",
+  ).bind(computer.instance_id).first<{ update_state: string | null; update_reason: string | null; update_started_at: number | null }>();
+  const stillRollingBack = currentRow?.update_state === "failed"
+    && currentRow.update_reason === "wake_rollback"
+    && currentRow.update_started_at === now;
+
+  const statements = isMeteredStatus(status)
+    ? status === computer.status ? [] : [env.DB.prepare("update cloud_computers set status = ? where instance_id = ? and status = ?").bind(status, computer.instance_id, computer.status)]
+    : (stillRollingBack ? statusChangeStatements(env, computer, status, now, "update") : []);
+  if (isMeteredStatus(status)) computer.status = status;
+  if (statements.length) await env.DB.batch(statements);
+
+  logCloud("cloud.update_wake_rollback_started", { instanceId: computer.instance_id, failed, previous, status });
+  captureUpdateControl(
+    env,
+    options?.waitUntil,
+    computer.user_id,
+    { action: "cloud_rolled_back", track: channelOfComputer(computer), reason: "rolled_back" },
+    computer.instance_id,
+    now,
+  );
+  return { outcome: "rolled_back", status, previous };
+}
+
 /** Since when a computer had the chance to report: the update's start, or its last wake after that. */
 function reportClockStart(computer: ComputerRow): number {
   return Math.max(computer.update_started_at ?? 0, computer.status_changed_at);
@@ -1285,16 +1557,14 @@ export async function runCloudAutoUpdates(
   now: number,
 ): Promise<void> {
   if (computers.length === 0) return;
-  const waiting = computers.filter((computer) => computer.update_started_at != null
-    && (computer.update_state === "updating" || (computer.update_state === "failed" && computer.update_reason === "rollback")));
+  const waiting = computers.filter((computer) => computer.update_started_at != null && isUpdateOrRollbackInFlight(computer));
   const targets = await readUpdateTargets(env);
 
   // Asleep or stopped: non-wake updates report when they next boot; a wake-update
-  // left asleep past the free window is put off to the next wake, or fails when
-  // the computer had its chance to report (`restedAfterFailedBoot`).
+  // or wake-rollback left asleep past the free window is put off or timed out.
   const timedOut = waiting.filter((computer) =>
     (isMeteredStatus(computer.status) && now - reportClockStart(computer) >= UPDATE_BOOT_REPORT_MS)
-    || (computer.update_state === "updating" && computer.update_reason === "wake"
+    || (isWakeBootUpdateInFlight(computer)
       && (computer.status === "sleeping" || computer.status === "stopped")
       && now - computer.update_started_at! >= UPDATE_FREE_WINDOW_MS));
   let budget = UPDATE_TIMEOUTS_PER_TICK;
@@ -1303,16 +1573,58 @@ export async function runCloudAutoUpdates(
     try {
       if (computer.update_state === "updating") {
         await failUpdate(env, provider, computer, targets, now);
-      } else if (computer.update_reason === "rollback") {
-        await env.DB.prepare("update cloud_computers set update_started_at = null, update_error = ? where instance_id = ? and update_started_at = ?")
-          .bind(ROLLBACK_FAILED, computer.instance_id, computer.update_started_at).run();
-        reportCloudFailure("cloud.update_rollback_unreported", { instanceId: computer.instance_id });
+      } else if (isRollbackReason(computer.update_reason)) {
+        // If a wake-rollback never reported `/booted` before timing out (for
+        // example, the provider never replaced the failed image or the Worker
+        // timed out mid-call), restore `template_version` to `update_failed_template`
+        // and `update_reason` to `'wake'` (with `updated_at = now` for cooldown)
+        // so a later wake can still qualify for rollback instead of staying stranded.
+        const restoreFailedTemplate = computer.update_reason === "wake_rollback"
+          && computer.update_failed_template != null
+          && computer.previous_template != null
+          && computer.template_version === computer.previous_template;
+        const res = restoreFailedTemplate
+          ? await env.DB.prepare(`
+              update cloud_computers
+                 set template_version = ?,
+                     update_reason = 'wake',
+                     update_started_at = null,
+                     update_error = ?
+               where instance_id = ?
+                 and update_state = 'failed'
+                 and update_reason = 'wake_rollback'
+                 and update_started_at = ?
+            `).bind(computer.update_failed_template, ROLLBACK_FAILED, computer.instance_id, computer.update_started_at).run()
+          : await env.DB.prepare("update cloud_computers set update_started_at = null, update_error = ? where instance_id = ? and update_state = 'failed' and update_started_at = ?")
+            .bind(ROLLBACK_FAILED, computer.instance_id, computer.update_started_at).run();
+        if (res.meta.changes === 1) {
+          if (restoreFailedTemplate) {
+            await env.DB.prepare(`
+              insert into cloud_computer_update_meta (
+                instance_id, db_compat_level, previous_db_compat_level,
+                last_boot_db_healthy, last_boot_health_error, last_boot_update_started_at,
+                in_flight_started_at, updated_at
+              )
+              values (?, ?, ?, null, null, null, null, ?)
+              on conflict(instance_id) do update set
+                in_flight_started_at = case when cloud_computer_update_meta.in_flight_started_at = ? then null else cloud_computer_update_meta.in_flight_started_at end,
+                updated_at = excluded.updated_at
+            `).bind(
+              computer.instance_id,
+              LEGACY_DB_COMPAT_LEVEL,
+              LEGACY_DB_COMPAT_LEVEL,
+              now,
+              computer.update_started_at,
+            ).run();
+          }
+          reportCloudFailure("cloud.update_rollback_unreported", { instanceId: computer.instance_id });
+        }
       }
     } catch (error) {
       reportCloudFailure("cloud.update_check_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     }
   }
-  // A wake-triggered update that the provider left asleep (e.g. after a
+  // A wake-triggered update or wake-rollback that the provider left asleep (e.g. after a
   // `waitUntil` cut before the follow-up start): finish waking it inside its
   // window, unless the update call is still in flight, still within its grace
   // window, the account is blocked, idle-claimed for delete, or a stop/sleep
@@ -1320,7 +1632,7 @@ export async function runCloudAutoUpdates(
   // intentionally ended it at or after `update_started_at`.
   if (provider.startInstance && budget > 0) {
     const strandedWake = waiting.filter((computer) =>
-      computer.update_state === "updating" && computer.update_reason === "wake"
+      isWakeBootUpdateInFlight(computer)
       && computer.idle_claimed_at == null
       && (computer.status === "sleeping" || computer.status === "stopped")
       && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS

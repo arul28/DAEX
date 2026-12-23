@@ -263,6 +263,8 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   } | null = null;
   /** From the last account read that worked, so a failed read doesn't bring deleted computers' rows back. */
   let lastDeletedInstanceIds: string[] = [];
+  /** The account's DAEX Upstream chats at that read: a click on one opens it there. */
+  let lastUpstream: { accountId: string | null; value: CloudAccountState["upstream"] } | null = null;
   /** The newest account read whose deletions are stored: an older one finishing late must not replace them. */
   let accountReadsStarted = 0;
   let storedAccountRead = 0;
@@ -509,6 +511,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       if (account && accountReadNumber > storedAccountRead) {
         storedAccountRead = accountReadNumber;
         lastDeletedInstanceIds = account.deletedInstanceIds;
+        lastUpstream = { accountId: asked.accountId, value: account.upstream };
       }
       const catalog = cloudCatalogOf(account);
       const live = recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs })
@@ -729,9 +732,60 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       lastRead && isOwnedByCurrentAccount(lastRead.accountId) && now() - lastRead.atMs <= maxAgeMs
         ? lastRead.instances
         : null,
+    /** The DAEX Upstream chats of the current account, from the last good read. */
+    upstream: (): CloudAccountState["upstream"] =>
+      lastUpstream && isOwnedByCurrentAccount(lastUpstream.accountId) ? lastUpstream.value : undefined,
+    /**
+     * Reads the account's computers through the shared coalescer and updates
+     * `recentInstances` on success. Returns the cached list immediately when at
+     * most `maxAgeMs` old, or null when no client is available or `timeoutMs`
+     * expires before the read settles.
+     */
+    readInstances: async (options?: {
+      maxAgeMs?: number;
+      timeoutMs?: number;
+      client?: CloudProvider | null;
+    }): Promise<CloudInstance[] | null> => {
+      const maxAgeMs = options?.maxAgeMs ?? 0;
+      if (maxAgeMs > 0) {
+        const cached = lastRead && isOwnedByCurrentAccount(lastRead.accountId) && now() - lastRead.atMs <= maxAgeMs
+          ? lastRead.instances
+          : null;
+        if (cached) return cached;
+      }
+      const client = options?.client !== undefined ? options.client : await deps.client();
+      if (!client) return null;
+      const asked = startRead();
+      const readPromise = listInstancesCoalesced(client, asked).then((listed) => {
+        recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs });
+        return listed.instances;
+      });
+      if (options?.timeoutMs == null) return await readPromise;
+      // Suppress late unhandled rejections if the timeout wins the race.
+      void readPromise.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          readPromise,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), options.timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
     /** Synchronous in-memory check for whether `machineKey` belongs to a known cloud computer of the current account. */
     isKnownCloudMachineKey: (machineKey: string): boolean =>
       isOwnedByCurrentAccount(knownMachineKeysAccountId) && knownMachineKeys.has(machineKey),
+    /** Confirms an instance deleted by another flow (e.g., a finished move) so `held` and `lastRead` drop it immediately. */
+    confirmDeleted: (instanceId: string): void => {
+      const id = instanceId.trim();
+      if (!id) return;
+      const confirmed = dropConfirmed([id]);
+      if (confirmed.length) announce(confirmed);
+    },
     /** One box's metadata, read fresh. */
     instanceMetadata: async (instanceId: string): Promise<Record<string, string> | null> => {
       const client = await deps.client();

@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { statusChangeStatements, type CloudEnv, type ComputerRow } from "../src/cloud/store";
-import { automaticUpdateTarget, readUpdateTargets, recordBootReport, runCloudAutoUpdates, startCloudUpdate, UPDATE_BOOT_REPORT_MS } from "../src/cloud/updates";
+import {
+  automaticUpdateTarget,
+  needsFailedUpdateRollbackOnWake,
+  readUpdateTargets,
+  recordBootReport,
+  rollbackFailedRestingUpdate,
+  runCloudAutoUpdates,
+  startCloudUpdate,
+  UPDATE_BOOT_REPORT_MS,
+} from "../src/cloud/updates";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -23,7 +32,7 @@ const run = (sql: string, ...params: unknown[]) => env.DB.prepare(sql).bind(...p
 const computer = async () => (await env.DB.prepare("select * from cloud_computers where instance_id = ?").bind(ID).first<ComputerRow>())!;
 const oldImageLevel = async () =>
   (await env.DB.prepare("select previous_db_compat_level as level from cloud_computer_update_meta where instance_id = ?").bind(ID).first<{ level: number }>())!.level;
-const said = (event: string) => log.mock.calls.flat().some((part) => String(part).includes(event));
+const said = (event: string) => log.mock.calls.flat().some((part: unknown) => String(part).includes(event));
 const tick = async (now: number) => runCloudAutoUpdates(env, provider, [await computer()], now);
 const setStatus = async (status: string, now: number, reason: string) => {
   await env.DB.batch(statusChangeStatements(env, await computer(), status, now, reason));
@@ -129,5 +138,63 @@ describe("a wake update whose computer went to rest", () => {
     expect(row.update_error).not.toContain("going back");
     expect(updates).toEqual(["ade@70"]);
     expect(said("cloud.update_failed_while_resting")).toBe(true);
+  });
+
+  it("rolls a stranded failed resting computer back to previous_template on wake, respecting db_compat_level and concurrency", async () => {
+    await wake(NOW);
+    await setStatus("running", NOW + MINUTE, "seen_by_tick");
+    await setStatus("sleeping", NOW + 12 * MINUTE, "seen_by_tick");
+    await tick(NOW + 21 * MINUTE);
+    const stranded = await computer();
+    expect(stranded).toMatchObject({ template_version: "ade@70", previous_template: "ade@60", update_state: "failed", update_failed_template: "ade@70" });
+    expect(needsFailedUpdateRollbackOnWake(stranded)).toBe(true);
+
+    // Concurrent duplicate claim: first rolls back to ade@60, second sees already_in_flight.
+    const [first, second] = await Promise.all([
+      rollbackFailedRestingUpdate(env, provider, { ...stranded }, NOW + 25 * MINUTE),
+      rollbackFailedRestingUpdate(env, provider, { ...stranded }, NOW + 25 * MINUTE + 1),
+    ]);
+    expect([first.outcome, second.outcome].sort()).toEqual(["already_in_flight", "rolled_back"]);
+    expect(updates).toEqual(["ade@70", "ade@60"]);
+
+    // Boot report on the rolled-back image keeps the woken computer awake and retains the failed-template exclusion.
+    const booted = await recordBootReport(env, await computer(), "1.2.3", NOW + 27 * MINUTE, { health: { dbHealthy: true } });
+    expect(booted.sleepWhenIdle).toBe(false);
+    expect(booted.closedFreeWindow).toBe(true);
+    const recovered = await computer();
+    expect(recovered).toMatchObject({ template_version: "ade@60", update_failed_template: "ade@70", update_started_at: null });
+    expect(needsFailedUpdateRollbackOnWake(recovered)).toBe(false);
+    expect(automaticUpdateTarget(recovered, await readUpdateTargets(env), NOW + 30 * MINUTE)).toBeNull();
+  });
+
+  it("blocks rollback-on-wake when persistent disk db_compat_level exceeds previous_db_compat_level and suppresses stale resting alerts", async () => {
+    await wake(NOW);
+    await setStatus("running", NOW + MINUTE, "seen_by_tick");
+    await setStatus("sleeping", NOW + 12 * MINUTE, "seen_by_tick");
+    const staleSnapshot = await computer();
+    // Concurrent healthy /booted wins before the stale cron snapshot runs failUpdate.
+    await recordBootReport(env, await computer(), "1.2.3", NOW + 19 * MINUTE, { health: { dbHealthy: true } });
+    await runCloudAutoUpdates(env, provider, [staleSnapshot], NOW + 21 * MINUTE);
+    expect(said("cloud.update_failed_while_resting")).toBe(false);
+    expect(await computer()).toMatchObject({ template_version: "ade@70", update_state: null });
+
+    // Raised db_compat_level blocks rolling back to an incompatible previous image.
+    await run("update cloud_computers set status = 'sleeping', template_version = 'ade@70', previous_template = 'ade@60', update_state = 'failed', update_reason = 'wake', update_started_at = null, update_failed_template = 'ade@70' where instance_id = ?", ID);
+    await run("update cloud_computer_update_meta set db_compat_level = 2, previous_db_compat_level = 1 where instance_id = ?", ID);
+    const blocked = await rollbackFailedRestingUpdate(env, provider, await computer(), NOW + 30 * MINUTE);
+    expect(blocked.outcome).toBe("blocked_db_compat");
+    expect(updates).toEqual(["ade@70"]);
+
+    // Unconfirmed wake_rollback timeout (still holding in_flight_started_at) restores template_version so a later wake can retry rolling back.
+    const startedAt = NOW + 40 * MINUTE;
+    await run("update cloud_computers set status = 'sleeping', template_version = 'ade@60', previous_template = 'ade@60', update_state = 'failed', update_reason = 'wake_rollback', update_started_at = ?, update_failed_template = 'ade@70' where instance_id = ?", startedAt, ID);
+    await run("update cloud_computer_update_meta set db_compat_level = 1, previous_db_compat_level = 1, in_flight_started_at = ?, updated_at = ? where instance_id = ?", startedAt, startedAt, ID);
+    await runCloudAutoUpdates(env, provider, [await computer()], startedAt + 21 * MINUTE);
+    const afterTimeout = await computer();
+    expect(afterTimeout).toMatchObject({ template_version: "ade@70", update_reason: "wake", update_started_at: null });
+    expect(needsFailedUpdateRollbackOnWake(afterTimeout)).toBe(true);
+    // Inside the 5-minute cooldown right after timeout, rapid wakes fall through instead of hammering the provider.
+    const cooling = await rollbackFailedRestingUpdate(env, provider, afterTimeout, startedAt + 22 * MINUTE);
+    expect(cooling.outcome).toBe("cooldown");
   });
 });

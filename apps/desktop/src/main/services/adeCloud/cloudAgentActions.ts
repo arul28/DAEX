@@ -1,17 +1,15 @@
 /**
  * The `cloud` action domain's machine verbs, behind `ade cloud …`: status
- * (the whole account in one read), list, create, sleep, wake, resize, update,
- * copy, move, delete, hours, a lane on its own computer, and clearing caches.
+ * (the whole account in one read), list, sleep, wake, resize, update,
+ * delete, hours, a lane on its own computer, and clearing caches.
  * `list`, `hours` and `limits` are narrow views of the reads `status` makes.
  *
- * What adds a computer (a new lane, a make, a copy) refuses before any card
+ * What adds a computer (a new lane) refuses before any card
  * when the account is out of hours, uses all its computers, or has a full
  * disk, with the same sentence `status` gives in `canStartLane`.
  *
  * Account-level like the rest of the integration: each acts on the account's
- * cloud machines, from whichever brain is asked, and takes
- * no pin. Making a machine (create, copy, move) signs the new machine in
- * through the attached desktop or a device sign-in link after owner approval.
+ * cloud machines, from whichever brain is asked, and takes no pin.
  *
  * Spending hours and deletes ask first. A person's own client (the desktop,
  * web or phone) already decided. An agent's or scout's call checks saved
@@ -26,26 +24,18 @@
  * change always needs the person: an agent nobody watches never makes one. A
  * person is never counted against the daily limit.
  *
- * An agent never makes a computer on its own: a make, a copy or a move asks
- * the person in chat or on an external approval card for verified CLI and
- * MCP callers. With nobody to ask the answer is no
- * (`CLOUD_AGENT_NO_COMPUTER_MESSAGE`). An agent starts a lane instead
- * (`lane_launch`), which makes the lane's own computer within the agent limits.
- *
  * A disk grow (`grow_disk`) on the computer the agent runs on is the one
  * change an agent makes alone, unattended too: up to its size's disk maximum
  * it only restarts the computer, and ADE continues the chat after it. Past the size's maximum the
  * answer names it, and the agent asks for a bigger size.
  */
 
-import { setTimeout as delay } from "node:timers/promises";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { pauseAdeToolDeadline } from "../ai/tools/toolDeadline";
 import {
   ADE_CLOUD_APPROVAL_METADATA_KEY,
   CLOUD_ALWAYS_ALLOW_MAX_RULES,
   CLOUD_HOURS_UNKNOWN_MESSAGE,
-  CLOUD_MACHINE_DEFAULT_NAME,
   CLOUD_MADE_BY_CHAT_METADATA,
   CLOUD_OUT_OF_HOURS_MESSAGE,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
@@ -55,11 +45,9 @@ import {
   cloudAlwaysAllowRuleId,
   cloudCatalogOf,
   cloudHoursRate,
-  cloudInstanceType,
   cloudOutsideAgentsAllowed,
   cloudMachineKindOf,
   cloudShapeFor,
-  cloudKindLabel,
   cloudOutOfHours,
   cloudShape,
   cloudShapeById,
@@ -84,9 +72,6 @@ import {
   describeCloudHoursUse,
   describeCloudMachineSize,
   formatCloudHoursRate,
-  isCloudMachineKind,
-  type CloudCreateMachineArgs,
-  type CloudCreateMachineResult,
   type CloudMachine,
   type CloudMachineActionResult,
   type CloudMachineKind,
@@ -112,8 +97,7 @@ import type { CloudLaneAccount } from "./cloudLaneAccount";
 import { buildCloudLaneVerbs } from "./cloudLaneVerbs";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
-import type { CloudMoveResult } from "./cloudMachineCopy";
-import type { CloudBrainMaker, CloudMakeInput } from "./cloudBrainMaker";
+import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
 import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudTierId } from "../../../shared/cloudTiers";
@@ -124,7 +108,6 @@ import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, type CloudLaneLaunchS
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE } from "../../../../../account-directory/src/cloud/contract";
 import type { AdeCardPayload } from "../../../shared/adeCard";
-import { cloudJoinApprovalWaitText } from "../../../shared/cloudLaneLife";
 import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, CLOUD_DAILY_LIMIT_SETTING, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
@@ -221,15 +204,19 @@ export type CloudChatApprovals = {
    * the "ADE note:" prefix. Unset where the chat service can't.
    */
   noteForNextTurn?: (chatSessionId: string, note: string) => void;
+  /**
+   * True when the chat already has an active/accepted turn or received a non-host
+   * user message after the size-request card / host restart (anchored strictly on
+   * host-local transcript state, immune to desktop/cloud clock skew).
+   */
+  chatResumedSince?: (chatSessionId: string, requestId: string) => Promise<boolean>;
 };
 
 export type CloudAgentActionDeps = {
+  /** Stable signed-in account id for sharing in-flight runner start locks across rebuilt action bundles. */
+  accountScope?: (() => string | null) | null;
   machines: ReturnType<typeof createCloudMachines>;
   limits: CloudAgentLimitsStore;
-  /** The desktop attached to this brain, or null. */
-  desktop: () => CloudDesktopBridge | null;
-  /** Makes machines here when no desktop is attached; the person approves from a link. */
-  maker?: CloudBrainMaker | null;
   /** ADE Cloud lane launches this brain owns (`lane_launch*`); null where it can't own them. */
   laneLaunch?: (() => CloudLaneLaunchBrainHost | null) | null;
   /** The project's git origin, for a lane launch that doesn't name one. */
@@ -287,17 +274,6 @@ export class CloudDeclined extends AdeExpectedError {
     this.saidNo = options.saidNo === true;
   }
 }
-
-/**
- * Why an agent's make, copy or move goes nowhere without the person: agents
- * start lanes on ADE Cloud, each with its own computer, and never add a bare one.
- */
-export const CLOUD_AGENT_NO_COMPUTER_MESSAGE =
-  "Agents don't make DAEX Cloud computers. Start a lane on DAEX Cloud with the size the work needs "
-  + "(daex chat create --machine cloud --size <size>, or daex lanes create --machine cloud --size <size>), "
-  + "or ask the person to make the computer in DAEX (Settings › DAEX Cloud).";
-
-const NO_DESKTOP = `This ${BRAND.NAME} can't make ${BRAND.CLOUD_NAME} machines: it isn't signed in to your ${BRAND.NAME} account.`;
 
 /**
  * New machines unattended agents started from this brain today, kept for the
@@ -471,11 +447,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       shape?: CloudShapeId | null;
       /** Changes a computer's size (resize): only the person decides it, never an agent nobody watches. */
       tierChange?: boolean;
-      /**
-       * Adds a computer that is not a new lane's (make, copy, move): an agent
-       * gets it only with the person's yes on its card, never unattended.
-       */
-      makesComputer?: boolean;
       /** Where the person can do it instead, when the caller has no chat to ask in. */
       personPlace?: string;
       /** False: it uses no hours (a Small lane), so the hours check doesn't apply. */
@@ -595,13 +566,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const viaCli = !viaAdeMcp && !automationRun && !chatSessionId && approval.viaCli === true;
     const externalCaller = viaCli || viaAdeMcp;
     const hasExternalApprover = externalCaller && deps.externalApprovals?.isAvailable() === true;
-    const declineComputer = (where: string): never => {
-      if (chatSessionId && deps.approvals) deps.approvals.notice(chatSessionId, `${BRAND.NAME} said no to "${card.title}" in ${where}: agents start lanes on ${BRAND.CLOUD_NAME}, they don't make computers.`);
-      else logger.info?.("cloud.unattended_answer", { message: `"${card.title}" declined in ${where}: agents don't make computers` });
-      throw new CloudDeclined(`${card.title}: declined. ${CLOUD_AGENT_NO_COMPUTER_MESSAGE}`);
-    };
     if (!externalCaller && !automationRun && (!chatSessionId || !deps.approvals)) {
-      if (card.makesComputer) declineComputer("a call with no chat");
       throw noChatToAsk();
     }
     const approvals = deps.approvals;
@@ -700,7 +665,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     // (`unattendedSpend` and `allowMacStart`).
     let limitNotice: string | null = alwaysAllowBlockNotice;
     let limitBlocksAlwaysAllow = alwaysAllowBlockNotice != null;
-    const personDecides = card.action === "person_only" || card.tierChange === true || card.makesComputer === true
+    const personDecides = card.action === "person_only" || card.tierChange === true
       || (card.macStart === true && !macStartAlone)
       || card.phoneStart === true
       || (card.action === "delete" && !card.madeByThisChat)
@@ -726,10 +691,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         }
       }
       const tryAutoApprove = async () => {
-        if (card.makesComputer) {
-          if (!personPresent) declineComputer(where);
-          return null;
-        }
         if (card.action === "person_only") {
           if (!personPresent) {
             notice(`${BRAND.NAME} said no to "${card.title}" in ${where}: only you can decide it.`);
@@ -1066,61 +1027,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     externalLaunchStarters.set(key, starter);
   };
 
-  const requireMaker = (background: boolean) => {
-    if (!deps.maker && (background || !deps.desktop())) throw new AdeExpectedError(NO_DESKTOP, "user");
-  };
-
-  /** The owner's spend/delete card has already been accepted. Joining is a separate approval. */
-  const startExternalMake = async (maker: CloudBrainMaker, input: CloudMakeInput): Promise<unknown> => {
-    const requestId = maker.start({ ...input, selfApprove: false });
-    const poll = `Poll with \`daex cloud make-status ${requestId}\`.`;
-    const deadline = Date.now() + 15_000;
-    while (true) {
-      const job = maker.status(requestId);
-      if (!job) throw new Error(`${BRAND.NAME} lost track of Cloud request ${requestId}.`);
-      if (job.error || job.stage === "failed") throw new Error(job.error ?? job.message);
-      if (job.done) return job.result;
-      const approvalUrl = job.stage === "approve_elsewhere" ? job.approvalUrl : null;
-      const remaining = deadline - Date.now();
-      if (approvalUrl || remaining <= 0) {
-        const message = approvalUrl
-          ? `Approve the new computer joining your account by opening ${approvalUrl} in a browser signed in to ${BRAND.NAME}. ${poll}`
-          : `The new computer is starting. ${poll} The sign-in link will appear there.`;
-        return { status: "needs_approval", requestId, approvalUrl, message };
-      }
-      await delay(Math.min(250, remaining));
-    }
-  };
-
-  /**
-   * Makes, copies or moves: through the attached desktop (its window approves
-   * the sign-in, no tap needed), else here, with the approval link sent to the
-   * agent's chat. `background` (the phone) returns a job to read with
-   * `make_status`, which carries the link.
-   */
-  const make = async (approval: CloudApproval, input: CloudMakeInput, background: boolean): Promise<unknown> => {
-    const desktop = deps.desktop();
-    if (desktop && !background) {
-      if (input.kind === "create") return await desktop.create({ ...input.machine, madeByChat: input.madeByChat ?? null, madeByAgent: input.madeByAgent ?? null });
-      if (input.kind === "copy") return await desktop.copy(input);
-      return await desktop.move(input);
-    }
-    const maker = deps.maker;
-    if (!maker) throw new AdeExpectedError(NO_DESKTOP, "user");
-    if (approval.by === "agent" && !approval.chatSessionId && (approval.viaCli || approval.viaAdeMcp)) {
-      return startExternalMake(maker, input);
-    }
-    if (background) return { requestId: maker.start(input), background: true };
-    const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
-    if (!chatSessionId || !deps.approvals) {
-      throw new AdeExpectedError(`The new machine joins your account once you approve it, and ${BRAND.NAME} has no chat here to show you the link. Run this from a ${BRAND.NAME} chat, or from the phone's ${BRAND.CLOUD_NAME} page.`, "user");
-    }
-    const approvals = deps.approvals;
-    return await maker.make(input, (url, name) => {
-      approvals.notice(chatSessionId, `Approve "${name}" joining your ${BRAND.NAME} account: open ${url} on your phone or in a browser signed in to ${BRAND.NAME}. The command waits up to ${cloudJoinApprovalWaitText()}.`);
-    });
-  };
-
   const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0]): Promise<CloudMachineActionResult> => {
     const result = await deps.machines.run(action);
     if (!result.ok) throw new Error(result.message);
@@ -1131,6 +1037,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     instanceId: box.instanceId,
     name: box.name,
     machineKey: box.machineKey,
+    os: box.os ?? "linux",
     state: box.state,
     type: box.type,
     size: describeCloudMachineSize(box, catalog),
@@ -1138,6 +1045,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     hoursRate: box.hoursRate,
     sleep: box.sleep,
     pastDue: box.pastDue,
+    ...(box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
   });
 
   const shapeArg = (args: Record<string, unknown>): CloudShapeId | null => {
@@ -1176,9 +1084,27 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     logger,
   });
 
+  // Borrowed DAEX Cloud runners scoped to the calling local chat (`cloudRunnerActions.ts`).
+  const runnerActions = buildCloudRunnerActions({
+    accountScope: deps.accountScope,
+    machines: deps.machines,
+    readMachines,
+    api: () => deps.lanes?.api() ?? null,
+    approve,
+    newComputerCheck,
+    outsideAgentCheck,
+    readDefaultTier,
+    permissionLevel: (chatId) => deps.approvals?.permissionLevel(chatId) ?? Promise.resolve(null),
+    notice: (chatId, message) => deps.approvals?.notice(chatId, message),
+    declineError: (message) => new CloudDeclined(message),
+    projectOriginUrl: deps.projectOriginUrl,
+    logger,
+  });
+
   const actions = {
     ...laneVerbs.actions,
     ...tierRequests.actions,
+    ...runnerActions.actions,
     async list(rawArgs?: unknown) {
       const all = await readMachines();
       // The web app's Settings › ADE Cloud reads the account's own list (no key in it), like this desktop's main.
@@ -1220,38 +1146,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const status = buildCloudAccountStatus({ result, limits, defaultSize, newComputersToday: agentNewComputersToday(listedToday) });
       const gone = await lanesComputerDeleted;
       return { ...status, lanesComputerDeleted: gone?.lanes ?? null, ...(gone?.partial ? { lanesComputerDeletedPartial: true } : {}) };
-    },
-
-    async create(rawArgs?: unknown) {
-      const args = record(rawArgs);
-      const kind = (text(args, "kind") ?? "box") as CloudMachineKind;
-      if (!isCloudMachineKind(kind)) throw new AdeExpectedError("Make a standard or a full computer (--kind box|vm).", "user");
-      const shapeId = shapeArg(args) ?? "2x4";
-      const shape = cloudShapeById(shapeId);
-      const name = text(args, "name") ?? CLOUD_MACHINE_DEFAULT_NAME;
-      const approval = readApproval(args);
-      // The lane size of this shape (the sizes are the server's; a Small one never uses hours).
-      const account = await newComputerCheck(cloudTierOfShape({ type: cloudInstanceType(kind), cpu: shape.cpu, memoryGb: shape.memoryGb }, cloudTiers(cloudCatalogOf(null)))?.id ?? null);
-      await outsideAgentCheck(approval, account);
-      requireMaker(args.background === true);
-      // The size's name for this kind ("an X-Large full computer"), else a plain new one.
-      const sizeName = cloudSizeName(kind, shape, cloudCatalogOf(account)) ?? "new";
-      const yes = await approve(approval, {
-        action: "spend",
-        title: `Make "${name}" on ${BRAND.CLOUD_NAME}`,
-        body: `${/^(?:[aeiou]|x-)/i.test(sizeName) ? "An" : "A"} ${sizeName}${kind === "vm" ? " full computer" : " computer"} (${shape.cpu} CPU, ${shape.memoryGb} GB). ${describeCloudHoursUse(kind, shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
-        confirm: "Make it",
-        newMachine: true,
-        makesComputer: true,
-        shape: shapeId,
-      });
-      try {
-        const made = await make(approval, { kind: "create", machine: { kind, shape: shapeId, name }, madeByChat: madeByChat(approval), madeByAgent: yes.maker, selfApprove: yes.unattended }, args.background === true);
-        yes.counted();
-        return made;
-      } finally {
-        yes.release();
-      }
     },
 
     /**
@@ -1383,81 +1277,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // An outside agent's resize says so too (it may wake an asleep computer): the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
       return await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shapeId, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
-    },
-
-    async copy(rawArgs?: unknown) {
-      const args = record(rawArgs);
-      const { box, all } = await resolveMachine(text(args, "machine"));
-      const name = text(args, "name") ?? `${box.name ?? box.instanceId} copy`;
-      const shapeId = shapeArg(args);
-      const approval = readApproval(args);
-      await outsideAgentCheck(approval, await newComputerCheck(cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(null)))?.id ?? null));
-      requireMaker(args.background === true);
-      const rate = box.hoursRate != null ? formatCloudHoursRate(box.hoursRate, cloudUnitWords(all.account)) : null;
-      const yes = await approve(approval, {
-        action: "spend",
-        title: `Copy "${box.name ?? box.instanceId}" into a new machine`,
-        body: `"${name}" gets the same files (repos, lanes, installed dependencies) and signs in as a new computer${rate ? `, and ${rate} while awake` : ""}. A big disk takes a few minutes to copy.`,
-        confirm: "Copy it",
-        newMachine: true,
-        makesComputer: true,
-        shape: shapeId ?? box.shapeId,
-      });
-      try {
-        const made = await make(approval, { kind: "copy", instanceId: box.instanceId, name, shape: shapeId, madeByChat: madeByChat(approval), madeByAgent: yes.maker, selfApprove: yes.unattended }, args.background === true);
-        yes.counted();
-        return made;
-      } finally {
-        yes.release();
-      }
-    },
-
-    async move(rawArgs?: unknown) {
-      const args = record(rawArgs);
-      const { box } = await resolveMachine(text(args, "machine"));
-      const to = text(args, "to") as CloudMachineKind | null;
-      if (!to || !isCloudMachineKind(to)) throw new AdeExpectedError("Move it to a standard or a full computer (--to box|vm).", "user");
-      // A move deletes the machine it runs from: the chat asking for it, and
-      // this brain, would stop halfway, with the new machine awake and using hours.
-      if (box.instanceId === process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
-        throw new AdeExpectedError(`"${box.name ?? box.instanceId}" is the machine this runs on, so it can't move itself. Push the lane's branch, then start a lane on ${BRAND.CLOUD_NAME} on it with the size the work needs (daex lanes create --machine cloud --size ${to === "vm" ? "large" : "small"} --existing-branch <branch> --name "<name>"), and start a chat there (daex chat create --machine <its computer> --lane <its lane id> --provider <p> --model <id> --prompt "<the task>"). This machine stays and sleeps when idle; offer to delete it from the new chat.`, "user");
-      }
-      const shapeId = shapeArg(args);
-      const approval = readApproval(args);
-      await outsideAgentCheck(approval, await hoursCheck({ kind: to, shape: shapeId ?? box.shapeId }));
-      requireMaker(args.background === true);
-      const name = box.name ?? box.instanceId;
-      const yes = await approve(approval, {
-        action: "delete",
-        title: `Move "${name}" to a ${cloudKindLabel(to)}`,
-        body: `${BRAND.NAME} makes a new ${cloudKindLabel(to)}, copies every repo, lane and chat on "${name}" into it, then deletes "${name}". Running processes stop${box.type === "vm" ? ", and Docker images and volumes stay behind" : ""}.`,
-        confirm: "Move it",
-        newMachine: true,
-        makesComputer: true,
-        shape: shapeId ?? box.shapeId,
-        madeByThisChat: approval.by === "agent" && approval.chatSessionId != null
-          && (await deps.machines.instanceMetadata(box.instanceId).catch((error: unknown) => {
-            // Unknown is "not this chat's": an unattended move is then declined.
-            logger.warn?.("cloud.instance_metadata_read_failed", { instanceId: box.instanceId, error: getErrorMessage(error) });
-            return null;
-          }))?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId,
-      });
-      try {
-        const made = await make(approval, { kind: "move", instanceId: box.instanceId, machineKey: box.machineKey, to, shape: shapeId, madeByChat: madeByChat(approval), madeByAgent: yes.maker, selfApprove: yes.unattended }, args.background === true);
-        yes.counted();
-        return made;
-      } finally {
-        yes.release();
-      }
-    },
-
-    /** A make started with `background`: its stage, the approval link while it waits, then its result. */
-    async make_status(rawArgs?: unknown) {
-      const requestId = text(record(rawArgs), "requestId");
-      if (!requestId) throw new AdeExpectedError("Pass the requestId the make returned.", "user");
-      const job = deps.maker?.status(requestId) ?? null;
-      if (!job) throw new AdeExpectedError(`${BRAND.NAME} has no make with that id here (it finished over 30 minutes ago, or ran on another machine).`, "user");
-      return job;
     },
 
     /**

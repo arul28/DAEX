@@ -1,5 +1,10 @@
 # Scheduled work and drafts
 
+For a GitHub or Linear event or a one-time private webhook, use
+`daex chat wait-event <event>` or MCP `waitForEvent`, then end your turn.
+For example, `daex prs watch 12,13 --on merge --base main` waits for both.
+Do not schedule repeated checks for a connected event. See **daex-webhooks**.
+
 ## Scheduled work
 
 To make a message arrive in a chat later as if the user sent it, use

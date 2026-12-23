@@ -1,14 +1,10 @@
 /**
- * Compact DAEX Cloud approval card (`CLOUD_LANE_APPROVAL_METADATA_KEY`) for
- * Linux lanes, Mac lanes, and the DAEX Cloud iPhone.
+ * The card for starting (or waking) a computer on DAEX Cloud
+ * (`CLOUD_LANE_APPROVAL_METADATA_KEY`): a Linux lane, a Mac lane or the
+ * DAEX Cloud iPhone, with what it costs on the tag.
  *
- * Minimal closed state:
- * - One-line subject + concise specs/rate line.
- * - Single action row: split primary button (`Start it | ▾`) + `Not now` +
- *   quiet `What agents may do` link straight to Settings › DAEX Cloud ›
- *   `#cloud-agent-limits`.
- * - The three always-allow choices live inside the anchored popover menu on
- *   the Start split button so the card stays short and calm.
+ * The three always-allow choices open inside the card, from the arrow on the
+ * main button, so they cover nothing.
  *
  * Always user-only (`ADE_CLOUD_APPROVAL_METADATA_KEY` in `isUserOnlyConsentCard`):
  * no agent or parent chat can answer it or save an always-allow rule.
@@ -18,17 +14,14 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   CaretDown,
   ChatCircle,
-  Check,
   Cloud,
   Desktop,
   DeviceMobile,
-  GearSix,
   GitBranch,
   Globe,
   Robot,
   SpinnerGap,
   WarningCircle,
-  X,
 } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
 import {
@@ -40,47 +33,45 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import { BRAND } from "../../../shared/brand";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { isImeComposing } from "../../lib/imeComposition";
 import { navigateToAppTarget } from "../../lib/openExternal";
-import { ProviderLogo } from "../shared/ProviderLogos";
-import { CtoAvatar } from "../cto/avatar/CtoAvatar";
-import { useCtoLook } from "../cto/ctoLook";
 import { useChatPaneScope } from "./agentChatApi";
-import { CardError, CardReceipt } from "./composerCardParts";
-import { AnchoredMenu } from "../ui/AnchoredMenu";
-import { Z_LAYERS } from "../ui/zLayers";
-import "./cloudLaneApprovalCard.css";
+import { CardError, CardReceipt, useCardAsker } from "./composerCardParts";
+import { PromptCard, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
+import { CloudComputerArt, type PriceTag } from "./promptCardArt";
 
-function AlwaysOptionIcon({
-  value,
-  isScout,
-}: {
-  value: CloudLaneApprovalAlwaysOptionValue;
-  isScout: boolean;
-}) {
-  if (value === "always_agent") {
-    return isScout ? <Robot size={13} weight="regular" /> : <ChatCircle size={13} weight="regular" />;
-  }
-  if (value === "always_project") {
-    return <GitBranch size={13} weight="regular" />;
-  }
-  return <Globe size={13} weight="regular" />;
+type CloudOs = CloudLaneApprovalCardMetadata["os"];
+
+const SKY: Record<CloudOs, string> = { linux: "30% 40%", mac: "58% 30%", iphone: "88% 55%" };
+
+/** What the card's words say it costs. Null when they name no price: then no tag is drawn. */
+export function cloudPriceTag(words: string): PriceTag | null {
+  if (/never use your/i.test(words)) return { amount: "Free" };
+  const match = /(\d+(?:\.\d+)?) \w+ (?:an? |for each |per )(minute|hour)/.exec(words);
+  if (!match) return null;
+  if (Number(match[1]) === 0) return { amount: "Free" };
+  return { amount: match[1]!, unit: match[2] === "hour" ? "an hour" : "a minute" };
 }
 
-function OsIcon({ os, size = 15 }: { os: CloudLaneApprovalCardMetadata["os"]; size?: number }) {
-  if (os === "mac") return <Desktop size={size} weight="duotone" />;
-  if (os === "iphone") return <DeviceMobile size={size} weight="duotone" />;
-  return <Cloud size={size} weight="duotone" />;
+/** An option's own words, without the "Always allow" the card already says. */
+function scopeOf(label: string): string {
+  const scope = label.replace(/^Always allow\s+/i, "");
+  return scope.charAt(0).toUpperCase() + scope.slice(1);
 }
 
-function menuHeadingFor(os: CloudLaneApprovalCardMetadata["os"]): string {
-  if (os === "mac") return `Always allow ${BRAND.CLOUD_NAME} Macs`;
-  if (os === "iphone") return `Always allow ${BRAND.CLOUD_NAME} iPhone`;
-  return "Always allow Linux lanes";
+function AlwaysOptionIcon({ value, isScout }: { value: CloudLaneApprovalAlwaysOptionValue; isScout: boolean }) {
+  if (value === "always_agent") return isScout ? <Robot size={17} /> : <ChatCircle size={17} />;
+  if (value === "always_project") return <GitBranch size={17} />;
+  return <Globe size={17} />;
 }
 
-function subjectFor(os: CloudLaneApprovalCardMetadata["os"]): string {
+function alwaysHeadingFor(os: CloudOs): string {
+  if (os === "mac") return `Always allow ${BRAND.CLOUD_NAME} Macs for…`;
+  if (os === "iphone") return `Always allow the ${BRAND.CLOUD_NAME} iPhone for…`;
+  return "Always allow Linux lanes for…";
+}
+
+function subjectFor(os: CloudOs): string {
   if (os === "mac") return `${BRAND.CLOUD_NAME} Mac lane`;
   if (os === "iphone") return `${BRAND.CLOUD_NAME} iPhone`;
   return `${BRAND.CLOUD_NAME} lane`;
@@ -103,276 +94,166 @@ export function CloudLaneApprovalComposer({
   onDecline: () => void;
   chatProvider?: string | null;
 }) {
-  const scoutLook = useCtoLook();
-  const scoutName = useChatPaneScope()?.scoutName;
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = scoutName || providerDisplayName(askerFamily);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const splitRef = useRef<HTMLDivElement | null>(null);
-  const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuItemsRef = useRef<HTMLDivElement | null>(null);
+  const { family } = useCardAsker(request.source, chatProvider);
+  const asker = usePromptCardAsker(family);
+  const isScoutChat = Boolean(useChatPaneScope()?.scoutName);
+  const [choosing, setChoosing] = useState(false);
+  const moreRef = useRef<HTMLButtonElement | null>(null);
+  const optionsRef = useRef<HTMLDivElement | null>(null);
   const hasAlwaysOptions = card.alwaysAllowOptions.length > 0;
-  const isMenuVisible = menuOpen && hasAlwaysOptions && !responding;
+  const showsOptions = choosing && hasAlwaysOptions;
 
   useEffect(() => {
-    if (!isMenuVisible) return;
-    const firstItem = menuItemsRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
-    firstItem?.focus();
-  }, [isMenuVisible]);
+    if (showsOptions) optionsRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  }, [showsOptions]);
 
-  const closeMenu = (restoreFocus: boolean) => {
-    setMenuOpen(false);
-    if (restoreFocus) {
-      moreTriggerRef.current?.focus();
-    }
+  const back = () => {
+    setChoosing(false);
+    requestAnimationFrame(() => moreRef.current?.focus());
   };
-
   const choose = (value: CloudLaneApprovalOptionValue) => {
-    if (responding) return;
-    setMenuOpen(false);
-    onAnswer({ [CLOUD_LANE_APPROVAL_QUESTION_ID]: value });
+    if (!responding) onAnswer({ [CLOUD_LANE_APPROVAL_QUESTION_ID]: value });
   };
 
-  const openLimitsSettings = () => {
-    setMenuOpen(false);
-    navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" });
-  };
-
-  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (isImeComposing(event)) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu(true);
-      return;
-    }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
-    const items = Array.from(
-      menuItemsRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
-    );
+  const moveBetweenOptions = (event: KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(optionsRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
     if (items.length === 0) return;
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === "Home" ? 0
+      : event.key === "End" ? items.length - 1
+        : event.key === "ArrowDown" ? (at + 1) % items.length
+          : event.key === "ArrowUp" ? (at <= 0 ? items.length : at) - 1
+            : null;
+    if (next == null) return;
     event.preventDefault();
     event.stopPropagation();
-    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "Home") {
-      items[0]?.focus();
-    } else if (event.key === "End") {
-      items[items.length - 1]?.focus();
-    } else if (event.key === "ArrowDown") {
-      items[(currentIndex + 1 + items.length) % items.length]?.focus();
-    } else {
-      items[(currentIndex - 1 + items.length) % items.length]?.focus();
-    }
+    items[next]?.focus();
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      if (isMenuVisible) {
-        event.stopPropagation();
-        closeMenu(true);
-      } else if (!responding) {
-        onDecline();
-      }
+      event.stopPropagation();
+      if (showsOptions) back();
+      else if (!responding) onDecline();
       return;
     }
-    if (event.key === "ArrowDown" && !isMenuVisible && hasAlwaysOptions && !responding) {
+    if (showsOptions) {
+      moveBetweenOptions(event);
+      return;
+    }
+    if (event.key === "ArrowDown" && hasAlwaysOptions && !responding) {
       event.preventDefault();
-      setMenuOpen(true);
+      setChoosing(true);
       return;
     }
-    if (event.key === "Enter" && !event.shiftKey && !isMenuVisible && !responding) {
-      const target = event.target as HTMLElement | null;
-      if (target && target.closest("button")) return;
+    if (event.key === "Enter" && !event.shiftKey && !responding) {
+      if ((event.target as HTMLElement | null)?.closest("button")) return;
       event.preventDefault();
       choose("yes");
     }
   };
 
+  const limitsLink = (
+    <button
+      type="button"
+      className="ade-pc-btn ade-pc-push"
+      data-kind="quiet"
+      title={`Settings › ${BRAND.CLOUD_NAME}`}
+      data-testid="cloud-lane-approval-settings-link"
+      onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
+    >
+      What agents may do
+    </button>
+  );
+
   return (
-    <div
-      className="ade-cla-card"
-      data-os={card.os}
-      data-testid="cloud-lane-approval-card"
-      role="region"
-      aria-label={card.question}
+    <PromptCard
+      testId="cloud-lane-approval-card"
+      label={card.question}
+      asker={asker}
+      question={showsOptions ? alwaysHeadingFor(card.os) : card.question}
+      art={<CloudComputerArt os={card.os} price={cloudPriceTag(card.specsLine)} />}
+      sky={SKY[card.os]}
+      onClose={onDecline}
+      closeLabel="Not now"
+      closeTestId="cloud-lane-approval-close"
+      closeDisabled={responding}
       onKeyDown={handleKeyDown}
     >
-      <div className="ade-cla-head">
-        <span className="ade-cla-asker">
-          {scoutName ? (
-            <CtoAvatar look={scoutLook} size={15} state="idle" />
-          ) : (
-            <ProviderLogo family={askerFamily} size={13} />
-          )}
-          <span className="ade-cla-asker-name">{asker} asks</span>
-        </span>
-        <div className="ade-cla-head-actions">
-          <button
-            type="button"
-            className="ade-cla-icon-btn"
-            onClick={openLimitsSettings}
-            title={`What agents may do in Settings › ${BRAND.CLOUD_NAME}`}
-            aria-label={`Open What agents may do in Settings › ${BRAND.CLOUD_NAME}`}
-            data-testid="cloud-lane-approval-settings-icon"
-          >
-            <GearSix size={13} weight="regular" />
-          </button>
-          <button
-            type="button"
-            className="ade-cla-icon-btn"
-            disabled={responding}
-            onClick={onDecline}
-            title="Not now"
-            aria-label="Not now"
-            data-testid="cloud-lane-approval-close"
-          >
-            <X size={13} weight="regular" />
-          </button>
-        </div>
-      </div>
-
-      <div className="ade-cla-body">
-        <div className="ade-cla-title-row">
-          <span className="ade-cla-os-mark" data-os={card.os} aria-hidden>
-            <OsIcon os={card.os} size={15} />
-          </span>
-          <div className="ade-cla-title-copy">
-            <div className="ade-cla-question">{card.question}</div>
-            {card.specsLine ? <div className="ade-cla-specs">{card.specsLine}</div> : null}
-            {card.detailLine ? <div className="ade-cla-detail">{card.detailLine}</div> : null}
-          </div>
-        </div>
-
-        {card.limitNotice ? (
-          <div className="ade-cla-limit-notice" role="status" data-testid="cloud-lane-approval-limit-notice">
-            <WarningCircle size={13} weight="fill" aria-hidden />
-            <span>{card.limitNotice}</span>
-          </div>
-        ) : null}
-
-        <div className="ade-cla-actions">
-          <div className="ade-cla-actions-left">
-            <div className="ade-cla-split" ref={splitRef} data-open={isMenuVisible ? "true" : "false"}>
-              <button
-                type="button"
-                className="ade-cla-btn-primary"
-                data-os={card.os}
-                data-split={hasAlwaysOptions ? "true" : "false"}
-                disabled={responding}
-                onClick={() => choose("yes")}
-                data-testid="cloud-lane-approval-confirm"
-              >
-                {responding ? (
-                  <SpinnerGap size={13} className="ade-cla-spin" />
-                ) : (
-                  <Check size={13} weight="bold" />
-                )}
-                <span>{card.confirmLabel}</span>
-              </button>
-
-              {hasAlwaysOptions ? (
-                <button
-                  ref={moreTriggerRef}
-                  type="button"
-                  className="ade-cla-btn-split-trigger"
-                  data-os={card.os}
-                  disabled={responding}
-                  aria-haspopup="menu"
-                  aria-expanded={isMenuVisible}
-                  aria-label="Always allow options"
-                  title="Always allow options"
-                  data-testid="cloud-lane-approval-more"
-                  onClick={() => setMenuOpen((prev) => !prev)}
-                >
-                  <CaretDown size={11} weight="bold" className="ade-cla-caret" />
-                </button>
-              ) : null}
-
-              <AnchoredMenu
-                open={isMenuVisible}
-                anchorRef={splitRef}
-                onClose={() => closeMenu(Boolean(menuItemsRef.current?.closest('[role="menu"]')?.contains(document.activeElement)))}
-                placement="top-start"
-                offset={6}
-                zIndex={Z_LAYERS.composerMenu}
-                className="ade-cla-menu"
-                role="menu"
-                aria-label={menuHeadingFor(card.os)}
-                data-testid="cloud-lane-approval-always-menu"
-                remeasureKey={card.alwaysAllowOptions.length}
-                onKeyDown={handleMenuKeyDown}
-              >
-                <div className="ade-cla-menu-heading">{menuHeadingFor(card.os)}</div>
-                <div className="ade-cla-menu-items" ref={menuItemsRef}>
-                  {card.alwaysAllowOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="menuitem"
-                      className="ade-cla-menu-item"
-                      disabled={responding}
-                      data-testid={`cloud-lane-approval-${option.value}`}
-                      onClick={() => choose(option.value)}
-                    >
-                      <span className="ade-cla-menu-icon" aria-hidden>
-                        <AlwaysOptionIcon
-                          value={option.value}
-                          isScout={Boolean(scoutName) || option.hint === "On all machines"}
-                        />
-                      </span>
-                      <span className="ade-cla-menu-text">
-                        <span className="ade-cla-menu-label">{option.label}</span>
-                        {option.hint ? <span className="ade-cla-menu-hint">{option.hint}</span> : null}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-                <div className="ade-cla-menu-foot">
-                  {card.alwaysAllowNote ? (
-                    <div className="ade-cla-menu-note">{card.alwaysAllowNote}</div>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="ade-cla-settings-link"
-                    data-testid="cloud-lane-approval-menu-settings-link"
-                    onClick={openLimitsSettings}
-                  >
-                    What agents may do
-                  </button>
-                </div>
-              </AnchoredMenu>
-            </div>
-
-            <button
-              type="button"
-              className="ade-cla-btn-secondary"
-              disabled={responding}
-              onClick={onDecline}
-              data-testid="cloud-lane-approval-decline"
-            >
-              Not now
-            </button>
-          </div>
-
-          <button
-            type="button"
-            className="ade-cla-settings-link"
-            data-testid="cloud-lane-approval-settings-link"
-            onClick={openLimitsSettings}
-          >
-            What agents may do
-          </button>
-        </div>
-      </div>
-
-      {error ? (
-        <div className="ade-cla-error">
-          <CardError id="cloud-lane-approval-error" message={error} />
-        </div>
+      {/* What it starts and costs stays on show with the choices: "Just this once" starts it from there too. */}
+      {card.specsLine ? <PromptCardFact>{card.specsLine}</PromptCardFact> : null}
+      {card.detailLine ? <PromptCardFact>{card.detailLine}</PromptCardFact> : null}
+      {card.limitNotice ? (
+        <p className="ade-pc-note" data-tone="warn" role="status" data-testid="cloud-lane-approval-limit-notice">
+          <WarningCircle size={15} weight="fill" aria-hidden />
+          <span>{card.limitNotice}</span>
+        </p>
       ) : null}
-    </div>
+      {showsOptions ? (
+        <>
+          <div ref={optionsRef} className="ade-pc-options" role="group" aria-label={alwaysHeadingFor(card.os)} data-testid="cloud-lane-approval-always-menu">
+            {card.alwaysAllowOptions.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className="ade-pc-option"
+                disabled={responding}
+                aria-label={option.hint ? `${option.label}. ${option.hint}` : option.label}
+                data-testid={`cloud-lane-approval-${option.value}`}
+                onClick={() => choose(option.value)}
+              >
+                <span className="ade-pc-option-icon" aria-hidden>
+                  <AlwaysOptionIcon value={option.value} isScout={isScoutChat || option.hint === "On all machines"} />
+                </span>
+                <span className="ade-pc-option-text">
+                  <b>{scopeOf(option.label)}</b>
+                  {option.hint ? <span>{option.hint}</span> : null}
+                </span>
+              </button>
+            ))}
+          </div>
+          {card.alwaysAllowNote ? <PromptCardFact>{card.alwaysAllowNote}</PromptCardFact> : null}
+          <div className="ade-pc-actions">
+            <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-lane-approval-once" onClick={() => choose("yes")}>
+              {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+              Just this once
+            </button>
+            <button type="button" className="ade-pc-btn" data-kind="quiet" disabled={responding} data-testid="cloud-lane-approval-back" onClick={back}>Back</button>
+            {limitsLink}
+          </div>
+        </>
+      ) : (
+        <div className="ade-pc-actions">
+          <span className="ade-pc-split">
+            <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding} data-testid="cloud-lane-approval-confirm" onClick={() => choose("yes")}>
+              {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+              {card.confirmLabel}
+            </button>
+            {hasAlwaysOptions ? (
+              <button
+                ref={moreRef}
+                type="button"
+                className="ade-pc-btn"
+                data-kind="primary"
+                disabled={responding}
+                aria-expanded={false}
+                aria-label="Always allow options"
+                title="Always allow options"
+                data-testid="cloud-lane-approval-more"
+                onClick={() => setChoosing(true)}
+              >
+                <CaretDown size={13} weight="bold" aria-hidden />
+              </button>
+            ) : null}
+          </span>
+          <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-lane-approval-decline" onClick={onDecline}>Not now</button>
+          {limitsLink}
+        </div>
+      )}
+      {error ? <CardError id="cloud-lane-approval-error" message={error} /> : null}
+    </PromptCard>
   );
 }
 
@@ -386,9 +267,9 @@ export function CloudLaneApprovalReceipt({
   answers?: Record<string, string | string[]> | undefined;
 }) {
   const logo = (
-    <span className="ade-cla-receipt-icon" data-os={card.os} aria-hidden>
-      <OsIcon os={card.os} size={13} />
-    </span>
+    <PromptCardReceiptMark>
+      {card.os === "mac" ? <Desktop size={12} weight="fill" /> : card.os === "iphone" ? <DeviceMobile size={12} weight="fill" /> : <Cloud size={12} weight="fill" />}
+    </PromptCardReceiptMark>
   );
   const subject = subjectFor(card.os);
   const isWake = /^wake\b/i.test(card.confirmLabel);

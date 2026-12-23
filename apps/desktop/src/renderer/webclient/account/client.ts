@@ -1547,12 +1547,24 @@ export class BrowserAccountClient {
   }
 
   async addAccountProject(origin: string): Promise<AccountProjectChangeResult> {
-    const { ACCOUNT_PROJECT_PATHS, accountProjectAddRequestForOrigin, coerceAccountProjectView } = await import("../../../shared/accountProject");
+    const { ACCOUNT_PROJECT_PATHS, accountProjectAddRequestForOrigin } = await import("../../../shared/accountProject");
     const request = accountProjectAddRequestForOrigin(origin);
     if (!request) return { ok: false, code: "invalid_repository", message: "That is not a GitHub repository." };
+    return await this.changeAccountProject({ path: ACCOUNT_PROJECT_PATHS.root, body: { ...request } });
+  }
+
+  /** Takes a project off the account's list, as the desktop's `project.accountRemove`. */
+  async removeAccountProject(projectId: string): Promise<AccountProjectChangeResult> {
+    const { ACCOUNT_PROJECT_ID_PATTERN, accountProjectRemovePath } = await import("../../../shared/accountProject");
+    if (!ACCOUNT_PROJECT_ID_PATTERN.test(projectId)) return { ok: false, code: "not_found", message: "That project is not on your account." };
+    return await this.changeAccountProject({ path: accountProjectRemovePath(projectId) });
+  }
+
+  private async changeAccountProject(request: { path: string; body?: Record<string, unknown> }): Promise<AccountProjectChangeResult> {
+    const { coerceAccountProjectView } = await import("../../../shared/accountProject");
     let answer: { status: number; body: unknown };
     try {
-      answer = await this.allowedDirectoryRequest({ method: "POST", path: ACCOUNT_PROJECT_PATHS.root, body: { ...request } });
+      answer = await this.allowedDirectoryRequest({ method: "POST", ...request });
     } catch (error) {
       const code = parseCodedErrorMessage(error).code === "signed_out" ? "signed_out" : "unavailable";
       return { ok: false, code, message: code === "signed_out" ? `Sign in to ${BRAND.NAME} to change your projects.` : `${BRAND.NAME} couldn't reach your account. Try again.` };

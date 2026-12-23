@@ -13,11 +13,15 @@ import { readProcessStartTimeMs } from "../../../../desktop/src/main/services/pr
 import { execFileOffThread, offThreadSpawnEnabled } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
 import { DEFAULT_SYNC_HOST_PORT, SYNC_HOST_MAX_PORT } from "./syncProtocol";
 import { adeHomeForChannel, liveChannelFromEnv } from "../projects/machineLayout";
-import { commandLineIsDevTestMachine, isDevTestMachineProcess } from "./devTestMachine";
+import { isDevTestMachineProcess } from "./devTestMachine";
+import {
+  looksLikeAdeProcessName,
+  looksLikeAdeSyncHostProcess,
+  looksLikeAdeWindowsSyncHostProcess,
+} from "./syncHostProcess";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { ADE_CLI_COMMAND_NAMES, ADE_CLI_NAME_SOURCE } from "../../../../desktop/src/shared/cliCommandNames";
-import { PRODUCT_NAME_PATTERN } from "../../../../desktop/src/shared/brandNames";
+import { ADE_CLI_NAME_SOURCE } from "../../../../desktop/src/shared/cliCommandNames";
 import { isSameHomeAcrossRename } from "../../../../desktop/src/shared/adeDirNames";
 const LOCK_VERSION = 1;
 
@@ -454,16 +458,22 @@ function normalizedChannel(value: string | null | undefined): string | null {
   return normalized || null;
 }
 
+function channelPattern(channel: "alpha" | "beta"): RegExp {
+  return new RegExp(String.raw`\bADE ${channel}\b|(?<![\w-])${ADE_CLI_NAME_SOURCE}-${channel}(?![\w-])`, "i");
+}
+
 /**
  * Channels recognized from a process command line. `beta` is the removed
  * local Beta package channel: an old install may still run, so it is
  * recognized for identification only, never mistaken for Stable, and its quit
- * command stops its own service, not Stable's.
+ * command stops its own service, not Stable's. The lowercase name must stand
+ * alone (`~/.ade-alpha/`, `ade-alpha.exe`): a lane folder such as
+ * `worktrees/fix-ade-alpha-icons-1a2b` says nothing about the channel.
  */
 const COMMAND_LINE_CHANNELS = [
   // The retired Beta channel's home kept its old name; it was never renamed.
-  { channel: "beta", pattern: /ADE Beta\.app|ade-beta|\bADE Beta\b/i, appName: BRAND.BETA_NAME, adeHome: () => path.join(os.homedir(), ".ade-beta") },
-  { channel: "alpha", pattern: /ADE Alpha\.app|ade-alpha|\bADE Alpha\b/i, appName: `${BRAND.NAME} Alpha`, adeHome: () => adeHomeForChannel("alpha") },
+  { channel: "beta", pattern: channelPattern("beta"), appName: BRAND.BETA_NAME, adeHome: () => path.join(os.homedir(), ".ade-beta") },
+  { channel: "alpha", pattern: channelPattern("alpha"), appName: `${BRAND.NAME} Alpha`, adeHome: () => adeHomeForChannel("alpha") },
 ] as const;
 
 function commandLineChannel(commandLine: string | null | undefined): (typeof COMMAND_LINE_CHANNELS)[number] | null {
@@ -615,41 +625,6 @@ function psCommandLines(pids: number[]): Map<number, string> {
   }
 }
 
-const MAC_APP_BINARY_PATH = new RegExp(String.raw`ADE(?: Beta| Alpha)?\.app\/Contents\/MacOS\/${PRODUCT_NAME_PATTERN}`, "i");
-
-function looksLikeAdeSyncHostProcess(commandLine: string): boolean {
-  // A dev test machine is another machine with its own lease; never a conflict.
-  if (commandLineIsDevTestMachine(commandLine)) return false;
-  // The app's executable and its brain copy (`ADE`, `DAEX Brain`, older `ADE Brain`).
-  return MAC_APP_BINARY_PATH.test(commandLine)
-    || /ade-cli\/cli\.cjs\s+serve\b/i.test(commandLine)
-    || CLI_SERVE_COMMAND.test(commandLine);
-}
-
-/** The CLI serving, by either name (`daex`, alias `ade`), any channel. */
-const CLI_SERVE_COMMAND = new RegExp(String.raw`\b${ADE_CLI_NAME_SOURCE}(?:-beta|-alpha)?\b.*\bserve\b`, "i");
-
-/**
- * Every name the app's processes run under, any channel: the app (`ADE`), the
- * brain copy (`DAEX Brain`, `DAEX Alpha Brain`; `ADE Brain` before the rename,
- * `brainExecutable.ts` mode `brain-copy`), the helper (`ADE Helper`, mode
- * `helper`) and the CLI. Without them the lockless scan cannot see the service
- * that holds the sync port.
- */
-const ADE_PROCESS_NAMES = ["ADE", "DAEX"].flatMap((product) => ["", " Beta", " Alpha"].flatMap((channel) => (
-  ["", " Brain", " Helper"].map((role) => `${product}${channel}${role}`.toLowerCase())
-))).concat(ADE_CLI_COMMAND_NAMES.flatMap((cli) => ["", "-beta", "-alpha"].map((channel) => `${cli}${channel}`.toLowerCase())));
-/** lsof prints at most this many characters of a process name, with a space as `\x20`. */
-const LSOF_COMMAND_WIDTH = 9;
-
-function looksLikeAdeProcessName(processName: string): boolean {
-  const name = processName.replace(/\\x20/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
-  if (!name) return false;
-  if (ADE_PROCESS_NAMES.includes(name)) return true;
-  // A cut-off name: `DAEX Brai` (or `DAEX\x20Br`) is `DAEX Brain`.
-  return processName.length === LSOF_COMMAND_WIDTH && ADE_PROCESS_NAMES.some((known) => known.startsWith(name));
-}
-
 function legacyOwner(
   pid: number,
   port: number,
@@ -681,24 +656,6 @@ function legacyOwner(
     createdAt: now,
     updatedAt: now,
   };
-}
-
-/**
- * Windows spelling of `looksLikeAdeSyncHostProcess`.
- *
- * The POSIX matchers above require forward slashes and whitespace-delimited
- * tokens; a Windows command line has neither, because every spawned argument is
- * quoted (`... "…\ade-cli\cli.cjs" "serve"`). Applying them to a real Windows
- * command line matches nothing at all.
- */
-export function looksLikeAdeWindowsSyncHostProcess(commandLine: string): boolean {
-  if (commandLineIsDevTestMachine(commandLine)) return false;
-  const normalized = commandLine.replace(/"/g, " ").replace(/\//g, "\\");
-  // A bare `serve` verb somewhere in the arguments...
-  if (!/(?:^|[\s\\])serve(?:\s|$)/i.test(normalized)) return false;
-  // ...launched by something that is recognisably an ADE entry point.
-  return /[\\\s](?:cli\.cjs|(?:daex|ade)(?:-beta|-alpha)?\.exe|ADE Beta\.exe|ADE Alpha\.exe)(?=\s)/i
-    .test(normalized);
 }
 
 type SyncHostListenerScanDeps = {

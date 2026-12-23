@@ -7,7 +7,7 @@ import { ProviderLogo } from "../shared/ProviderLogos";
 import { SessionStatusLabel } from "../terminals/SessionStatusLabel";
 import { LaneIcon } from "../ui/vcsIcons";
 import { cn } from "../ui/cn";
-import { activityRowStatus, activityWaitingReasonLabel } from "./activityPresentation";
+import { activityCardPreview, activityRowStatus, activityWaitingReasonLabel } from "./activityPresentation";
 // The row carries its own chrome and the shared tone table, so every surface
 // that can render an `ActivityCard` gets both without importing a stylesheet
 // it does not otherwise use.
@@ -107,13 +107,55 @@ function ActivityAvatar({ item, size }: { item: AttentionItem; size: number }) {
 }
 
 /**
- * The status note. `preview` is the agent's own words; `detail` is the
- * publisher's fallback sentence. When the account has hide-details on, the
- * publisher's already-redacted `privacyPreview` is the only line allowed out.
+ * The three lines of a piece of work, as every list of chats draws them: where
+ * it lives and how it goes, its title, then what it does and who does it.
+ * Words and nodes in, nothing read: DAEX Upstream's list of tasks draws its
+ * rows with it too.
  */
-export function activityCardPreview(item: AttentionItem, hideDetails: boolean): string {
-  if (hideDetails) return item.privacyPreview.trim();
-  return (item.preview || item.detail || item.privacyPreview || "").trim();
+export function WorkCardLines({ place, status, title, marks, note, model, avatar, className }: {
+  place: React.ReactNode;
+  status: React.ReactNode;
+  title: React.ReactNode;
+  marks?: React.ReactNode;
+  note: string | null;
+  model?: string | null;
+  avatar?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cn("px-2 py-2", className)}>
+      {/* Line 1 — where this work lives, then the status, hard right. */}
+      <div className="flex h-5 min-w-0 items-center gap-1.5">
+        {place}
+        {status}
+      </div>
+
+      {/* Line 2 — the item's own title, and nothing competing with it. */}
+      <div className="mt-1 flex min-w-0 items-center gap-2">
+        {title}
+        {marks}
+      </div>
+
+      {/* Line 3 — what it is doing, then the quiet meta. Italic, matching
+          the Work sidebar: the title above is what you scan for and this
+          line is commentary about it. */}
+      {note || model || avatar ? (
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted-fg/65">
+          {note ? (
+            <span className="min-w-0 flex-1 truncate italic">{note}</span>
+          ) : (
+            <span className="flex-1" />
+          )}
+          {model ? (
+            <span className="shrink-0 truncate text-[11px] text-muted-fg/45">
+              {model}
+            </span>
+          ) : null}
+          {avatar}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export type ActivityCardProps = {
@@ -189,52 +231,42 @@ export function ActivityCard({
       onClick={() => onOpen(item)}
       title={`${item.title} — ${item.project.name} · ${item.machine.name}`}
     >
-      <div className="h-[4.875rem] px-2 py-2">
-        {/* Line 1 — where this work lives, then the status, hard right. */}
-        <div className="flex h-5 min-w-0 items-center gap-1.5">
-          <span
-            data-activity-lane={laneLabel}
-            className="activity-card-lane inline-flex min-w-0 flex-1 items-center gap-1.5 text-[12px] font-semibold"
-          >
-            <LaneIcon size={12} weight="regular" className="shrink-0" />
-            <span className="min-w-0 truncate">{laneLabel}</span>
-          </span>
-          <ActivityMachineChip item={item} size={10} />
-          {statusLabel}
-        </div>
-
-        {/* Line 2 — the item's own title, and nothing competing with it. */}
-        <div className="mt-1 flex min-w-0 items-center gap-2">
+      <WorkCardLines
+        className="h-[4.875rem]"
+        place={
+          <>
+            <span
+              data-activity-lane={laneLabel}
+              className="activity-card-lane inline-flex min-w-0 flex-1 items-center gap-1.5 text-[12px] font-semibold"
+            >
+              <LaneIcon size={12} weight="regular" className="shrink-0" />
+              <span className="min-w-0 truncate">{laneLabel}</span>
+            </span>
+            <ActivityMachineChip item={item} size={10} />
+          </>
+        }
+        status={statusLabel}
+        title={
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">
             {item.title}
           </span>
-          {waitingReason ? (
-            <span className="kit-tag shrink-0" data-activity-waiting-reason>
-              {waitingReason}
-            </span>
-          ) : null}
-          {item.seenAt ? null : (
-            <span className="activity-card-unseen shrink-0" aria-label="Unseen" />
-          )}
-        </div>
-
-        {/* Line 3 — what it is doing, then the quiet meta. Italic, matching
-            the Work sidebar: the title above is what you scan for and this
-            line is commentary about it. */}
-        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted-fg/65">
-          {preview ? (
-            <span className="min-w-0 flex-1 truncate italic">{preview}</span>
-          ) : (
-            <span className="flex-1" />
-          )}
-          {item.model ? (
-            <span className="shrink-0 truncate text-[11px] text-muted-fg/45">
-              {item.model}
-            </span>
-          ) : null}
-          <ActivityAvatar item={item} size={18} />
-        </div>
-      </div>
+        }
+        marks={
+          <>
+            {waitingReason ? (
+              <span className="kit-tag shrink-0" data-activity-waiting-reason>
+                {waitingReason}
+              </span>
+            ) : null}
+            {item.seenAt ? null : (
+              <span className="activity-card-unseen shrink-0" aria-label="Unseen" />
+            )}
+          </>
+        }
+        note={preview}
+        model={item.model}
+        avatar={<ActivityAvatar item={item} size={18} />}
+      />
     </button>
   );
 

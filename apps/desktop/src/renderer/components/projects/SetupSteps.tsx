@@ -7,11 +7,11 @@ export type SetupStep = {
   id: string;
   title: ReactNode;
   state: SetupStepState;
-  /** One quiet line under the title (the card layout only). */
+  /** One quiet line under the title. */
   hint?: ReactNode;
   /** A control on the row's right: the step's action. */
   action?: ReactNode;
-  /** Extra content under the row (a sign-in code, an error), card layout only. */
+  /** Extra content under the row (a sign-in code, an error). */
   detail?: ReactNode;
 };
 
@@ -48,23 +48,20 @@ function useFreshDone(steps: readonly SetupStep[]): ReadonlySet<string> {
 }
 
 /**
- * A short list of setup steps: "Get started with ADE" on Home (card), the
- * project page's strip, and a new ADE Cloud computer's setup card. The first
- * step that isn't done is the current one.
+ * A short list of setup steps: the "Get started" card on Home. The first step
+ * that isn't done is the current one.
  */
 export function SetupSteps({
   steps,
-  layout = "card",
   label,
 }: {
   steps: readonly SetupStep[];
-  layout?: "card" | "strip";
   label: string;
 }) {
   const fresh = useFreshDone(steps);
   const currentId = steps.find((step) => step.state !== "done")?.id ?? null;
   return (
-    <ol className="ade-steps" data-layout={layout} aria-label={label} style={{ listStyle: "none", margin: 0, padding: 0 }}>
+    <ol className="ade-steps" aria-label={label} style={{ listStyle: "none", margin: 0, padding: 0 }}>
       {steps.map((step) => (
         <li
           key={step.id}
@@ -77,10 +74,10 @@ export function SetupSteps({
           <StepMark state={step.state} />
           <span className="ade-step-title">
             {step.title}
-            {step.hint && layout === "card" ? <span className="ade-step-hint">{step.hint}</span> : null}
+            {step.hint ? <span className="ade-step-hint">{step.hint}</span> : null}
           </span>
           {step.action ? <span className="flex shrink-0 items-center gap-1.5">{step.action}</span> : <span />}
-          {step.detail && layout === "card" ? <div style={{ gridColumn: "2 / 4" }}>{step.detail}</div> : null}
+          {step.detail ? <div style={{ gridColumn: "2 / 4" }}>{step.detail}</div> : null}
         </li>
       ))}
     </ol>

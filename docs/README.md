@@ -61,7 +61,8 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
 - [DAEX Cloud](./features/ade-cloud/README.md): one machine per account, a
   computer per cloud lane, plans, the server launcher, sleep and wake.
   [Account test tool](./features/ade-cloud/account-test-tool.md) (act as any
-  plan, flip server switches).
+  plan, flip server switches). [Upstream](./features/ade-cloud/upstream.md)
+  (people's own AI plans on open source issues).
 - [Remote runtime](./features/remote-runtime/README.md): the brain, remote
   machines, SSH bootstrap.
   [Internal architecture](./features/remote-runtime/internal-architecture.md).

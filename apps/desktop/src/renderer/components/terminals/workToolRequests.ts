@@ -1,5 +1,6 @@
 import { useLocation } from "react-router-dom";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { upstreamChatOfRoute } from "../../../shared/upstreamRoutes";
 import { rootAppStoreApi, selectActiveProjectRoot, type WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 
@@ -48,12 +49,13 @@ export function requestWorkTool(tool: WorkSidebarTab | null, projectScopeKey?: s
 }
 
 /**
- * Whether a request here opens a tool now: only the Work page answers. The
- * same chat header elsewhere (an automation run's) offers no viewer button.
+ * Whether a request here opens a tool now: only a page with the tools pane
+ * answers (Work, and a chat of a DAEX Upstream task). The same chat header
+ * elsewhere (an automation run's) offers no viewer button.
  */
 export function useWorkToolsReachable(): boolean {
   const { pathname } = useLocation();
-  return pathname === "/work" || pathname.startsWith("/work/");
+  return pathname === "/work" || pathname.startsWith("/work/") || upstreamChatOfRoute(pathname) != null;
 }
 
 /**

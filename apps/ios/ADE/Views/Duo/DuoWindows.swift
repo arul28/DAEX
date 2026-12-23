@@ -726,6 +726,7 @@ enum DuoWindowsPreviews {
     // The phone's one-column Linear list: groups, nested sub-issues, rings,
     // PR chips and a delegated agent (`-linearDisplay <grouping>` regroups).
     case "duo-linear-list": return AnyView(PhoneLinearListFixture())
+    case "duo-github-issue": return AnyView(DuoGitHubIssueFixture())
     default: return nil
     }
   }
@@ -906,6 +907,31 @@ private struct DuoPresentationFixture: View {
   }
 }
 
+// MARK: GitHub issue fixture
+
+/// The GitHub issue screen over one fixture issue whose title holds code.
+private struct DuoGitHubIssueFixture: View {
+  private static let repo = GitHubRepoRefDTO(owner: "octo", name: "kite")
+  private static let issue = try? JSONDecoder().decode(GitHubIssueRow.self, from: Data(#"""
+  {"number": 198, "title": "Document the Worker HTTP API in `docs/API.md`", "state": "open",
+   "body": "List each route with its input and its answer.",
+   "labels": [{"name": "docs", "color": "0e8a16"}], "assignees": [], "user": {"login": "octocat"},
+   "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-02T10:00:00Z"}
+  """#.utf8))
+
+  @StateObject private var store = GitHubIssuesPaneStore(sync: SyncMenuSafePublisher.shared.service, repo: repo)
+
+  var body: some View {
+    NavigationStack {
+      if let issue = Self.issue {
+        GitHubIssueDetailScreen(repo: Self.repo, initial: issue, store: store, initialIsFresh: true)
+      } else {
+        Text("The fixture issue does not decode.")
+      }
+    }
+  }
+}
+
 // MARK: Linear fixture
 
 /// The wide Linear window with the real list, rail and issue detail over a
@@ -949,7 +975,7 @@ private final class DuoLinearFixtureSync: LinearPaneSyncing {
 
   static let issues: [NormalizedLinearIssue] = [
     issue("lin-1", "ADE-412", "Duo: edge bar for the Work tools pane", state: "In Progress", type: "started", project: "p-ios", priority: 2, assignee: "Arul"),
-    issue("lin-2", "ADE-418", "Files window: open a second editor group", state: "In Progress", type: "started", project: "p-ios", priority: 1, assignee: "Arul"),
+    issue("lin-2", "ADE-418", "Files window: open a second `EditorGroup`", state: "In Progress", type: "started", project: "p-ios", priority: 1, assignee: "Arul"),
     issue("lin-3", "ADE-377", "Brain reconnect drops the CTO thread", state: "Todo", type: "unstarted", project: "p-sync", priority: 1, assignee: nil),
     issue("lin-4", "ADE-390", "Lane dashboard: stack section", state: "Todo", type: "unstarted", project: "p-desk", priority: 3, assignee: "Arul"),
     issue("lin-5", "ADE-401", "Settings: two-column on the inner display", state: "Backlog", type: "backlog", project: "p-ios", priority: 4, assignee: nil),

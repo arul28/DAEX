@@ -11,7 +11,6 @@ import type {
 } from "../../../shared/adeCloud";
 import type { CloudSignInStatus } from "../../../shared/cloudSignIns";
 import { createWebCloudBilling, type CloudBillingAccountClient } from "./cloudBilling";
-import { createWebCloudCopies } from "./cloudCopies";
 import { createWebCloudMoves } from "./cloudMoves";
 import { createWebCloudLaneLife, createWebCloudResizes, createWebTierRequestTeller } from "./cloudLaneLifeWeb";
 import { projectPinOnMachine } from "../../lib/machineConnect";
@@ -30,7 +29,6 @@ import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { markExpected } from "../../../shared/expectedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
-import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { personActiveWithin } from "../../state/sponsoredPresence";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
@@ -88,14 +86,13 @@ function personIsHere(): boolean {
  * server too (`/cloud/instances/:id/...`), as the desktop's main process
  * sends them (`cloudMachines.ts`), so they need no computer of the person's.
  * A chat on a new computer starts there as well (`POST /cloud/launches`,
- * `accountCloudLaunches.ts`).
+ * `cloudChatLaunches.ts`).
  *
  * The life of a lane's computer goes through the account server too
  * (`laneLife`): the work check, push all work, delete lane, free it (the
  * server runs the free), and a size change in place (run in this tab,
  * `cloudLaneLifeWeb.ts`). A move to the other kind runs on the server, so
- * the web starts and follows it (`cloudMoves.ts`). So does a copy of a
- * computer (`cloudCopies.ts`).
+ * the web starts and follows it (`cloudMoves.ts`).
  *
  * What only the desktop app can do stays out, so each caller's own guard
  * hides it: saving a key or a Claude pass. The account's cloud sign-ins
@@ -313,7 +310,6 @@ export function createWebCloudNamespace(
     moving: (instanceId) => moves.moving(instanceId),
     teller,
   });
-  const copies = createWebCloudCopies(cloudApi);
   const moves = createWebCloudMoves(cloudApi, { resizeInPlace: (args) => resizes.start(args), resizing: (instanceId) => resizes.isLive(instanceId), teller });
   /** A computer of the account answers on this connection. */
   const computerOnline = () => client.getStatus().readiness === "ready";
@@ -457,9 +453,8 @@ export function createWebCloudNamespace(
    * Ads follow where this browser is (its country, its Global Privacy
    * Control), so the page reads them itself: a computer's answer says where
    * that computer is, and an older computer's brain may omit `pricing`,
-   * `sponsoredCards`, or `freeModels` altogether. Always read the browser's
-   * own `/cloud/account` so `sponsored`, `pricing`, `sponsoredCards`, and
-   * `freeModels` stay fresh and accurate for this browser's country.
+   * `sponsoredCards`, `freeModels`, or `upstream` altogether. Always read the
+   * browser's own `/cloud/account` so they stay fresh and accurate.
    * A failed read shows no ads: no `sponsored`, no `sponsoredCards`, and the
    * computer's prices with ads not offered.
    */
@@ -481,6 +476,7 @@ export function createWebCloudNamespace(
         pricing,
         sponsoredCards: own?.sponsoredCards,
         freeModels: own?.freeModels ?? account.freeModels,
+        upstream: own ? own.upstream : account.upstream,
       },
     };
   };
@@ -670,6 +666,8 @@ export function createWebCloudNamespace(
           return resizes.has(jobId) ? resizes.cancel(jobId) : await moves.cancelJob(args);
         case "retryJob":
           return resizes.has(jobId) ? resizes.retry(jobId) : await moves.retryJob(args);
+        case "promoteJobNow":
+          return resizes.has(jobId) ? resizes.promoteNow(jobId) : null;
         case "dismissJob":
           return resizes.has(jobId) ? resizes.dismiss(jobId) : await moves.dismissJob(args);
         default:
@@ -833,10 +831,6 @@ export function createWebCloudNamespace(
     },
     // No push from the host: the page reads it again on open and after its own writes.
     onCloudSignInChanged: () => () => undefined,
-    // A copy runs on ADE's server (`cloudCopies.ts`) and reports as the desktop's does.
-    copyMachine: copies.copyMachine,
-    onCreateProgress: copies.onCreateProgress,
-    cancelCreate: copies.cancelCreate,
     // The plan and Stripe's pages, from this browser (`cloudBilling.ts`). The page reads the account again after each.
     openCheckout: (plan, cleanup) => billing.openCheckout(plan, cleanup),
     openBillingPortal: () => billing.openBillingPortal(),
@@ -923,32 +917,18 @@ export function createWebCloudNamespace(
 }
 
 /**
- * `window.ade.cloudLaunches` for the web app: a chat on ADE Cloud started
- * straight from the account server (`POST /cloud/launches`), with no
- * computer of the person's own. The first message is stored with the launch,
- * so the tab may close. Account-level: no pin, and never the tab's machine.
+ * `window.ade.cloudLaunches` for the web app: the account's own provider
+ * sign-ins and models on the account server, read with no computer of the
+ * person's own. Account-level: no pin. The launches themselves are
+ * `window.ade.chatLaunch` (`cloudChatLaunches.ts`), as on the desktop.
  */
-export function createWebCloudLaunchesNamespace(
-  accountClient: WebCloudApiHost & Partial<Pick<BrowserAccountClient, "getSnapshot">>,
-): AccountCloudLaunchesBridge {
+export function createWebCloudLaunchesNamespace(accountClient: WebCloudApiHost): AccountCloudLaunchesBridge {
   const api = () => {
     const client = webAccountCloudApi(accountClient);
     if (!client) throw new Error("Account sign-in isn't configured for this web client.");
     return client;
   };
   return {
-    // The account server took the launch: a DAEX Cloud chat started with no computer of the person's own.
-    start: async (launch) => {
-      const started = await api().startLaunch(launch);
-      captureWebPreConnectStep("cloud_started", accountClient.getSnapshot?.().userId ?? null);
-      return started;
-    },
-    uploadFile: (launchId, fileId, bytes, contentType) => api().uploadLaunchFile(launchId, fileId, bytes, contentType),
-    status: (launchId) => api().launchStatus(launchId),
-    active: () => api().activeLaunches(),
-    cancel: (launchId, options) => api().cancelLaunch(launchId, options),
-    messages: (launchId) => api().launchMessages(launchId),
-    addMessage: (launchId, message) => api().addLaunchMessage(launchId, message),
     signIns: () => api().accountSignIns(),
     saveSignIn: (signInId, key) => api().saveAccountSignIn(signInId, key),
     removeSignIn: (signInId) => api().removeAccountSignIn(signInId),

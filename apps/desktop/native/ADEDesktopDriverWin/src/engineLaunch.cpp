@@ -22,6 +22,23 @@ bool callerChoseProfile(ProfileFlag kind, const std::vector<std::wstring>& args)
   }
   return false;
 }
+// DAEX keeps the saved logins and fills them. Chromium's own "Save password?"
+// and "Change your password" bubbles would cover the page the agent works on.
+// No switch turns them off without marking the browser as automated, so a new
+// profile starts with these settings. A profile in use keeps its own.
+void stopChromiumPasswordPrompts(const std::wstring& profileDir) {
+  const std::wstring dir = joinPath(profileDir, L"Default");
+  if (!ensureDir(dir)) return;
+  static const char prefs[] =
+      "{\"credentials_enable_service\":false,"
+      "\"profile\":{\"password_manager_enabled\":false,\"password_manager_leak_detection\":false}}";
+  HANDLE file = CreateFileW(joinPath(dir, L"Preferences").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(file, prefs, static_cast<DWORD>(sizeof(prefs) - 1), &written, nullptr);
+  CloseHandle(file);
+}
 }  // namespace
 
 Json addLaneBrowserProfile(const std::wstring& target, const std::wstring& laneDataDir, std::vector<std::wstring>& args) {
@@ -39,6 +56,7 @@ Json addLaneBrowserProfile(const std::wstring& target, const std::wstring& laneD
   }
   // Stable per lane, so sign-ins in this lane's browser persist for the lane.
   if (profileKind == ProfileFlag::Chromium) {
+    stopChromiumPasswordPrompts(dir);
     args.insert(args.begin(), {L"--user-data-dir=" + dir, L"--no-first-run", L"--no-default-browser-check"});
   } else {
     args.insert(args.begin(), {L"-no-remote", L"-profile", dir});

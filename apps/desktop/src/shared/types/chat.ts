@@ -823,11 +823,16 @@ export type AgentChatHostContinuationMetadata = {
     | "cto_reaction_action"
     /** Silent background wake triggered after the person reacts to a scout message. */
     | "cto_reaction_wake"
+    /** A person took a tool over or gave it back mid-turn. The hold's card shows it, so clients draw nothing. */
+    | "tool_hold"
+    /** One of this chat's one-time event waits ended (`eventWaitId`). */
+    | "event_wait"
     /**
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
      */
     | "automation_message";
+  eventWaitId?: string;
   /**
    * The ADE row's one line for `reason` (`HOST_CONTINUATION_REASON_LABEL`),
    * stamped by the host so clients need no table of their own. Older hosts
@@ -866,6 +871,8 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_child_report: "A chat it started reported back",
   cto_review: "Reviewed a correction",
   card_answer: "Told the agent the answer to its request",
+  tool_hold: "Told the agent who has the tool",
+  event_wait: "An event it was waiting for arrived",
   automation_message: "An automation sent this",
 };
 
@@ -2525,6 +2532,13 @@ export type AgentChatEvent =
       parentToolUseId?: string | null;
       description?: string;
       summary: string;
+      /**
+       * True when a persistent worker (e.g. Antigravity `/swarm`, Claude team
+       * teammate) has finished its current assignment and parked idle waiting
+       * for future messages. Surfaces show it as standing by (no ticking clock,
+       * excluded from active `running` counts).
+       */
+      standby?: boolean;
       usage?: AgentChatSubagentUsage;
       lastToolName?: string;
       taskType?: "subagent" | "background" | "local_workflow" | "cron" | "other";
@@ -3163,6 +3177,8 @@ export type AgentChatEvent =
        * older generation must drop it.
        */
       historyGeneration?: number;
+      /** One of this chat's event waits changed, so its list must re-read. Not chat activity. */
+      eventWaitsChanged?: true;
       /** A PR watch on this chat started or stopped, so its row must re-read. Not chat activity. */
       prWatchChanged?: true;
       /**
@@ -8870,6 +8886,7 @@ export type AgentChatOpenBundleArgs = {
   includeAiStatus?: boolean;
   includeProjectConfig?: boolean;
   includeSlashCommands?: boolean;
+  includeThreadComments?: boolean;
   provider?: AgentChatProvider;
 };
 
@@ -8880,4 +8897,5 @@ export type AgentChatOpenBundleResult = {
   aiStatus?: AiSettingsStatus;
   projectConfig?: ProjectConfigSnapshot;
   slashCommands?: AgentChatSlashCommand[];
+  threadComments?: ChatThreadComment[];
 };

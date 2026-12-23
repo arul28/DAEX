@@ -2,7 +2,7 @@ import { useAccountProjectList } from "../../state/accountProjectListStore";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { LaneSummary, OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
+import { useAppStore } from "../../state/appStore";
 import { buildAllMachineLanes } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 import {
@@ -20,6 +20,7 @@ import { useMachinePlacement } from "./useMachinePlacement";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudLaneTarget } from "./useAdeCloudLaneTarget";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useActiveStartOn } from "../../state/repositoryScope";
+import { useLaneCatalogMachines } from "../../state/upstreamLanes";
 
 export type LaneMachineTarget = {
   /** That machine's copy of the repository: where every call for the new lane goes. */
@@ -57,7 +58,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
   const projectBinding = useAppStore((s) => s.projectBinding);
   const project = useAppStore((s) => s.project);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
-  const unionMachines = useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId);
+  const unionMachines = useLaneCatalogMachines();
 
   const { snapshot: remoteSnapshot, loaded: snapshotLoaded } = useRemoteConnectionSnapshot(open);
   /** The machine the user picked; "" until they pick one. */

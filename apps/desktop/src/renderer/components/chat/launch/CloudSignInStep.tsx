@@ -73,7 +73,7 @@ export function CloudSignInStep({
 }
 
 /** The ways out of the step, each only when the server's field says so: a free model (a launch only), Share my sign-ins. */
-export function CloudSignInWayOuts({ signIn, words, launchId, className, onChanged }: {
+function CloudSignInWayOuts({ signIn, words, launchId, className, onChanged }: {
   signIn: CloudSignInStepFacts;
   words: CloudSignInStepWords;
   launchId: string | null;

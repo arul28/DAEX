@@ -32,10 +32,16 @@ export type BundledScene = {
   signIn?: SceneCopy;
 };
 
+/**
+ * From the app's root, not from the page: a page two levels down on the web
+ * (`/upstream/tasks`) would look for the file under its own path.
+ */
+const SCENES = `${import.meta.env.BASE_URL}scenes`;
+
 export type SceneCopy = { src: string; width: number; height: number };
 
 function scene(file: string, name: string, width: number, height: number, position = "50% 50%"): BundledScene {
-  return { id: `ade:${file}`, name, src: `./scenes/${file}.webp`, thumb: `./scenes/thumbs/${file}.webp`, position, width, height };
+  return { id: `ade:${file}`, name, src: `${SCENES}/${file}.webp`, thumb: `${SCENES}/thumbs/${file}.webp`, position, width, height };
 }
 
 /**
@@ -51,7 +57,7 @@ function withCopies(picture: BundledScene): BundledScene {
   const file = picture.id.slice("ade:".length);
   return {
     ...picture,
-    copies: STANDARD_COPY_SIZES.map(([width, height]) => ({ src: `./scenes/${width}/${file}.webp`, width, height })),
+    copies: STANDARD_COPY_SIZES.map(([width, height]) => ({ src: `${SCENES}/${width}/${file}.webp`, width, height })),
   };
 }
 
@@ -65,16 +71,25 @@ export const BUNDLED_SCENES: readonly BundledScene[] = [
   // Standard (16:9 / 16:10).
   {
     ...scene("twilight-sky", "Twilight sky", 3840, 2172, "50% 76%"),
-    copies: [{ src: "./scenes/1920/twilight-sky.webp", width: 1920, height: 1086 }],
-    signIn: { src: "./scenes/1920/twilight-sky.webp", width: 1920, height: 1086 },
+    copies: [{ src: `${SCENES}/1920/twilight-sky.webp`, width: 1920, height: 1086 }],
+    signIn: { src: `${SCENES}/1920/twilight-sky.webp`, width: 1920, height: 1086 },
   },
-  { ...withCopies(scene("mountain-vista", "Mountain vista", 3840, 2400)), signIn: { src: "./scenes/signin/mountain-vista.webp", width: 1920, height: 1200 } },
+  { ...withCopies(scene("mountain-vista", "Mountain vista", 3840, 2400)), signIn: { src: `${SCENES}/signin/mountain-vista.webp`, width: 1920, height: 1200 } },
   withCopies(scene("alpine-chalet", "Alpine chalet", 3840, 2400)),
   withCopies(scene("blossom-geese", "Blossom geese", 3840, 2400)),
   withCopies(scene("bay-city", "Bay city", 3840, 2400)),
   withCopies(scene("neon-city", "Neon city", 3840, 2400)),
   withCopies(scene("star-destroyer", "Star destroyer", 3840, 2400)),
 ];
+
+/**
+ * DAEX Upstream's own picture (`PagePictureContext`). It is not in the
+ * library: nobody picks it, and the shuffle never draws it elsewhere.
+ */
+export const UPSTREAM_SCENE: BundledScene = {
+  ...scene("river-valley", "River valley", 2656, 1494, "64% 26%"),
+  copies: [{ src: `${SCENES}/1920/river-valley.webp`, width: 2134, height: 1200 }],
+};
 
 export function findBundledScene(id: string | null | undefined): BundledScene | null {
   if (!id) return null;

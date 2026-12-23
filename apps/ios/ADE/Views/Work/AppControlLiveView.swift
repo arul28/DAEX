@@ -4,27 +4,25 @@ import UIKit
 
 // MARK: - Viewer
 
-/// The live view of the lane's App Control app on the live stage, laid out
-/// like the simulator's and the emulator's viewers (`DeviceControlLayout`):
-/// the picture never sits under a control. A bar stands under or beside it,
-/// a half-folded Duo gives the controls the flat half, and hidden controls
-/// leave one small button.
+/// The live view of the lane's App Control app on the live stage: the app's
+/// window edge to edge, the floating orb over it, and nothing else
+/// (`LiveSurfaceStage`).
 ///
-/// It opens to watch. Watching, a tap shows or hides the controls, a double
-/// tap zooms, one finger moves a zoomed picture, two fingers pinch. Control
-/// is a deliberate act, Take control in the bar, never a touch on the picture:
-/// the app runs on someone's computer. Controlling, a tap clicks, a quick
-/// second tap double-clicks, one finger scrolls, a held finger right-clicks
-/// or, moved, drags. Two fingers still zoom the phone's picture and never
-/// reach the app, so a zoomed-in picture is a precise one. Control ends with
+/// It opens to watch. Control is a deliberate act, Take over in the orb or a
+/// finger held on the picture: the app runs on someone's computer. It ends with
 /// Stop control, when the app or the picture goes away, when the pane loses
 /// focus, and on every pause or stop of the stream.
 ///
 /// A trip to the background, a dropped connection and an inspect pause the
 /// stream: the last picture stays, marked as not live, until a new one.
 ///
+/// The picture is live video where the computer sends it (`LiveSurfaceModel`),
+/// with this phone's input on the same socket. An older computer sends a
+/// picture at a time (`AppControlLiveSession`), and input as commands; the
+/// person sees the same viewer either way.
+///
 /// Keys, shortcuts, the app's windows, page sizes, reload and the app's log
-/// are in the bar and its More menu, each only where the host has it.
+/// are in the orb and its More menu, each only where the host has it.
 struct AppControlViewer: View {
   let laneId: String
   /// The chat this viewer was opened from, so an inspect handoff goes back to
@@ -56,6 +54,9 @@ struct AppControlViewer: View {
 
   @State private var appControl: WorkToolsAppControlState?
   @State private var loaded: Bool
+  /// The app as live video, with its input. `session` shows the pictures when
+  /// the host has none.
+  @StateObject private var live = LiveSurfaceModel()
   @State private var session: AppControlLiveSession?
   /// The session's slow-changing state, mirrored so a frame does not redraw
   /// the whole viewer (`AppControlSessionMirror`).
@@ -63,24 +64,17 @@ struct AppControlViewer: View {
   @ObservedObject private var turns = LiveStageTurns.shared
   /// Off each time the viewer opens, and after every stop of the stream.
   @StateObject private var control = AppControlInputController()
-  @State private var controlsShown = true
+  @State private var menuOpen = liveSurfacePreviewOpensMenu
   @State private var keyboardOn = false
-  @State private var hint: String?
-  @State private var hintTask: Task<Void, Never>?
-  /// The frozen inspect view, over everything, until its Close resumes the
-  /// live subscription.
-  @State private var inspect: LiveInspectMarkupModel?
-  @State private var showsLog = false
-
-  // The stage's finger.
+  @StateObject private var hint = LiveSurfaceHint()
   @State private var zoom = MacDesktopZoom.identity
-  @State private var touches = AppControlTouchInterpreter()
-  @State private var pinchBase: (zoom: MacDesktopZoom, distance: CGFloat, centroid: CGPoint)?
-  @State private var holdTask: Task<Void, Never>?
-  @State private var pendingTap: Task<Void, Never>?
-  @State private var holdMark: (point: CGPoint, armed: Bool)?
-  @State private var dragTrail: [CGPoint] = []
-  @State private var touchMarks: [AppleTouchMark] = []
+  @State private var stageSize = CGSize.zero
+  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  /// The frozen inspect view, over everything, until its Close resumes the
+  /// live view.
+  @State private var inspect: LiveInspectMarkupModel?
+  @State private var preparesInspect = false
+  @State private var showsLog = false
 
   // The host's extras.
   @State private var hostPlatform: String?
@@ -150,15 +144,29 @@ struct AppControlViewer: View {
   }
 
   private var isLive: Bool { appControlIsLive(appControl) }
+  /// The picture is there: live video, an older host's pictures, or a fixture.
+  private var hasPicture: Bool {
+    isPreview || live.showsLive || (live.needsFallback && mirror.hasFrame)
+  }
+  private var appName: String {
+    let name = appControl?.appName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return name.isEmpty ? "App" : name
+  }
   private var machineName: String { syncService.laneMachineName(laneId: laneId) }
   private var turnKey: String { LiveStageTurns.key("appControl", context: stageContext, layout: duo) }
   private var turned: Bool { turns.isTurned(turnKey) }
   private var primaryModifier: String { appControlPrimaryModifier(platform: hostPlatform) }
 
+  /// The unturned picture's shape, once there is a picture.
+  private var pictureAspect: CGFloat? {
+    guard hasPicture else { return nil }
+    if !isPreview, live.showsLive { return live.aspect }
+    return mirror.aspect > 0 ? mirror.aspect : 16.0 / 10.0
+  }
+
   /// The picture's shape as drawn, turned included.
-  private var drawnAspect: CGFloat {
-    let aspect = mirror.aspect > 0 ? mirror.aspect : 16.0 / 10.0
-    return turned ? 1 / aspect : aspect
+  private var drawnAspect: CGFloat? {
+    pictureAspect.map { turned ? 1 / $0 : $0 }
   }
 
   var body: some View {
@@ -166,68 +174,37 @@ struct AppControlViewer: View {
   }
 
   private var viewerBody: some View {
-    GeometryReader { proxy in
-      // The system has already reduced the stage by the keyboard height.
-      // A second subtraction can move the entire picture above the window.
-      let insets = DeviceControlLayout.stageInsets(chromeInsets ?? proxy.safeAreaInsets, typing: keyboardOn)
-      let layout = DeviceControlLayout.resolve(
-        container: proxy.size,
-        insets: insets,
-        fold: DuoFoldReading.fold(in: proxy),
-        aspect: drawnAspect,
-        showsControls: controlsShown,
-        typing: false
-      )
-      ZStack(alignment: .topLeading) {
-        LiveStageBackdrop(presentation: presentation)
-          .ignoresSafeArea(.keyboard)
-        stage(layout: layout)
-        hintOverlay(layout: layout, insets: insets)
-        if controlsShown {
-          DeviceControls(
-            items: controlItems,
-            layout: layout,
-            onBlack: presentation.isFullScreen,
-            onHide: { showControls(false) },
-            onClose: close, closeID: "AppControlViewer.Close",
-            more: { moreMenu }
-          )
-          .frame(width: layout.controls.width, height: layout.controls.height)
-          .position(x: layout.controls.midX, y: layout.controls.midY)
-          .transition(layout.controlsTransition(reduceMotion: reduceMotion))
-        } else {
-          DeviceControlsHandle(
-            layout: layout, insets: insets, presentation: presentation, size: proxy.size,
-            controlling: controlling, aspect: drawnAspect
-          ) {
-            showControls(true)
-          }
-        }
-      }
-      .frame(width: proxy.size.width, height: proxy.size.height)
-      .animation(.easeOut(duration: 0.18), value: hint)
-    }
-    // Over the pane it runs top to bottom but never sideways under the edge
-    // bar; full screen it runs edge to edge.
-    .ignoresSafeArea(.container, edges: presentation.isPane ? .vertical : .all)
-    .environment(\.colorScheme, .dark)
+    LiveSurfaceStage(
+      presentation: presentation,
+      chromeInsets: chromeInsets,
+      aspect: pictureAspect,
+      turned: turned,
+      rules: LiveSurfaceTouchRules(
+        controlling: controlling,
+        canDrag: isPreview || control.supportsDrag,
+        liveDrag: control.isLive
+      ),
+      noun: "app",
+      hint: hint.text,
+      speedStore: showsSpeed && live.showsLive ? live.speedStore : nil,
+      zoom: $zoom,
+      menuOpen: $menuOpen,
+      keyboardOn: $keyboardOn,
+      keys: LiveSurfaceKeys(
+        text: { control.type($0) },
+        key: { name, modifiers in control.key(name, modifiers: modifiers) }
+      ),
+      act: { control.perform($0) },
+      onTakeOver: takeControl,
+      onStopControl: stopControl,
+      onStageSize: { stageSize = $0 },
+      picture: { pictureContent },
+      placeholder: { stagePlaceholder },
+      panel: { orbMenuPanel }
+    )
     .statusBarHidden(hidesStatusBar || presentation.isFullScreen)
     .liveStageReportsAspect(drawnAspect)
-    .defersSystemGestures(on: controlling ? .all : [])
-    .persistentSystemOverlays(presentation.isFullScreen && (controlling || !controlsShown) ? .hidden : .automatic)
     .background {
-      if controlling {
-        MacDesktopKeyCapture(
-          wantsKeyboard: keyboardOn,
-          onText: { control.type($0) },
-          onKey: { name, modifiers in control.key(name, modifiers: modifiers) },
-          onEscape: { control.pressEscape() },
-          onFocusChange: { focused in if !focused, keyboardOn { keyboardOn = false } }
-        )
-        .frame(width: 1, height: 1)
-        .opacity(0.01)
-        .accessibilityHidden(true)
-      }
       if let session {
         AppControlSessionMirror(session: session, attached: isLive) { mirror = $0 }
       }
@@ -248,31 +225,45 @@ struct AppControlViewer: View {
   private func lifecycle<Content: View>(_ content: Content) -> some View {
     content
       .onChange(of: control.active) { _, active in
-        touches.controlling = active
-        touches.canDrag = control.supportsDrag
-        if active {
-          showControls(true)
-          Task { await loadWindows() }
-        } else {
-          keyboardOn = false
-          clearTouchState()
-        }
+        if active { Task { await loadWindows() } }
         updateIdleTimer()
       }
-      .onChange(of: control.notice) { _, notice in
-        if let notice { flashHint(notice) }
+      .onChange(of: live.control) { _, state in
+        switch state {
+        case .on: control.begin(live: live)
+        case .off: if control.isLive { control.end() }
+        case .asking: break
+        }
       }
-      .onChange(of: isLive) { _, live in
-        if !live { control.end(notice: "Control ended. The app is no longer connected.") }
+      // The host's own video, or its pictures: each has its own subscription.
+      .onChange(of: live.needsFallback) { _, fallback in
+        // The video is back: control of the pictures becomes control of it.
+        // Of the same app only: the video may already show another one.
+        let carries = !fallback && !control.isLive && control.controlledAppSessionId.map { $0 == live.appSessionId } == true
+        if !fallback, !control.isLive { control.end(notice: carries ? nil : "Control ended. The app changed.") }
+        updateLifecycle()
+        if carries { live.takeControl() }
+      }
+      .onChange(of: control.notice) { _, notice in
+        guard let notice else { return }
+        hint.flash(notice)
+        // Said: the same notice again is a new one.
+        control.notice = nil
+      }
+      .onChange(of: isLive) { _, connected in
+        guard !connected else { return }
+        // Also an ask that is still open: the app may come back much later.
+        live.endControl()
+        control.end(notice: "Control ended. The app is no longer connected.")
       }
       .onChange(of: mirror.phase) { _, phase in
-        if phase != .live { control.end(notice: "Control ended. The picture stopped.") }
+        // Live video watches its own socket.
+        if phase != .live, !control.isLive { control.end(notice: "Control ended. The picture stopped.") }
       }
-      // A new window size or a turn changes what a point on the picture means.
-      .onChange(of: mirror.aspect) { _, _ in zoom = .identity }
-      .onChange(of: turned) { _, _ in zoom = .identity }
       .onChange(of: focusedPane) { _, focused in
-        if !focused { control.end(notice: "Control ended.") }
+        guard !focused else { return }
+        live.endControl()
+        control.end(notice: "Control ended.")
       }
       .task(id: laneId) {
         guard !isPreview else { return }
@@ -288,27 +279,39 @@ struct AppControlViewer: View {
         }
       }
       .onAppear {
-        touches.controlling = controlling
-        touches.canDrag = isPreview || control.supportsDrag
+        #if DEBUG
+        if let preview {
+          live.installPreview(size: CGSize(width: 1_600, height: 1_000), controlling: preview.controlling)
+        }
+        #endif
+        live.onControlLost = { loss in hint.flash(loss.message) }
         updateLifecycle()
         updateIdleTimer()
       }
       .notesLaneWatching(laneId: laneId, tool: "app-control", using: syncService)
       .onDisappear {
-        hintTask?.cancel()
-        clearTouchState()
+        hint.stop()
         stopSession()
+        live.stop()
+        // The closure holds this view, and with it the model.
+        live.onControlLost = nil
         if !isPreview, !secondary { UIApplication.shared.isIdleTimerDisabled = false }
       }
-      .onChange(of: presentation) { _, _ in updateIdleTimer() }
+      .onChange(of: presentation) { _, _ in
+        menuOpen = false
+        updateIdleTimer()
+      }
       .onChange(of: scenePhase) { _, _ in updateLifecycle() }
       // Every transition, from the service itself: through the menu-safe
       // publisher a drop and reconnect under an open menu could coalesce
       // into no change, and the stream would not restart.
-      .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in updateLifecycle() }
+      .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
+        updateLifecycle()
+      }
       .onChange(of: isLiveCapable) { _, _ in updateLifecycle() }
       .dropsHeldPicture(using: syncService) {
-        guard session?.phase == .paused else { return }
+        guard session?.phase == .paused || holdsOldPicture || scenePhase == .background else { return }
+        live.stop()
         stopSession()
         updateLifecycle()
       }
@@ -316,410 +319,276 @@ struct AppControlViewer: View {
 
   // MARK: - Stage
 
-  /// The picture fitted in the layout's stage, zoomed and turned, with one
-  /// touch surface over the whole stage that maps every finger back through
-  /// the zoom and the turn.
-  private func stage(layout: DeviceControlLayout) -> some View {
-    let area = layout.stage
-    let gap = presentation.pictureGap
-    let box = CGSize(width: max(0, area.width - gap * 2), height: max(0, area.height - gap * 2))
-    let fitted = LiveStageFit.rect(aspect: drawnAspect, in: box).offsetBy(dx: gap, dy: gap)
-    let mapping = AppControlStageMapping(rect: fitted, turned: turned, zoom: zoom)
-    let corners = layout.corners(for: fitted.size, in: presentation)
-    let viewport = area.size
-    return ZStack(alignment: .topLeading) {
-      if hasPicture {
-        picture(mapping: mapping, corners: corners)
-        if controlling, presentation.isPane {
-          RoundedRectangle(cornerRadius: corners * zoom.scale + 3, style: .continuous)
-            .strokeBorder(ADEColor.warning, lineWidth: 3)
-            .frame(width: fitted.width * zoom.scale + 6, height: fitted.height * zoom.scale + 6)
-            .position(x: fitted.midX + zoom.offset.width, y: fitted.midY + zoom.offset.height)
-            .allowsHitTesting(false)
-        }
-        ForEach(touchMarks) { mark in
-          Circle()
-            .fill(Color.white.opacity(0.35))
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.8), lineWidth: 1.5))
-            .frame(width: 30, height: 30)
-            .position(mark.location)
-            .transition(.scale(scale: 0.4).combined(with: .opacity))
-            .allowsHitTesting(false)
-        }
-        if dragTrail.count >= 2 {
-          AppControlDragTrail(points: dragTrail)
-        }
-        if let holdMark {
-          AppControlHoldMark(armed: holdMark.armed)
-            .position(holdMark.point)
-            .animation(.easeOut(duration: 0.15), value: holdMark.armed)
-        }
-        MacDesktopTouchSurface(
-          onBegan: { samples, time in touchBegan(samples, at: time, mapping: mapping) },
-          onMoved: { samples, time in apply(touches.moved(samples, at: time), mapping: mapping, viewport: viewport) },
-          onEnded: { ids, time in
-            holdTask?.cancel()
-            apply(touches.ended(ids, at: time), mapping: mapping, viewport: viewport)
-            if !touches.isActive { holdMark = nil }
-          },
-          onCancelled: {
-            holdTask?.cancel()
-            apply(touches.cancelled(), mapping: mapping, viewport: viewport)
-            holdMark = nil
-          }
-        )
-        .frame(width: area.width, height: area.height)
-      }
-      AppControlStageMessage(
-        isPreview: isPreview, supported: syncService.supportsAppControlStream,
-        hasApp: appControl != nil, loaded: loaded, connected: syncService.presentedLink.showsLive,
-        subscribed: session != nil, mirror: mirror, isLive: isLive, reconnect: reconnect
-      )
-      .frame(width: area.width, height: area.height)
-    }
-    .frame(width: area.width, height: area.height)
-    .clipped()
-    .position(x: area.midX, y: area.midY)
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel(controlling ? "The app's window. Your touches drive it." : "The app's window. View only.")
-    .accessibilityAddTraits(controlling ? .allowsDirectInteraction : [])
-    .accessibilityAction(named: controlling ? "Stop control" : "Take control") {
-      if controlling { stopControl() } else { takeControl() }
-    }
-    .accessibilityAction(named: controlsShown ? "Hide controls" : "Show controls") { showControls(!controlsShown) }
-  }
-
-  /// A picture to draw: a session (it draws its own waiting line until the
-  /// first frame), or the fixture's stand-in.
-  private var hasPicture: Bool { isPreview || session != nil }
-
-  private func picture(mapping: AppControlStageMapping, corners: CGFloat) -> some View {
-    let content = mapping.contentSize
-    return pictureContent
-      .frame(width: content.width, height: content.height)
-      .clipShape(RoundedRectangle(cornerRadius: corners, style: .continuous))
-      .rotationEffect(.degrees(mapping.turned ? 90 : 0))
-      .frame(width: mapping.rect.width, height: mapping.rect.height)
-      .scaleEffect(zoom.scale)
-      .offset(zoom.offset)
-      .position(x: mapping.rect.midX, y: mapping.rect.midY)
-      .allowsHitTesting(false)
-  }
-
   @ViewBuilder
   private var pictureContent: some View {
     #if DEBUG
     if preview != nil {
       AppControlPreviewPicture()
-    } else if let session {
-      AppControlStageImage(session: session, live: isLive)
+    } else {
+      livePicture
     }
     #else
-    if let session {
-      AppControlStageImage(session: session, live: isLive)
-    }
+    livePicture
     #endif
   }
 
-  /// The passing hint, near the bottom of the stage.
-  private func hintOverlay(layout: DeviceControlLayout, insets: EdgeInsets) -> some View {
-    let margins = layout.insetsPicture ? EdgeInsets() : insets
-    return VStack(spacing: 0) {
-      Spacer(minLength: 0)
-      if let hint {
-        LiveStageHintChip(text: hint)
-          .padding(.bottom, margins.bottom + 14)
+  @ViewBuilder
+  private var livePicture: some View {
+    Group {
+      if live.showsLive {
+        LiveSurfacePicture(surface: live)
+      } else if let session {
+        AppControlStageImage(session: session, live: isLive)
       }
     }
-    .frame(width: layout.stage.width, height: layout.stage.height)
-    .position(x: layout.stage.midX, y: layout.stage.midY)
-    .allowsHitTesting(false)
+    .liveSurfaceDims(holdsOldPicture || !isLive, note: holdsOldPicture, offline: !syncService.presentedLink.showsLive)
   }
 
-  // MARK: - Touches
-
-  private func touchBegan(_ samples: [MacDesktopTouchSample], at time: TimeInterval, mapping: AppControlStageMapping) {
-    let first = !touches.isActive
-    if first { control.gestureBegan() }
-    apply(touches.began(samples, at: time), mapping: mapping, viewport: nil)
-    guard first, controlling, samples.count == 1, let point = samples.first?.location,
-          mapping.contentPoint(fromStage: point) != nil else {
-      holdTask?.cancel()
-      if !first { holdMark = nil }
-      return
-    }
-    holdMark = (point, false)
-    holdTask?.cancel()
-    holdTask = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(AppControlTouchInterpreter.holdDuration))
-      guard !Task.isCancelled else { return }
-      apply(touches.holdTick(at: ProcessInfo.processInfo.systemUptime), mapping: mapping, viewport: nil)
-    }
+  /// The picture on show is the last one from before a pause or a drop.
+  private var holdsOldPicture: Bool {
+    live.showsLive ? !live.isLive : mirror.holdsOldPicture
   }
 
-  private func apply(_ intents: [AppControlTouchInterpreter.Intent], mapping: AppControlStageMapping, viewport: CGSize?) {
-    let stageSize = viewport
-    for intent in intents {
-      switch intent {
-      case .tap(let point):
-        if controlling {
-          guard let content = mapping.contentPoint(fromStage: point) else { continue }
-          addTouchMark(at: point)
-          control.tap(at: content, in: mapping.contentSize)
-        } else {
-          // Waits out a second tap, which zooms instead.
-          pendingTap?.cancel()
-          pendingTap = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(AppControlTouchInterpreter.doubleTapGap))
-            guard !Task.isCancelled else { return }
-            showControls(!controlsShown)
-          }
-        }
-      case .doubleTap(let point):
-        if controlling {
-          guard let content = mapping.contentPoint(fromStage: point) else { continue }
-          addTouchMark(at: point)
-          control.doubleTap(at: content, in: mapping.contentSize)
-        } else {
-          pendingTap?.cancel()
-          withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) {
-            zoom = zoom.toggled(at: mapping.rectLocal(point), in: mapping.rect.size, viewport: stageSize)
-          }
-        }
-      case .secondaryTap(let point):
-        holdMark = nil
-        guard controlling, let content = mapping.contentPoint(fromStage: point) else { continue }
-        if control.secondaryTap(at: content, in: mapping.contentSize) { addTouchMark(at: point) }
-      case .holdArmed(let point):
-        ADEHaptics.medium()
-        holdMark = (point, true)
-      case .scroll(let from, let delta):
-        holdMark = nil
-        guard controlling, let content = mapping.contentPoint(fromStage: from) else { continue }
-        control.scroll(at: content, by: mapping.contentDelta(fromStage: delta), in: mapping.contentSize)
-      case .dragMoved(let points):
-        holdMark = nil
-        dragTrail = points
-      case .dragEnded(let points):
-        dragTrail = []
-        guard controlling, let start = points.first, mapping.contentPoint(fromStage: start) != nil else { continue }
-        control.drag(along: points.map { mapping.clampedContentPoint(fromStage: $0) }, in: mapping.contentSize)
-      case .dragCancelled:
-        dragTrail = []
-        holdMark = nil
-      case .pinchBegan(let distance, let centroid):
-        holdTask?.cancel()
-        holdMark = nil
-        dragTrail = []
-        pendingTap?.cancel()
-        pinchBase = (zoom, distance, centroid)
-      case .pinchChanged(let distance, let centroid):
-        guard let base = pinchBase else { continue }
-        let scaled = base.zoom.magnified(
-          by: distance / base.distance,
-          around: mapping.rectLocal(base.centroid),
-          in: mapping.rect.size,
-          viewport: stageSize
-        )
-        zoom = MacDesktopZoom(
-          scale: scaled.scale,
-          offset: MacDesktopZoom.clampOffset(
-            CGSize(
-              width: scaled.offset.width + centroid.x - base.centroid.x,
-              height: scaled.offset.height + centroid.y - base.centroid.y
-            ),
-            scale: scaled.scale, in: mapping.rect.size, viewport: stageSize
-          )
-        )
-      case .pinchEnded:
-        pinchBase = nil
-        settleZoom(in: mapping.rect.size, viewport: stageSize)
-      case .pan(let delta):
-        zoom = zoom.panned(by: delta, in: mapping.rect.size, viewport: stageSize)
-      case .panEnded:
-        settleZoom(in: mapping.rect.size, viewport: stageSize)
-      }
-    }
-  }
-
-  private func settleZoom(in size: CGSize, viewport: CGSize?) {
-    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) {
-      zoom = zoom.settled(in: size, viewport: viewport)
-    }
-  }
-
-  private func addTouchMark(at point: CGPoint) {
-    let mark = AppleTouchMark(location: point)
-    withAnimation(.easeOut(duration: 0.12)) { touchMarks.append(mark) }
-    Task { @MainActor in
-      try? await Task.sleep(for: .milliseconds(360))
-      withAnimation(.easeOut(duration: 0.2)) { touchMarks.removeAll { $0.id == mark.id } }
-    }
-  }
-
-  private func clearTouchState() {
-    holdTask?.cancel()
-    pendingTap?.cancel()
-    _ = touches.cancelled()
-    holdMark = nil
-    dragTrail = []
-    pinchBase = nil
-  }
-
-  // MARK: - Controls
-
-  /// Why Take control cannot be offered now, or nil when it can.
-  private var controlBlocker: String? {
-    if isPreview { return nil }
-    guard syncService.supportsAppControlInput else {
-      return "Update \(Brand.name) on \(machineName) to control this app from here."
-    }
-    guard isLive else { return "The app isn't attached." }
-    guard session != nil, mirror.phase == .live else { return "Waiting for the app's picture." }
-    return nil
-  }
-
-  /// Take control and Stop control are one control, first in every pose.
-  private var leadItem: DeviceControlItem {
-    if controlling {
-      return DeviceControlItem(
-        id: "lead", title: "Stop control", symbol: "hand.raised.slash", tint: ADEColor.warning,
-        showsTitle: true,
-        hint: "Your touches stop going to the app.",
-        identifier: "AppControlViewer.StopControl",
-        action: stopControl
-      )
-    }
-    let blocker = controlBlocker
-    return DeviceControlItem(
-      id: "lead", title: "Take control", symbol: "hand.point.up.left",
-      dimmed: blocker != nil,
-      showsTitle: true,
-      hint: blocker ?? "Your taps, scrolls and typing go to the app.",
-      identifier: "AppControlViewer.Control",
-      action: takeControl
+  @ViewBuilder
+  private var stagePlaceholder: some View {
+    let state = placeholderState
+    DeviceStagePlaceholder(
+      symbol: "macwindow",
+      title: state.title,
+      detail: state.detail,
+      busy: state.busy,
+      actionTitle: state.reconnects ? "Reconnect" : nil,
+      actionSymbol: state.reconnects ? "arrow.clockwise" : nil,
+      actionIdentifier: "AppControlViewer.Reconnect",
+      onAction: state.reconnects ? reconnect : nil,
+      aspect: 1.6
     )
   }
 
-  private var controlItems: [DeviceControlItem] {
-    var items = [leadItem]
-    if controlling {
-      items.append(DeviceControlItem(
-        id: "keyboard", title: "Keyboard", symbol: "keyboard", isOn: keyboardOn, priority: 1,
-        hint: "Types into the field you tapped in the app.", identifier: "AppControlViewer.Keyboard"
-      ) {
-        keyboardOn.toggle()
-      })
-      items.append(DeviceControlItem(id: "escape", title: "Esc", symbol: "escape", priority: 2, hint: "Presses Escape.") {
-        control.pressEscape()
-      })
-      if zoom.isZoomed {
-        items.append(DeviceControlItem(id: "fit", title: "Fit", symbol: "arrow.down.right.and.arrow.up.left", priority: 3, hint: "Shows the whole window again.") {
-          resetZoom()
-        })
-      }
-      if supportsReload {
-        items.append(DeviceControlItem(
-          id: "reload", title: "Reload", symbol: "arrow.clockwise", busy: working.contains("reload"), priority: 4,
-          hint: "Reloads the app's page.", identifier: "AppControlViewer.Reload"
-        ) {
-          reload(ignoreCache: false)
-        })
+  /// What stands in the picture's place, and whether trying again can help.
+  private var placeholderState: (title: String, detail: String?, busy: Bool, reconnects: Bool) {
+    if !syncService.supportsAppControlStream, loaded {
+      return ("No live view", "Live App Control isn't available from this computer.", false, false)
+    }
+    guard appControl != nil else {
+      return loaded
+        ? ("No app in this lane", "Open one with App Control in \(Brand.name) on your computer.", false, false)
+        : ("Connecting…", nil, true, false)
+    }
+    if !isLive || live.notRunning {
+      return ("\(appName) isn't connected", "The picture appears when it runs again.", false, false)
+    }
+    if !syncService.presentedLink.showsLive {
+      return ("Waiting for \(machineName)…", nil, true, false)
+    }
+    if live.needsFallback {
+      switch mirror.phase {
+      case .failed(let message): return ("Couldn't show \(appName)", message, false, true)
+      case .ended: return ("The picture stopped", nil, false, true)
+      default: break
       }
     }
-    if offersInspect {
-      // Inspect stops the stream, so while controlling it waits in More.
-      items.append(DeviceControlItem(
-        id: "inspect", title: "Inspect", symbol: "viewfinder",
-        dimmed: !canInspect, priority: 5, inBar: !controlling,
-        hint: "Freezes the picture so you can pick an element and mark it up.",
-        identifier: "AppControlViewer.Inspect"
-      ) {
-        if canInspect { beginInspect() } else { flashHint("Inspect needs the live picture.") }
-      })
-    }
-    if supportsLogs {
-      items.append(DeviceControlItem(
-        id: "log", title: "App log", symbol: "text.alignleft",
-        dimmed: session?.shownFrame == nil && !isPreview, priority: 6, inBar: !controlling,
-        hint: "The app's console and failed requests.", identifier: "AppControlViewer.Log"
-      ) {
-        if session?.shownFrame != nil || isPreview { showsLog = true } else { flashHint("The log opens once the app is live.") }
-      })
-    }
-    return items
+    return ("Connecting to \(appName)…", nil, true, false)
   }
 
-  /// Everything that is not one tap away.
-  @ViewBuilder
-  private var moreMenu: some View {
-    Section(menuTitle) {
-      Text(controlling ? "Controlling from this iPhone" : "Watching")
-      if controlling {
-        AppControlShortcutsMenu(control: control, primaryModifier: primaryModifier, capabilities: mirror.capabilities)
-        Button("Paste from iPhone", systemImage: "doc.on.clipboard") { control.pasteFromPhone() }
-          .accessibilityHint("Types the iPhone's copied text into the app.")
-        if supportsWindows, !windows.isEmpty {
-          ADEMenu {
-            ForEach(windows) { window in
-              choice(window.title ?? "Untitled window", on: window.active) { switchWindow(to: window) }
-            }
-          } label: {
-            Label("Windows", systemImage: "macwindow.on.rectangle")
-          }
-          .disabled(working.contains("window"))
-        }
-        if supportsResize {
-          AppControlSizeMenu(resized: pageSize?.resized == true, pick: resize)
-            .disabled(working.contains("resize"))
-        }
-        if supportsReload {
-          Button("Reload without cache", systemImage: "arrow.clockwise.circle") { reload(ignoreCache: true) }
-            .disabled(working.contains("reload"))
-        }
-      } else if !syncService.supportsAppControlInput, !isPreview, appControl != nil {
-        Text("Update \(Brand.name) on \(machineName) to control this app from here.")
+  private var offersReconnect: Bool {
+    !isPreview && live.needsFallback && mirror.offersReconnect
+  }
+
+  // MARK: - The orb
+
+  /// Why Take over cannot be offered now, or nil when it can.
+  private var controlBlocker: String? {
+    if isPreview { return nil }
+    if live.showsLive {
+      guard live.canControl else { return "This phone can only watch \(machineName)." }
+    } else {
+      guard syncService.supportsAppControlInput else {
+        return "Update \(Brand.name) on \(machineName) to control this app from here."
       }
     }
-    Section {
-      choice("Turn picture", systemImage: "rotate.right", on: turned) {
-        withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82)) { turns.toggle(turnKey) }
-      }
-      if zoom.isZoomed, !controlling {
-        Button("Fit picture", systemImage: "arrow.down.right.and.arrow.up.left") { resetZoom() }
+    guard isLive else { return "The app isn't connected." }
+    guard hasPicture, live.showsLive || mirror.phase == .live else { return "Waiting for the app's picture." }
+    return nil
+  }
+
+  private var orbHero: LiveStageOrbHero {
+    if offersReconnect {
+      return .primary(
+        title: "Reconnect", symbol: "arrow.clockwise", identifier: "AppControlViewer.Reconnect",
+        hint: "Connects to the app's picture again.", action: reconnect
+      )
+    }
+    if controlling {
+      return .controlling(
+        title: "Stop control", symbol: "hand.raised.slash", identifier: "AppControlViewer.StopControl",
+        hint: "Your touches stop going to the app.", action: stopControl
+      )
+    }
+    if let controlBlocker { return .notice(controlBlocker) }
+    return .primary(
+      title: live.control == .asking ? "Taking over…" : "Take over", symbol: "hand.point.up.left.fill",
+      busy: live.control == .asking, identifier: "AppControlViewer.Control",
+      hint: "Your taps, scrolls and typing go to the app.", action: takeControl
+    )
+  }
+
+  private var orbSubtitle: String {
+    "\(controlling ? "Controlling" : "Watching") · \(machineName)"
+  }
+
+  private var orbTone: LiveStageOrbStatusTone {
+    guard hasPicture, isLive else { return .neutral }
+    return controlling ? .controlling : .live
+  }
+
+  private var orbTiles: [LiveStageOrbTile] {
+    var tiles: [LiveStageOrbTile] = []
+    if controlling {
+      tiles.append(LiveStageOrbTile(
+        id: "keyboard", title: "Keyboard", systemImage: "keyboard", isOn: keyboardOn,
+        identifier: "AppControlViewer.Keyboard", hint: "Types into the field you tapped in the app."
+      ) { keyboardOn.toggle() })
+      tiles.append(LiveStageOrbTile(
+        id: "escape", title: "Esc", systemImage: "escape", dismissesMenu: false, hint: "Presses Escape."
+      ) { control.pressEscape() })
+    } else if offersInspect {
+      tiles.append(inspectTile)
+    }
+    if supportsReload {
+      tiles.append(LiveStageOrbTile(
+        id: "reload", title: "Reload", systemImage: "arrow.clockwise", busy: working.contains("reload"),
+        dimmed: !controlling,
+        identifier: "AppControlViewer.Reload", hint: "Reloads the app's page."
+      ) {
+        if controlling { reload(ignoreCache: false) } else { hint.flash("Take over to reload the app.") }
+      })
+    }
+    if zoom.isZoomed {
+      tiles.append(.fit("window") { $zoom.reset(reduceMotion: reduceMotion) })
+    } else if controlling, offersInspect {
+      tiles.append(inspectTile)
+    }
+    if !controlling, supportsLogs {
+      tiles.append(LiveStageOrbTile(
+        id: "log", title: "App log", systemImage: "text.alignleft", dimmed: !canReadLog,
+        identifier: "AppControlViewer.Log", hint: "The app's console and failed requests."
+      ) { openLog() })
+    }
+    return tiles
+  }
+
+  private var inspectTile: LiveStageOrbTile {
+    LiveStageOrbTile(
+      id: "inspect", title: "Inspect", systemImage: "viewfinder", busy: preparesInspect, dimmed: !hasPicture,
+      identifier: "AppControlViewer.Inspect",
+      hint: "Freezes the picture so you can pick an element and mark it up."
+    ) {
+      if hasPicture { beginInspect() } else { hint.flash("Inspect needs the live picture.") }
+    }
+  }
+
+  private var orbMenuPanel: some View {
+    LiveStageOrbMenu(
+      title: appName,
+      subtitle: orbSubtitle,
+      statusTone: orbTone,
+      speedStore: live.speedStore,
+      isStreaming: live.showsLive && live.isLive,
+      hero: orbHero,
+      statusHint: hint.text,
+      placementContext: stageContext,
+      tiles: orbTiles,
+      closeID: "AppControlViewer.Close",
+      onDismiss: { menuOpen = false },
+      onClose: close
+    ) {
+      if controlling, supportsWindows, windows.count > 1 {
+        ADEMenu {
+          ForEach(windows) { window in
+            LiveSurfaceChoice(title: window.title ?? "Untitled window", on: window.active) { switchWindow(to: window) }
+          }
+        } label: {
+          LiveStageOrbRowLabel(
+            title: "Window", systemImage: "macwindow.on.rectangle",
+            detail: windows.first { $0.active }?.title
+          )
+        }
+        .menuOrder(.fixed)
+        .disabled(working.contains("window"))
       }
       LiveStageSourceSwitcherRow(
         kind: .app,
         sessionId: chatSessionId,
         laneId: laneId,
         currentLabel: machineName,
-        isAgentActive: LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true
+        isAgentActive: LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true,
+        orbStyle: true,
+        onMenuDismiss: { menuOpen = false }
       )
-      if stageClose != nil, stageContext.choices.count > 1 {
-        LiveStagePlacementMenu(context: stageContext) {}
+    } more: {
+      moreMenu
+    }
+  }
+
+  /// Everything that is not one tap away, in iOS's own stacked menus.
+  @ViewBuilder
+  private var moreMenu: some View {
+    if controlling {
+      Section {
+        AppControlShortcutsMenu(
+          control: control, primaryModifier: primaryModifier,
+          capabilities: isPreview ? mirror.capabilities : control.capabilities
+        )
+        Button("Paste from iPhone", systemImage: "doc.on.clipboard") {
+          menuOpen = false
+          control.pasteFromPhone()
+        }
+        .accessibilityHint("Types the iPhone's copied text into the app.")
+        if supportsResize {
+          AppControlSizeMenu(resized: pageSize?.resized == true, pick: resize)
+            .disabled(working.contains("resize"))
+        }
+        if supportsReload {
+          Button("Reload without cache", systemImage: "arrow.clockwise.circle") {
+            menuOpen = false
+            reload(ignoreCache: true)
+          }
+          .disabled(working.contains("reload"))
+        }
+      }
+      Section {
+        if offersInspect, zoom.isZoomed {
+          Button("Inspect", systemImage: "viewfinder") {
+            menuOpen = false
+            beginInspect()
+          }
+          .disabled(!hasPicture || preparesInspect)
+        }
+        if supportsLogs {
+          Button("App log", systemImage: "text.alignleft") {
+            menuOpen = false
+            openLog()
+          }
+          .disabled(!canReadLog)
+        }
       }
     }
     Section {
-      if mirror.offersReconnect {
-        Button("Reconnect", systemImage: "arrow.clockwise") { reconnect() }
+      LiveSurfaceViewRows(
+        aspect: pictureAspect, stageSize: stageSize, turnKey: turnKey, offersSpeed: isPreview || live.showsLive
+      )
+      Button("Reconnect", systemImage: "arrow.clockwise") {
+        menuOpen = false
+        reconnect()
       }
+      .disabled(!isLiveCapable)
     }
   }
-
-  /// A menu row with the system's own check mark.
-  private func choice(_ title: String, systemImage: String? = nil, on: Bool, pick: @escaping () -> Void) -> some View {
-    Toggle(isOn: Binding(get: { on }, set: { _ in pick() })) {
-      if let systemImage { Label(title, systemImage: systemImage) } else { Text(title) }
-    }
-  }
-
-  private var menuTitle: String { "App on \(machineName)" }
 
   private var offersInspect: Bool {
-    isPreview || (session != nil && syncService.supportsViewerRemoteAction("appControl.inspectPoint"))
+    isPreview || (appControl != nil && syncService.supportsViewerRemoteAction("appControl.inspectPoint"))
   }
-
-  private var canInspect: Bool { mirror.hasFrame && !mirror.holdsOldPicture }
 
   private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows }
   private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload }
@@ -728,25 +597,32 @@ struct AppControlViewer: View {
   }
   private var supportsLogs: Bool { isPreview || syncService.supportsAppControlLogs }
 
-  private func showControls(_ shown: Bool) {
-    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) { controlsShown = shown }
+  /// The app session the log is of: the live picture's, else the last picture's.
+  private var canReadLog: Bool {
+    isPreview || (session != nil && (shownAppSessionId ?? session?.shownFrame?.sessionId) != nil)
   }
 
-  private func resetZoom() {
-    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) { zoom = .identity }
+  private var shownAppSessionId: String? { live.showsLive ? live.appSessionId : nil }
+
+  private func openLog() {
+    if canReadLog { showsLog = true } else { hint.flash("The log opens once the app is live.") }
   }
 
   private func takeControl() {
     if let blocker = controlBlocker {
       ADEHaptics.warning()
-      flashHint(blocker)
+      hint.flash(blocker)
       return
     }
-    guard let session else { return }
-    control.begin(session: session, using: syncService)
+    if live.showsLive {
+      live.takeControl()
+    } else if let session {
+      control.begin(session: session, using: syncService)
+    }
   }
 
   private func stopControl() {
+    live.endControl()
     control.end(notice: "Control is off. You're watching.")
   }
 
@@ -755,6 +631,7 @@ struct AppControlViewer: View {
       stageClose()
     } else {
       stopSession()
+      live.stop()
       dismiss()
     }
   }
@@ -766,30 +643,27 @@ struct AppControlViewer: View {
     UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen || control.active
   }
 
-  private func flashHint(_ text: String) {
-    hint = text
-    hintTask?.cancel()
-    hintTask = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(2.4))
-      guard !Task.isCancelled else { return }
-      hint = nil
-      control.notice = nil
-    }
-  }
-
   // MARK: - The host's extras
 
-  /// The app session control is tied to and this phone's subscription, for a
+  /// The app session control is tied to, and this phone's subscription, for a
   /// command that changes the app. Nil unless controlling.
   private var controlTarget: (session: AppControlLiveSession, appSessionId: String)? {
     guard let session, let appSessionId = control.controlledAppSessionId else { return nil }
     return (session, appSessionId)
   }
 
+  /// `controlTarget` for a command the person asked for, one of a kind at a
+  /// time. It counts as use of the app, as a touch does.
+  private func begin(_ command: String) -> (session: AppControlLiveSession, appSessionId: String)? {
+    guard let target = controlTarget, !working.contains(command) else { return nil }
+    working.insert(command)
+    live.noteControlActivity()
+    return target
+  }
+
   private func reload(ignoreCache: Bool) {
-    guard !isPreview else { return flashHint(ignoreCache ? "Reloaded without cache." : "Reloaded.") }
-    guard let target = controlTarget, !working.contains("reload") else { return }
-    working.insert("reload")
+    guard !isPreview else { return hint.flash(ignoreCache ? "Reloaded without cache." : "Reloaded.") }
+    guard let target = begin("reload") else { return }
     Task {
       defer { working.remove("reload") }
       do {
@@ -799,7 +673,7 @@ struct AppControlViewer: View {
           sessionId: target.appSessionId,
           ignoreCache: ignoreCache
         )
-        flashHint(ignoreCache ? "Reloaded without cache." : "Reloaded.")
+        hint.flash(ignoreCache ? "Reloaded without cache." : "Reloaded.")
       } catch {
         control.refused(error)
       }
@@ -811,10 +685,12 @@ struct AppControlViewer: View {
     let done = preset.map { "Page set to \($0.detail)." } ?? "Page back to its own size."
     guard !isPreview else {
       pageSize?.resized = preset != nil
-      return flashHint(done)
+      return hint.flash(done)
     }
-    guard let target = controlTarget, !working.contains("resize") else { return }
-    working.insert("resize")
+    // Until the video is back, its last picture may be of another window.
+    guard !control.isLive || live.isLive else { return hint.flash("Reconnecting. Try again in a moment.") }
+    guard let target = begin("resize") else { return }
+    let window = windows.first(where: \.active)?.id
     Task {
       defer { working.remove("resize") }
       do {
@@ -822,13 +698,14 @@ struct AppControlViewer: View {
           laneId: target.session.laneId,
           subscriptionId: target.session.subscriptionId,
           sessionId: target.appSessionId,
+          targetId: window,
           size: preset?.size
         )
         guard stillControls(target) else { return }
         pageSize = AppControlPageSize(
           supported: true, resized: result.resized, width: result.width, height: result.height
         )
-        flashHint(done)
+        hint.flash(done)
       } catch {
         guard stillControls(target) else { return }
         control.refused(error)
@@ -860,10 +737,9 @@ struct AppControlViewer: View {
     guard !window.active else { return }
     guard !isPreview else {
       windows = windows.map { AppControlSyncWindow(id: $0.id, title: $0.title, active: $0.id == window.id) }
-      return flashHint("Switched to \(window.title ?? "the window").")
+      return hint.flash("Switched to \(window.title ?? "the window").")
     }
-    guard let target = controlTarget, !working.contains("window") else { return }
-    working.insert("window")
+    guard let target = begin("window") else { return }
     Task {
       defer { working.remove("window") }
       do {
@@ -876,8 +752,8 @@ struct AppControlViewer: View {
         guard stillControls(target) else { return }
         windows = result.windows
         pageSize = result.pageSize
-        resetZoom()
-        flashHint("Switched to \(window.title ?? "the window").")
+        $zoom.reset(reduceMotion: reduceMotion)
+        hint.flash("Switched to \(window.title ?? "the window").")
       } catch {
         control.refused(error)
       }
@@ -890,10 +766,10 @@ struct AppControlViewer: View {
     if isPreview {
       AppControlLogSheet(read: nil, preview: .preview)
     } else {
-      AppControlLogSheet(read: session?.logReader(service: syncService))
+      AppControlLogSheet(read: session?.logReader(service: syncService) { shownAppSessionId })
     }
     #else
-    AppControlLogSheet(read: session?.logReader(service: syncService))
+    AppControlLogSheet(read: session?.logReader(service: syncService) { shownAppSessionId })
     #endif
   }
 
@@ -920,7 +796,7 @@ struct AppControlViewer: View {
     if let session {
       switch session.phase {
       case .ended, .failed:
-        if isLiveCapable, inspect == nil, canStream {
+        if isLiveCapable, canStream {
           Task { await session.start(using: syncService) }
         }
       default: break
@@ -928,53 +804,72 @@ struct AppControlViewer: View {
     }
   }
 
-  /// Frames can arrive now. Control Center only covers the app, so the picture
-  /// keeps running under it.
-  private var canStream: Bool {
-    scenePhase != .background && syncService.connectionState == .connected
-  }
-
+  /// Live video while the app is there and someone looks. The subscription
+  /// beside it backs the app's commands and log, and carries the pictures
+  /// itself for a host without video.
   private func updateLifecycle() {
     guard !isPreview else { return }
+    let connected = syncService.connectionState == .connected
     // What the computer can do is known only while it is connected.
-    guard appControl != nil, !canStream || syncService.supportsAppControlStream else {
+    guard appControl != nil, !connected || syncService.supportsAppControlStream else {
+      live.stop()
       stopSession()
       return
     }
-    guard canStream, inspect == nil else {
+    guard scenePhase != .background, inspect == nil else {
+      live.setVisible(false)
       pauseSession()
       return
     }
+    live.setVisible(true)
+    guard connected else {
+      pauseSession()
+      return
+    }
+    live.start(.appControl(laneId: laneId), using: syncService)
+    let pictures = live.needsFallback
+    if let session, session.pictures != pictures { stopSession() }
     if let session {
       guard session.phase == .paused else { return }
       Task { await session.start(using: syncService) }
       return
     }
-    // Distinct from the card's id so the two cannot unsubscribe each other.
+    // Distinct from the card's id so the two cannot unsubscribe each other,
+    // and from each other: the host answers a repeated id with the first reply.
     let next = AppControlLiveSession(
       laneId: laneId,
-      subscriptionId: workLiveStreamSubscriptionId(deviceId: syncService.deviceId, kind: "app-control-viewer", laneId: laneId),
-      viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
+      subscriptionId: workLiveStreamSubscriptionId(
+        deviceId: syncService.deviceId, kind: pictures ? "app-control-viewer" : "app-control-viewer-live", laneId: laneId
+      ),
+      viewerLabel: MacDesktopLiveSession.defaultViewerLabel(),
+      pictures: pictures
     )
     session = next
     Task { await next.start(using: syncService) }
   }
 
-  /// Keeps the picture for the return. With none yet there is nothing to keep.
+  /// Frames can arrive now. Control Center only covers the app, so the picture
+  /// keeps running under it.
+  private var canStream: Bool {
+    scenePhase != .background && inspect == nil && syncService.connectionState == .connected
+  }
+
+  /// Keeps an older computer's picture for the return. Live video keeps its
+  /// own, and with no picture yet there is nothing to keep.
   private func pauseSession() {
     guard let current = session, current.hasFrame else {
       stopSession()
       return
     }
-    control.end(notice: "Control ended. The picture stopped.")
-    clearTouchState()
+    if !control.isLive { control.end(notice: "Control ended. The picture stopped.") }
     current.pause(using: syncService)
     windows = []
     pageSize = nil
   }
 
   private func stopSession() {
-    control.end(notice: "Control ended. The picture stopped.")
+    // Live control is the video socket's, not this subscription's.
+    if !control.isLive { control.end(notice: "Control ended. The picture stopped.") }
     guard let current = session else { return }
     current.stop(using: syncService)
     session = nil
@@ -983,25 +878,53 @@ struct AppControlViewer: View {
     pageSize = nil
   }
 
-  /// Subscribes again on the same session, as the poll does after an end.
+  /// Asks for live video again, and subscribes again as the poll does.
   private func reconnect() {
     guard isLiveCapable, syncService.connectionState == .connected else { return }
-    guard let session else {
-      updateLifecycle()
-      return
-    }
-    control.end()
-    Task { await session.start(using: syncService) }
+    stopSession()
+    live.reconnect()
+    updateLifecycle()
   }
 
   // MARK: - Inspect
 
-  /// Freezes the last frame, then pauses the subscription. The app itself keeps
-  /// running on the computer — only the stream stops, which is what makes a
-  /// hit-test a still picture rather than one that moves under the finger.
+  /// Freezes one picture, then pauses the live view. The app itself keeps
+  /// running on the computer: a hit-test needs a still picture, not one that
+  /// moves under the finger.
   private func beginInspect() {
-    guard inspect == nil, let session, let image = session.image else { return }
+    guard inspect == nil, !preparesInspect else { return }
     ADEHaptics.light()
+    if let session, session.image != nil, !session.holdsOldPicture, !live.showsLive {
+      showInspect(of: session)
+      return
+    }
+    guard !isPreview else { return }
+    // Video keeps no picture to draw on: ask the host for one still frame.
+    preparesInspect = true
+    Task {
+      defer { preparesInspect = false }
+      let still = AppControlLiveSession(
+        laneId: laneId,
+        subscriptionId: workLiveStreamSubscriptionId(
+          deviceId: syncService.deviceId, kind: "app-control-inspect", laneId: laneId
+        ),
+        viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
+      )
+      await still.start(using: syncService)
+      for _ in 0..<60 where still.image == nil {
+        try? await Task.sleep(for: .milliseconds(50))
+      }
+      if still.image != nil, scenePhase != .background {
+        showInspect(of: still)
+      } else {
+        hint.flash("Couldn't freeze the picture. Try again.")
+      }
+      still.stop(using: syncService)
+    }
+  }
+
+  private func showInspect(of session: AppControlLiveSession) {
+    guard let image = session.image else { return }
     let model = LiveInspectMarkupModel(surface: .appControl, laneId: laneId, chatSessionId: chatSessionId)
     model.begin(
       plan: .appControl(
@@ -1013,7 +936,7 @@ struct AppControlViewer: View {
       using: syncService
     )
     inspect = model
-    pauseSession()
+    updateLifecycle()
   }
 
   private func exitInspect() {

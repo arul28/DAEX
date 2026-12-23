@@ -1,6 +1,6 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { AgentChatFileRef, ChatLaunchKind } from "../../../../shared/types";
+import type { ChatLaunchKind, ChatLaunchSnapshot } from "../../../../shared/types";
 import type { DraftLaunchSnapshot } from "../../../lib/draftLaunchJobs";
 
 /**
@@ -31,7 +31,7 @@ export type ChatLaunchDraftRestoreRequest = {
   /** Full composer snapshot when this window started the launch. */
   draftSnapshot: DraftLaunchSnapshot | null;
   /** Fallback for launches started elsewhere: the prompt as the host knows it. */
-  prompt: { text: string; attachments: AgentChatFileRef[] };
+  prompt: Pick<ChatLaunchSnapshot["prompt"], "text" | "attachments" | "contextAttachments">;
 };
 
 /** A launch that was removed: its tab closes and Work goes back to the draft of its kind. */

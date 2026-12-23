@@ -20,8 +20,8 @@ struct AppControlControlCapabilities: Codable, Equatable {
 
   func supports(_ kind: String) -> Bool { kinds.contains(kind) }
 
-  #if DEBUG
-  static let preview = AppControlControlCapabilities(
+  /// What live input takes, on every host that has it.
+  static let live = AppControlControlCapabilities(
     kinds: ["tap", "doubleTap", "secondaryTap", "drag", "scroll", "text", "key"],
     keys: ["Enter", "Tab", "Backspace", "Escape", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown",
            "Delete", "Home", "End", "PageUp", "PageDown", "Space"],
@@ -29,7 +29,6 @@ struct AppControlControlCapabilities: Codable, Equatable {
     chordCharacters: "abcdefghijklmnopqrstuvwxyz0123456789[]\\-=,./;'`",
     maxDragPoints: 64
   )
-  #endif
 }
 
 /// One window of the watched app.

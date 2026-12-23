@@ -58,6 +58,7 @@ import { CTO_MCP_SERVER_NAME } from "../../../../shared/callerMcpServers";
 import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
+  AcpRequestTimeoutError,
   AcpRpcError,
   type AcpConnection,
 } from "./acpConnection";
@@ -105,6 +106,9 @@ import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from ".
 
 /** A turn is bounded by the user, not by a timer. Cancel is the way out. */
 const ACP_PROMPT_NO_TIMEOUT = 0;
+
+/** A prompt the agent has not refused by then counts as taken, even when it has shown no work yet. */
+const ACP_PROMPT_TAKEN_AFTER_MS = 8_000;
 /**
  * How long after DAEX stops a background task a report turn for it is still
  * cancelled. Grok reported a killed task about 2 s after the kill (1.0.92,
@@ -356,6 +360,12 @@ export type AcpPromptArgs = {
    * never started, so the one resend is safe.
    */
   pathOnlyBlocks?: () => Promise<AcpContentBlock[]>;
+  /**
+   * The agent has the prompt, called once: at its first `session/update`, or
+   * when it refused nothing for `ACP_PROMPT_TAKEN_AFTER_MS`. `session/prompt`
+   * itself answers only when the turn ends.
+   */
+  onTaken?: () => void;
 };
 
 /**
@@ -492,10 +502,28 @@ class AcpRejoinCrashedError extends Error {
  * the new session opens on a fresh one, once: a failure there is the open's
  * failure, and the dead id is never tried again. Every other dialect keeps
  * the stored id and fails the open with the agent's error.
+ *
+ * An agent that hangs here (`sessionOpenTriesMs`) is ended, and a fresh
+ * process gets the same open, stored id and all.
  */
 export async function openAcpSession(args: OpenAcpSessionArgs): Promise<AcpSession> {
+  const { dialect, logger } = args;
+  const tries = dialect.sessionOpenTriesMs;
+  for (let index = 0; ; index += 1) {
+    try {
+      return await openAcpSessionOrNew(args, tries?.[index]);
+    } catch (error) {
+      if (!tries || !(error instanceof AcpRequestTimeoutError)) throw error;
+      const last = index >= tries.length - 1;
+      logger?.warn("agent_chat.acp_session_open_hung", { provider: dialect.providerId, try: index + 1, last, error: error.message });
+      if (last) throw new Error(`${dialect.displayName} did not respond in time. Its service may have trouble: try again in a minute.`, { cause: error });
+    }
+  }
+}
+
+async function openAcpSessionOrNew(args: OpenAcpSessionArgs, answerMs: number | undefined): Promise<AcpSession> {
   try {
-    return await openAcpSessionOnce(args, null);
+    return await openAcpSessionOnce(args, null, answerMs);
   } catch (error) {
     if (!(error instanceof AcpRejoinCrashedError)) throw error;
     args.logger?.warn("agent_chat.acp_rejoin_crashed_opening_new", {
@@ -507,11 +535,12 @@ export async function openAcpSession(args: OpenAcpSessionArgs): Promise<AcpSessi
     return openAcpSessionOnce(
       { ...args, existingSessionId: null },
       `agent exited during session/${error.mode}; opened a new session on a fresh process`,
+      answerMs,
     );
   }
 }
 
-async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string | null): Promise<AcpSession> {
+async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string | null, answerMs: number | undefined): Promise<AcpSession> {
   const { dialect, callbacks } = args;
   const pool = args.pool ?? acpSessionPool;
 
@@ -569,6 +598,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
    * `prompt()` exits. `idle` otherwise, including after a failed prompt.
    */
   let turnPhase: "idle" | "preparing" | "prompting" | "answered" = "idle";
+  /** The running prompt's `onTaken`, until it is called. */
+  let notePromptTaken: (() => void) | null = null;
   const unsubscribers: Array<() => void> = [];
   const midTurn = createAcpMidTurnDelivery({
     dialect,
@@ -747,6 +778,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection.onSessionUpdate((notification) => {
       if (suppressUpdates) return;
       if (sessionId && notification.sessionId && notification.sessionId !== sessionId) return;
+      if (turnPhase === "prompting") notePromptTaken?.();
       if (stoppedTaskIds.size && dialect.backgroundReportTurn?.methods.includes(ACP_METHOD.sessionUpdate)) {
         cancelReportTurn(ACP_METHOD.sessionUpdate, notification.update);
       }
@@ -908,7 +940,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       cwd: args.cwd,
       mcpServers: effectiveMcpServers,
       ...skillParams,
-    }));
+    }), { timeoutMs: answerMs });
     sessionId = response.sessionId;
     entryResponseMeta = metaRecord(response._meta);
     entrySessionModels = response.models ?? null;
@@ -945,6 +977,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         const response = await connection.request<AcpNewSessionResponse>(
           call.method,
           withEntryMeta({ ...call.params, ...skillParams }),
+          { timeoutMs: answerMs },
         );
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
@@ -1029,7 +1062,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     releaseSessionIdHold();
     for (const unsubscribe of unsubscribers) unsubscribe();
     permissionBridge.rejectAll("the session could not be opened");
-    leased.release();
+    leased.release({ keepWarm: !(error instanceof AcpRequestTimeoutError) });
     throw error;
   }
   rejoiningSessionId = "";
@@ -1103,7 +1136,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
     sendMidTurn: (message) => midTurn.send(message),
 
-    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks }) => {
+    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks, onTaken }) => {
+      let takenTimer: ReturnType<typeof setTimeout> | null = null;
+      const settlePromptTaken = (): void => {
+        if (takenTimer) clearTimeout(takenTimer);
+        takenTimer = null;
+        notePromptTaken = null;
+      };
       // DAEX's `/compact` under the agent's own name (`dialect.compactCommand`).
       const withAgentCommands = (prompt: AcpContentBlock[]): AcpContentBlock[] => {
         const lead = prompt[0];
@@ -1169,6 +1208,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
+            if (onTaken) {
+              notePromptTaken = () => {
+                settlePromptTaken();
+                onTaken();
+              };
+              takenTimer = setTimeout(notePromptTaken, ACP_PROMPT_TAKEN_AFTER_MS);
+              takenTimer.unref?.();
+            }
             try {
               response = await midTurn.followSteers(await sendPromptWithMediaFallback());
             } catch (primaryError) {
@@ -1191,6 +1238,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             interrupted = cancelRequested || response?.stopReason === "cancelled" || isInterrupted?.() === true;
           }
         } finally {
+          settlePromptTaken();
           if (turnPhase === "prompting") turnPhase = "idle";
           // Every open permission request belongs to the turn that just ended.
           permissionBridge.cancelAll("the turn ended");

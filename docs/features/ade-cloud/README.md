@@ -18,7 +18,8 @@ credits and refusals; account calls take no pin; lane work goes to the lane's
 computer by its pin. Server routes, caps and errors are in
 [`apps/account-directory/README.md`](../../../apps/account-directory/README.md).
 To act as any plan or flip server switches, use the
-[account test tool](account-test-tool.md).
+[account test tool](account-test-tool.md). Open source tasks that people run
+on their own AI plan are in [Upstream](upstream.md).
 
 ## Private project storage
 
@@ -56,9 +57,9 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `cloudVaultItems.ts` - reaching DAEX's server.
 - `registerCloudIpc.ts`, `adeCloudReadIpc.ts` - desktop IPC (no pin).
 - `cloudMachines.ts`, `cloudMachineCreator.ts`, `cloudApprovalWindow.ts`,
-  `cloudPendingCreates.ts`, `cloudMachineCopy.ts`, `cloudReconnect.ts`,
-  `cloudInstanceOps.ts` - the machine list, create/join, copy, reconnect.
-- `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` - sleep, wake for
+  `cloudPendingCreates.ts`, `cloudMachineCopy.ts`,
+  `cloudInstanceOps.ts` — the machine list, lane create/join, tier move.
+- `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` — sleep, wake for
   use, agent limits.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
@@ -67,7 +68,7 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
-- `cloudAgentActions.ts`, `cloudBrainMaker.ts`, `cloudDesktopActions.ts`,
+- `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
   `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
   native out-of-chat approval cards via `CloudExternalApprovalHost.tsx` and
@@ -119,16 +120,18 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
-`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts` and the `sponsored*.ts` files.
+`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
 account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
+`cloudMentions.ts` (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`),
 `cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`,
 `cloudTierRequest.ts`.
 
 UI: `renderer/components/settings/cloudDashboard/*`,
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
 `CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `CloudLaneSavedWork.tsx`),
+`renderer/components/chat/composerCloudChip.ts`, `CloudChipSegmentMenu.tsx`,
 `renderer/components/chat/sponsored/*` (`SponsoredReplySlot.tsx`,
 `SponsoredRoutedSlot.tsx`, `SponsoredSidebarCard.tsx`, `SponsoredCards.tsx`,
 `SponsoredWhyModal.tsx`, `sponsoredPrefetch.ts`, `sponsoredView.ts`),
@@ -210,8 +213,13 @@ swap (zram) stay there: `/proc/self/pagemap` is read first (`swappedMb`,
 `pagemap`, `pagemapMisses` in the log). With it
 the stand-in was fast from 70 s on and half its clicks waited under 24 s
 (53 s without); three readers finished no sooner than one. Code is left out
-(it grew the RSS by 64 MB), and a page never written reads as the shared zero
-page, so the brain's memory does not grow.
+(it grew the RSS by 64 MB). On Linux a page never written reads as the shared
+zero page, so the brain's memory does not grow. gVisor (a Small computer) has no
+such page and no pagemap: a read gives the page real memory, and V8's reserved
+code space alone is 512 MB for each isolate. There only a mapping at least half
+in memory is read (`Rss` in `/proc/self/smaps`, `skippedMb` in the log). Reading
+all of it took 1.6 GB of a 4 GB computer after each wake, and the memory guard
+then killed the agents.
 
 ### The DAEX Cloud Mac (behind a switch)
 
@@ -2221,9 +2229,8 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   meanwhile is linked too, and the cron deletes that computer unless it
   checked in or its join code was used. A start that made nothing (no computer
   and no reservation of its request, 20 minutes after it) is failed, so its
-  card offers Retry. The web app follows a start whose answer was lost (no
-  answer or a 5xx) by its id, and shows the error with Retry only when the
-  server has no such launch (404).
+  card offers Retry. A client whose start got no answer (or a 5xx) sends the
+  same id again and gets the launch that is there.
 - The desktop keeps one record per lane launch in
   `<userData>/cloud-lane-launches/<launchId>.json` until its cleanup is done;
   a brain keeps its own in `<machine .ade folder>/cloud-lane-launches/`.
@@ -2250,16 +2257,28 @@ started). A brain that started before the computer woke kept its memory
 (**resumed**); one that started after booted **cold** (5 s clock slack). It
 exits 0 and is allowed on read-only DAEX MCP connections. `daex doctor
 --machine <name>` is the same read for any machine, cloud or paired (no
-provider part for a paired one), and exits 1 when the brain doesn't answer.
+provider part for a paired one), and exits 1 when the computer is not ready for work.
 `machine.bootIdentity` carries no path or project, so the agent allowlists
 (`agentRemoteRpc.ts`, `agentMachineBridge.ts`) pass it.
 
 `daex cloud wake <machine> --wait [--timeout 5m]` asks for the wake (which may
-wait for the person's card), then reads every 3 s until the brain answers;
-the timeout (default 5 min, at most 30) starts after the wake. It prints short
+wait for the person's card), then checks every 3 s until the computer is running and the
+brain accepts work. The identity read includes the same sleep or deletion
+refusal that protects new work. It cannot lift that freeze. Older brains
+without this field can only report that they answer. The
+timeout (default 5 min, at most 30) starts after the wake. It prints short
 phase lines on stderr, reports the brain before and after, maps a refused wake
-into the report, and exits 1 when the brain doesn't answer in time. Without
+into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
+
+### Borrowed DAEX Cloud runners (local agent + cloud tools)
+
+A local chat can keep its agent running on the person's own machine while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a private DAEX Cloud runner owned by that chat (at most one Linux runner and one Mac runner per chat):
+
+- **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
+- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
+- **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
+- **UI & Pricing v3 ads:** The borrowing local chat renders one chat-header DAEX Cloud pill + `CloudMachineCard` per live runner (`CloudLaneHeaderButton` via `useCloudRunnersForChat`), streams live tools inside the Work tools pane (`workToolCatalog.ts`), and receives Pricing v3 in-chat ad proofs (`adProof.ts` + `useActiveCloudRunnerForChat`) and bottom-left sidebar renewals (`sponsoredCards.ts`) only while a runner is awake/starting.
 
 ### A new lane
 
@@ -2285,8 +2304,8 @@ into the report, and exits 1 when the brain doesn't answer in time. Without
 - **Automations** with `execution.cloud` run each run as a launch under the agent
   limits.
 - **Asking first**: `lane_launch`, `wake` (when the computer is asleep/stopped),
-  and `cloud_phone` (once per session start) ask with the same `approve()` as
-  `cloud.create`: a card in an attended chat, the agent limits (daily count,
+  and `cloud_phone` (once per session start) ask with the same `approve()` gate:
+  a card in an attended chat, the agent limits (daily count,
   largest size, credits) in a full-auto chat or automation. When a full-auto
   chat (or scout) hits a limit or has unattended spending off, DAEX shows the
   approval card in that chat; when nobody is watching (an automation run, a
@@ -2321,9 +2340,6 @@ into the report, and exits 1 when the brain doesn't answer in time. Without
   the CLI as `daex cloud limits --allow-mac-start on|off`. `PUT /cloud/limits`
   keeps both `allowMacStart` and `alwaysAllow` through a save of any other
   field, and the `saveLimits` account call passes them on.
-- **A computer with no lane** (`create`, `copy`, `move`) carries `makesComputer`:
-  always a card in the agent's chat, refused when nobody can answer
-  (`CLOUD_AGENT_NO_COMPUTER_MESSAGE`).
 - **A chatless terminal** is refused (it cannot prove a person;
   `mayUseUserOnlyActions`).
 - **DAEX MCP** with write access is an unattended agent; resize, delete, move,
@@ -2339,6 +2355,27 @@ into the report, and exits 1 when the brain doesn't answer in time. Without
 that launch. `daex chat launch-status|launch-cancel <id> --machine cloud`. A
 computer a brain makes itself joins with a device sign-in whose link goes to the
 chat and as a push to the person's phones.
+
+### The setup card is one code on the desktop and the web
+
+Both open the thread at once with `LaneSetupCard`, fed by `chatLaunchStore`
+through `window.ade.chatLaunch`. Only the host behind it differs: the desktop's
+main process (`cloudLaneLaunchService.ts`), or the browser tab
+(`renderer/webclient/adapter/cloudChatLaunches.ts`). The words, the rows and the
+hand-off to the computer's brain are shared (`shared/cloudLaunchCard.ts`).
+
+- **`running` is not "over".** The server's record says it from the moment the
+  computer starts the lane, some time before it names the chat (`sessionId`).
+  A client reads on until the launch is `done`, `failed` or `cancelled`, or the
+  computer's brain has it. A tab that stopped at `running` left its card on
+  "Starting the agent" for good.
+- **A launch goes on with the tab closed.** Another tab or browser finds it in
+  `GET /cloud/launches?active=1` when it opens a project of that repository. A
+  found launch connects in the background and never takes the place of the
+  computer the person is on.
+- **Messages before the chat.** On the web, plain words go to the server, which
+  sends them with no tab open. One with files or issues waits in the tab for the
+  computer, so it is lost if the tab closes first.
 
 ### A new lane with no computer of your own (the server launcher)
 
@@ -2430,8 +2467,8 @@ and cloud automations send it with no computer. Routes:
   list too). A cancel keeps such a computer as well: the launch ends, and the
   answer names the kept computer (`keptComputerId`) and says so in its error.
   It deletes the computer only with `?deleteComputer=1`, which a client sends
-  after the person saw that warning and said yes: the desktop launch card and
-  the web card, `daex chat launch-cancel --machine cloud --delete-computer`
+  after the person saw that warning and said yes: the setup card,
+  `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server
   cancel skips a kept computer. A brain that restarts during a sign-in wait
@@ -2616,7 +2653,13 @@ computer is put to sleep before it could report has not failed: it is put off
 (`update_state = 'deferred'`, shown to no client), and the next wake tries it
 again or any healthy boot settles it. It fails, with an alert, once the computer
 was awake 10 minutes with no report, came up and stopped by itself, or was
-updated on three wakes in a row with no report.
+updated on three wakes in a row with no report. If a resting computer failed an
+update while asleep and was stranded on the failed image (because provider
+auto-sleep kept resetting the running rollback clock), the next wake
+(`wakeOrUpdateComputer` → `rollbackFailedRestingUpdate`, `reason: "wake_rollback"`)
+automatically rolls it back to `previous_template` when `db_compat_level` still
+allows it, keeps `update_failed_template` excluded from automatic retries, and
+leaves the recovered computer awake (`sleepWhenIdle: false`).
 Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
@@ -3118,18 +3161,17 @@ migration `0106_cloud_repo_snapshots.sql`):
   (Agent 37 "busy changing state", unreachable, timeout, 5xx) keeps the scrubbed
   fork and retries on the next job tick (about once a minute) for up to 3 minutes;
   each retry first reads the template and adopts a revision newer than the one there
-  before this build's first call, so a build never publishes twice. A build whose base
-  is under the compatibility floor (next bullet) is not queued, and a queued one
-  stops before publishing if the floor rises.
+  before this build's first call, so a build never publishes twice. A build is
+  queued only from a computer on its channel's current image, and one that a release
+  overtakes stops before publishing (`base_outdated`); the older ready revision stays.
 - **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
-  compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
-  `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
-  `max(requestedDiskGb, snapshot.disk_gb)`). A snapshot's base `ade@N` must be at
-  least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` - operators raise
-  the `cloud_settings` key `snapshot_min_template_build` on a breaking VM/entrypoint
-  change to retire older snapshots without a Worker deploy - and within the
-  channel's freshness ceiling of the active template (30 builds on Stable, 50 on
-  Beta, which ships many builds a day). Snapshot-born computers store
+  `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`, and
+  `disk_gb <= maxDiskGb` (bumping disk transparently to
+  `max(requestedDiskGb, snapshot.disk_gb)`). One rule decides if it is used: its base
+  `ade@N` is the image the channel is on now (`isSnapshotBaseCurrent`). So a Beta
+  computer always starts on the newest Beta and a Stable one on the newest Stable.
+  After a release the first lane starts cold on the new image, and the snapshot is
+  made again from that computer once the lane is up. Snapshot-born computers store
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.
