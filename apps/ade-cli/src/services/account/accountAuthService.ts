@@ -1753,10 +1753,10 @@ export function createAccountAuthService(args: {
         const locallyRejected = locallyRejectedSessionRaw != null && stored === locallyRejectedSessionRaw;
         const storedRecord = locallyRejected ? null : parseStoredSession(stored);
         // The process that used this token up could not save its new sign-in, and another one had the token refused.
-        if (storedRecord?.rejectedAt && !unsavedRotation) recoverUnsavedRotation({ raw: stored, session: storedRecord });
-        const parsed = storedRecord && unsavedRotation && replacesSession(unsavedRotation, storedRecord)
-          ? unsavedRotation.record
-          : storedRecord;
+        const unsavedInstead = () =>
+          storedRecord && unsavedRotation && replacesSession(unsavedRotation, storedRecord) ? unsavedRotation.record : null;
+        if (storedRecord?.rejectedAt && !unsavedInstead()) recoverUnsavedRotation({ raw: stored, session: storedRecord });
+        const parsed = unsavedInstead() ?? storedRecord;
         // A record the provider condemned stays on disk so no process silently
         // forgets the account, but it is never a usable session: everything
         // downstream sees "no session", with `expired` as the reason why.
@@ -3285,7 +3285,9 @@ export function createAccountAuthService(args: {
         );
         if (authEpoch !== epochAtJoin) return null;
         // Kept in the spare file before the wait: this process can be stopped in it.
-        keepUnsavedRotation(refreshed, replaces);
+        // Not after a new sign-in: the spare can hold a refresh of that one.
+        const inUse = readSession();
+        if (!inUse || replacesSession({ record: refreshed, replaces }, inUse)) keepUnsavedRotation(refreshed, replaces);
         await waitUntilSessionWritable();
         if (authEpoch !== epochAtJoin) return null;
         const rotation = persistRefreshedSession({ record: refreshed, replaces }, "refresh_token_rotated");

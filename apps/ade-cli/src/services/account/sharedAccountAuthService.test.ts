@@ -311,11 +311,32 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
         return {};
       },
     },
-  ])("keeps the newest sign-in of two processes when $name", async ({ run }) => {
+    {
+      name: "an old refresh answers after a new sign-in",
+      secondToken: "refresh-new",
+      run: async ({ clock, during, start, setStored }: ReturnType<typeof twoProcesses>) => {
+        const refusing = { on: true };
+        const [first, second] = [start(101, { on: false }), start(102, refusing)];
+        during.exchange = async () => {
+          during.exchange = undefined;
+          setStored({ refreshToken: "refresh-new" });
+          clock.nowMs += 150_000;
+          await second.getAccessToken();
+        };
+        await first.getAccessToken();
+        // It took the newer one from the spare file, and saves it now.
+        await first.getAccessToken();
+        refusing.on = false;
+        clock.nowMs += 15_000;
+        await second.getAccessToken();
+        return {};
+      },
+    },
+  ])("keeps the newest sign-in of two processes when $name", async ({ run, secondToken = "refresh-1" }) => {
     const processes = twoProcesses();
     const profile = await run(processes);
     await vi.waitFor(() => expect(processes.stored()).toMatchObject({ refreshToken: "refresh-2", ...profile }));
-    expect(processes.sent).toEqual(["refresh-old", "refresh-1"]);
+    expect(processes.sent).toEqual(["refresh-old", secondToken]);
     expect(processes.unsaved()).toBeNull();
     expect(processes.stored(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY)).toBeNull();
   });
