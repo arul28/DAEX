@@ -32,14 +32,15 @@ enum WorkPromptCard {
 }
 
 /// The asking agent's own color, on its card's buttons, picks and sky (desktop
-/// `agentCardColors`, from `shared/providerColors.ts`).
+/// `agentCardColors`, from `shared/providerColors.ts`). Claude's light one is a
+/// shade deeper, as on desktop, so white words on it read at 4.5:1.
 struct WorkAgentCardColor: Equatable {
   let light: UInt32
   let dark: UInt32
 
   static func of(_ provider: String?) -> WorkAgentCardColor {
     switch ADESharedTheme.providerFamilyKey(for: provider ?? "") {
-    case "claude", "anthropic": return .init(light: 0xC15F3C, dark: 0xD97757)
+    case "claude", "anthropic": return .init(light: 0xB95B3A, dark: 0xD97757)
     case "codex", "openai": return .init(light: 0x0F9E8E, dark: 0x2DD4BF)
     case "copilot": return .init(light: 0x2DA44E, dark: 0x3FB950)
     case "gemini", "google": return .init(light: 0x2C6FE0, dark: 0x5B93F5)
@@ -66,7 +67,7 @@ struct WorkAgentCardColor: Equatable {
       return part <= 0.03928 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
     }
     let light = 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
-    return 1.05 / (light + 0.05) >= 4 ? .white : settingsProviderHexColor(0x1B1512)
+    return 1.05 / (light + 0.05) >= 4.5 ? .white : settingsProviderHexColor(0x1B1512)
   }
 }
 

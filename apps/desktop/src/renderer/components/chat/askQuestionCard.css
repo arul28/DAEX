@@ -170,8 +170,12 @@
 .ade-pq-field > :is(textarea, input)::placeholder { color: color-mix(in srgb, var(--color-fg) 56%, var(--color-card)); }
 
 .ade-pq-impact { white-space: pre-line; }
-/* One tab a question, with a check when it has its answer. */
-.ade-pq-tabs { display: inline-flex; flex: 0 1 auto; gap: 3px; min-width: 0; }
+/* One tab a question, with a check when it has its answer. More than fit scroll sideways. */
+.ade-pq-tabs { display: inline-flex; flex: 0 1 auto; gap: 3px; min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.ade-pq-tabs::-webkit-scrollbar { display: none; }
+/* Its buttons keep their size, so the tabs never run under Stop. What it asks through gives way before a tab does. */
+.ade-pq .ade-pc-tools { flex: none; }
+.ade-pc.ade-pq .ade-pc-lead > .ade-pc-chip { flex-shrink: 1000; }
 .ade-pq-tabs > button {
   display: inline-flex;
   align-items: center;
@@ -208,6 +212,11 @@
   .ade-pq-tabs > button:not([aria-selected="true"]) > .ade-pq-tab-name { display: inline; }
   .ade-pq-tab-number { display: none; }
 }
+/* Past five, a tab goes by its number: a name cut to one letter says nothing. */
+.ade-pq-tabs[data-many] > button:not([aria-selected="true"]) { justify-content: center; padding: 0; }
+.ade-pq-tabs[data-many] > button:not([aria-selected="true"]) > .ade-pq-tab-name { display: none; }
+.ade-pq-tabs[data-many] .ade-pq-tab-number { display: inline; }
+@container (min-width: 481px) and (max-width: 860px) { .ade-pc-who:has(.ade-pq-tabs[data-many]) .ade-pc-asker-name { display: none; } }
 
 .ade-pq-fold { display: flex; align-items: center; }
 .ade-pq-fold > :not(.ade-pq-folded) { margin-right: 10px; }

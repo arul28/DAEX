@@ -12,7 +12,7 @@
 import { createContext, useContext, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { GearSix, Robot, X } from "@phosphor-icons/react";
 import { providerDisplayName } from "../../../shared/pendingInputLabels";
-import { contrastRatio, parseColor } from "../../../shared/theme/color";
+import { contrastRatio, mixColors, parseColor, toHex, WCAG_AA_TEXT_CONTRAST } from "../../../shared/theme/color";
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
@@ -52,17 +52,23 @@ function fromStop(event: { target: EventTarget }): boolean {
   return event.target instanceof Element && event.target.closest("[data-prompt-card-stop], [data-active-stop-menu]") != null;
 }
 
-/** White or near-black words, whichever reads better on a color. */
-function inkOn(color: string): string {
-  const fill = parseColor(color)!;
-  return contrastRatio({ r: 255, g: 255, b: 255 }, fill) >= 4 ? "#ffffff" : "#1b1512";
+const WHITE = { r: 255, g: 255, b: 255 };
+const BLACK = { r: 0, g: 0, b: 0 };
+const NEAR_BLACK = { r: 27, g: 21, b: 18 };
+
+/** A color with words that read on it: near-black, or white on the color a shade deeper when it needs that. */
+function filled(color: string): { fill: string; ink: string } {
+  let fill = parseColor(color)!;
+  if (contrastRatio(NEAR_BLACK, fill) >= WCAG_AA_TEXT_CONTRAST) return { fill: color, ink: toHex(NEAR_BLACK) };
+  while (contrastRatio(WHITE, fill) < WCAG_AA_TEXT_CONTRAST) fill = mixColors(fill, BLACK, 0.98);
+  return { fill: toHex(fill), ink: toHex(WHITE) };
 }
 
 /** Dresses a card in the asking agent's own color: its buttons, its keys and its sky. */
 export function agentCardColors(family: string): CSSProperties {
-  const dark = providerColor(family, "dark");
-  const light = providerColor(family, "light");
-  return { "--agent-dark": dark, "--agent-dark-ink": inkOn(dark), "--agent-light": light, "--agent-light-ink": inkOn(light) } as CSSProperties;
+  const dark = filled(providerColor(family, "dark"));
+  const light = filled(providerColor(family, "light"));
+  return { "--agent-dark": dark.fill, "--agent-dark-ink": dark.ink, "--agent-light": light.fill, "--agent-light-ink": light.ink } as CSSProperties;
 }
 
 /** A short fact beside who asks: a state, a limit, where it came from. A long name is cut, so the close button keeps its place. */

@@ -424,6 +424,11 @@ export function AskQuestionComposer({
     setPage(target);
   }, [answerValue, isRichQuestion, notesById, onAnswerValueChange, question, questions, richAnswerActive, safePage]);
 
+  const tabsRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    tabsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [safePage]);
+
   /* Moving on needs no answer: every question can be come back to. Sending does. */
   const skippedPage = isLast && !canSend
     ? questions.findIndex((entry, index) => index !== safePage && !isQuestionAnswered(
@@ -629,7 +634,7 @@ export function AskQuestionComposer({
         <>
           {via.map(({ role, name }) => <PromptCardChip key={role} title={name}>{name}</PromptCardChip>)}
           {questions.length > 1 ? (
-            <span role="tablist" aria-label="Questions" className="ade-pq-tabs">
+            <span ref={tabsRef} role="tablist" aria-label="Questions" className="ade-pq-tabs" data-many={questions.length > 5 || undefined}>
               {questions.map((entry, index) => {
                 const done = isQuestionAnswered(
                   ownQuestionValue(picksById, entry.id) ?? [],
