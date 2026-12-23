@@ -271,7 +271,7 @@ struct CloudSavedChatRow: Decodable, Equatable {
   let machineKey: String
   let chatId: String
   let instanceId: String?
-  let title: String?
+  var title: String?
   let laneId: String?
   let laneName: String?
   let status: String?
@@ -309,10 +309,14 @@ struct CloudSavedChatRow: Decodable, Equatable {
   let laneColor: String?
   /// ISO timestamp when this saved chat was settled (ADE-325), or nil.
   var settledAt: String?
+  /// Pinned, and the ISO time a snooze ends. Older computers and servers leave them out.
+  var pinned: Bool
+  var snoozedUntil: String?
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
+    case pinned, snoozedUntil
   }
 
   init(from decoder: Decoder) throws {
@@ -340,6 +344,60 @@ struct CloudSavedChatRow: Decodable, Equatable {
     settings = c.lenient([String: RemoteJSONValue].self, forKey: .settings)
     laneColor = cloudLaneColor(c.lenient(String.self, forKey: .laneColor))
     settledAt = c.lenient(String.self, forKey: .settledAt)
+    pinned = c.lenient(Bool.self, forKey: .pinned) ?? false
+    snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
+  }
+}
+
+/// A change to a chat or CLI of a cloud computer that isn't awake
+/// (`CloudSessionEdit` in contract.ts). Only what is set is sent.
+enum CloudSessionEdit: Encodable, Equatable {
+  case title(String)
+  case pinned(Bool)
+  /// Nil wakes a snoozed one.
+  case snoozedUntil(String?)
+  case settled(Bool)
+  /// `permanent`: its computer is deleted and the person was told this can't be undone.
+  case deleted(permanent: Bool)
+
+  private enum CodingKeys: String, CodingKey { case title, pinned, snoozedUntil, settled, deleted, permanent }
+
+  var isDelete: Bool {
+    if case .deleted = self { return true }
+    return false
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .title(let title): try c.encode(title, forKey: .title)
+    case .pinned(let pinned): try c.encode(pinned, forKey: .pinned)
+    case .snoozedUntil(let until): try c.encode(until, forKey: .snoozedUntil)
+    case .settled(let settled): try c.encode(settled, forKey: .settled)
+    case .deleted(let permanent):
+      try c.encode(true, forKey: .deleted)
+      if permanent { try c.encode(true, forKey: .permanent) }
+    }
+  }
+}
+
+/// One change this phone made to a saved chat, as the chat's saved row shows it.
+struct CloudSavedChatChange {
+  let machineKey: String
+  let chatId: String
+  let edit: CloudSessionEdit
+  /// What a `.settled` edit left on the row.
+  let settledAt: String?
+
+  func apply(to row: inout CloudSavedChatRow) {
+    guard row.chatId == chatId, row.machineKey.lowercased() == machineKey.lowercased() else { return }
+    switch edit {
+    case .title(let title): row.title = title
+    case .pinned(let pinned): row.pinned = pinned
+    case .snoozedUntil(let until): row.snoozedUntil = until
+    case .settled: row.settledAt = settledAt
+    case .deleted: break
+    }
   }
 }
 
@@ -1047,6 +1105,20 @@ struct CloudServerClient {
     let body = try JSONEncoder().encode(RequestBody(chatIds: chatIds, settled: settled))
     let data = try await send("POST", "cloud/chats/\(segment(machineKey))/settle", body: body, timeout: 30)
     return try JSONDecoder().decode(SavedChatsSettleResult.self, from: data)
+  }
+
+  /// Changes sessions of a computer that isn't awake (`POST /cloud/chats/:m/edits`):
+  /// the account shows it now, and the computer does it at its next wake.
+  /// Answers the ids it changed.
+  func editSavedSessions(machineKey: String, sessionIds: [String], edit: CloudSessionEdit) async throws -> [String] {
+    struct RequestBody: Encodable {
+      let sessionIds: [String]
+      let edit: CloudSessionEdit
+    }
+    struct Answer: Decodable { let sessionIds: [String] }
+    let body = try JSONEncoder().encode(RequestBody(sessionIds: sessionIds, edit: edit))
+    let data = try await send("POST", "cloud/chats/\(segment(machineKey))/edits", body: body, timeout: 30)
+    return try JSONDecoder().decode(Answer.self, from: data).sessionIds
   }
 
   /// Wakes (or starts) a computer. Answers its status: `running` once up (or `updating` when updating on wake).

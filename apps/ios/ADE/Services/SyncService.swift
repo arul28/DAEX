@@ -6218,6 +6218,9 @@ final class SyncService: ObservableObject {
   /// The saved copies of the ADE Cloud computers' chats, from the account
   /// server: the rows a sleeping computer shows (`restingCloudMachines`).
   var cloudSavedChats: [CloudSavedChatRow] = []
+  /// Sessions deleted here while their computer rested, until it has been
+  /// back long enough to delete them itself (`cloudDeletesToHide`).
+  var cloudDeletesWaiting: [String: CloudDeleteWaiting] = [:]
   /// Fleet key -> account machine key of the ADE Cloud computers seen this
   /// run, so a computer that just left the account (deleted) still names its
   /// saved chats until its screens move to them (`cloudAccountMachineKey`).
@@ -6230,6 +6233,9 @@ final class SyncService: ObservableObject {
   /// delete leaves that lane out, and one that started after it decides.
   var cloudDeletedLaneTicks: [String: UInt64] = [:]
   var cloudLaneDeleteTick: UInt64 = 0
+  /// Names, pins, snoozes and settles this phone put on saved chats, each with
+  /// its tick on that same clock: a read that started before one keeps it.
+  var cloudSavedChatChanges: [(tick: UInt64, change: CloudSavedChatChange)] = []
   /// When this phone last asked the account server; one ask at a time.
   var cloudServerReadAt: Date?
   var cloudServerReadCompletedAt: Date?
@@ -16764,6 +16770,11 @@ final class SyncService: ObservableObject {
   }
 
   func setSessionPinned(sessionId: String, pinned: Bool) async throws {
+    if try await editSavedCloudSession(sessionId, .pinned(pinned)) {
+      // The focused computer's rows are this phone's own copy: show it there too.
+      try? database.setSessionPinned(sessionId: sessionId, pinned: pinned)
+      return
+    }
     if isPersonalChatScope(sessionId: sessionId) {
       // `personalChats.setPinned` writes the same synced pin column a Work
       // chat's pin lives in; `updateSession` ignores `pinned`.
@@ -17082,6 +17093,12 @@ final class SyncService: ObservableObject {
     pinned: Bool? = nil,
     manuallyNamed: Bool? = nil
   ) async throws {
+    if savedCloudSession(sessionId) != nil {
+      if let title { _ = try await editSavedCloudSession(sessionId, .title(title)) }
+      if let pinned { _ = try await editSavedCloudSession(sessionId, .pinned(pinned)) }
+      try? database.updateSessionMeta(sessionId: sessionId, title: title, pinned: pinned, manuallyNamed: manuallyNamed)
+      return
+    }
     var args: [String: Any] = ["sessionId": sessionId]
     if let title {
       args["title"] = title
@@ -17661,6 +17678,7 @@ final class SyncService: ObservableObject {
   /// `unsettleSession` leaving `settle_override` to the machine.
   func snoozeSession(sessionId: String, until deadline: Date) async throws {
     let untilIso = iso8601WithFractionalSecondsFormatter.string(from: deadline)
+    if try await editSavedCloudSession(sessionId, .snoozedUntil(untilIso)) { return }
     try await sendSessionSnoozeCommand(
       sessionId: sessionId,
       action: "session.snoozeSession",
@@ -17673,6 +17691,7 @@ final class SyncService: ObservableObject {
 
   /// Wake a snoozed session now, recording why.
   func wakeSession(sessionId: String, reason: SessionWakeReason = .manual) async throws {
+    if try await editSavedCloudSession(sessionId, .snoozedUntil(nil)) { return }
     try await sendSessionSnoozeCommand(
       sessionId: sessionId,
       action: "session.wakeSession",
@@ -20035,9 +20054,16 @@ final class SyncService: ObservableObject {
   /// this fails in practice — the command is viewer-allowed and queueable, so
   /// neither the viewer nor the offline branch of the shared helper can trip —
   /// and "update the desktop app" is more actionable than the generic copy.
-  func deleteWorkSession(sessionId: String) async throws {
+  ///
+  /// `permanent`: the person agreed that a session whose DAEX Cloud computer is
+  /// deleted can't come back (`deleteSavedCloudSession`).
+  func deleteWorkSession(sessionId: String, permanent: Bool = false) async throws {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    if try await deleteSavedCloudSession(trimmed, permanent: permanent) {
+      evictWorkExtraRetainedSession(id: trimmed)
+      return
+    }
     guard supportsWorkSessionDeletion else {
       throw NSError(domain: "ADE", code: 27, userInfo: [
         NSLocalizedDescriptionKey:
@@ -22191,8 +22217,8 @@ final class SyncService: ObservableObject {
 
   func stopChatTask(sessionId: String, taskId: String) async throws {
     let action = chatActionName("chat.stopTask", sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
     let scope = chatCommandScope(for: sessionId)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     _ = try await sendChatCommand(
       action: action,
       payload: AgentChatStopTaskRequest(sessionId: sessionId, taskId: taskId),
@@ -22210,8 +22236,8 @@ final class SyncService: ObservableObject {
     fastMode: Bool? = nil
   ) async throws {
     let action = chatActionName("chat.handoff", sessionId: sourceSessionId)
-    try requireInvokableRemoteAction(action)
     let scope = chatCommandScope(for: sourceSessionId)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     _ = try await sendChatCommand(
       action: action,
       payload: AgentChatHandoffRequest(
@@ -22231,9 +22257,10 @@ final class SyncService: ObservableObject {
   /// conversation. The host refuses mid-turn with "A turn is running…" unless
   /// `stopFirst` is set; callers confirm and retry.
   func restartChatSession(sessionId: String, stopFirst: Bool = false) async throws -> AgentChatRestartSessionResult {
+    try await wakeCloudComputerForChat(sessionId: sessionId)
     let scope = chatCommandScope(for: sessionId)
     let action = chatActionName("chat.restartSession", sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     var args: [String: Any] = ["sessionId": sessionId]
     if stopFirst { args["stopFirst"] = true }
     let raw = try await sendCommand(
@@ -23083,15 +23110,16 @@ final class SyncService: ObservableObject {
     )
   }
 
-  /// An answer to a card in a chat whose ADE Cloud computer sleeps: the computer
-  /// kept the card, so it wakes first, as on desktop. A live chat waits for nothing.
-  private func wakeCloudComputerForChatAnswer(sessionId: String) async throws {
+  /// An action only the chat's own computer can do (an answer to a card, a
+  /// restart, a hand off): a sleeping ADE Cloud computer wakes first, as on
+  /// desktop. A live chat waits for nothing.
+  func wakeCloudComputerForChat(sessionId: String) async throws {
     guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
     await wakeSavedCloudChatComputer(key, reason: .userMessage)
     guard savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
     throw NSError(domain: "ADE", code: 47, userInfo: [
       NSLocalizedDescriptionKey: cloudWakeFailure(fleetKey: key.machineKey)
-        ?? "This chat's \(Brand.cloudName) computer didn't wake. Try your answer again.",
+        ?? "This chat's \(Brand.cloudName) computer didn't wake. Try again.",
     ])
   }
 
@@ -23101,7 +23129,7 @@ final class SyncService: ObservableObject {
     decision: AgentChatApprovalDecision,
     responseText: String? = nil
   ) async throws {
-    try await wakeCloudComputerForChatAnswer(sessionId: sessionId)
+    try await wakeCloudComputerForChat(sessionId: sessionId)
     let scope = chatCommandScope(for: sessionId)
     _ = try await sendChatCommand(
       action: chatActionName("chat.approve", sessionId: sessionId),
@@ -23119,7 +23147,7 @@ final class SyncService: ObservableObject {
     responseText: String? = nil,
     planAction: String? = nil
   ) async throws -> AgentChatRespondToInputResult {
-    try await wakeCloudComputerForChatAnswer(sessionId: sessionId)
+    try await wakeCloudComputerForChat(sessionId: sessionId)
     let scope = chatCommandScope(for: sessionId)
     // A personal chat answers through `personalChats.respondToInput`, which
     // returns only `{ action, result }`; an older host returns `{ ok: true }`.
@@ -23397,7 +23425,12 @@ final class SyncService: ObservableObject {
     )
   }
 
-  func deleteChatSession(sessionId: String) async throws {
+  /// `permanent`: as for `deleteWorkSession`.
+  func deleteChatSession(sessionId: String, permanent: Bool = false) async throws {
+    if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
+      evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+      return
+    }
     let scope = chatCommandScope(for: sessionId)
     _ = try await sendChatCommand(
       action: chatActionName("chat.delete", sessionId: sessionId),

@@ -1,0 +1,186 @@
+import type { CloudComputerFeature } from "./contract";
+import { openJson, type UserKeys } from "./seal";
+import { logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
+
+/**
+ * The rows of `cloud_session_edits` as the saved copies read them: a session a
+ * client deleted while its computer was not awake is in no saved list, though
+ * the computer still holds it until it wakes, and what a client set on one
+ * stays on its saved row. The edits themselves are in `sessionEdits.ts`.
+ */
+
+export type EditRow = {
+  user_id: string;
+  machine_key: string;
+  session_id: string;
+  title_sealed: string | null;
+  pinned: number | null;
+  snoozed_until: number | null;
+  settled_at: number | null;
+  deleted_at: number | null;
+  deleted_with: string | null;
+  taken_at: number | null;
+  updated_at: number;
+};
+
+/** What a client set on a session, as its saved row's sealed summary carries it. */
+export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null };
+
+const SESSION_EDITS_FEATURE: CloudComputerFeature = "session_edits";
+
+export const editTitleAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
+const isoOrNull = (ms: number): string | null => (ms > 0 ? new Date(ms).toISOString() : null);
+
+/** What an edit sets; a key left out is no change. */
+export async function editValues(keys: UserKeys, row: EditRow): Promise<SummaryPatch> {
+  const title = row.title_sealed ? await openJson(keys, editTitleAad(row.user_id, row.session_id), row.title_sealed) : undefined;
+  return {
+    ...(typeof title === "string" ? { title } : {}),
+    ...(row.pinned != null ? { pinned: row.pinned === 1 } : {}),
+    ...(row.snoozed_until != null ? { snoozedUntil: isoOrNull(row.snoozed_until) } : {}),
+    ...(row.settled_at != null ? { settledAt: isoOrNull(row.settled_at) } : {}),
+  };
+}
+
+async function pendingEdit(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, sessionId: string): Promise<EditRow | null> {
+  return await env.DB.prepare("select * from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ?")
+    .bind(userId, machineKey, sessionId).first<EditRow>();
+}
+
+/** What clients set on this session that its computer has yet to do: the newest word of all of them. */
+export async function pendingValues(env: Pick<CloudEnv, "DB">, keys: UserKeys, userId: string, machineKey: string, sessionId: string): Promise<SummaryPatch> {
+  const row = await pendingEdit(env, userId, machineKey, sessionId);
+  return row ? await editValues(keys, row) : {};
+}
+
+/**
+ * The same, for the row a computer saves now, whose own values would take
+ * them back. A computer on an older DAEX never does an edit: a delete waiting
+ * for it ends once the session is used there again, or it would take that
+ * later work the day the computer updates.
+ */
+export async function pendingValuesAtSave(
+  env: Pick<CloudEnv, "DB">,
+  keys: UserKeys,
+  computer: Pick<ComputerRow, "ade_version_at" | "ade_features">,
+  saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null },
+  now: number,
+): Promise<{ values: SummaryPatch; editedAt: number | null }> {
+  const { userId, machineKey, sessionId } = saved;
+  const row = await pendingEdit(env, userId, machineKey, sessionId);
+  if (!row) return { values: {}, editedAt: null };
+  const olderDaex = computer.ade_version_at != null && !namesFeature(computer.ade_features, SESSION_EDITS_FEATURE);
+  if (olderDaex && row.deleted_at != null && (saved.lastActivityMs ?? 0) > row.deleted_at) {
+    await takeBackDelete(env, userId, machineKey, row.deleted_with ?? sessionId, now);
+    logCloud("cloud.session_delete_outlived", { userId, machineKey, sessionId });
+  }
+  return { values: await editValues(keys, row), editedAt: row.updated_at };
+}
+
+/**
+ * What the pending edit sets when it came after a save read it (`editedAt`),
+ * else null. An edit writes itself before the saved row, so a save that asks
+ * this after its own write never leaves the older values standing.
+ */
+export async function editedSinceSave(env: Pick<CloudEnv, "DB">, keys: UserKeys, userId: string, machineKey: string, sessionId: string, editedAt: number | null): Promise<SummaryPatch | null> {
+  const row = await pendingEdit(env, userId, machineKey, sessionId);
+  return row && row.updated_at !== editedAt ? await editValues(keys, row) : null;
+}
+
+/**
+ * A saved session got a new computer (a move of its copy): what clients did to
+ * it, and to subagents deleted with it, is that computer's to do now. Left
+ * under the old key it would hide the session everywhere while the new
+ * computer kept running it.
+ */
+export function movePendingEditsStatement(
+  env: Pick<CloudEnv, "DB">,
+  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId: string; onlyIf: { sql: string; binds: Array<string | number> } },
+): D1PreparedStatement {
+  return env.DB.prepare(`
+    update or ignore cloud_session_edits set machine_key = ?
+    where user_id = ? and machine_key = ? and (session_id = ? or deleted_with = ?) and ${args.onlyIf.sql}
+  `).bind(args.toMachineKey, args.userId, args.fromMachineKey, args.sessionId, args.sessionId, ...args.onlyIf.binds);
+}
+
+/** Takes back a delete the computer has not read yet, the chat's subagents with it. False when there is none, or it is too late. */
+export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, root: string, now: number): Promise<boolean> {
+  const [result] = await env.DB.batch([
+    env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and session_id = ? and deleted_at is not null and taken_at is null")
+      .bind(now, userId, machineKey, root),
+    env.DB.prepare(`
+      update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?)
+      where user_id = ? and machine_key = ? and deleted_with = ?
+        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.machine_key = ? and r.session_id = ? and r.deleted_at is not null)
+    `).bind(now, userId, machineKey, root, userId, machineKey, root),
+    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
+      .bind(userId, machineKey),
+  ]);
+  return (result?.meta?.changes ?? 0) > 0;
+}
+
+/**
+ * A `where` part that leaves out the deleted sessions of `table`, whichever
+ * computer saved them: a lane that moved to a new computer keeps its chat ids,
+ * and the old computer's copies list until the new one saves its own.
+ */
+export function notDeletedSql(table: "cloud_chat_copies" | "cloud_session_copies"): string {
+  const id = table === "cloud_chat_copies" ? "chat_id" : "session_id";
+  return `not exists (select 1 from cloud_session_edits e where e.user_id = ${table}.user_id and e.session_id = ${table}.${id} and e.deleted_at is not null)`;
+}
+
+/** Whether a client deleted this session and its computer has not done it yet. */
+export async function sessionDeleted(env: Pick<CloudEnv, "DB">, userId: string, sessionId: string): Promise<boolean> {
+  return await env.DB.prepare("select 1 from cloud_session_edits where user_id = ? and session_id = ? and deleted_at is not null limit 1")
+    .bind(userId, sessionId).first() != null;
+}
+
+/** What the edit routes and the lists ask of a lane's rows: its own, and those of the computer that holds it, whose main checkout is filed under it. */
+export function laneRowsSql(userId: string, laneId: string): { sql: string; binds: string[] } {
+  return {
+    sql: "(lane_id = ? or lower(machine_key) in (select lower(machine_key) from cloud_computers where user_id = ? and lane_id = ?))",
+    binds: [laneId, userId, laneId],
+  };
+}
+
+/** The stored name of a computer's main checkout (`laneService.ensurePrimaryLane`). */
+const MAIN_CHECKOUT_LANE_NAME = "Primary";
+
+/**
+ * A DAEX Cloud computer is made for one lane; its main checkout is only the
+ * clone that lane came from, and no list shows it. A chat started there before
+ * the computer refused it is listed under the computer's lane, so a person
+ * finds it and can delete it. The found lane is also written to its row, so a
+ * lane's delete and its filters take the chat with the rest. A computer
+ * started in the main checkout itself (a new project's first message) has that
+ * as its lane, so its chats read by the name that lane was started with.
+ */
+export async function inComputerLane<T extends { machineKey: string; laneId: string | null; laneName: string | null; laneColor?: string | null }>(
+  env: Pick<CloudEnv, "DB">,
+  userId: string,
+  table: "cloud_chat_copies" | "cloud_session_copies",
+  rows: T[],
+): Promise<T[]> {
+  const stray = rows.filter((row) => row.laneName === MAIN_CHECKOUT_LANE_NAME);
+  if (!stray.length) return rows;
+  const computers = (await env.DB.prepare(`
+    select lower(machine_key) as key, lane_id, lane_name from cloud_computers
+    where user_id = ? and lane_id is not null and lower(machine_key) in (select value from json_each(?))
+    order by deleted_at is null, created_at
+  `).bind(userId, JSON.stringify([...new Set(stray.map((row) => row.machineKey.toLowerCase()))]))
+    .all<{ key: string; lane_id: string; lane_name: string | null }>()).results ?? [];
+  // A live computer with the key comes last, so it wins over a deleted one.
+  const laneOf = new Map(computers.map((computer) => [computer.key, computer] as const));
+  const moves = [...new Set(stray.map((row) => row.machineKey))].flatMap((machineKey) => {
+    const lane = laneOf.get(machineKey.toLowerCase());
+    const laneIds = [...new Set(stray.flatMap((row) => (row.machineKey === machineKey && row.laneId && row.laneId !== lane?.lane_id ? [row.laneId] : [])))];
+    if (!lane || !laneIds.length) return [];
+    return [env.DB.prepare(`update ${table} set lane_id = ? where user_id = ? and machine_key = ? and lane_id in (select value from json_each(?))`)
+      .bind(lane.lane_id, userId, machineKey, JSON.stringify(laneIds))];
+  });
+  if (moves.length) await env.DB.batch(moves);
+  return rows.map((row) => {
+    const lane = row.laneName === MAIN_CHECKOUT_LANE_NAME ? laneOf.get(row.machineKey.toLowerCase()) : undefined;
+    return lane ? { ...row, laneId: lane.lane_id, laneName: lane.lane_name ?? row.laneName, laneColor: null } : row;
+  });
+}

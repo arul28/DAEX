@@ -23,7 +23,7 @@ import type {
   AgentLedgerStatusResponse,
 } from "./agentLedger";
 import { ConditionalEtagCache, InFlightGetCoalescer, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
-import { cloudSavedChatLaneUrl } from "./cloudSavedChats";
+import { cloudSavedChatLaneUrl, cloudSavedSessionEditsUrl } from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
   CLOUD_CHAT_PROOF_MIME,
@@ -92,6 +92,8 @@ import {
   type CloudAutomationSummary,
   type CloudChatRow,
   type CloudChatTranscriptPage,
+  type CloudSessionEdit,
+  type CloudSessionEditResponse,
   type CloudFreeRecord,
   type CloudInstance,
   type CloudLaunchJoinRequest,
@@ -768,6 +770,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/settle`,
         { body: { chatIds, settled } },
       ),
+    /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake; nothing wakes. */
+    editSavedSessions: (machineKey: string, sessionIds: string[], edit: CloudSessionEdit) =>
+      request<CloudSessionEditResponse>("POST", cloudSavedSessionEditsUrl("", machineKey), { body: { sessionIds, edit } }),
     /**
      * A saved chat's proof picture (a cited picture, or a still of a cited
      * video: `source`), read with no wake. Null when none was saved, or from

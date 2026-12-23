@@ -126,6 +126,7 @@ import { PENDING_INPUT_SEND_BLOCKED_MESSAGE } from "../../../shared/pendingInput
 import { isChatMoveInFlightError, isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
+import { cloudLaneOfMainCheckout } from "../adeCloud/cloudComputerRules";
 import { BRAND } from "../../../shared/brand";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
@@ -4395,7 +4396,7 @@ export function createAutomationService({
       if (!agentChatServiceRef) {
         return { status: "failed", output: "Agent chat service is unavailable." };
       }
-      const laneId = await resolveExecutionLaneId(rule, trigger, action, runId);
+      const laneId = laneForAutomationChat(await resolveExecutionLaneId(rule, trigger, action, runId));
       if (!laneId) {
         return { status: "failed", output: "No lane is available for this automation run." };
       }
@@ -4853,6 +4854,14 @@ export function createAutomationService({
   };
 
   /**
+   * The lane an automation's chat runs in. A DAEX Cloud computer's chats go in
+   * the lane it holds, also when the rule or its trigger names the main
+   * checkout: nobody is there to read the refusal a person or an agent gets.
+   */
+  const laneForAutomationChat = (laneId: string | null): string | null =>
+    cloudLaneOfMainCheckout(laneService, laneId)?.id ?? laneId;
+
+  /**
    * Resolve which lane an automation should run in. When the rule opts into
    * `execution.laneMode === "create"`, allocate a fresh lane via
    * {@link createLaneForRun} and (if a runId is provided) record a synthetic
@@ -5116,8 +5125,8 @@ export function createAutomationService({
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
       laneId = boundChatId || cloudTarget
         ? null
-        : (await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
-          ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id);
+        : laneForAutomationChat((await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
+          ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: message });

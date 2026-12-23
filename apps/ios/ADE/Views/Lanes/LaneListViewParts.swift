@@ -526,6 +526,13 @@ extension LanesTabView {
   func manageLaneButton(_ snapshot: LaneListSnapshot) -> some View {
     if laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
       if let instanceId = cloudLaneComputer(snapshot.lane.id, sync: syncService)?.id {
+        if let fleetKey = cloudLaneFleetKey(snapshot.lane.id, sync: syncService) {
+          Button {
+            wakeCloudLaneComputer(fleetKey: fleetKey, sync: syncService)
+          } label: {
+            Label("Wake computer", systemImage: "sun.max")
+          }
+        }
         Button {
           CloudLaneActions.shared.manageComputer(instanceId: instanceId, fromMenu: true)
         } label: {

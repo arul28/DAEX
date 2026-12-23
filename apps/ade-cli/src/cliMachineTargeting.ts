@@ -1124,9 +1124,15 @@ export async function createMachineRemoteConnection(
     return withAppleActionResult(result, { ...record, workCopy: { ...record.workCopy, asIs } });
   };
 
-  /** The primary lane of the project there (cloned first under --clone, like any call). */
-  const remotePrimaryLaneId = async (): Promise<string> => {
+  /**
+   * The lane a chat with none named starts in there: a cloud computer's own
+   * lane, which it names itself (`defaultLaneId`), else the project's main
+   * checkout (cloned first under --clone, like any call).
+   */
+  const remoteDefaultLaneId = async (): Promise<string> => {
     const listed = unwrapToolResult(await callRemote("ade/actions/call", { name: "list_lanes", arguments: {} }));
+    const named = isRecord(listed) ? asString(listed.defaultLaneId) : null;
+    if (named) return named;
     const lanes = isRecord(listed) && Array.isArray(listed.lanes) ? listed.lanes : listed;
     const primary = Array.isArray(lanes) ? lanes.find((lane) => isRecord(lane) && lane.laneType === "primary") : null;
     const laneId = isRecord(primary) ? asString(primary.id) : null;
@@ -1922,9 +1928,8 @@ export async function createMachineRemoteConnection(
       const groupCall = method === "ade/actions/call" && params ? nameOnlyWorkGroupCall(params) : null;
       if (groupCall) return await callRemote(method, await withSharedWorkGroupId(groupCall));
       if (method === "ade/actions/call" && params && chatCreateCallWithoutLane(params)) {
-        // Lane ids are per machine, so a chat create that names none starts
-        // in the primary lane there: the project's main checkout.
-        return await callRemote(method, withChatCreateLane(params, await remotePrimaryLaneId()));
+        // Lane ids are per machine, so a chat create that names none starts in the lane that machine gives.
+        return await callRemote(method, withChatCreateLane(params, await remoteDefaultLaneId()));
       }
       return await callRemote(method, params);
     },

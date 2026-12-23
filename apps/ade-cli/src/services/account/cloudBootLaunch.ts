@@ -125,6 +125,8 @@ export type CloudBootLaunchDeps = {
    * only the lane's worktree). A primary launch requires the whole tree.
    */
   preparePrimary?: (projectId: string, rootPath: string, paths?: string[]) => Promise<void>;
+  /** Before any lane or chat: whether this computer works in the main checkout (`cloudComputerLaneHold.ts`). */
+  markCheckout?: (mainCheckout: boolean) => void;
   /**
    * Once the launch this boot set up has started its chat: fills the clone's
    * history in the background (`startPartialCloneBackfill`). Never awaited;
@@ -762,6 +764,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ? { laneId: request.lane.id, projectKey: request.project.origin }
       : null;
     try {
+      deps.markCheckout?.(primary);
       if (deps.preparePrimary) {
         await deps.preparePrimary(project.projectId, project.rootPath, primary ? ["."] : undefined).catch((error: unknown) => {
           logger.warn("cloud_boot_launch.primary_prepare_failed", { launchId, error: errorText(error) });
@@ -1452,7 +1455,7 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
 export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: string | null }, host: CloudBootLaunchHost): void {
   const { logger } = host;
   void (async () => {
-    const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }] = await Promise.all([
+    const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }, { markCloudComputerCheckout }] = await Promise.all([
       import("../../../../desktop/src/shared/cloudApiClient"),
       import("./cloudHeadlessApproval"),
       import("../../multiProjectRpcServer"),
@@ -1460,6 +1463,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       import("../../../../desktop/src/main/services/adeCloud/cloudMachines"),
       import("../../../../desktop/src/main/services/ai/pinnedProviderTools"),
       import("../../../../desktop/src/main/services/projects/cloudPartialClone"),
+      import("../../../../desktop/src/main/services/adeCloud/cloudComputerLaneHold"),
     ]);
     const chromium = headless.findHeadlessChromium();
     const { account, cloudInstanceId } = host;
@@ -1468,6 +1472,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       joinCode: launchEnv.joinCode,
       instanceId: cloudInstanceId,
       stateFile: path.join(host.adeDir, BOOT_STATE_FILE),
+      markCheckout: (mainCheckout) => markCloudComputerCheckout(host.adeDir, mainCheckout),
       logger,
       api: () => {
         const base = host.directoryBaseUrl();

@@ -17,7 +17,7 @@ import { laneComputersOf, type LaneComputerSource } from "../../shared/laneCompu
 import { rootAppStoreApi } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 import { isAdeAvailable } from "./adeAvailability";
-import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
+import { isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { adeCloudLaneComputersNow, cloudLaneIndexFresh, noteCloudLaneMachines } from "../state/adeCloudLaneIndex";
 import { sameRepositoryNow } from "../state/accountProjectListStore";
@@ -51,7 +51,8 @@ async function findSavedChatById(
     };
     const listed = await listSaved(args);
     if (!listed) return null;
-    const match = listed.chats?.find((entry) => entry.chatId === query.chatId) ?? null;
+    // A provider's own subagent is no chat of its own: every list skips it, and so does a link to it.
+    const match = listed.chats?.find((entry) => entry.chatId === query.chatId && !isNativeSubagentCopy(entry)) ?? null;
     if (match) return match;
     if (!listed.nextCursor || seenCursors.has(listed.nextCursor)) return null;
     seenCursors.add(listed.nextCursor);
