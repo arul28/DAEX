@@ -197,7 +197,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isGithubAppRequest(url)) return handleGithubAppRequest(request, env, held.waitUntil);
   // Composio Platform app connections, 3-tier approvals, and MCP gateway (src/composio).
   if (isComposioRequest(url)) return handleComposioRequest(request, env);
-  return handleRequest(request, env);
+  return handleRequest(request, env, held);
 }
 
 export default Sentry.withSentry(sentryOptions, {
@@ -231,9 +231,7 @@ export default Sentry.withSentry(sentryOptions, {
       const pathname = new URL(request.url).pathname;
       logCloudflareTransient("ade-account-directory", transient, scrubString(pathname), error);
       const base = transientUnavailableResponse();
-      const corsOrigin = (isUpdatesRequest(new URL(request.url)) || isLatestReleasesRequest(new URL(request.url)))
-        ? matchTrustedWebClientOrigin(request.headers.get("origin"), env)
-        : null;
+      const corsOrigin = matchTrustedWebClientOrigin(request.headers.get("origin"), env);
       const response = voice ? voiceResponse(request, env, base) : corsOrigin
         ? new Response(base.body, {
           status: base.status,
