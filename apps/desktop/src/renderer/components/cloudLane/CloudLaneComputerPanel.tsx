@@ -104,7 +104,7 @@ export function CloudLaneComputerPanel({
         macPhase={computer.macPhase ?? null}
         laneName={laneName}
         inspector
-        updating={computer.updating === true && computer.state !== "deleting"}
+        restart={computer.state === "deleting" ? null : computer.restart}
         unavailable={computer.unavailable === true}
       />
       <ul className="adecl-manage-rows">

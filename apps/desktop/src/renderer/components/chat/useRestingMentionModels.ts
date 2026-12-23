@@ -43,6 +43,8 @@ export function useRestingMentionModels(args: {
 
   const read = useCallback(async (): Promise<boolean> => {
     if (!sessionId) return false;
+    // The person can open another computer's chat during the read.
+    const readPin = pinRef.current;
     const saved = (await restingMentionSnapshot(sessionId, { waitMs: null }))?.snapshot ?? null;
     const catalog = saved ? cloudMentionSnapshotCatalog(saved) : null;
     const known = getSharedRuntimeCatalog(scopeKey);
@@ -52,7 +54,7 @@ export function useRestingMentionModels(args: {
     }
     if (!known || Date.parse(known.fetchedAt) < saved.savedAt) {
       rememberRuntimeCatalog(catalog, { mode: "cached", scopeKey });
-      noteRuntimeCatalogScopePin(scopeKey, pinRef.current);
+      noteRuntimeCatalogScopePin(scopeKey, readPin);
     }
     return saved.models?.truncated !== true;
   }, [scopeKey, sessionId]);

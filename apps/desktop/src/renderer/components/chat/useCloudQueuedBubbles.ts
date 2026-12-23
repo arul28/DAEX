@@ -11,7 +11,7 @@
 
 import { useCallback, useMemo, useRef } from "react";
 import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../account-directory/src/cloud/contract";
-import type { CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
+import { CLOUD_COMPUTER_CHANGE_LABEL, type CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
 import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
@@ -105,9 +105,8 @@ export function cloudWakeWaitLabel(state: {
   agentLabel: string;
 }): string | null {
   if (state.connected) return `Starting ${state.agentLabel}…`;
-  if (state.change === "grow") return "Growing the disk…";
-  if (state.change === "size" || state.change === "restart") return "Restarting the computer…";
-  if (state.computerUpdating) return "Updating and waking the computer…";
+  if (state.change) return CLOUD_COMPUTER_CHANGE_LABEL[state.change];
+  if (state.computerUpdating) return CLOUD_COMPUTER_CHANGE_LABEL.update;
   if (state.computerAwake) return "Computer is awake · connecting…";
   if (state.isMac) return "Starting the Mac…";
   return null;
@@ -197,8 +196,8 @@ export function cloudQueueWaitLine(
     ? state.wakeRequestedAtMs
     : oldestCreatedAt;
   let label: string | null;
-  if (state.laneChange === "move" || state.wake === "moving") label = "Moving to the new computer…";
-  else if (state.laneChange === "resize") label = state.change === "grow" ? "Growing the disk…" : "Changing the computer's size…";
+  if (state.laneChange === "move" || state.wake === "moving") label = CLOUD_COMPUTER_CHANGE_LABEL.move;
+  else if (state.laneChange === "resize") label = CLOUD_COMPUTER_CHANGE_LABEL[state.change === "grow" ? "grow" : "size"];
   else if (state.wake === "launching" || open.some((message) => message.launchId)) label = "Starting a new computer…";
   else if (isDelivering) label = `Starting ${state.agentLabel}…`;
   else if (state.change || state.computerUpdating || state.computerAwake || state.waking) {

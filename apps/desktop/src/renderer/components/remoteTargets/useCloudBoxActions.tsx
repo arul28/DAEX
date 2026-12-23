@@ -425,7 +425,7 @@ function CloudResizeDialog({
       open
       onOpenChange={(open) => { if (!open) onCancel(); }}
       title={`Resize ${name}`}
-      description={`${name} restarts to change size. Its files stay; running chats, terminals and processes stop, and ${BRAND.NAME} on it starts again in a few seconds.`}
+      description={`${name} restarts to change size. Its files stay; running chats, terminals and processes stop, and it is usually back in a few minutes.`}
       size="sm"
       actions={[
         {

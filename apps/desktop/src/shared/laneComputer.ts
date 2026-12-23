@@ -16,7 +16,7 @@
 import type { CloudMachineState } from "./adeCloud";
 import type { CloudLaneMachine, CloudMachineLaneFacts } from "./cloudLaneLaunch";
 import type { MachineAddress } from "./machineAddress";
-import { cloudComputerRestartOf } from "./cloudComputerChange";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "./cloudComputerChange";
 import { cloudMacPhaseOf, type CloudComputerAction, type CloudMacPhase } from "./cloudMac";
 
 /** The computer a cloud lane runs on now. */
@@ -31,10 +31,8 @@ export type LaneComputer = CloudMachineLaneFacts & {
   macPhase?: CloudMacPhase;
   /** The server can't wake it or send to it now (`CloudMachine.unavailable`). */
   unavailable?: true;
-  /** The computer restarts: for a new image (also while it wakes), or for a size or disk change (`sizeChange`). */
-  updating?: true;
-  /** With `updating`: the restart is for a size or disk change (`cloudComputerRestartOf`). */
-  sizeChange?: true;
+  /** The computer restarts, and why: for a new image (also while it wakes), or for a size or disk change. */
+  restart?: CloudComputerRestart;
   /** The computer's last image update failed (`update.state === "failed"`). */
   updateFailed?: string;
   /** What the server refuses on it (`CloudInstance.unsupported`); absent: nothing. */
@@ -93,8 +91,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
       ...(machine.os === "mac" ? { os: "mac" as const, macPhase: cloudMacPhaseOf(machine.mac, machine.status) } : {}),
       ...(machine.unsupported?.length ? { unsupported: [...machine.unsupported] } : {}),
       ...(machine.unavailable ? { unavailable: true as const } : {}),
-      ...(restart ? { updating: true as const } : {}),
-      ...(restart === "size_change" ? { sizeChange: true as const } : {}),
+      ...(restart ? { restart } : {}),
       ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
     };
     const createdAtMs = machine.createdAtMs ?? 0;

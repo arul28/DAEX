@@ -30,8 +30,8 @@ export type RemoteTargetGate = {
    * Event pumps park on this; calls still go by `isDisconnected`.
    */
   isOffline(targetId: string): Promise<boolean>;
-  /** The last snapshot shows an open link to the machine. */
-  isConnected(targetId: string): boolean;
+  /** The last snapshot shows an open link to the machine; waits for the first one. */
+  isConnected(targetId: string): Promise<boolean>;
 };
 
 const SNAPSHOT_READ_RETRY_MS = 15_000;
@@ -61,7 +61,8 @@ export function createRemoteTargetGate(deps: {
     if (!snapshot || !Array.isArray(snapshot.connections)) return;
     // A push and the first read can cross; the newer snapshot wins.
     if (snapshot.updatedAt < updatedAt) return;
-    // The first snapshot finds links that were already open: no pump missed one.
+    // The first snapshot finds links that were already open: no pump missed
+    // one, but one that asked before a snapshot could be read may be parked.
     const first = updatedAt === 0;
     updatedAt = snapshot.updatedAt;
     const previousLinks = new Map(links);
@@ -91,9 +92,9 @@ export function createRemoteTargetGate(deps: {
     for (const targetId of wasOffline) {
       if (!offline.has(targetId)) deps.onBackOnline(targetId);
     }
-    if (first) return;
     for (const [targetId, connectedAt] of links) {
-      if (!previousLinks.has(targetId) || previousLinks.get(targetId) !== connectedAt) deps.onConnected(targetId);
+      if (first) deps.onBackOnline(targetId);
+      else if (!previousLinks.has(targetId) || previousLinks.get(targetId) !== connectedAt) deps.onConnected(targetId);
     }
   };
 
@@ -129,7 +130,10 @@ export function createRemoteTargetGate(deps: {
       await readFirstSnapshot();
       return offline.has(targetId);
     },
-    isConnected: (targetId) => links.has(targetId),
+    async isConnected(targetId: string): Promise<boolean> {
+      await readFirstSnapshot();
+      return links.has(targetId);
+    },
     async invoke<T>(channel: string, targetId: string, payload: Record<string, unknown>): Promise<T> {
       if (await isDisconnected(targetId)) {
         throw new Error(

@@ -1589,13 +1589,10 @@ export function registerRuntimeBridge({
   const noticeRuntimeEventStreamMissing = (sender: WebContents, bindingKey: string, requestKey: string): void => {
     const senderId = sender.id;
     subscribeRetry.schedule(senderId, requestKey, () => {
-      if (sender.isDestroyed()) subscribeRetry.forget(senderId, requestKey);
+      if (sender.isDestroyed()) subscribeRetry.forget(senderId);
       else noticeRuntimeEventStreamEnded(sender, bindingKey);
     });
   };
-
-  /** Subscriptions whose runtime has not answered yet, with that answer. */
-  const openingRuntimeEventSubscriptions = new WeakMap<RuntimeEventWindowSubscription, Promise<unknown>>();
 
   const ensureRuntimeEventSubscription = async (
     sender: WebContents,
@@ -1615,7 +1612,7 @@ export function registerRuntimeBridge({
     if (existing) {
       // Still opening: its answer is this pump's too. Called healthy at once,
       // a stream that then failed to open left this pump quiet for 45 s.
-      if (!existing.cleanup) await openingRuntimeEventSubscriptions.get(existing);
+      if (!existing.cleanup) await existing.opening;
       return existing.eventEpoch ? { eventEpoch: existing.eventEpoch } : null;
     }
     const subscription = addRuntimeEventSubscription({
@@ -1625,8 +1622,12 @@ export function registerRuntimeBridge({
       cleanup: null,
     });
     const opening = openRuntimeEventSubscription(subscription, subscribe, fileWatchRuntimeKey);
-    openingRuntimeEventSubscriptions.set(subscription, opening);
-    return await opening;
+    subscription.opening = opening;
+    try {
+      return await opening;
+    } finally {
+      subscription.opening = null;
+    }
   };
 
   const openRuntimeEventSubscription = async (
@@ -3093,12 +3094,9 @@ export function registerRuntimeBridge({
       );
       const released = cleanupRuntimeEventSubscriptions(
         event.sender.id,
-        (subscription) => {
-          if (!subscription.requestKey.startsWith(prefix)) return false;
-          subscribeRetry.forget(event.sender.id, subscription.requestKey);
-          return true;
-        },
+        (subscription) => subscription.requestKey.startsWith(prefix),
       );
+      subscribeRetry.forget(event.sender.id, prefix);
       if (released > 0) {
         getMachineMainLogger().info("runtime_events.released", {
           webContentsId: event.sender.id,

@@ -796,11 +796,11 @@ size's maximum it points to a bigger size instead.
 image update all take their words from `shared/cloudComputerChange.ts`. The chat
 finds the change (`useCloudComputerChange`) in its own open grow card, then the
 lane's job, then the account's list: `status: "updating"` with no image update is a
-restart for a size or disk change (`cloudComputerRestartOf`, `sizeChange` on the lane
+restart for a size or disk change (`cloudComputerRestartOf`, `restart` on the lane
 computer). While one runs, no surface calls the computer asleep or gives a number of
 seconds. Only a disk grow promises "This chat continues by itself", because only its
 restart always continues what it stopped. After 10 minutes the strip says it takes
-longer than usual and offers **Connect now**. For a minute after the change, nothing
+longer than usual and, while the chat has no connection, offers **Connect now**. For a minute after the change, nothing
 asks for a message: DAEX on the computer still has to continue the turn.
 
 ### Sponsored cards and the Index (Free, behind a switch)

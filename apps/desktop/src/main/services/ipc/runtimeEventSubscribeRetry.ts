@@ -31,9 +31,13 @@ export function createRuntimeEventSubscribeRetry() {
   };
 
   return {
+    /** The stream is open again: a notice still waiting for it has nothing to say. */
     noteOpened(senderId: number, requestKey: string): void {
       const stream = streams.get(keyOf(senderId, requestKey));
-      if (stream) stream.openedAtMs = Date.now();
+      if (!stream) return;
+      stream.openedAtMs = Date.now();
+      if (stream.timer) clearTimeout(stream.timer);
+      stream.timer = null;
     },
 
     /** Counts a failed open (or an end right after one). Returns how many came in a row. */
@@ -47,12 +51,18 @@ export function createRuntimeEventSubscribeRetry() {
       return stream.failures;
     },
 
-    /** The window released its stream, or is gone: nothing waits for it. */
-    forget(senderId: number, requestKey: string): void {
-      const key = keyOf(senderId, requestKey);
-      const timer = streams.get(key)?.timer;
-      if (timer) clearTimeout(timer);
-      streams.delete(key);
+    /**
+     * The window released every stream whose request key starts with
+     * `requestKeyPrefix` (one that failed has no subscription left to release),
+     * or the window is gone (no prefix): nothing waits for them.
+     */
+    forget(senderId: number, requestKeyPrefix = ""): void {
+      const prefix = keyOf(senderId, requestKeyPrefix);
+      for (const [key, stream] of [...streams]) {
+        if (!key.startsWith(prefix)) continue;
+        if (stream.timer) clearTimeout(stream.timer);
+        streams.delete(key);
+      }
     },
 
     /** Runs `retry` once, after the wait the failures in a row call for. */

@@ -5,11 +5,10 @@ import {
   cloudComputerChangeText,
   openDiskGrowCardAt,
   type CloudComputerChange,
-  type CloudComputerRestart,
 } from "../../../shared/cloudComputerChange";
 import type { CloudLaneJobSnapshot } from "../../../shared/cloudLaneLife";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
-import type { AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { cloudComputerRestartSeenAt, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { noticeTone } from "../ui/notice/noticeTones";
 import { ComposerStrip } from "./ProviderSignInSlot";
 import { useChatMachineWake } from "./useChatMachineWake";
@@ -20,20 +19,6 @@ import { useChatMachineWake } from "./useChatMachineWake";
  * nothing asks for a message.
  */
 const CHANGE_SETTLE_MS = 60_000;
-
-/** When this window first saw a computer restart, by its id: every chat on it counts from the same moment. */
-const restartSeenAt = new Map<string, number>();
-
-function restartOf(computer: AdeCloudLaneComputer | null): { why: CloudComputerRestart; sinceMs: number } | null {
-  if (!computer) return null;
-  if (!computer.updating) {
-    restartSeenAt.delete(computer.instanceId);
-    return null;
-  }
-  const sinceMs = restartSeenAt.get(computer.instanceId) ?? Date.now();
-  restartSeenAt.set(computer.instanceId, sinceMs);
-  return { why: computer.sizeChange ? "size_change" : "update", sinceMs };
-}
 
 /** The planned change the chat's DAEX Cloud computer goes through now, and whether one just ended. */
 export function useCloudComputerChange(args: {
@@ -54,7 +39,9 @@ export function useCloudComputerChange(args: {
     growCardAtMs,
     job,
     // A computer that answers is back, whatever an older list read says.
-    restart: connected ? null : restartOf(computer),
+    restart: connected || !computer?.restart
+      ? null
+      : { why: computer.restart, sinceMs: cloudComputerRestartSeenAt(computer.instanceId) ?? nowMs },
     state: connected ? null : computer?.state ?? null,
     nowMs,
   });
@@ -80,7 +67,12 @@ export function useCloudComputerChange(args: {
 }
 
 /** Above the prompt box while the chat's computer goes through a planned change. */
-export function CloudComputerChangeStrip({ change, turnCut }: { change: CloudComputerChange; turnCut: boolean }) {
+export function CloudComputerChangeStrip({ change, turnCut, connected }: {
+  change: CloudComputerChange;
+  turnCut: boolean;
+  /** The chat has a link to the computer, so there is nothing to connect. */
+  connected: boolean;
+}) {
   const machine = useChatMachineWake();
   const [connecting, setConnecting] = useState(false);
   const tone = noticeTone(change.late ? "warning" : "info");
@@ -94,7 +86,7 @@ export function CloudComputerChangeStrip({ change, turnCut }: { change: CloudCom
       testId="cloud-computer-change-note"
       announce
     >
-      {change.late && machine.resting ? (
+      {change.late && !connected && !machine.gone ? (
         <button
           type="button"
           className="kit-btn ade-psi-button"

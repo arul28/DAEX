@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowsOutLineVertical, Broom } from "@phosphor-icons/react";
 import { formatCloudGb, percentOf } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
+import { cloudComputerRestartOf } from "../../../../shared/cloudComputerChange";
 import { cloudMacPhaseOf } from "../../../../shared/cloudMac";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
@@ -83,7 +84,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
           box={lane.machine}
           inspector
           storage={false}
-          updating={lane.state === "updating"}
+          restart={lane.machine ? cloudComputerRestartOf(lane.machine) : null}
           unavailable={lane.unavailable != null}
           deleting={lane.machine?.state === "deleting"}
         />

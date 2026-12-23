@@ -18,6 +18,7 @@ import { useNativeToolFeeds } from "./NativeToolFeedsContext";
 import { BRAND } from "../../../shared/brand";
 import { captureError } from "../../../shared/sentry/capture";
 import { savedAgoLabel } from "../../lib/adeCloudAccountRead";
+import { savedMentionSnapshot } from "../chat/cloudMentionSnapshotCache";
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
@@ -308,13 +309,9 @@ function RestingCloudToolSavedPreview({
 
     // Saved file tree index from the resting lane's mention snapshot (zero wake).
     const mentionFilesRead: Promise<{ files: string[]; truncated: boolean }> =
-      isFiles && machineKey && normalizedOrigin && typeof accountCall === "function"
-        ? accountCall({ call: "mentionSnapshot", machineKey, projectKey: normalizedOrigin, laneId })
-            .then((answer) => {
-              if (!answer?.ok || !answer.result || ("unchanged" in answer.result && answer.result.unchanged)) {
-                return { files: [], truncated: false };
-              }
-              const snap = "snapshot" in answer.result ? answer.result.snapshot : null;
+      isFiles && machineKey && normalizedOrigin
+        ? savedMentionSnapshot({ machineKey, projectKey: normalizedOrigin, laneId }, { waitMs: null })
+            .then((snap) => {
               const entry = snap?.files?.[laneId] ?? (snap?.files ? Object.values(snap.files)[0] : undefined);
               return { files: entry?.files ?? [], truncated: Boolean(entry?.truncated) };
             })

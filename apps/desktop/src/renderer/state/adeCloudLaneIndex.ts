@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../shared/cloudLaneLaunch";
-import { cloudComputerRestartOf } from "../../shared/cloudComputerChange";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "../../shared/cloudComputerChange";
 import { laneComputersOf, parseSavedLaneComputers, savedLaneComputers, type LaneComputer } from "../../shared/laneComputer";
 import { accountScopedCopy } from "./accountScopedStorage";
 import { CLOUD_MAC_NAME, cloudMacPhaseOf, type CloudMacPhase } from "../../shared/cloudMac";
@@ -58,9 +58,8 @@ export type AdeCloudRunnerComputer = {
   macPhase?: CloudMacPhase;
   unsupported?: CloudComputerAction[];
   unavailable?: true;
-  updating?: true;
   /** As on `LaneComputer`. */
-  sizeChange?: true;
+  restart?: CloudComputerRestart;
 };
 
 export type AdeCloudIndexState = IndexState;
@@ -177,14 +176,29 @@ function signature(
   runners: readonly AdeCloudRunnerComputer[],
 ): string {
   return [
-    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.updating ? 1 : 0, computer.sizeChange ? 1 : 0, computer.updateFailed ?? ""].join("\u0001")),
+    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.restart ?? "", computer.updateFailed ?? ""].join("\u0001")),
     ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.updating ? 1 : 0}\u0001${runner.sizeChange ? 1 : 0}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.restart ?? ""}`),
   ].join("\u0002");
+}
+
+/** When this window first read that a computer restarts, by its id. Gone with the first read that says it doesn't. */
+const restartSeenAtMs = new Map<string, number>();
+
+/** Since when a computer restarts, as this window knows it: every chat on it counts from the same moment. */
+export function cloudComputerRestartSeenAt(instanceId: string): number | null {
+  return restartSeenAtMs.get(instanceId) ?? null;
+}
+
+function noteRestarts(machines: readonly CloudMachine[]): void {
+  const restarting = new Set(machines.filter((machine) => cloudComputerRestartOf(machine)).map((machine) => machine.instanceId));
+  for (const instanceId of restartSeenAtMs.keys()) if (!restarting.has(instanceId)) restartSeenAtMs.delete(instanceId);
+  for (const instanceId of restarting) if (!restartSeenAtMs.has(instanceId)) restartSeenAtMs.set(instanceId, Date.now());
 }
 
 /** Records the lane and borrowed-runner computers of a good read of the account's computers. */
 export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
+  noteRestarts(machines);
   // One computer per lane, the same rule as the main process's follower: while
   // a move runs, the lane stays on the old computer.
   const computers = laneComputersOf(machines as readonly CloudLaneMachine[])
@@ -212,8 +226,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
         ...(macPhase ? { macPhase } : {}),
         ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
         ...(machine.unavailable ? { unavailable: true as const } : {}),
-        ...(restart ? { updating: true as const } : {}),
-        ...(restart === "size_change" ? { sizeChange: true as const } : {}),
+        ...(restart ? { restart } : {}),
       };
     })
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));

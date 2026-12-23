@@ -372,7 +372,17 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
 - **`clientSendId`:** an unconfirmed send keeps its id per chat and payload, so
   a retry never writes twice. The brain writes the id on the message
   (`user_message.clientSendId`); a pane that sees it treats the send as
-  delivered.
+  delivered. A steer's first row carries it too (`chat.steer` takes
+  `clientSendId`); its later rows name only the steer.
+- **A message to a busy chat** shows at Enter (`outgoingMessages.ts`), marked
+  "Sending…", where it will stay: in the conversation, or in the queue above the
+  box. It gives way to its row by send id or steer id. Several go out one after
+  another; one still waiting for its turn is saved to the chat's draft when the
+  window goes away, and Stop with "clear" takes it back.
+- **A row that does not come.** When a message has arrived and the chat does not
+  show it, the pane reads the chat's newest part again, up to four times
+  (`useChatFeedCatchUp.ts`). It also reads once each time the live feed says it
+  may have missed something.
 - A send that lost its answer holds the words up to two minutes (ten for
   another machine) while it checks the chat.
 

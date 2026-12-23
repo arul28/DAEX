@@ -1,6 +1,6 @@
 import type { CloudAccountState, CloudComputerStatus, CloudComputerVerdicts, CloudDiskUsage, CloudDiskUsageKind, CloudPrice } from "../../../../shared/adeCloud";
 import { cloudHoursLeftMilli, formatCloudDate } from "../../../../shared/adeCloud";
-import { cloudComputerRestartOf } from "../../../../shared/cloudComputerChange";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "../../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudRateNumber, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
 import type { CloudUnitWords } from "../../../../shared/cloudUnitWords";
@@ -306,12 +306,12 @@ export const countdownText = (ms: number): string => formatDurationMs(Math.max(1
  * power everywhere (`cloudLanePowerText`), "…" while it moves. Linux "Awake ·
  * Asleep · Waking…", a Mac "On · Starting… · Stopped".
  */
-export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; updating?: boolean; sizeChange?: boolean; unavailable?: boolean; deleting?: boolean }): string {
+export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; restart?: CloudComputerRestart | null; unavailable?: boolean; deleting?: boolean }): string {
   if (input.deleting) return "Deleting…";
   if (input.unavailable && input.power === "trouble") return CLOUD_COMPUTER_UNAVAILABLE_LABEL;
   // A Mac's words need a phase; one the list hasn't read yet still reads as a Mac.
   const phase = input.os === "mac" ? input.macPhase ?? "stopped" : null;
-  const word = cloudLanePowerText(input.power, phase, input.updating, input.sizeChange);
+  const word = cloudLanePowerText(input.power, phase, input.restart);
   return input.power === "waking" || input.power === "stopping" ? `${word}…` : word;
 }
 

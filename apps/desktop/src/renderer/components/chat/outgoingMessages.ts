@@ -19,6 +19,9 @@ import type {
   AgentChatEventEnvelope,
   AgentChatFileRef,
 } from "../../../shared/types/chat";
+import { flushSync } from "react-dom";
+import { APP_WILL_QUIT_EVENT } from "../../../shared/appWillQuit";
+import { isSettledSteerDeliveryState } from "../../../shared/chatTranscript";
 import { OUTGOING_MESSAGE_METADATA_KEY } from "../../../shared/chatUserMessageStatus";
 import { userMessageVisibleText } from "./chatRuntimeState";
 
@@ -44,10 +47,11 @@ export type OutgoingMessage = {
   /** `sent`: the chat's computer took it, and its row is on the way. */
   state: "sending" | "sent";
   steerId: string | null;
-  /** The person took it back before the chat's computer answered. */
-  cancelled: boolean;
-  /** Rows with these words that were there at Enter (`userMessageRowId`): never this message. */
-  before: ReadonlySet<string>;
+  /**
+   * Taken back before the chat's computer answered: by its own X, which drops
+   * it, or by Stop, which gives the words back unless the chat has them.
+   */
+  takenBackBy: "cancel" | "stop" | null;
 };
 
 const NONE: readonly OutgoingMessage[] = [];
@@ -77,6 +81,29 @@ export function patchOutgoingMessage(sessionId: string, clientSendId: string, pa
   const current = outgoingMessagesOf(sessionId);
   if (!current.some((message) => message.clientSendId === clientSendId)) return;
   write(sessionId, current.map((message) => (message.clientSendId === clientSendId ? { ...message, ...patch } : message)));
+}
+
+/**
+ * A send that repeats one still in doubt goes out under that one's id, so the
+ * chat's computer sees one message. The list then holds one too.
+ */
+export function renameOutgoingMessage(sessionId: string, clientSendId: string, earlierId: string): void {
+  const current = outgoingMessagesOf(sessionId);
+  if (!current.some((message) => message.clientSendId === clientSendId)) return;
+  write(sessionId, current.flatMap((message) => {
+    if (message.clientSendId === earlierId) return [];
+    return [message.clientSendId === clientSendId ? { ...message, clientSendId: earlierId } : message];
+  }));
+}
+
+/** Stop also clears the chat's queue, so what has not reached it yet is taken back too. */
+export function takeBackSendingMessages(sessionId: string): void {
+  const taken = new Set(outgoingMessagesOf(sessionId)
+    .flatMap((message) => (message.state === "sending" && !message.takenBackBy ? [message.clientSendId] : [])));
+  if (taken.size === 0) return;
+  write(sessionId, outgoingMessagesOf(sessionId)
+    .map((message) => (taken.has(message.clientSendId) ? { ...message, takenBackBy: "stop" } : message)));
+  keepWaitingSends((clientSendId) => taken.has(clientSendId));
 }
 
 export function dropOutgoingMessages(sessionId: string, clientSendIds: ReadonlySet<string>): void {
@@ -118,6 +145,37 @@ export function takeChatSendTurn(sessionId: string): { turn: Promise<void>; done
   };
 }
 
+/* ── A send that waits for its turn, and then does not go ── */
+
+/** By send id, oldest first. */
+const waitingSends = new Map<string, () => void>();
+let watchesWindow = false;
+
+function keepWaitingSends(which: (clientSendId: string) => boolean): void {
+  for (const [clientSendId, keep] of [...waitingSends]) {
+    if (!which(clientSendId)) continue;
+    waitingSends.delete(clientSendId);
+    // Each one joins the draft the last one left: the box draws it before the next.
+    flushSync(keep);
+  }
+}
+
+/**
+ * A send that waits for its turn is in this window only. `keep` puts it back
+ * in its chat's draft when the window goes away first, or on Stop. The
+ * returned function ends the wait.
+ */
+export function keepWaitingSend(clientSendId: string, keep: () => void): () => void {
+  if (!watchesWindow) {
+    watchesWindow = true;
+    const keepAll = () => keepWaitingSends(() => true);
+    window.addEventListener("pagehide", keepAll);
+    window.addEventListener(APP_WILL_QUIT_EVENT, keepAll);
+  }
+  waitingSends.set(clientSendId, keep);
+  return () => { waitingSends.delete(clientSendId); };
+}
+
 /* ── The message and its row ── */
 
 /** Names a message's row: every row of one steer (queued, then delivered) is the same message. */
@@ -139,7 +197,8 @@ export function rowsWithWords(events: readonly AgentChatEventEnvelope[], text: s
  * The messages the transcript does not show yet, oldest first. A row is a
  * message's by its send id or its steer id. A host older than steer send ids
  * writes neither before it answers: then the first new row with the same words
- * is the oldest such message, one row for one message.
+ * is the oldest such message, one row for one message. A steer whose first row
+ * names its send is that send's in every later row too.
  */
 export function openOutgoingMessages(
   messages: readonly OutgoingMessage[],
@@ -148,14 +207,17 @@ export function openOutgoingMessages(
   if (messages.length === 0) return NONE;
   const sendIds = new Set<string>();
   const steerIds = new Set<string>();
+  const namedSteerIds = new Set<string>();
   const unnamed = new Map<string, string>();
   for (const envelope of events) {
     const { event } = envelope;
     if (event.type !== "user_message") continue;
     const steerId = event.steerId?.trim();
     if (steerId) steerIds.add(steerId);
-    if (event.clientSendId) sendIds.add(event.clientSendId);
-    else unnamed.set(userMessageRowId(envelope, event), userMessageVisibleText(event));
+    if (event.clientSendId) {
+      sendIds.add(event.clientSendId);
+      if (steerId) namedSteerIds.add(steerId);
+    } else if (!steerId || !namedSteerIds.has(steerId)) unnamed.set(userMessageRowId(envelope, event), userMessageVisibleText(event));
   }
   const isNamed = (message: OutgoingMessage): boolean => (
     sendIds.has(message.clientSendId) || (message.steerId != null && steerIds.has(message.steerId))
@@ -165,7 +227,7 @@ export function openOutgoingMessages(
   const open = messages.filter((message) => {
     if (isNamed(message)) return false;
     for (const [rowId, text] of unnamed) {
-      if (text !== message.text || message.before.has(rowId)) continue;
+      if (text !== message.text || rowsBeforeSend.get(message.clientSendId)?.has(rowId)) continue;
       unnamed.delete(rowId);
       return false;
     }
@@ -174,9 +236,37 @@ export function openOutgoingMessages(
   return open.length === messages.length ? messages : open;
 }
 
+/** The steer a send became, while no agent has it: a cancel can still take it back. By the row that names the send. */
+export function waitingSteerOfSend(events: readonly AgentChatEventEnvelope[], clientSendId: string): string | null {
+  const steerId = events.reduce<string | null>((found, { event }) => (
+    event.type === "user_message" && event.clientSendId === clientSendId ? event.steerId?.trim() || null : found
+  ), null);
+  if (!steerId) return null;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const { event } = events[index]!;
+    if (event.type !== "user_message" || event.steerId?.trim() !== steerId) continue;
+    return event.deliveryState && !isSettledSteerDeliveryState(event.deliveryState) ? steerId : null;
+  }
+  return null;
+}
+
+const bubbles = new WeakSet<AgentChatEventEnvelope>();
+
+/** The chat's own rows, and the bubbles after them of messages still on their way. */
+export function splitOutgoingBubbles(events: AgentChatEventEnvelope[]): {
+  transcript: AgentChatEventEnvelope[];
+  bubbles: AgentChatEventEnvelope[];
+} {
+  let end = events.length;
+  while (end > 0 && bubbles.has(events[end - 1]!)) end -= 1;
+  return end === events.length
+    ? { transcript: events, bubbles: [] }
+    : { transcript: events.slice(0, end), bubbles: events.slice(end) };
+}
+
 /** The message as the conversation's own bubble, until its row is there. */
 export function outgoingMessageEnvelope(message: OutgoingMessage): AgentChatEventEnvelope {
-  return {
+  const envelope: AgentChatEventEnvelope = {
     sessionId: message.sessionId,
     timestamp: message.timestamp,
     event: {
@@ -192,15 +282,8 @@ export function outgoingMessageEnvelope(message: OutgoingMessage): AgentChatEven
       ...(message.state === "sending" ? { metadata: { [OUTGOING_MESSAGE_METADATA_KEY]: true } } : {}),
     },
   };
-}
-
-/** The turn the newest rows belong to. */
-export function newestTurnId(events: readonly AgentChatEventEnvelope[]): string | null {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const turnId = (events[index]!.event as { turnId?: unknown }).turnId;
-    if (typeof turnId === "string" && turnId) return turnId;
-  }
-  return null;
+  bubbles.add(envelope);
+  return envelope;
 }
 
 /** Where a message to a busy chat shows once the chat has it (`OutgoingMessage.place`). */

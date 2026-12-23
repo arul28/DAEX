@@ -13,11 +13,13 @@ export type RuntimeEventWindowSubscription = {
    * so each one sees a restarted runtime, not only the one that subscribed.
    */
   eventEpoch: string | null;
+  /** While the runtime has not answered the subscribe yet: that answer. */
+  opening: Promise<unknown> | null;
 };
 
 type RuntimeEventWindowSubscriptionInput = Omit<
   RuntimeEventWindowSubscription,
-  "lastRequestedAtMs" | "eventEpoch"
+  "lastRequestedAtMs" | "eventEpoch" | "opening"
 >;
 
 // A renderer runs several independent event pumps at once (the active binding
@@ -160,6 +162,7 @@ export function createRuntimeEventSubscriptionRegistry() {
       ...input,
       lastRequestedAtMs: Date.now(),
       eventEpoch: null,
+      opening: null,
     };
     const bySender = subscriptions.get(input.sender.id) ??
       new Map<string, RuntimeEventWindowSubscription>();

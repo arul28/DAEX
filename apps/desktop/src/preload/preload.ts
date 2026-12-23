@@ -2701,13 +2701,11 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
     isDisconnected: (targetId) => (isAdeCloudTargetId(targetId) ? Promise.resolve(true) : gate.isDisconnected(targetId)),
     // The resting list comes from the window's rows, which follow a new link a
     // moment later: an open link decides over it.
-    isOffline: (targetId) => (
-      isAdeCloudTargetId(targetId)
-        || savedChatsMachineKey(targetId) != null
-        || (restingCloudTargets.has(targetId) && !gate.isConnected(targetId))
-        ? Promise.resolve(true)
-        : gate.isOffline(targetId)
-    ),
+    async isOffline(targetId) {
+      if (isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null) return true;
+      if (await gate.isConnected(targetId)) return gate.isOffline(targetId);
+      return restingCloudTargets.has(targetId) || gate.isOffline(targetId);
+    },
     isConnected: (targetId) => gate.isConnected(targetId),
   };
 }

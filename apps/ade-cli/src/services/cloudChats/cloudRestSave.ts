@@ -1189,7 +1189,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           ]);
           // A kind (or the models) that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
-          const complete = read?.complete === true && models != null;
+          // An empty list is one too: an agent that starts slowly leaves it so, and a computer with a chat has a model.
+          const complete = read?.complete === true && Boolean(models?.length);
           if (!read || (!complete && state.mentions?.[key] != null)) return;
           const lanes = await runtimeLanes(runtime);
           if (!lanes) return;
@@ -1205,7 +1206,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!listed) return;
             files[lane.id] = listed;
           }
-          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, ...(models ? { models } : {}) });
+          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, ...(models?.length ? { models } : {}) });
           const { savedAt: _savedAt, ...shape } = snapshot;
           const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
           if (state.mentions?.[key] === hash || !idle() || timeLeft() <= 0) return;

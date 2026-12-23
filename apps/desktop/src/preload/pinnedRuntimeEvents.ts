@@ -460,7 +460,11 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       state.inFlight = false;
       if (state.repollWhenDone) {
         state.repollWhenDone = false;
-        if (delay != null) delay = 0;
+        // Also for a poll that just parked: the news that asked for this
+        // re-read may be the link it parked for. A machine that is still
+        // offline parks it again.
+        state.parked = false;
+        delay = 0;
       }
       if (!state.cancelled && delay != null) {
         state.timer = setTimeout(() => {
@@ -817,7 +821,8 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       state.inFlight = false;
       if (state.repollWhenDone) {
         state.repollWhenDone = false;
-        if (nextDelayMs != null) nextDelayMs = 0;
+        state.parked = false;
+        nextDelayMs = 0;
       }
       if (nextDelayMs != null) {
         schedulePinnedPtyEventPoll(state, nextDelayMs);
@@ -907,16 +912,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
    * between a catch-up and a re-anchor, as after any failed poll.
    */
   const resumePinnedRuntimeEventPumps = (targetId: string): void => {
-    for (const state of [...pinnedRuntimeEventPumps.values()]) {
-      if (!state.parked || state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
-      state.parked = false;
-      pollPinnedRuntimeEventsNow(state);
-    }
-    for (const state of [...pinnedPtyEventStates.values()]) {
-      if (!state.parked || state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
-      state.parked = false;
-      repollPinnedPtyEventsNow(state);
-    }
+    repollPinnedRuntimeEventPumps(targetId, (state) => state.parked);
   };
 
   /**
@@ -925,14 +921,17 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
    * polls failed meanwhile would otherwise wait up to
    * `PINNED_RUNTIME_EVENT_FAILURE_MAX_POLL_MS`.
    */
-  const repollPinnedRuntimeEventPumps = (targetId: string): void => {
+  const repollPinnedRuntimeEventPumps = (
+    targetId: string,
+    only: (state: { parked: boolean }) => boolean = () => true,
+  ): void => {
     for (const state of [...pinnedRuntimeEventPumps.values()]) {
-      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
+      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId || !only(state)) continue;
       state.parked = false;
       pollPinnedRuntimeEventsNow(state);
     }
     for (const state of [...pinnedPtyEventStates.values()]) {
-      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
+      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId || !only(state)) continue;
       state.parked = false;
       if (state.inFlight) state.repollWhenDone = true;
       else repollPinnedPtyEventsNow(state);

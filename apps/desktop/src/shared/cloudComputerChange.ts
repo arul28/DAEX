@@ -1,8 +1,8 @@
 /**
  * What a DAEX Cloud computer goes through on purpose while its chats can't be
- * reached: a disk grow, a new size, a move, or a new image. Every surface
- * takes its words from here, so none of them calls it asleep, says how many
- * seconds it takes, or asks for a message when the chat goes on by itself.
+ * reached: a disk grow, a new size, a move, or a new image. The chat takes its
+ * words from here, so it never calls the computer asleep, says how many
+ * seconds it takes, or asks for a message when it goes on by itself.
  * Pure: no React, no store.
  */
 
@@ -81,12 +81,21 @@ export function cloudComputerChange(input: {
   return restart ? change(restart.why === "update" ? "update" : "restart", restart.sinceMs) : null;
 }
 
-const CHANGE_WORDS: Record<CloudComputerChangeKind, { doing: string; late: string }> = {
-  grow: { doing: "Growing the disk.", late: "Growing the disk is taking longer than usual." },
-  size: { doing: "Changing this computer's size.", late: "The size change is taking longer than usual." },
-  move: { doing: "Moving this chat to a new computer.", late: "The move is taking longer than usual." },
-  update: { doing: "Updating this computer.", late: "The update is taking longer than usual." },
-  restart: { doing: "This computer is restarting for a size or disk change.", late: "This computer's restart is taking longer than usual." },
+/** The change on the chat's working line, while messages wait for the computer. */
+export const CLOUD_COMPUTER_CHANGE_LABEL: Record<CloudComputerChangeKind, string> = {
+  grow: "Growing the disk…",
+  size: "Changing the computer's size…",
+  move: "Moving to the new computer…",
+  update: "Updating and waking the computer…",
+  restart: "Restarting the computer…",
+};
+
+const CHANGE_WORDS: Record<CloudComputerChangeKind, { doing: string; back: string; late: string }> = {
+  grow: { doing: "Growing the disk.", back: "The computer is usually back in a few minutes.", late: "Growing the disk is taking longer than usual." },
+  size: { doing: "Changing this computer's size.", back: "It is usually back in a few minutes.", late: "The size change is taking longer than usual." },
+  move: { doing: "Moving this chat to a new computer.", back: "This usually takes a few minutes.", late: "The move is taking longer than usual." },
+  update: { doing: "Updating this computer.", back: "It is usually back in a few minutes.", late: "The update is taking longer than usual." },
+  restart: { doing: "This computer is restarting for a size or disk change.", back: "It is usually back in a few minutes.", late: "This computer's restart is taking longer than usual." },
 };
 
 /** The change in one or two sentences, and shorter for a narrow box. `turnCut`: the chat's last turn has no end. */
@@ -101,5 +110,5 @@ export function cloudComputerChangeText(change: CloudComputerChange, turnCut: bo
   }
   return goesOn
     ? { long: `${words.doing} This chat continues by itself, usually in a few minutes.`, short: `${words.doing} This chat continues by itself.` }
-    : { long: `${words.doing} The computer is usually back in a few minutes.`, short: `${words.doing} Usually a few minutes.` };
+    : { long: `${words.doing} ${words.back}`, short: words.doing };
 }

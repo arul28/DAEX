@@ -43,6 +43,29 @@ export function agentWorkedSince(events: readonly AgentChatEventEnvelope[], sinc
   return false;
 }
 
+/**
+ * One read at a time for each chat, and one more after it for everything that
+ * asked meanwhile. A feed that comes back after a gap can ask many times at
+ * once, and each read merges the chat's whole end again.
+ */
+export function oneReadAtATime(read: (sessionId: string) => Promise<boolean>): (sessionId: string) => Promise<boolean> {
+  const running = new Map<string, { now: Promise<boolean>; next: Promise<boolean> | null }>();
+  const start = (sessionId: string): Promise<boolean> => {
+    const entry = { now: read(sessionId).catch(() => false), next: null as Promise<boolean> | null };
+    running.set(sessionId, entry);
+    void entry.now.then(() => {
+      if (!entry.next) running.delete(sessionId);
+    });
+    return entry.now;
+  };
+  return (sessionId) => {
+    const entry = running.get(sessionId);
+    if (!entry) return start(sessionId);
+    entry.next ??= entry.now.then(() => start(sessionId));
+    return entry.next;
+  };
+}
+
 const NOTHING_WAITS: readonly CloudChatQueuedMessage[] = [];
 
 export function useChatFeedCatchUp(args: {

@@ -1,4 +1,5 @@
 import { Package, SunHorizon, Trash } from "@phosphor-icons/react";
+import type { CloudComputerRestart } from "../../../shared/cloudComputerChange";
 import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -37,13 +38,13 @@ export type CloudLaneMenu = {
   life: LaneMenuAction[];
 };
 
-function restLabel(power: CloudLanePower, mac: boolean, restart: { updating?: true; sizeChange?: true } | null): string {
+function restLabel(power: CloudLanePower, mac: boolean, restart: CloudComputerRestart | undefined): string {
   const noun = mac ? "Mac" : "Computer";
   switch (power) {
     case "asleep":
       return mac ? "Mac is stopped" : "Computer is asleep";
     case "waking":
-      if (restart?.updating) return `${noun} is ${restart.sizeChange ? "restarting" : "updating"}`;
+      if (restart) return `${noun} is ${restart === "size_change" ? "restarting" : "updating"}`;
       return mac ? "Mac is starting" : "Computer is waking";
     case "stopping":
       return mac ? "Mac is stopping" : "Computer is going to sleep";
@@ -135,7 +136,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
   }
   return {
     rest: atRest ? "asleep" : null,
-    label: restLabel(power, mac, computer),
+    label: restLabel(power, mac, computer?.restart),
     canManage: computer != null,
     wake: atRest && startable
       ? action("cloud-wake", mac ? `Start ${CLOUD_MAC_NAME}` : "Wake computer", SunHorizon, () => {

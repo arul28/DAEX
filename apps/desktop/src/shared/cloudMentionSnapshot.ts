@@ -107,7 +107,11 @@ const readPaths = (value: unknown): string[] =>
 const list = (value: unknown): Record<string, unknown>[] =>
   Array.isArray(value) ? value.map(record).filter((entry) => entry != null) : [];
 
-/** One model as saved: without its empty fields, and without the texts that no menu row shows. */
+/**
+ * One model as saved: without its empty fields, and without the texts that no
+ * menu row shows. Its other fields go as they are, also ones this build does
+ * not know: a picker reads a model's whole catalog row.
+ */
 function readModel(value: Record<string, unknown>): AgentChatModelCatalogModel | null {
   const id = label(value.id, MAX_ID);
   const displayName = label(value.displayName);

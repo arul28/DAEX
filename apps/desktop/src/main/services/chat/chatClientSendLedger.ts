@@ -37,8 +37,8 @@ export function normalizeClientSendId(value: unknown): string | null {
  * own time is as good, and two computers' clocks can differ by a few seconds.
  */
 const HELD_SEND_MIN_MS = 5_000;
-/** Longer than any wake or start wait: a send time older than this is a client clock that is off. */
-const HELD_SEND_MAX_MS = 60 * 60_000;
+/** The account keeps a queued message a day (`CLOUD_CHAT_MESSAGE_TTL_MS`): a send time older than that is a client clock that is off. */
+const HELD_SEND_MAX_MS = 25 * 60 * 60_000;
 
 /**
  * The person's send time to write on the message (`user_message.sentAt`), or
@@ -72,16 +72,11 @@ export type ClientSendLedger = {
   messageWrittenAt(sessionId: string): number | null;
   /**
    * The running send's id for this chat, once: the first person's message it
-   * writes carries the id (`user_message.clientSendId`). Null outside a send
-   * with an id, for another chat, or after the first claim.
+   * writes carries the id (`user_message.clientSendId`), and `sentAt` for a
+   * send that was held (the `extras` of `run`). Null outside a send with an
+   * id, for another chat, or after the first claim.
    */
-  claimSendId(sessionId: string): string | null;
-  /**
-   * The running send's `sentAt` for this chat (the `extras` of `run`), read
-   * with the claim of its id so it lands on the same message. Null outside a
-   * send, for another chat, or for a send that was not held.
-   */
-  sentAtOf(sessionId: string): string | null;
+  claimSend(sessionId: string): { clientSendId: string; sentAt: string | null } | null;
   /**
    * The running send for this chat goes out as the steer `steerId` (the first
    * steer it makes; another client's queued steer it may deliver is not it).
@@ -96,6 +91,8 @@ export type ClientSendLedger = {
    * into a turn before the send returns.
    */
   claimSteerSend(sessionId: string, steerId: string): { clientSendId: string; sentAt: string | null } | null;
+  /** The steer `steerId` reached the agent: its send is taken, also when the call for it fails after this. */
+  noteSteerDelivered(sessionId: string, steerId: string): void;
   /** Runs `work` outside any send, so a message it writes (a `/compact` before the send) is not the send's. */
   outsideSend<T>(work: () => T): T;
 };
@@ -120,10 +117,12 @@ type SendScope = {
   steerId: string | null;
   /** Its message is that steer's row, not one of its own. */
   wroteSteerRow: boolean;
+  /** The agent got that steer (`noteSteerDelivered`). */
+  steerDelivered: boolean;
 };
 
-/** Steers whose first row has not been written yet; far more than any chat holds at once. */
-const MAX_UNCLAIMED_STEERS = 256;
+/** The newest steers, whose rows can still come; far more than any chat holds at once. */
+const MAX_STEERS = 256;
 
 type LedgerEntry =
   | { state: "running"; settled: Promise<void> }
@@ -184,16 +183,18 @@ export function createClientSendLedger(options: {
       }
       let settle = (): void => {};
       put(key, { state: "running", settled: new Promise<void>((resolve) => { settle = resolve; }) });
-      const scope: SendScope = { sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false };
+      const scope: SendScope = { sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false, steerDelivered: false };
       try {
         const value = await scopes.run(scope, send);
         if (extras?.taken?.(value) === false) entries.delete(key);
         else put(key, { state: "taken", at: now(), result: { value } });
         return value;
       } catch (error) {
-        // A steer that failed after its row showed left that row as failed:
-        // nothing took the message, so the same id can go again.
-        if (scope.writtenAt != null && !scope.wroteSteerRow) put(key, { state: "taken", at: now(), result: null });
+        // A steer that failed before the agent got it left its row as failed:
+        // nothing took the message, so the same id can go again. One the agent
+        // got first (Codex can start a queued message before it answers the
+        // call that queued it) is taken, whatever the call said.
+        if (scope.steerDelivered || (scope.writtenAt != null && !scope.wroteSteerRow)) put(key, { state: "taken", at: now(), result: null });
         else entries.delete(key);
         throw error;
       } finally {
@@ -211,15 +212,11 @@ export function createClientSendLedger(options: {
       const scope = scopes.getStore();
       return scope && scope.sessionId === sessionId ? scope.writtenAt : null;
     },
-    claimSendId(sessionId) {
+    claimSend(sessionId) {
       const scope = scopes.getStore();
       if (!scope || scope.sessionId !== sessionId || scope.claimed) return null;
       scope.claimed = true;
-      return scope.id;
-    },
-    sentAtOf(sessionId) {
-      const scope = scopes.getStore();
-      return scope && scope.sessionId === sessionId ? scope.sentAt : null;
+      return { clientSendId: scope.id, sentAt: scope.sentAt };
     },
     noteSteer(sessionId, steerId) {
       const scope = scopes.getStore();
@@ -227,17 +224,22 @@ export function createClientSendLedger(options: {
       scope.steerId = steerId;
       steers.set(steerId, scope);
       for (const oldest of steers.keys()) {
-        if (steers.size <= MAX_UNCLAIMED_STEERS) break;
+        if (steers.size <= MAX_STEERS) break;
         steers.delete(oldest);
       }
     },
     claimSteerSend(sessionId, steerId) {
       const scope = steers.get(steerId);
-      if (!scope || scope.sessionId !== sessionId) return null;
-      steers.delete(steerId);
+      if (!scope || scope.sessionId !== sessionId || scope.wroteSteerRow) return null;
       scope.claimed = true;
       scope.wroteSteerRow = true;
+      // Also for a row the provider's stream wrote, outside this send's own calls.
+      scope.writtenAt ??= now();
       return { clientSendId: scope.id, sentAt: scope.sentAt };
+    },
+    noteSteerDelivered(sessionId, steerId) {
+      const scope = steers.get(steerId);
+      if (scope?.sessionId === sessionId) scope.steerDelivered = true;
     },
     outsideSend(work) {
       return scopes.exit(work);

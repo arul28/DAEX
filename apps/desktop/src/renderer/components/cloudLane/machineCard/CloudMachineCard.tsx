@@ -9,7 +9,7 @@ import {
   type CloudComputerStatus,
   type CloudIdleCleanupEntry,
 } from "../../../../shared/adeCloud";
-import { cloudComputerRestartOf } from "../../../../shared/cloudComputerChange";
+import type { CloudComputerRestart } from "../../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
@@ -83,7 +83,7 @@ export type CloudMachineFacts = {
   box: CloudLaneMachine | null;
   status: CloudComputerStatus | null;
   account: CloudAccountState | null;
-  updating?: boolean;
+  restart?: CloudComputerRestart | null;
   unavailable?: boolean;
   /** Its deletion is under way: it reads "Deleting…" and is never read live. */
   deleting?: boolean;
@@ -91,7 +91,7 @@ export type CloudMachineFacts = {
 
 /** The state word every part of the card shares. */
 function stateWordOf(facts: CloudMachineFacts): string {
-  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, sizeChange: cloudComputerRestartOf(facts.box) === "size_change", unavailable: facts.unavailable, deleting: facts.deleting });
+  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, restart: facts.restart, unavailable: facts.unavailable, deleting: facts.deleting });
 }
 
 /** "X-Large Linux" / "DAEX Cloud Mac", its specs, and the size icon's tier. */
@@ -678,7 +678,7 @@ export function CloudMachineHeroLive({
   box: boxHint = null,
   inspector = false,
   storage = true,
-  updating,
+  restart,
   unavailable,
   deleting = false,
 }: {
@@ -691,7 +691,7 @@ export function CloudMachineHeroLive({
   inspector?: boolean;
   /** Off where the surface shows its own disk breakdown (Settings' look inside). */
   storage?: boolean;
-  updating?: boolean;
+  restart?: CloudComputerRestart | null;
   unavailable?: boolean;
   deleting?: boolean;
 }) {
@@ -702,7 +702,7 @@ export function CloudMachineHeroLive({
   const read = useCloudComputerStatus(instanceId);
   useOpenOnlyLivePoll(read.refresh, !deleting && (power === "awake" || power === "waking"));
   const now = useCardClock(30_000);
-  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, updating, unavailable, deleting };
+  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, restart, unavailable, deleting };
   return (
     <div className="adecm-card adecm-embed" data-os={os}>
       <CloudMachineHero

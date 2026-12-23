@@ -26,8 +26,11 @@ registerAccountOwnedCache("cloudMentionSnapshotCache", () => {
   entries.clear();
 });
 
-/** Where a resting chat's saved menu is: its computer, project and lane, from its saved copy. */
-export function restingMentionAddress(sessionId: string): { machineKey: string; projectKey: string; laneId: string | null } | null {
+/** Where a resting computer's saved menu is: its computer, project and lane. */
+type MentionAddress = { machineKey: string; projectKey: string; laneId: string | null };
+
+/** The address of a resting chat's menu, from its saved copy. */
+export function restingMentionAddress(sessionId: string): MentionAddress | null {
   const location = savedChatLocationForSession(sessionId);
   const projectKey = location?.row.projectKey?.trim();
   if (!location || !projectKey) return null;
@@ -49,7 +52,15 @@ export async function restingMentionSnapshot(
   options: { waitMs?: number | null } = {},
 ): Promise<{ snapshot: CloudMentionSnapshot; laneId: string | null } | null> {
   const address = restingMentionAddress(sessionId);
-  if (!address) return null;
+  const snapshot = address && await savedMentionSnapshot(address, options);
+  return address && snapshot ? { snapshot, laneId: address.laneId } : null;
+}
+
+/** The same for a computer, project and lane. */
+export async function savedMentionSnapshot(
+  address: MentionAddress,
+  options: { waitMs?: number | null } = {},
+): Promise<CloudMentionSnapshot | null> {
   // Another account in this window starts empty: it never sees the last one's file names.
   const stamp = accountReadStamp();
   const key = `${stamp.scope ?? "signed-out"}\n${stamp.generation}\n${address.machineKey}\n${address.projectKey}\n${address.laneId ?? ""}`;
@@ -79,6 +90,5 @@ export async function restingMentionSnapshot(
   const pending = entry.inFlight;
   const snapshot = entry.snapshot ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
   // The account changed during the wait: the answer is the last account's.
-  if (!isAccountReadCurrent(stamp)) return null;
-  return snapshot ? { snapshot, laneId: address.laneId } : null;
+  return isAccountReadCurrent(stamp) ? snapshot : null;
 }

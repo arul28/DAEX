@@ -868,6 +868,9 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                 </div>
               )}
 
+              {/* The computer can't be asked, and its last known list may be short */}
+              {atModelsNote && <div role="note" className="px-3 py-2 text-[11px] text-fg/40">{atModelsNote}</div>}
+
               {/* Empty state */}
               {emptyMessage && <div className="px-3 py-2 text-[11px] text-fg/30">{emptyMessage}</div>}
 
@@ -1179,10 +1182,6 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                   className="ml-auto shrink-0 font-normal text-fg/45 no-underline hover:text-fg/85"
                 />
               ) : null}
-              {/* The computer can't be asked, and its last known list may be short */}
-              {atModelsNote && (
-                <div role="note" className="px-3.5 py-2 text-[11px] text-fg/40">{atModelsNote}</div>
-              )}
             </div>
           </motion.div>
         )}

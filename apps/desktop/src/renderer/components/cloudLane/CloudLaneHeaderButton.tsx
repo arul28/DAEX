@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { idleCleanupWhen, type CloudIdleCleanupEntry } from "../../../shared/adeCloud";
+import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
@@ -53,7 +54,7 @@ type CloudPillSubject =
 
 function subjectComputer(subject: CloudPillSubject): Pick<
   AdeCloudLaneComputer,
-  "instanceId" | "machineKey" | "state" | "os" | "macPhase" | "unsupported" | "unavailable" | "updating" | "sizeChange"
+  "instanceId" | "machineKey" | "state" | "os" | "macPhase" | "unsupported" | "unavailable" | "restart"
 > {
   return subject.kind === "lane" ? subject.computer : subject.runner;
 }
@@ -151,7 +152,7 @@ function CloudComputerHeaderPill({
   const settling = power === "waking" || power === "stopping";
   const baseStateWord = deletingRunner
     ? "Deleting…"
-    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, updating: computer.updating === true, sizeChange: computer.sizeChange === true, unavailable: computer.unavailable === true });
+    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, restart: computer.restart, unavailable: computer.unavailable === true });
   const stateWord = !deletingRunner && jobTransitioning && activeJob
     ? activeJob.phase === "waiting"
       ? "Changes when idle"
@@ -327,7 +328,7 @@ function CloudLaneStatusMenu({
   const startable = !deletingRunner && (mac
     ? (power === "asleep" || (macPhase === "start_failed" && power === "trouble")) && !box?.unavailable && !computer.unavailable
     : power === "asleep");
-  const updating = box?.update?.state === "updating" || box?.status === "updating" || computer.updating === true;
+  const restart = cloudComputerRestartOf(box) ?? computer.restart ?? null;
   const clearable = clearableGbOf(box?.diskUsage);
 
   const { run } = menu;
@@ -463,7 +464,7 @@ function CloudLaneStatusMenu({
               box,
               status: read.status,
               account,
-              updating,
+              restart,
               unavailable: box?.unavailable != null || computer.unavailable === true,
             }}
             model={model}

@@ -1,6 +1,7 @@
 import { resolveUsageLimitResumeState } from "./usageLimitResumeState";
 import { usageLimitResumeRowStatus } from "./usageLimitResumePresentation";
 import type { AgentChatUsageLimitResume } from "./types/chat";
+import type { CloudComputerRestart } from "./cloudComputerChange";
 import type { SessionActivityReport, TerminalSessionSummary } from "./types/sessions";
 import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 import { isReportFromTurn } from "./sessionActivity";
@@ -696,10 +697,9 @@ export const RESTARTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WA
 export function wakingStatusPresentation(
   computerState: string | undefined,
   os: string | undefined,
-  updating?: boolean,
-  sizeChange?: boolean,
+  restart?: CloudComputerRestart,
 ): SessionStatusPresentation {
-  if (updating) return sizeChange ? RESTARTING_STATUS_PRESENTATION : UPDATING_STATUS_PRESENTATION;
+  if (restart) return restart === "size_change" ? RESTARTING_STATUS_PRESENTATION : UPDATING_STATUS_PRESENTATION;
   if (computerState === "running") return CONNECTING_STATUS_PRESENTATION;
   if (os === "mac") return STARTING_STATUS_PRESENTATION;
   return WAKING_STATUS_PRESENTATION;
