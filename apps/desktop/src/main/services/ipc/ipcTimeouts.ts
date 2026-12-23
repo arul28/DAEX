@@ -1,4 +1,6 @@
 import { goneTargetMachineKey } from "../machines/goneTargets";
+import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCallRouter";
+import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
@@ -9,6 +11,7 @@ import {
   LOCAL_RUNTIME_IPC_ACTION_REGISTRY_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_EVENT_POLL_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_PROJECT_COMPLETION_TIMEOUT_MS,
+  LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS,
   LOCAL_RUNTIME_SYNC_STATUS_IPC_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
   CURSOR_LOGIN_IPC_TIMEOUT_MS,
@@ -277,21 +280,38 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
   // queries the account directory (with 401 retry), which after sleep/wake can
   // exceed the 30 s default IPC timer (`ADE-DESKTOP-7F`).
   if (channel === IPC.accountListMachines) return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
-  // Scout (`bots.call` / `bots.adoptChat`) routes either to this computer's
-  // brain (`callSync` — needs cold-start + 30 s sync headroom), a connected
-  // remote machine (retryable action budget), or a resting DAEX Cloud scout
-  // whose home must wake and pair first (`REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS`).
+  // Scout (`bots.call` / `bots.adoptChat`) routes directly to the scout's home
+  // without registering a project: never pad it with the 4.5-minute project
+  // setup budget. Size each IPC timer monotonically above connect + inner RPC
+  // timeout (with room for one remote reconnect retry), keeping the 12-minute
+  // bootstrap budget only for cloud calls that may wake or provision a VM.
   if (channel === IPC.botsCall) {
+    const request = args[0];
+    const method = isRecord(request) && typeof request.method === "string" ? request.method.trim() : "";
     const target = args[1];
     const isCloudHome = isRecord(target)
       && typeof target.cloudInstanceId === "string"
       && target.cloudInstanceId.trim().length > 0;
-    return isCloudHome
-      ? REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS
-      : Math.max(LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS, REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS);
+    const rpcTimeoutMs = botsCallRpcTimeoutMs(method, isRecord(request) ? request.args : undefined);
+    if (rpcTimeoutMs >= REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS) {
+      return rpcTimeoutMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS;
+    }
+    const retryHeadroomMs = Math.min(rpcTimeoutMs, 60_000);
+    if (isCloudHome) {
+      return BOTS_CALL_NON_WAKING_METHODS.has(method)
+        ? Math.max(REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS, rpcTimeoutMs + retryHeadroomMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS)
+        : REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS;
+    }
+    return Math.max(
+      LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS + rpcTimeoutMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+      rpcTimeoutMs + retryHeadroomMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+    );
   }
   if (channel === IPC.botsAdoptChat) {
-    return Math.max(LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS, REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS);
+    return Math.max(
+      LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS + BOTS_CALL_WRITE_TIMEOUT_MS + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+      REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS,
+    );
   }
   if (channel === IPC.localRuntimeListActionRegistry) return LOCAL_RUNTIME_IPC_ACTION_REGISTRY_TIMEOUT_MS;
   if (channel === IPC.localRuntimeStreamEvents) return LOCAL_RUNTIME_IPC_EVENT_POLL_TIMEOUT_MS;

@@ -1671,7 +1671,7 @@ export function createFederatedWebAdapter({
         const result = await machinesOverrides.connect(machineKey);
         if (!result.ok) throw markExpected(new Error(result.message), "network");
       },
-      callRemote: async (targetId, params) => {
+      callRemote: async (targetId, params, options) => {
         // A saved machine this tab has not dialed yet: a background dial, never
         // undoing the person's Disconnect. One that does not answer is off.
         if (manager.getClient(targetId)?.getStatus().state !== "connected") {
@@ -1683,17 +1683,23 @@ export function createFederatedWebAdapter({
           const name = getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.target.name?.trim() || "that computer";
           throw new AdeExpectedError(`${BRAND.NAME} on ${name} is too old for ${BRAND.BOTS_NAME}. Update it, then try again.`, "environment");
         }
-        return await client.sendCommand("bots.call", params, { projectId: null });
+        return await client.sendCommand("bots.call", params, {
+          projectId: null,
+          ...(typeof options?.timeoutMs === "number" ? { timeoutMs: options.timeoutMs } : {}),
+        });
       },
       // `bots.adoptChat`: only a machine this tab already reaches (the chat is on it); an older one says so.
-      callRemoteMethod: async (targetId, method, params) => {
+      callRemoteMethod: async (targetId, method, params, options) => {
         const client = manager.getClient(targetId);
         if (!client || client.getStatus().state !== "connected") throw markExpected(new Error("The machine is not connected."), "network");
         if (method !== "bots.adoptChat" || !clientSupportsAction(client, method)) {
           const name = getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.target.name?.trim() || "that computer";
           throw new AdeExpectedError(`${BRAND.NAME} on ${name} is too old to make a chat a ${BRAND.BOT_NOUN}. Update it, then try again.`, "environment");
         }
-        return await client.sendCommand(method, params, { projectId: null });
+        return await client.sendCommand(method, params, {
+          projectId: null,
+          ...(typeof options?.timeoutMs === "number" ? { timeoutMs: options.timeoutMs } : {}),
+        });
       },
       pairMachineKey: async (machineKey) => {
         const result = await machinesOverrides.connect(machineKey);

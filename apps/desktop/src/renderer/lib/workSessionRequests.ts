@@ -1,4 +1,4 @@
-import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { AppNavigationTarget, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import { rootAppStoreApi, selectActiveProjectRoot } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 
@@ -119,6 +119,34 @@ export function takePendingWorkSessionSelection(
 export function openChatInWork(chat: { chatSessionId: string; laneId: string }, pin: OpenProjectBinding | null): void {
   focusWorkSession(chat.chatSessionId, chat.laneId, pin);
   navigateToAppTarget({ kind: "work" });
+}
+
+/**
+ * Navigates to an in-app target, switching back to its owning project tab first
+ * when another warm `<ProjectSurface>` is currently in front.
+ */
+export async function openTargetInProject(
+  target: AppNavigationTarget,
+  projectBinding?: OpenProjectBinding | null,
+): Promise<void> {
+  if (projectBinding) {
+    const store = rootAppStoreApi.getState();
+    const activeKey = store.projectBinding?.key ?? null;
+    if (activeKey !== projectBinding.key) {
+      try {
+        if (projectBinding.kind === "remote") {
+          await store.switchRemoteProject(projectBinding.targetId, projectBinding.projectId);
+        } else if (projectBinding.rootPath) {
+          await store.switchProjectToPath(projectBinding.rootPath, { skipWorktreeGate: true });
+        }
+      } catch (error) {
+        console.warn("[work] failed to switch to owning project before opening target", error);
+        return;
+      }
+      if ((rootAppStoreApi.getState().projectBinding?.key ?? null) !== projectBinding.key) return;
+    }
+  }
+  navigateToAppTarget(target);
 }
 
 /**

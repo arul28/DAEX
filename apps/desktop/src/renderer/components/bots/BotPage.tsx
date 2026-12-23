@@ -3,6 +3,8 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
 import type { AgentChatSessionSummary, ChatSurfacePresentation } from "../../../shared/types";
 import { botActivityLine, markBotRead, refreshBots, useBot, useBotSendQueued, useBotsLoad } from "../../state/botsStore";
@@ -20,7 +22,7 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin } from "./useBotHomeProjectPin";
-import { useBotHome, type BotHomeView } from "./botHome";
+import { useBotHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
@@ -58,7 +60,8 @@ const BOT_SHOW_SURFACES: readonly WorkToolShowSurface[] = ["browser", "apple", "
  */
 
 const PANEL_OPEN_KEY = "ade.bots.panelOpen.v1";
-const MAX_WAKE_RETRIES = 3;
+/** At most one quick retry for fast transient startup races; timeouts and expected refusals surface immediately. */
+const MAX_WAKE_RETRIES = 1;
 
 function readPanelOpen(): boolean {
   try {
@@ -267,6 +270,7 @@ function BotPageBody({
       : null,
     resting: home.resting,
     scoutName: bot.name,
+    openChatTarget: () => ({ kind: "route", route: botPath(botId) }),
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.
@@ -317,7 +321,9 @@ function BotPageBody({
         })
         .catch((err) => {
           if (cancelled) return;
-          if (retries < MAX_WAKE_RETRIES) {
+          // Don't multiply a timeout, unreachable host, or deterministic refusal across silent retries.
+          const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+          if (!failFast && retries < MAX_WAKE_RETRIES) {
             retries += 1;
             timer = setTimeout(run, 800);
             return;
@@ -342,6 +348,10 @@ function BotPageBody({
   const lockedSummary = home.resting
     ? registrySummary(bot)
     : liveSummary ?? (home.live && chatWanted && statusSessionId ? registrySummary(bot) : null);
+  const slowOpen = useSlowWaitHint(
+    !lockedSummary && !home.offline && home.kind !== "none" && chatWanted && !error,
+    `${botId}:${home.key}:${attempt}`,
+  );
   // Settings opened straight away makes no chat, but an existing one is still
   // the scout's: its routines and context read it by the id its status names.
   const sessionId = lockedSummary?.sessionId ?? (chatWanted ? null : statusSessionId);
@@ -485,7 +495,7 @@ function BotPageBody({
           name={bot.name}
           avatar="error"
           status="Couldn't open the chat"
-          statusHint={`${BRAND.NAME} tried a few times. Nothing was lost.`}
+          statusHint="Nothing was lost."
           tone="crit"
           detail={error}
           action={{ label: "Try again", onClick: () => setAttempt((n) => n + 1) }}
@@ -493,7 +503,16 @@ function BotPageBody({
       );
     }
     if (!lockedSummary) {
-      return <CtoStateCard look={bot.look} name={bot.name} avatar="thinking" status="Opening…" />;
+      return (
+        <CtoStateCard
+          look={bot.look}
+          name={bot.name}
+          avatar="thinking"
+          status={slowOpen ? `Waiting for ${home.label}…` : "Opening…"}
+          statusHint={slowOpen ? `${home.label} is taking longer than usual to respond.` : undefined}
+          action={slowOpen && home.live ? { label: "Try again", onClick: () => setAttempt((n) => n + 1) } : undefined}
+        />
+      );
     }
     return (
       <AgentChatPane
