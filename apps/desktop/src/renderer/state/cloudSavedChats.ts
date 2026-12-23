@@ -24,9 +24,10 @@ import type {
   AgentChatEventHistorySnapshot,
   AgentChatSession,
   AgentChatSessionSummary,
+  AgentChatSubagentTranscriptMessage,
   AgentChatUpdateSessionArgs,
 } from "../../shared/types/chat";
-import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudLaneColorOf, savedChatSettingsSummaryFields, savedChatsMachineKey, type CloudSavedChatPage, type CloudSavedChatRow } from "../../shared/cloudSavedChats";
+import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudLaneColorOf, nativeSubagentCopyId, savedChatSettingsSummaryFields, savedChatsMachineKey, type CloudSavedChatPage, type CloudSavedChatRow } from "../../shared/cloudSavedChats";
 import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../shared/types/remoteRuntime";
 import { isRemoteCallNotSentError, isRemoteMachineAwayError } from "../../shared/runtimeErrors";
 import type { LaneSummary } from "../../shared/types/lanes";
@@ -316,6 +317,22 @@ export function savedChatSnapshot(page: CloudSavedChatPage, sessionId: string): 
     hasOlderHistory: page.hasMore,
     tailStartOffset: olderPartsCursor(page),
   };
+}
+
+/** A saved subagent's messages, as the live transcript read answers them. */
+function savedSubagentTranscript(page: CloudSavedChatPage, copyId: string, sessionId: string): AgentChatSubagentTranscriptMessage[] {
+  return eventsFromPage(page, copyId).flatMap(({ event, timestamp, sequence }) =>
+    event.type === "user_message" || event.type === "text"
+      ? [{
+          type: event.type === "text" ? "assistant" as const : "user" as const,
+          uuid: event.messageId ?? `${copyId}:${sequence ?? timestamp}`,
+          sessionId,
+          parentToolUseId: null,
+          message: null,
+          text: event.text,
+          timestamp,
+        }]
+      : []);
 }
 
 /** An older page, read before a part cursor (`savedCopyHistoryCursor`), or the newest page for a byte cursor. */
@@ -1069,12 +1086,23 @@ export function withSavedChatReads(
       if (accessUnsaved || picksChangeAccessLevel(location?.row ?? { provider: null }, picks)) throw error;
     }
   };
-  const savedReads: Pick<AgentChatApi, "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "cancelSteer" | "editSteer" | "respondToInput" | "updateSession" | "delete" | "messageSubagent"> = {
+  const savedReads: Pick<AgentChatApi, "getSubagentTranscript" | "getEventHistory" | "getEventHistoryPage" | "openBundle" | "getSummary" | "send" | "steer" | "cancelSteer" | "editSteer" | "respondToInput" | "updateSession" | "delete" | "messageSubagent"> = {
     openBundle: async (args, pin) => {
       // Never dial or wake a resting/sleeping DAEX Cloud computer for a read.
       if (locate(args.sessionId, pin) || (isCloudPin(pin) && !machineOnline(pin.targetId))) return null;
       if (typeof api.openBundle !== "function") return null;
       return api.openBundle(args, pin);
+    },
+    // A subagent of a resting chat: its own saved copy, read under the parent's key. It wakes nothing.
+    getSubagentTranscript: async (args, pin) => {
+      if (typeof api.getSubagentTranscript !== "function") return null;
+      const saved = async (location: SavedChatLocation) => {
+        const copyId = nativeSubagentCopyId(args.sessionId, args.agentId);
+        const page = await bridge.read({ machineKey: location.readMachineKey, chatId: copyId }).catch(logSavedChatReadFailure);
+        return page ? savedSubagentTranscript(page, copyId, args.sessionId) : [];
+      };
+      const location = locateOrOfflineCloud(args.sessionId, pin);
+      return location ? saved(location) : readOr(args.sessionId, pin, () => api.getSubagentTranscript(args, pin), saved);
     },
     getEventHistory: async (args, pin) => {
       const saved = async (location: SavedChatLocation) => {

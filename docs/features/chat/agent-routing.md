@@ -126,7 +126,11 @@ running installs within minutes.
 - Catalog responses carry `modelManifest`; pickers adopt newer ones
   (`adoptHostModelManifest`).
 - Add a model to the manifest first, to `MODEL_REGISTRY` later if code depends on
-  it. Check the wire id against the real runtime.
+  it. Check the wire id against the real runtime. A default without a `models`
+  entry is not enough: a build that lacks the row can't run it (Claude builds up
+  to 1.2.151 ran an older Claude model instead). When a new model takes a short
+  name (`opus`), give the row that had it its new `shortId` and `aliases` in the
+  same change, and gate both to releases that have that row.
 
 ### Codex thread behavior
 

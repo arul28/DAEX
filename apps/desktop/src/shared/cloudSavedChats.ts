@@ -4,6 +4,7 @@
  */
 
 import {
+  CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   cloudChatRowSettingsOf,
   cloudLaneColorOf,
   type CloudChatComputer,
@@ -64,6 +65,17 @@ export const SAVED_CHAT_STOPPED_STATUS = "interrupted";
  * shows the chat as Needs you, not Done.
  */
 export const SAVED_CHAT_WAITING_STATUS = "waiting";
+
+/** A saved row that is no chat of its own (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`): every list and restore of chats skips it. */
+export function isNativeSubagentCopy(row: Pick<CloudChatRow, "spawnKind">): boolean {
+  return row.spawnKind === CLOUD_NATIVE_SUBAGENT_SPAWN_KIND;
+}
+
+/** The saved row id of one such subagent (the server's `[A-Za-z0-9._:-]{1,160}`). */
+export function nativeSubagentCopyId(parentSessionId: string, agentId: string): string {
+  const clean = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "-");
+  return `${clean(parentSessionId)}:sub:${clean(agentId)}`.slice(0, 160);
+}
 
 /** The machine key a saved-chat machine id names, or null. */
 export function savedChatsMachineKey(machineId: string | null | undefined): string | null {

@@ -741,6 +741,8 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   );
   const missing = new Set();
   for (const { text } of readRendererSources(srcDir)) {
+    // Every match contains this literal, so files without it cannot match.
+    if (!text.includes("placeholder:text-")) continue;
     for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
       if (!listed.has(match[0])) missing.add(match[0]);
     }
@@ -760,6 +762,10 @@ const WORKER_ERROR_HELPER_CALL_RE = /\battachWorkerErrorHandlers\s*\(/;
 const WORKER_ERROR_LISTENER_RE = /\.onerror\s*=|\.addEventListener\(\s*["']error["']/;
 const WORKER_MESSAGE_ERROR_LISTENER_RE = /\.onmessageerror\s*=|\.addEventListener\(\s*["']messageerror["']/;
 const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
+
+// The characters `withoutComments` stops a plain-code run at; `lastIndex` is
+// set immediately before each `exec`, so the nested walk never reads it stale.
+const CODE_DELIMITER = /["'`/{}]/g;
 
 /**
  * Source with its comments removed, so a commented-out setting never counts
@@ -796,8 +802,8 @@ function withoutComments(text) {
       } else {
         if (c === "{") depth += 1;
         else if (c === "}") depth -= 1;
-        let j = i + 1;
-        while (j < text.length && !"\"'`/{}".includes(text[j])) j += 1;
+        CODE_DELIMITER.lastIndex = i + 1;
+        const j = CODE_DELIMITER.exec(text)?.index ?? text.length;
         out.push(text.slice(i, j));
         i = j;
       }

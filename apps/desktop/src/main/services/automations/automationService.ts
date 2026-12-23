@@ -6987,7 +6987,7 @@ export function createAutomationService({
         `,
         [projectId, id, limit]
       );
-      return rows.map((row) => toRun(loadRunRow(row.id) ?? row));
+      return rows.map((row) => toRun(row));
     },
 
     listRuns(args: AutomationRunListArgs = {}): AutomationRun[] {

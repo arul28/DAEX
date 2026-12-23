@@ -6784,6 +6784,7 @@ export function createPtyService({
       clearTimeout(entry.startupTimer);
       entry.startupTimer = null;
     }
+    entry.signInScreenWatchStop?.();
     flushResumeCommandScan(entry);
     if (entry.initialInputTimer) {
       clearTimeout(entry.initialInputTimer);
@@ -14386,6 +14387,7 @@ export function createPtyService({
         clearTimeout(entry.startupTimer);
         entry.startupTimer = null;
       }
+      entry.signInScreenWatchStop?.();
       flushResumeCommandScan(entry);
       if (entry.initialInputTimer) {
         clearTimeout(entry.initialInputTimer);

@@ -2951,7 +2951,10 @@ type TableSchemaInfo = {
 };
 type TableSchemaLookup = (tableName: string) => TableSchemaInfo;
 
-/** Cached `pragma table_info` (column set + PK count), at most one pragma per table per batch. */
+/**
+ * Cached table schema (column set + PK count), read at most once per table per batch.
+ * One cached statement for every table, as with `HAS_COLUMN_SQL`.
+ */
 function createTableSchemaLookup(db: DatabaseSyncType): TableSchemaLookup {
   const schemaByTable = new Map<string, TableSchemaInfo>();
   return (tableName) => {
@@ -2959,7 +2962,8 @@ function createTableSchemaLookup(db: DatabaseSyncType): TableSchemaLookup {
     if (!info) {
       const rows = allRows<{ name: string; pk: number }>(
         db,
-        `pragma table_info('${tableName.replace(/'/g, "''")}')`,
+        "select name, pk from pragma_table_info(?)",
+        [tableName],
       );
       const columns = new Set<string>();
       let primaryKeyCount = 0;

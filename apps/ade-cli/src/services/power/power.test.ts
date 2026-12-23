@@ -47,6 +47,7 @@ import {
   createCloudKeepAwake,
   decideCloudBusy,
   holdCloudBusy,
+  type CloudBusyFacts,
   type CloudBusyTerminal,
   type CloudTimedWake,
 } from "./cloudKeepAwake";
@@ -2049,6 +2050,16 @@ describe("cloud busy terminals", () => {
     expect(decided.reasons).toEqual(reasons);
     expect(decided.busy).toBe(reasons.length > 0);
     expect(decided.waitingOnPerson).toBe(false);
+  });
+
+  // An open card sleeps the computer unless subagents work on behind it; the card still holds back a restart.
+  it.each<[string, Omit<CloudBusyFacts["chats"][number], "waitingOnPerson">, boolean]>([
+    ["nothing running", { lastActivityAt: now }, false],
+    ["subagents at work", { backgroundWork: true, lastActivityAt: now }, true],
+    ["subagents silent for an hour", { backgroundWork: true, lastActivityAt: now - 61 * 60_000 }, false],
+  ])("a chat waiting on the person with %s", (_label, chat, busy) => {
+    expect(decideCloudBusy({ chats: [{ waitingOnPerson: true, ...chat }], terminals: [], setupRunning: false, holds: [] }, now))
+      .toEqual({ busy, reasons: busy ? ["chat"] : [], waitingOnPerson: true });
   });
 
   // A chat waits on a terminal it watches (`daex terminal watch`): the computer
