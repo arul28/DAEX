@@ -212,37 +212,42 @@ describe("which devices reach a surface", () => {
         land = resolve;
       });
 
-      // Two devices take control while a command still runs: only the last one has it.
-      const earlier = command("desktop:window-1", landing());
-      const answers = Promise.allSettled([take(phonePass.viewerId, "phone"), take(tabletPass.viewerId, "tablet")]);
-      await settle();
-      land();
-      await earlier;
-      expect((await answers).map(({ status }) => status)).toEqual(["rejected", "fulfilled"]);
+      const press = { t: "ptr", p: "down", x: 0.5, y: 0.5 };
 
-      // The tablet's last command was in before the phone took control: it
-      // lands before the phone hears that it has it, and no later one gets in.
-      const order: string[] = [];
-      const reload = command(peer("project-1", "tablet"), landing()).then(() => order.push("reload"));
-      const granted = take(phonePass.viewerId, "phone").then(() => order.push("granted"));
+      // The desktop's last command still runs. What the phone does waits for it,
+      // and is dropped when the tablet takes control before it could go out.
+      const earlier = command("desktop:window-1", landing());
+      await take(phonePass.viewerId, "phone");
+      phone.send(press);
+      const late = expect(command(peer("project-1", "phone"))).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
+      await take(tabletPass.viewerId, "tablet");
+      land();
+      await Promise.all([earlier, late]);
+      await settle();
+      expect(reached).toEqual(["cancel"]);
+
+      // The tablet's last command was in before the phone took control: it lands
+      // before the click that took control, and no later one gets in.
+      reached.length = 0;
+      const reload = command(peer("project-1", "tablet"), landing()).then(() => reached.push("reload"));
+      await take(phonePass.viewerId, "phone");
+      phone.send(press);
       await settle();
       for (const other of [peer("project-1", "tablet"), "desktop:window-1", null]) {
         await expect(command(other)).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
       }
-      expect(order).toEqual([]);
+      expect(reached).toEqual([]);
       land();
-      await Promise.all([reload, granted]);
-      expect(order).toEqual(["reload", "granted"]);
+      await reload;
+      await settle();
+      expect(reached).toEqual(["reload", "down"]);
       // The same phone, as another project's commands name it.
       await command(peer("project-2", "phone"));
 
-      const press = { t: "ptr", p: "down", x: 0.5, y: 0.5 };
-      phone.send(press);
-      await settle();
       service.endDevices(["phone"]);
       phone.send(press);
       await settle();
-      expect(reached).toEqual(["down", "cancel"]);
+      expect(reached).toEqual(["reload", "down", "cancel"]);
       expect(phone.closed).toEqual([4003]);
       expect(await attach(unused)).toMatchObject({ accepted: false, closed: [4401] });
       expect(tablet).toMatchObject({ accepted: true, closed: [] });

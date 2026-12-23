@@ -86,6 +86,8 @@ type Queued = { event: SurfaceInputEvent; viewer: Viewer; target: string; pictur
 type Surface = {
   queue: Queued[];
   sending: boolean;
+  /** What must land before any more input goes out. */
+  holding: Promise<unknown> | null;
   /** The last batch did not arrive, and the log says so. */
   failing: boolean;
   controller: Viewer | null;
@@ -124,14 +126,14 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
   const surfaceFor = (key: string): Surface => {
     let surface = surfaces.get(key);
     if (!surface) {
-      surface = { queue: [], sending: false, failing: false, controller: null, endedTarget: null };
+      surface = { queue: [], sending: false, holding: null, failing: false, controller: null, endedTarget: null };
       surfaces.set(key, surface);
     }
     return surface;
   };
 
   const pump = (key: string, surface: Surface): void => {
-    if (surface.sending) return;
+    if (surface.sending || surface.holding) return;
     const first = surface.queue[0];
     if (!first) {
       // Told only once the last lift has gone out, and not when somebody drives again.
@@ -303,10 +305,15 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
       return { ok: true, expiresInMs: SURFACE_CONTROL_GRANT_TTL_MS };
     },
 
-    /** Whether the viewer still has the grant it was given. */
-    holds(viewerId: string): boolean {
-      const viewer = viewers.get(viewerId);
-      return viewer != null && activeGrant(viewer) != null;
+    /** Input for the surface waits until `landed`, in order. A viewer that loses its grant meanwhile loses what waits. */
+    hold(key: string, landed: Promise<unknown>): void {
+      const surface = surfaceFor(key);
+      surface.holding = landed;
+      void landed.finally(() => {
+        if (surface.holding !== landed) return;
+        surface.holding = null;
+        pump(key, surface);
+      });
     },
 
     /** Whether somebody has control of the surface. */

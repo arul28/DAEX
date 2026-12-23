@@ -266,8 +266,8 @@ joiners and the tunnel route.
   a device has the grant, the older per-input commands (`appControl.input`,
   `switchWindow`, `reload`, `resizeWindow`, `workTools.sendBrowserTabInput`)
   refuse other devices with `SURFACE_CONTROL_TAKEN`. A command that was already
-  running finishes before the new controller hears that it has control. Forget
-  device ends that device's open views and passes at once.
+  running lands before the new controller's first input, which waits for it (3 s
+  at most). Forget device ends that device's open views and passes at once.
   A held button lifts when the viewer hides or disconnects, or when the grant
   ends or the app changes. Movement is folded while the page is busy.
   A press goes to the app window in the picture the viewer has received (its

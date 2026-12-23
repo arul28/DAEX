@@ -17,7 +17,6 @@ import {
   SURFACE_INPUT_MESSAGE_MAX_BYTES,
   SURFACE_STREAM_FAILED_CODE,
   SURFACE_STREAM_JPEG_CODEC,
-  SURFACE_WAITING_INPUT_MAX_AGE_MS,
   type SurfaceControlGrant,
   type SurfaceStreamCodec,
   type SurfaceStreamKind,
@@ -54,12 +53,8 @@ const PREPARED_TTL_MS = 10_000;
 /** The relay refuses an expired ticket itself. Its viewer is forgotten a little later. */
 const TICKET_FORGET_MS = APPLE_STREAM_TICKET_TTL_MS + 5_000;
 
-/**
- * A page that stopped answering must not keep control from the person who takes
- * it. The rest of the limit is for the way there and back, so the click that
- * took control still lands.
- */
-const COMMAND_SETTLE_MS = SURFACE_WAITING_INPUT_MAX_AGE_MS - 700;
+/** A page that stopped answering must not keep control from the person who takes it. */
+const COMMAND_SETTLE_MS = 3_000;
 
 /** The relay and the input rules know a surface by one name. */
 const surfaceKey = (target: SurfaceStreamTarget): string =>
@@ -107,6 +102,8 @@ export function createSurfaceStreamService(deps: {
   const openViewers = new Map<string, { peerId: string | null; socket: ViewerSocket }>();
   /** The input commands each surface still runs, and the device each came from. */
   const commands = new Map<string, Set<{ device: string | null; done: Promise<unknown> }>>();
+  /** Surfaces somebody just took, until the commands of the other devices landed. */
+  const landings = new Map<string, Promise<unknown>>();
   /** The newest open of each surface. One that finishes after it is nobody's. */
   const openTurns = new Map<string, number>();
   let lastTurn = 0;
@@ -487,6 +484,25 @@ export function createSurfaceStreamService(deps: {
   };
 
   /** The caller has already checked that the asker is a controller. */
+  const landOthersFirst = (key: string, device: string | null): void => {
+    const earlier = [...commands.get(key) ?? []].filter((command) => command.device == null || command.device !== device);
+    if (!earlier.length) return;
+    const landed = withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
+    landings.set(key, landed);
+    live.hold(key, landed);
+    void landed.finally(() => {
+      if (landings.get(key) === landed) landings.delete(key);
+    });
+  };
+
+  /** One-input commands work while nobody has control, and for the device that has it. */
+  const assertMayDrive = (key: string, device: string | null): void => {
+    const controller = live.controllerOf(key);
+    if (controller && (device == null || device !== peerDevice(controller.peerId))) {
+      throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
+    }
+  };
+
   const grant = async (target: SurfaceStreamTarget, request: SurfaceGrantRequest, peerId: string | null): Promise<SurfaceControlGrant> => {
     const { viewerId, renew } = request;
     const key = surfaceKey(target);
@@ -499,19 +515,14 @@ export function createSurfaceStreamService(deps: {
     }
     const driven = target.surface === "browser" ? target.tabId : app?.sessionId;
     if (!driven || (app && app.sessionId !== request.sessionId)) throw surfaceNotRunning("That app is not connected any more.");
+    const device = peerDevice(peerId);
+    const before = live.controllerOf(key);
     const granted = live.grant({ viewerId, key, target: driven, peerId, renew });
+    // No other device gets a command in from here on. What one had already sent
+    // lands before anything this device does.
+    if (!before || device == null || peerDevice(before.peerId) !== device) landOthersFirst(key, device);
     feeds.get(key)?.ask({ driven: true });
     if (!renew) deps.onUse?.(target.surface, "took_control");
-    // No other device gets a command in from here on. What one had already sent
-    // lands before this viewer hears that it has control.
-    const device = peerDevice(peerId);
-    const earlier = [...commands.get(key) ?? []].filter((command) => command.device == null || command.device !== device);
-    if (earlier.length) {
-      await withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
-      // The app closed or another device took control meanwhile. The viewer was
-      // told that it ended, so a late yes would leave it sure of control it has not.
-      if (!live.holds(viewerId)) throw surfaceNotRunning("Control ended before it began.");
-    }
     return granted;
   };
 
@@ -531,11 +542,18 @@ export function createSurfaceStreamService(deps: {
     async runCommand<T>(target: SurfaceStreamTarget, peerId: string | null, run: () => Promise<T>): Promise<T> {
       const key = surfaceKey(target);
       const device = peerDevice(peerId);
-      const controller = live.controllerOf(key);
-      if (controller && (device == null || device !== peerDevice(controller.peerId))) {
-        throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
-      }
-      const command = { device, done: run() };
+      assertMayDrive(key, device);
+      const landing = landings.get(key);
+      const command = {
+        device,
+        done: landing
+          ? landing.then(() => {
+            // Somebody else may have taken control while this one waited.
+            assertMayDrive(key, device);
+            return run();
+          })
+          : run(),
+      };
       const running = commands.get(key) ?? new Set();
       commands.set(key, running.add(command));
       try {

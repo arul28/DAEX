@@ -11,7 +11,6 @@ import {
   SURFACE_STREAM_JPEG_CODEC,
   SURFACE_STREAM_NOT_RUNNING_CODE,
   SURFACE_STREAM_UNAVAILABLE_CODE,
-  SURFACE_WAITING_INPUT_MAX_AGE_MS,
   type SurfaceControlGrant,
   type SurfaceControlGrantArgs,
   type SurfaceInputEvent,
@@ -128,6 +127,8 @@ const CONTROL_RETRY_MS = 3_000;
 const CONTROL_RETRIES = 6;
 /** `on-input` control is given back after this long without input. */
 const CONTROL_IDLE_MS = 25_000;
+/** Input waiting for a grant. Older than this it would land on another picture. */
+const PENDING_INPUT_MS = 1_500;
 /** Movement past this many waiting inputs is dropped. Presses, keys and text never are. */
 const PENDING_INPUT_MAX = 64;
 
@@ -258,7 +259,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       update({ controlling: true, controlRefused: false });
       again(RENEW_EVERY_MS);
       const now = Date.now();
-      const waiting = pending.filter((entry) => now - entry.at <= SURFACE_WAITING_INPUT_MAX_AGE_MS);
+      const waiting = pending.filter((entry) => now - entry.at <= PENDING_INPUT_MS);
       pending = [];
       for (const entry of waiting) post(entry.event);
     }, (error: unknown) => {
