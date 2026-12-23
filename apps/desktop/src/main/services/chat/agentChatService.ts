@@ -1568,7 +1568,7 @@ import { buildCodingAgentSystemPrompt } from "../ai/tools/systemPrompt";
 import { buildMacDesktopDirective } from "../ai/tools/macDesktopPrompt";
 import type { MacDesktopRuntimeService } from "../macDesktop/macDesktopService";
 import { resolveClaudeCliModel } from "../ai/claudeModelUtils";
-import { claudeReplacedModelFallback, newerClaudeCliModelId } from "../../../shared/claudeCliModels";
+import { claudeReplacedModelFallback } from "../../../shared/claudeCliModels";
 import {
   isExecutablePath,
   resolveClaudeCodeExecutable,
@@ -6296,8 +6296,7 @@ function claudeWorkloadClaimingSubagentCount(runtime: ClaudeRuntime): number {
  * the chat must still be listening then — the same split as Claude's.
  */
 function openCodeHasBackgroundWorkload(runtime: OpenCodeRuntime): boolean {
-  return runtime.backgroundShells.size > 0
-    || [...runtime.subagents.values()].some((child) => !child.settled);
+  return runtimeBackgroundWorkCount(runtime) > 0;
 }
 
 function openCodeHasBoundedWorkload(runtime: OpenCodeRuntime): boolean {
@@ -6312,10 +6311,10 @@ function openCodeHasBoundedWorkload(runtime: OpenCodeRuntime): boolean {
 
 /**
  * How many agents, workflows and shells run beside the main agent, which go on
- * while it stands still on a card. Only claims `hasRuntimeActiveWorkload`
- * counts too, a turn's own foreground subagents included, so an open card never
- * makes a chat busier than it would be without one (`runtimeBackgroundWork`,
- * the row's count, differs on both). Watch-only monitors are left out.
+ * while it stands still on a card: a turn's own foreground subagents too, but
+ * no watch-only monitors (`runtimeBackgroundWork`, the row's count, differs on
+ * both). `hasRuntimeActiveWorkload` starts from this count, so an open card
+ * never makes a chat busier than it would be without one.
  */
 function runtimeBackgroundWorkCount(runtime: ChatRuntime | null): number {
   switch (runtime?.kind) {
@@ -6336,14 +6335,20 @@ function runtimeBackgroundWorkCount(runtime: ChatRuntime | null): number {
     case "muse":
       return runtime.runningBackgroundItems.size;
     case "acp":
+      // Background subagents live in the agent's process (Antigravity).
       return runtime.backgroundWork?.hasOpenWork() === true ? 1 : 0;
-    default:
+    // Droid, Pi and Copilot run nothing beside their turn. No default: a new harness must say.
+    case "droid":
+    case "pi":
+    case "copilot":
+    case undefined:
       return 0;
   }
 }
 
 function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
   if (!runtime) return false;
+  if (runtimeBackgroundWorkCount(runtime) > 0) return true;
   switch (runtime.kind) {
     case "codex":
       return Boolean(
@@ -6353,19 +6358,17 @@ function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
         || runtime.manualCompactionPending
         || runtime.pending.size > 0
         || runtime.approvals.size > 0
-        || runtime.activeSubagents.size > 0
         || runtime.pendingPlanFollowups.length > 0
       );
     case "claude":
       return claudeHasBoundedWorkload(runtime) || claudeHasBackgroundWorkload(runtime);
     case "opencode":
-      return openCodeHasBoundedWorkload(runtime) || openCodeHasBackgroundWorkload(runtime);
+      return openCodeHasBoundedWorkload(runtime);
     case "cursor":
       return Boolean(
         runtime.busy
         || runtime.activeTurnId
         || runtime.activeCloudRunId
-        || runtime.cloudRuns.size > 0
         || runtime.pendingSteers.length > 0
         || runtime.permissionWaiters.size > 0
       );
@@ -6389,11 +6392,7 @@ function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
         runtime.busy
         || runtime.activeTurnId
         || runtime.pendingSteers.length > 0
-        || runtime.runningBackgroundItems.size > 0
       );
-    case "acp":
-      // Background subagents live in the agent's process (Antigravity).
-      return runtime.backgroundWork?.hasOpenWork() === true;
     default:
       return false;
   }
@@ -11585,16 +11584,16 @@ function resolveClaudeCliModelIdFromRuntimeValue(model: string): string | undefi
     return inputs.some((input) => candidates.has(input));
   });
   if (exactMatch) return exactMatch.id;
-  // `claude-opus-5-7` is not a snapshot of `claude-opus-5`: it has no row here.
-  if (newerClaudeCliModelId(normalized)) return undefined;
 
   // Prefix-match dated snapshots (`claude-opus-5-20260301`) against the
   // canonical provider id, not the short id. Short id `opus` would otherwise
   // swallow every `claude-opus-*` runtime string, including retired 4.7 ids.
+  // A one or two digit number is another version, not a snapshot:
+  // `claude-opus-5-7` has no row here, and is not `claude-opus-5`.
   return descriptors.find((descriptor) => {
-    const providerModelId = descriptor.providerModelId.toLowerCase();
-    return normalizedWithoutProvider === providerModelId
-      || normalizedWithoutProvider.startsWith(`${providerModelId}-`);
+    const prefix = `${descriptor.providerModelId.toLowerCase()}-`;
+    return normalizedWithoutProvider.startsWith(prefix)
+      && !/^\d{1,2}(?![\dm])/.test(normalizedWithoutProvider.slice(prefix.length));
   })?.id;
 }
 
@@ -94653,56 +94652,51 @@ export function createAgentChatService(args: {
     return running > waiting.size;
   };
 
+  type BusyFact = { sessionId: string; waitingOnPerson: boolean; backgroundWork: boolean; lastActivityAt: number; automation: boolean };
+
+  /** One chat's work in hand (`listBusyFacts`), or null when it has none. */
+  const busyFactOf = (managed: ManagedChatSession): BusyFact | null => {
+    if (managed.closed || managed.deleted) return null;
+    const cardOpen = hasLivePendingInput(managed);
+    if (
+      !cardOpen
+      && managed.session.status !== "active"
+      && !hasRuntimeActiveWorkload(managed.runtime)
+      && !turnDiffSummariesInFlight.has(managed.session.id)
+    ) return null;
+    const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
+    return {
+      sessionId: managed.session.id,
+      waitingOnPerson,
+      backgroundWork: waitingOnPerson && worksBehindOpenCard(managed),
+      lastActivityAt: managed.lastActivityTimestamp,
+      // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
+      automation: managed.session.surface === "automation" || Boolean(managed.session.automationRunId),
+    };
+  };
+
   /**
    * Every chat with work in hand, for the cloud busy list (`decideCloudBusy`):
    * whether it is stopped waiting on a person, whether work runs behind that
    * card all the same, and when it last moved.
    */
-  const listBusyFacts = (): Array<{ sessionId: string; waitingOnPerson: boolean; backgroundWork: boolean; lastActivityAt: number; automation: boolean }> => {
-    const facts: ReturnType<typeof listBusyFacts> = [];
-    for (const managed of managedSessions.values()) {
-      if (managed.closed || managed.deleted) continue;
-      const cardOpen = hasLivePendingInput(managed);
-      const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
-      if (
-        !cardOpen
-        && managed.session.status !== "active"
-        && !hasRuntimeActiveWorkload(managed.runtime)
-        && !turnDiffSummariesInFlight.has(managed.session.id)
-      ) continue;
-      // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
-      const automation = managed.session.surface === "automation" || Boolean(managed.session.automationRunId);
-      const backgroundWork = waitingOnPerson && worksBehindOpenCard(managed);
-      facts.push({ sessionId: managed.session.id, waitingOnPerson, backgroundWork, lastActivityAt: managed.lastActivityTimestamp, automation });
-    }
-    return facts;
-  };
+  const listBusyFacts = (): BusyFact[] =>
+    [...managedSessions.values()].map(busyFactOf).filter((fact) => fact !== null);
 
   /**
    * Whether any chat has active, non-stale agent work that justifies holding
-   * an OS keep-awake lock (`brainKeepAwakeService`). Reuses `listBusyFacts()`'s
-   * `waitingOnPerson` distinction so chats paused waiting for a human to click
-   * Approve or answer a question — or silent past `SESSION_STALE_AFTER_MS` —
-   * release `caffeinate` / `SetThreadExecutionState` / `systemd-inhibit`. A
-   * chat whose subagents work on behind the card keeps it.
+   * an OS keep-awake lock (`brainKeepAwakeService`). A chat paused on a card
+   * with nothing at work behind it, or silent past `SESSION_STALE_AFTER_MS`,
+   * releases `caffeinate` / `SetThreadExecutionState` / `systemd-inhibit`.
    */
   const hasKeepAwakeWorkloads = (): boolean => {
     const now = Date.now();
     for (const managed of managedSessions.values()) {
       if (managed.closed || managed.deleted) continue;
-      const cardOpen = hasLivePendingInput(managed);
-      const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
-      if (waitingOnPerson && !worksBehindOpenCard(managed)) continue;
-      if (!waitingOnPerson && (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id))) return true;
-      if (
-        !cardOpen
-        && managed.session.status !== "active"
-        && !hasRuntimeActiveWorkload(managed.runtime)
-        && !turnDiffSummariesInFlight.has(managed.session.id)
-      ) continue;
-      if (Number.isFinite(managed.lastActivityTimestamp) && now - managed.lastActivityTimestamp >= SESSION_STALE_AFTER_MS) {
-        continue;
-      }
+      const fact = busyFactOf(managed);
+      if (!fact?.waitingOnPerson && (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id))) return true;
+      if (!fact || (fact.waitingOnPerson && !fact.backgroundWork)) continue;
+      if (Number.isFinite(fact.lastActivityAt) && now - fact.lastActivityAt >= SESSION_STALE_AFTER_MS) continue;
       return true;
     }
     return false;

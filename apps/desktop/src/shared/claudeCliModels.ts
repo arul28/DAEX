@@ -100,8 +100,8 @@ export const CLAUDE_CLI_MODEL_ALIAS_MAP: Readonly<Record<string, ClaudeCliModelA
   "anthropic/claude-haiku-4-5-api": "claude-haiku-5-5",
 };
 
-/** A versioned Claude name: `anthropic/claude-opus-5-6-api`, `claude-opus-6`, `opus-5.6`, dated or `[1m]`. */
-const VERSIONED_CLAUDE_MODEL = /^(?:anthropic\/)?(?:claude-)?(fable|opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2}))?(-\d{8})?(?:-api)?(\[1m\])?$/;
+/** A versioned Claude name: `anthropic/claude-opus-5-6-api`, `claude-opus-6`, `opus-5.6`, dated, `-1m` or `[1m]`. */
+const VERSIONED_CLAUDE_MODEL = /^(?:anthropic\/)?(?:claude-)?(fable|opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2}))?(-\d{8})?(?:-api)?(-1m|\[1m\])?$/;
 
 /** The newest generation of each family this build has a row for, as major * 100 + minor. */
 const NEWEST_KNOWN_CLAUDE_GENERATION: ReadonlyMap<string, number> = Object.values(CLAUDE_CLI_MODEL_ALIAS_MAP)
@@ -115,14 +115,14 @@ const NEWEST_KNOWN_CLAUDE_GENERATION: ReadonlyMap<string, number> = Object.value
  * other name. A newer app can ask a computer on an older build for such a
  * model; it runs under its own id, and Claude refuses it out loud if it can't.
  * Matching it to the nearest known row would answer on an older model without
- * a word (Opus 5.6 ran as Opus 5).
+ * a word.
  */
-export function newerClaudeCliModelId(model: string | null | undefined): string | null {
+function newerClaudeCliModelId(model: string | null | undefined): string | null {
   const match = VERSIONED_CLAUDE_MODEL.exec(String(model ?? "").trim().toLowerCase());
   if (!match) return null;
   const [, family = "", major, minor, date = "", context = ""] = match;
   if (Number(major) * 100 + Number(minor ?? 0) <= (NEWEST_KNOWN_CLAUDE_GENERATION.get(family) ?? 0)) return null;
-  return `claude-${family}-${major}${minor ? `-${minor}` : ""}${date}${context}`;
+  return `claude-${family}-${major}${minor ? `-${minor}` : ""}${date}${context ? "[1m]" : ""}`;
 }
 
 export function resolveClaudeCliModelAlias(

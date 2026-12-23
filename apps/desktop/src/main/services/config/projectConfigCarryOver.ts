@@ -76,7 +76,7 @@ export function collectSkippedConfigPaths(value: unknown, prefix: string, skippe
  * `ui.webhookGatewayPublicUrl`, and `github.prTranscriptGists` uploads the
  * person's chats and links them from their pull requests.
  */
-const CARRY_OVER_REFUSED_FIELDS: Partial<Record<keyof ProjectConfigFile, string>> = {
+const CARRY_OVER_REFUSED_FIELDS: { [K in keyof ProjectConfigFile]?: keyof NonNullable<ProjectConfigFile[K]> & string } = {
   ui: "webhookGatewayPublicUrl",
   github: "prTranscriptGists",
 };

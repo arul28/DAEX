@@ -10383,9 +10383,6 @@ export function createLaneService({
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const worktreeExists = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
       const worktreeUsable = worktreeExists && await isExpectedGitWorktreeRoot(row.worktree_path);
-      let hasUnpushedCommits = false;
-      let unpushedCommitCount = 0;
-      let remoteBranchExists = false;
       // Normalize the same way delete() does, so the risk the user confirms
       // against matches the branch the delete actually touches (a remote-shaped
       // ref like "origin/feature" must probe "feature").
@@ -10405,11 +10402,9 @@ export function createLaneService({
             )
           : null,
       ]);
-      if (unpushed?.exitCode === 0) {
-        unpushedCommitCount = Number.parseInt(unpushed.stdout.trim(), 10) || 0;
-        hasUnpushedCommits = unpushedCommitCount > 0;
-      }
-      remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
+      const unpushedCommitCount = unpushed?.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) || 0 : 0;
+      const hasUnpushedCommits = unpushedCommitCount > 0;
+      const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
       const activePtyCount = teardownDeps?.ptyService?.countActiveForLane(laneId) ?? 0;
       const activeWatcherCount = teardownDeps?.fileWatcherService?.countActiveForWorkspace(laneId) ?? 0;

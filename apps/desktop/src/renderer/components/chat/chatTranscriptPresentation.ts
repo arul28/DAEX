@@ -3,7 +3,6 @@ import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/typ
 import { agentChatLiveAppendOf, foldedOverAppends } from "../../../shared/chatHistoryMerge";
 import type { ChatTranscriptGroupedEnvelope, ChatWorkLogEntry } from "./chatTranscriptRows";
 import { dedupeChatToolActivityEntries } from "./ChatWorkLogBlock";
-import { isTailOnlyTextGroupedPatch } from "./chatTranscriptTailPatch";
 import { AGENT_DOWNLOAD_NOTICE_STATUS, userMessageStartsTurn } from "../../../shared/chatTranscript";
 import {
   classifyProviderRetryCause,
@@ -132,7 +131,7 @@ export function stabilizeTranscriptToolActivity(
  * are read straight off the (stable) event envelopes, so `===` on members is
  * enough to tell "unchanged" from "changed".
  */
-export function deriveTranscriptToolActivity(rows: ChatTranscriptGroupedEnvelope[]): TranscriptToolActivity {
+export function deriveTranscriptToolActivity(rows: readonly ChatTranscriptGroupedEnvelope[]): TranscriptToolActivity {
   const entriesByTurnId = new Map<string, ChatWorkLogEntry[]>();
   const byDoneRowKey = new Map<string, ChatWorkLogEntry[]>();
   const fileEntriesByDoneRowKey = new Map<string, ChatWorkLogEntry[]>();
@@ -377,12 +376,13 @@ export function deriveTurnStartedAtMs(events: readonly AgentChatEventEnvelope[])
 
 export function useTranscriptPresentation({
   events,
-  rows,
+  structureRows,
   showStreamingIndicator,
   sessionEnded = false,
 }: {
   events: AgentChatEventEnvelope[];
-  rows: ChatTranscriptGroupedEnvelope[];
+  /** The grouped rows as last built in full: their text may lag, nothing here reads it. */
+  structureRows: readonly ChatTranscriptGroupedEnvelope[];
   showStreamingIndicator: boolean;
   sessionEnded?: boolean;
 }): {
@@ -394,27 +394,14 @@ export function useTranscriptPresentation({
   turnStartedAtMs: Map<string, number>;
 } {
   const previousToolActivityRef = useRef<TranscriptToolActivity | null>(null);
-  const previousRowsRef = useRef<readonly ChatTranscriptGroupedEnvelope[] | null>(null);
   const livePresentation = showStreamingIndicator && !sessionEnded;
   const transcriptToolActivity = useMemo(() => {
+    const next = deriveTranscriptToolActivity(structureRows);
     const previous = previousToolActivityRef.current;
-    // A streamed delta hands down a fresh `rows` array whose only change is the
-    // tail `text` row, which matches none of the branches below — so the
-    // derivation would walk every turn's work log just to rebuild the same
-    // value `stabilizeTranscriptToolActivity` then throws away. Both paths must
-    // write `previousRowsRef` or the chain breaks after the first skip. Like
-    // the row-list tail patch itself, this assumes grouped rows (and their
-    // `event.entries` arrays) are never mutated in place.
-    if (previous && previousRowsRef.current && isTailOnlyTextGroupedPatch(previousRowsRef.current, rows)) {
-      previousRowsRef.current = rows;
-      return previous;
-    }
-    const next = deriveTranscriptToolActivity(rows);
     const stabilized = previous ? stabilizeTranscriptToolActivity(previous, next) : next;
     previousToolActivityRef.current = stabilized;
-    previousRowsRef.current = rows;
     return stabilized;
-  }, [rows]);
+  }, [structureRows]);
   const activeTurnId = useMemo(
     () => (livePresentation ? deriveActiveTurnId(events) : null),
     [events, livePresentation],

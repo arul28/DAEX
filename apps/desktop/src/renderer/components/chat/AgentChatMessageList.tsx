@@ -7935,10 +7935,14 @@ function AgentChatMessageListMain({
     return next;
   }, [rows]);
   const previousAllGroupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
+  // `structureRows`, on both row stages: the rows as last built in full. A tail
+  // patch only grows the last row's text, so what reads keys, members or row
+  // kinds takes these and is not worked out again for each streamed token.
   const previousAllGroupedOutputRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
     rows: readonly TranscriptGroupedEnvelope[];
+    structureRows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
   const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
@@ -7951,8 +7955,8 @@ function AgentChatMessageListMain({
       const cached = collapseCacheState.cache;
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped };
-        return { rows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
+        return { rows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
         tailGrowthInfo.isTailOnly
@@ -7968,8 +7972,9 @@ function AgentChatMessageListMain({
         if (patchedRaw && patchedOut) {
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
-          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut };
-          return { rows: patchedOut, prevRows: prevOut.rows, isTailPatched: true };
+          const { structureRows } = prevOut;
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
+          return { rows: patchedOut, structureRows, prevRows: prevOut.rows, isTailPatched: true };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -7978,8 +7983,8 @@ function AgentChatMessageListMain({
       cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
-      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output };
-      return { rows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
+      return { rows: output, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
     [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
   );
@@ -8000,7 +8005,7 @@ function AgentChatMessageListMain({
     turnStartedAtMs,
   } = useTranscriptPresentation({
     events,
-    rows: allGroupedRows,
+    structureRows: allGroupedStage.structureRows,
     showStreamingIndicator,
     sessionEnded,
   });
@@ -8811,6 +8816,7 @@ function AgentChatMessageListMain({
   const groupedRowsDepsRef = useRef<{
     presentedRows: readonly TranscriptGroupedEnvelope[];
     outputRows: readonly TranscriptGroupedEnvelope[];
+    structureRows: readonly TranscriptGroupedEnvelope[];
     activeTurnId: string | null;
     checkpointDiffTurnIds: Set<string>;
     ctoSurface: boolean;
@@ -8863,7 +8869,7 @@ function AgentChatMessageListMain({
       if (patched) {
         previousDrawnSubagentGridRowsRef.current = patched;
         groupedRowsDepsRef.current = { ...prevDeps, presentedRows, outputRows: patched };
-        return { rows: patched, prevRows: prevDeps.outputRows, isTailPatched: true };
+        return { rows: patched, structureRows: prevDeps.structureRows, prevRows: prevDeps.outputRows, isTailPatched: true };
       }
     }
     const turnFolded = applyChatTranscriptTurnFolds(
@@ -8933,6 +8939,7 @@ function AgentChatMessageListMain({
     groupedRowsDepsRef.current = {
       presentedRows,
       outputRows: regrouped,
+      structureRows: regrouped,
       activeTurnId,
       checkpointDiffTurnIds,
       ctoSurface,
@@ -8953,7 +8960,7 @@ function AgentChatMessageListMain({
       wakeTurnFoldIdByTurnEndKey,
       wakeTurnIds,
     };
-    return { rows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
+    return { rows: regrouped, structureRows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
   }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
   const groupedRows = groupedStage.rows;
   // Merge pre-fold member mappings (covers cards inside closed folds so jumps
@@ -9077,57 +9084,18 @@ function AgentChatMessageListMain({
   }, [rowEntranceGate, rowEntranceOpeningRows]);
   const backgroundJobGroupKeyByMemberKey = backgroundJobGroupKeyByMemberKeyRef.current;
   const answerKeyByDuplicateKey = answerKeyByDuplicateKeyRef.current;
-  const drawnRowKeyIndexCacheRef = useRef<{
-    inputRows: readonly TranscriptGroupedEnvelope[];
-    subagentGrid: ReadonlyMap<string, string>;
-    backgroundJobGroup: ReadonlyMap<string, string>;
-    answerKeyByDuplicate: ReadonlyMap<string, string>;
-    thoughtRun: ReadonlyMap<string, string>;
-    foldIdByHidden: ReadonlyMap<string, string>;
-    value: Map<string, number>;
-  } | null>(null);
-  const drawnRowKeyIndex = useMemo(() => {
-    const prev = drawnRowKeyIndexCacheRef.current;
-    // Every alias identity is compared, not just `isTailPatched`: an alias map
-    // that moves while the rows are only tail-patched would otherwise be served
-    // the previous index.
-    if (
-      groupedStage.isTailPatched
-      && prev
-      && prev.inputRows === groupedStage.prevRows
-      && prev.subagentGrid === effectiveSubagentGridKeyByMemberKey
-      && prev.backgroundJobGroup === backgroundJobGroupKeyByMemberKey
-      && prev.answerKeyByDuplicate === answerKeyByDuplicateKey
-      && prev.thoughtRun === thoughtRunKeyByMember
-      && prev.foldIdByHidden === foldIdByHiddenRowKey
-    ) {
-      drawnRowKeyIndexCacheRef.current = { ...prev, inputRows: groupedRows };
-      return prev.value;
-    }
-    const value = buildDrawnRowKeyIndex(groupedRows, [
-      effectiveSubagentGridKeyByMemberKey,
-      backgroundJobGroupKeyByMemberKey,
-      answerKeyByDuplicateKey,
-      thoughtRunKeyByMember,
-      foldIdByHiddenRowKey,
-    ]);
-    drawnRowKeyIndexCacheRef.current = {
-      inputRows: groupedRows,
-      subagentGrid: effectiveSubagentGridKeyByMemberKey,
-      backgroundJobGroup: backgroundJobGroupKeyByMemberKey,
-      answerKeyByDuplicate: answerKeyByDuplicateKey,
-      thoughtRun: thoughtRunKeyByMember,
-      foldIdByHidden: foldIdByHiddenRowKey,
-      value,
-    };
-    return value;
-  }, [
+  const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedStage.structureRows, [
+    effectiveSubagentGridKeyByMemberKey,
+    backgroundJobGroupKeyByMemberKey,
+    answerKeyByDuplicateKey,
+    thoughtRunKeyByMember,
+    foldIdByHiddenRowKey,
+  ]), [
     answerKeyByDuplicateKey,
     backgroundJobGroupKeyByMemberKey,
     effectiveSubagentGridKeyByMemberKey,
     foldIdByHiddenRowKey,
-    groupedRows,
-    groupedStage,
+    groupedStage.structureRows,
     thoughtRunKeyByMember,
   ]);
   const drawnRowKeyIndexRef = useRef(drawnRowKeyIndex);
@@ -11176,20 +11144,10 @@ function AgentChatMessageListMain({
     [groupedRowKeys, presentedRowKeys, turnFolds, detachAnchorRowKey],
   );
 
-  const groupedRowIndexCacheRef = useRef<{
-    inputRows: readonly TranscriptGroupedEnvelope[];
-    value: Map<string, number>;
-  } | null>(null);
-  const groupedRowIndexByKey = useMemo(() => {
-    const prev = groupedRowIndexCacheRef.current;
-    if (groupedStage.isTailPatched && prev && prev.inputRows === groupedStage.prevRows) {
-      groupedRowIndexCacheRef.current = { inputRows: groupedRows, value: prev.value };
-      return prev.value;
-    }
-    const value = buildDrawnRowKeyIndex(groupedRows);
-    groupedRowIndexCacheRef.current = { inputRows: groupedRows, value };
-    return value;
-  }, [groupedRows, groupedStage]);
+  const groupedRowIndexByKey = useMemo(
+    () => buildDrawnRowKeyIndex(groupedStage.structureRows),
+    [groupedStage.structureRows],
+  );
   // Collected on the unfolded rows so a closed fold never drops an item (or a
   // reply preview) from the rail, then placed on the drawn rows: an item hidden
   // in a closed fold sits on the fold row and its jump opens the fold.

@@ -9,7 +9,6 @@ import type {
 } from "../../../shared/types";
 import { createKeyedPromiseCache } from "../../../shared/expiringPromiseCache";
 import { deleteAccountOwnedKeys, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
-import { isStructurallyEqual } from "../../lib/stableIdentity";
 
 /**
  * The last successful Branch diff and History read for each lane, kept across
@@ -81,11 +80,6 @@ function invalidateLaneGitListCache(projectKey: string | null | undefined, laneI
   invalidationEpoch += 1;
   const scope = laneGitListScope(projectKey, laneId);
   if (scope) entries.delete(scope);
-}
-
-/** A fresh read equal to what is already rendered keeps the old object, so React skips the re-render. */
-export function isSameListResult<T>(previous: T | null | undefined, next: T): boolean {
-  return previous != null && isStructurallyEqual(previous, next);
 }
 
 /* ---- The Git pane's uncommitted changes, stashes and sync state ---- */

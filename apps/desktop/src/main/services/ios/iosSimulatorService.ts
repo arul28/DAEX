@@ -2043,7 +2043,7 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? "";
         // Both ways `swiftUiTermReason` can match need a quoted literal on the
-        // line, so a quote-free line cannot produce one (~88% of Swift lines).
+        // line, so a quote-free line cannot produce one.
         if (!line.includes("\"")) continue;
         const trimmed = line.trim();
         const match = swiftUiTermReason(trimmed, term);
