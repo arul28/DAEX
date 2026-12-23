@@ -3264,16 +3264,24 @@ function invalidConfigError(validation: ProjectConfigValidationResult, options: 
   return first && options.onDisk ? markExpected(err, "user") : err;
 }
 
+/** Settings that keep account rows of their own and show their notices with the config's. */
+type NewLaneNotices = {
+  notices(): NonNullable<ProjectConfigSnapshot["accountNotices"]>;
+  /** False when the notice is not one of theirs. */
+  resolveNotice(key: string, choice: "use_local" | "keep"): boolean;
+};
+
 export function createProjectConfigService({
   projectRoot,
-  adeDir,
+  settingsDir,
   projectId,
   db,
   logger,
   storeOfferedApiKey
 }: {
   projectRoot: string;
-  adeDir: string;
+  /** Where `local.yaml` is: the project's folder in DAEX's home (`projectHome.ts`), never the project itself. */
+  settingsDir: string;
   projectId: string;
   db: AdeDb;
   logger: Logger;
@@ -3284,8 +3292,8 @@ export function createProjectConfigService({
    */
   storeOfferedApiKey?: (provider: string, key: string) => void;
 }) {
-  const sharedPath = path.join(adeDir, "ade.yaml");
-  const localPath = path.join(adeDir, "local.yaml");
+  const sharedPath = path.join(settingsDir, "ade.yaml");
+  const localPath = path.join(settingsDir, "local.yaml");
 
   let lastSeenSharedHash: string | null = null;
   let lastSeenLocalHash: string | null = null;
@@ -3506,6 +3514,7 @@ export function createProjectConfigService({
   // Settings that follow the account (`projectConfigAccountLayer.ts`). Null
   // until the brain attaches its account store, and on hosts without one.
   let accountLayer: ProjectConfigAccountLayer | null = null;
+  let newLaneSettings: NewLaneNotices | null = null;
 
   /**
    * The snapshot's `localHash`: the file, plus the account's values of the
@@ -3586,7 +3595,7 @@ export function createProjectConfigService({
     // changes the files again, so the next call misses and reads afresh.
     const key = `${fileIdentity(localPath)}|${fileIdentity(sharedPath)}`;
     if (cachedLocalFile?.key !== key) {
-      fs.mkdirSync(adeDir, { recursive: true });
+      fs.mkdirSync(settingsDir, { recursive: true });
       carryOverLegacySharedConfig();
       const localFile = readConfigFile(localPath);
       cachedLocalFile = { key, config: localFile.config, raw: localFile.raw };
@@ -3600,7 +3609,8 @@ export function createProjectConfigService({
     );
     if (snapshot.validation.ok) persistedKey = key;
     stampRunsHere(snapshot);
-    if (parts.notices.length > 0) snapshot.accountNotices = parts.notices;
+    const notices = [...parts.notices, ...(newLaneSettings?.notices() ?? [])];
+    if (notices.length > 0) snapshot.accountNotices = notices;
     return snapshot;
   };
 
@@ -3807,7 +3817,10 @@ export function createProjectConfigService({
       computer?: () => string | null;
       noProject?: boolean;
       statePath: string;
+      /** The new-lane settings, which keep rows of their own (`projectNewLaneSettings.ts`) and show their notices with these. */
+      newLaneSettings?: NewLaneNotices | null;
     } | null): void {
+      newLaneSettings = args?.newLaneSettings ?? null;
       accountLayer = args
         ? createProjectConfigAccountLayer({ ...args, rules: { coerceFile: coerceConfigFile, validAlone: configValidAlone }, logger })
         : null;
@@ -3838,6 +3851,7 @@ export function createProjectConfigService({
      */
     resolveAccountSettingNotice(args: { key: string; choice: "use_local" | "keep" }): ProjectConfigSnapshot {
       const choice = args?.choice === "use_local" ? "use_local" : "keep";
+      if (newLaneSettings?.resolveNotice(args?.key, choice)) return readSnapshotFromDisk();
       const outcome = accountLayer && typeof args?.key === "string" ? accountLayer.resolve(args.key, choice, readLocalFileConfig()) : "missing";
       if (outcome === "refused") {
         // The notice stays; the person can try again.

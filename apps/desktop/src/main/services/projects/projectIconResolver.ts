@@ -15,6 +15,7 @@ import { isWithinDir, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from ".
 import { writeFileAtomic } from "../state/durableFile";
 import { ensureSharedAdeProjectScaffold } from "./adeProjectService";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { openLocalProjectHome, projectSettingsFile } from "./projectHome";
 
 const ICON_MAX_BYTES = 10 * 1024 * 1024;
 const ICON_MAX_LABEL = "10 MB";
@@ -212,13 +213,14 @@ function toProjectRelative(projectRoot: string, filePath: string): string {
   return relative || ".";
 }
 
+function settingsMtimeMs(root: string): number {
+  const settingsFile = projectSettingsFile(root);
+  return settingsFile ? dirMtimeMs(settingsFile) : -1;
+}
+
 function readProjectIconOverride(scan: ProjectTreeScan): ProjectIconOverride {
-  let filePath: string;
-  try {
-    filePath = resolveWithinScan(scan, `${path.basename(resolveProjectAdeDir(scan.root))}/local.yaml`);
-  } catch {
-    return undefined;
-  }
+  const filePath = projectSettingsFile(scan.root);
+  if (!filePath) return undefined;
   try {
     const parsed = YAML.parse(fs.readFileSync(filePath, "utf8"));
     const project = parsed?.project;
@@ -789,7 +791,7 @@ export function resolveProjectIconPath(
   const rootMtimeMs = dirMtimeMs(root);
   const appsMtimeMs = dirMtimeMs(path.join(root, "apps"));
   const packagesMtimeMs = dirMtimeMs(path.join(root, "packages"));
-  const configMtimeMs = dirMtimeMs(path.join(resolveProjectAdeDir(root), "local.yaml"));
+  const configMtimeMs = settingsMtimeMs(root);
   const cached = projectIconPathCache.get(cacheKey);
   if (
     cached
@@ -886,7 +888,7 @@ function mimeTypeForIconPath(filePath: string): string | null {
 /** `undefined` deletes the setting, so the project's icon is detected again. */
 function writeProjectIconPathOverride(projectRoot: string, iconPath: string | null | undefined): void {
   ensureSharedAdeProjectScaffold(projectRoot);
-  const localConfigPath = path.join(resolveProjectAdeDir(projectRoot), "local.yaml");
+  const localConfigPath = path.join(openLocalProjectHome(projectRoot, null), "local.yaml");
   let config: Record<string, unknown> = {};
   try {
     const parsed = YAML.parse(fs.readFileSync(localConfigPath, "utf8"));
@@ -1133,7 +1135,7 @@ export function resolveProjectIcon(
   const rootMtimeMs = dirMtimeMs(root);
   const appsMtimeMs = dirMtimeMs(path.join(root, "apps"));
   const packagesMtimeMs = dirMtimeMs(path.join(root, "packages"));
-  const configMtimeMs = dirMtimeMs(path.join(resolveProjectAdeDir(root), "local.yaml"));
+  const configMtimeMs = settingsMtimeMs(root);
   const cached = projectIconResultCache.get(cacheKey);
   if (
     cached

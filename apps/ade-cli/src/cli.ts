@@ -599,6 +599,7 @@ import {
   resolveReachableMachineDesktopBridgeSocketPath,
   resolveReachableMachineRuntimeSocketPath,
 } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { markActiveHostProjectOpen } from "./services/projects/projectCatalog";
 import {
   decodeProjectIconUpload,
@@ -1229,6 +1230,7 @@ export type FormatterId =
   | "settings-find"
   | "settings-list"
   | "settings-value"
+  | "settings-path"
   | "status"
   | "doctor"
   | "brain-status"
@@ -2082,6 +2084,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a ${BRAND.NAME} setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -24960,6 +24963,9 @@ function buildSettingsPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "settings", "list", query ? { query } : {})],
     };
   }
+  if (sub === "path") {
+    return { kind: "execute", label: "settings path", formatter: "settings-path", steps: [actionStep("result", "project_config", "get")] };
+  }
   if (sub === "get" || sub === "set" || sub === "reset") {
     const on = readRepeatedValues(args, ["--on"]);
     const everywhere = readFlag(args, ["--everywhere"]);
@@ -30571,8 +30577,7 @@ function buildReadinessSnapshot(args: {
       : [];
   const projectConfig = values.projectConfig;
   const adeDir = resolveProjectAdeDir(connection.projectRoot);
-  const sharedConfigPath = path.join(adeDir, "ade.yaml");
-  const localConfigPath = path.join(adeDir, "local.yaml");
+  const localConfigPath = projectSettingsFile(connection.projectRoot);
   const attachedSocketAvailable =
     connection.mode === "runtime-socket" ||
     connection.mode === "desktop-socket";
@@ -30637,10 +30642,8 @@ function buildReadinessSnapshot(args: {
       workspaceRoot: connection.workspaceRoot,
       adeDir,
       projectInitialized,
-      sharedConfigPath,
-      sharedConfigPresent: fs.existsSync(sharedConfigPath),
       localConfigPath,
-      localConfigPresent: fs.existsSync(localConfigPath),
+      localConfigPresent: Boolean(localConfigPath && fs.existsSync(localConfigPath)),
     },
     desktop: {
       socketPath: connection.socketPath,
@@ -35463,7 +35466,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry, setMachineProjectReader },
+    { openProjectHomesInBackground, ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -35905,6 +35908,13 @@ async function runServe(
   } catch (error) {
     headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
   }
+  // After the start: it reads each project's folder.
+  setTimeout(() => {
+    void openProjectHomesInBackground(projectRegistry, {
+      refused: (record) => projectOpenStrikes.blocked(record.projectId) !== null,
+      logger: headlessProjectLogger,
+    });
+  }, 20_000).unref();
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
@@ -47906,6 +47916,8 @@ function formatTextOutput(
       return formatSettingsFind(value);
     case "settings-list":
       return formatSettingsList(value);
+    case "settings-path":
+      return String((isRecord(value) && isRecord(value.paths) ? value.paths.localPath : null) ?? "");
     case "settings-value":
       return formatSettingsValue(value);
     case "status":

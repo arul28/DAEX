@@ -10,6 +10,7 @@ import { registerProviderLoginRuntime } from "../../desktop/src/main/services/pr
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import {
   assertLocalProjectDataAvailable,
+  openLocalProjectHome,
   listMachineProjectsForReaders,
   recordLocalProjectDatabaseIdentity,
 } from "./services/projects/projectRegistry";
@@ -113,7 +114,8 @@ import { resolveChatCreateModel } from "../../desktop/src/main/services/chat/cha
 import { fetchLaneStartBranch } from "../../desktop/src/main/services/chat/chatLaunchStartFetch";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { createLaneTemplateService } from "../../desktop/src/main/services/lanes/laneTemplateService";
-import { createCachedProjectOriginReader, createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
+import { createCachedProjectOriginReader } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
+import { createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/projectNewLaneSettings";
 import { createAutomationRuleAccountStore } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { createAutomationCloudRegistrar, type AutomationCloudRegistrar } from "../../desktop/src/main/services/automations/automationCloudRegistrar";
 import { CLOUD_AGENT_LIMITS_VAULT_KEY } from "../../desktop/src/main/services/adeCloud/cloudSleep";
@@ -208,10 +210,7 @@ import {
   isKnownApiKeyProvider,
   saveOfferedApiKey,
 } from "../../desktop/src/main/services/ai/apiKeyStore";
-import {
-  moveLocalYamlApiKeys,
-  moveLocalYamlApiKeysForProject,
-} from "../../desktop/src/main/services/config/localYamlApiKeys";
+import { moveLocalYamlApiKeys } from "../../desktop/src/main/services/config/localYamlApiKeys";
 import type { createSyncService } from "./services/sync/syncService";
 import type { SharedSyncListener } from "./services/sync/sharedSyncListener";
 import { createSyncStatusEventPublisher } from "./services/sync/syncStatusEventPublisher";
@@ -1183,6 +1182,8 @@ export async function createAdeRuntime(args: {
   /** Disable project-oriented push/deep-link events for machine-scoped runtimes. */
   publishPushEvents?: boolean;
   syncRuntime?: AdeRuntimeSyncOptions;
+  /** Personal chats and scouts: `projectRoot` is DAEX's own folder in its home, and its settings stay in it. */
+  ownFolderInMachineHome?: true;
   /** The account settings of a runtime that does not sync (personal chats, scouts): it follows this computer's turned-off providers and the account-wide switches. */
   computerSettings?: () => AccountSettingsStore | null;
   /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
@@ -1323,6 +1324,11 @@ export async function createAdeRuntime(args: {
   ]);
   enterBootPhase("db_open");
   const paths = ensureAdePaths(projectRoot);
+  // Read before the database opens: an older DAEX's settings come over only
+  // when the database already names this folder.
+  const settingsDir = resolvedArgs.ownFolderInMachineHome
+    ? paths.adeDir
+    : openLocalProjectHome(projectRoot, { info: (event, data) => migrationLines.push({ level: "info", event, data: data ?? {} }), warn: (event, data) => migrationLines.push({ level: "warn", event, data: data ?? {} }) });
   const runtimeSocketPath = typeof resolvedArgs.runtimeSocketPath === "string"
     ? resolvedArgs.runtimeSocketPath.trim() || paths.socketPath
     : paths.socketPath;
@@ -1854,7 +1860,7 @@ export async function createAdeRuntime(args: {
 
     const projectConfigService = createProjectConfigService({
       projectRoot,
-      adeDir: paths.adeDir,
+      settingsDir,
       projectId,
       db,
       logger,
@@ -1965,7 +1971,7 @@ export async function createAdeRuntime(args: {
         readOriginUrl: () => null,
         computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
         noProject: true,
-        statePath: path.join(paths.adeDir, "account-settings-move.state.json"),
+        statePath: path.join(settingsDir, "account-settings-move.state.json"),
       });
     }
     if (accountSettingsStore) {
@@ -1991,32 +1997,16 @@ export async function createAdeRuntime(args: {
       logger,
       analytics: productAnalyticsService,
     });
-    // Provider keys in plain text in `.ade/local.yaml` move to this store
+    // Provider keys in plain text in an older `local.yaml` move to this store
     // (localYamlApiKeys.ts). Only the runtime does it: its store is the one
     // chats read and Settings writes, while the desktop's own store (Electron
-    // safeStorage) is one this runtime cannot read. The project's file first,
-    // now; then the copies in its lane worktrees, once the lane list is read.
+    // safeStorage) is one this runtime cannot read.
     moveLocalYamlApiKeys({
-      localPath: path.join(paths.adeDir, "local.yaml"),
+      localPath: path.join(settingsDir, "local.yaml"),
       adopt: adoptPlaintextApiKey,
       isKnownProvider: isKnownApiKeyProvider,
       logger,
     });
-    void laneService
-      .list({ includeArchived: true, includeStatus: false })
-      .then((lanes) => moveLocalYamlApiKeysForProject({
-        projectRoot,
-        worktreePaths: lanes.map((lane) => lane.worktreePath).filter((worktreePath) => worktreePath && worktreePath !== projectRoot),
-        adopt: adoptPlaintextApiKey,
-        isKnownProvider: isKnownApiKeyProvider,
-        logger,
-      }))
-      .catch((error: unknown) => {
-        logger.warn("projectConfig.api_keys_move_failed", {
-          scope: "lane_worktrees",
-          error: error instanceof Error ? error.name : "unknown",
-        });
-      });
     // The project's view of Passwords & Secrets. Secrets saved by the old
     // per-project store move in on their own (again on each account sync, a
     // no-op once nothing old is left).
@@ -2045,11 +2035,11 @@ export async function createAdeRuntime(args: {
     });
 
     // New-lane defaults and templates follow the account, per repository
-    // (`repo:<origin>`). A brain without the account store keeps them in a
-    // file in this project's `.ade` folder instead.
+    // (`repo:<origin>`). Without the account they stay in this project's
+    // folder in DAEX's home.
     const newLaneSettings = createProjectNewLaneSettings({
       projectRoot,
-      adeDir: paths.adeDir,
+      settingsDir,
       accountStore: accountSettingsStore,
       projectConfigService,
       logger,
@@ -2140,7 +2130,8 @@ export async function createAdeRuntime(args: {
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
         readOriginUrl: readProjectOrigin,
         computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
-        statePath: path.join(paths.adeDir, "account-settings-move.state.json"),
+        statePath: path.join(settingsDir, "account-settings-move.state.json"),
+        newLaneSettings,
       });
       const ruleStore = createAutomationRuleAccountStore({
         backend: accountStoreForRules,
@@ -2156,7 +2147,7 @@ export async function createAdeRuntime(args: {
         },
         projectRoot,
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
-        statePath: path.join(paths.adeDir, "automation-rules.state.json"),
+        statePath: path.join(settingsDir, "automation-rules.state.json"),
         // A write another computer may race is confirmed after the next sync.
         onWrite: () => scheduleAutomationRuleSync(),
         logger,
@@ -3744,6 +3735,7 @@ export async function createAdeRuntime(args: {
       getMachineKey,
       projectRoot,
       adeDir: paths.adeDir,
+      settingsDir,
       paths,
       projectId,
       db,
@@ -5267,7 +5259,7 @@ export async function createAdeRuntime(args: {
     }
     teardown.push(() => automationService?.dispose());
     const automationSecretService = createAutomationSecretService({
-      adeDir: paths.adeDir,
+      settingsDir,
       logger,
     });
     // The ingress runs even when the automations feature is unavailable: its
@@ -5534,9 +5526,8 @@ export async function createAdeRuntime(args: {
     });
     const configReloadService = createConfigReloadService({
       paths: {
-        sharedPath: adeProjectService.paths.sharedConfigPath,
-        localPath: adeProjectService.paths.localConfigPath,
-        secretPath: adeProjectService.paths.secretConfigPath,
+        localPath: path.join(settingsDir, "local.yaml"),
+        secretPath: path.join(settingsDir, "local.secret.yaml"),
       },
       projectConfigService,
       adeProjectService,

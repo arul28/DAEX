@@ -184,6 +184,11 @@ async function secureCopyPath(
   }
 }
 
+/** Older templates copy DAEX's own settings file. It is in DAEX's home now, so a missing one is no problem. */
+function isDaexSettingsFile(source: string): boolean {
+  return /^(\.\/)?\.(ade|daex)\/local(\.secret)?\.yaml$/.test(source.replace(/\\/g, "/"));
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&");
 }
@@ -658,6 +663,7 @@ export function createLaneEnvironmentService({
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
+        if (isDaexSettingsFile(file.source)) continue;
         throw new Error("Needs you - " + path.basename(file.source) + " is missing. Add the file in the project folder and check again.");
       }
 
@@ -953,6 +959,7 @@ export function createLaneEnvironmentService({
       }
 
       if (!fs.existsSync(sourcePath)) {
+        if (isDaexSettingsFile(cp.source)) continue;
         throw new Error("Needs you - " + path.basename(cp.source) + " is missing. Restore it in the project folder and check again.");
       }
 

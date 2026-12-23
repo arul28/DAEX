@@ -208,7 +208,7 @@ describe("initializeOrRepairAdeProject", () => {
     const layout = resolveAdeLayout(root);
 
     expect(result.cleanup.changed).toBe(true);
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
+    expect(fs.existsSync(path.join(layout.adeDir, "ade.yaml"))).toBe(false);
     expect(fs.existsSync(path.join(layout.adeDir, ".gitignore"))).toBe(false);
     expect(fs.readFileSync(path.join(root, ".git", "info", "exclude"), "utf8")).toContain(".daex/");
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
@@ -225,7 +225,7 @@ describe("initializeOrRepairAdeProject", () => {
     const second = initializeOrRepairAdeProject(root);
 
     expect(second.cleanup.actions.some((action) => action.kind === "scrub_exclude")).toBe(false);
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
+    expect(fs.existsSync(path.join(layout.adeDir, "ade.yaml"))).toBe(false);
     expect(fs.existsSync(path.join(layout.adeDir, ".gitignore"))).toBe(false);
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
   });
@@ -235,13 +235,13 @@ describe("initializeOrRepairAdeProject", () => {
     git(root, ["init"]);
     const layout = resolveAdeLayout(root);
     fs.mkdirSync(layout.adeDir, { recursive: true });
-    fs.writeFileSync(layout.sharedConfigPath, "version: 1\ntestSuites: []\n", "utf8");
+    fs.writeFileSync(path.join(layout.adeDir, "ade.yaml"), "version: 1\ntestSuites: []\n", "utf8");
 
     const result = initializeOrRepairAdeProject(root);
 
     expect(result.cleanup.actions.some((action) => action.relativePath === ".gitignore")).toBe(true);
     expect(fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8")).toBe(buildAdeGitignore());
-    expect(fs.readFileSync(layout.sharedConfigPath, "utf8")).toContain("version: 1");
+    expect(fs.readFileSync(path.join(layout.adeDir, "ade.yaml"), "utf8")).toContain("version: 1");
     expect(fs.existsSync(path.join(layout.ctoDir, "identity.yaml"))).toBe(true);
   });
 
@@ -258,7 +258,7 @@ describe("initializeOrRepairAdeProject", () => {
     expect(result.cleanup.actions.some((action) => action.kind === "scrub_exclude")).toBe(true);
     expect(fs.readFileSync(path.join(root, ".git", "info", "exclude"), "utf8")).not.toContain(".ade");
     expect(fs.readFileSync(path.join(root, ".gitignore"), "utf8")).not.toContain("/.ade");
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
+    expect(fs.existsSync(path.join(layout.adeDir, "ade.yaml"))).toBe(false);
     const status = git(root, ["status", "--porcelain=v1", "--untracked-files=all"]);
     expect(status).toContain("?? .daex/.gitignore");
     expect(status).not.toContain(".daex/cto/identity.yaml");
@@ -267,15 +267,16 @@ describe("initializeOrRepairAdeProject", () => {
   // Retired with the committed file: `save` no longer has a shared scope to
   // write, so saving project config can never promote `.ade/` into Git.
 
-  it("keeps local-only project config saves out of Git", () => {
+  it("saves project settings outside the project folder", () => {
     const root = makeTempDir("ade-project-local-config-");
     git(root, ["init"]);
     const layout = resolveAdeLayout(root);
     initializeOrRepairAdeProject(root);
 
+    const settingsDir = makeTempDir("ade-project-home-");
     const service = createProjectConfigService({
       projectRoot: root,
-      adeDir: layout.adeDir,
+      settingsDir,
       projectId: "project-local-config",
       db: makeProjectConfigDb(),
       logger: createLogger(),
@@ -296,8 +297,8 @@ describe("initializeOrRepairAdeProject", () => {
       },
     });
 
-    expect(fs.existsSync(layout.sharedConfigPath)).toBe(false);
-    expect(fs.existsSync(layout.localConfigPath)).toBe(true);
+    expect(fs.existsSync(path.join(settingsDir, "local.yaml"))).toBe(true);
+    expect(fs.existsSync(path.join(layout.adeDir, "local.yaml"))).toBe(false);
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
   });
 });
@@ -312,7 +313,7 @@ describe("createAdeProjectService.clearLocalData", () => {
       projectId: "project-1",
       logger: createLogger(),
       projectConfigService: {
-        get: () => ({ validation: { ok: true, issues: [] } }),
+        get: () => ({ validation: { ok: true, issues: [] }, paths: { sharedPath: "", localPath: "" } }),
       },
     });
     fs.mkdirSync(layout.artifactsDir, { recursive: true });
@@ -353,7 +354,7 @@ describe("createAdeProjectService.clearLocalData", () => {
       projectId: "project-1",
       logger: createLogger(),
       projectConfigService: {
-        get: () => ({ validation: { ok: true, issues: [] } }),
+        get: () => ({ validation: { ok: true, issues: [] }, paths: { sharedPath: "", localPath: "" } }),
       },
     });
     const artifactFile = path.join(layout.artifactsDir, "computer-use", "proof.png");

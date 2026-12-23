@@ -90,6 +90,7 @@ import {
 import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
@@ -252,7 +253,6 @@ import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
-import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
@@ -1698,7 +1698,7 @@ async function projectIconSignature(rootPath: string, sourcePath: string | null)
     rootPath,
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
-    path.join(resolveProjectAdeDir(rootPath), "local.yaml"),
+    projectSettingsFile(rootPath) ?? "",
     ...(sourcePath ? [sourcePath] : []),
   ];
   return (await Promise.all(watched.map(statStamp))).join("|");

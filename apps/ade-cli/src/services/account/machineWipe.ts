@@ -66,6 +66,7 @@ export const DAEX_PROJECT_ENTRIES = [
   "history",
   "local.secret.yaml",
   "local.yaml",
+  "project-keys",
   "reflections",
   "secrets",
   "transcripts",

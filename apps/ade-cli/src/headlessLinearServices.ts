@@ -217,6 +217,8 @@ export type HeadlessLinearDeps = {
   getMachineKey?: () => string | null | undefined;
   projectRoot: string;
   adeDir: string;
+  /** The project's folder in DAEX's home (`projectHome.ts`). */
+  settingsDir: string;
   paths: AdeRuntimePaths;
   projectId: string;
   db: AdeDb;

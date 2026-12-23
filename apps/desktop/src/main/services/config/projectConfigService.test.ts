@@ -85,7 +85,7 @@ describe("projectConfigService - providers permissions", () => {
 
     const service = createProjectConfigService({
       projectRoot: root,
-      adeDir,
+      settingsDir: adeDir,
       projectId: "project-1",
       db: makeDb(),
       logger: makeLogger(),
@@ -127,7 +127,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
   function makeService(root: string, adeDir: string, logger = quietLogger()) {
     return createProjectConfigService({
       projectRoot: root,
-      adeDir,
+      settingsDir: adeDir,
       projectId: "project-1",
       db: makeDb(),
       logger,
@@ -329,7 +329,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
 describe("projectConfigService - spend cap", () => {
   it("keeps this computer's spend cap in local.yaml through a save and a fresh read", () => {
     const { root, adeDir } = makeProjectFixture("ade-project-config-spend-cap-");
-    const open = () => createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const open = () => createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
     const service = open();
     const snapshot = service.get();
     const usage = {
@@ -356,7 +356,7 @@ describe("projectConfigService - reads", () => {
       automations: [],
       ai: { chat: { sendOnEnter: false }, compaction: { codex: { atTokens: 300_000 } } },
     }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
 
     service.updateAiConfig({ compaction: { claude: { atTokens: 400_000 } } } as any);
 
@@ -372,7 +372,7 @@ describe("projectConfigService - reads", () => {
     const { root, adeDir } = makeProjectFixture("config-save-base-hash-");
     const localPath = path.join(adeDir, "local.yaml");
     fs.writeFileSync(localPath, YAML.stringify({ version: 1, ui: { linearBatchLaunchDefaultPrompt: "first" } }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
     const stale = service.get();
 
     // An editor or an agent rewrites the file after Settings read it.
@@ -449,7 +449,7 @@ describe("projectConfigService - settings that follow the account", () => {
     const { root, adeDir } = makeProjectFixture(`ade-account-settings-${name}-`);
     const localPath = path.join(adeDir, "local.yaml");
     fs.writeFileSync(localPath, YAML.stringify({ version: 1, ...(typeof local === "function" ? local(root) : local) }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: name, db: makeDb(), logger });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: name, db: makeDb(), logger });
     const origin: { url: string | null } = { url: ORIGIN };
     const device: { id: string | null } = { id: name };
     const account: { id: string | null; store: ReturnType<typeof makeAccountStore> } = { id: "user_1", store };
@@ -856,7 +856,7 @@ describe("projectConfigService - structured setup steps", () => {
         { id: "flat", name: "Flat", setupScript: { unixCommands: ["npm ci"], linuxCommands: [] } },
       ],
     }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
 
     const read = () => service.get().effective.laneTemplates ?? [];
     const expected = [

@@ -45,6 +45,7 @@ type AdeProjectServiceArgs = {
         sharedHash: string;
         localHash: string;
       };
+      paths: { sharedPath: string; localPath: string };
     };
   };
   ctoStateService?: { getSnapshot?: () => unknown } | null;
@@ -459,9 +460,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
 
   if (shouldRepairSharedScaffold) {
     ensureFile(path.join(paths.adeDir, ".gitignore"), buildAdeGitignore(), ".gitignore", actions);
-    // No `ade.yaml`. The committed shared config is retired: projectConfigService
-    // no longer reads it, carries any legacy file over into local config once,
-    // and deletes it. Recreating it here would resurrect a deleted file.
+    // No `ade.yaml`: nothing reads a committed config any more.
     ensureFileIfMissing(path.join(paths.ctoDir, "identity.yaml"), defaultCtoIdentityYaml(), "cto/identity.yaml", actions);
     for (const relativePath of TRACKED_PLACEHOLDER_PATHS) {
       ensureFileIfMissing(path.join(paths.adeDir, relativePath), "", relativePath, actions);
@@ -676,18 +675,15 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
         relativePath: issue.path,
       });
     }
-    if (!fs.existsSync(repair.paths.secretConfigPath)) {
-      const configBodies = [repair.paths.sharedConfigPath, repair.paths.localConfigPath]
-        .filter((candidate) => fs.existsSync(candidate))
-        .map((candidate) => fs.readFileSync(candidate, "utf8"));
-      if (configBodies.some((body) => body.includes("secretRef:"))) {
-        health.push({
-          code: "missing-secret-config",
-          severity: "warning",
-          message: `Config references secret values, but ${path.basename(repair.paths.adeDir)}/local.secret.yaml is missing.`,
-          relativePath: "local.secret.yaml",
-        });
-      }
+    const { sharedPath, localPath } = configSnapshot.paths;
+    const secretPath = path.join(path.dirname(localPath), "local.secret.yaml");
+    if (!fs.existsSync(secretPath) && fs.existsSync(localPath) && fs.readFileSync(localPath, "utf8").includes("secretRef:")) {
+      health.push({
+        code: "missing-secret-config",
+        severity: "warning",
+        message: `Config references secret values, but ${secretPath} is missing.`,
+        relativePath: "local.secret.yaml",
+      });
     }
     health.push(...scanSecrets());
     health.push(...validateIdentityFiles());
@@ -699,9 +695,9 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
       health,
       cleanup: repair.cleanup,
       config: {
-        sharedPath: repair.paths.sharedConfigPath,
-        localPath: repair.paths.localConfigPath,
-        secretPath: repair.paths.secretConfigPath,
+        sharedPath,
+        localPath,
+        secretPath,
         trust: {
           sharedHash: configSnapshot.trust?.sharedHash ?? "",
           localHash: configSnapshot.trust?.localHash ?? "",

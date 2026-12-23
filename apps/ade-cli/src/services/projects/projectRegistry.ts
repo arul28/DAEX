@@ -23,6 +23,9 @@ import { writeFileAtomic } from "../../../../desktop/src/main/services/state/dur
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
+import { readProjectFolderStates } from "./projectFolderPresence";
+import { assertProjectRootReadable } from "./projectRootAccess";
+import { copyProjectHomeFrom, findProjectHome, openProjectHome, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -571,6 +574,7 @@ export class ProjectRegistry {
       } catch {
         // No database record there (never opened), or this home has its own.
       }
+      copyProjectHomeFrom(siblingDir, record.rootPath, this.layout.adeDir);
     }
     writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length })}\n`);
     return imported.length;
@@ -644,6 +648,10 @@ export class ProjectRegistry {
     const known = this.read().projects.find(matches) ?? null;
     this.assertProjectDataAvailable(known);
     ensureProjectAdeDir(normalized);
+    // Before the record: a project with a record and no folder in DAEX's home
+    // is one an older DAEX had, and the host that opens it brings its settings
+    // over (`projectHome.ts`). A new project has none to bring.
+    if (!known) openProjectHome(normalized, { known: null, machineDir: this.layout.adeDir });
     this.recordDatabaseIfPresent(projectId, normalized);
     // Outside the lock: it can start git, which can take seconds. The folder's
     // origin replaces the saved one, so the file follows a changed origin.
@@ -1023,6 +1031,7 @@ export class ProjectRegistry {
     });
     this.forgetDatabaseIdentity(oldId);
     this.recordDatabaseIfPresent(newId, newNormalized);
+    relocateProjectHome(oldCandidates, newNormalized, this.layout.adeDir);
     this.updateAliases((aliases) => {
       for (const [from, to] of Object.entries(aliases)) {
         if (to === oldId) aliases[from] = newId;
@@ -1410,6 +1419,42 @@ export class ProjectRegistry {
 
 const REGISTRY_LOCK_WAIT_MS = 2_000;
 const heldRegistryLocks = new Set<string>();
+
+/**
+ * This project's folder in DAEX's home (`projectHome.ts`), found, made or
+ * brought over. Every host calls it before it reads a setting. Throws while
+ * the project's data is missing (a disk that is not connected).
+ */
+export function openLocalProjectHome(projectRoot: string, logger: OpenProjectHomeOptions["logger"]): string {
+  const root = normalizeRoot(projectRoot);
+  const registry = new ProjectRegistry();
+  const known = registry.findAtRootPath(root);
+  registry.assertProjectDataAvailable(known);
+  return openProjectHome(root, { known, logger });
+}
+
+/**
+ * Brings the settings of the projects over that no host opened yet, so their
+ * names and icons show, and a backup of DAEX's home holds them. One project
+ * at a time, each only when its folder answers. Never throws.
+ */
+export async function openProjectHomesInBackground(
+  registry: ProjectRegistry,
+  options: { refused: (record: ProjectRecord) => boolean; logger: NonNullable<OpenProjectHomeOptions["logger"]> },
+): Promise<void> {
+  for (const record of registry.list()) {
+    try {
+      if (options.refused(record) || findProjectHome(record.rootPath)) continue;
+      const [state] = await readProjectFolderStates([record]);
+      if (state !== "present") continue;
+      await assertProjectRootReadable(record.rootPath);
+      assertLocalProjectDataAvailable(record.rootPath);
+      openLocalProjectHome(record.rootPath, options.logger);
+    } catch (error) {
+      options.logger.warn("project_home.background_open_failed", { root: record.rootPath, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+}
 
 export function assertLocalProjectDataAvailable(projectRoot: string): void {
   assertProjectNotMovedAway(projectRoot);
