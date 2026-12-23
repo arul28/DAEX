@@ -273,6 +273,18 @@ it("counts registration and manual runs once and rechecks soft limits on the una
   expect(starts).toHaveLength(0);
 });
 
+it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
+  const { env, exec, send, token } = await unverifiedProject();
+  env.CLOUD_PHONE_ACCESS = "all";
+  const hash = await clientPrefixHash(env, new Request("https://directory.test", { headers: { "cf-connecting-ip": "2001:db8:1:2::a" } }));
+  exec("insert into cloud_unverified_ip_windows values (?, ?, 'cloud_create', 10)", hash, Math.floor(Date.now() / 3_600_000));
+  const result = await send("POST", "/cloud/phone", { providers: ["nomac"] }, {
+    authorization: "Bearer " + token, "cf-connecting-ip": "2001:db8:1:2::b",
+  });
+  expect(result.status).toBe(429);
+  expect(await result.json()).toMatchObject({ error: { code: "unverified_ip_rate_limited" } });
+});
+
 it("starts a new lane on a DAEX project with no commit only when the person says to start empty", async () => {
   const { env, exec, project, starts, send } = await setup();
   env.ARTIFACTS_NAMESPACE = "test";
@@ -304,18 +316,6 @@ it("starts a new lane on a DAEX project with no commit only when the person says
   expect(refs).toEqual([{ name: "refs/heads/main", hash: expect.stringMatching(/^[0-9a-f]{40}$/) }]);
   expect((await launch()).status).toBe(201);
   expect(refs).toHaveLength(1);
-});
-
-it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
-  const { env, exec, send, token } = await unverifiedProject();
-  env.CLOUD_PHONE_ACCESS = "all";
-  const hash = await clientPrefixHash(env, new Request("https://directory.test", { headers: { "cf-connecting-ip": "2001:db8:1:2::a" } }));
-  exec("insert into cloud_unverified_ip_windows values (?, ?, 'cloud_create', 10)", hash, Math.floor(Date.now() / 3_600_000));
-  const result = await send("POST", "/cloud/phone", { providers: ["nomac"] }, {
-    authorization: "Bearer " + token, "cf-connecting-ip": "2001:db8:1:2::b",
-  });
-  expect(result.status).toBe(429);
-  expect(await result.json()).toMatchObject({ error: { code: "unverified_ip_rate_limited" } });
 });
 
 it("ignores invalid micros without writing a spend bucket", async () => {
