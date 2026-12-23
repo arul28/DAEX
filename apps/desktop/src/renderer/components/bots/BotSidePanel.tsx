@@ -289,9 +289,10 @@ function BotActivityTab({
   onOpenSettings: (section?: string) => void;
 }) {
   const navigate = useNavigate();
-  const activity = useBotActivity(bot, home, turnsFinished, true);
+  const hasOpenSession = Boolean(sessionId);
+  const activity = useBotActivity(bot, home, turnsFinished, hasOpenSession);
   const { children, needs } = activity;
-  const { outputs, error: outputsError, retry: retryOutputs } = useBotOutputs(bot, home, turnsFinished, true);
+  const { outputs, error: outputsError, retry: retryOutputs } = useBotOutputs(bot, home, turnsFinished, hasOpenSession);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const memory = useCtoMemory(null);
   const refreshMemory = memory.refresh;
