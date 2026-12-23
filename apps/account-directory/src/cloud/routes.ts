@@ -864,8 +864,8 @@ async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Prom
   await env.DB.batch(goneFromProviderStatements(env, computer, now));
 }
 
-/** The create's launch, when it ended with no computer (a second Retry was refused meanwhile, `endRefusedRetry`): it gets none now. */
-const ENDED_LAUNCH_SQL = "select error from cloud_launches where launch_id = ? and user_id = ? and state = 'failed' and instance_id is null";
+/** The create's launch, when it ended with no computer (a second Retry was refused meanwhile, `endRefusedRetry`), or a later Retry has just taken it: it gets none from here. */
+const ENDED_LAUNCH_SQL = "select error from cloud_launches where launch_id = ? and user_id = ? and (state = 'retrying' or (state = 'failed' and instance_id is null))";
 
 /**
  * A reservation that makes the awake cap and the computer limit hold under

@@ -1065,25 +1065,34 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
-  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request });
-  if (retry && !answer.ok) await endRefusedRetry(env, userId, parsed.launchId, answer, deps.now);
+  // The launch as this Retry found it, or made it above: a later Retry's restart moves its time.
+  const taken = retry ? await ownLaunch(env, userId, parsed.launchId) : null;
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request }).catch(async (error: unknown) => {
+    // A provider's no (too many requests, say) is thrown, with the sentence that `providerCall` shows.
+    if (taken) await endRefusedRetry(env, taken, error instanceof CloudProviderError ? error.message : undefined, deps.now);
+    throw error;
+  });
+  if (taken && !answer.ok) {
+    const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+    await endRefusedRetry(env, taken, refusal?.error?.message, deps.now);
+  }
   return answer;
 }
 
 /**
  * A refused Retry leaves a failed launch, with this reason and the messages
  * that wait in it. Of two Retries at once, a computer reserved for the launch
- * wins: then nothing changes here. Once the launch ended here, no computer
- * can be reserved for it (`reserveComputer`).
+ * wins: then nothing changes here, and the same when a later Retry took the
+ * launch since (`updated_at`). Once the launch ended here, no computer can be
+ * reserved for it (`reserveComputer`).
  */
-async function endRefusedRetry(env: CloudEnv, userId: string, launchId: string, answer: Response, now: number): Promise<void> {
-  const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string | undefined, now: number): Promise<void> {
   await env.DB.prepare(`
     update cloud_launches set state = 'failed', error = ?, updated_at = ?
-    where launch_id = ? and user_id = ? and state = 'making' and instance_id is null
+    where launch_id = ? and updated_at = ? and state = 'making' and instance_id is null
       and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id
         and c.deleted_at is null and c.mac_delete_after_save_at is null)
-  `).bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId, userId).run();
+  `).bind(reason ?? "DAEX Cloud couldn't start this again.", now, taken.launch_id, taken.updated_at).run();
 }
 
 /** One launch at a time works in a project's main folder. */
