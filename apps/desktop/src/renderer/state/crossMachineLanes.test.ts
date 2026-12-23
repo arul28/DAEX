@@ -717,19 +717,26 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
       },
     } as unknown as typeof window.ade;
     const listReads: string[] = [];
+    let generation = 1;
+    let refreshDuringRead = false;
+    let readOut = false;
     const feeds = createSessionFeeds({
       attached: () => true,
       visible: () => true,
-      generation: () => 1,
+      generation: () => generation,
       connection: () => undefined,
       slice: () => ({ machineId: "cloud-2", machineName: "Cloud 2", lanes: [], sessions: [] }) as never,
       mergeSessions: () => undefined,
-      callInFlight: () => false,
+      callInFlight: () => readOut,
       trackCall: (_machineId, promise) => promise,
       withTimeout: (promise) => promise,
       readTimeoutMs: () => 5_000,
       bindingForSlot: () => binding,
-      readSlot: (slotId) => void listReads.push(slotId),
+      readSlot: async (slotId) => {
+        listReads.push(slotId);
+        if (refreshDuringRead) generation += 1;
+        refreshDuringRead = false;
+      },
       coalesceMs: 400,
     });
     feeds.syncSessionFeeds(new Map([[binding.key, { slotId: "cloud-2", binding }]]));
@@ -753,6 +760,23 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
     expect(listReads.length).toBe(beforeLast + 1);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(listReads.length).toBe(beforeLast + 1);
+    // A refresh that starts during the read makes its answer void: read again.
+    refreshDuringRead = true;
+    change();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listReads.length).toBe(beforeLast + 3);
+
+    // A list that takes longer than the wait is not followed by the next one at once.
+    change();
+    await vi.advanceTimersByTimeAsync(500);
+    readOut = true;
+    change();
+    await vi.advanceTimersByTimeAsync(5_000);
+    readOut = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 4);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 5);
     expect(getSession).not.toHaveBeenCalled();
     feeds.disposeSessionFeeds();
   });

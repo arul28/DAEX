@@ -570,7 +570,7 @@ import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
-import { LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS, LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
+import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
 import {
   blockPackagedLaunchForCrossChannelSyncConflict,
@@ -12661,10 +12661,13 @@ app.whenReady().then(async () => {
 
   // An update still replacing the background service refuses every open, and
   // nothing asks again for a folder, file or link that arrived meanwhile. It
-  // waits, for as long as the pool may refuse. False when DAEX quits first.
+  // waits until the update is done or the pool stops refusing; each restart
+  // attempt makes the pool refuse for longer. False when DAEX quits first.
   const untilUpdateLetsOpen = async (): Promise<boolean> => {
-    if (postUpdateTransactionDone) {
-      await settledWithin(postUpdateTransactionDone, LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS, undefined);
+    while (postUpdateTransactionDone && !shutdownRequested) {
+      const refusedForMs = localRuntimePool.updateWindowRemainingMs();
+      if (refusedForMs <= 0) break;
+      await settledWithin(postUpdateTransactionDone, refusedForMs, undefined);
     }
     return !shutdownRequested;
   };
@@ -12693,10 +12696,15 @@ app.whenReady().then(async () => {
       ? candidateWindows.find((win) => win.id === selection.windowId) ?? null
       : null;
     if (targetWindow && selection?.activateProjectRoot) {
-      bindWindowToProject(targetWindow.id, normalizedRoot, {
-        emit: true,
-        foreground: true,
-      });
+      if (projectContexts.has(normalizedRoot)) {
+        bindWindowToProject(targetWindow.id, normalizedRoot, {
+          emit: true,
+          foreground: true,
+        });
+      } else {
+        // A saved tab nothing opened yet: binding alone would show no project.
+        await ipcWindowScope.run(targetWindow.id, () => switchProjectFromDialog(normalizedRoot));
+      }
     }
     if (!targetWindow) {
       const opened = await openAdeWindow({ projectRoot: normalizedRoot });

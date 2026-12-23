@@ -35,9 +35,11 @@ type FrontTabPlan = {
 /**
  * ADE Web: how long a computer that was connected must stay away before its
  * tabs leave it. A project open passes through "idle" and "connecting" for
- * well under this; the reconnect hold covers a real drop before it.
+ * well under this; the reconnect hold covers a real drop before it. A cloud
+ * computer that announced its rest has no hold: `WebMachineSessionManager`
+ * looks at it after 2 s, and this leaves that dial 4 s on a slow network.
  */
-const WEB_STOP_SETTLE_MS = 3_000;
+const WEB_STOP_SETTLE_MS = 6_000;
 
 /**
  * ADE Web: the copies of ADE Cloud tabs (by their binding key) whose computer

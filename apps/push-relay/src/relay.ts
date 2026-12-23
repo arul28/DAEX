@@ -60,7 +60,7 @@ export type PushRelayEnv = {
   /**
    * Hard ceiling on total relay requests per UTC day — the spend backstop.
    * Once exceeded, every request is rejected 429 until midnight UTC. Sized so a
-   * full month at the cap stays well under ~$10 of Cloudflare overage; see the
+   * full month at the cap stays under ~$75 of Cloudflare overage; see the
    * `DEFAULT_DAILY_REQUEST_BUDGET` note. Override via `wrangler.jsonc` vars.
    */
   DAILY_REQUEST_BUDGET?: string;
