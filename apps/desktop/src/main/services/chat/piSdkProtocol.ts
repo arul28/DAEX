@@ -253,6 +253,9 @@ export type PiSdkUiOption = {
   value: string;
   label: string;
   description?: string | null;
+  /** The model's own pick, and what the choice looks like (`ask_user` only). */
+  recommended?: boolean;
+  preview?: string | null;
 };
 
 export type PiSdkUiRequestPayload = {
@@ -588,6 +591,9 @@ function validateUiRequestPayload(payload: unknown): string | null {
       }
       if (option.description != null && typeof option.description !== "string") {
         return "Pi SDK ui_request option description must be a string or null.";
+      }
+      if (option.preview != null && typeof option.preview !== "string") {
+        return "Pi SDK ui_request option preview must be a string or null.";
       }
     }
   }

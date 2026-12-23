@@ -382,8 +382,3 @@ export function HandOffArt({ kind, held, face }: { kind: "browser" | "screen" | 
     </Thing>
   );
 }
-
-/** Whoever asks, looking out of the window. */
-export function FaceArt({ children }: { children: ReactNode }) {
-  return <Thing width={104} height={104}><span className="ade-pc-lift">{children}</span></Thing>;
-}
