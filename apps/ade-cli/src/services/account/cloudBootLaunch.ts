@@ -69,6 +69,8 @@ import {
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { DAEX_CREDENTIAL_REFUSED_CODE, isCodedError } from "../../../../desktop/src/shared/codedError";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import type {
   ChatLaunchArgs,
   ChatLaunchEvent,
@@ -724,10 +726,15 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       project = await deps.setUpProject(`https://${request.project.origin}.git`, { partialClone: !primary });
     } catch (error) {
       const raw = errorText(error);
+      const kind = expectedErrorKind(error);
       const sentence = github && /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
         ? `The new computer can't read this repository. Check that ${BRAND.CLOUD_NAME} can sign in to GitHub for it, then start again.`
-        : `${BRAND.NAME} couldn't clone the repository on the new computer.`;
-      logger.warn("cloud_boot_launch.clone_failed", { launchId, error: raw });
+        : isCodedError(error, DAEX_CREDENTIAL_REFUSED_CODE)
+          ? `The new computer couldn't copy this project. ${raw}`
+          : kind === "network"
+            ? `The new computer couldn't copy the repository, because the connection failed or was too slow. Start again.`
+            : `${BRAND.NAME} couldn't clone the repository on the new computer.`;
+      logger.warn("cloud_boot_launch.clone_failed", { launchId, kind, error: raw });
       const update: CloudLaunchStagesUpdate = { state: "failed", stages: [computerStage, joinStage, { id: "clone", status: "failed", error: sentence }], error: sentence };
       const landed = await reportFinal(report, update, sleep);
       if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "clone_failed" });

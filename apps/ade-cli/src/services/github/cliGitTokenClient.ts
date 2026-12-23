@@ -7,8 +7,9 @@ import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { createSyncCloudRelayStore } from "../sync/syncCloudRelayStore";
 
 export function cliGitTokenClient(auth: AccountAuthService, logger: DaexGitTokenClientDeps["logger"],
-  adeDir = resolveMachineAdeLayout().adeDir, getMachineKey?: () => string) {
+  adeDir = resolveMachineAdeLayout().adeDir, getMachineKey?: () => string, registrationWaitMs?: number) {
   return machineGitTokenClient(auth, {
+    ...(registrationWaitMs === undefined ? {} : { registrationWaitMs }),
     getMachineKey: getMachineKey ?? (() => process.env.ADE_MACHINE_KEY?.trim() || createSyncCloudRelayStore({
       filePath: path.join(resolveMachineAdeLayout().secretsDir, "sync-cloud-relay.json"),
     }).getMachineIdentity().machineKey),

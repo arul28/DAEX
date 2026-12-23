@@ -21,11 +21,11 @@ import type {
 } from "../../../shared/types/core";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { checkProjectFolderName } from "../../../shared/projectFolderName";
-import { codedError } from "../../../shared/codedError";
+import { codedError, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../shared/codedError";
 import { daexGitHostFromRef, parseCodeHostRemote, type CodeHostRef } from "../../../shared/codeHost";
 import { codeHostCredentialGitEnv } from "../codeHosts/codeHostRegistry";
 import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
-import type { DaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { daexGitTokenRefusal, type DaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
 import { projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { readProjectStarterTemplate } from "../../../shared/projectStarterTemplate";
 import { scaffoldProjectTemplate } from "./templates/scaffoldProjectTemplate";
@@ -70,6 +70,13 @@ export function projectCloneFailureKind(error: unknown): ProjectCloneFailureKind
   if (!(error instanceof Error)) return "other";
   if ((error as Error & { code?: unknown }).code === "target_exists") return "exists";
   return cloneFailureKinds.get(error) ?? "other";
+}
+
+function daexCredentialError(refusal: { code: string; message: string }): Error {
+  const network = refusal.code === "unreachable";
+  const error = markExpected(codedError(refusal.message, DAEX_CREDENTIAL_REFUSED_CODE), network ? "network" : "user");
+  cloneFailureKinds.set(error, network ? "network" : "auth");
+  return error;
 }
 
 function validateProjectName(name: string, platform: NodeJS.Platform): string {
@@ -403,7 +410,8 @@ export function createProjectScaffoldService({
         throw codedError("Could not create the initial commit.", "initial_commit_failed");
       }
       if (daexRef) {
-        const credential = await daexDriver.getGitCredential(daexRef, "write");
+        const answer = await daexDriver.getGitCredential(daexRef, "write");
+        const { credential } = answer;
         const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
         const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], opts);
         if (head.exitCode !== 0) throw codedError("The initial main branch is missing.", "initial_commit_failed");
@@ -411,8 +419,15 @@ export function createProjectScaffoldService({
         const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
         const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
         if (remote.exitCode !== 0 || remote.stdout.trim() !== head.stdout.trim() + "\trefs/heads/main") {
+          const reason = answer.credential ? null : answer.refusal ?? null;
+          logger.warn("project_scaffold.initial_push_failed", {
+            pushExitCode: push.exitCode,
+            pushTimedOut: push.timedOut === true,
+            credential: credential ? "sent" : reason?.code ?? "none",
+            error: redactGitOutput((push.stderr || remote.stderr).trim()).slice(-240),
+          });
           throw codedError(push.exitCode === 0 ? "Checkout preserved. Open the folder and retry private sync to verify the initial push."
-            : "Checkout preserved. Open the folder, check your sign-in and retry private sync.", "initial_push_failed");
+            : `Checkout preserved. ${reason?.message ?? "Check your sign-in."} Then open the folder and retry private sync.`, "initial_push_failed");
         }
       }
 
@@ -690,11 +705,14 @@ export function createProjectScaffoldService({
     let cloneEnv: NodeJS.ProcessEnv = {};
 
     if (isDaexTarget) {
-      const cred = await daexDriver.getGitCredential(target.codeHostRef, "read").catch(() => {
-        logger.warn("project_scaffold.daex_credential_lookup_failed");
-        return null;
-      });
-      if (cred) cloneEnv = codeHostCredentialGitEnv(cred);
+      // A DAEX project is always private: with no sign-in Git could only fail, and not say why.
+      const answer = await daexDriver.getGitCredential(target.codeHostRef, "read");
+      if (!answer.credential) {
+        const refusal = answer.refusal ?? daexGitTokenRefusal("refused");
+        logger.warn("project_scaffold.daex_credential_refused", { code: refusal.code });
+        throw daexCredentialError(refusal);
+      }
+      cloneEnv = codeHostCredentialGitEnv(answer.credential);
     } else {
       if (!authHeader) {
         try {

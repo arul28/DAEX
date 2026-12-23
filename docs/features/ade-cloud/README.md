@@ -47,6 +47,12 @@ Local-only folders have no cloud clone source.
   `cleanup.ts` runs hourly for expired copies and defers a published copy
   if the GitHub check returns 404. Account erasure revokes access and
   deletes repositories without a grace period.
+- A computer gets a Git token (`git-token`) only once it is on the account.
+  A new computer can ask before its own registration lands, so
+  `daexGitTokenClient.ts` asks again for up to 60 seconds, once for each
+  sign-in. A refusal keeps its reason: a copy without a token stops before
+  Git runs and says why, and a push or fetch adds the reason to Git's own
+  output (`gitTransportAuth.ts`).
 
 ## Source file map
 

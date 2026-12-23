@@ -29,6 +29,9 @@ export const GIT_UNTRUSTED_FOLDER_CODE = "git_untrusted_folder";
  */
 export const PROJECT_FOLDER_TOO_SLOW_CODE = "project_folder_too_slow";
 
+/** A DAEX project's copy that did not start: this computer got no Git sign-in for it. The message says why. */
+export const DAEX_CREDENTIAL_REFUSED_CODE = "daex_credential_refused";
+
 export function codedError<TCode extends string>(message: string, code: TCode): Error & { code: TCode } {
   return Object.assign(new Error(message), { code });
 }
