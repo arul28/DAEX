@@ -39,7 +39,8 @@
  * It holds from before that read (`cloudPushWork.ts`,
  * `readComputerWorkForDelete`) for `CLOUD_MOVE_DELETE_FREEZE_MS`, and ends at
  * once when the answer keeps the computer. Two apps may ask at a time: each
- * has its own hold.
+ * has its own hold, and a server that keeps the computer after its own
+ * prepare ends neither, as an app's delete may still be on its way.
  *
  * Both sleeps refuse with `CLOUD_COMPUTER_SLEEPING_CODE` (`cloudFreezeRefusal`):
  * the sender's DAEX queues a chat send on the account, or wakes the computer
@@ -115,10 +116,9 @@ export function liftCloudIdleSleepFreeze(now: number = Date.now()): boolean {
   return wasFrozen;
 }
 
-/** Ends every freeze (the server keeps the computer). True when one was in force. */
+/** Ends the server's freezes (it keeps the computer), and no move's own. True when one was in force. */
 export function liftCloudDeleteFreeze(now: number = Date.now()): boolean {
-  const wasFrozen = frozenUntil > now || sleepFrozenUntil > now || idleFrozenUntil > now || moveDeleteFrozen(now);
-  moveDeleteHolds.clear();
+  const wasFrozen = frozenUntil > now || sleepFrozenUntil > now || idleFrozenUntil > now;
   frozenUntil = 0;
   sleepFrozenUntil = 0;
   idleFrozenUntil = 0;

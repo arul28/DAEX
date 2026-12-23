@@ -9,6 +9,7 @@ import { classifyGitPushFailure } from "../../../../desktop/src/main/services/gi
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import { freezeCloudComputerForMoveDelete } from "./cloudDeleteFreeze";
+import { MOVE_DELETE_WAITS_FOR } from "./cloudKeepAwake";
 import { checkPushForSecrets, type PushSecretCheck } from "./cloudPushSecretCheck";
 
 const COMMIT_MESSAGE = `Work saved from ${BRAND.CLOUD_NAME}`;
@@ -21,7 +22,8 @@ const FETCH_STEP_TIMEOUT_MS = 60_000;
 
 /**
  * One lane as push-work left it. `unpushed`: work only on the computer (a
- * check, or a primary lane, which is never pushed). `failed`: a push that
+ * check, a primary lane, which is never pushed, or files Archive & Reclaim set
+ * aside, which no push carries: `setAside`). `failed`: a push that
  * didn't go through, or a lane whose state couldn't be read. `pushed`: on
  * GitHub now. `clean`: read now, nothing GitHub doesn't have. `ahead` counts
  * commits no remote has (not commits past the lane's base). `reason` says why
@@ -40,6 +42,7 @@ export type CloudPushWorkLane = {
   dirty: boolean;
   ahead: number;
   state: "clean" | "pushed" | "failed" | "unpushed";
+  setAside?: true;
   reason?: CloudPushWorkFailReason;
   secretFiles?: string[];
 };
@@ -196,7 +199,7 @@ export async function pushCloudComputerWork(args: {
           tally.failed += 1;
           continue;
         }
-        let unsaved: { dirty: boolean; unpushedCommits: number };
+        let unsaved: { dirty: boolean; unpushedCommits: number; setAside: boolean };
         try {
           unsaved = await runtime.laneService.readUnsavedWork(lane.id);
         } catch (error) {
@@ -205,18 +208,20 @@ export async function pushCloudComputerWork(args: {
           args.logger?.warn("cloud.push_work_lane_unreadable", { laneId: lane.id, error: errorText(error) });
           continue;
         }
-        const { dirty, unpushedCommits: ahead } = unsaved;
-        entry.dirty = dirty;
+        const { dirty, unpushedCommits: ahead, setAside } = unsaved;
+        entry.dirty = dirty || setAside;
         entry.ahead = ahead;
-        if (!dirty && ahead === 0) continue;
-        if (primary || args.check) {
+        if (setAside) entry.setAside = true;
+        const pushable = dirty || ahead > 0;
+        if (!pushable && !setAside) continue;
+        if (primary || args.check || !pushable) {
           entry.state = "unpushed";
           if (primary) tally.skipped += 1;
           continue;
         }
         const failure = await pushLane(runtime, lane, dirty, message);
         if (!failure) {
-          entry.state = "pushed";
+          entry.state = setAside ? "unpushed" : "pushed";
           tally.pushed += 1;
           continue;
         }
@@ -236,9 +241,6 @@ export async function pushCloudComputerWork(args: {
   return tally;
 }
 
-/** Of the busy list (`decideCloudBusy`): agents or a new lane's setup, which write files. A dev server left running is not work. */
-const WRITES_FILES: ReadonlySet<string> = new Set(["chat", "agent_cli", "shell_agent_cli", "setup", "lane_setup", "lane_launch", "first_clone", "unknown"]);
-
 /**
  * The read a move asks for before the person's app deletes this computer. The
  * delete follows the answer with no save in between, so new work is refused
@@ -253,7 +255,7 @@ export async function readComputerWorkForDelete(args: {
   const keepComputer = freezeCloudComputerForMoveDelete();
   try {
     const { reasons } = await args.readBusy();
-    if (reasons.some((reason) => WRITES_FILES.has(reason))) return { failed: 0, lanes: [], working: true, keepComputer };
+    if (reasons.some((reason) => (MOVE_DELETE_WAITS_FOR as Record<string, boolean>)[reason] !== false)) return { failed: 0, lanes: [], working: true, keepComputer };
     return { ...await args.readWork(), keepComputer };
   } catch (error) {
     keepComputer();

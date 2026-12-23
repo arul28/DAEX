@@ -84,6 +84,7 @@ import { deliverQueuedMessagesWithRetry, isFinalRefusal } from "./cloudLaunchMes
 import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady } from "./cloudLaunchSignInWait";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
+import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { providerFieldsNameAccess, type SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
@@ -145,7 +146,7 @@ export type CloudBootLaunchDeps = {
   /** Holds the computer awake from the join to the hand-off (nothing on its busy list sees them). */
   hold?: <T>(run: () => Promise<T>) => Promise<T>;
   /** Holds the computer awake for one named step, up to `ttlMs` (the provider sign-in wait outlasts `hold`'s limit). */
-  holdFor?: <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
+  holdFor?: HoldCloudWork;
   /** Told when the provider sign-in wait begins and ends: the first remote work during it goes to the server at once. */
   onSignInWait?: (waiting: boolean) => void;
   /**
@@ -1244,7 +1245,6 @@ async function follow(
   return { phase: finalPhase, environmentClean };
 }
 
-type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
 
 /** What the brain hands a server launch at start (`runServe`). */
 export type CloudBootLaunchHost = {

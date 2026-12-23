@@ -93,7 +93,7 @@ export function createCloudComputerReports(deps: {
   };
   return {
     /**
-     * "Work not on GitHub yet": an uncommitted file, or a commit no remote has
+     * "Work not on GitHub yet": an uncommitted file, one Archive & Reclaim set aside, or a commit no remote has
      * (`readUnsavedWork`), not commits past the lane's base. A pushed branch
      * is saved, a squash-merged one whose PR head is the branch is saved, and
      * the main checkout's own commits count. A lane git can't read counts as
@@ -113,7 +113,7 @@ export function createCloudComputerReports(deps: {
           if (unpushed) continue;
           try {
             const work = await runtime.laneService.readUnsavedWork(lane.id);
-            if (work.dirty) unpushed = true;
+            if (work.dirty || work.setAside) unpushed = true;
             else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;
           } catch (error) {
             unpushed = true;

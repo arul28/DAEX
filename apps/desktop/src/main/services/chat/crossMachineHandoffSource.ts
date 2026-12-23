@@ -28,7 +28,9 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { canonicalGitOriginUrl, gitRemoteIdentity } from "../github/githubSshAlias";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
 import type { GitRunOptions, GitRunResult } from "../git/git";
+import { describeUnsavedSubmoduleWork } from "../git/worktreeState";
 import type { AdeDb } from "../state/kvDb";
 import { writeFileAtomic } from "../state/durableFile";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
@@ -575,7 +577,8 @@ export type CrossMachineBatchChatState = {
 /** The whole-computer read a delete asks for (`pushCloudComputerWork`, check only): `failed` counts lanes and projects it couldn't read. */
 export type CrossMachineComputerWorkRead = () => Promise<{
   failed: number;
-  lanes: ReadonlyArray<{ laneId: string; laneName: string; state: "clean" | "pushed" | "failed" | "unpushed" }>;
+  /** `setAside`: files Archive & Reclaim kept aside in the repository, which no push and no move carries. */
+  lanes: ReadonlyArray<{ laneId: string; laneName: string; state: "clean" | "pushed" | "failed" | "unpushed"; setAside?: boolean }>;
   /** An agent works here now, so nothing was read: its files may still change. */
   working?: boolean;
   /** A DAEX Cloud computer refuses new work from before the read until its delete; this ends that. */
@@ -768,6 +771,18 @@ export function createCrossMachineBatchSource(deps: {
       if (tree !== item.carriedTreeSha) {
         return { changed: true, reason: `${label} has file changes the move did not carry.` };
       }
+      // Work the tree above can't show: inside a submodule, on the lane's own branch when its folder left it, or set aside.
+      const submodule = await describeUnsavedSubmoduleWork(summary.worktreePath);
+      if (submodule) return { changed: true, reason: `${label}: ${submodule}` };
+      for (const name of localBranchNamesOfLaneRef(summary.branchRef)) {
+        const tip = await deps.runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${name}^{commit}`], { cwd: summary.worktreePath, timeoutMs: 15_000 });
+        if (tip.exitCode !== 0) continue;
+        const carried = await deps.runGit(["merge-base", "--is-ancestor", tip.stdout.trim(), item.carriedHeadSha], { cwd: summary.worktreePath, timeoutMs: 30_000 });
+        if (carried.exitCode !== 0) return { changed: true, reason: `${label} has commits on its branch the move did not carry.` };
+      }
+      if (work.lanes.some((lane) => lane.laneId === item.sourceLaneId && lane.setAside)) {
+        return { changed: true, reason: `${label} has files set aside that the move did not carry.` };
+      }
     }
     const moved = new Set(batch.items.flatMap((item) => (item.kind === "lane" ? [item.sourceLaneId] : [])));
     // The moved lanes travelled, and were compared with what arrived above.
@@ -776,9 +791,8 @@ export function createCrossMachineBatchSource(deps: {
     if (unsaved) {
       return { changed: true, elsewhere: true, reason: `Lane '${unsaved.laneName}' has work that isn't on GitHub.` };
     }
-    // A failure with no lane of its own is a project that didn't open.
-    const movedFailures = work.lanes.filter((lane) => moved.has(lane.laneId) && lane.state === "failed").length;
-    if (work.failed > movedFailures) throw new Error(`${BRAND.NAME} couldn't read all the work on this computer.`);
+    // A moved lane that couldn't be read counts too: what is above is not all it can hold.
+    if (work.failed > 0) throw new Error(`${BRAND.NAME} couldn't read all the work on this computer.`);
     return { changed: false, wholeComputer: true };
   };
 

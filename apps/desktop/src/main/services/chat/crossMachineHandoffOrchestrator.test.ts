@@ -1137,19 +1137,34 @@ describe("handoff git bundle", () => {
       },
       changed: true,
     },
+    { label: "a file edited in a submodule after the carry", change: (source: string) => fs.writeFileSync(path.join(source, "lib", "edit.txt"), "edited later\n"), changed: true },
+    {
+      // The folder left the branch, which then got a commit of its own.
+      label: "a commit on the lane's branch while its folder is elsewhere",
+      change: (source: string) => {
+        const later = git(source, "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}");
+        git(source, "checkout", "--quiet", "--detach");
+        git(source, "update-ref", "refs/heads/feature", later);
+      },
+      changed: true,
+    },
     // The delete takes the whole computer, so work the move never carried keeps it too.
+    { label: "files the lane set aside", change: () => {}, setAside: true, changed: true },
     { label: "work off GitHub in another project", change: () => {}, elsewhere: "unpushed" as const, changed: true },
-  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, elsewhere }) => {
-    const { source } = makeRepos();
+  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, elsewhere, setAside }) => {
+    const { source, clone } = makeRepos();
+    git(source, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", path.join(clone("library"), ".git"), "lib");
+    git(source, "commit", "--quiet", "-m", "a library");
+    git(source, "push", "--quiet");
     // The work the move carries: an edit and an untracked file.
     fs.writeFileSync(path.join(source, "edit.txt"), "carried\n");
     fs.writeFileSync(path.join(source, "new.txt"), "new\n");
     const summary = { id: "lane-1", name: "feature", laneType: "worktree", branchRef: "feature", worktreePath: source } as LaneSummary;
     const laneService = { getSummary: async () => summary, list: async () => [summary] };
     // The moved lane's own work travels with it: only the other lanes count.
-    const others: { failed: number; lanes: Array<{ laneId: string; laneName: string; state: "clean" | "unpushed" }> } = {
+    const others: { failed: number; lanes: Array<{ laneId: string; laneName: string; state: "clean" | "unpushed" | "failed"; setAside?: boolean }> } = {
       failed: 0,
-      lanes: [{ laneId: "lane-1", laneName: "feature", state: "unpushed" }, { laneId: "lane-other", laneName: "other", state: elsewhere ?? "clean" }],
+      lanes: [{ laneId: "lane-1", laneName: "feature", state: "unpushed", setAside }, { laneId: "lane-other", laneName: "other", state: elsewhere ?? "clean" }],
     };
     let kept = 0;
     const kv = new Map<string, unknown>();
@@ -1212,8 +1227,9 @@ describe("handoff git bundle", () => {
     expect([answer.changed, answer.wholeComputer === true]).toEqual([changed, !changed]);
     // New work stays refused only while the computer goes.
     expect(kept).toBe(changed ? 1 : 0);
-    // A project that would not open may hold work: no answer, so the computer stays.
+    // What could not be read may hold work, also in the moved lane: no answer, so the computer stays.
     others.failed = 1;
+    others.lanes[0]!.state = "failed";
     if (!changed) {
       await expect(batchSource.batchSourceChanged("batch-1")).rejects.toThrow(/couldn't read all the work/);
       expect(kept).toBe(1);

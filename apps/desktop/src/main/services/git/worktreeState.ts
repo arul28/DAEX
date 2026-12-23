@@ -277,7 +277,7 @@ async function listGitlinkPaths(repoPath: string, timeoutMs: number): Promise<st
   return paths;
 }
 
-async function describeUnsavedSubmoduleWork(
+export async function describeUnsavedSubmoduleWork(
   repoPath: string,
   timeoutMs = 8_000,
   depth = 0,
