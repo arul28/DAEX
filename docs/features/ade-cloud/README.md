@@ -2430,9 +2430,12 @@ The words, the rows and the hand-off to the computer's brain are shared
 (`shared/cloudLaunchCard.ts`).
 
 - **The desktop looks for other devices' launches** when a window lists a
-  project's launches and when the app gets the focus again, at most every 10 s.
-  The list itself never waits for the account server: what is found comes as
-  events. A found launch connects in the background, so it wakes no computer.
+  project's launches, when the app gets the focus again, and when the account's
+  project list changes (the new computer adds its copy there), at most every
+  10 s. Known limit: with the app in front all the time, a launch shows once its
+  computer has the repository, and one that failed before that shows at the next
+  focus. The list itself never waits for the account server: what is found comes
+  as events. A found launch connects in the background, so it wakes no computer.
 - **A failed setup can be skipped from every host.** A launch that failed in its
   environment step is still taken over from the computer
   (`cloudLaunchFailedOnComputer`), and then the card has **Start anyway**.
