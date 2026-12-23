@@ -148,6 +148,7 @@ function createReaperSpy(): ClaudeSubprocessReaper {
     recordsForSession: vi.fn(() => []),
     terminatedByAdeSince: vi.fn(() => false),
     stderrTail: () => null,
+    watchOutput: () => () => undefined,
   };
 }
 

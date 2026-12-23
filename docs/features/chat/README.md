@@ -52,7 +52,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
-| `main/services/chat/chatStorageWait.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
+| `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
 | `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
@@ -868,7 +868,20 @@ fails at once (see
   finishes that end and never adds a second failed turn.
 - **The automatic save** says nothing to the person when the drive failed it;
   it runs once more when the drive answers.
-- A turn that is running when the drive stops can still fail, with one card.
+- **A running Claude or Codex agent goes on.** What it sends waits in one line
+  for the chat (`storageEventGate.ts`) and is handled once and in order when the
+  drive answers, before any waiting message. Codex's notifications, answers,
+  request timeouts and process end share the line. Claude's reader takes its next
+  message only after the held one, and its callbacks wait too (a hook for 45 s,
+  because Claude Code gives up on it after 60 s). With no mark, each event passes
+  in the same call.
+- **A Stop during that wait** is sent to the agent and answered to the person at
+  once. The turn's end shows behind the held events.
+- **The line ends** after 2 minutes, or at 100,000 events or 64 MB. Its events
+  are dropped, the agent stops, and the card's title says that a part of the turn
+  is missing. An agent that sends nothing is not stopped.
+- **Every other provider** can still fail a turn that is running when the drive
+  stops, with one card.
 
 ### Fallback chain per chat
 

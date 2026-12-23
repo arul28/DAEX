@@ -1,0 +1,126 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import path from "node:path";
+import { createStorageEventGate } from "./storageEventGate";
+import { isStorageNotAnsweringFailure, setUnansweringRoots, STORAGE_ANSWER_LIMIT_MS } from "../state/unansweringRoots";
+
+const DRIVE = path.resolve("/drive/project");
+
+/** A chat's gate, what its steps did in order, and what the limit reported. */
+function gateWith(options: { maxSteps?: number; maxBytes?: number } = {}) {
+  const ran: string[] = [];
+  const limits: Array<{ lostEvents: number; reason: string }> = [];
+  const gate = createStorageEventGate({
+    roots: () => [DRIVE],
+    onLimit: (error, info) => {
+      expect(isStorageNotAnsweringFailure(error)).toBe(true);
+      limits.push(info);
+      ran.push("limit");
+    },
+    onStepError: () => ran.push("error reported"),
+    ...options,
+  });
+  const event = (name: string) => gate.run(() => ran.push(name), { event: true });
+  return { gate, ran, limits, event };
+}
+
+// Every timer is fake; a macrotask per step is `setImmediate`.
+beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] }));
+afterEach(() => {
+  setUnansweringRoots([]);
+  vi.useRealTimers();
+});
+
+describe("the events of a running agent while its drive does not answer", () => {
+  it("changes nothing on a normal day: the same call, the same error, no promise and no timer", () => {
+    const { gate, ran, event } = gateWith();
+    const size = vi.fn(() => 1);
+    event("a");
+    gate.run(() => {
+      ran.push("b starts");
+      event("nested");
+      ran.push("b ends");
+    }, { bytes: size });
+    expect(() => gate.run(() => { throw new Error("handler"); })).toThrow("handler");
+    // A drive that is not this chat's.
+    setUnansweringRoots([path.resolve("/other")]);
+    event("c");
+    expect(ran).toEqual(["a", "b starts", "nested", "b ends", "c"]);
+    expect([gate.ready(), gate.whenEmpty(), gate.isHolding(), gate.isClosed()]).toEqual([null, null, false, false]);
+    expect(size).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("runs each held event once and in order, behind a new mark, a failure and what arrives meanwhile", async () => {
+    const { gate, ran, limits, event } = gateWith();
+    setUnansweringRoots([DRIVE]);
+    event("text 1");
+    // An answer and its timeout keep their places; an answer that ran leaves the timeout nothing to do.
+    let answered = false;
+    gate.run(() => { answered = true; ran.push("answer"); });
+    gate.run(() => { if (!answered) ran.push("timeout"); });
+    const reader = gate.ready()!.then(() => ran.push("reader"));
+    gate.run(() => { throw new Error("handler"); });
+    gate.run(() => {
+      ran.push("text 2");
+      // The drive stops again in the middle of the line.
+      setUnansweringRoots([DRIVE]);
+    });
+    event("text 3");
+    gate.run(() => ran.push("process exit"));
+    await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS - 1);
+    expect(ran).toEqual([]);
+
+    setUnansweringRoots([]);
+    // The drive answers, and the line is not empty yet: this one goes behind it.
+    event("late");
+    expect(ran).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await reader;
+    expect(ran).toEqual(["text 1", "answer", "reader", "error reported", "text 2"]);
+
+    const empty = gate.whenEmpty()!.then(() => ran.push("empty"));
+    setUnansweringRoots([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await empty;
+    expect(ran.slice(5)).toEqual(["text 3", "process exit", "late", "empty"]);
+    expect(limits).toEqual([]);
+    expect(gate.isHolding()).toBe(false);
+  });
+
+  it.each([
+    { name: "at the time limit", options: {}, fill: () => vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS), reason: "time" },
+    { name: "at the event limit", options: { maxSteps: 3 }, fill: async () => undefined, reason: "size" },
+    { name: "at the byte limit, with what the agent's library keeps", options: { maxBytes: 10 }, fill: async () => undefined, reason: "size" },
+  ])("drops the line and stops the turn once $name", async ({ options, fill, reason }) => {
+    const { gate, ran, limits, event } = gateWith(options);
+    setUnansweringRoots([DRIVE]);
+    // An agent that sends nothing is not stopped.
+    await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS * 2);
+    expect(limits).toEqual([]);
+    event("a");
+    gate.run(() => ran.push("answer"));
+    const reader = expect(gate.ready()).rejects.toSatisfy(isStorageNotAnsweringFailure);
+    if (options.maxSteps) event("d");
+    if (options.maxBytes) gate.noteBytes(11);
+    await fill();
+    await reader;
+    expect(limits).toEqual([{ lostEvents: options.maxSteps ? 3 : 2, reason }]);
+    setUnansweringRoots([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ran).toEqual(["limit"]);
+    event("next turn");
+    expect(ran).toEqual(["limit", "next turn"]);
+  });
+
+  it("lets a reader go on, and runs nothing else, when its agent is gone", async () => {
+    const { gate, ran, limits, event } = gateWith();
+    setUnansweringRoots([DRIVE]);
+    event("a");
+    const reader = gate.ready()!;
+    gate.clear();
+    await reader;
+    setUnansweringRoots([]);
+    await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS);
+    expect([ran, limits]).toEqual([[], []]);
+  });
+});

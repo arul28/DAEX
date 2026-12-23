@@ -18943,7 +18943,7 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.turn_recovery_analytics_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     },
-    handleProviderQuiet: (managed, info) => {
+    handleProviderQuiet: (managed, info): boolean => {
       // The agent did not go quiet: its events wait for the drive.
       if (eventGates.get(managed)?.isHolding()) return quietTurns.keepWaiting(info.sessionId, info.turnId);
       return handleCodexQuietTurn(managed, info);

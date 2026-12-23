@@ -212,7 +212,8 @@ describe("a cold send whose provider is still starting", () => {
 // Mac Studio, 2026-12-22: a drive that stalled for a second ended agents, lost
 // messages, and gave one failed turn two cards.
 describe("a project drive that does not answer", () => {
-  const openCodeChat = async () => {
+  const openCodeChat = () => chatOn({ provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" });
+  const chatOn = async (agent: { provider: "opencode" | "codex"; model: string; modelId?: string }) => {
     const events: AgentChatEventEnvelope[] = [];
     const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
     // The database is on the drive, so each read of it fails at once.
@@ -232,9 +233,7 @@ describe("a project drive that does not answer", () => {
     };
     const session = await harness.service.createSession({
       laneId: "lane-1",
-      provider: "opencode",
-      model: "",
-      modelId: "opencode/anthropic/claude-sonnet-5",
+      ...agent,
     });
     const written = <T extends AgentChatEventEnvelope["event"]["type"]>(type: T) => events
       .flatMap(({ event }) => event.type === type ? [event as Extract<AgentChatEventEnvelope["event"], { type: T }>] : []);
@@ -346,4 +345,57 @@ describe("a project drive that does not answer", () => {
     expect(written("done")).toEqual([expect.objectContaining({ turnId, status: "failed" })]);
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
+
+  it.each(["the drive answers", "a Stop, then the drive answers", "the limit"])(
+    "holds what a running Codex agent sends: %s",
+    async (end) => {
+      const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
+      const notify = (method: string, params: Record<string, unknown>) =>
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method, params });
+      const say = (text: string) => notify("item/agentMessage/delta", { turnId: "turn-1", itemId: `item-${text}`, delta: text });
+      const interrupts = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/interrupt");
+      await service.sendMessage({ sessionId, text: "Start the work." }, { awaitDispatch: true });
+      notify("turn/started", { turn: { id: "turn-1" } });
+      say("one ");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
+      try {
+        await vi.advanceTimersByTimeAsync(1_000);
+        setDrive(false);
+        say("two ");
+        say("three");
+        const stop = end.startsWith("a Stop");
+        // The person gets the answer now, and Codex hears it now.
+        if (stop) await service.interrupt({ sessionId });
+        expect(interrupts()).toHaveLength(stop ? 1 : 0);
+        notify("turn/completed", { turn: { id: "turn-1", status: stop ? "interrupted" : "completed" } });
+        await vi.advanceTimersByTimeAsync(end === "the limit" ? 120_000 : 60_000);
+        if (end !== "the limit") expect(written("done")).toEqual([]);
+        // It waits behind the held events, not beside them.
+        const next = end === "the limit" ? null : service.sendMessage({ sessionId, text: "next" }, { awaitDispatch: true });
+        setDrive(true);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await next;
+        const text = written("text").map((event) => event.text).join("");
+        if (end === "the limit") {
+          expect(text).toBe("one ");
+          expect(written("error")).toEqual([expect.objectContaining({
+            errorInfo: expect.objectContaining({
+              code: "storage_read_failed",
+              presentation: expect.objectContaining({ title: "The drive didn't answer. Part of this turn is missing." }),
+            }),
+          })]);
+          expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: "failed" })]);
+          return;
+        }
+        expect(text).toBe("one two three");
+        expect(written("error")).toEqual([]);
+        expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: stop ? "interrupted" : "completed" })]);
+        expect(interrupts()).toHaveLength(stop ? 1 : 0);
+        expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(2);
+      } finally {
+        service.forceDisposeAll();
+        vi.useRealTimers();
+      }
+    },
+  );
 });
