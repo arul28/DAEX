@@ -987,6 +987,31 @@ struct LiveStageTouch {
     }
   }
 
+  /// A pending hold and its ring end.
+  func resetHold() {
+    tracker.resetHold()
+    holdLocation = nil
+    holdProgress = 0
+  }
+
+  /// Take over: from the agent that waits for it, when one does. `noun` names
+  /// the device, and `released` runs once the agent let go of it.
+  func takeOver(_ hold: DeviceToolHold, noun: String, released: @escaping () async -> Void = {}) {
+    guard hold.isWaiting else {
+      takeControl()
+      return
+    }
+    // Its claim ends first, then control can begin.
+    Task {
+      guard await hold.takeOver() else {
+        flashHint(hold.store.lastError ?? "The agent still has the \(noun). Try again.", haptic: .warning)
+        return
+      }
+      await released()
+      takeControl()
+    }
+  }
+
   func takeControl() {
     guard model.mode != .controlling else { return }
     if let blocker = model.controlBlocker {
@@ -996,6 +1021,10 @@ struct LiveStageTouch {
     ADEHaptics.success()
     model.beginControl()
     if model.mode == .controlling {
+      // Whether anyone drives a simulator, an emulator or the Cloud iPhone from
+      // a phone at all. Nothing about the device, lane or machine crosses;
+      // repeats in one foreground are one.
+      ProductAnalytics.shared.captureFeature(.simulatorControl, outcome: .started)
       menuOpen = false
       flashHint("You have control. Tap the orange orb to stop.", haptic: nil)
     }

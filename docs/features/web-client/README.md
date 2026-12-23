@@ -424,7 +424,8 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
 
 - No OS notifications, web push, external editors, Finder reveal, native
   directory picker, local shell or file drop.
-- No DAEX browser, computer use or iOS Simulator; App Control is watch-only.
+- No DAEX browser or computer use; App Control is watch-only. The iOS Simulator
+  needs a Mac host.
 - No file watcher; file changes come from invalidation.
 - Passwords show only a notice; open DAEX desktop or the iPhone.
 - Lane delete, size and freeing a cloud computer stay in the desktop app.

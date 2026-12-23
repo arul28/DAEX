@@ -675,6 +675,7 @@ import type {
   AdeCliInstallResult,
   AdeCliStatus,
   OpenCodeRuntimeSnapshot,
+  SyncAppleControlGrantArgs,
   SyncCloudRelayStatus,
   SyncDesktopConnectionDraft,
   SyncDeviceRecord,
@@ -1087,6 +1088,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -4168,6 +4170,16 @@ declare global {
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
         ) => Promise<{ ok: true }>;
+        /** One phase of a finger that is down now. The host lifts one it stops hearing about. */
+        touch: (
+          args: IosSimulatorTouchArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true }>;
+        /** The web client only: lets this viewer's stream socket carry live input for `expiresInMs`. */
+        controlGrant?: (
+          args: SyncAppleControlGrantArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true; expiresInMs: number }>;
         swipe: (
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,

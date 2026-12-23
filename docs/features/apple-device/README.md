@@ -59,7 +59,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/sync/appleRemoteCommands.ts` | `apple.*` remote commands for phone and web, including `apple.invoke`. |
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
-| `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
+| `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `DeviceLiveInput.swift` (live input, shared with Android), `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
 | `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift`, `WorkApplePlanPickLine.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist, team/simulator pick line, and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
 | `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | Phone handoff card (`ade_card` variant `apple_phone_link`): an install link shows the short URL and optional app version with Copy, `?` first-time setup steps, `Open install link` (opens in the browser), and native `Share`; an Expo preview carries only its lane and asks `apple.previewLink` for the tokened `exp://` link on tap; a simulator card opens the chat's live stream. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
@@ -493,6 +493,12 @@ identity). Rules (`guardAgentDeviceActions`):
   groups unmounted so their polling stops.
 - Closing the tool's tab powers the device off (confirmed when booted).
   Minimising the tools pane shows a floating player (per-chat opt-out).
+- **Input** (`useAppleDeviceInput.ts`). A finger, a drag and a scroll reach the
+  simulator while they happen (`useAppleLiveTouch.ts`). The web client sends them
+  on the stream socket under `apple.controlGrant`, renewed every 15 s. A desktop
+  reads the picture over HTTP, so it sends drags with the `touch` action and keeps
+  a tap, press or flick as one command. Losing focus, hiding the tab or giving up
+  control lifts the finger. A host without either gets the older whole gestures.
 - **Watching never boots.** A device that is off shows "{name} is off." with
   Start. Only Start, the picker, `start`, `stream-start`, `open-device` and
   `launch` power one on.
@@ -719,7 +725,13 @@ Controller-granted viewers (`apple.controlGrant`, 30 s renewable TTL) can also s
 live `{t:"hinge"}` and timed `{t:"touch"}` packets directly on the stream WebSocket,
 which the host forwards fire-and-forget to the helper's `hinge-live` (`HingeServo`)
 and `touch-live` (`LiveTouchPlayer`) fast paths, lifting any held finger on socket
-close or grant expiry.
+close or grant expiry. The phone and the web client both do this.
+
+Each video record's header can carry the picture's own quarter-turns and screen id
+(bytes 6 and 7, when flag bit 1 is set). The players apply them with the frame they
+belong to, so a fold or turn on a Duo never shows one frame the wrong way up. Only a
+phone that folds is trusted this way, since the helper stamps 0 turns on a rigid one.
+A helper that stamps nothing leaves the turn to the `{t:"posture"}` note.
 
 Over the tunnel relay the Mac's config and keyframe can arrive before the
 brain's `{t:"ready"}`; the relay buffers them (up to 4 MiB per pipe). The phone

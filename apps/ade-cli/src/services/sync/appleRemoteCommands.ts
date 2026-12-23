@@ -11,6 +11,7 @@ import {
   clampAppleMaxLongEdge,
   parseApplePreferredCodec,
 } from "../../../../desktop/src/shared/appleDeviceSettings";
+import { controlGrantCommand, offersLiveInput } from "./deviceControlGrant";
 import { getSharedExpoMetroTunnelHost } from "./expoMetroTunnelHost";
 
 /**
@@ -700,28 +701,14 @@ export function createAppleRemoteCommandHandlers(deps: {
           multiTouch: typeof service.touch === "function",
           // Says the socket can take touch and hinge messages, not that this
           // viewer may send them: that needs `apple.controlGrant`.
-          liveInput: Boolean(ticket.viewerId && streamRelay.grantControl && streamRelay.liveInputAvailable?.()),
+          liveInput: offersLiveInput(ticket, streamRelay),
         };
       },
     },
-    {
-      // Lets one viewer's stream socket carry live input for a short time. The
-      // policy and the two checks are `apple.input`'s own, because the grant
-      // stands in for it. Never queued: a grant replayed later would open
-      // control nobody asks for any more.
-      action: "apple.controlGrant" as SyncRemoteCommandAction,
-      policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
-      handler: async (payload, context) => {
-        const viewerId = requireString(payload.viewerId, "apple.controlGrant requires a viewerId.");
-        const peerId = context?.peerId ?? null;
-        if (!streamRelay?.grantControl || !streamRelay.revokeControl) {
-          throw new Error("Live input is not available in this runtime.");
-        }
-        // Giving control back is always allowed, also when another chat has
-        // claimed the device since.
-        if (payload.revoke === true) {
-          return streamRelay.revokeControl({ viewerId, laneId: laneOf(payload, "apple.controlGrant"), peerId });
-        }
+    controlGrantCommand({
+      action: "apple.controlGrant",
+      streamRelay,
+      target: (payload) => {
         const { laneId, chatSessionId } = guarded(payload, "apple.controlGrant");
         const deviceUdid = laneDeviceFor(laneId);
         const wanted = asString(payload.deviceUdid);
@@ -731,9 +718,9 @@ export function createAppleRemoteCommandHandlers(deps: {
             { code: APPLE_NO_LANE_DEVICE_CODE },
           );
         }
-        return streamRelay.grantControl({ viewerId, laneId, deviceUdid, chatSessionId, peerId });
+        return { laneId, chatSessionId, deviceUdid };
       },
-    },
+    }),
     {
       action: "apple.input" as SyncRemoteCommandAction,
       policy: { viewerAllowed: false, controllerAllowed: true },

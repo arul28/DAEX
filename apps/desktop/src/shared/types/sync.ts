@@ -4159,6 +4159,8 @@ export type SyncRemoteCommandAction =
   // recording are controller-only.
   | "android.status"
   | "android.streamTicket"
+  // `apple.controlGrant` for the lane's emulator, with the policy of `android.input`.
+  | "android.controlGrant"
   | "android.input"
   | "android.invoke"
   | "android.deviceList"
@@ -4169,9 +4171,10 @@ export type SyncRemoteCommandAction =
   | "deeplinks.open";
 
 /**
- * What `apple.streamTicket` answers. A viewer may ask for one, so nothing in it
- * allows input: `viewerId` names the stream socket the ticket opens, and only a
- * controller's `apple.controlGrant` for that id lets the socket send input.
+ * What `apple.streamTicket` and `android.streamTicket` answer. A viewer may ask
+ * for one, so nothing in it allows input: `viewerId` names the stream socket the
+ * ticket opens, and only a controller's `apple.controlGrant` (or
+ * `android.controlGrant`) for that id lets the socket send input.
  */
 export type SyncAppleStreamTicketResult = {
   url: string | null;
@@ -4197,7 +4200,7 @@ export type SyncAppleControlGrantArgs = {
   laneId: string;
   viewerId: string;
   chatSessionId?: string | null;
-  /** When given, it must be the lane's own device. */
+  /** When given, it must be the lane's own device. An emulator's is its AVD name. */
   deviceUdid?: string | null;
   /** End the grant now, and lift a finger the viewer holds. */
   revoke?: boolean;

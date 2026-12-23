@@ -30,6 +30,7 @@ All paths under `apps/desktop/src/main/services/android/` unless noted.
 | `androidMachinePreferences.ts` | `<ADE home>/android/settings.json` (`sdkPath`, `preferences`). |
 | `androidMemoryGuard.ts`, `apps/desktop/src/main/services/machineStats/hostMemorySignals.ts` | The pre-start memory decision; per-OS memory signals. |
 | `androidStream.ts`, `androidStreamServer.ts`, `androidLaneStreams.ts`, `scrcpyServer.ts`, `scrcpyVideo.ts`, `scrcpyControl.ts` | Streams, the loopback server, the lane's stream holders, scrcpy session/video/control. |
+| `androidLiveInput.ts` | Touches and hinge angles that arrive on a viewer's stream socket. |
 | `androidActionDomain.ts` | The `android_emulator` action domain. |
 | `androidAgentSuite.ts`, `androidUiSnapshot.ts`, `androidUiTree.ts`, `androidInspect.ts`, `androidAppState.ts` | Agent verbs, UI tree and element queries, Inspect's source search, app state. |
 | `androidRecordingSession.ts`, `androidRecording.ts`, `androidDemoRecording.ts`, `androidAutoRecord.ts`, `androidProof.ts` | Recording, MP4 writer, demo video, auto-record, proof filing. |
@@ -45,7 +46,7 @@ All paths under `apps/desktop/src/main/services/android/` unless noted.
 | `apps/desktop/src/renderer/webclient/adapter/androidDevice.ts` | The hosted web client's `androidEmulator` namespace. |
 | `apps/ade-cli/src/cliAndroid.ts`, `cliAndroidSuite.ts`, `cliAndroidDevice.ts`, `cliAndroidFormat.ts` | `daex android` plans, hints and text output. Help is in `cli.ts`. |
 | `apps/ade-cli/src/services/sync/androidRemoteCommands.ts` | `android.*` remote commands. |
-| `apps/ios/ADE/Views/Work/AndroidDeviceViewer*.swift`, `apps/ios/ADE/Services/SyncService+AndroidDevice.swift` | Phone viewer; it shares `AppleStreamSession.swift` and `LiveStageChrome.swift` with the simulator viewer. |
+| `apps/ios/ADE/Views/Work/AndroidDeviceViewer*.swift`, `apps/ios/ADE/Services/SyncService+AndroidDevice.swift` | Phone viewer; it shares `AppleStreamSession.swift`, `LiveStageChrome.swift` and `DeviceLiveInput.swift` with the simulator viewer. |
 | `apps/desktop/resources/android/` | The scrcpy server jar, licence and version-change README. |
 
 ## Gotchas / fragile areas
@@ -511,6 +512,26 @@ the relay's pacing (`appleStreamPacing.ts`) lowers it to 60% on stalls (floor
 400 kbit/s) and raises it back. A second encode for remote viewers was rejected:
 it doubles encoder CPU, too much on a 4 vCPU DAEX Cloud host.
 `getStreamStatus` reports `bitrateKbps` and `capKbps`.
+
+scrcpy cannot change a running encoder's bitrate, so a new cap restarts the
+session (`recap`). The relay therefore changes an Android cap at most once every
+10 s. A keyframe request is not a restart: it is scrcpy's `TYPE_RESET_VIDEO`,
+and the picture stays up.
+
+Android stays **H.264 only**. The emulator has software encoders, one encoder
+feeds every viewer and the recording, and web viewers play H.264, so HEVC would
+cost a second encode. The 1024 px longest side already is the downscale. An
+`android.streamTicket` that asks for `"hevc"` still gets H.264.
+
+**Live input.** A viewer ticket only watches. `android.controlGrant`
+(controller-only, never queued) lets that viewer's socket carry `{t:"touch"}`
+and `{t:"hinge"}` for 30 s at a time, with the same packets, limits and lift
+rules as `apple.controlGrant`
+([Apple device](../apple-device/README.md#remote-viewers-and-pacing)). It names
+the emulator by AVD. The grant is refused when the emulator is not the lane's own
+or another chat holds its lease, and both are checked again on every packet. A
+held finger lifts on hide, disconnect, revoke, expiry, a lease change, a device
+change, or a restart of the stream (each new bit rate is one). A host without the grant gets `android.input` as before.
 
 ## Product analytics
 
