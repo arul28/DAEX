@@ -10,6 +10,8 @@ import UIKit
 struct CtoRootScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
+  /// A home that signs in again (`ctoHomeOfflineCopy`).
+  @ObservedObject private var computerActions = CloudComputerActions.shared
 
   @StateObject private var store = CtoStore()
   @StateObject private var live = CtoLiveModel()
@@ -183,8 +185,8 @@ struct CtoRootScreen: View {
     }
   }
 
-  /// The home cannot be reached now: asleep on ADE Cloud, or offline. Either
-  /// way the way on is another home, which brings the notes and chat along.
+  /// The home cannot be reached now: asleep on ADE Cloud, signed out of DAEX,
+  /// or offline. Each way the way on is another home, which brings the notes and chat along.
   private var offlineCard: some View {
     let copy = ctoHomeOfflineCopy(sync: syncService)
     return CtoStateCard(
@@ -193,7 +195,7 @@ struct CtoRootScreen: View {
       state: .asleep,
       line: copy.line,
       message: copy.message,
-      actionTitle: "Reconnect",
+      actionTitle: copy.actionTitle,
       action: {
         Task {
           await syncService.reconnectCtoHome()

@@ -21,6 +21,8 @@ export type OpenCodeSubagent = {
   turnId: string;
   model: string | null;
   settled: boolean;
+  /** Which run of the child this is: it can be continued after its end. */
+  run: number;
   usage: OpenCodeTurnUsage;
   /** Of the child's reported cost, what a parent turn's total already counts. */
   billedCostUsd: number;
@@ -114,6 +116,7 @@ export function openCodeChildStarted(
     turnId,
     model,
     settled: false,
+    run: 1,
     usage: createOpenCodeTurnUsage(),
     billedCostUsd: 0,
     lastText: null,
@@ -202,13 +205,16 @@ export function mapOpenCodeChildEvent(
       // A finished child continued by id is running again.
       if (!child.settled) return [];
       child.settled = false;
+      child.run += 1;
+      child.lastText = null;
       return [{
-        type: "subagent_progress",
+        type: "subagent_started",
+        resumed: true,
         taskId: childId,
         parentToolUseId: state.callForChild(childId),
         description: child.description,
-        summary: child.description,
         turnId: child.turnId,
+        ...(child.model ? { model: child.model } : {}),
       }];
     case "session.execution.succeeded":
       return settle("completed", child.lastText?.trim() || child.description);

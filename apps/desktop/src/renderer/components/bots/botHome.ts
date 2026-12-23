@@ -8,6 +8,7 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { connectMachine } from "../../lib/machineConnect";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 
@@ -122,6 +123,14 @@ export function awakeHomeMachine(
   if (!home.offline || bot.home?.kind !== "machine") return null;
   const deviceId = bot.home.deviceId.trim();
   return machines.find((machine) => machine.online && machine.deviceId?.trim() === deviceId) ?? null;
+}
+
+/** The scout's cloud computer when it lost its DAEX sign-in, by instance id; null when its home answers live. */
+export function useBotSignedOutComputer(home: BotHomeView): string | null {
+  const { cloudComputers } = useAdeCloudLaneComputers();
+  if (home.live) return null;
+  return cloudComputers.find((computer) => computer.signedOut
+    && (computer.instanceId === home.target?.cloudInstanceId || sameMachineKey(computer.machineKey, home.machineKey)))?.instanceId ?? null;
 }
 
 /** Waits between tries to join a cloud home on its way up; the last one repeats while the scout is at work. */

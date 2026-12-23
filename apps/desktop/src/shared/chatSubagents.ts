@@ -1,5 +1,9 @@
 import {
   AGENT_CHAT_WORKFLOW_TEXT_MAX_CHARS,
+  CHAT_STOP_REASON_BRAIN_RESTARTED,
+  CHAT_STOP_REASON_FOREIGN_BRAIN,
+  LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
+  LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
   type AgentChatEvent,
   type AgentChatEventEnvelope,
   type AgentChatSubagentTranscriptMessage,
@@ -17,6 +21,11 @@ export type SubagentSnapshot = {
   /** True when a persistent worker (swarm/team) is parked idle waiting for messages. */
   standby?: boolean;
   summary: string;
+  agentType?: string | null;
+  /** The DAEX chat this row stands for, when it was spawned as one. */
+  childSessionId?: string | null;
+  /** The other machine that chat runs on. This machine's restarts do not stop it. */
+  childMachineName?: string | null;
   parentToolUseId?: string | null;
   parentAgentId?: string | null;
   provider?: string | null;
@@ -85,6 +94,67 @@ export function isSubagentStandbySummary(summary: string | null | undefined): bo
     || normalized === "swarm worker standing by."
     || normalized === "idle";
 }
+
+/**
+ * True when a progress event says its helper waits rather than works. Hosts
+ * before 2026-12-23 reported a parked `/swarm` worker as "Running swarm_wait",
+ * the tool it waits in.
+ */
+export function isSubagentStandbyProgress(event: {
+  standby?: unknown;
+  summary?: unknown;
+  lastToolName?: unknown;
+}): boolean {
+  return event.standby === true
+    || event.lastToolName === "swarm_wait"
+    || (typeof event.summary === "string" && isSubagentStandbySummary(event.summary));
+}
+
+/** Stop reasons the orphan sweep stamps when the process that owned a row is gone. */
+const RESTART_STOP_REASONS: ReadonlySet<string> = new Set([
+  CHAT_STOP_REASON_BRAIN_RESTARTED,
+  CHAT_STOP_REASON_FOREIGN_BRAIN,
+  LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
+  LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
+]);
+
+export function isRestartStopReason(reason: string | null | undefined): boolean {
+  return Boolean(reason && RESTART_STOP_REASONS.has(reason));
+}
+
+/** A stop DAEX wrote for a helper nothing was heard from: its sentence is DAEX's own, not a report. */
+export function isSweepStop(event: { status?: unknown; stopSource?: unknown }): boolean {
+  return event.status === "stopped" && (event.stopSource === "system" || event.stopSource === "foreign-brain");
+}
+
+/**
+ * True for a saved lifecycle event that says something untrue about its
+ * helper. Every reader of these events (the cards, the Subagents panel, the
+ * host's own sweep) asks here first and skips it, so they cannot disagree, and
+ * a chat saved with such an event opens right:
+ *
+ * - Progress after the end: a late echo. A helper that goes on gets a start.
+ * - Anything after a `/swarm` worker's end but a `resumed` start: hosts before
+ *   2026-12-23 announced the whole roster again with every new Antigravity
+ *   process, and then ended those workers a second time as "stopped". A worker
+ *   that really goes back to work starts with `resumed`.
+ * - A sweep's stop after the end: the helper was already done.
+ * - "The brain restarted" for a helper on another machine: that restart was
+ *   not its own, and its report still comes.
+ */
+export function isUntrueSubagentEvent(
+  event: { type: string; resumed?: unknown; status?: unknown; stopSource?: unknown; stopReason?: unknown },
+  row: { settled: boolean; agentType?: string | null; childMachineName?: string | null },
+): boolean {
+  const started = event.type === "subagent_started" || event.type === "subagent.started";
+  if (row.settled && row.agentType === "swarm") return !started || event.resumed !== true;
+  if (event.type === "subagent_result" || event.type === "subagent.completed") {
+    return isSweepStop(event) && (row.settled
+      || Boolean(row.childMachineName && typeof event.stopReason === "string" && isRestartStopReason(event.stopReason)));
+  }
+  return row.settled && !started;
+}
+
 const MAX_WORKFLOW_AGENT_ENTRIES = 300;
 const MAX_WORKFLOW_PHASE_ENTRIES = 50;
 // The main-process preview clip keeps 240 source characters and appends one
@@ -1074,12 +1144,11 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     const usage = event.usage && typeof event.usage === "object" ? event.usage as Record<string, unknown> : {};
     const parentToolUseId = incomingParentToolUseId ?? existing?.parentToolUseId ?? null;
     const isTerminalEvent = type === "subagent_result" || type === "subagent.completed";
-    // A progress tick after the agent's terminal result is a late echo (Codex
-    // re-announces the child's `subAgentActivity` item on item/completed), not
-    // a resumption: it must not reopen the row, move its end, or overwrite the
-    // report. Only a fresh `subagent_started` reopens a settled agent.
     const settled = existing != null && existing.status !== "running";
-    if (settled && !isTerminalEvent && !type.includes("started")) {
+    if (existing && isUntrueSubagentEvent(
+      { type, resumed: event.resumed, status: event.status, stopSource: event.stopSource, stopReason: event.stopReason },
+      { settled, agentType: existing.agentType, childMachineName: existing.childMachineName },
+    )) {
       // The alias/placeholder entries above are already gone; keep the row
       // under its canonical id unchanged.
       snapshots.set(id, existing);
@@ -1105,12 +1174,17 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     const existingWorkflowProgress = isAgentChatWorkflowProgress(existing?.workflowProgress)
       ? existing.workflowProgress
       : undefined;
+    const childSessionId = (taskId?.startsWith("chat:") ? taskId.slice("chat:".length).trim() : "") || existing?.childSessionId;
+    const childMachineName = textField(event.childMachineName) ?? existing?.childMachineName;
     const base: SubagentSnapshot = {
       id,
       name: typeof event.description === "string" ? event.description : existing?.name ?? agentType,
       kind: "subagent",
       status: existing?.status ?? "running",
       summary,
+      ...(textField(event.agentType) ?? existing?.agentType ? { agentType: textField(event.agentType) ?? existing?.agentType } : {}),
+      ...(childSessionId ? { childSessionId } : {}),
+      ...(childMachineName ? { childMachineName } : {}),
       parentToolUseId,
       parentAgentId: incomingParentAgentId ?? existing?.parentAgentId ?? null,
       ...(textField(event.provider) ?? existing?.provider
@@ -1142,7 +1216,7 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
       const status = event.status === "failed" || event.status === "stopped" || event.status === "completed" ? event.status : "completed";
       snapshots.set(id, { ...base, status, standby: undefined });
     } else if (type === "subagent_progress" || type === "subagent.progress") {
-      const isStandby = event.standby === true || isSubagentStandbySummary(summaryFromEvent);
+      const isStandby = isSubagentStandbyProgress({ standby: event.standby, lastToolName: event.lastToolName, summary: summaryFromEvent });
       snapshots.set(id, { ...base, status: "running", ...(isStandby ? { standby: true } : { standby: undefined }) });
     } else {
       snapshots.set(id, { ...base, status: "running", standby: undefined });

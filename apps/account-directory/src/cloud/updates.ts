@@ -7,6 +7,7 @@ import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpda
 export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
 import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus } from "./plans";
+import { computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -107,7 +108,7 @@ const ROLLED_BACK = "It didn't start on the new version, so DAEX put it back on 
 const ROLLBACK_FAILED = "It didn't start on the new version, and going back to the version before didn't work either.";
 /**
  * `update_state` of a computer that went to rest on a new image before it could
- * report. `template_version` stays the image it has, and `previous_template`
+ * report, or runs on it with its sign-in lost. `template_version` stays the image it has, and `previous_template`
  * the last one that reported. Its next boot report settles it; its next update
  * check updates it again, watched. Clients see no update state (`updateStateOf`).
  */
@@ -486,13 +487,15 @@ function updateStateOf(computer: Pick<ComputerRow, "update_state">): CloudUpdate
   return computer.update_state === "updating" || computer.update_state === "failed" ? computer.update_state : null;
 }
 
-/** ADE's own update facts on a provider answer, for the client. */
+/** ADE's own update facts on a provider answer, and a lost sign-in, for the client. */
 export function withUpdateFacts(
   instance: CloudInstance,
-  computer: Pick<ComputerRow, "channel" | "template_version" | "update_state" | "updated_at" | "update_error" | "provider"> | null | undefined,
+  computer: Pick<ComputerRow, "channel" | "template_version" | "update_state" | "updated_at" | "update_error" | "provider" | "signed_out_at" | "mac_start_failed"> | null | undefined,
   targets: CloudUpdateTargets,
 ): CloudInstance {
   if (!computer) return instance;
+  // A Mac whose drive is gone can't start, so it can't sign in either.
+  if (computer.signed_out_at != null && computer.mac_start_failed !== "drive_lost") instance = { ...instance, signedOut: true };
   const channel = channelOfComputer(computer);
   // A Mac has no image to update: no version, nothing to update to.
   if (hasNoImage(computer)) return { ...instance, channel, templateVersion: null, targetTemplate: null, autoUpdate: false, updateState: null, updatedAt: null, updateError: null };
@@ -1149,8 +1152,8 @@ async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Prom
   return UNASKED_REST_REASONS.has(rest.reason) && (wake != null || awakeMs >= IN_FLIGHT_UPDATE_LEASE_MS);
 }
 
-/** Puts off an update whose computer went to rest before it could report (`DEFERRED`). */
-async function deferRestingUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
+/** Puts off an update whose computer could not report: it went to rest first, or lost its sign-in (`DEFERRED`). */
+async function deferUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
   const deferred = await env.DB.prepare(`
     update cloud_computers set update_state = ?, update_started_at = null
     where instance_id = ? and update_state = 'updating' and update_started_at = ? and status = ?
@@ -1158,7 +1161,7 @@ async function deferRestingUpdate(env: CloudEnv, computer: ComputerRow): Promise
   if (deferred.meta.changes !== 1) return;
   computer.update_state = DEFERRED;
   computer.update_started_at = null;
-  logCloud("cloud.update_deferred_while_resting", { instanceId: computer.instance_id, template: computer.template_version, status: computer.status });
+  logCloud(isMeteredStatus(computer.status) ? "cloud.update_deferred_signed_out" : "cloud.update_deferred_while_resting", { instanceId: computer.instance_id, template: computer.template_version, status: computer.status });
 }
 
 /**
@@ -1188,7 +1191,7 @@ async function failUpdate(
   }
   const resting = !isMeteredStatus(computer.status) && options?.forceRollbackAttempt !== true;
   if (resting && !await restedAfterFailedBoot(env, computer)) {
-    await deferRestingUpdate(env, computer);
+    await deferUpdate(env, computer);
     return "none";
   }
   const previous = computer.previous_template;
@@ -1552,7 +1555,7 @@ function isUpdateInFlight(meta: CloudComputerUpdateMetaRow | null, startedAt: nu
 
 export async function runCloudAutoUpdates(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance" | "getInstance">>,
+  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance" | "getInstance" | "exec">>,
   computers: ComputerRow[],
   now: number,
 ): Promise<void> {
@@ -1561,17 +1564,46 @@ export async function runCloudAutoUpdates(
   const targets = await readUpdateTargets(env);
 
   // Asleep or stopped: non-wake updates report when they next boot; a wake-update
-  // or wake-rollback left asleep past the free window is put off or timed out.
+  // or wake-rollback left asleep past the free window is put off or timed out. One
+  // found signed out ends at once: only "Sign in again" wakes that computer.
   const timedOut = waiting.filter((computer) =>
     (isMeteredStatus(computer.status) && now - reportClockStart(computer) >= UPDATE_BOOT_REPORT_MS)
     || (isWakeBootUpdateInFlight(computer)
       && (computer.status === "sleeping" || computer.status === "stopped")
-      && now - computer.update_started_at! >= UPDATE_FREE_WINDOW_MS));
+      && now - computer.update_started_at! >= UPDATE_FREE_WINDOW_MS)
+    || ((computer.status === "sleeping" || computer.status === "stopped") && foundSignedOut(computer)));
   let budget = UPDATE_TIMEOUTS_PER_TICK;
   for (const computer of timedOut.slice(0, budget)) {
     budget -= 1;
     try {
-      if (computer.update_state === "updating") {
+      // A computer that runs but lost its sign-in can't report. It did start on
+      // this version, and any other would be signed out too: nothing is rolled
+      // back. An update is put off: "Sign in again" restarts DAEX there, and that
+      // boot report settles it, or rolls it back when its database won't open. A
+      // rollback ends here: there is no version to try after it. One already found
+      // signed out on this version is not asked again: it may restart to sign in now.
+      const startedAt = computer.update_started_at!;
+      const automatic = AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason);
+      const signIn = foundSignedOut(computer) || isMeteredStatus(computer.status) ? await recordIfSignedOut(env, provider, computer, now) : "no";
+      // A command that failed says nothing about the version: asked again on the next ticks, a few minutes at most,
+      // and never past the free minutes of an automatic update.
+      if (signIn === "not_asked" && now - (automatic ? startedAt : reportClockStart(computer)) < UPDATE_FREE_WINDOW_MS) continue;
+      // Its person can be signing it in, or have done so just now: that restart is no failed start.
+      if (signIn !== "signed_out" && (await computersSigningIn(env, now)).includes(computer.instance_id)) continue;
+      if (signIn === "signed_out") {
+        if (computer.update_state === "updating") await deferUpdate(env, computer);
+        else {
+          await env.DB.prepare("update cloud_computers set update_started_at = null where instance_id = ? and update_started_at = ?").bind(computer.instance_id, startedAt).run();
+          computer.update_started_at = null;
+        }
+        // It runs from now on like any computer: the free window of an automatic update ends. On the row in
+        // hand too, so this same tick puts it to sleep (`sleepUnseen`) and no minute of it is charged.
+        if (automatic
+          && (await closeAutomaticFreeWindowStatement(env, computer.instance_id, startedAt, now).run()).meta.changes === 1) {
+          computer.awake_since = now;
+          computer.free_wake_until = now;
+        }
+      } else if (computer.update_state === "updating") {
         await failUpdate(env, provider, computer, targets, now);
       } else if (isRollbackReason(computer.update_reason)) {
         // If a wake-rollback never reported `/booted` before timing out (for
@@ -1633,6 +1665,7 @@ export async function runCloudAutoUpdates(
   if (provider.startInstance && budget > 0) {
     const strandedWake = waiting.filter((computer) =>
       isWakeBootUpdateInFlight(computer)
+      && !foundSignedOut(computer)
       && computer.idle_claimed_at == null
       && (computer.status === "sleeping" || computer.status === "stopped")
       && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS

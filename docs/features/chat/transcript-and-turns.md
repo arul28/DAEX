@@ -616,7 +616,10 @@ still names `.ade/transcripts/<sessionId>.chat.jsonl` (that column syncs);
   on an idle runtime) DAEX closes orphaned subagent/background rows first, then
   adds only the missing member of the latest turn's pair. Idempotent.
 - Codex delivers each `subAgentActivity` twice; only the first acts. Settled
-  agents stay settled (`subagentSnapshotsFromEvents`, stale-run sweep, renderer).
+  agents stay settled until a new start. `isUntrueSubagentEvent`
+  (`shared/chatSubagents.ts`) is the one rule for saved events that say
+  something untrue about a helper; the host, the cards and the Subagents panel
+  all skip them, so a chat saved with one opens right.
 - Control calls are bounded: `interrupt()` 2.5 s, `stopTask()` 2 s.
 - Stop modes: `stop_and_clear` (default; `cancel_queued` or per-message cancel)
   clears queues and emits `queue_recovery` (8 s Undo via

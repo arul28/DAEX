@@ -130,7 +130,15 @@ type AgentCardBody =
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
     the same card: who asks, with the subagent and the MCP server as chips,
-    then the question. Every ACP agent's question arrives here: an
+    then the question. An agent's card wears its own color, from
+    `shared/providerColors.ts` (`agentCardColors`; iPhone
+    `WorkAgentCardColor`): the sky, the picks and the main button. A scout's
+    keeps DAEX's. The question is on the sky, and the answers under it show
+    what they are about; see [Answers](composer-and-ui.md#what-an-answer-shows).
+    Several questions are named tabs (numbers past five) with **Back** and
+    **Next**; Next never needs an answer, and the last page asks for the
+    skipped ones.
+    A headline that only says who asks is not shown. Every ACP agent's question arrives here: an
     `elicitation/create` form (Devin, Antigravity), or Grok's own
     `_x.ai/ask_user_question`, which the host turns into the same form
     (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves
@@ -320,7 +328,10 @@ text and share its width. It draws two things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
   provider, plus Codex's Send nudge and Retry same server. The quiet watch
-  (`chatQuietTurn.ts`) posts it.
+  (`chatQuietTurn.ts`) posts it. It says how long nothing came ("Quiet for
+  6 min"), or, when the provider's own log shows it, "Stopped responding.
+  Antigravity is retrying" (`providerRetry`; "Could not answer." when the
+  request failed instead of going silent).
 - **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
   failed or lost its worker after Cursor started its run. Not offered after an
   auth or usage-limit failure.

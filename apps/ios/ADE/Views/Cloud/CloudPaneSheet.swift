@@ -569,6 +569,13 @@ final class CloudPaneStore: ObservableObject {
     }
   }
 
+  /// "Sign in again" on a computer that lost its DAEX sign-in.
+  func signIn(_ machine: CloudPhoneMachine) async {
+    let sync = syncService
+    await signInCloudComputerAgain(instanceId: machine.instanceId, name: machine.displayName, sync: sync)
+    await reload()
+  }
+
   /// Deletes a computer that holds no lane, and takes it off the account's machines.
   func deleteComputer(_ machine: CloudPhoneMachine) async {
     if writesThroughComputer {
@@ -1026,6 +1033,7 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   }
   if !instance.unsupported.isEmpty { object["unsupported"] = instance.unsupported }
   if let unavailable = instance.unavailable { object["unavailable"] = unavailable }
+  if instance.signedOut { object["signedOut"] = true }
   // What it used this period: the computer page's own line.
   if let usedMilli = instance.usedMilli { object["usedMilli"] = usedMilli }
   if instance.isUpdating { object["updating"] = true }

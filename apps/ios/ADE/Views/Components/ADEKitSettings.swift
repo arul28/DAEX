@@ -801,8 +801,9 @@ struct ADEBrand: Equatable {
     let id = ADESharedTheme.providerFamilyKey(for: slug)
     switch id {
     case "claude": return make([0xC9653F, 0xD97757, 0xE0896A], "ProviderClaude", ink: 0xFFF4EA)
-    // Codex's mark is a gradient cloud: it keeps its colours on a light tile.
-    case "codex": return make([0xFFFFFF, 0xE6E9FF], "ProviderCodex", ink: nil, scale: 0.62)
+    // Codex's mark is a gradient cloud on its own white plate, so the tile is
+    // white too: any other colour shows the plate as a box inside the tile.
+    case "codex": return make([0xFFFFFF, 0xFFFFFF], "ProviderCodex", ink: nil, scale: 0.84, edge: Color.black.opacity(0.08))
     case "cursor": return make([0x26262B, 0x0B0B0D], "ProviderCursor", ink: 0xF4F4F5)
     case "droid": return make([0x1C1C1C, 0x000000], "ProviderDroid", ink: nil, scale: 0.66)
     case "copilot": return make([0x7448FF, 0x2A00B8], "ProviderGitHub", ink: 0xFFFFFF)
@@ -816,6 +817,9 @@ struct ADEBrand: Equatable {
     case "antigravity": return make([0x4285F4, 0x9B72CB], "ProviderAntigravity", ink: 0xFFFFFF)
     case "anthropic": return make([0xC9653F, 0xD97757, 0xE0896A], "ProviderAnthropic", ink: 0xFFF4EA)
     case "openai": return make([0x2A2A2F, 0x0B0B0D], "ProviderOpenAI", ink: 0xFFFFFF)
+    case "google": return make([0xFFFFFF, 0xE8F0FE], "ProviderGemini", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))
+    case "deepseek": return make([0xFFFFFF, 0xE9EDFF], "ProviderDeepSeek", ink: nil, scale: 0.62, edge: Color.black.opacity(0.08))
+    case "zai": return make([0x2A2A2F, 0x0B0B0D], "ProviderZai", ink: 0xFFFFFF)
     default:
       return make([0x2A2A2F, 0x111114], nil, ink: 0xF2F2F3, monogram: id.first.map { String($0).uppercased() } ?? "?")
     }

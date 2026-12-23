@@ -2396,9 +2396,10 @@ func workPendingQuestionOption(from value: Any?) -> WorkPendingQuestionOption? {
     value: rawValue,
     description: optionalString(object["description"]),
     recommended: workBoolValue(object["recommended"]) ?? false,
-    preview: optionalString(object["preview"]),
+    // Untrimmed: a sketch's first line keeps its indent.
+    preview: optionalString(object["preview"]) == nil ? nil : stringValue(object["preview"]),
     previewFormat: optionalString(object["previewFormat"])
-  )
+  ).readingPickMark()
 }
 
 func workStringArrayValue(_ value: Any?) -> [String]? {
@@ -2449,7 +2450,8 @@ func workPendingQuestionEntry(
     defaultAssumption: defaultAssumption,
     impact: impact,
     multiSelect: multiSelect,
-    isSecret: isSecret
+    isSecret: isSecret,
+    placeholder: optionalString(object["placeholder"])
   )
 }
 

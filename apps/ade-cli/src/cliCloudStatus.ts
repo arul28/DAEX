@@ -9,6 +9,7 @@
  *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
  */
 import { formatCloudHoursRate } from "../../desktop/src/shared/adeCloud";
+import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE } from "../../desktop/src/shared/cloudMac";
 import { CLOUD_CREDIT_WORDS, cloudUnitWords, type CloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isRecord } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
@@ -254,7 +255,9 @@ export function formatCloudStatus(value: unknown): string {
     const boxMac = isRecord(box.mac) ? box.mac : null;
     const state = typeof box.unavailable === "string"
       ? "not available"
-      : boxMac ? String(boxMac.label ?? box.state ?? "").toLowerCase() : String(box.state ?? "");
+      : box.signedOut === true
+        ? "signed out"
+        : boxMac ? String(boxMac.label ?? box.state ?? "").toLowerCase() : String(box.state ?? "");
     const rate = boxMac
       ? typeof box.ratePerMinute === "number" ? `${words.count(box.ratePerMinute)} a minute` : "—"
       : cloudRateText(box.hoursRate, words);
@@ -286,6 +289,9 @@ export function formatCloudStatus(value: unknown): string {
   // with what happens next once it fills); a computer DAEX can't wake now says why.
   for (const box of lanes) {
     if (typeof box.unavailable === "string") lines.push(`  ${boxName(box)}: ${box.unavailable}`);
+    else if (box.signedOut === true) {
+      lines.push(`  ${boxName(box)}: ${CLOUD_COMPUTER_SIGNED_OUT_SENTENCE} Run \`daex cloud sign-in ${String(box.instanceId)}\`.`);
+    }
     const boxMac = isRecord(box.mac) ? box.mac : null;
     const driveNow = boxMac && isRecord(boxMac.driveNow) && typeof boxMac.driveNow.text === "string" ? boxMac.driveNow : null;
     if (boxMac?.phase === "running" && driveNow) {
