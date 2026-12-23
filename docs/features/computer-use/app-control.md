@@ -265,7 +265,9 @@ joiners and the tunnel route.
   drives at a time; the newest grant wins and the other viewer is told. While
   a device has the grant, the older per-input commands (`appControl.input`,
   `switchWindow`, `reload`, `resizeWindow`, `workTools.sendBrowserTabInput`)
-  refuse other devices with `SURFACE_CONTROL_TAKEN`. A command that was already
+  refuse other devices with `SURFACE_CONTROL_TAKEN`, and so do the `app_control`
+  clicks, typing and window switches of a desktop window without live video
+  (`readDesktopAppInput`; it names its window, an agent does not). A command that was already
   running lands before the new controller's first input, which waits for it (3 s
   at most). Forget device ends that device's open views and passes at once.
   A held button lifts when the viewer hides or disconnects, or when the grant
