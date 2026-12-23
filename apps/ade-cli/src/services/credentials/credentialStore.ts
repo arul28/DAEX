@@ -1990,7 +1990,6 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
   private readonly safeStorage: SafeStorageLike;
   private readonly credentialsPath: string;
   private readonly legacyCredentialsPath: string;
-  private readonly legacyMachineKeyPath: string;
   private readonly lockPath: string;
   private readonly legacyLockPath: string;
   private readonly legacyStore: CredentialStoreMigrationSource | null;
@@ -2031,13 +2030,13 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     const secretsDir = args.secretsDir ?? resolveMachineAdeLayout().secretsDir;
     this.credentialsPath = args.credentialsPath ?? path.join(secretsDir, DEFAULT_SAFE_STORAGE_CREDENTIALS_FILE);
     this.legacyCredentialsPath = args.legacyCredentialsPath ?? path.join(secretsDir, DEFAULT_CREDENTIALS_FILE);
-    this.legacyMachineKeyPath = args.legacyMachineKeyPath ?? path.join(secretsDir, DEFAULT_MACHINE_KEY_FILE);
+    const legacyMachineKeyPath = args.legacyMachineKeyPath ?? path.join(secretsDir, DEFAULT_MACHINE_KEY_FILE);
     this.lockPath = args.lockPath ?? defaultLockPath(this.credentialsPath);
     this.legacyLockPath = args.legacyLockPath ?? defaultLockPath(this.legacyCredentialsPath);
     this.legacyStore = args.legacyStore === undefined
       ? new EncryptedFileCredentialStore({
         credentialsPath: this.legacyCredentialsPath,
-        machineKeyPath: this.legacyMachineKeyPath,
+        machineKeyPath: legacyMachineKeyPath,
         lockPath: this.legacyLockPath,
         keyMaterial: args.keyMaterial,
       })
@@ -2211,12 +2210,15 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     if (!this.safeStorage.isEncryptionAvailable()) {
       throw new Error("Electron safeStorage is unavailable.");
     }
+    // Another process can migrate, and save more, while this one waits for the lock.
+    const readAgainUnderLock = () => this.withLock(() => this.readAll({ ...args, safeLockHeld: true }));
     let payload: { encrypted: Buffer; hasMagic: boolean };
     try {
       payload = readSafeStoragePayload(this.credentialsPath);
     } catch (error: unknown) {
       if (isEnoent(error)) {
-        const legacyValues = this.migrateLegacyStore(args.safeLockHeld === true);
+        if (!args.safeLockHeld) return readAgainUnderLock();
+        const legacyValues = this.migrateLegacyStore();
         if (legacyValues) return this.recordRead(legacyValues, "available");
         // No safeStorage file AND no migratable legacy values. That is "missing"
         // UNLESS the legacy store told us it could not decrypt what is there —
@@ -2241,7 +2243,8 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     } catch (error: unknown) {
       const isLegacyFileStore = !payload.hasMagic && isStoredCredentialEnvelopeBuffer(payload.encrypted);
       if (isLegacyFileStore) {
-        const legacyValues = this.migrateLegacyStore(args.safeLockHeld === true);
+        if (!args.safeLockHeld) return readAgainUnderLock();
+        const legacyValues = this.migrateLegacyStore();
         if (legacyValues) return this.recordRead(legacyValues, "available");
       }
       this.recordRead({}, "unreadable", "decrypt_failure");
@@ -2305,15 +2308,16 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     // `readAllForMigration()` is a non-rewriting read, and that read returns
     // `{}` instead of throwing when no available key decrypts the ciphertext.
     // Migrating that empty view would write an empty safeStorage file and then
-    // delete credentials.json.enc AND .machine-key — destroying every
-    // credential on the machine. Abort instead: nothing written, nothing
-    // deleted, and the ciphertext stays recoverable.
+    // delete credentials.json.enc, and with it every credential on the machine.
+    // Abort instead: nothing written, nothing deleted, and the ciphertext stays
+    // recoverable.
     if (legacy.getLastReadState() === "unreadable") return null;
     return values;
   }
 
-  private migrateLegacyStore(safeLockHeld: boolean): Record<string, string> | null {
-    const migrate = () => withOptionalCredentialFileLock(this.legacyLockPath, this.lockPath, () => {
+  /** Runs with this store's lock held. */
+  private migrateLegacyStore(): Record<string, string> | null {
+    return withOptionalCredentialFileLock(this.legacyLockPath, this.lockPath, () => {
       const legacySafeStorageValues = this.readLegacySafeStorageFile();
       const legacyValues = legacySafeStorageValues ?? this.readLegacyEncryptedFileStore();
       if (!legacyValues) return null;
@@ -2328,7 +2332,7 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
       // The account session (and the sync bootstrap token) are read by the brain
       // and the CLI straight from the file store. They must not be moved into
       // the Electron-only safeStorage file, and while any of them are still
-      // there the file store (and its machine key) must survive.
+      // there the file store must survive.
       const migrated: Record<string, string> = {};
       const retained: Record<string, string> = {};
       for (const [key, value] of Object.entries(legacyValues)) {
@@ -2349,8 +2353,6 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
       if (Object.keys(migrated).length > 0) this.pruneLegacyFileStore(retained);
       return migrated;
     });
-    if (safeLockHeld) return migrate();
-    return withCredentialFileLock(this.lockPath, migrate);
   }
 
   private writeAll(
@@ -2391,8 +2393,8 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     }
   }
 
+  /** The machine key stays: a process that has it in hand may still write the file again. */
   private removeLegacyFileStore(): void {
-    unlinkIfExists(this.legacyMachineKeyPath);
     if (!isSamePath(this.legacyCredentialsPath, this.credentialsPath)) {
       unlinkIfExists(this.legacyCredentialsPath);
     }
