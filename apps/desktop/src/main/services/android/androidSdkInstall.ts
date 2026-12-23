@@ -14,7 +14,7 @@ import type {
   AndroidSdkStatus,
 } from "../../../shared/types/androidEmulator";
 import { androidCliArgs, androidCliDownloadUrl, androidCliInstallPath, locateAndroidCli, readAndroidCliVersion } from "./androidCli";
-import { isWindowsTransientLockError } from "../shared/layers/layerFileIo";
+import { errorCodeOf } from "../shared/layers/layerFileIo";
 import { releaseLockFile, tryClaimLockFile, type LockFileClaim } from "../shared/lockFile";
 import { getErrorMessage } from "../shared/utils";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
@@ -629,10 +629,10 @@ export function androidSdkInstaller(): AndroidSdkInstaller {
  */
 function acquireInstallLock(sdkRoot: string): LockFileClaim {
   fs.mkdirSync(sdkRoot, { recursive: true });
-  const attempt = tryClaimLockFile(
-    path.join(sdkRoot, LOCK_FILE),
-    (error) => (error as NodeJS.ErrnoException).code === "EEXIST" || isWindowsTransientLockError(error),
-  );
+  // EPERM and EACCES are not "held": a folder that Windows refuses must show its own error.
+  const isHeld = (error: unknown): boolean =>
+    errorCodeOf(error) === "EEXIST" || (process.platform === "win32" && errorCodeOf(error) === "EBUSY");
+  const attempt = tryClaimLockFile(path.join(sdkRoot, LOCK_FILE), isHeld);
   if (!("heldError" in attempt)) return attempt;
   throw new AndroidEmulatorFailure("ANDROID_SDK_INSTALL_BUSY", `Another ${BRAND.NAME} process installs into ${sdkRoot}.`);
 }
