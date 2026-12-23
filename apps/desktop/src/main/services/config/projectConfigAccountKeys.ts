@@ -5,7 +5,7 @@ import { BRAND } from "../../../shared/brand";
 import { TOGGLEABLE_PROVIDERS } from "../../../shared/providerEnablement";
 
 /**
- * Which settings of `.ade/local.yaml` follow the ADE account, and how each
+ * Which settings of a project's `local.yaml` follow the ADE account, and how each
  * one maps between the file and its account row (account project plan,
  * slices Y2 to Y4). The behavior lives in `projectConfigAccountLayer.ts`.
  */
@@ -45,6 +45,8 @@ export type MovedKeySpec = {
    * own file or older row lists, until someone takes it off on this computer.
    */
   takenOffRow?: string;
+  /** The file always holds this list: an empty one is no value. */
+  emptyIsUnset?: true;
   /** Everything such a list can hold. */
   items?: readonly string[];
   /** A value only this computer's file has, which the account's never replaces: a person changes it here. */
@@ -221,6 +223,8 @@ const AI_KEYS: readonly MovedKeySpec[] = [
  */
 const RECIPE_KEYS: readonly MovedKeySpec[] = [
   { row: "lanes.envInit", label: "Lane setup", path: ["laneEnvInit"], validate: true },
+  // One row for all of them: a later rule wins, so their order matters.
+  { row: "lanes.overlayPolicies", label: "Lane rules", path: ["laneOverlayPolicies"], validate: true, emptyIsUnset: true },
 ];
 
 const COLLECTIONS: readonly CollectionSpec[] = [
@@ -258,7 +262,7 @@ function itemId(item: unknown): string | null {
  * bad value is ignored), and the layer never keeps a second copy of them.
  */
 export type ProjectConfigRules = {
-  /** Coerce a whole file, as reading `.ade/local.yaml` does. */
+  /** Coerce a whole file, as reading `local.yaml` does. */
   coerceFile: (raw: unknown) => ProjectConfigFile;
   /** True when a file holding only this part passes validation. */
   validAlone: (partial: ProjectConfigFile) => boolean;
@@ -275,7 +279,10 @@ function keyFromSpec(spec: MovedKeySpec, rules: ProjectConfigRules, access?: {
     for (const part of spec.localParts ?? []) next = setIn(next, part, undefined);
     return next;
   };
-  const read = access?.read ?? ((local: ProjectConfigFile) => getIn(local, spec.path));
+  const read = access?.read ?? ((local: ProjectConfigFile) => {
+    const value = getIn(local, spec.path);
+    return spec.emptyIsUnset && Array.isArray(value) && value.length === 0 ? undefined : value;
+  });
   const write = access?.write ?? ((local: ProjectConfigFile, value: unknown) => setIn(local, spec.path, value));
   const shape = access?.shape ?? ((value: unknown) => setIn({}, spec.path, value));
   const unshape = access?.unshape ?? ((file: ProjectConfigFile) => getIn(file, spec.path));

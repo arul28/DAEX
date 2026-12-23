@@ -15,6 +15,7 @@ import { YAML } from "../../../../desktop/src/main/services/shared/lazyPackages"
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isRealDirectory, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { resolveMachineAdeDir } from "./machineLayout";
 import { readSavedProjectRoots } from "./projectMove/moveDatabase";
@@ -44,6 +45,7 @@ import { realpathIfExists } from "./projectRoots";
  * (`settingsFromProjectFolder`). The old files stay for that older DAEX.
  */
 
+const ACCOUNT_STATE_FILE = "account-settings-move.state.json";
 /** What an older DAEX kept in a project's data folder and now lives here, by the same names. `ade.yaml` is older still (`projectConfigCarryOver.ts`). */
 const FILES_FROM_PROJECT_FOLDER = [
   "local.yaml",
@@ -51,7 +53,7 @@ const FILES_FROM_PROJECT_FOLDER = [
   "ade.yaml",
   "new-lane-settings.json",
   "project-record.json",
-  "account-settings-move.state.json",
+  ACCOUNT_STATE_FILE,
   "automation-rules.state.json",
   "secrets/lane-template-secrets.json",
 ] as const;
@@ -179,6 +181,15 @@ function homeOfFolder(machineDir: string, root: string): Home | null {
   return null;
 }
 
+/** Whether the move of a cloud computer brought the project here: the computer it came from knew it (`registerProjectsCommand`). */
+function cameWithComputer(machineDir: string, root: string): boolean {
+  try {
+    return fs.readFileSync(path.join(homesDir(machineDir), MOVED_PROJECTS_FILE), "utf8").split("\n").some((line) => line !== "" && pathsEqual(line, root));
+  } catch {
+    return false;
+  }
+}
+
 /** Whether `dir` or a folder above it is a git checkout. */
 function insideGitCheckout(dir: string): boolean {
   for (let current = dir; ; current = path.dirname(current)) {
@@ -257,6 +268,19 @@ function writeKeyInProject(root: string, key: string, replaced: string | null, l
   }
 }
 
+/**
+ * More settings follow the account than that older DAEX knew, so all of them
+ * are compared with the account's once more. Values that came from there are
+ * marked in the same file, and stay as they are.
+ */
+function comparedOnceMore(state: Buffer): Buffer {
+  try {
+    return Buffer.from(JSON.stringify({ ...(JSON.parse(state.toString("utf8")) as object), moved: false }));
+  } catch {
+    return state;
+  }
+}
+
 type Import = { files: Map<string, Buffer>; pending: boolean };
 const NOTHING: Import = { files: new Map(), pending: false };
 
@@ -285,6 +309,8 @@ function settingsFromProjectFolder(root: string, logger: Logger | null): Import 
   }
   const files = new Map<string, Buffer>();
   for (const name of present) if (own.names.has(name)) files.set(name, fs.readFileSync(path.join(own.dir, name)));
+  const state = files.get(ACCOUNT_STATE_FILE);
+  if (state) files.set(ACCOUNT_STATE_FILE, comparedOnceMore(state));
   const skipped = present.filter((name) => !files.has(name));
   logger?.info("project_home.imported", { root, files: [...files.keys()], ...(skipped.length ? { fromRepository: skipped } : {}) });
   return { files, pending: false };
@@ -385,7 +411,8 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
   const savedOrigin = options.known?.gitOriginUrl ?? null;
   const sameProject = atPath !== null
     && (atPath.key === key || (!key && savedOrigin !== null && savedOrigin === canonicalGitOriginUrl(readGitOriginUrlFromConfigOrGit(root))));
-  const imported = !atPath && !key && options.known ? settingsFromProjectFolder(root, logger) : NOTHING;
+  const known = options.known !== null || cameWithComputer(machineDir, root);
+  const imported = !atPath && !key && known ? settingsFromProjectFolder(root, logger) : NOTHING;
 
   const opened = withHomesLock(machineDir, logger, () => {
     const meanwhile = homeOfFolder(machineDir, root);

@@ -557,6 +557,20 @@ describe("projectConfigService - settings that follow the account", () => {
     expect([...other.rows.entries()]).toEqual([[`${SCOPE}|prs.pollIntervalSeconds`, 45]]);
   });
 
+  it("lane rules reach every computer in their order, and a rule taken off one is off all", () => {
+    const store = makeAccountStore();
+    const rule = (id: string) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides: { env: { MODE: id } } });
+    const a = makeComputer("rules-a", store, { laneOverlayPolicies: [rule("b"), rule("a")] });
+    const b = makeComputer("rules-b", store, {});
+    const ids = (computer: typeof a) => computer.service.get().effective.laneOverlayPolicies.map((policy) => policy.id);
+    a.service.moveSettingsToAccount();
+    b.service.moveSettingsToAccount();
+    expect(ids(b)).toEqual(["b", "a"]);
+    b.edit((local) => { local.laneOverlayPolicies = []; });
+    a.service.moveSettingsToAccount();
+    expect(ids(a)).toEqual([]);
+  });
+
   it("never loses this computer's values: before the first move, to a stale mirror, or its own writable folders", () => {
     // Before the first move, a save keeps this computer's value; the move then files the notice.
     const early = makeAccountStore();

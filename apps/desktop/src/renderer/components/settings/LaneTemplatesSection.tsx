@@ -157,7 +157,7 @@ const TITLE = "Template";
 const DESCRIPTION = "Set up new lanes the same way: copy files in, install packages, run a script.";
 
 /** The repository recipes that follow the account (`projectConfigAccountKeys.ts`). */
-const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "tests.suite."] as const;
+const RECIPE_ACCOUNT_KEYS = ["lanes.envInit", "lanes.overlayPolicies", "lanes.newLaneDefaults", "tests.suite."] as const;
 
 export function LaneTemplatesSection() {
   // A project's templates follow the account (per repository); they are read
