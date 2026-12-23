@@ -189,6 +189,8 @@ async function laneRows(
   const subagents = new Map<string, CloudChatRow>();
   // False when a list ran past its page limit or the restore's cap: the rest come back on the next run.
   let complete = true;
+  // False when either list of chats ran past its page limit: a chat not in `chats` may still exist.
+  let everyChatListed = true;
   // Two lists of this lane: what is not on this machine yet, and what moved here already (here once its
   // session is). Each run moves rows from the first to the second, so a later run pages on to older rows.
   // Only the first holds the forget back: the forget keeps what moved here. An older server ignores the
@@ -196,7 +198,7 @@ async function laneRows(
   const scopes = [{ notMachineKey: machineKey, holdsForget: true }, { machineKey, holdsForget: false }];
   for (const { holdsForget, ...scope } of scopes) {
     let cursor: string | null = null;
-    for (let page = 0; page < LIST_PAGES; page += 1) {
+    for (let page = 0; page < LIST_PAGES;) {
       const listed = await api.savedChats({ ...scope, laneId: kept.laneId, limit: 500, cursor });
       for (const row of listed.chats) {
         if (row.laneId !== kept.laneId) continue;
@@ -207,7 +209,10 @@ async function laneRows(
       }
       cursor = listed.nextCursor;
       if (!cursor) break;
+      // A page of nothing but subagents' transcripts doesn't count: their chats, older, may all be on later pages.
+      if (!listed.chats.length || !listed.chats.every(isNativeSubagentCopy)) page += 1;
     }
+    if (cursor) everyChatListed = false;
     if (cursor && holdsForget) complete = false;
   }
   // The keys of the lane's deleted computers: a CLI copy has no computer state of its own.
@@ -288,7 +293,7 @@ async function laneRows(
   }
   const subagentCopies = [...subagents.values()]
     // One whose chat is gone has nowhere to show: it goes with the lane's cleanup.
-    .filter((row) => row.parentChatId && chats.has(row.parentChatId) && !sameKey(row.machineKey, machineKey))
+    .filter((row) => row.parentChatId && (chats.has(row.parentChatId) || !everyChatListed) && !sameKey(row.machineKey, machineKey))
     .map((row): SubagentCopy => ({ chatId: row.chatId, fromMachineKey: row.machineKey }));
   return { rows: out, subagentCopies, complete };
 }
