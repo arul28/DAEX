@@ -172,7 +172,10 @@ export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {
   return server.state !== "joined" || server.stages.some((stage) => stage.id === "clone" && stage.status === "done");
 }
 
-/** The agent's step started: the server leaves such a launch as it is, so its computer has the Retry. */
+/**
+ * The launch is its computer's from here: the server's Retry leaves it as it is (`agentStartedIn` in launches.ts).
+ * `skipped` counts, as it does there: the computer stopped the launch, and it says so when asked.
+ */
 export function cloudLaunchAgentBegan(server: CloudLaunchRecord): boolean {
   return server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending");
 }
