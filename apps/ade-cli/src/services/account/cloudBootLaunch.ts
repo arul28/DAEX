@@ -1245,7 +1245,6 @@ async function follow(
   return { phase: finalPhase, environmentClean };
 }
 
-
 /** What the brain hands a server launch at start (`runServe`). */
 export type CloudBootLaunchHost = {
   cloudInstanceId: string;

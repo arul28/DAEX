@@ -80,11 +80,12 @@ const ROOT_GITIGNORE_LINE = " M .gitignore";
  * Whether a status line is a change an older build made to a tracked file
  * just by opening the project. Nothing is lost with it: the last commit has
  * the deleted file, and the new text is DAEX's own. A staged change is the
- * person's, and so are any other text, a delete in a checkout DAEX has not
- * opened as a project (it keeps no database there), and one that left part of
- * the CTO's folder in place (DAEX took all of it).
+ * person's, and so are any other text, any change in a checkout DAEX has not
+ * opened as a project (it keeps no database there), and a delete that left
+ * part of the CTO's folder in place (DAEX took all of it).
  */
 async function isOldBuildOpenChange(checkoutPath: string, line: string, folderGone: (folder: string) => Promise<boolean>): Promise<boolean> {
+  if (!ADE_DIR_NAMES.some((name) => fs.existsSync(path.join(checkoutPath, name, "ade.db")))) return false;
   if (line === ROOT_GITIGNORE_LINE) {
     const [committed, onDisk] = await Promise.all([
       runGit(["show", "HEAD:.gitignore"], { cwd: checkoutPath, timeoutMs: 8_000 }),
@@ -95,7 +96,7 @@ async function isOldBuildOpenChange(checkoutPath: string, line: string, folderGo
   const rewritten = OLD_BUILD_REWRITE_LINE.exec(line)?.[1];
   if (rewritten) return await isAdeScaffoldFile(checkoutPath, rewritten);
   const [, folder, cto] = OLD_BUILD_DELETE_LINE.exec(line) ?? [];
-  if (!folder || !ADE_DIR_NAMES.some((name) => fs.existsSync(path.join(checkoutPath, name, "ade.db")))) return false;
+  if (!folder) return false;
   return cto ? await folderGone(`${folder}/${cto}`) : true;
 }
 

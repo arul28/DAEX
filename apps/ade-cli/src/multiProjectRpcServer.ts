@@ -2237,7 +2237,6 @@ async function cloneRepositoryForRemoteAgent(
   return projectRegistry.add(result.rootPath, asked);
 }
 
-
 /**
  * A clone into this machine's projects folder with no project open. A second
  * request for the same folder joins the first (the scaffold service), and a
