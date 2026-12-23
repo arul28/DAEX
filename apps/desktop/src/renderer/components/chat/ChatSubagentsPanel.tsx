@@ -1149,6 +1149,7 @@ function SubagentRow({
     status: snapshot.status,
     standby: snapshot.standby,
     childSessionId: snapshot.childSessionId,
+    childMachineName: snapshot.childMachineName,
     runtimeAlive: scopeRuntimeAlive,
     machineRests,
     computerGone,
@@ -1831,6 +1832,7 @@ export function ChatSubagentsPanel({
         status: snap.status,
         standby: snap.standby,
         childSessionId: managedChildId,
+        childMachineName: snap.childMachineName,
         machineRests: scope.machineRests,
       });
       if (displayStatus === "running") {
@@ -2130,6 +2132,7 @@ export function ChatSubagentsPanel({
     status: item.status,
     standby: item.standby,
     childSessionId: item.childSessionId,
+    childMachineName: item.childMachineName,
     runtimeAlive,
     machineRests: scope.machineRests,
     computerGone: scope.computerGone,

@@ -85,6 +85,10 @@ export type AgentRunState = {
    * that is demonstrably still working.
    */
   backgroundTaskIds: Set<string>;
+  /** Helpers work beside the chat's turn, by the chat's own last answer (`applyLiveWork`). `phase` stays the turn's. */
+  helpersWorking?: boolean;
+  /** Since when the chat says that no turn runs, while `phase` still waits for the event that ends one. */
+  atRestSince?: number | null;
   /**
    * Planning flavour of a running turn, mirroring what
    * `chatSessionProjection.ts` derives for the sidebar
@@ -199,7 +203,7 @@ export function agentAttentionPhase(run: AgentRunState): AttentionPhase {
   // disagreeing about the same session is exactly the bug this guards.
   // `failed` is deliberately not overridden: a failure needs the user now, and
   // burying it under "working" would cost them the signal.
-  if ((run.phase === "completed" || run.phase === "stale") && runHasBackgroundWork(run)) {
+  if ((run.phase === "completed" || run.phase === "stale") && (run.helpersWorking || runHasBackgroundWork(run))) {
     return "running";
   }
   return run.phase;
@@ -646,7 +650,7 @@ function buildRunItems(context: AttentionItemBuildContext, machine: AttentionIte
     const expiresAt = new Date(
       run.lastActiveAt
         + (
-          run.phase === "running" || run.phase === "starting" || run.phase === "stale"
+          phase === "running" || phase === "starting" || phase === "stale"
             ? RUNNING_TTL_MS
             : ATTENTION_RECENT_TTL_MS
         ),

@@ -78,6 +78,12 @@ export function turnHealthSummary(card: TurnHealthCardRenderEvent): string {
   }
   const minutes = silentMinutes(card);
   if (health.reason === "waiting_on_approval" || health.reason === "waiting_on_input") return AGENT_CARD_LABELS.healthStuckWaitingShort;
+  if (health.providerRetry) {
+    const agent = providerDisplayLabel(health.provider, "The agent");
+    return health.providerRetry.cause === "silent"
+      ? AGENT_CARD_LABELS.healthRetryingSilentShort(agent)
+      : AGENT_CARD_LABELS.healthRetryingErrorShort(agent);
+  }
   if (health.reason === "runtime_state_unknown") return AGENT_CARD_LABELS.healthNotRespondingShort(minutes);
   if (health.reason === "no_progress") return AGENT_CARD_LABELS.healthQuietShort(minutes);
   return AGENT_CARD_LABELS.healthNoReplyShort(minutes);
