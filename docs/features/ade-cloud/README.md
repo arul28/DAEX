@@ -768,19 +768,35 @@ for the current branch tips.
   in the repository (`listFreedLaneSaves`). They are the lane's work: the
   backup saves them, and they count as not on GitHub (`readUnsavedWork`,
   `setAside`) until the lane gets them back or the 30 days end.
+- **A local branch that no lane names** (made by hand, or kept when its lane was
+  deleted) is work too, while it has commits that no branch or pull request on
+  GitHub, no lane's own branch and no squash merge holds (`unownedBranches.ts`,
+  a fixed number of git calls a round). The save makes one more entry for it,
+  `branch:<hash>`, before the lanes. The work check (`cloudPushWork.ts`) and the
+  dashboard name it; a free never pushes it. When GitHub doesn't say which pull
+  requests it has, or git can't tell, the branch counts as not saved.
+- **A save never lets go of the only copy.** A backup whose commits are still on
+  a local branch stays, and is not replaced, until GitHub or another backup of
+  the same round has them.
 - **A lane whose folder left its branch** is clean only when the branch and the
   folder's commit are both on GitHub.
 - **A new file staged past the ignore rules** (`git add -f`) stays staged after a
   restore, so the next save still sees it.
 
-- After each save, `POST /cloud/backups/report` names every lane; it is `current`
-  only when every lane is clean or saved. The sleep request names the report,
+- After each save, `POST /cloud/backups/report` names every lane and those branches; it is
+  `current` only when each is clean or saved. A report holds 200 lines: above
+  that, saved branches are left out first, then clean lanes. The sleep request names the report,
   then `backup_rest_at` is set; any start clears it.
 - Every cleanup uses `saveBeforeDelete`. Non-idle cleanups first run
   `prepare-stop --for-delete`, which freezes new turns and terminals
   (`cloudDeleteFreeze.ts`) so nothing is written after the save.
 - **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
-  unless the lane has its own diverging work.
+  unless the lane has its own diverging work. Before that,
+  `restoreUnownedBranches` makes the old computer's other branches again from
+  its backups of the same project. A branch that exists is never touched, a
+  failure never stops the lane, and such a backup goes as a lane's does: marked
+  restored, then deleted once the new computer's own copy is stored. A lane
+  moved to the person's own computer deletes it as soon as the branch is there.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
   desktop open it as a new `ade-saved/...` branch.
 - **What people are told**: backups are always on, with no switch. The **Saved

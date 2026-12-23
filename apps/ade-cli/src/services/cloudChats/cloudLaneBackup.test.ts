@@ -489,6 +489,65 @@ describe("lane backups", () => {
     expect(await round(beside)).toMatchObject({ state: "failed", failed: 1 });
   }, TEST_TIMEOUT_MS);
 
+  it("a branch the folder left stays saved while only this computer has its commits, also when its own save fails, and a round with no change writes nothing", async () => {
+    const { origin, source } = seedOrigin();
+    git(source, "switch", "-q", "main");
+    let own = "main";
+    const server = fakeServer();
+    const writes: string[] = [];
+    let failBranch = false;
+    const api = new Proxy(server.api as object, {
+      get: (target, name) => {
+        const call = Reflect.get(target, name) as (...args: unknown[]) => Promise<unknown>;
+        return async (...args: unknown[]) => {
+          if (/^(start|put|commit|delete)/.test(String(name))) writes.push(String(name));
+          if (failBranch && name === "startLaneBackup" && String(args[1]).startsWith("branch:")) throw new Error("no answer");
+          return await call(...args);
+        };
+      },
+    }) as CloudApiClient;
+    const round = () => {
+      writes.length = 0;
+      return runLaneBackups({
+        api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
+        lanes: async () => ({
+          complete: true,
+          lanes: [{ laneId: LANE, laneName: "main", worktreePath: source, branch: own, isProjectFolder: true, projectKey: null }],
+          projects: [{ rootPath: source, projectKey: null, laneRefs: [own] }],
+        }),
+      });
+    };
+    const storedHeads = () => [...server.rows.values()].map((row) => row.headSha);
+    // The main folder's lane follows its checkout.
+    git(source, "switch", "-q", "-c", "x");
+    own = "x";
+    write(source, "x.ts", "export const x = 1;\n");
+    git(source, "add", "-A");
+    git(source, "commit", "-q", "-m", "on x");
+    const x = git(source, "rev-parse", "x");
+    expect(await round()).toMatchObject({ state: "current", saved: 1 });
+
+    git(source, "switch", "-q", "main");
+    own = "main";
+    failBranch = true;
+    expect(await round()).toMatchObject({ state: "failed", failed: 1 });
+    expect(storedHeads()).toEqual([x]);
+    // Nor does the lane's own next save replace it.
+    write(source, "edit.txt", "on main\n");
+    expect(await round()).toMatchObject({ state: "failed", saved: 0 });
+    expect(storedHeads()).toEqual([x]);
+
+    failBranch = false;
+    expect(await round()).toMatchObject({ state: "current", saved: 2 });
+    expect(storedHeads()).toContain(x);
+    expect(await round()).toMatchObject({ state: "current", unchanged: 2 });
+    expect(writes).toEqual([]);
+    // On GitHub: its copy goes.
+    git(source, "push", "-q", origin, "x");
+    expect(await round()).toMatchObject({ state: "current", failed: 0 });
+    expect(storedHeads()).toEqual([git(source, "rev-parse", "main")]);
+  }, TEST_TIMEOUT_MS);
+
   it("a main folder with no commit: nothing in it is clean, a file in it comes back on a new computer, and a commit beside it is never called clean", async () => {
     const origin = path.join(root, "empty.git");
     git(root, "init", "-q", "--bare", "-b", "main", origin);

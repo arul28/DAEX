@@ -72,7 +72,7 @@ import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
 import { restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
-import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded } from "./cloudLaneBackup";
+import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -691,6 +691,7 @@ export type KeptLaneLanes = {
  * person's own) is used as it is. Otherwise the branch comes from GitHub,
  * else from the lane's backup (`prepareLaneBranchFromBackup`), and is
  * imported unpublished under the kept lane's id when that id is free here.
+ * The old computer's branches that no lane named come back beside it.
  */
 export async function restoreKeptLaneBranch(args: {
   api: CloudApiClient;
@@ -725,6 +726,7 @@ export async function restoreKeptLaneBranch(args: {
       idFree ? { laneId: kept.laneId, origin: "move" } : { origin: "move" },
     );
   }
+  await restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger });
   // The backups are filed under the kept lane's id, whatever this lane's id is.
   const outcome = await restoreLaneBackupIfNeeded({
     api,

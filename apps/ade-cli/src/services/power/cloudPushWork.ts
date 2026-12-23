@@ -1,11 +1,13 @@
 /**
  * "Push all work to GitHub" on a cloud computer (`ade cloud push-work`): commits
  * every project's lanes as they stand and pushes them. The primary lane is only
- * counted, since its branch is usually the default one.
+ * counted, since its branch is usually the default one, and so is a local
+ * branch that no lane names (`unownedBranches.ts`).
  */
 
 import type { AdeRuntime } from "../../bootstrap";
 import { classifyGitPushFailure } from "../../../../desktop/src/main/services/git/gitPushFailure";
+import { readUnownedBranches, unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import { freezeCloudComputerForMoveDelete } from "./cloudDeleteFreeze";
@@ -22,8 +24,9 @@ const FETCH_STEP_TIMEOUT_MS = 60_000;
 
 /**
  * One lane as push-work left it. `unpushed`: work only on the computer (a
- * check, a primary lane, which is never pushed, or files Archive & Reclaim set
- * aside, which no push carries: `setAside`). `failed`: a push that
+ * check, a primary lane, which is never pushed, a branch no lane names, which
+ * is never pushed either, or files Archive & Reclaim set aside, which no push
+ * carries: `setAside`). `failed`: a push that
  * didn't go through, or a lane whose state couldn't be read. `pushed`: on
  * GitHub now. `clean`: read now, nothing GitHub doesn't have. `ahead` counts
  * commits no remote has (not commits past the lane's base). `reason` says why
@@ -140,7 +143,7 @@ async function pushLane(
 
 export async function pushCloudComputerWork(args: {
   /** One loader per project, so a project that won't open doesn't stop the rest. */
-  projects: ReadonlyArray<() => Promise<PushRuntime & Pick<AdeRuntime, "laneService">>>;
+  projects: ReadonlyArray<() => Promise<PushRuntime & Pick<AdeRuntime, "laneService" | "projectRoot">>>;
   /**
    * Only read which lanes have work that isn't on GitHub; change nothing.
    * Delete lane asks this first so it can warn. Archived lanes count either
@@ -230,6 +233,11 @@ export async function pushCloudComputerWork(args: {
         if (failure.secretFiles) entry.secretFiles = failure.secretFiles;
         tally.failed += 1;
         args.logger?.warn(failure.secretFiles ? "cloud.push_work_secret_found" : "cloud.push_work_lane_failed", { laneId: lane.id, error: errorText(failure.error) });
+      }
+      // After the pushes, so a branch one of them sent is not named. A read that fails counts as a project that couldn't be read.
+      const branches = fetchFailed ? [] : await readUnownedBranches({ cwd: runtime.projectRoot, laneRefs: lanes.map((lane) => lane.branchRef) });
+      for (const { name, ahead } of branches) {
+        tally.lanes.push({ laneId: unownedBranchId(runtime.projectRoot, name), laneName: name, branchRef: name, primary: false, dirty: false, ahead, state: "unpushed" });
       }
     } catch (error) {
       // A project that couldn't be read wasn't saved; the tally must not say it was.
