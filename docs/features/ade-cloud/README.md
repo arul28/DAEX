@@ -98,9 +98,16 @@ Brain (`apps/ade-cli/src/services/`):
 - `account/cloudBootLaunch.ts`, `cloudLaunchSignInWait.ts`,
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`.
-- `github/cloudGitIdentity.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
+- `github/cloudGitIdentity.ts`, `github/cliGitTokenClient.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
   `cliCloudLanes.ts`, `cliCloudHealth.ts` (`cloud health`, `cloud wake
   --wait`, `doctor --machine`).
+
+Server (`apps/account-directory/src/artifacts/` and `src/surveys/`): `artifacts/`
+(`binding.ts`, `cleanup.ts`, `contract.ts`, `gitProxy.ts`, `hostedRepos.ts`,
+`publishDirect.ts`, `publishMove.ts`, `routes.ts`, `tokens.ts`, `usage.ts`) for
+private Cloudflare Artifacts Git hosting and serverless publish; `surveys/`
+(`analytics.ts`, `contract.ts`, `routes.ts`, `store.ts`) for account-synced
+Desktop and Web surveys.
 
 Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
 `plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `provider.ts`

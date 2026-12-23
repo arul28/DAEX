@@ -87,6 +87,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   the card's steps including `/sign-in/return`.
 - `account/leaseMonitor.ts`: a 30 s check; confirmed expiry, sign-out or an owner
   change disconnects and prunes account-owned trust.
+- `account/projectChangeWatch.ts`: shared backoff watcher for `/account/projects/changes`
+  that pauses on repeated auth/parse failures until sign-in or refresh.
+- `github/directAdapter.ts`, `github/repositoryCreate.ts`: direct GitHub API
+  reads, repo creation with `DAEX-Init` marker recovery, and rate-limit handling.
 - `account/devTestSession.ts`: dev-only test sign-in.
 - `linkStatus/main.ts`, `link-status.html`: the hidden `/link-status` page that
   `apps/web` frames.

@@ -42,11 +42,12 @@ uses them only where no runtime is bound.
 | `portAllocationService.ts`, `laneProxyService.ts`, `oauthRedirectService.ts`, `runtimeDiagnosticsService.ts` | Ports, `*.localhost` proxy, OAuth, health ([runtime.md](./runtime.md)). |
 | `laneLaunchContext.ts` | Launch cwd/env for terminals and tools, kept inside the worktree. |
 | `laneListSnapshotService.ts` | Lane snapshots with presence, conflict status, session counts. |
+| `laneFinishService.ts`, `primaryCheckoutSync.ts` | Off-worktree Finish / Undo merge to the default branch for non-GitHub projects, crash-safe pending finish/undo journal, and main checkout fast-forward sync. |
 | `laneShareRightsStore.ts` | Host-side rights and guest counters of lane shares. |
 
 Elsewhere: `adeActions/registry.ts` (`lane.*` actions),
 `adeCloud/cloudComputerLaneHold.ts` + `cloudComputerRules.ts` (one lane per
-cloud computer), `git/` ([Shared git engine](#shared-git-engine)),
+cloud computer), `git/` (`daexAutoSaveService.ts`, `gitHistorySafety.ts`, `branchSafety.ts`, `projectMutationLock.ts`, [Shared git engine](#shared-git-engine)),
 `prs/pullRequestRowCleanup.ts`, `config/laneOverlayMatcher.ts`,
 `shared/removeTreeOffProcess.ts`. Shared: `apps/desktop/src/shared/laneStart.ts`,
 `laneBranchName.ts`, `laneBaseResolution.ts`, `laneDisplayName.ts`,
