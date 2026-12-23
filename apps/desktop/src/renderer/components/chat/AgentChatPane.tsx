@@ -22144,7 +22144,8 @@ function AgentChatPaneContent({
       flushPendingComposerDraftWrite();
       putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, null, true);
     };
-    const endWaitInWindow = selectedSessionId ? keepWaitingSend(sendId, putBackInDraft) : null;
+    // A new chat keeps its words in the box until the chat is there: its wait starts when the box is emptied.
+    let endWaitInWindow = selectedSessionId ? keepWaitingSend(sendId, putBackInDraft) : null;
     let bubbleStays = false;
     // A first message has no chat until this send makes one.
     let outgoingChatId = selectedSessionId;
@@ -22576,6 +22577,7 @@ function AgentChatPaneContent({
         setAttachments(keepEmptyArray);
         setContextAttachments(keepEmptyArray);
         clearPickedElements();
+        endWaitInWindow = keepWaitingSend(sendId, putBackInDraft);
       }
 
       const submittedAt = new Date().toISOString();

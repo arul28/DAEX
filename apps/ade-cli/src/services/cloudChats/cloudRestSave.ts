@@ -1311,7 +1311,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             const kept = await inTurn(async () => (
               idle() && Date.now() < deadline ? await redactCapsuleHistory(raw) : undefined
             ));
-            if (kept === undefined) return;
+            if (kept === undefined) {
+              report.skipped += 1;
+              return;
+            }
             if (!kept) {
               // Grew past its cap with the redaction: the restore replays the transcript.
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, redacted: true });
