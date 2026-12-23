@@ -1053,7 +1053,7 @@ export type CloudIdleHeldKind =
 export type CloudUpdateChannel = "stable" | "beta";
 export type CloudUpdateState = "updating" | "failed";
 /** Why an update started: a person, the idle computer itself, a wake of a resting computer, the cron while it slept, or the rollback. */
-export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback";
+export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback" | "wake_rollback";
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {

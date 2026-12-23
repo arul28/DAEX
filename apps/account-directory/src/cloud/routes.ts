@@ -205,9 +205,12 @@ import {
   channelOfComputer,
   channelTemplate,
   followAccountTrack,
+  isRollbackInFlight,
+  needsFailedUpdateRollbackOnWake,
   readUpdateChannel,
   readUpdateTargets,
   recordBootReport,
+  rollbackFailedRestingUpdate,
   startCloudUpdate,
   updateCheckOf,
   withUpdateFacts,
@@ -1183,9 +1186,9 @@ async function wakeOrUpdateComputer(
   now: number,
   wakeReason: string,
 ): Promise<{ status: string; updated: boolean }> {
-  // Already mid-update: if coming up/running, don't issue a competing start;
+  // Already mid-update or mid-rollback: if coming up/running, don't issue a competing start;
   // if left asleep after the provider swapped the image, finish booting it.
-  if (computer.update_state === "updating") {
+  if (computer.update_state === "updating" || isRollbackInFlight(computer)) {
     if (AWAKE_OR_WAKING_STATUSES.has(computer.status)) {
       return { status: computer.status, updated: true };
     }
@@ -1196,6 +1199,26 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
+    // Stranded on a failed update image whose computer went to rest before rolling back:
+    // roll it back to its compatible `previous_template` instead of booting the dead image again.
+    if (needsFailedUpdateRollbackOnWake(computer)) {
+      const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now);
+      if (rolled.outcome === "already_in_flight") {
+        const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+        return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+      }
+      if (rolled.outcome === "rolled_back") {
+        let status = rolled.status;
+        if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+          status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+        }
+        return { status, updated: true };
+      }
+      if (rolled.outcome === "rollback_failed") {
+        throw new CloudProviderError(rolled.error, TRY_AGAIN_CODE, 503);
+      }
+      // `blocked_db_compat`: fall through to check whether a newer channel image can rescue it.
+    }
     const targets = await readUpdateTargets(env);
     await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
@@ -2076,7 +2099,7 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     reportCloudFailure("cloud.update_refused_no_template_version", { userId: computer.user_id, instanceId: computer.instance_id, channel });
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
-  if (computer.update_state === "updating") return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (computer.update_state === "updating" || isRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.
@@ -3169,8 +3192,9 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     check: async (computer, { outsideAgent, message }) => {
       const planRefused = await planRefusal(computer, outsideAgent, computer.multiplier_milli, message);
       if (planRefused) return planRefused;
-      const wakeUpdating = computer.update_state === "updating" && computer.update_reason === "wake";
-      if (computer.update_state === "updating" && !wakeUpdating) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+      const wakeUpdating = (computer.update_state === "updating" && computer.update_reason === "wake")
+        || (isRollbackInFlight(computer) && computer.update_reason === "wake_rollback");
+      if ((computer.update_state === "updating" || isRollbackInFlight(computer)) && !wakeUpdating) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
       // A computer whose boot report didn't list `chat_queue` can't drain, and the image a
       // wake would update it to may have no drain either: the client wakes it and sends.
       // No report yet (a slow first boot, or a report that failed and retries) is not known
@@ -3197,7 +3221,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
-      if (computer.update_state === "updating" && computer.update_reason === "wake") {
+      if ((computer.update_state === "updating" && computer.update_reason === "wake")
+        || (isRollbackInFlight(computer) && computer.update_reason === "wake_rollback")) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to
         // drain in case its startup drain ran just before this message arrived;

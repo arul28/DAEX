@@ -57,6 +57,8 @@ export type AdeCloudChatQueueState = {
   failed: CloudChatQueuedMessage[];
   /** What the last send did to the computer; null before any send from this window. */
   wake: CloudWakeOutcome | null;
+  /** When this window last requested a wake via a queued send; null for messages loaded from an earlier session. */
+  wakeRequestedAtMs?: number | null;
   /** The last read of the queue failed: the rows may be out of date. */
   readFailed: boolean;
 };
@@ -67,6 +69,8 @@ const EMPTY: AdeCloudChatQueueState = { messages: [], failed: [], wake: null, re
 const QUEUE_REREAD_MS = [5_000, 10_000, 20_000, 30_000];
 /** Those reads stop this long after the wait began (the next focus or send reads again). */
 const QUEUE_REREAD_LIMIT_MS = 5 * 60_000;
+/** How long a queued send keeps the chat's "Waking…" spinner alive while the computer still reads asleep. */
+export const QUEUE_WAKE_FRESH_MS = QUEUE_REREAD_LIMIT_MS;
 /** A message waiting for a new computer is read until its launch could still join. */
 const LAUNCH_REREAD_LIMIT_MS = CLOUD_LAUNCH_JOIN_TTL_MS;
 
@@ -274,6 +278,7 @@ export function noteAdeCloudQueuedSend(
     messages: [...others, optimistic],
     failed: current.failed.filter((entry) => entry.messageId !== answer.messageId),
     wake: { state: answer.wake.state, launchId: answer.wake.launchId ?? null },
+    wakeRequestedAtMs: now,
     readFailed: false,
   });
   void refreshAdeCloudChatQueue(address.machineKey, address.chatId);

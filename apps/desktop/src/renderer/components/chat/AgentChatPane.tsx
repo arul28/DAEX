@@ -13573,6 +13573,8 @@ function AgentChatPaneContent({
   );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
   const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
+  const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
+  const chatCloudComputerUpdateFailed = chatCloudComputer?.updateFailed ?? null;
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
@@ -13580,10 +13582,22 @@ function AgentChatPaneContent({
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
     computerUpdating: chatCloudComputerUpdating,
+    computerAsleep: chatCloudComputerAsleep,
+    computerUpdateFailed: chatCloudComputerUpdateFailed,
+    wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  const cloudQueuedBubbleNote = subagentView
+    ? null
+    : scopeComputerResting
+      ? "On its way"
+      : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+        ? (chatCloudComputerUpdateFailed
+            ? "Last update failed — wake to recover"
+            : "Computer is asleep — wake to send")
+        : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
   // sends a chat's events to a client that has read that chat. One forced
@@ -28951,7 +28965,7 @@ function AgentChatPaneContent({
                       <ChatTerminalRevealContext.Provider value={subagentView ? false : chatTerminalVisible ? revealCodeBlockTerminal : null}>
                       <SponsoredOutletsContext.Provider value={sponsoredSlotHidden ? null : sponsoredOutlets}>
                       <CloudQueuedBubbleContext.Provider value={subagentView ? null : cloudQueue.cancel}>
-                      <CloudQueuedBubbleNoteContext.Provider value={scopeComputerResting && !subagentView ? "On its way" : null}>
+                      <CloudQueuedBubbleNoteContext.Provider value={cloudQueuedBubbleNote}>
                       <LiveChatMessageList
                         liveTranscript={subagentView ? null : liveTranscript}
                         key={renderedSessionId ?? "chat-draft"}
