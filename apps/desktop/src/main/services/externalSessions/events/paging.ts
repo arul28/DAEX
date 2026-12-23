@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
 import type { AgentChatEventEnvelope } from "../../../../shared/types";
 
 /**
@@ -15,13 +17,22 @@ import type { AgentChatEventEnvelope } from "../../../../shared/types";
  * Limits: a line longer than the window is skipped; a tool call and its result
  * that fall on either side of a window edge render as two rows.
  *
+ * A provider that keeps rewound turns in its file also needs the live record
+ * of the window (`leaf`), which only the newer window knows: see
+ * `dropLeftBranches`.
+ *
  * A non-file source (OpenCode export) pages by `index` alone (`end: null`).
  */
-export type EventsCursor = { end: number | null; index: number | null; bytes?: number | null };
+export type EventsCursor = {
+  end: number | null;
+  index: number | null;
+  bytes?: number | null;
+  leaf?: string | null;
+};
 
 export function encodeEventsCursor(cursor: EventsCursor): string {
   return Buffer.from(
-    JSON.stringify({ v: 1, e: cursor.end, i: cursor.index, ...(cursor.bytes ? { b: cursor.bytes } : {}) }),
+    JSON.stringify({ v: 1, e: cursor.end, i: cursor.index, ...(cursor.bytes ? { b: cursor.bytes } : {}), ...(cursor.leaf !== undefined ? { l: cursor.leaf } : {}) }),
     "utf8",
   ).toString("base64url");
 }
@@ -35,7 +46,8 @@ export function decodeEventsCursor(raw: string | null | undefined): EventsCursor
     const index = typeof parsed.i === "number" && Number.isInteger(parsed.i) && parsed.i >= 0 ? parsed.i : null;
     const bytes = typeof parsed.b === "number" && Number.isInteger(parsed.b) && parsed.b > 0 ? parsed.b : null;
     if (end === null && index === null) return null;
-    return { end, index, bytes };
+    const leaf = parsed.l === null || typeof parsed.l === "string" ? parsed.l : undefined;
+    return { end, index, bytes, ...(leaf !== undefined ? { leaf } : {}) };
   } catch {
     return null;
   }
@@ -60,20 +72,66 @@ export type JsonlWindow = {
   skippedLine?: true;
 };
 
+/** A compressed log longer than this once inflated is not read. */
+const MAX_INFLATED_BYTES = 512 * 1024 * 1024;
+
+export type ByteSource = {
+  size: number;
+  read: (start: number, length: number) => Promise<Buffer>;
+  close: () => Promise<void>;
+};
+
 /**
- * The whole lines in `[end - maxBytes, end)` of a JSONL file (`end` defaults
- * to the file size). A partial line at either edge is left out: the leading
+ * Codex compresses its older rollouts (`.jsonl.zst`). A zstd frame has no way
+ * in but its start, so such a file is inflated whole and offsets count its
+ * inflated bytes.
+ */
+export async function openByteSource(filePath: string): Promise<ByteSource> {
+  if (filePath.toLowerCase().endsWith(".zst")) {
+    const inflated = await promisify(zlib.zstdDecompress)(await fs.promises.readFile(filePath), {
+      maxOutputLength: MAX_INFLATED_BYTES,
+    });
+    // zstd ends a cut-off frame without an error and without output.
+    if (!inflated.length) throw new Error("The compressed log is cut off or empty.");
+    return {
+      size: inflated.length,
+      read: async (start, length) => inflated.subarray(start, start + length),
+      close: async () => undefined,
+    };
+  }
+  const handle = await fs.promises.open(filePath, "r");
+  const size = await handle.stat().then((stat) => stat.size, async (error) => {
+    await handle.close().catch(() => undefined);
+    throw error;
+  });
+  return {
+    size,
+    read: async (start, length) => {
+      const buffer = Buffer.allocUnsafe(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await handle.read(buffer, filled, length - filled, start + filled);
+        if (bytesRead <= 0) break;
+        filled += bytesRead;
+      }
+      return buffer.subarray(0, filled);
+    },
+    close: () => handle.close(),
+  };
+}
+
+/**
+ * The whole lines in `[end - maxBytes, end)` of a JSONL log (`end` defaults
+ * to its size). A partial line at either edge is left out: the leading
  * one belongs to the previous window, a trailing one is still being written.
  * Async so a large read never blocks the Electron main thread.
  */
 export async function readJsonlWindow(
-  filePath: string,
+  source: ByteSource,
   args: { end?: number | null; maxBytes: number },
 ): Promise<JsonlWindow | null> {
-  let handle: fs.promises.FileHandle | null = null;
   try {
-    handle = await fs.promises.open(filePath, "r");
-    const size = (await handle.stat()).size;
+    const size = source.size;
     const end = Math.min(size, Math.max(0, args.end ?? size));
     const windowStart = Math.max(0, end - Math.max(1, Math.floor(args.maxBytes)));
     if (end - windowStart <= 0) return { records: [], offsets: [], start: 0, end: 0, readEnd: end };
@@ -81,14 +139,7 @@ export async function readJsonlWindow(
     // first line is whole and is kept.
     const readStart = windowStart > 0 ? windowStart - 1 : 0;
     const length = end - readStart;
-    const buffer = Buffer.allocUnsafe(length);
-    let filled = 0;
-    while (filled < length) {
-      const { bytesRead } = await handle.read(buffer, filled, length - filled, readStart + filled);
-      if (bytesRead <= 0) break;
-      filled += bytesRead;
-    }
-    const bytes = buffer.subarray(0, filled);
+    const bytes = await source.read(readStart, length);
     let first = 0;
     if (readStart > 0 || windowStart > 0) {
       const newline = bytes.indexOf(0x0a);
@@ -120,8 +171,58 @@ export async function readJsonlWindow(
     return { records, offsets, start: readStart + first, end: windowEnd, readEnd: end };
   } catch {
     return null;
+  }
+}
+
+const BACKWARD_SCAN_CHUNK_BYTES = 256 * 1024;
+const BACKWARD_SCAN_MAX_BYTES = 64 * 1024 * 1024;
+const BACKWARD_SCAN_MAX_LINE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Hands the parsed lines that hold one of `markers` to `visit`, newest first,
+ * until it returns true. For a setting a long log repeats: its newest value can
+ * sit far before the end. `truncated` says that the size limit ended the scan.
+ * Null when the log cannot be read.
+ */
+export async function scanJsonlBackward(
+  filePath: string,
+  args: { markers: readonly string[]; visit: (record: unknown) => boolean },
+): Promise<{ truncated: boolean; bytesScanned: number; size: number } | null> {
+  let source: ByteSource | null = null;
+  try {
+    source = await openByteSource(filePath);
+    const { size } = source;
+    let position = size;
+    // The start of the line that the previous chunk cut.
+    let cutLine: Buffer = Buffer.alloc(0);
+    while (position > 0 && size - position < BACKWARD_SCAN_MAX_BYTES) {
+      const start = Math.max(0, position - BACKWARD_SCAN_CHUNK_BYTES);
+      const bytes = Buffer.concat([await source.read(start, position - start), cutLine]);
+      position = start;
+      const firstNewline = start > 0 ? bytes.indexOf(0x0a) : -1;
+      if (start > 0 && firstNewline < 0) {
+        cutLine = bytes.length <= BACKWARD_SCAN_MAX_LINE_BYTES ? bytes : Buffer.alloc(0);
+        continue;
+      }
+      cutLine = Buffer.from(bytes.subarray(0, Math.max(0, firstNewline)));
+      const lines = bytes.subarray(firstNewline + 1).toString("utf8").split("\n");
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index]!;
+        if (!args.markers.some((marker) => line.includes(marker))) continue;
+        let record: unknown;
+        try {
+          record = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (args.visit(record)) return { truncated: false, bytesScanned: size - position, size };
+      }
+    }
+    return { truncated: position > 0, bytesScanned: size - position, size };
+  } catch {
+    return null;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await source?.close().catch(() => undefined);
   }
 }
 
@@ -158,6 +259,9 @@ export function cutPage(
     windowStart: number | null;
     windowEnd: number | null;
     windowBytes: number | null;
+    /** The live record this window was read with, and the one the older window needs. */
+    leaf?: string | null;
+    olderLeaf?: string | null;
   },
 ): PageCut {
   const limit = args.index === null ? events.length : Math.min(args.index, events.length);
@@ -165,9 +269,9 @@ export function cutPage(
   const pageStart = Math.max(0, available.length - args.maxEvents);
   let olderCursor: string | null = null;
   if (pageStart > 0) {
-    olderCursor = encodeEventsCursor({ end: args.windowEnd, index: pageStart, bytes: args.windowBytes });
+    olderCursor = encodeEventsCursor({ end: args.windowEnd, index: pageStart, bytes: args.windowBytes, leaf: args.leaf });
   } else if (args.windowStart !== null && args.windowStart > 0) {
-    olderCursor = encodeEventsCursor({ end: args.windowStart, index: null });
+    olderCursor = encodeEventsCursor({ end: args.windowStart, index: null, leaf: args.olderLeaf });
   }
   return {
     page: available.slice(pageStart),

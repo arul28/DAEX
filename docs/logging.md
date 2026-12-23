@@ -438,7 +438,10 @@ desktop's Send to my iPhone; `iosSimulatorService.ts`), and AppDrop `appdrop_sha
 published or updated) and `appdrop_revoked` (a link deleted on AppDrop by
 `share revoke`; `appDropShareService.ts`). Never a project, app, bundle id, path or
 SDK. One event per outcome per installation per UTC day, under the existing
-`ade_feature_used` budget.
+`ade_feature_used` budget. DAEX Mobile sends `feature: "simulator_control"`,
+`outcome: "started"` when the person takes over a simulator, an emulator or the
+Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
+which.
 
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
@@ -521,6 +524,12 @@ revoking, expiring, or replacing a gifted plan via Stripe emits
 with person property `$set: { cloud_comp: true | false }`; owner bonus credit
 grants emit `ade_cloud_action` (`action: "owner_bonus"`, `origin: "owner"`).
 No notes, emails, or free-form strings are ever sent.
+
+**Texting a scout.** The account server sends `ade_scout_texts` with a closed
+`step`: `set_up`, `on`, `active_day` (a day with at least one text, so weekly
+use and spots in use can be read), `offline`, `warned`, `off` (with a closed
+`reason`), `seats` (spots ran low or out) or `missed` (a day someone was not offered
+it because every spot was taken). Never a phone number, a name or a word of a text.
 
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`
@@ -691,6 +700,14 @@ account (so retries dedupe):
   funnel on `ade_feature_used` (`free_plan_github_connect`: `entry_surface`,
   `return_status`, `repos_visible_count_bucket`; closed lists in
   `apps/desktop/src/shared/githubConnectFunnel.ts`).
+- `ade_artifacts` for private Cloudflare Artifacts repository events
+  (`apps/account-directory/src/artifacts/`, captured via `captureArtifactsEvent`
+  in `src/cloud/analytics.ts`): `repo_created`, `publish_started`,
+  `publish_frozen`, `publish_switched`, `publish_aborted`,
+  `storage_approaching_limit`, `storage_cap_hit`, `proxy_push_limit`, and
+  `proxy_upstream_error`, with closed `storage_kind`, `reason`, `http_status`,
+  and coarse `percent_used` only. Never repository slugs, names, branches,
+  commit SHAs, or file paths.
 - `ade_update_control` for every Traffic Cop change (`src/updates/`, through
   `src/daexUpdatesHost.ts`): `action` is one of the closed values in
   `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
@@ -858,9 +875,27 @@ upserts them. Install counts count machines
 (`count(distinct coalesce(properties.machine_id, distinct_id))`), not people.
 Insights leave out internal events and internal persons.
 
-The desktop shows PostHog API surveys in its own corner card
-(`main/services/analytics/surveyService.ts`), read at most once a day and only
-when this install qualifies locally.
+The desktop and hosted web clients show PostHog API surveys in the same corner
+card (`apps/desktop/src/shared/surveyPolicy.ts`,
+`main/services/analytics/surveyService.ts`,
+`renderer/webclient/adapter/surveys.ts`, and
+`apps/account-directory/src/surveys/`). Signed-in desktop and web clients share
+one account-level offer and delivery route (`/account/surveys/offer`,
+`/account/surveys/event`, `/account/surveys/reward`) with a shared 21-day
+global cooldown committed on delivery and keyed-fingerprint retry deduplication.
+Open-text answers are scrubbed and capped at 2,000 characters, forwarded only
+to PostHog (`survey shown`, `survey dismissed`, `survey sent`), and never
+persisted in D1.
+
+**Zero-GitHub onboarding, Publish to GitHub, and project copy.** Desktop and
+hosted web emit closed `ade_feature_used` events under `home`
+(`home_landing_seen`, `home_prompt_attempted`, `home_prompt_blocked`,
+`home_prompt_sent`, `instant_project_created`, `cloud_chat_auto_opened`),
+`projects` (`publish_started`, `publish_completed`, `publish_failed`,
+`project_copy`), and `artifacts` (`auto_save_skipped_file`,
+`auto_save_approaching_limit`, `auto_save_cap_hit`), all bounded by per-key
+deduplication under the existing daily ceiling, with closed enums only (never
+prompts, repository names, paths, or error strings).
 
 ## Diagnostic reports
 

@@ -256,6 +256,8 @@ struct WorkRootSyncInputs: Equatable {
   var chatLaunchRevision = 0
   /// Side chats opened or ended live: the rows' marks and hiding follow.
   var sideChatRevision = 0
+  /// A chat found to be a scout's leaves the list, also after it was built.
+  var knownIdentitySessionIds: Set<String> = []
   var pendingChatCreations: [PendingChatCreation] = []
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
@@ -334,10 +336,18 @@ struct WorkRootSyncInputs: Equatable {
     rosterLiveOnConnection = sync.rosterLiveOnConnection
     chatLaunchRevision = sync.chatLaunchRevision
     sideChatRevision = sync.sideChatRevision
+    knownIdentitySessionIds = sync.knownIdentitySessionIds
     pendingChatCreations = sync.pendingChatCreations
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
-    projectIconDataUrl = activeProject?.iconDataUrl
+    let store = AccountProjectStore.shared
+    let linkedId = accountScopeProjectId ?? activeProject?.accountProjectId
+    let linked = linkedId.flatMap { store.listState.rows[$0] }
+    if let account = linked ?? sync.accountProjectForActiveProject(), account.isLive {
+      projectIconDataUrl = account.shownIcon(activeProject?.iconDataUrl)
+    } else {
+      projectIconDataUrl = activeProject?.iconDataUrl
+    }
     showsLinear = sync.activeProjectId != nil || sync.linearReadsThroughAccount
     showsCursorCloud = sync.activeProjectId != nil
       && sync.cursorCloudConnected
@@ -447,6 +457,7 @@ struct WorkRootSyncInputs: Equatable {
 /// It also owns the navigation path, so "is the list on screen" (tab active and
 /// nothing pushed) is known here, where the inputs are narrowed.
 struct WorkRootScreen: View {
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
 
@@ -743,6 +754,8 @@ struct WorkRootListScreen: View, Equatable {
   @WorkBoxedState var renameTarget: TerminalSessionSummary?
   @State var renameText = ""
   @WorkBoxedState var stopRuntimeTarget: TerminalSessionSummary?
+  /// A session of a deleted DAEX Cloud computer, asked about before its copy goes.
+  @WorkBoxedState var savedCopyDeleteTarget: TerminalSessionSummary?
   /// Session-menu sheets and prompts added for desktop parity.
   @WorkBoxedState var tagTarget: TerminalSessionSummary?
   @State var tagText = ""
@@ -823,6 +836,9 @@ struct WorkRootListScreen: View, Equatable {
   /// The new-chat page the wide detail column is showing, beside the list.
   /// Wins over the selected chat while it is up; Cancel returns to it.
   @State var duoComposeRoute: WorkNewChatRoute?
+  /// The new-chat page last pushed on the phone layout. `path` hides what it
+  /// holds, so an unfold compares its top with this (`pushedComposeRoute`).
+  @State private var lastPushedComposeRoute: WorkNewChatRoute?
   /// How many new-chat pages are on screen (pushed or in the column). A count,
   /// not a flag: a fold can show the new page before the old one goes.
   @State private var newChatPagesShown = 0
@@ -941,9 +957,10 @@ struct WorkRootListScreen: View, Equatable {
 
   /// The open project's ADE Cloud launches that are not hidden.
   var cloudLaunchEntries: [AccountCloudLaunchStore.Entry] {
-    guard let project = syncService.activeAccountProjectForCloud else { return [] }
+    guard let project = syncService.activeAccountProjectForCloud,
+          let origin = project.canonicalCloudOrigin else { return [] }
     return cloudLaunches.entries(
-      forOrigin: "\(project.host)/\(project.owner)/\(project.name)",
+      forOrigin: origin,
       instances: syncService.cloudServerInstances
     )
   }
@@ -1180,7 +1197,9 @@ struct WorkRootListScreen: View, Equatable {
           if duoWorkFamily == .wide { duoShowsSessionList = true }
         }
       } else {
-        path.append(WorkNewChatRoute(preferredLaneId: preferredLaneId))
+        let route = WorkNewChatRoute(preferredLaneId: preferredLaneId)
+        lastPushedComposeRoute = route
+        path.append(route)
       }
       navigationMutationPending = false
     }
@@ -1955,6 +1974,7 @@ struct WorkRootListScreen: View, Equatable {
           }
         }
         if let compose = duoComposeRoute {
+          lastPushedComposeRoute = compose
           path.append(compose)
         }
       }
@@ -1974,7 +1994,19 @@ struct WorkRootListScreen: View, Equatable {
     }
     // A chat pushed on the phone is a chat in the column here; a pushed
     // new-chat page is the column's new-chat page.
+    if let compose = pushedComposeRoute {
+      duoComposeRoute = compose
+    }
     if !path.isEmpty { path = NavigationPath() }
+  }
+
+  /// The new-chat page on top of the phone layout's stack, if it is there.
+  private var pushedComposeRoute: WorkNewChatRoute? {
+    guard let route = lastPushedComposeRoute, !path.isEmpty else { return nil }
+    var expected = path
+    expected.removeLast()
+    expected.append(route)
+    return expected == path ? route : nil
   }
 
   /// Re-selects the fixture chat on a `duo-*` screenshot, and nothing at all in
@@ -2333,6 +2365,7 @@ struct WorkRootListScreen: View, Equatable {
     WorkNewChatScreen(
       lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
       preferredLaneId: route.preferredLaneId,
+      pageId: route.id,
       activeProjectId: inputs.activeProjectId,
       activeProjectRootPath: inputs.activeProjectRootPath,
       onStarted: { summary, opener, openerDispatchHandled, openerDeliveryState, openerAttachments in
@@ -2774,7 +2807,19 @@ struct WorkRootListScreen: View, Equatable {
         if WorkRootPreviewFixture.active != nil { return }
         #endif
         applyWorkViewStateScope()
-        resetWorkProjectionForProjectChange(scope.projectId, keepOpenPage: scope.keepsOpenPage(from: previous) {
+        // A new-chat page whose own picker changed the project stays, alone:
+        // a chat under it belongs to the project just left.
+        let compose = pushedComposeRoute.flatMap {
+          $0.id == WorkNewChatPoseCarry.shared.projectChangePageId ? $0 : nil
+        }
+        if let compose, path.count > 1 {
+          adeWithoutAnimation {
+            var fresh = NavigationPath()
+            fresh.append(compose)
+            path = fresh
+          }
+        }
+        resetWorkProjectionForProjectChange(scope.projectId, keepOpenPage: compose != nil || scope.keepsOpenPage(from: previous) {
           syncService.accountProjectForActiveProject()?.id
         })
         // A live stream belongs to a lane of the project just left.
@@ -3119,6 +3164,18 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text("Tags the Claude session so you can find it in Claude's own session list.")
       }
+      .alert("Delete this session?", isPresented: Binding(
+        get: { savedCopyDeleteTarget != nil },
+        set: { if !$0 { savedCopyDeleteTarget = nil } }
+      ), presenting: savedCopyDeleteTarget) { session in
+        Button("Cancel", role: .cancel) { savedCopyDeleteTarget = nil }
+        Button("Delete", role: .destructive) {
+          savedCopyDeleteTarget = nil
+          deleteSavedCopy(session)
+        }
+      } message: { _ in
+        Text("Its computer was deleted, so this can't be undone.")
+      }
       .alert("Stop the turn and restart?", isPresented: Binding(
         get: { restartStopTurnTarget != nil },
         set: { if !$0 { restartStopTurnTarget = nil } }
@@ -3269,6 +3326,7 @@ struct WorkRootListScreen: View, Equatable {
       },
       restsOnCloud: { [syncService] lane in laneRestsOnCloud(lane.id, sync: syncService) },
       hasCloudComputer: { [syncService] lane in cloudLaneComputer(lane.id, sync: syncService) != nil },
+      canDelete: { [syncService] lane in cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService) != nil },
       onStartChat: startChatInLane,
       onToggleWorkPin: toggleWorkPin,
       isWorkPinned: { workPinnedLaneIds.contains($0.id) },
@@ -3278,7 +3336,9 @@ struct WorkRootListScreen: View, Equatable {
       onCopyLinearLink: copyLaneLinearLink,
       onCopyPath: copyLanePath,
       onSetColor: setLaneColor,
-      onManage: manageLane
+      onManage: manageLane,
+      onWakeComputer: wakeLaneComputer,
+      onDelete: deleteCloudLane
     )
   }
 
@@ -3644,7 +3704,20 @@ struct WorkRootListScreen: View, Equatable {
   ) -> WorkSessionListRow {
     // Typed locals keep the row initializer (at the type-checker's limit)
     // free of conditional closure expressions.
-    let groupActionsAvailable = syncService.supportsChatRemoteAction("session.setWorkGroup", sessionId: session.id)
+    // While its DAEX Cloud computer rests, the account takes these (or they
+    // wake it first), and everything else in the menu needs the computer.
+    let rest = syncService.cloudSessionRest(session.id)
+    let live = rest == nil
+    let lifecycleAvailable = !live || syncService.supportsChatRemoteAction("session.settleSessions", sessionId: session.id)
+    let snoozeAvailable = !live || syncService.supportsChatRemoteAction("session.snoozeSession", sessionId: session.id)
+    let deleteSessionAvailable = !live || syncService.canInvokeChatRemoteAction("work.deleteSession", sessionId: session.id)
+    let restartAvailable = rest == .asleep || (live && syncService.canInvokeChatRemoteAction("chat.restartSession", sessionId: session.id))
+    let localHandoffAvailable = rest == .asleep || (live && syncService.canInvokeChatRemoteAction("chat.handoff", sessionId: session.id))
+    let spawnKindUpdateAvailable = live && syncService.supportsChatRemoteAction("chat.setSpawnKind", sessionId: session.id)
+    let generateNamesAvailable = live && syncService.canInvokeChatRemoteAction("chat.regenerateSessionMetadata", sessionId: session.id)
+    let tagAvailable = live && syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id)
+    let autoHandoffAvailable = live && syncService.autoHandoffRulesAvailable(sessionId: session.id)
+    let groupActionsAvailable = live && syncService.supportsChatRemoteAction("session.setWorkGroup", sessionId: session.id)
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = groupActionsAvailable ? workGroupCreateHandler : nil
     return WorkSessionListRow(
@@ -3681,8 +3754,9 @@ struct WorkRootListScreen: View, Equatable {
       onCopyDeepLink: copySessionDeepLink,
       onGoToLane: goToLane,
       onOpenPullRequest: openPullRequest,
-      lifecycleAvailable: syncService.supportsChatRemoteAction("session.settleSessions", sessionId: session.id),
-      snoozeAvailable: syncService.supportsChatRemoteAction("session.snoozeSession", sessionId: session.id),
+      cloudRest: rest,
+      lifecycleAvailable: lifecycleAvailable,
+      snoozeAvailable: snoozeAvailable,
       onSettle: settleSession,
       onDismissAndSettle: dismissAndSettleSession,
       onUnsettle: unsettleSession,
@@ -3698,24 +3772,24 @@ struct WorkRootListScreen: View, Equatable {
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       },
-      spawnKindUpdateAvailable: syncService.supportsChatRemoteAction("chat.setSpawnKind", sessionId: session.id),
-      deleteSessionAvailable: syncService.canInvokeChatRemoteAction("work.deleteSession", sessionId: session.id),
+      spawnKindUpdateAvailable: spawnKindUpdateAvailable,
+      deleteSessionAvailable: deleteSessionAvailable,
       onDeleteSession: deleteWorkSession,
       // An archived lane's row keeps its chip but offers no lane actions.
       laneMenu: laneById[session.laneId]?.archivedAt == nil ? workLaneMenuActions : nil,
-      generateNamesAvailable: syncService.canInvokeChatRemoteAction("chat.regenerateSessionMetadata", sessionId: session.id),
+      generateNamesAvailable: generateNamesAvailable,
       onGenerateNames: generateSessionNames,
       // Per chat: a chat on another machine (or in another project) is served
       // by that brain, so each item asks the host that owns THIS chat.
-      tagAvailable: syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id),
+      tagAvailable: tagAvailable,
       onSetTag: beginSetTag,
       workGroups: workStreamGroupsForAssignment,
       // Asked of the chat's own computer, which takes the command.
       onAssignWorkGroup: rowAssignWorkGroup,
       onCreateWorkGroup: rowCreateWorkGroup,
-      restartAvailable: syncService.canInvokeChatRemoteAction("chat.restartSession", sessionId: session.id),
+      restartAvailable: restartAvailable,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
-      localHandoffAvailable: syncService.canInvokeChatRemoteAction("chat.handoff", sessionId: session.id),
+      localHandoffAvailable: localHandoffAvailable,
       crossMachineHandoffAvailable: syncService.crossMachineHandoffAvailable(sessionId: session.id)
         || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,
       crossMachineCancelAvailable: syncService.crossMachineHandoffActionAvailable(
@@ -3726,7 +3800,7 @@ struct WorkRootListScreen: View, Equatable {
         "chat.retryCrossMachineHandoff",
         sessionId: session.id
       ),
-      autoHandoffAvailable: syncService.autoHandoffRulesAvailable(sessionId: session.id),
+      autoHandoffAvailable: autoHandoffAvailable,
       autoHandoffRuleCount: autoHandoffRuleIdsBySession[session.id]?.count,
       onHandoff: handleSessionHandoff,
       isMuted: isChatSession(session) && (mutedSessionIds ?? self.mutedSessionIds).contains(session.id)

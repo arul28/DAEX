@@ -89,6 +89,9 @@ struct AppleDeviceStatusLaneDevice: Codable, Equatable {
 struct AppleDeviceStatusDevice: Codable, Equatable {
   var udid: String?
   var name: String?
+  /// Human-readable hardware model (`iPhone Duo`, `iPhone 18 Pro`) resolved from
+  /// CoreSimulator's device type identifier; optional for older hosts.
+  var modelName: String?
   /// `iphone` | `ipad` | `watch`. Raw so an unknown family degrades to a
   /// generic glyph instead of dropping the whole device.
   var family: String?
@@ -164,6 +167,12 @@ struct AppleStreamTicket: Codable, Equatable {
   var liveTouch: Bool?
   /// The host accepts a second contact on an existing live gesture.
   var multiTouch: Bool?
+  /// Names this viewer to `apple.controlGrant`. Absent from older hosts.
+  var viewerId: String?
+  /// The host takes the finger and the hinge on the video socket itself, from
+  /// a viewer that holds the control lease. Older hosts omit it, and the
+  /// viewer sends `apple.input` and `setPosture` commands instead.
+  var liveInput: Bool?
   var expiresAt: String?
 
   /// Frame size in pixels, when the host sent a real one.
@@ -208,6 +217,16 @@ struct AppleStreamPosture: Equatable {
   var pictureIsWide: Bool? {
     guard let displayOrientation else { return nil }
     return displayOrientation.hasPrefix("landscape")
+  }
+
+  /// Human-readable Duo preset inferred from the active panel, angle, and Table Mode.
+  var pose: String? {
+    if tableMode == true { return "tent" }
+    if screen == "cover" || (angle ?? 180) <= 15 { return "closed" }
+    if let angle, angle < 155 {
+      return pictureIsWide == false ? "laptop" : "book"
+    }
+    return "open"
   }
 }
 
@@ -333,20 +352,38 @@ func appleMessageIsDeviceOff(_ raw: String) -> Bool {
     || raw.localizedCaseInsensitiveContains("watching a device never boots it")
 }
 
-/// Clean, human-readable name for the simulator (strips verbose `DAEX · lane ·`
-/// prefixes so status lines and placeholders stay concise).
-func appleDeviceDisplayName(_ status: AppleDeviceStatus?) -> String {
+/// Clean, human-readable name for the simulator (prefers CoreSimulator's model
+/// name and never leaks a 2-part `DAEX · <lane>` name as the device title).
+func appleDeviceDisplayName(_ status: AppleDeviceStatus?, folds: Bool = false) -> String {
+  if let model = status?.device?.modelName?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+    return model
+  }
+  let fallback = folds ? "iPhone Duo" : (appleDeviceFamilyLabel(status?.device?.family) ?? "iPhone")
   guard let raw = status?.device?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-    return appleDeviceFamilyLabel(status?.device?.family) ?? "iPhone"
+    return fallback
   }
   let parts = raw.components(separatedBy: " · ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
   if parts.count >= 3, parts[0] == Brand.name || parts[0] == "ADE" {
-    return parts.last ?? raw
+    return parts.last ?? fallback
   }
   if parts.count == 2, parts[0] == Brand.name || parts[0] == "ADE" {
-    return parts[1]
+    // Lane-scoped simulator names follow `DAEX · <laneName>`; only show the
+    // second segment when it is actually a hardware model, never a lane title.
+    let second = parts[1]
+    if second.localizedCaseInsensitiveHasPrefix("iPhone")
+      || second.localizedCaseInsensitiveHasPrefix("iPad")
+      || second.localizedCaseInsensitiveHasPrefix("Apple Watch") {
+      return second
+    }
+    return fallback
   }
   return raw
+}
+
+private extension String {
+  func localizedCaseInsensitiveHasPrefix(_ prefix: String) -> Bool {
+    range(of: prefix, options: [.anchored, .caseInsensitive]) != nil
+  }
 }
 
 /// Formats a CoreSimulator runtime identifier (`com.apple.CoreSimulator.SimRuntime.iOS-27-1`)
@@ -435,12 +472,13 @@ func appleDeviceUnavailableMessage(_ reason: String?) -> String {
 ///
 ///     0..3   magic  0xADE1F00D
 ///     4      type   1 = config, 2 = access unit
-///     5      flags  bit 0 = keyframe
-///     6..7   reserved, zero
+///     5      flags  bit 0 = keyframe, bit 1 = in-band frame metadata present
+///     6      rotation quarter-turns clockwise (0..3) when bit 1 set, else 0
+///     7      screen / display id (0 = unknown, 1 = cover, 3 = inner) when bit 1 set, else 0
 ///     8..11  payload length
 enum AppleStreamRecord: Equatable {
   case config(codec: String, width: Int?, height: Int?, annexB: Bool)
-  case accessUnit(keyframe: Bool, bytes: Data)
+  case accessUnit(keyframe: Bool, bytes: Data, rotation: AppleDisplayRotation? = nil, screenID: UInt8? = nil)
 }
 
 struct AppleStreamProtocolError: LocalizedError, Equatable {
@@ -461,6 +499,7 @@ struct AppleStreamRecordParser {
   static let typeConfig: UInt8 = 1
   static let typeAccessUnit: UInt8 = 2
   static let flagKeyframe: UInt8 = 1
+  static let flagHasFrameMeta: UInt8 = 1 << 1
 
   /// A record larger than this is not something the host sends. Refusing it
   /// stops a desynchronised reader from allocating on a length it misread.
@@ -500,7 +539,24 @@ struct AppleStreamRecordParser {
       if type == Self.typeConfig {
         records.append(try Self.decodeConfig(payload))
       } else if type == Self.typeAccessUnit {
-        records.append(.accessUnit(keyframe: (flags & Self.flagKeyframe) != 0, bytes: payload))
+        let hasMeta = (flags & Self.flagHasFrameMeta) != 0
+        let rotation: AppleDisplayRotation?
+        let screenID: UInt8?
+        if hasMeta {
+          let turns = Int(header[header.startIndex + 6] & 0x03)
+          rotation = AppleDisplayRotation(rawValue: turns * 90) ?? .upright
+          let rawScreen = header[header.startIndex + 7]
+          screenID = rawScreen > 0 ? rawScreen : nil
+        } else {
+          rotation = nil
+          screenID = nil
+        }
+        records.append(.accessUnit(
+          keyframe: (flags & Self.flagKeyframe) != 0,
+          bytes: payload,
+          rotation: rotation,
+          screenID: screenID
+        ))
       }
       // Any other type is a record this build has no use for. Skipping it by
       // its declared length keeps the reader in sync with a newer host rather
@@ -572,7 +628,10 @@ enum AppleStreamPhase: Equatable {
 /// a wedged capture — and the viewer says so differently.
 struct AppleStreamHealth: Equatable {
   static let firstFrameTimeout: TimeInterval = 5
-  static let frameWatchdog: TimeInterval = 3
+  static let frameWatchdog: TimeInterval = 5
+  /// Transient stalls or auto-redials shorter than this keep Control mode
+  /// active so a fold handoff or Wi-Fi hiccup never kicks the user out of Take over.
+  static let softControlGrace: TimeInterval = 8
 
   private(set) var phase: AppleStreamPhase = .idle
   /// When the socket opened; the first-frame timeout runs from here.
@@ -850,35 +909,196 @@ private func appleStreamAppendTokenIfAbsent(_ components: inout URLComponents, t
 
 // MARK: - Decoder
 
+/// How one frame sits on the stage: its turn and its panel, from the record
+/// header, and its size, from the parameter sets.
+struct AppleStreamFrameGeometry: Equatable {
+  var rotation: AppleDisplayRotation?
+  var screenID: UInt8?
+  var pixelSize: CGSize?
+}
+
+/// What the main actor hears from the decode queue. Never one event per frame:
+/// see `AppleStreamDecoder.updateInterval`.
+enum AppleStreamDecoderEvent {
+  /// The stream described its video. False `annexB` cannot be decoded here.
+  case config(pixels: CGSize?, annexB: Bool)
+  /// The next frame sits differently. Sent before that frame is shown.
+  case geometry(AppleStreamFrameGeometry)
+  /// Frames are arriving. `tapToFrameMs` when a tap just reached the picture.
+  case frame(at: Date, tapToFrameMs: Double?)
+}
+
+/// A live stream's numbers, written for each frame on the decode queue and
+/// read a few times a second on the main actor.
+final class AppleStreamTelemetry: @unchecked Sendable {
+  private let lock = NSLock()
+  private var probe = AppleTapLatencyProbe()
+  private var meter = AppleStreamRateMeter()
+
+  /// A gesture just left the phone.
+  func gestureSent(at date: Date) {
+    lock.withLock { probe.gestureSent(at: date) }
+  }
+
+  func received(bytes: Int, at date: Date) {
+    lock.withLock { meter.record(bytes: bytes, at: date) }
+  }
+
+  /// A decoded frame. Returns the latency in ms when it ends a sample.
+  func decoded(bytes: Int, keyframe: Bool, at date: Date) -> Double? {
+    lock.withLock { probe.frame(bytes: bytes, keyframe: keyframe, at: date) }
+  }
+
+  func reading(now: Date) -> (fps: Int, kbps: Double, tapToFrameMs: Double?) {
+    lock.withLock {
+      meter.trim(now: now)
+      return (meter.framesPerSecond, meter.kilobitsPerSecond, probe.medianMs)
+    }
+  }
+}
+
 /// The Apple device viewer's picture: a display layer it owns, fed by the
-/// shared `H264SampleBufferFeeder`.
+/// shared `H264SampleBufferFeeder` on the socket's own queue.
+///
+/// Decoding never waits for the main thread, with one bounded exception: a
+/// frame that sits differently (a turn, a fold, a new size) is held until the
+/// stage has laid out for it, or for `layoutWait`, whichever is first. Frame N
+/// therefore never shows with frame N-1's layout. The frames behind it wait in
+/// order, and the socket still acks them as they arrive.
 ///
 /// The helper's access units carry SPS/PPS inline on every keyframe, so the
-/// format is built from any keyframe and rebuilt when the device rotates and
-/// the parameter sets change mid-stream.
-@MainActor
-final class AppleStreamDecoder {
+/// format is built from any keyframe and rebuilt when the parameter sets
+/// change mid-stream.
+final class AppleStreamDecoder: @unchecked Sendable {
+  /// How often a steady stream reports to the main actor.
+  static let updateInterval: TimeInterval = 0.25
+  /// Three frames at 60 Hz: a main thread busier than this loses the match
+  /// between one frame and its layout, and the picture goes on.
+  static let layoutWait: DispatchTimeInterval = .milliseconds(50)
+
   let layer = AVSampleBufferDisplayLayer()
+  let telemetry = AppleStreamTelemetry()
+  @MainActor private(set) var presentedSize: CGSize?
+  /// Called on the main actor with the connection the event came from.
+  @MainActor var onEvent: ((AppleStreamDecoderEvent, Int) -> Void)?
+
+  private let queue: DispatchQueue
+
+  // Only on `queue` from here on.
   private let feeder = H264SampleBufferFeeder()
+  private var connection = 0
+  private var shown = AppleStreamFrameGeometry()
+  private var lastUpdate = Date.distantPast
+  private var reportedFrame = false
+  /// The frame waiting for its layout, the records behind it, and the number
+  /// that says which wait a wake-up belongs to.
+  private var waiting: (unit: H264SampleBufferFeeder.Unit, bytes: Int)?
+  private var backlog: [AppleStreamRecord] = []
+  private var waitNumber = 0
 
-  var presentedSize: CGSize? { feeder.presentedSize }
-
-  init() {
+  /// `requestKeyframe` is called on `queue` when the decoder cannot go on
+  /// without one.
+  init(queue: DispatchQueue, requestKeyframe: @escaping () -> Void) {
+    self.queue = queue
     layer.videoGravity = .resizeAspect
     layer.backgroundColor = UIColor.black.cgColor
-    feeder.attach(layer)
+    feeder.keepsPictureWhileRecovering = true
+    feeder.onNeedsKeyframe = requestKeyframe
+    queue.async { [self] in feeder.attach(layer) }
   }
 
-  func reset() {
-    feeder.reset()
+  /// Forgets the stream, and optionally its last picture.
+  @MainActor
+  func reset(removingDisplayedImage: Bool = true) {
+    if removingDisplayedImage { presentedSize = nil }
+    queue.async { [self] in
+      clearWait()
+      feeder.reset(removingDisplayedImage: removingDisplayedImage)
+    }
   }
 
-  /// Decodes one access unit. Returns true when a sample was enqueued, which is
-  /// what feeds the frame watchdog — a unit that only carried parameter sets,
-  /// or a P-frame held until the next keyframe, is not a frame.
-  @discardableResult
-  func decode(accessUnit: Data, keyframe: Bool) -> Bool {
-    feeder.feed(annexB: accessUnit, keyframe: keyframe) == .enqueued
+  /// One record from the socket, on `queue`.
+  func consume(_ record: AppleStreamRecord, connection next: Int) {
+    if next != connection {
+      connection = next
+      clearWait()
+      shown = AppleStreamFrameGeometry()
+      reportedFrame = false
+    }
+    if waiting != nil {
+      backlog.append(record)
+    } else {
+      show(record)
+    }
+  }
+
+  private func show(_ record: AppleStreamRecord) {
+    switch record {
+    case .config(let codec, let width, let height, let annexB):
+      if annexB { feeder.setCodec(LiveVideoCodec.detect(fromConfigCodec: codec)) }
+      var pixels: CGSize?
+      if let width, let height, width > 0, height > 0 { pixels = CGSize(width: width, height: height) }
+      send(.config(pixels: pixels, annexB: annexB))
+    case .accessUnit(let keyframe, let bytes, let rotation, let screenID):
+      telemetry.received(bytes: bytes.count, at: Date())
+      let unit = feeder.read(annexB: bytes, keyframe: keyframe)
+      var next = shown
+      if let rotation { next.rotation = rotation }
+      if let screenID { next.screenID = screenID }
+      if let size = unit.pixelSize, size.width > 0, size.height > 0 { next.pixelSize = size }
+      guard next != shown, feeder.wouldDeliver(unit) else {
+        decode(unit, bytes: bytes.count)
+        return
+      }
+      shown = next
+      waiting = (unit, bytes.count)
+      waitNumber += 1
+      let number = waitNumber
+      send(.geometry(next)) { [weak self] in
+        guard let self else { return }
+        self.queue.async { self.endWait(number) }
+      }
+      queue.asyncAfter(deadline: .now() + Self.layoutWait) { [weak self] in self?.endWait(number) }
+    }
+  }
+
+  private func endWait(_ number: Int) {
+    guard number == waitNumber, let held = waiting else { return }
+    waiting = nil
+    decode(held.unit, bytes: held.bytes)
+    while waiting == nil, !backlog.isEmpty {
+      show(backlog.removeFirst())
+    }
+  }
+
+  private func clearWait() {
+    waiting = nil
+    backlog.removeAll()
+    waitNumber += 1
+  }
+
+  /// A unit that only carried parameter sets, or a P-frame held until the next
+  /// keyframe, is not a frame, so it does not feed the frame watchdog.
+  private func decode(_ unit: H264SampleBufferFeeder.Unit, bytes: Int) {
+    guard feeder.feed(unit) == .enqueued else { return }
+    let now = Date()
+    let tapMs = telemetry.decoded(bytes: bytes, keyframe: unit.keyframe, at: now)
+    guard tapMs != nil || !reportedFrame || now.timeIntervalSince(lastUpdate) >= Self.updateInterval else { return }
+    reportedFrame = true
+    lastUpdate = now
+    send(.frame(at: now, tapToFrameMs: tapMs))
+  }
+
+  private func send(_ event: AppleStreamDecoderEvent, then: (() -> Void)? = nil) {
+    let source = connection
+    DispatchQueue.main.async { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        if case .geometry(let geometry) = event, let size = geometry.pixelSize { self.presentedSize = size }
+        self.onEvent?(event, source)
+      }
+      then?()
+    }
   }
 }
 
@@ -891,14 +1111,19 @@ final class AppleStreamDecoder {
 /// format description and stall until the next keyframe.
 struct AppleStreamLayerView: UIViewRepresentable {
   let layer: AVSampleBufferDisplayLayer
+  /// The view is a hair off the picture's own shape (`pictureRect` snapped it
+  /// to the glass), so the picture stretches to it instead of leaving a sliver.
+  var fills = false
 
   func makeUIView(context: Context) -> AppleStreamLayerHostView {
     let view = AppleStreamLayerHostView()
-    view.install(layer)
+    updateUIView(view, context: context)
     return view
   }
 
   func updateUIView(_ uiView: AppleStreamLayerHostView, context: Context) {
+    let gravity: AVLayerVideoGravity = fills ? .resize : .resizeAspect
+    if layer.videoGravity != gravity { layer.videoGravity = gravity }
     uiView.install(layer)
   }
 }
@@ -959,46 +1184,65 @@ func appleStreamBitrateLabel(kbps: Double) -> String {
 /// is the tunnel's loopback pipe; past its budget it skips frames and resumes
 /// at a keyframe, and it answers with `{t:"stats"}`. A host that predates
 /// pacing ignores the acks.
-@MainActor
-final class AppleStreamSocket: NSObject {
+///
+/// The receive loop, the parser and every send run on `queue`, never on the
+/// main thread: a scroll or a layout must not delay an ack, or the relay reads
+/// the phone's own work as a slow network. The callbacks come back on the main
+/// actor, in order, and only for the connection that is still open.
+final class AppleStreamSocket: NSObject, @unchecked Sendable {
+  /// The least time between two keyframe requests. A keyframe takes about one
+  /// round trip, and the frames before it must not each ask for another.
+  static let keyframeInterval: TimeInterval = 0.5
+  /// The hinge goes out at most once a display frame.
+  static let hingeInterval: TimeInterval = 1.0 / 60
+
+  let queue = DispatchQueue(label: "com.ade.ios.apple-stream", qos: .userInteractive)
+  /// Dedicated send lane for live touch & hinge packets so outgoing finger
+  /// input never queues behind incoming 60 fps video parsing and decode.
+  private let inputQueue = DispatchQueue(label: "com.ade.ios.apple-stream-input", qos: .userInteractive)
+  private let taskLock = NSLock()
+  private var activeTask: URLSessionWebSocketTask?
+
+  @MainActor var onOpen: (() -> Void)?
+  @MainActor var onError: ((AppleStreamSocketFailure) -> Void)?
+  @MainActor var onStats: ((AppleStreamNetworkStats) -> Void)?
+  @MainActor var onPosture: ((AppleStreamPosture) -> Void)?
+  /// The connection the main actor asked for last. `connect` and `close` both
+  /// change it, so a callback of an earlier one is dropped.
+  @MainActor private(set) var connection = 0
+
+  // Only on `queue` from here on.
+  /// Each record, on `queue`, with its connection. Set before the first dial.
+  private var onRecord: ((AppleStreamRecord, Int) -> Void)?
   private var task: URLSessionWebSocketTask?
   private var session: URLSession?
+  private var live = 0
   private var parser = AppleStreamRecordParser()
-  private var closed = false
   private var visible = true
   /// Records received on this socket; what an ack reports.
   private var received = 0
   /// One failure per connection: a server close arrives both as a failed
   /// receive and as `didCloseWith`, and two reports would schedule two redials.
   private var failureReported = false
+  private var lastKeyframeRequest = Date.distantPast
+  private var lastHingeSend = Date.distantPast
+  /// The newest hinge message that waits for its slot.
+  private var pendingHinge: [String: Any]?
 
-  var onOpen: (() -> Void)?
-  var onRecord: ((AppleStreamRecord) -> Void)?
-  var onError: ((AppleStreamSocketFailure) -> Void)?
-  var onStats: ((AppleStreamNetworkStats) -> Void)?
-  var onPosture: ((AppleStreamPosture) -> Void)?
+  /// `handler` runs on `queue`.
+  func receiveRecords(_ handler: @escaping (AppleStreamRecord, Int) -> Void) {
+    queue.async { self.onRecord = handler }
+  }
 
+  @MainActor
   func connect(url: URL, token: String?) {
-    close()
-    closed = false
-    failureReported = false
-    parser.reset()
-    received = 0
+    connection += 1
+    let next = connection
     var request = URLRequest(url: url)
     if let token, !token.isEmpty {
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
-    let configuration = URLSessionConfiguration.default
-    // A viewer that cannot reach the Mac should say so, not sit on a spinner
-    // until the system's default minute is up.
-    configuration.timeoutIntervalForRequest = 15
-    configuration.waitsForConnectivity = false
-    let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
-    let task = session.webSocketTask(with: request)
-    self.session = session
-    self.task = task
-    task.resume()
-    receive()
+    queue.async { [request] in self.open(request, connection: next) }
   }
 
   /// Tells the host whether anyone is looking. The brain stops forwarding on
@@ -1006,43 +1250,154 @@ final class AppleStreamSocket: NSObject {
   /// left — so this is what keeps a backgrounded phone from holding a capture
   /// open on someone's Mac.
   func setVisible(_ visible: Bool) {
-    self.visible = visible
-    guard let task, !closed else { return }
-    let payload = visible ? "{\"t\":\"visible\"}" : "{\"t\":\"hidden\"}"
-    task.send(.string(payload)) { _ in
-      // A failed visibility hint is not worth surfacing: the receive loop is
-      // about to report the same dead socket with a better sentence.
+    queue.async {
+      self.visible = visible
+      self.send(["t": visible ? "visible" : "hidden"])
     }
   }
 
+  @MainActor
   func close() {
-    closed = true
+    connection += 1
+    queue.async { self.tearDown() }
+  }
+
+  // MARK: Live input
+
+  /// The hinge as the phone's sensor reads it, or a deliberate rest `pose`.
+  /// Fire and forget, at most 60 times a second; a newer value replaces one
+  /// that has not left yet, because a hinge is where it is now.
+  func sendLiveHinge(angle: Double?, panel: String, orientation: String?, pose: String?) {
+    var message: [String: Any] = ["t": "hinge", "panel": panel]
+    if let angle, angle.isFinite { message["a"] = (angle * 100).rounded() / 100 }
+    if let orientation { message["o"] = orientation }
+    if let pose { message["pose"] = pose }
+    queue.async { [message] in
+      let waiting = self.pendingHinge != nil
+      self.pendingHinge = message
+      guard !waiting else { return }
+      let wait = Self.hingeInterval - Date().timeIntervalSince(self.lastHingeSend)
+      if wait <= 0 {
+        self.flushHinge()
+      } else {
+        self.queue.asyncAfter(deadline: .now() + wait) { self.flushHinge() }
+      }
+    }
+  }
+
+  /// Part of one gesture: `[dtMs, x, y]` or `[dtMs, x, y, x2, y2]` rows, with
+  /// the points as fractions of the raw frame. Fire and forget, in order, and
+  /// never replaced: the times are what makes a flick a flick.
+  ///
+  /// Dispatched on `inputQueue` directly to the live WebSocket task so touch
+  /// uplink never sits behind video frame parsing/decoding on `queue`.
+  func sendLiveTouch(gestureId: Int, phase: String, screenId: Int?, samples: [[Double]]) {
+    let text = Self.encodeLiveTouchJSON(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples)
+    inputQueue.async { [weak self] in
+      guard let task = self?.currentTask() else { return }
+      task.send(.string(text)) { _ in }
+    }
+  }
+
+  private func currentTask() -> URLSessionWebSocketTask? {
+    taskLock.withLock { activeTask }
+  }
+
+  /// Direct JSON builder for the 120 Hz touch hot path — avoids Objective-C
+  /// `NSNumber`/`NSArray` bridging inside `JSONSerialization` on every sample.
+  private static func encodeLiveTouchJSON(
+    gestureId: Int,
+    phase: String,
+    screenId: Int?,
+    samples: [[Double]]
+  ) -> String {
+    var out = "{\"t\":\"touch\",\"g\":\(gestureId),\"p\":\"\(phase)\""
+    if let screenId {
+      out += ",\"scr\":\(screenId)"
+    }
+    out += ",\"s\":["
+    var wroteRow = false
+    for row in samples {
+      guard row.allSatisfy(\.isFinite) else { continue }
+      if wroteRow { out.append(",") }
+      wroteRow = true
+      out.append("[")
+      for (colIndex, value) in row.enumerated() {
+        if colIndex > 0 { out.append(",") }
+        out += String(value)
+      }
+      out.append("]")
+    }
+    out += "]}"
+    return out
+  }
+
+  /// Asks the host for a keyframe now, instead of at its next interval.
+  func requestKeyframe() {
+    queue.async {
+      let now = Date()
+      guard now.timeIntervalSince(self.lastKeyframeRequest) >= Self.keyframeInterval else { return }
+      self.lastKeyframeRequest = now
+      self.send(["t": "keyframe"])
+    }
+  }
+
+  // MARK: On the queue
+
+  private func flushHinge() {
+    guard let message = pendingHinge else { return }
+    pendingHinge = nil
+    lastHingeSend = Date()
+    send(message)
+  }
+
+  private func open(_ request: URLRequest, connection next: Int) {
+    tearDown()
+    live = next
+    failureReported = false
+    received = 0
+    // The host starts every viewer at a keyframe; ask only when it did not.
+    lastKeyframeRequest = Date()
+    let configuration = URLSessionConfiguration.ephemeral
+    // Interactive low-latency AV Wi-Fi QoS (WMM AC_VI) and no disk cache I/O.
+    configuration.networkServiceType = .responsiveAV
+    // A viewer that cannot reach the Mac should say so, not sit on a spinner
+    // until the system's default minute is up.
+    configuration.timeoutIntervalForRequest = 15
+    configuration.waitsForConnectivity = false
+    let callbacks = OperationQueue()
+    callbacks.maxConcurrentOperationCount = 1
+    callbacks.underlyingQueue = queue
+    let session = URLSession(configuration: configuration, delegate: self, delegateQueue: callbacks)
+    let task = session.webSocketTask(with: request)
+    task.priority = URLSessionTask.highPriority
+    self.session = session
+    self.task = task
+    taskLock.withLock { self.activeTask = task }
+    task.resume()
+    receive(from: task)
+  }
+
+  private func tearDown() {
+    taskLock.withLock { self.activeTask = nil }
     task?.cancel(with: .goingAway, reason: nil)
     task = nil
     session?.invalidateAndCancel()
     session = nil
     parser.reset()
+    pendingHinge = nil
   }
 
-  private func receive() {
-    guard let task else { return }
-    task.receive { [weak self] result in
-      // The session's delegate queue is main, so this is already on the main
-      // actor: handling the frame in place saves a task hop on every frame,
-      // which is time the picture would otherwise spend waiting to decode.
-      if Thread.isMainThread {
-        MainActor.assumeIsolated { self?.handle(result, from: task) }
-      } else {
-        Task { @MainActor [weak self] in self?.handle(result, from: task) }
-      }
-    }
+  private func receive(from task: URLSessionWebSocketTask) {
+    // The session's delegate queue runs on `queue`, so this arrives there.
+    task.receive { [weak self] result in self?.handle(result, from: task) }
   }
 
   private func handle(
     _ result: Result<URLSessionWebSocketTask.Message, Error>,
     from task: URLSessionWebSocketTask
   ) {
-    guard !closed, self.task === task else { return }
+    guard self.task === task else { return }
     switch result {
     case .failure(let error):
       // A peer close fails the pending receive too. Its close code says more
@@ -1064,7 +1419,7 @@ final class AppleStreamSocket: NSObject {
       @unknown default:
         break
       }
-      receive()
+      if self.task === task { receive(from: task) }
     }
   }
 
@@ -1075,25 +1430,26 @@ final class AppleStreamSocket: NSObject {
       received += records.count
       // Acked before decoding: the relay is measuring the network, and decode
       // time on this end is not a queue it can drain by skipping frames.
-      ack()
-      for record in records {
-        onRecord?(record)
-      }
+      if visible { send(["t": "ack", "n": received]) }
+      for record in records { onRecord?(record, live) }
     } catch {
       report(AppleStreamSocketFailure(
         message: (error as? AppleStreamProtocolError)?.message ?? error.localizedDescription,
         transient: false
       ))
-      close()
+      tearDown()
     }
   }
 
-  private func ack() {
-    guard let task, !closed, visible else { return }
-    task.send(.string("{\"t\":\"ack\",\"n\":\(received)}")) { _ in
-      // A lost ack only makes the relay think this viewer is a little behind;
-      // the receive loop reports a dead socket with a better sentence.
-    }
+  /// One text message to the host. A failed send is not worth reporting: the
+  /// receive loop is about to report the same dead socket with a better
+  /// sentence.
+  private func send(_ message: [String: Any]) {
+    guard let task,
+          let data = try? JSONSerialization.data(withJSONObject: message),
+          let text = String(data: data, encoding: .utf8)
+    else { return }
+    task.send(.string(text)) { _ in }
   }
 
   private func handleControl(_ text: String) {
@@ -1102,29 +1458,37 @@ final class AppleStreamSocket: NSObject {
       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return }
     if let stats = AppleStreamNetworkStats(control: object) {
-      onStats?(stats)
+      deliver { $0.onStats?(stats) }
       return
     }
     if let posture = AppleStreamPosture(control: object) {
-      onPosture?(posture)
+      deliver { $0.onPosture?(posture) }
       return
     }
     // The host explaining itself: its own sentence, never redialed.
-    if let message = object["error"] as? String, !message.isEmpty {
+    let isError = object["t"] as? String == "error"
+    if let message = (object["error"] as? String) ?? (isError ? object["message"] as? String : nil), !message.isEmpty {
       report(AppleStreamSocketFailure(message: appleHostErrorMessage(message), transient: false))
-      close()
-      return
-    }
-    if let message = object["message"] as? String, object["t"] as? String == "error", !message.isEmpty {
-      report(AppleStreamSocketFailure(message: appleHostErrorMessage(message), transient: false))
-      close()
+      tearDown()
     }
   }
 
   private func report(_ failure: AppleStreamSocketFailure) {
     guard !failureReported else { return }
     failureReported = true
-    onError?(failure)
+    deliver { $0.onError?(failure) }
+  }
+
+  /// Runs `body` on the main actor, unless another connection replaced this
+  /// one meanwhile. The main queue keeps the callbacks in order.
+  private func deliver(_ body: @escaping @MainActor (AppleStreamSocket) -> Void) {
+    let source = live
+    DispatchQueue.main.async { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self, self.connection == source else { return }
+        body(self)
+      }
+    }
   }
 
   /// Close codes a redial usually cures: the relay's bridge race (4510), a
@@ -1188,29 +1552,25 @@ final class AppleStreamSocket: NSObject {
   }
 }
 
+/// Called on `queue`, through the session's delegate queue.
 extension AppleStreamSocket: URLSessionWebSocketDelegate {
-  nonisolated func urlSession(
+  func urlSession(
     _ session: URLSession,
     webSocketTask: URLSessionWebSocketTask,
     didOpenWithProtocol proto: String?
   ) {
-    Task { @MainActor [weak self] in
-      guard let self, self.task === webSocketTask else { return }
-      self.onOpen?()
-    }
+    guard task === webSocketTask else { return }
+    deliver { $0.onOpen?() }
   }
 
-  nonisolated func urlSession(
+  func urlSession(
     _ session: URLSession,
     webSocketTask: URLSessionWebSocketTask,
     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
     reason: Data?
   ) {
+    guard task === webSocketTask else { return }
     let text = reason.flatMap { String(data: $0, encoding: .utf8) }
-    let code = closeCode.rawValue
-    Task { @MainActor [weak self] in
-      guard let self, self.task === webSocketTask, !self.closed else { return }
-      self.report(Self.failure(forCloseCode: code, reason: text))
-    }
+    report(Self.failure(forCloseCode: closeCode.rawValue, reason: text))
   }
 }

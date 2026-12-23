@@ -253,6 +253,8 @@ struct BotScreen: View {
   @State private var openedTool: OpenedBotTool?
   @State private var heldTools = WorkHeldTools(kinds: ["browser", "screen"])
   @State private var settingsOpen = false
+  /// Why "Set it up" (texting) couldn't reach the scout.
+  @State private var textingAskError: String?
   @State private var headerClip: BotAvatarState = .signature
   @State private var headerPlayKey = 0
   @State private var firstDraft = ""
@@ -302,6 +304,18 @@ struct BotScreen: View {
     .environment(\.workPageBotId, botId)
   }
 
+  /// Set up in the chat, so the profile or Settings closes.
+  private func textingAsk(_ bot: BotSummary, view: BotHomeView) -> ScoutTextingAsk {
+    if fixture != nil { return ScoutTextingAsk(run: {}) }
+    var sessionId: String?
+    if case .chat(let summary) = phase { sessionId = summary.sessionId }
+    return ScoutTextingAsk(bot: bot, home: view, sessionId: sessionId) { sessionId in
+      profileOpen = false
+      settingsOpen = false
+      Task { textingAskError = await ScoutTextingAsk.send(sessionId, sync: syncService) }
+    }
+  }
+
   private func close() {
     if let onCloseColumn { onCloseColumn() } else { dismiss() }
   }
@@ -347,6 +361,11 @@ struct BotScreen: View {
         headerClip = live.lastTurnFailed ? .failed : .done
         headerPlayKey += 1
       }
+      .alert("Couldn't ask \(bot.name)", isPresented: Binding(get: { textingAskError != nil }, set: { if !$0 { textingAskError = nil } })) {
+        Button("OK", role: .cancel) {}
+      } message: {
+        Text(textingAskError ?? "")
+      }
       .sheet(isPresented: $profileOpen) {
         BotProfileSheet(
           bot: bot,
@@ -361,6 +380,7 @@ struct BotScreen: View {
             settingsOpen = true
           }
         )
+        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(ADEColor.pageBackground)
@@ -372,6 +392,7 @@ struct BotScreen: View {
           settingsOpen = false
           close()
         })
+        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
         .environmentObject(syncService)
         .environmentObject(machineFleet)
       }

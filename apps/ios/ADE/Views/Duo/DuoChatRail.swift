@@ -225,11 +225,7 @@ struct DuoChatRail: ViewModifier {
   @ViewBuilder
   private var closeSlot: some View {
     if paneBesideChat {
-      // Tools already takes the person back to the grid. Reuse the other
-      // slot for the phone, keeping the full frame free of floating buttons.
-      if pane.tab == .simulator || pane.tab == .android {
-        DuoDeviceControlsButton()
-      } else if pane.tab != nil {
+      if pane.tab != nil {
         paneBackToGridButton
       }
       paneCloseButton
@@ -605,24 +601,5 @@ struct DuoChatTitleBlock: View {
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isHeader)
-  }
-}
-
-private struct DuoDeviceControlsButton: View {
-  @ObservedObject private var stage = LiveStage.shared
-
-  var body: some View {
-    Button {
-      ADEHaptics.light()
-      stage.togglePaneControls()
-    } label: {
-      Label("Device controls", systemImage: stage.activeDeviceControlling
-        ? "hand.point.up.left.fill" : "slider.horizontal.3")
-    }
-    .disabled(!stage.supportsPaneControls)
-    .tint(stage.activeDeviceControlling ? ADEColor.warning : stage.paneControlsOpen ? ADEColor.accent : nil)
-    .badge(stage.activeDeviceNeedsAttention ? 1 : 0)
-    .accessibilityLabel(stage.paneControlsOpen ? "Hide device controls" : "Show device controls")
-    .accessibilityIdentifier("Duo.Work.DeviceControls")
   }
 }

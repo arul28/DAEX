@@ -290,16 +290,33 @@ async function adHocSignIfNeeded(binaryPath, identifier) {
 
 async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   if (!canExecuteTarget(target)) return;
-  const { stdout } = await execFileAsync(binaryPath, ["--version"], {
+  // Run it as a person does: a V8 flag in NODE_OPTIONS decides if the code cache fits.
+  const env = { ...process.env, NODE_OPTIONS: "" };
+  const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
     cwd: packageRoot,
-    env: {
-      ...process.env,
-      ADE_CLI_VERSION: "",
-    },
+    env: { ...env, ADE_CLI_VERSION: "" },
   });
   const actual = stdout.trim().replace(/^(?:daex|ade)\s+/i, "");
   if (actual !== expectedVersion) {
     throw new Error(`Static ADE runtime version mismatch: expected ${expectedVersion}, got ${actual || "<empty>"}.`);
+  }
+  // Node says so when the blob's code cache does not fit this binary; every
+  // command would then start slowly and print the warning.
+  if (/code cache data rejected/i.test(stderr)) {
+    throw new Error(`Static ADE runtime for ${target} rejected its own code cache.`);
+  }
+  // The agent SDKs load through `import()`, which Node's docs say does not work
+  // next to the code cache. It does in the Node 24 we build with (tried on 24.22
+  // and 24.24). This command loads an SDK, then stops at the unknown name before
+  // any network call. import() searches from the build folder, so it finds the
+  // repository's SDK: this checks import(), not the packaged files.
+  const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
+    cwd: packageRoot,
+    env: { ...env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
+  }).catch((error) => error);
+  const answer = `${probe.stdout}${probe.stderr}`;
+  if (!/subcommand 'import-probe'/.test(answer)) {
+    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${answer}`);
   }
 }
 
@@ -652,9 +669,8 @@ async function main() {
   const seaEntryPath = await writeSeaEntry(workDir, sentryDir);
   const sourceNodeBinary = process.env.ADE_STATIC_NODE_BINARY || process.execPath;
   await assertSeaCapableNodeBinary(sourceNodeBinary);
-  // The SEA Node writes its own blob below. The blob is portable across
-  // architectures (no code cache, no snapshot), but this step still has to run
-  // that Node here.
+  // The SEA Node writes its own blob below, so this step has to run that Node
+  // here. The code cache in it only fits the V8 build that wrote it.
   if (sourceNodeBinary !== process.execPath && !canExecuteTarget(args.target)) {
     throw new Error(
       `Cannot run the ${args.target} Node (${sourceNodeBinary}) on ${currentTarget()} to write the SEA blob.`
@@ -668,9 +684,11 @@ async function main() {
     main: seaEntryPath,
     output: blobPath,
     disableExperimentalSEAWarning: true,
-    // Both stay off: either one makes the blob specific to the architecture
-    // that wrote it, and the darwin-x64 runtime is built on Apple Silicon.
-    useCodeCache: false,
+    // The compiled code of the CLI, saved in the blob: a command starts in
+    // about a quarter of the time, with nothing written on the person's disk.
+    // Node checks it at start and compiles as before when it does not fit.
+    // Off for darwin-x64, which is built on Apple Silicon through Rosetta.
+    useCodeCache: args.target !== "darwin-x64",
     useSnapshot: false,
     // Node 24's V8 sizes the young generation by the machine's memory, which
     // left an idle brain ~55 MB larger than on Node 22. 16 MB is Node 22's
@@ -690,7 +708,8 @@ async function main() {
     },
   };
   await fs.writeFile(seaConfigPath, `${JSON.stringify(seaConfig, null, 2)}\n`, "utf8");
-  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath]);
+  // A V8 flag in NODE_OPTIONS here would make a code cache that no person's `daex` accepts.
+  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath], { env: { ...process.env, NODE_OPTIONS: "" } });
 
   const binaryName = `ade-${args.target}${args.target.startsWith("win32-") ? ".exe" : ""}`;
   let nativeArchivePath = null;

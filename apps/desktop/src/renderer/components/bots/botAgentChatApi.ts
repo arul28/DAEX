@@ -15,6 +15,7 @@ import type {
   AgentChatSessionSummary,
   PendingInputRequest,
 } from "../../../shared/types";
+import type { ChatEventWait } from "../../../shared/chatEventWait";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -945,6 +946,11 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     archive: boundChatRefusal("Archiving", where()),
     unarchive: boundChatRefusal("Unarchiving", where()),
     delete: boundChatRefusal(`Deleting a ${BRAND.BOT_NOUN}'s chat (delete the ${BRAND.BOT_NOUN} in its settings)`, where()),
+    listEventWaits: () => home.resting
+      ? Promise.resolve([])
+      : call<ChatEventWait[]>("listEventWaits", {}),
+    cancelEventWait: ({ id }: { id: string }) =>
+      call<ChatEventWait>("cancelEventWait", { id }),
     listScheduledWork: (args?: AgentChatListScheduledWorkArgs) => (home.resting
       ? Promise.resolve<AgentChatScheduledWorkItem[]>([])
       : call<AgentChatScheduledWorkItem[]>("listScheduledWork", { includeTerminal: args?.includeTerminal === true })),
@@ -1093,6 +1099,8 @@ export function createBotCtoBridge(
     previewSystemPrompt: () => call("previewSystemPrompt"),
     refreshContext: () => call("refreshContext"),
     getSummary: (args) => agentChat.getSummary(args, null as never),
+    listEventWaits: (args) => agentChat.listEventWaits(args, null as never),
+    cancelEventWait: (args) => agentChat.cancelEventWait(args, null as never),
     listScheduledWork: (args) => agentChat.listScheduledWork(args, null as never),
     setScheduledWorkItemPaused: (args) => agentChat.setScheduledWorkItemPaused(args, null as never),
     runScheduledWorkNow: (args) => agentChat.runScheduledWorkNow(args, null as never),

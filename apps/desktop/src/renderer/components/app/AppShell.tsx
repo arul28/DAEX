@@ -23,7 +23,13 @@ import { ProjectTransitionErrorAlert } from "./ProjectTransitionErrorAlert";
 import { TabBackground } from "../ui/TabBackground";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { accountScopedKey, onAccountScopeChange, useAccountScope } from "../../state/accountScopedStorage";
-import { useActiveRepositoryReader, useTabCopyPin } from "../../state/repositoryScope";
+import { useActiveRepositoryReader, useActiveRepositoryTab, useTabCopyPin } from "../../state/repositoryScope";
+import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
+import { LocalProjectOffline } from "../projects/LocalProjectOffline";
+import { showToast } from "./toast/toastStore";
 import { useRemoteOpenFailureBanner } from "./useRemoteOpenFailureBanner";
 import { APP_BANNER_PRIORITY, AppBannerHost, useAppBanner } from "../ui/notice";
 import type {
@@ -1222,11 +1228,48 @@ ${githubReaderPin.key}`;
     };
   }, [currentProjectRoot, isRemoteProject, location.pathname, tabCopyPin?.key]);
 
+  const activeRepositoryTab = useActiveRepositoryTab();
+  const remoteSnapshotForOffline = useRemoteConnectionSnapshot(projectBinding?.kind === "remote" && !isAdeCloudBinding(projectBinding)).snapshot;
+  const { hasGitHubRemote } = useGithubProjectRemote(currentProjectRoot);
+  const hidePrsForProject = hasGitHubRemote === false;
+
+  // Redirect stale or direct /prs navigation on non-GitHub projects back to Work.
+  useEffect(() => {
+    if (showWelcome || !currentProjectRoot || !hidePrsForProject) return;
+    if (location.pathname === "/prs" || location.pathname.startsWith("/prs/")) {
+      navigate("/work", { replace: true });
+      showToast({
+        id: "prs-unavailable-non-github",
+        tone: "info",
+        title: "Pull requests require GitHub",
+        message: "Pull requests are available after publishing to GitHub.",
+        actions: [{ label: "Publish to GitHub", onClick: () => askToPublishToGitHub() }],
+      });
+    }
+  }, [currentProjectRoot, hidePrsForProject, location.pathname, navigate, showWelcome]);
+
+  const localProjectOfflineInfo = useMemo(() => {
+    if (showWelcome || !projectBinding || projectBinding.kind !== "remote" || isAdeCloudBinding(projectBinding)) {
+      return null;
+    }
+    const isLocalOnlyRow = (activeRepositoryTab?.kind === "account"
+      && activeRepositoryTab.repoKeys.length > 0
+      && activeRepositoryTab.repoKeys.every((key) => key.startsWith("local:")))
+      || (activeRepositoryTab?.kind === "this_computer_only" && !projectBinding.gitOriginUrl?.trim());
+    if (!isLocalOnlyRow) return null;
+    const connection = remoteSnapshotForOffline?.connections.find((entry) => entry.target.id === projectBinding.targetId);
+    if (connection?.state === "connected" || connection?.state === "connecting") return null;
+    return {
+      projectName: project?.displayName || projectBinding.displayName || "This project",
+      machineName: projectBinding.runtimeName || connection?.target.name || "its computer",
+    };
+  }, [activeRepositoryTab, project?.displayName, projectBinding, remoteSnapshotForOffline, showWelcome]);
+
   useEffect(() => {
     let cancelled = false;
     const readerPin = githubReaderPinRef.current;
     const identity = githubStatusIdentity;
-    if (!identity || !readerPin) {
+    if (!identity || !readerPin || hidePrsForProject) {
       githubStatusIdentityRef.current = null;
       setGithubStatus(null);
       return;
@@ -1263,7 +1306,7 @@ ${githubReaderPin.key}`;
       window.clearTimeout(githubTimer);
     };
     // A route change starts the delayed read over, as before (`location.pathname`).
-  }, [currentProjectRoot, githubStatusIdentity, location.pathname, rememberGithubStatus]);
+  }, [currentProjectRoot, githubStatusIdentity, hidePrsForProject, location.pathname, rememberGithubStatus]);
 
   useEffect(() => {
     if (githubConnectionGeneration <= 0) return;
@@ -1449,6 +1492,7 @@ ${githubReaderPin.key}`;
     keybindings,
     navigate,
     sidebarLocked: isSettingsRoute(location.pathname),
+    hidePrs: hidePrsForProject,
   });
 
   /** `⌃Tab` with nothing to cycle: open the palette on its project picker. */
@@ -1611,8 +1655,8 @@ ${githubReaderPin.key}`;
         isWorkAdjacentRoute={isWorkAdjacentRoute}
         navigate={navigate}
       />
-      {/* One ask after ten minutes of use; desktop-only (web has no surveys bridge). */}
-      {postBootShellReady && !isWebClientMode() && import.meta.env.MODE !== "demo" ? (
+      {/* One ask after focused use and a completed turn; mounted on both Desktop and Web. */}
+      {postBootShellReady && import.meta.env.MODE !== "demo" ? (
         <React.Suspense fallback={null}>
           <SurveyHost />
         </React.Suspense>
@@ -1627,7 +1671,21 @@ ${githubReaderPin.key}`;
             className="relative z-[1] min-h-0 flex-1 w-full"
             data-tab-revisit={!isFirstVisit || undefined}
           >
-            {children}
+            {localProjectOfflineInfo ? (
+              <div className="flex h-full w-full items-center justify-center p-6">
+                <div className="w-full max-w-[460px]">
+                  <LocalProjectOffline
+                    projectName={localProjectOfflineInfo.projectName}
+                    machineName={localProjectOfflineInfo.machineName}
+                    onCheckAgain={() => {
+                      if (projectBinding?.kind === "remote") {
+                        void window.ade?.remoteRuntime?.connect?.(projectBinding.targetId).catch(() => undefined);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            ) : children}
           </div>
           <AppShellToastViewport />
         </main>

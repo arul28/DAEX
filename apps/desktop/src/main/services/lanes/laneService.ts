@@ -118,6 +118,7 @@ import { measureTree } from "../storage/diskUsage";
 import {
   assertCloudComputerHasRoomForLane as assertCloudComputerRoom,
   claimCloudComputerLane,
+  cloudComputerIsForMainCheckout,
   cloudComputerLaneRuleApplies,
   releaseCloudComputerLaneClaim,
   type CloudComputerLaneRow,
@@ -338,6 +339,8 @@ export type LaneAutoArchiveFacts = {
    * read as unpushed work.
    */
   mergedPrHasHead: boolean;
+  /** True when a non-GitHub `lanes.finish` merge on this lane was subsequently undone. */
+  finishUndone?: boolean;
 };
 
 export type LinkedIssueSnapshotPatch = {
@@ -1697,6 +1700,8 @@ export type LaneDeleteTeardownDeps = {
   agentChatService?: {
     countActiveForLane: (laneId: string) => number;
     listArchivedWorkingChats?: (laneId: string) => TerminalSessionSummary[];
+    /** Set for the chat of the CTO or a scout. */
+    sessionIdentityKeyNow?: (sessionId: string) => string | null;
     /** Writes the lane's live chats to their record files (each one's own agent session) before a stop. */
     persistChatRecordsForLane?: (laneId: string) => number;
     /** `deleting`: the lane is going, so each closed chat writes nothing after its close. */
@@ -2970,7 +2975,7 @@ export function createLaneService({
   };
 
   const getActiveWorkForLane = (laneId: string): LaneBranchActiveWorkItem[] => {
-    const terminalRows = db.all<{ id: string; title: string; status: string; tool_type: string | null }>(
+    const liveRows = db.all<{ id: string; title: string; status: string; tool_type: string | null }>(
       `
         select id, title, status, tool_type
         from terminal_sessions
@@ -2978,10 +2983,16 @@ export function createLaneService({
           and archived_at is null
           and ended_at is null
         order by started_at desc
-        limit 10
       `,
       [laneId],
     );
+    // The chat of the CTO or a scout never ends, so it would ask before every
+    // switch. A terminal it is running does count, like any other.
+    const terminalRows: typeof liveRows = [];
+    for (const row of liveRows) {
+      if (terminalRows.length === 10) break;
+      if (!teardownDeps?.agentChatService?.sessionIdentityKeyNow?.(row.id)) terminalRows.push(row);
+    }
     const archivedWorkingChats = teardownDeps?.agentChatService?.listArchivedWorkingChats?.(laneId) ?? [];
     const additionalLiveSessions = teardownDeps?.ptyService?.listAdditionalLiveSessionsForLane?.(laneId) ?? [];
     return [
@@ -7234,6 +7245,19 @@ export function createLaneService({
       };
     },
 
+    /**
+     * The lane new work goes in on a DAEX Cloud computer: the one it holds.
+     * Null on a normal computer, on one that holds no lane (a scout's), on one
+     * started in the main checkout (a new project's first message), and on one
+     * from the older flow that holds several, where none is the answer.
+     */
+    getCloudComputerLane(): { id: string; name: string; color: string | null } | null {
+      if (!cloudComputerLaneRuleApplies() || cloudComputerIsForMainCheckout()) return null;
+      const lanes = cloudComputerOwnLanes().filter((lane) => lane.status !== "archived");
+      const row = lanes.length === 1 ? getLaneRow(lanes[0]!.id) : null;
+      return row ? { id: row.id, name: row.name, color: row.color ?? null } : null;
+    },
+
     async list(args: ListLanesArgs = {}): Promise<LaneSummary[]> {
       return await listLanes(args);
     },
@@ -10383,33 +10407,28 @@ export function createLaneService({
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const worktreeExists = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
       const worktreeUsable = worktreeExists && await isExpectedGitWorktreeRoot(row.worktree_path);
-      let dirty = false;
-      if (worktreeUsable) {
-        dirty = await readWorktreeDirty(row.worktree_path, 6_000);
-      }
-      let hasUnpushedCommits = false;
-      let unpushedCommitCount = 0;
-      let remoteBranchExists = false;
       // Normalize the same way delete() does, so the risk the user confirms
       // against matches the branch the delete actually touches (a remote-shaped
       // ref like "origin/feature" must probe "feature").
       const riskBranchName = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
-      if (riskBranchName) {
-        const cwd = worktreeUsable ? row.worktree_path : projectRoot;
-        const unpushed = await runGit(
-          ["rev-list", "--count", riskBranchName, "--not", "--remotes"],
-          { cwd, timeoutMs: 8_000 }
-        );
-        if (unpushed.exitCode === 0) {
-          unpushedCommitCount = Number.parseInt(unpushed.stdout.trim(), 10) || 0;
-          hasUnpushedCommits = unpushedCommitCount > 0;
-        }
-        const remoteCheck = await runGitWithGithubAuthFallback(
-          ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
-          { cwd: projectRoot, timeoutMs: 8_000 }
-        );
-        remoteBranchExists = remoteCheck.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
-      }
+      const cwd = worktreeUsable ? row.worktree_path : projectRoot;
+      // Side by side: the dialog waits for these, and ls-remote is a network
+      // round trip that needs nothing from the two local reads.
+      const [dirty, unpushed, remoteCheck] = await Promise.all([
+        worktreeUsable ? readWorktreeDirty(row.worktree_path, 6_000) : false,
+        riskBranchName
+          ? runGit(["rev-list", "--count", riskBranchName, "--not", "--remotes"], { cwd, timeoutMs: 8_000 })
+          : null,
+        riskBranchName
+          ? runGitWithGithubAuthFallback(
+              ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
+              { cwd: projectRoot, timeoutMs: 8_000 }
+            )
+          : null,
+      ]);
+      const unpushedCommitCount = unpushed?.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) || 0 : 0;
+      const hasUnpushedCommits = unpushedCommitCount > 0;
+      const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
       const activePtyCount = teardownDeps?.ptyService?.countActiveForLane(laneId) ?? 0;
       const activeWatcherCount = teardownDeps?.fileWatcherService?.countActiveForWorkspace(laneId) ?? 0;

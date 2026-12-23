@@ -1,3 +1,5 @@
+import { copyOperations, type ProjectOperations } from "../../../shared/projectCopyPlan";
+import { assertWebRuntimePinRoutable } from "./runtimePinGuard";
 import { createManagedVoice } from "./voice";
 import type { AutoUpdateSnapshot, ProjectInfo } from "../../../shared/types";
 import type { UpdateTrack } from "../../../shared/updateTrack";
@@ -36,6 +38,7 @@ import { createDiagnosticsNamespace } from "./diagnostics";
 import { createAnalyticsNamespace } from "./analytics";
 import { createAttentionNamespace } from "./attention";
 import { createAppNamespace, webKeepAwakeMethods, webUpdateMethods } from "./app";
+import { createExternalSessionsNamespace } from "./externalSessions";
 import { createFilesNamespace } from "./files";
 import { createGitNamespaces } from "./git";
 import { createJiraNamespace } from "./jira";
@@ -66,7 +69,7 @@ import { createSessionsPtyNamespaces } from "./sessionsPty";
 import { createWebCloudAccessNamespace, createWebCloudNamespace, createWebCloudLaunchesNamespace } from "./cloud";
 import { createWebProviderLoginsNamespace } from "./providerLogins";
 import { createWebCloudPhoneNamespace } from "./cloudPhone";
-import { createGithubAccountAppWebMethods } from "./githubStub";
+import { createGithubAccountAppWebMethods, createWebPublisher } from "./githubStub";
 import { createWebGithubDirectNamespace } from "../github/directAdapter";
 import type { AdapterEvents, AdapterInfra } from "./types";
 import { guardPreloadPassPinnedMembers } from "./preloadPassPins";
@@ -182,7 +185,7 @@ export function createAdeWebAdapter(
   const misc = createMiscNamespaces(infra);
   const accountClient = providedAccountClient ?? new BrowserAccountClient();
   const updateListeners = new Set<(snapshot: AutoUpdateSnapshot) => void>();
-  const analytics = createAnalyticsNamespace(infra);
+  const analytics = createAnalyticsNamespace(infra, accountClient);
   const githubDirect = createWebGithubDirectNamespace(accountClient);
   const accountSettings = createAccountSettingsNamespace(infra, accountClient);
 
@@ -205,10 +208,38 @@ export function createAdeWebAdapter(
     attention: createAttentionNamespace(infra, accountClient),
     analytics,
     diagnostics: createDiagnosticsNamespace(analytics),
+    accountProjects: { list: () => accountClient.readAccountProjects() },
+    projects: {
+      ...copyOperations(async <T>(method: string, args: object) => await client.sendCommand(method, { ...args }, { projectId: null }) as T),
+      createHosted: async (args) => {
+        const requestId = (args as { requestId?: string }).requestId;
+        const body = requestId ? { ...args, requestId } : args;
+        return await accountClient.projectRequest("/account/projects/hosted", body) as Awaited<ReturnType<ProjectOperations["createHosted"]>>;
+      },
+      async nameFromPrompt(args, pin) {
+        if (pin && commands.hasAction("projects.nameFromPrompt")) {
+          assertWebRuntimePinRoutable("projects.nameFromPrompt", pin, infra);
+          return commands.call("projects.nameFromPrompt", args, { idempotent: false });
+        }
+        const name = args.prompt.toLowerCase().replace(/https?:\/\/\S+/g, " ").match(/[a-z][a-z0-9]+/g)
+          ?.filter((word) => !["please", "create", "build", "make", "an", "app", "for", "the"].includes(word)).slice(0, 4).join("-");
+        return { name: name?.slice(0, 48).replace(/-+$/, "") || "new-project", modelId: null, source: "fallback" };
+      },
+    } satisfies ProjectOperations,
     project: createProjectNamespace(infra),
     remoteRuntime: createRemoteRuntimeNamespace(infra),
     machineStats: createMachineStatsNamespace(infra),
-    lanes: createLanesNamespace(infra),
+    lanes: {
+      ...createLanesNamespace(infra),
+      async finish(args, pin) {
+        assertWebRuntimePinRoutable("lanes.finish", pin, infra);
+        return commands.call("lanes.finish", args, { idempotent: false });
+      },
+      async undoFinish(args, pin) {
+        assertWebRuntimePinRoutable("lanes.undoFinish", pin, infra);
+        return commands.call("lanes.undoFinish", args, { idempotent: false });
+      },
+    } satisfies Partial<Window["ade"]["lanes"]>,
     archive: createArchiveNamespace(infra),
     sessions,
     agentChat: createAgentChatNamespace(infra),
@@ -225,6 +256,7 @@ export function createAdeWebAdapter(
     diff,
     files: createFilesNamespace(infra),
     search: createSearchNamespace(infra),
+    externalSessions: createExternalSessionsNamespace(infra),
     git,
     conflicts,
     prs: createPrsNamespace(infra),
@@ -250,6 +282,7 @@ export function createAdeWebAdapter(
     // browser's own account session; no machine and no GitHub token.
     github: {
       ...misc.github,
+      publishCurrentProject: createWebPublisher(accountClient, state, misc.github.publishCurrentProject!),
       ...createGithubAccountAppWebMethods(
         (request) => accountClient.githubAppRequest(request),
         githubDirect.onGrantChanged,

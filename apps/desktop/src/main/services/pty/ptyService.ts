@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { applyDaexEnvAliases, withDaexEnvAliases } from "../../../shared/envAliases";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
-import { cloudMacCliGuidance } from "../adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
 import { readProcChildren, readPtyForeground, type ProcChildren } from "./procForeground";
@@ -194,6 +194,7 @@ import {
   missingCliFlagValueArgs,
   legacyDroidLaunchLineSettings,
   withDroidSettingsFile,
+  droidCeilingAfterPick,
   quotePowerShellArg,
   resolveWindowsShellLaunchFields,
   resolveWindowsShellKind,
@@ -6783,6 +6784,7 @@ export function createPtyService({
       clearTimeout(entry.startupTimer);
       entry.startupTimer = null;
     }
+    entry.signInScreenWatchStop?.();
     flushResumeCommandScan(entry);
     if (entry.initialInputTimer) {
       clearTimeout(entry.initialInputTimer);
@@ -9889,6 +9891,10 @@ export function createPtyService({
     ): Promise<PtyCreateResult> {
       const signInRelaunch = internal.signInRelaunch ?? null;
       const freshSignInRelaunch = signInRelaunch === "fresh";
+      // A cloud computer's agent CLIs go in the lane it holds, like its chats. A shell may still name the main checkout,
+      // and a session that exists starts again where it is.
+      const startsAgentCli = isTrackedAgentCliToolType(args.toolType) && !(args.sessionId && sessionService.get(args.sessionId));
+      if (startsAgentCli || !args.laneId?.trim()) args = { ...args, laneId: laneForNewWork(laneService, args.laneId) };
       const { laneId } = args;
       const title = normalizePtySessionTitle(args.title);
       const chatSessionId = cleanOptionalId(args.chatSessionId);
@@ -12635,11 +12641,13 @@ export function createPtyService({
       const overrides = resumeLaunchOverrides(args);
       const resetsStoredCodexPermissionProfile = provider === "codex"
         && overrides.permissionMode !== undefined;
+      const droidCeiling = droidCeilingAfterPick(resumableSession.resumeMetadata?.launch, overrides.permissionMode);
       const launchOverridePatch = {
         ...(overrides.model !== undefined ? { model: overrides.model } : {}),
         ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
         ...(overrides.fastMode !== undefined ? { fastMode: overrides.fastMode } : {}),
         ...(overrides.permissionMode !== undefined ? { permissionMode: overrides.permissionMode } : {}),
+        ...(overrides.permissionMode !== undefined && droidCeiling ? { droidPermissionCeiling: droidCeiling } : {}),
         ...(overrides.codexApprovalPolicy !== undefined
           ? { codexApprovalPolicy: overrides.codexApprovalPolicy }
           : resetsStoredCodexPermissionProfile
@@ -12936,11 +12944,13 @@ export function createPtyService({
       }
       if (metadata) {
         const resetsCodexProfile = provider === "codex" && overrides.permissionMode !== undefined;
+        const droidCeiling = droidCeilingAfterPick(metadata.launch, overrides.permissionMode);
         const launchPatch = {
           ...(overrides.model !== undefined ? { model: overrides.model } : {}),
           ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
           ...(overrides.fastMode !== undefined ? { fastMode: overrides.fastMode } : {}),
           ...(overrides.permissionMode !== undefined ? { permissionMode: overrides.permissionMode } : {}),
+          ...(overrides.permissionMode !== undefined && droidCeiling ? { droidPermissionCeiling: droidCeiling } : {}),
           ...(overrides.codexApprovalPolicy !== undefined
             ? { codexApprovalPolicy: overrides.codexApprovalPolicy }
             : resetsCodexProfile ? { codexApprovalPolicy: null } : {}),
@@ -14381,6 +14391,7 @@ export function createPtyService({
         clearTimeout(entry.startupTimer);
         entry.startupTimer = null;
       }
+      entry.signInScreenWatchStop?.();
       flushResumeCommandScan(entry);
       if (entry.initialInputTimer) {
         clearTimeout(entry.initialInputTimer);

@@ -280,6 +280,28 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
 
+    it("delivers a retried event wake to an idle chat exactly once", async () => {
+      const { send } = installClaudeResponseFixture({ sdkSessionId: "event-wake", responseText: "Done." });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      try {
+        const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        const wake = {
+          sessionId, kind: "wake" as const, text: "Both PRs merged.", clientSendId: "event-wait-1",
+          metadata: { hostContinuation: { reason: "event_wait" as const, eventWaitId: "event-wait-1" } },
+        };
+        await Promise.all([service.messageSession(wake), service.messageSession(wake)]);
+        const deliveries = () => send.mock.calls.filter(([prompt]) => String(prompt).includes(wake.text));
+        await waitFor(() => deliveries().length > 0);
+        expect(deliveries()).toHaveLength(1);
+        // Host messages persist the wait id in continuation metadata for crash recovery.
+        expect(events.filter(({ event }) => event.type === "user_message"
+          && event.metadata?.hostContinuation?.eventWaitId === wake.clientSendId)).toHaveLength(1);
+      } finally {
+        service.forceDisposeAll();
+      }
+    });
+
     it("holds host wakes while the chat's move is being sent, and delivers them here once the move fails", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(SCHEDULE_TEST_START);

@@ -101,6 +101,7 @@ import {
   isExternalSessionProvider,
   type ExternalSessionHistoryLoss,
 } from "../../../shared/types/externalSessions";
+import { PROVIDER_IMPORT_RULES } from "../../../shared/externalSessionPolicy";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -1425,7 +1426,7 @@ import type {
   ChatMentionSuggestResult,
   ChatMentionSuggestion,
 } from "../../../shared/types/chatMentions";
-import type { RuntimeProcessSummary } from "../../../shared/types/sessions";
+import { hiddenChatMarker, type HiddenChatMarker, type RuntimeProcessSummary } from "../../../shared/types/sessions";
 import { formatWorkingDuration } from "../../../shared/sessionStatusPresentation";
 import { isStatusLineNonAnswer, normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
@@ -1471,6 +1472,7 @@ import {
   getLocalProviderDefaultEndpoint,
   isLocalProviderFamily,
   createDynamicAcpModelDescriptor,
+  acpRegistryIdFor,
   listAcpModelDescriptorsForProvider,
   hasLiveAcpModelCatalog,
   listModelDescriptorsForProvider,
@@ -1500,7 +1502,7 @@ import {
 import { isLaunchProfile, isTrackedCliPermissionMode, piSdkToolPolicyForPermissionMode, piThinkingLevel, type PiSdkMcpPolicy } from "../../../shared/cliLaunch";
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
-import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
+import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneForNewWork, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
 import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
 import {
   claudeCodeRefusesBypassHere,
@@ -1737,6 +1739,10 @@ import {
   buildAdeRuntimeSocketEnv,
   type AdeSessionActivityTarget,
 } from "../../../shared/adeCliGuidance";
+import { resolveCodeHostKindForCwd } from "../ai/tools/systemPrompt";
+import { getPathEnvValue } from "../ai/cliExecutableResolver";
+import { createDaexAutoSaveService } from "../git/daexAutoSaveService";
+import { hostname } from "node:os";
 import {
   adePromptAgentSkillRoots,
   agentSkillSlashCommands,
@@ -1806,6 +1812,9 @@ import { ctoStepWords, ctoToolBaseName } from "../../../renderer/components/chat
 import { ctoChildReportDelivered } from "../cto/ctoChildReports";
 import { createChatWebhookRegistry, type ChatWebhookRegistry } from "./chatWebhookRegistry";
 import { createAgentCliTyping } from "./agentCliTyping";
+import type { ChatEventWait, EventWaitApi } from "../../../shared/chatEventWait";
+import type { AutomationIngressStatus } from "../../../shared/types/automations";
+import type { ChatEventWaitRegistry } from "./chatEventWaitRegistry";
 import { createAgentCliWakes } from "./agentCliWakes";
 import { createAgentCliSessionActions } from "./agentCliSessionActions";
 import {
@@ -6207,11 +6216,7 @@ function claudeQueryResetMustWait(runtime: ClaudeRuntime): boolean {
  * chat gets the loss notice and next-turn note, and no wake.
  */
 function claudeHasAwaitedBackgroundWorkload(runtime: ClaudeRuntime): boolean {
-  if (claudeWorkloadClaimingSubagentCount(runtime) > 0) return true;
-  for (const taskId of runtime.liveBackgroundTaskIds) {
-    if (classifyBackgroundWorkKind(runtime.backgroundTaskTypeById.get(taskId) ?? null) === "working") return true;
-  }
-  return false;
+  return runtimeBackgroundWorkCount(runtime) > 0;
 }
 
 /**
@@ -6313,8 +6318,7 @@ function claudeWorkloadClaimingSubagentCount(runtime: ClaudeRuntime): number {
  * the chat must still be listening then — the same split as Claude's.
  */
 function openCodeHasBackgroundWorkload(runtime: OpenCodeRuntime): boolean {
-  return runtime.backgroundShells.size > 0
-    || [...runtime.subagents.values()].some((child) => !child.settled);
+  return runtimeBackgroundWorkCount(runtime) > 0;
 }
 
 function openCodeHasBoundedWorkload(runtime: OpenCodeRuntime): boolean {
@@ -6327,8 +6331,53 @@ function openCodeHasBoundedWorkload(runtime: OpenCodeRuntime): boolean {
   );
 }
 
+/**
+ * How many agents, workflows and shells run beside the main agent, which go on
+ * while it stands still on a card: a turn's own foreground subagents too, but
+ * no watch-only monitors (`runtimeBackgroundWork`, the row's count, differs on
+ * both). `hasRuntimeActiveWorkload` starts from this count, so an open card
+ * never makes a chat busier than it would be without one.
+ */
+function runtimeBackgroundWorkCount(runtime: ChatRuntime | null): number {
+  switch (runtime?.kind) {
+    case "claude": {
+      let count = claudeWorkloadClaimingSubagentCount(runtime);
+      for (const taskId of runtime.liveBackgroundTaskIds) {
+        if (classifyBackgroundWorkKind(runtime.backgroundTaskTypeById.get(taskId) ?? null) === "working") count += 1;
+      }
+      return count;
+    }
+    case "codex":
+      return runtime.activeSubagents.size;
+    case "opencode":
+      return runtime.backgroundShells.size
+        + [...runtime.subagents.values()].filter((child) => !child.settled).length;
+    case "cursor":
+      return runtime.cloudRuns.size;
+    case "muse": {
+      // `runningBackgroundItems` has no foreground subagent: those end with the turn.
+      const working = new Set(runtime.runningBackgroundItems.keys());
+      if (runtime.busy || runtime.activeTurnId) {
+        for (const [itemId, item] of runtime.subagentItems) if (item.running && !item.paused) working.add(itemId);
+      }
+      return working.size;
+    }
+    case "acp":
+      // Background subagents live in the agent's process (Antigravity).
+      return runtime.backgroundWork?.hasOpenWork() === true ? 1 : 0;
+    // These runtimes track no children, and their cards don't say which one asked,
+    // so a working subagent can't be told from one that waits. No default: a new harness must say.
+    case "droid":
+    case "pi":
+    case "copilot":
+    case undefined:
+      return 0;
+  }
+}
+
 function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
   if (!runtime) return false;
+  if (runtimeBackgroundWorkCount(runtime) > 0) return true;
   switch (runtime.kind) {
     case "codex":
       return Boolean(
@@ -6338,19 +6387,17 @@ function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
         || runtime.manualCompactionPending
         || runtime.pending.size > 0
         || runtime.approvals.size > 0
-        || runtime.activeSubagents.size > 0
         || runtime.pendingPlanFollowups.length > 0
       );
     case "claude":
       return claudeHasBoundedWorkload(runtime) || claudeHasBackgroundWorkload(runtime);
     case "opencode":
-      return openCodeHasBoundedWorkload(runtime) || openCodeHasBackgroundWorkload(runtime);
+      return openCodeHasBoundedWorkload(runtime);
     case "cursor":
       return Boolean(
         runtime.busy
         || runtime.activeTurnId
         || runtime.activeCloudRunId
-        || runtime.cloudRuns.size > 0
         || runtime.pendingSteers.length > 0
         || runtime.permissionWaiters.size > 0
       );
@@ -6374,11 +6421,7 @@ function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
         runtime.busy
         || runtime.activeTurnId
         || runtime.pendingSteers.length > 0
-        || runtime.runningBackgroundItems.size > 0
       );
-    case "acp":
-      // Background subagents live in the agent's process (Antigravity).
-      return runtime.backgroundWork?.hasOpenWork() === true;
     default:
       return false;
   }
@@ -11576,10 +11619,12 @@ function resolveClaudeCliModelIdFromRuntimeValue(model: string): string | undefi
   // Prefix-match dated snapshots (`claude-opus-5-20260301`) against the
   // canonical provider id, not the short id. Short id `opus` would otherwise
   // swallow every `claude-opus-*` runtime string, including retired 4.7 ids.
+  // A one or two digit number is another version, not a snapshot:
+  // `claude-opus-5-7` has no row here, and is not `claude-opus-5`.
   return descriptors.find((descriptor) => {
-    const providerModelId = descriptor.providerModelId.toLowerCase();
-    return normalizedWithoutProvider === providerModelId
-      || normalizedWithoutProvider.startsWith(`${providerModelId}-`);
+    const prefix = `${descriptor.providerModelId.toLowerCase()}-`;
+    return normalizedWithoutProvider.startsWith(prefix)
+      && !/^\d{1,2}(?![\dm])/.test(normalizedWithoutProvider.slice(prefix.length));
   })?.id;
 }
 
@@ -13763,7 +13808,9 @@ function buildAdeGuidanceForLane(
   session?: Pick<AgentChatSession, "id" | "orchestrationParentSessionId" | "spawnKind">,
   opts?: SpawnSelfReportGuidanceOpts,
 ): string {
-  const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }));
+  const base = buildAdeCliAgentGuidance(adePromptAgentSkillRoots({ cwd: laneWorktreePath }), {
+    codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
+  });
   return [base, describeAdeCloudComputer(), buildAdeSessionLineageGuidance(session, opts)].filter(Boolean).join("\n");
 }
 
@@ -14580,6 +14627,8 @@ export type AgentChatTurnSettledEvent = Readonly<{
 }>;
 
 type AgentChatAutomationService = {
+  eventWaits?: ChatEventWaitRegistry;
+  getIngressStatus?: () => AutomationIngressStatus;
   list: () => any[];
   triggerManually: (args: any) => Promise<any>;
   listRuns: (args?: any) => any[];
@@ -14921,7 +14970,7 @@ export function createAgentChatService(args: {
   botHost?: BotHostPort | null;
   linearIssueTracker?: IssueTracker | null;
   /** `detectRepo` and `apiRequest` list the repository's people for the @ menu. */
-  githubService?: (Pick<GithubService, "getIssue" | "getStatus"> & Partial<Pick<GithubService, "detectRepo" | "apiRequest">>) | null;
+  githubService?: (Pick<GithubService, "getIssue" | "getStatus"> & Partial<Pick<GithubService, "detectRepo" | "apiRequest" | "setOnPublishedToGithub">>) | null;
   jiraService?: Pick<ReturnType<typeof createJiraService>, "getConnectionStatus" | "getIssue"> | null;
   /** The brain's one tracker layer; built from the three services above when absent. */
   issueTrackerService?: Pick<IssueTrackerService, "isConnected" | "get"> | null;
@@ -14973,6 +15022,8 @@ export function createAgentChatService(args: {
    * Absent: no such refusal.
    */
   turnStartRefusal?: (() => string | null) | null;
+  /** Set while a chat's timers and scheduled sends must wait (a DAEX Cloud computer that has yet to do the deletes made while it rested). */
+  timedWorkHold?: ((sessionId: string | null) => Promise<unknown> | null) | null;
   /**
    * The spend cap (`budgetCapService.checkSpendCap`), asked before a send
    * starts a turn on an idle chat. A steer into a running turn is never
@@ -15406,6 +15457,7 @@ export function createAgentChatService(args: {
     prService,
     diskPressureMonitor,
     turnStartRefusal,
+    timedWorkHold,
     spendCapGate,
     ensureTurnSignIn,
     freeModelsRelay,
@@ -17436,6 +17488,66 @@ export function createAgentChatService(args: {
   let computerUseArtifactBrokerRef = computerUseArtifactBrokerService ?? null;
 
   const layout = resolveAdeLayout(projectRoot);
+  const activeAutoSaveSessions = new Map<string, Set<string>>();
+  const lastAutoSaveNotes = new Map<string, string>();
+  const autoSaveNote = (laneId: string, note: string, kind: string) => {
+    const key = laneId + ":" + kind;
+    if (lastAutoSaveNotes.get(key) === note) return;
+    for (const managed of managedSessions.values()) {
+      if (managed.closed || managed.deleted || managed.session.archivedAt || managed.session.surface === "personal"
+        || managed.session.laneId !== laneId) continue;
+      emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: note });
+      lastAutoSaveNotes.set(key, note);
+    }
+  };
+  const daexAutoSave = createDaexAutoSaveService({
+    logger, analytics: args.analytics ?? null,
+    onSkippedFilesNote: ({ laneId, note, kind }) => autoSaveNote(laneId, note, kind),
+  });
+  const stopAutoSaveSession = (sessionId: string) => {
+    for (const [laneId, sessions] of activeAutoSaveSessions) {
+      if (!sessions.delete(sessionId) || sessions.size) continue;
+      activeAutoSaveSessions.delete(laneId);
+      daexAutoSave.stopPeriodicAutoSave(laneId);
+    }
+  };
+  const triggerDaexAutoSaveForLane = (laneId: string, reason: string): void => {
+    void Promise.resolve().then(async () => {
+      const worktreePath = laneService.getLaneWorktreePath?.(laneId);
+      if (!worktreePath) return;
+      let branchName: string | null = null;
+      try {
+        branchName = laneService.getLaneBaseAndBranch?.(laneId)?.branchRef ?? null;
+      } catch {
+        logger.warn("agent_chat.auto_save_lane_metadata_failed", { laneId });
+      }
+      const machineKey = args.getLocalMachineKey?.()?.trim() || process.env.ADE_MACHINE_KEY?.trim()
+        || hostname().replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 64) || "local";
+      const result = await daexAutoSave.saveLaneSnapshot({
+        worktreePath, laneId, machineKey, branchName, defaultBranch: laneService.getDefaultBranch?.() || "main", reason,
+      });
+      if (result.status === "failed") {
+        logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: result.reason });
+        autoSaveNote(laneId, result.error, "local");
+      } else if (result.status === "saved_local") {
+        autoSaveNote(laneId, result.error, "local");
+      } else if (result.status === "saved" || result.status === "noop") {
+        lastAutoSaveNotes.delete(laneId + ":local");
+        if (result.status === "saved" && result.branchPushed) lastAutoSaveNotes.delete(laneId + ":branch");
+        if (!result.skippedLargeFiles.length && !result.skippedSecretFiles.length) lastAutoSaveNotes.delete(laneId + ":files");
+      }
+    }).catch(() => {
+      logger.warn("agent_chat.auto_save_failed", { laneId, reason });
+      autoSaveNote(laneId, "DAEX could not finish the automatic save. Check this lane's Git status.", "local");
+    });
+  };
+  githubService?.setOnPublishedToGithub?.((published) => {
+    const note = `This project is now on GitHub at ${published.fullName}. Earlier storage instructions no longer apply; you can now use \`daex prs create\`.`;
+    for (const managed of managedSessions.values()) {
+      if (managed.session.surface === "personal" || managed.session.archivedAt) continue;
+      queueNoteForNextTurn(managed, note);
+    }
+  });
   const ctoProofScratchDir = path.join(layout.tmpDir, "cto-proof");
   const chatSessionsDir = layout.chatSessionsDir;
   const chatTranscriptsDir = layout.chatTranscriptsDir;
@@ -19852,12 +19964,13 @@ export function createAgentChatService(args: {
         followChats: ctoFollowToolDeps(sessionId),
         listChats: listSessions,
         getChatStatus: getSessionSummary,
+        eventWaitService: eventWaitApi,
         armChatWait: (args) => chatWaitRegistry.arm(args),
         getChatTranscript,
         getChatTranscriptPage,
         // In-process CTO tools: the CTO is trusted with permissions but, like
         // any non-person caller, never moves the machine's launch defaults.
-        createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }),
+        createChat: (createArgs) => createSession({ ...createArgs, runtimeActor: { kind: "cto" } }, { anyLane: true }),
         updateChatSession: (updateArgs) => updateSessionAndRememberDefaults({ ...updateArgs, runtimeActor: { kind: "cto" } }),
         // A chat mid-turn takes the CTO's message as a steer or a queued
         // message; `sendMessage` refused it ("Turn already active") and the
@@ -21676,18 +21789,18 @@ export function createAgentChatService(args: {
       if (baseKeys.has(envelopeDedupKey(entry))) continue;
       merged.push(entry);
     }
-    merged.sort((left, right) => {
+    // Parse each timestamp once, not once per comparison.
+    const decorated = merged.map((envelope) => ({ envelope, time: Date.parse(envelope.timestamp) }));
+    decorated.sort((left, right) => {
       // Timestamp is cross-run consistent; sequence is only a tiebreak
       // within the same run.
-      const leftTime = Date.parse(left.timestamp);
-      const rightTime = Date.parse(right.timestamp);
-      if (leftTime !== rightTime) return leftTime - rightTime;
-      if (typeof left.sequence === "number" && typeof right.sequence === "number") {
-        return left.sequence - right.sequence;
+      if (left.time !== right.time) return left.time - right.time;
+      if (typeof left.envelope.sequence === "number" && typeof right.envelope.sequence === "number") {
+        return left.envelope.sequence - right.envelope.sequence;
       }
       return 0;
     });
-    return merged;
+    return decorated.map((entry) => entry.envelope);
   };
 
   function isCodexSubagentTranscriptEnvelope(entry: AgentChatEventEnvelope): boolean {
@@ -24093,6 +24206,10 @@ export function createAgentChatService(args: {
    * than at each caller: a title writer added later inherits the protection
    * instead of having to remember it. Cursor's own name arrives through
    * `adoptCursorCloudSessionTitle`, which writes past this guard.
+   *
+   * A CTO's or scout's chat is called by who it is, and any chat or terminal
+   * can send it a message, so nothing names it on its own: only a person's
+   * rename, or clearing one back to the placeholder, is written.
    */
   const persistSessionTitleMetadata = (
     managed: ManagedChatSession,
@@ -24102,6 +24219,11 @@ export function createAgentChatService(args: {
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return null;
     const title = rawTitle.trim();
     if (!title) return null;
+    if (
+      managed.session.identityKey
+      && !manuallyNamed
+      && title !== defaultChatSessionTitle(managed.session.provider)
+    ) return null;
 
     sessionService.updateMeta({ sessionId: managed.session.id, title, manuallyNamed });
     managed.sessionMetadataTitleRevision += 1;
@@ -24265,6 +24387,7 @@ export function createAgentChatService(args: {
     rawTitle: unknown,
     source: string,
   ): string | null => {
+    if (managed.session.identityKey) return null;
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) {
       return adoptCursorCloudSessionTitle(managed, rawTitle, source);
     }
@@ -24307,7 +24430,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
   ): void => {
-    if (managed.runtimeTitleAdopted || sessionIsManuallyNamed(managed)) return;
+    if (managed.session.identityKey || managed.runtimeTitleAdopted || sessionIsManuallyNamed(managed)) return;
     const defaultTitle = defaultChatSessionTitle("claude");
     const currentTitle = sessionService.get(managed.session.id)?.title?.trim() ?? "";
     if (currentTitle !== defaultTitle) return;
@@ -24483,6 +24606,8 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const stage = args.mode === "initial" ? "initial" : "final";
     if (managed.deleted) return;
+    // `persistSessionTitleMetadata` refuses these titles; no model is asked for one.
+    if (managed.session.identityKey) return;
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return;
     if (sessionIsManuallyNamed(managed)) return;
     if (managed.runtimeTitleAdopted) return;
@@ -24865,6 +24990,12 @@ export function createAgentChatService(args: {
     const requestedFields = args.fields ?? ["title", "laneName", "statusLine"];
     if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && requestedFields.includes("title")) {
       throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
+    }
+    if (managed.session.identityKey && requestedFields.includes("title")) {
+      throw new AdeExpectedError(
+        `A CTO's or ${BRAND.BOT_NOUN}'s chat is not named from its conversation. Rename it instead.`,
+        "user",
+      );
     }
     sessionMetadataRegenerator ??= createSessionMetadataRegenerator<ManagedChatSession>({
       ensureManagedSession,
@@ -28645,6 +28776,7 @@ export function createAgentChatService(args: {
     let claudePointersBatch: Map<string, NonNullable<ReturnType<typeof getClaudeSessionPointerForChat>>> | null | undefined;
     const claudePointers = new Map<string, ReturnType<typeof getClaudeSessionPointerForChat>>();
     const parentsPresent = new Map<string, boolean>();
+    const parentIdentities = new Map<string, Pick<AgentChatSessionSummary, "parentIdentityKey" | "parentBotId">>();
     let activePrWatches: ReadonlyMap<string, SessionActivePrWatch> | null = null;
     let movedSessionIds: ReadonlySet<string> | null | undefined;
     return {
@@ -28684,6 +28816,19 @@ export function createAgentChatService(args: {
           parentsPresent.set(parentSessionId, present);
         }
         return present;
+      },
+      // A child of the CTO or a scout says so: that parent is in no session
+      // list, so its own chat is the only place a reader could learn it.
+      parentIdentity: (parentSessionId: string): Pick<AgentChatSessionSummary, "parentIdentityKey" | "parentBotId"> => {
+        let identity = parentIdentities.get(parentSessionId);
+        if (!identity) {
+          const parent = managedSessions.get(parentSessionId)?.session ?? readPersistedStateReadOnly(parentSessionId);
+          identity = parent?.identityKey
+            ? { parentIdentityKey: parent.identityKey, ...(parent.botId ? { parentBotId: parent.botId } : {}) }
+            : {};
+          parentIdentities.set(parentSessionId, identity);
+        }
+        return identity;
       },
       // Which chats have a move record, from one read of the key range: most
       // chats have none, and asking each row for its record is a query per row.
@@ -29224,7 +29369,19 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.transcript_tail_healed", details);
       }, { liveBroadcast: options?.liveBroadcast === true });
       if (envelope.event.type === "user_message" && !options?.deferFlush) {
-        flushQueuedTranscriptWrite(transcriptFile);
+        const wake = envelope.event.metadata?.hostContinuation;
+        if (wake?.reason === "event_wait" && wake.eventWaitId) {
+          const id = wake.eventWaitId;
+          // Only the durable transcript receipt closes the claim. A crash
+          // while waiting for provider login leaves it recoverable.
+          void flushQueuedTranscriptWrite(transcriptFile, { throwOnError: true }).then(() => {
+            if (!serviceDisposed) getAutomationService?.()?.eventWaits?.messageSaved(sessionId, id);
+          }, () => failDispatchedEventWait(sessionId, id)).catch((error) => {
+            logger.warn("agent_chat.event_wait_receipt_failed", { sessionId, id, error: getErrorMessage(error) });
+          });
+        } else {
+          flushQueuedTranscriptWrite(transcriptFile);
+        }
       }
       return Buffer.byteLength(line, "utf8");
     } catch {
@@ -32616,6 +32773,18 @@ export function createAgentChatService(args: {
       else if (liveEvent.type === "text") chatSendTiming.mark(managed.session.id, "firstTextCommitted");
       else if (liveEvent.type === "done") chatSendTiming.finishTurn(managed.session.id);
     }
+    if (managed.session.surface !== "personal" && managed.session.laneId) {
+      if (liveEvent.type === "status" && liveEvent.turnStatus === "started") {
+        const laneId = managed.session.laneId;
+        const sessions = activeAutoSaveSessions.get(laneId) ?? new Set<string>();
+        if (!sessions.size) daexAutoSave.startPeriodicAutoSave(laneId, () => triggerDaexAutoSaveForLane(laneId, "periodic_10m"));
+        sessions.add(managed.session.id);
+        activeAutoSaveSessions.set(laneId, sessions);
+      } else if (liveEvent.type === "done" || liveEvent.type === "error") {
+        stopAutoSaveSession(managed.session.id);
+        triggerDaexAutoSaveForLane(managed.session.laneId, liveEvent.type === "done" ? "turn_end" : "turn_error");
+      }
+    }
 
     const collector = sessionTurnCollectors.get(managed.session.id);
     if (!collector) return;
@@ -34240,6 +34409,7 @@ export function createAgentChatService(args: {
 
     if (normalizedEvent.type === "done") {
       autoResume.noteTurnFinished(managed.session.id);
+      getAutomationService?.()?.eventWaits?.onTurnFinished(managed.session.id);
       if (normalizedEvent.turnId && scheduledWorkScheduler) {
         runScheduledWorkMutation(
           "record_turn_finished",
@@ -39215,6 +39385,7 @@ export function createAgentChatService(args: {
       // ignore callback failures
     }
 
+    stopAutoSaveSession(managed.session.id);
     managedSessions.delete(managed.session.id);
     mcpSignInHitsBySession.delete(managed.session.id);
     quietTurnHandler.forget(managed.session.id);
@@ -58928,7 +59099,7 @@ export function createAgentChatService(args: {
       sessionId: managed.session.id,
       cwd: managed.laneWorktreePath,
       shellPath: process.env.SHELL ?? "",
-      path: process.env.PATH ?? "",
+      path: getPathEnvValue(process.env) ?? "",
     });
     const spawnEnv = buildAgentRuntimeEnv(managed);
     let codexExecutable: string;
@@ -59241,7 +59412,7 @@ export function createAgentChatService(args: {
       logger.warn("agent_chat.codex_spawn_failed", {
         sessionId: managed.session.id,
         cwd: managed.laneWorktreePath,
-        path: process.env.PATH ?? "",
+        path: getPathEnvValue(process.env) ?? "",
         shellPath: process.env.SHELL ?? "",
         error: redactedError,
       });
@@ -67869,7 +68040,11 @@ export function createAgentChatService(args: {
     };
   };
 
-  const createSession = async (args: AgentChatCreateArgs): Promise<AgentChatSession> => {
+  const createSession = async (
+    args: AgentChatCreateArgs,
+    // `anyLane`: DAEX's own caller (the CTO's helpers, an import) that picked its lane by its own rules.
+    internal: { anyLane?: boolean } = {},
+  ): Promise<AgentChatSession> => {
     // A caller-sent `launchedBySessionId` is dropped here: lineage comes only
     // from the RPC-stamped runtime actor, never from the payload.
     const {
@@ -67887,6 +68062,10 @@ export function createAgentChatService(args: {
       importedLastActivityAt?: unknown;
       preservedImportedActivityAt?: unknown;
     };
+    // A cloud computer's chats go in the lane it holds; the CTO and scouts keep their own home.
+    if (!internal.anyLane && !publicArgs.identityKey && publicArgs.surface !== "personal") {
+      publicArgs.laneId = laneForNewWork(laneService, publicArgs.laneId);
+    }
     const actor = publicArgs.runtimeActor;
     // A snapshot is written into the account's preset list, which is the
     // user's to change: an agent's create runs on the list as it stands.
@@ -68202,14 +68381,8 @@ export function createAgentChatService(args: {
         ...(context.model ? { sourceModel: context.model } : {}),
       }, undefined, { forceReplay: cliTargetLaneChanged, differentLane: cliTargetLaneChanged, preserveSourceTimestamps: false });
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
-      // The import creates the chat with the project's defaults. An agent may
-      // not start a chat with more access than its own, so cap it before
-      // anything (the handoff note) runs in it, as chat creation does.
-      const ceiling = resolvePermissionCeiling({ actor: args.runtimeActor ?? null });
-      if (ceiling) {
-        const clamp = permissionCeilingClamp(ensureManagedSession(imported.chatSessionId).session, ceiling);
-        if (clamp) await updateSession({ sessionId: imported.chatSessionId, ...clamp.patch });
-      }
+      // Before anything (the handoff note) runs in it.
+      await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
       if (handoffNote) {
         await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
       }
@@ -72915,25 +73088,25 @@ export function createAgentChatService(args: {
     EXTERNAL_SESSION_PROVIDER_LABELS[provider] ?? provider;
 
   /**
-   * Providers whose own session an ADE chat continues in place, by seeding the
-   * provider pointer the chat already restores from after a restart. Each one
-   * is here because its runtime opens that pointer from the store the CLI
-   * writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
+   * Whether an ADE chat continues this provider's own session in place, by
+   * seeding the provider pointer the chat already restores from after a
+   * restart. The rule table says so where the chat's runtime opens that pointer
+   * from the store the CLI writes: Droid's SDK `resumeSession` (`droid.load_session`, same binary and
    * `~/.factory/sessions`), OpenCode's `session.get` on the user-env server
    * (same data dir as the CLI), Pi's `SessionManager.list(cwd)` over the one
    * store chat and CLI share. Copilot's SDK `resumeSession` opens a
    * CLI-created session from the same `~/.copilot/session-state` (verified
    * live on runtime 1.0.98, 2026-10-18); the events it returns are not
-   * replayed, since ADE already holds the transcript. Qwen, Kimi and Grok are
-   * left out until the same is shown for them.
+   * replayed, since ADE already holds the transcript. Qwen, Kimi, Grok and
+   * Antigravity open a CLI session with ACP `session/resume` under the same id
+   * and with its history (checked 2026-12-22 on DAEX's pinned copies: a session
+   * from qwen 0.22.3 in 0.29.10, kimi 2.5.3 in 2.10.0, agy 1.6.2 in 1.5.32, and
+   * grok 1.0.116; Grok and agy also from their full-screen mode). Cursor is
+   * out: the SDK's agent store holds no `cursor-agent` chat.
    */
-  const NATIVE_CHAT_CONTINUE_PROVIDERS: ReadonlySet<AgentChatImportProvider> = new Set<AgentChatImportProvider>([
-    "droid",
-    "opencode",
-    "pi",
-    "muse",
-    "copilot",
-  ]);
+  const continuesNativeSession = (provider: AgentChatImportProvider): boolean =>
+    // Claude and Codex have import paths of their own; nothing here seeds their pointer.
+    provider !== "claude" && provider !== "codex" && PROVIDER_IMPORT_RULES[provider].chatContinue !== "none";
 
   const importedChatTitle = (
     envelopes: AgentChatEventEnvelope[],
@@ -72966,10 +73139,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * A model of `provider`'s own family named by `value` (a catalog id, an
-   * alias, or the provider's native model string), or null.
-   */
-  /**
    * The source session's thinking level, when the chat keeps the source's own
    * model and that model accepts the level. A continue of a low-effort session
    * otherwise resumed on the default (medium).
@@ -72991,6 +73160,22 @@ export function createAgentChatService(args: {
     return tiers.length === 0 || tiers.includes(effort) ? effort : null;
   };
 
+  /** The launch settings an imported chat keeps from the session it comes from. */
+  const importedLaunchSettings = (
+    args: AgentChatImportExternalSessionArgs,
+    targetDescriptor: ReturnType<typeof getModelById> | null | undefined,
+  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode"> => {
+    const reasoningEffort = importedReasoningEffort(args, targetDescriptor);
+    return {
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(args.sourcePermissionMode ? { permissionMode: args.sourcePermissionMode } : {}),
+    };
+  };
+
+  /**
+   * A model of `provider`'s own family named by `value` (a catalog id, an
+   * alias, or the provider's native model string), or null.
+   */
   const resolveImportFamilyModel = (
     provider: AgentChatImportProvider,
     value: string | null | undefined,
@@ -73006,6 +73191,29 @@ export function createAgentChatService(args: {
     }
     // A name another provider also registers (Pi's `openai/gpt-5.2`).
     return findProviderModelByRecordedName(provider, trimmed) ?? null;
+  };
+
+  /**
+   * The model a continued session ran on. The provider recorded the name, so
+   * a list that misses it can be old: read the list again before giving up on
+   * the model. With no list at all, the recorded name is still what to run.
+   */
+  const resolveContinuedSessionModel = async (
+    provider: AgentChatImportProvider,
+    sourceModel: string | null | undefined,
+  ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
+    const recorded = sourceModel?.trim();
+    if (!recorded || !isAcpChatProvider(provider)) return resolveImportFamilyModel(provider, recorded);
+    const plainId = acpDialectFor(provider).modelIdFromAgent;
+    const listed = () => resolveImportFamilyModel(provider, recorded)
+      // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
+      ?? (plainId ? listAcpModelDescriptorsForProvider(provider).find((row) => plainId(row.providerModelId) === recorded) : undefined)
+      ?? null;
+    const row = listed();
+    if (row) return row;
+    await refreshAcpModelCatalog(provider, { logger, force: true });
+    return listed()
+      ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
 
   /**
@@ -73261,7 +73469,7 @@ export function createAgentChatService(args: {
           : defaultClaudeModel(),
         ...(targetDescriptor ? { modelId: targetDescriptor.id } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(importedReasoningEffort(args, targetDescriptor) ? { reasoningEffort: importedReasoningEffort(args, targetDescriptor) } : {}),
+        ...importedLaunchSettings(args, targetDescriptor),
         ...(accountId ? { instanceId: accountId } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
       });
@@ -73431,7 +73639,7 @@ export function createAgentChatService(args: {
           : defaultCodexModel(),
         ...(targetDescriptor ? { modelId: targetDescriptor.id } : {}),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(importedReasoningEffort(args, targetDescriptor) ? { reasoningEffort: importedReasoningEffort(args, targetDescriptor) } : {}),
+        ...importedLaunchSettings(args, targetDescriptor),
         ...(accountId ? { instanceId: accountId } : {}),
         ...importedCreateTimestampFields(preliminaryTimestamps),
       });
@@ -73618,7 +73826,7 @@ export function createAgentChatService(args: {
         // The source rollout is in its own account's home; the reader must
         // run there to see the thread it is asked to read.
         ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
-      });
+      }, { anyLane: true });
       readerSessionId = reader.id;
       const readerManaged = ensureManagedSession(reader.id);
       const readerHome = sessionConfigHome(readerManaged);
@@ -73880,8 +74088,8 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Continue a Droid, OpenCode, Pi, Muse or Copilot session as an ADE chat: a
-   * chat in the session's own lane whose provider pointer is the external session id, so
+   * Continue a session of a provider `continuesNativeSession` accepts as an ADE
+   * chat: a chat in the session's own lane whose provider pointer is the external session id, so
    * the first turn opens that session the same way a restart reopens one of
    * ADE's own chats. The history is written for display only — the provider
    * already holds it, so nothing is replayed into the prompt.
@@ -73897,7 +74105,7 @@ export function createAgentChatService(args: {
     const provider = args.provider;
     const label = importProviderLabel(provider);
     const externalSessionId = args.externalSessionId;
-    if (!NATIVE_CHAT_CONTINUE_PROVIDERS.has(provider)) {
+    if (!continuesNativeSession(provider)) {
       throw externalChatImportError(
         "EXTERNAL_CHAT_SESSION_INVALID_ARGS",
         `${label} sessions can't be continued as a ${BRAND.NAME} chat. Open a copy instead.`,
@@ -73922,7 +74130,7 @@ export function createAgentChatService(args: {
       );
     }
     const descriptor = requestedDescriptor
-      ?? resolveImportFamilyModel(provider, args.sourceModel)
+      ?? await resolveContinuedSessionModel(provider, args.sourceModel)
       ?? getDefaultModelDescriptor(provider)
       ?? null;
     if (!descriptor) {
@@ -73950,7 +74158,7 @@ export function createAgentChatService(args: {
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
         ...(provider === "pi" ? { piSessionId: externalSessionId } : {}),
-        ...(importedReasoningEffort(args, descriptor) ? { reasoningEffort: importedReasoningEffort(args, descriptor) } : {}),
+        ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         ...importedCreateTimestampFields(importedTimestamps),
       });
@@ -73966,6 +74174,8 @@ export function createAgentChatService(args: {
         seedForkedProviderPointer(managed, { museSessionId: externalSessionId });
       } else if (provider === "copilot") {
         seedForkedProviderPointer(managed, { copilotSdkSessionId: externalSessionId });
+      } else if (isAcpChatProvider(provider)) {
+        seedForkedProviderPointer(managed, { acpSessionId: externalSessionId });
       }
       const events = loaded.events.map((envelope) => ({ ...envelope, sessionId: created.id }));
       applyImportedChatMetadata(managed, args, events, importedAt, "continue");
@@ -74036,9 +74246,9 @@ export function createAgentChatService(args: {
         provider: "opencode",
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
         modelId: descriptor.id,
-        ...(importedReasoningEffort(args, descriptor) ? { reasoningEffort: importedReasoningEffort(args, descriptor) } : {}),
+        ...importedLaunchSettings(args, descriptor),
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-      });
+      }, { anyLane: true });
       createdSessionId = created.id;
       managed = ensureManagedSession(created.id);
       forkedId = await withOpenCodeClient(managed, async (client) => {
@@ -74074,6 +74284,36 @@ export function createAgentChatService(args: {
       await dropCreated();
       throw error;
     }
+  };
+
+  /**
+   * An import opens the chat with the access of its source or the project. An
+   * agent may not start a chat with more access than its own, so this caps it,
+   * as chat creation does. The mark keeps it capped: a cloud computer gives
+   * full access to each Codex chat that a person started. True when it changed
+   * the access. A chat that cannot be capped is not left behind.
+   */
+  const capImportedChatAccess = async (sessionId: string, ceiling: PermissionLevel | null): Promise<boolean> => {
+    if (!ceiling || ceiling === "full-auto") return false;
+    const managed = ensureManagedSession(sessionId);
+    managed.session.agentLaunched = true;
+    const clamp = permissionCeilingClamp(managed.session, ceiling);
+    if (!clamp) {
+      persistChatState(managed);
+      return false;
+    }
+    try {
+      await updateSession({ sessionId, ...clamp.patch });
+      if (permissionCeilingClamp(ensureManagedSession(sessionId).session, ceiling)) {
+        throw new Error(`The imported chat could not be held to "${permissionLevelLabel(ceiling)}" access.`);
+      }
+    } catch (error) {
+      await deleteSession({ sessionId }).catch((cleanupError) => {
+        logger.warn("agent_chat.external_import_cleanup_failed", { sessionId, error: getErrorMessage(cleanupError) });
+      });
+      throw error;
+    }
+    return true;
   };
 
   /**
@@ -74138,6 +74378,7 @@ export function createAgentChatService(args: {
       sourceReasoningEffort: typeof args.sourceReasoningEffort === "string" && args.sourceReasoningEffort.trim()
         ? args.sourceReasoningEffort.trim()
         : null,
+      ...(args.sourcePermissionMode ? { sourcePermissionMode: args.sourcePermissionMode } : {}),
     };
     const importedAt = Date.now();
     const recovered = internalOptions?.recovery;
@@ -74347,6 +74588,7 @@ export function createAgentChatService(args: {
     const result = await importExternalChatSessionWithOptions(args, undefined, {
       recovery: { envelopes: withRecoveredHistoryEnd(history.events), replay: source.replay },
     });
+    await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
     if (parentSessionId) {
       try {
         // The link is made after the old turns are written, so none of them is
@@ -74373,10 +74615,14 @@ export function createAgentChatService(args: {
     };
   };
 
-  const importExternalChatSession = (
+  const importExternalChatSession = async (
     args: AgentChatImportExternalSessionArgs,
     reopen?: ImportReopenSource,
-  ): Promise<AgentChatImportExternalSessionResult> => importExternalChatSessionWithOptions(args, reopen);
+  ): Promise<AgentChatImportExternalSessionResult> => {
+    const result = await importExternalChatSessionWithOptions(args, reopen);
+    const capped = await capImportedChatAccess(result.chatSessionId, args.permissionCeiling ?? null);
+    return capped ? { ...result, chatSummary: await getSessionSummary(result.chatSessionId) ?? result.chatSummary } : result;
+  };
 
   const materializePastedTextPrompt = async <T extends {
     sessionId: string;
@@ -74925,9 +75171,10 @@ export function createAgentChatService(args: {
     const cleanAutoTitleSeed = autoTitleSeed ? stripAttachmentTokens(autoTitleSeed).trim() : "";
     if (!managed.autoTitleSeed && (cleanAutoTitleSeed || titleImagePaths.length > 0)) {
       managed.autoTitleSeed = cleanAutoTitleSeed || ATTACHED_IMAGE_TITLE_SEED;
-      // A chat the person or its runtime already named gets no title call, so
-      // its opening turn still writes a status line.
-      managed.statusLineCoveredByTitle = !sessionIsManuallyNamed(managed)
+      // A chat the person or its runtime already named, or a CTO's or scout's,
+      // gets no title call, so its opening turn still writes a status line.
+      managed.statusLineCoveredByTitle = !managed.session.identityKey
+        && !sessionIsManuallyNamed(managed)
         && !managed.runtimeTitleAdopted
         && !cursorOwnsSessionName(managed.session.cursorCloudAgentId);
       void maybeAutoTitleSession(managed, {
@@ -83663,6 +83910,8 @@ export function createAgentChatService(args: {
     releasingHeldSteer?: boolean;
     rerunToken?: symbol;
     pendingTurnStart?: PendingTurnStartHandle;
+    /** The send was accepted, then its provider refused the turn. Does not delay or change acceptance. */
+    onDispatchFailed?: () => void;
     /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
     scoutWakeGated?: boolean;
     /** Internal override used by brief handoffs so auto-titling reads the brief/note instead of boilerplate display text. */
@@ -83789,6 +84038,7 @@ export function createAgentChatService(args: {
       /** `rerunLastTurn`'s token: lets its own resend past its lock. */
       rerunToken?: symbol;
       pendingTurnStart?: PendingTurnStartHandle;
+      onDispatchFailed?: () => void;
       scoutWakeGated?: boolean;
       autoTitleSeedOverride?: string | null;
     },
@@ -84179,7 +84429,8 @@ export function createAgentChatService(args: {
       if (options?.releasingHeldSteer || (args.metadata?.agentRelay && args.metadata.plainPrompt)) throw new Error(reason);
       // A card's hidden answer: its caller keeps the card open with the answer.
       if (args.metadata?.pendingInputAnswer) throw new Error(reason);
-      if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report") {
+      if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report"
+        || args.metadata?.hostContinuation?.reason === "event_wait") {
         if (retryable) throw new ScheduledWakeRetryableRefusalError(reason);
         throw new Error(reason);
       }
@@ -84548,6 +84799,7 @@ export function createAgentChatService(args: {
       });
       rejectDispatch?.(error instanceof Error ? error : new Error(String(error)));
       emitDispatchedSendFailure(prepared, error);
+      options?.onDispatchFailed?.();
     }).finally(() => {
       activeTurnStart?.release();
       if (prepared.managed.turnAcceptedAt === turnAcceptedAt) clearTurnAccepted(prepared.managed);
@@ -86967,6 +87219,11 @@ export function createAgentChatService(args: {
         metadata,
       });
     }
+    // A match remains durable until we can start a fresh turn, even for
+    // Scouts whose normal live-message path may interrupt a cloud run.
+    if (metadata?.hostContinuation?.reason === "event_wait" && (activeTarget || awaitingInputBefore || managed.turnAcceptedAt || hasTurnStartInFlight(sessionId))) {
+      throw new ChatWakeDeferredError(sessionId);
+    }
     const wakeNeedsQueue = normalizedKind === "wake"
       && !isSpawnCompletion
       && !ctoIdentityTarget
@@ -87143,6 +87400,9 @@ export function createAgentChatService(args: {
     }
 
     const pendingTurnStart = claimPendingTurnStartHandle(sessionId);
+    // Bound to this send, not read from the metadata: a later Retry re-sends
+    // the same metadata and must not change how the wake itself ended.
+    const eventWaitId = metadata?.hostContinuation?.reason === "event_wait" ? metadata.hostContinuation.eventWaitId : undefined;
     try {
       await sendMessage(
         {
@@ -87153,7 +87413,10 @@ export function createAgentChatService(args: {
           metadata,
           ...sentByUserField,
         },
-        { awaitDispatch: false, pendingTurnStart, scoutWakeGated: true },
+        {
+          awaitDispatch: false, pendingTurnStart, scoutWakeGated: true,
+          ...(eventWaitId ? { onDispatchFailed: () => failDispatchedEventWait(sessionId, eventWaitId) } : {}),
+        },
       );
     } finally {
       if (!pendingTurnStart.handedOff) pendingTurnStart.release();
@@ -89801,6 +90064,7 @@ export function createAgentChatService(args: {
       const canonicalLaneId = await resolvePrimaryIdentityLane();
       if (canonicalLaneId && managed.session.laneId !== canonicalLaneId) {
         sessionService.updateMeta({ sessionId, laneId: canonicalLaneId });
+        stopAutoSaveSession(sessionId);
         managedSessions.delete(sessionId);
         managed = ensureManagedSession(sessionId);
       }
@@ -91685,7 +91949,8 @@ export function createAgentChatService(args: {
       ...(() => {
         const parentId = (liveSession?.orchestrationParentSessionId ?? persisted?.orchestrationParentSessionId)?.trim();
         if (!parentId) return {};
-        return { orchestrationParentReachable: scope.parentChatExists(parentId) };
+        const reachable = scope.parentChatExists(parentId);
+        return { orchestrationParentReachable: reachable, ...(reachable ? scope.parentIdentity(parentId) : {}) };
       })(),
     } satisfies AgentChatSessionSummary;
   };
@@ -92128,6 +92393,135 @@ export function createAgentChatService(args: {
     ownedElsewhere: chatOwnedByAnotherBrain(sessionId) ? true : null,
     crossMachineHandoff: readCrossMachineMove(sessionId)?.record,
   });
+  const readEventWaitPr = async (fullName: string, number: number) => {
+    const repo = await githubService?.detectRepo?.();
+    if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
+      throw new Error("Connect this chat's GitHub repository.");
+    }
+    const { data } = await githubService.apiRequest<{ merged: boolean; state: string; base: { ref: string } }>({
+      method: "GET", path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls/${number}`, repo,
+    });
+    return { merged: data.merged, closed: data.state === "closed", targetBranch: data.base.ref };
+  };
+
+  const eventWaitApi: EventWaitApi = {
+    async createEventWait(input) {
+      const assertActive = () => {
+        const row = sessionService.get(input.sessionId);
+        if (serviceDisposed || !row || row.archivedAt || !isSchedulableAgentSession(row)) throw new Error("Choose an active chat or tracked agent CLI.");
+        assertChatNotMovedAway(input.sessionId, "chat_wait");
+        assertChatNotMovingAway(input.sessionId, "chat_wait");
+        return row;
+      };
+      const row = assertActive();
+      const automation = getAutomationService?.();
+      if (!automation?.eventWaits) throw new Error("This runtime cannot receive relay events.");
+      const delivery = automation.getIngressStatus?.().delivery;
+      if (input.event.startsWith("linear.") && !delivery?.linear.ready) throw new Error("Connect Linear events in Automations settings.");
+      const github = input.event.startsWith("github.");
+      if (github && delivery?.github.via !== "github-relay") throw new Error("Connect the GitHub relay for this project before waiting.");
+      const repo = github ? await githubService?.detectRepo?.() : null;
+      return automation.eventWaits.arm(input, {
+        assertActive,
+        title: row.title ?? undefined,
+        repo: repo ? `${repo.owner}/${repo.name}` : undefined,
+        readPr: repo ? number => readEventWaitPr(`${repo.owner}/${repo.name}`, number) : undefined,
+      });
+    },
+    listEventWaits: (input) => getAutomationService?.()?.eventWaits?.list(input) ?? [],
+    cancelEventWait(input) {
+      const registry = getAutomationService?.()?.eventWaits;
+      if (!registry) throw new Error("Event waits are unavailable here.");
+      return registry.cancel(input);
+    },
+  };
+
+  const hostDefersWake = () => Boolean(turnStartRefusal?.())
+    || diskPressureMonitor?.canPerform("chat_turn").allowed === false;
+
+  const deferEventWait = (sessionId: string) => {
+    const managed = managedSessions.get(sessionId);
+    return serviceDisposed || hostDefersWake() || chatMoveSending(sessionId) || chatOwnedByAnotherBrain(sessionId)
+      || scheduledWorkScheduler?.isSessionPaused(sessionId)
+      || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true
+      || (managed && (managed.session.status === "active" || managed.turnAcceptedAt || childNoteBlocked(managed)))
+      || hasTurnStartInFlight(sessionId) || scoutWakeChain.paused(sessionId);
+  };
+
+  /**
+   * An accepted wake whose provider then refused the turn. The wait ends as
+   * failed. It is never sent again: the message may already be in the chat,
+   * and the send ledger would answer a repeat as delivered.
+   */
+  function failDispatchedEventWait(sessionId: string, waitId: string): void {
+    // A closing service stops its own starts, which is not a refused turn.
+    if (serviceDisposed) return;
+    try {
+      getAutomationService?.()?.eventWaits?.dispatchFailed(waitId);
+    } catch (error) {
+      logger.warn("agent_chat.event_wait_dispatch_failure_not_recorded", { sessionId, waitId, error: getErrorMessage(error) });
+    }
+  }
+
+  const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled" | "pending"> => {
+    const { sessionId } = wait;
+    const row = sessionService.get(sessionId);
+    if (!row || row.archivedAt || !isSchedulableAgentSession(row)) return "cancelled";
+    if (!chatAutoAdoptable(sessionId, readPersistedStateReadOnly(sessionId), { quiet: true })) return "deferred";
+    const cli = isTrackedAgentCliSession(sessionId);
+    if (recovering) {
+      // A CLI has no durable acknowledgement. Never type twice after an
+      // uncertain crash. Ordinary chat messages have a transcript receipt.
+      if (cli) throw new Error("Interrupted during terminal delivery. Check the terminal before retrying.");
+      const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
+      const received = ({ event }: AgentChatEventEnvelope) => event.type === "user_message"
+        && (event.clientSendId === wait.id || event.metadata?.hostContinuation?.eventWaitId === wait.id);
+      if (log.envelopes.some(received)) return "delivered";
+      if (log.truncated) {
+        // Only crash recovery takes this path. Scan older windows down to the
+        // arm time rather than assuming a long chat missed (or took) its wake.
+        const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
+        if (!transcriptPath) throw new Error("Cannot verify delivery. Check chat history.");
+        let beforeOffset = log.startOffset;
+        while (beforeOffset > 0 && !serviceDisposed) {
+          const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
+          if (page.envelopes.some(received)) return "delivered";
+          if (page.envelopes.some(entry => entry.timestamp < wait.createdAt)) break;
+          if (page.startOffset >= beforeOffset) throw new Error("Cannot verify delivery. Check chat history.");
+          beforeOffset = page.startOffset;
+        }
+      }
+    }
+    if (deferEventWait(sessionId)) return "deferred";
+    if (getCrossMachineMoveLock(sessionId, "chat_wait")) throw new Error("Chat moved. Recreate this event wait on its new machine.");
+    if (!cli && ensureTurnSignIn) {
+      const session = managedSessions.get(sessionId)?.session ?? readPersistedState(sessionId);
+      // As with scheduled work, a failed credential refresh can leave a usable
+      // local login. The normal send path still enforces sign-in and limits.
+      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null)
+        .catch((error: unknown) => logger.warn("agent_chat.wait_sign_in_check_failed", { sessionId, error: getErrorMessage(error) }));
+      const current = sessionService.get(sessionId);
+      if (!current || current.archivedAt) return "cancelled";
+      if (deferEventWait(sessionId)) return "deferred";
+    }
+    const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
+    const text = `Event wait satisfied: ${facts}. ${wait.prompt ?? wait.title}`;
+    try {
+      const result = await deliverWakeToSession({
+        sessionId, text, kind: "wake", clientSendId: wait.id,
+        metadata: { hostContinuation: { reason: "event_wait", eventWaitId: wait.id } },
+      });
+      // Terminal input has no chat receipt. For a chat, acceptance can
+      // precede even the first user message by a provider sign-in.
+      return !cli && result === "delivered" ? "pending" : result;
+    } catch (error) {
+      if (error instanceof ScheduledWakeRetryableRefusalError) return "deferred";
+      if (error instanceof ChatWakeDeferredError || error instanceof ChatRuntimeOwnedElsewhereError
+        || error instanceof ScoutWakeChainPausedError || isHeldForChatMove(error)) return "deferred";
+      throw error;
+    }
+  };
+
   const chatWaitRegistry = createChatWaitRegistry({
     logger,
     db: db ?? null,
@@ -92820,45 +93214,20 @@ export function createAgentChatService(args: {
     ctoAccountCopyHooks = hooks;
   };
 
-  const getSessionIdentityKey = async (sessionId: string): Promise<AgentChatIdentityKey | null> => {
+  /**
+   * Whose chat this is when it is never a Work row (`isHiddenFromWork`): the
+   * CTO's, a scout's or a side chat; null for a Work chat. Read without
+   * summarizing it, for a chat outside the list's window or whose summary
+   * could not be read.
+   */
+  const getHiddenChatMarker = async (sessionId: string): Promise<HiddenChatMarker | null> => {
     await scheduledWorkReady;
     const trimmed = sessionId.trim();
     if (!trimmed.length) return null;
     const row = sessionService.get(trimmed);
     if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.identityKey || readPersistedStateReadOnly(trimmed)?.identityKey || null;
-  };
-
-  /**
-   * The main chat a side chat belongs to, read like `getSessionIdentityKey`:
-   * the session list hides a side chat that falls outside its window by this,
-   * without summarizing it.
-   */
-  const getSessionSideChatParentId = async (sessionId: string): Promise<string | null> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return null;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return null;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    return liveSession?.sideChatParentSessionId || readPersistedStateReadOnly(trimmed)?.sideChatParentSessionId || null;
-  };
-
-  /**
-   * Single-read visibility check for session projection (`chatSessionProjection.ts`):
-   * true when the chat is either an identity chat (e.g. CTO) or a side chat.
-   */
-  const isSessionHiddenFromList = async (sessionId: string): Promise<boolean> => {
-    await scheduledWorkReady;
-    const trimmed = sessionId.trim();
-    if (!trimmed.length) return false;
-    const row = sessionService.get(trimmed);
-    if (!row || !isChatToolType(row.toolType)) return false;
-    const liveSession = managedSessions.get(trimmed)?.session ?? null;
-    if (liveSession?.identityKey || liveSession?.sideChatParentSessionId) return true;
-    const persisted = readPersistedStateReadOnly(trimmed);
-    return Boolean(persisted?.identityKey || persisted?.sideChatParentSessionId);
+    return hiddenChatMarker(managedSessions.get(trimmed)?.session ?? {})
+      ?? hiddenChatMarker(readPersistedStateReadOnly(trimmed) ?? {});
   };
 
   /**
@@ -94600,52 +94969,65 @@ export function createAgentChatService(args: {
     && (managed.lastModelStepAt ?? 0) > (managed.cardStepEndsAt ?? 0);
 
   /**
-   * Every chat with work in hand, for the cloud busy list (`decideCloudBusy`):
-   * whether it is stopped waiting on a person, and when it last moved.
+   * Work goes on behind an open card: the main agent waits for the person, and
+   * its subagents, workflows or background shells still run. A subagent that
+   * raised a card of its own waits too, so it is not counted.
    */
-  const listBusyFacts = (): Array<{ sessionId: string; waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> => {
-    const facts: Array<{ sessionId: string; waitingOnPerson: boolean; lastActivityAt: number; automation: boolean }> = [];
-    for (const managed of managedSessions.values()) {
-      if (managed.closed || managed.deleted) continue;
-      const cardOpen = hasLivePendingInput(managed);
-      const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
-      if (
-        !cardOpen
-        && managed.session.status !== "active"
-        && !hasRuntimeActiveWorkload(managed.runtime)
-        && !turnDiffSummariesInFlight.has(managed.session.id)
-      ) continue;
-      // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
-      const automation = managed.session.surface === "automation" || Boolean(managed.session.automationRunId);
-      facts.push({ sessionId: managed.session.id, waitingOnPerson, lastActivityAt: managed.lastActivityTimestamp, automation });
+  const worksBehindOpenCard = (managed: ManagedChatSession): boolean => {
+    const running = runtimeBackgroundWorkCount(managed.runtime);
+    if (running === 0) return false;
+    const waiting = new Set<string>();
+    for (const request of collectPendingInputRequests(managed)) {
+      if (request.subagent && subagentCardIsLive(managed, request)) waiting.add(request.subagent.key);
     }
-    return facts;
+    return running > waiting.size;
+  };
+
+  type BusyFact = { sessionId: string; waitingOnPerson: boolean; backgroundWork: boolean; lastActivityAt: number; automation: boolean };
+
+  /** One chat's work in hand (`listBusyFacts`), or null when it has none. */
+  const busyFactOf = (managed: ManagedChatSession): BusyFact | null => {
+    if (managed.closed || managed.deleted) return null;
+    const cardOpen = hasLivePendingInput(managed);
+    if (
+      !cardOpen
+      && managed.session.status !== "active"
+      && !hasRuntimeActiveWorkload(managed.runtime)
+      && !turnDiffSummariesInFlight.has(managed.session.id)
+    ) return null;
+    const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
+    return {
+      sessionId: managed.session.id,
+      waitingOnPerson,
+      backgroundWork: waitingOnPerson && worksBehindOpenCard(managed),
+      lastActivityAt: managed.lastActivityTimestamp,
+      // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
+      automation: managed.session.surface === "automation" || Boolean(managed.session.automationRunId),
+    };
   };
 
   /**
+   * Every chat with work in hand, for the cloud busy list (`decideCloudBusy`):
+   * whether it is stopped waiting on a person, whether work runs behind that
+   * card all the same, and when it last moved.
+   */
+  const listBusyFacts = (): BusyFact[] =>
+    [...managedSessions.values()].map(busyFactOf).filter((fact) => fact !== null);
+
+  /**
    * Whether any chat has active, non-stale agent work that justifies holding
-   * an OS keep-awake lock (`brainKeepAwakeService`). Reuses `listBusyFacts()`'s
-   * `waitingOnPerson` distinction so chats paused waiting for a human to click
-   * Approve or answer a question — or silent past `SESSION_STALE_AFTER_MS` —
-   * release `caffeinate` / `SetThreadExecutionState` / `systemd-inhibit`.
+   * an OS keep-awake lock (`brainKeepAwakeService`). A chat paused on a card
+   * with nothing at work behind it, or silent past `SESSION_STALE_AFTER_MS`,
+   * releases `caffeinate` / `SetThreadExecutionState` / `systemd-inhibit`.
    */
   const hasKeepAwakeWorkloads = (): boolean => {
     const now = Date.now();
     for (const managed of managedSessions.values()) {
       if (managed.closed || managed.deleted) continue;
-      const cardOpen = hasLivePendingInput(managed);
-      const waitingOnPerson = cardOpen && !worksPastOpenCard(managed);
-      if (waitingOnPerson) continue;
-      if (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) return true;
-      if (
-        !cardOpen
-        && managed.session.status !== "active"
-        && !hasRuntimeActiveWorkload(managed.runtime)
-        && !turnDiffSummariesInFlight.has(managed.session.id)
-      ) continue;
-      if (Number.isFinite(managed.lastActivityTimestamp) && now - managed.lastActivityTimestamp >= SESSION_STALE_AFTER_MS) {
-        continue;
-      }
+      const fact = busyFactOf(managed);
+      if (!fact?.waitingOnPerson && (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id))) return true;
+      if (!fact || (fact.waitingOnPerson && !fact.backgroundWork)) continue;
+      if (Number.isFinite(fact.lastActivityAt) && now - fact.lastActivityAt >= SESSION_STALE_AFTER_MS) continue;
       return true;
     }
     return false;
@@ -94801,6 +95183,7 @@ export function createAgentChatService(args: {
     teardownRuntime(managed, "ended_session");
     managed.deleted = true;
     flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${sessionId}.jsonl`));
+    stopAutoSaveSession(sessionId);
     managedSessions.delete(sessionId);
     quietTurnHandler.forget(sessionId);
     chatFallbackChains.forgetFailureRetry(sessionId);
@@ -94818,6 +95201,15 @@ export function createAgentChatService(args: {
     resolvedTranscriptPathBySession.delete(sessionId);
     forgetCursorCloudHydrationState(sessionId);
     forgetDevinCloudAttentionState(sessionId);
+  };
+
+  const hasRunningTurnForLane = (laneId: string): boolean => {
+    for (const managed of managedSessions.values()) {
+      if (managed.closed || managed.deleted || !managedSessionBelongsToLane(managed, laneId)) continue;
+      if (sessionTurnRunning(managed) || managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)
+        || activeAutoSaveSessions.get(laneId)?.has(managed.session.id)) return true;
+    }
+    return false;
   };
 
   const countActiveForLane = (laneId: string): number => {
@@ -94898,6 +95290,7 @@ export function createAgentChatService(args: {
     let released = 0;
     for (const [sessionId, tombstone] of held) {
       if (managedSessions.get(sessionId) !== tombstone) continue;
+      stopAutoSaveSession(sessionId);
       managedSessions.delete(sessionId);
       released += 1;
     }
@@ -96149,6 +96542,13 @@ export function createAgentChatService(args: {
       if (args.identityKey === "cto" && managed.session.laneId !== canonicalLaneId) {
         managed.session.laneId = canonicalLaneId;
         sessionService.updateMeta({ sessionId: managed.session.id, laneId: canonicalLaneId });
+      }
+      // Older builds named this chat after a message it was sent; that name goes.
+      if (
+        !sessionIsManuallyNamed(managed)
+        && hasCustomChatSessionTitle(sessionService.get(managed.session.id)?.title, managed.session.provider)
+      ) {
+        persistSessionTitleMetadata(managed, defaultChatSessionTitle(managed.session.provider), false);
       }
       managed.session.capabilityMode = inferCapabilityMode(managed.session.provider);
       if (args.reasoningEffort) {
@@ -99816,6 +100216,7 @@ export function createAgentChatService(args: {
       try {
         // Its per-chat webhook posts `chat.deleted` once and ends (`chatWebhookRegistry.ts`).
         if (!deleteOptions.localOnly) chatWebhooks?.chatDeleted(trimmedSessionId);
+        getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
         if (!deleteOptions.localOnly && deletedCliChat) onChatDeleted?.(trimmedSessionId, deletedCliChat, { surface: "cli" });
       } catch (error) {
         logger.warn("agent_chat.on_deleted_failed", { sessionId: trimmedSessionId, error: getErrorMessage(error) });
@@ -99987,6 +100388,7 @@ export function createAgentChatService(args: {
       const flushed = await awaitDeleteStep(trimmedSessionId, "transcript_flush", transcriptFlush, DELETE_TRANSCRIPT_FLUSH_TIMEOUT_MS);
       if (!flushed.finished) lateTranscriptFlush = transcriptFlush;
       teardownRuntime(managed, "ended_session");
+      stopAutoSaveSession(trimmedSessionId);
       managedSessions.delete(trimmedSessionId);
       clearAcceptedStartWatch(trimmedSessionId);
       claudePluginUi.end(trimmedSessionId);
@@ -100088,6 +100490,7 @@ export function createAgentChatService(args: {
     }
 
     sessionService.deleteSession(trimmedSessionId);
+    getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
     // `localOnly`: the row goes, but the account's saved copy of the chat stays.
     try {
@@ -100175,6 +100578,7 @@ export function createAgentChatService(args: {
       teardownRuntime(archivedManaged, "idle_ttl");
     }
     sessionService.archiveSession(trimmedSessionId);
+    getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");
   };
@@ -100225,6 +100629,9 @@ export function createAgentChatService(args: {
     if (crossMachineHandoffSweepTimer) clearTimeout(crossMachineHandoffSweepTimer);
     crossMachineHandoffSweepTimer = null;
     hostSleepChips.dispose();
+    daexAutoSave.stopAllPeriodicAutoSaves();
+    activeAutoSaveSessions.clear();
+    lastAutoSaveNotes.clear();
     clearInterval(sessionCleanupTimer);
     releaseAllDraftWarmups("shutdown");
     quietTurnHandler.dispose();
@@ -107703,6 +108110,8 @@ export function createAgentChatService(args: {
       // destination recreated is cancelled here once it lands (`onMoveOutcome`)
       // instead of running on both machines, and a failed move fires it here.
       if (chatMoveSending(schedule.sessionId)) return true;
+      // Its session, a chat or a CLI, may be deleted in a moment: the row stays armed for the scheduler's next try.
+      if (timedWorkHold?.(schedule.sessionId)) return true;
       // Continue chats after restarts fires every cut-off chat at startup;
       // each one starts a provider process. A few at a time: the rest wait
       // for the scheduler's next retry (the same quiet hold as a busy chat).
@@ -107732,9 +108141,7 @@ export function createAgentChatService(args: {
       if (!chatAutoAdoptable(schedule.sessionId, undefined, { quiet: true })) return true;
       // Low disk refuses every turn until it clears. Wait quietly here: firing
       // would post the refusal into the chat on every retry.
-      if (diskPressureMonitor?.canPerform("chat_turn").allowed === false) return true;
-      // A computer that the server deletes now refuses every turn: wait quietly, the same way.
-      if (turnStartRefusal?.()) return true;
+      if (hostDefersWake()) return true;
       const liveManaged = managedSessions.get(schedule.sessionId);
       // A mirrored Droid loop is still Droid's own while this chat's Droid
       // process lives: its daemon sends the prompt itself. DAEX sends it only
@@ -108326,6 +108733,9 @@ ${schedule.prompt}`
       return store ? nextWakeableDraftFireAt(store, localDraftMachineKey(), nowMs, minAt) : null;
     },
     deliver: async (entry) => {
+      const targetSessionId = entry.targetSessionId ?? null;
+      await timedWorkHold?.(targetSessionId);
+      if (timedWorkHold?.(targetSessionId)) return { status: "skipped", error: "This chat is being deleted." };
       const store = draftDb();
       // Claim before sending: only the runtime whose flip matched a row
       // delivers it, so an overlapping sweep or a restart cannot send twice.
@@ -108606,7 +109016,9 @@ ${schedule.prompt}`
     const preview = { session, laneWorktreePath };
     const cwd = laneWorktreePath;
     const skillRoots = adePromptAgentSkillRoots({ cwd });
-    const cliGuidance = buildAdeCliAgentGuidance(skillRoots);
+    const cliGuidance = buildAdeCliAgentGuidance(skillRoots, {
+      codeHostKind: resolveCodeHostKindForCwd(cwd),
+    });
     const lineage = buildAdeSessionLineageGuidance(session, spawnSelfReportOpts(session));
     const harnessArgs = {
       cwd,
@@ -109519,6 +109931,11 @@ ${schedule.prompt}`
     countTurnsOfProvider,
     mcpRegistryChatStatus,
     waitFor: chatWaitRegistry.waitFor,
+    ...eventWaitApi,
+    notifyEventWaitChange: (sessionId: string) => emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", eventWaitsChanged: true }),
+    readEventWaitPr,
+    deliverEventWait,
+    eventWaitFilters: () => getAutomationService?.()?.eventWaits?.filters() ?? [],
     armWait: chatWaitRegistry.arm,
     listWaits: chatWaitRegistry.list,
     cancelWait: chatWaitRegistry.cancel,
@@ -109654,9 +110071,7 @@ ${schedule.prompt}`
       managed.handBackWakeNote = note;
       startHandBackWake(managed);
     },
-    getSessionIdentityKey,
-    getSessionSideChatParentId,
-    isSessionHiddenFromList,
+    getHiddenChatMarker,
     getSessionOrchestrationParentId,
     /** The current turn's start, or the latest one's. Null when none ran in this process. */
     getTurnStartedAt: (sessionId: string): string | null => {
@@ -109681,6 +110096,7 @@ ${schedule.prompt}`
       for (const envelope of envelopes) recordChatEventInHistory(envelope);
     },
     countActiveForLane,
+    hasRunningTurnForLane,
     listArchivedWorkingChats,
     persistChatRecordsForLane,
     disposeForLane,

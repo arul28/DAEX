@@ -510,6 +510,14 @@ first on-screen row in place while scrolled up; leaving a chat saves the first
 visible row and offset; older history loads near the top (local chats
 background-fill after 1.5 s; remote chats only on demand).
 
+A window holds at most 32 MB (`MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES`). The
+background fill stops there. Any other older page makes room by dropping the
+newest rows, but only rows more than two viewports below the view
+(`olderPageMayDrop`, asked with the list's `roomFrom`); else the page is refused
+and the thread stays as it is. A turn of many megabytes folds to one row, so
+the top and the end of a full window can be on screen together. A jump to an
+older message passes no `roomFrom` and may leave the live tail.
+
 When a row resizes, the reader's place is held by an element at the top of
 the view, taken when scrolling settles (`captureReaderAnchor`): the view moves
 by exactly how far it moved, so growth above it (an image loading) keeps the

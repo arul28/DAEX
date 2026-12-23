@@ -827,7 +827,7 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
   @ViewBuilder
   private var pullRequestButton: some View {
     if let pullRequest {
-      Button("PR #\(pullRequest.githubPrNumber)", systemImage: "arrow.triangle.pull") {
+      Button(String("PR #\(pullRequest.githubPrNumber)"), systemImage: "arrow.triangle.pull") {
         onOpenPullRequest(pullRequest)
       }
     } else {

@@ -280,7 +280,7 @@ struct CloudHero: View {
           if waiting.leftMilli > 0 {
             waitingBalance(waiting.leftMilli, words: words)
           } else {
-            Text("Free \(words.unit) with GitHub")
+            Text("Verify your account for free \(words.unit)")
               .font(.system(size: 13))
               .foregroundStyle(CloudBrandColor.skyText2)
           }

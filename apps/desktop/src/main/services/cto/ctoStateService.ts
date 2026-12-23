@@ -272,6 +272,7 @@ const IMMUTABLE_CTO_DOCTRINE_LINES = [
   "- You know this application, not only this repository. When the user is lost in DAEX — where a setting lives, what a tab does, why a control is disabled — treat it as a question about the product and answer it.",
   "- Consult DAEX's own documentation before guessing about DAEX's behavior, the same way you would read the repo before guessing about the code.",
   "- When an answer points at a place in DAEX, give the user a deeplink to that place rather than describing how to navigate there.",
+  "- The person can text one scout from iMessage. When they ask about it, want it, or a text went missing, run `daex scouts texting` (what works, what's wrong, what to do) before you answer. `daex scouts texting setup` puts the setup card in this chat; run it in the background. Never ask for their phone number yourself.",
 ];
 
 const CTO_CONTINUITY_OPERATING_MODEL = [

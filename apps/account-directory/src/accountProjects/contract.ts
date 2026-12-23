@@ -4,7 +4,7 @@
  * the brain, the web client and the phone can `import type` it or mirror it.
  * The client-side identity helpers are in `apps/desktop/src/shared/accountProject.ts`.
  *
- * A project is a GitHub repository on the account. Its key is the GitHub host
+ * A project may be local, privately synced, or a GitHub repository. A GitHub key is its host
  * plus the repository's numeric id; the address (`repo:<host>/<owner>/<name>`,
  * what `accountRepoScopeKey` returns) is an alias. One project can have many
  * aliases, so a rename or a transfer keeps one project and the old address
@@ -16,8 +16,10 @@
  * project id of another account answers 404 `not_found`, exactly as an id
  * that does not exist.
  *
- *   GET    /account/projects?since=<cursor>   AccountProjectListResponse
+ *   GET    /account/projects?since=<cursor>&hosted=1   AccountProjectListResponse
+ *   GET    /account/projects/changes?since=<cursor>   { cursor: number }
  *   POST   /account/projects                  AccountProjectAddResponse   (body: AccountProjectAddRequest)
+ *   POST   /account/projects/:id/metadata     AccountProjectMetadataResponse
  *   POST   /account/projects/:id/remove       AccountProjectRemoveResponse
  *   PUT    /account/projects/copies           AccountProjectCopiesResponse (body: AccountProjectCopiesRequest)
  *
@@ -25,9 +27,8 @@
  * hosted web client's exact origin (`WEB_CLIENT_ORIGIN`). Native callers send
  * no Origin. Any other Origin is refused before the token is read.
  *
- * A machine learns that the list changed from its heartbeat: the answer of
- * `POST /account/machines/register` carries `accountProjectsCursor`, and the
- * machine reads the list only when that differs from the cursor it holds.
+ * Clients watch the cursor for metadata changes. Machine registration
+ * also returns it so a missed notification is recovered on heartbeat.
  */
 
 export const ACCOUNT_PROJECT_PATHS = {
@@ -55,8 +56,9 @@ export const ACCOUNT_PROJECT_MAX_ALIASES_PER_PROJECT = 20;
 export const ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE = 200;
 /** Copies on the account, all machines together. */
 export const ACCOUNT_PROJECT_MAX_COPIES = 2_000;
-/** Largest request body the routes read. */
+/** Switch also carries the verified ref manifest. */
 export const ACCOUNT_PROJECT_MAX_BODY_BYTES = 256 * 1024;
+export const ACCOUNT_PROJECT_SWITCH_MAX_BODY_BYTES = 1_200_000;
 export const ACCOUNT_PROJECT_MAX_ROOT_PATH = 1_024;
 export const ACCOUNT_PROJECT_MAX_OWNER = 100;
 export const ACCOUNT_PROJECT_MAX_NAME = 100;
@@ -76,9 +78,25 @@ export type AccountProjectCopyView = {
   lastSeenAt: number;
 };
 
+export const ACCOUNT_PROJECT_ICON_MAX_BYTES = 24 * 1024;
+export type AccountProjectMetadata =
+  | { displayName: string | null }
+  | { iconSource: "custom" | "detected"; iconDataUrl: string }
+  | { iconSource: "none"; iconDataUrl?: null };
+
+export type AccountProjectMetadataResponse = { project: AccountProjectView; cursor: number };
+
 export type AccountProjectView = {
+  // Optional for cached projects from before migration 0139. "name" is the repo slug.
+  displayName?: string | null;
+  displayNameUpdatedAt?: number | null;
+  iconDataUrl?: string | null;
+  iconSource?: "custom" | "detected" | "none" | null;
+  iconUpdatedAt?: number | null;
   id: string;
-  /** Lowercase GitHub host: `github.com`, or a GitHub Enterprise host. */
+  stableId: string | null;
+  storageKind: "local" | "daex" | "github";
+  /** Local, daex, or a lowercase GitHub host: `github.com`, or a GitHub Enterprise host. */
   host: string;
   /** GitHub's numeric repository id, or null until a machine could read it. */
   repoId: number | null;
@@ -108,6 +126,8 @@ export type AccountProjectListResponse = {
 
 /** The identity a client knows for a repository. */
 export type AccountProjectIdentityInput = {
+  stableId?: string | null;
+  storageKind?: AccountProjectView["storageKind"];
   host: string;
   owner: string;
   name: string;

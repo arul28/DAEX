@@ -63,13 +63,14 @@ import { claimAppZoomCommands } from "../../lib/appZoomCommands";
 import {
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   getLinkOpenMode,
+  openExternalUrl,
   refreshLinkOpenMode,
+  remoteMachineForLoopbackLink,
   setLinkOpenMode,
   type OpenBuiltInBrowserDetail,
 } from "../../lib/openExternal";
-import { takeHeldBrowserLinkOpens } from "../../lib/pendingBrowserLinkOpens";
+import { takeHeldBrowserLinkOpens, type PendingBrowserLinkOpen } from "../../lib/pendingBrowserLinkOpens";
 import { useLaneDevServers } from "../../lib/laneDevServers";
-import { pinKey } from "../../state/pinKey";
 import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { showToast } from "../app/toast/toastStore";
 import { useChatMachineLanes, useChatRuntimeScope, useChatRuntimeScopeForPin } from "./ChatRuntimeScope";
@@ -154,7 +155,7 @@ import {
   cropBrowserScreenshot,
   pointerToCapturePoint,
 } from "./browser/browserCapture";
-import { isInParkedSurface } from "../../lib/parkedSurface";
+import { isInParkedSurface, observeSurfaceUnparked } from "../../lib/parkedSurface";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useTicker } from "../../lib/ticker";
@@ -1407,16 +1408,22 @@ export function ChatBuiltInBrowserPanel({
   }, [navigateToUrl]);
 
   /**
-   * A `localhost` link clicked in a chat or terminal on this pane's machine.
+   * A link clicked in a chat, a terminal or another page: a new tab here.
    *
-   * The plain browser call would tunnel it too, but only this pane can keep the
-   * clicked address in the URL bar and mark the tab as the other machine's. A
-   * click is a person asking, so it needs no approval bar.
+   * This pane opens it, because only the pane knows which tabs it shows, and
+   * only the pane can keep the clicked `localhost` address of another machine
+   * in the URL bar. A click is a person asking, so it needs no approval bar.
    */
-  const openLinkInNewTab = useCallback((url: string) => {
+  const openLinkInNewTab = useCallback((link: PendingBrowserLinkOpen) => {
+    const { url } = link;
     void runBusy("navigate", async () => {
       if (captureModeRef.current) restoreLiveBrowserView();
+      // The clicked page takes the place of the other machine's tab that this
+      // pane may be showing.
+      watchRemoteTab(null);
       const api = requireBrowserApi();
+      // The machine of the tunnel, also when the pane follows another one meanwhile.
+      const pin = runtimePinRef.current;
       const prepared = await prepareRemoteNavigation(url, { human: true });
       if (!prepared.ok) {
         setMessage({ tone: "error", text: prepared.reason ?? "Navigation was not allowed." });
@@ -1426,33 +1433,57 @@ export function ChatBuiltInBrowserPanel({
         url,
         newTab: true,
         ...(activeGroupLaneId ? { groupLaneId: activeGroupLaneId } : {}),
-      }), runtimePinRef.current);
+      }), pin).catch((error: unknown) => {
+        // The click still opens the page, except another machine's `localhost`,
+        // which only this browser can reach.
+        if (!remoteMachineForLoopbackLink(url, link)) openExternalUrl(url);
+        throw error;
+      });
       if (prepared.tunnel) {
         rememberTabTunnel(next?.activeTabId ?? statusRef.current?.activeTabId ?? null, prepared.tunnel);
       }
       showLocalPage();
       await refreshStatus();
     });
-  }, [activeGroupLaneId, prepareRemoteNavigation, refreshStatus, rememberTabTunnel, restoreLiveBrowserView, runBusy, showLocalPage, withBrowserScope]);
+  }, [activeGroupLaneId, prepareRemoteNavigation, refreshStatus, rememberTabTunnel, restoreLiveBrowserView, runBusy, showLocalPage, watchRemoteTab, withBrowserScope]);
 
+  // The pages with the personal browser (Chats, Browser) open links themselves;
+  // their pane only takes another machine's `localhost`.
+  const isWorkPane = projectRootOverride === undefined;
+  const paneMachineId = remotePin?.targetId ?? null;
+  const paneProjectKey = activeProjectBinding?.key ?? null;
   useEffect(() => {
-    if (!remotePin) return undefined;
-    const paneKey = pinKey(remotePin);
+    const panel = panelRef.current;
+    if (!panel) return undefined;
+    // `localhost` means the machine the link came from. Any other page opens in
+    // the Work pane on screen, whichever chat the pane follows.
+    const canOpen = (link: PendingBrowserLinkOpen) => {
+      if (!parseLoopbackUrl(link.url)) return isWorkPane;
+      const linkMachineId = remoteMachineForLoopbackLink(link.url, link)?.targetId ?? null;
+      return linkMachineId === paneMachineId && (isWorkPane || linkMachineId !== null);
+    };
+    const takeHeld = () => {
+      if (!isWorkPane || isInParkedSurface(panel)) return;
+      for (const link of takeHeldBrowserLinkOpens(paneProjectKey, canOpen)) openLinkInNewTab(link);
+    };
     const handleOpen = (rawEvent: Event) => {
       const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
-      const url = event.detail?.url;
-      if (event.defaultPrevented || !url || !parseLoopbackUrl(url)) return;
-      // A null pin is the window's machine. Only take links meant for this pane's machine.
-      const linkBinding = event.detail.runtimePin ?? activeProjectBinding ?? null;
-      if (!linkBinding || pinKey(linkBinding) !== paneKey) return;
+      if (event.defaultPrevented || !event.detail?.url || isInParkedSurface(panel)) return;
+      const link = { url: event.detail.url, runtimePin: event.detail.runtimePin ?? null };
+      if (!canOpen(link)) return;
       event.preventDefault();
-      openLinkInNewTab(url);
+      openLinkInNewTab(link);
     };
     window.addEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
-    // Links clicked while this pane was not mounted; the click is what revealed it.
-    for (const link of takeHeldBrowserLinkOpens(remotePin)) openLinkInNewTab(link.url);
-    return () => window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
-  }, [activeProjectBinding, openLinkInNewTab, remotePin]);
+    // Links clicked while this pane was not on screen; the click is what brought
+    // it here, by a mount or by a return from another page.
+    const stopObserving = observeSurfaceUnparked(panel, takeHeld);
+    takeHeld();
+    return () => {
+      window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
+      stopObserving();
+    };
+  }, [isWorkPane, openLinkInNewTab, paneMachineId, paneProjectKey]);
 
   /**
    * `+` opens an empty tab, not a page.

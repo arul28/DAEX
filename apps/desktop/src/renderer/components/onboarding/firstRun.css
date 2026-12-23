@@ -3,8 +3,8 @@
  * projects in" share, on the launch gate's glass (the card frame, its header,
  * list and footer, the step widths, the motion). Each step's own styles sit
  * beside it: `firstRunWelcome.css`, `firstRunAgents.css`,
- * `firstRunProjects.css` (with the chat picker). Every colour comes from the `.ade-gate`
- * tokens in `launchGateGlass.css` (the theme's fg/bg at fixed steps), so dark,
+ * `firstRunProjects.css` (with the chat picker) and `firstRunGithub.css`.
+ * Every colour comes from the `.ade-gate` tokens in `launchGateGlass.css` (the theme's fg/bg at fixed steps), so dark,
  * light and custom themes all read. Motion is one-shot entrance only and yields to both
  * reduce-motion switches.
  */

@@ -40,7 +40,7 @@ export const CTO_TOOL_PACK_SCOPES: Record<CtoToolPack, string> = {
   files: "lane file workspaces: tree, read, text search, DAEX source search",
   tests: "DAEX test suites: list, run, stop, logs",
   conflicts: "cross-lane conflict prediction, proposals, merge simulation",
-  scheduling: "durable scheduled work: create, list, cancel, pause",
+  scheduling: "list or cancel event waits and manage durable schedules",
   proof: "computer-use proof artifacts: list, preview, capture, review",
   search: "project-wide universal search over DAEX's own index",
   insights: "usage, spend, and budget reads",

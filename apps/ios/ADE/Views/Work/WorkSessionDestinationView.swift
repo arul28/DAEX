@@ -1231,6 +1231,7 @@ struct WorkSessionDestinationContent: View {
   @State var prChatWatchUnknown = false
   /// "Restart agent session" was refused mid-turn; asks before stopping it.
   @State var restartStopTurnConfirmPresented = false
+  @State var savedCopyDeleteConfirmPresented = false
   @State var sessionActionRenamePresented = false
   @State var sessionActionRenameText = ""
   @State var sessionIdCopied = false
@@ -2482,7 +2483,7 @@ struct WorkSessionDestinationContent: View {
             set: { selectChatPr($0) }
           )) {
             ForEach(laneChatPrs) { pr in
-              Text("#\(pr.githubPrNumber) \(pr.title)").tag(pr.id)
+              Text(verbatim: "#\(pr.githubPrNumber) \(pr.title)").tag(pr.id)
             }
           }
         }
@@ -3123,11 +3124,25 @@ struct WorkSessionDestinationContent: View {
     .onAppear { syncDuoShellSidebar() }
     .onDisappear { DuoShellChrome.shared.setSidebarPreferredHidden(false) }
     .onChange(of: duoPaneOpen) { _, _ in syncDuoShellSidebar() }
-    // When unfolding from the compact cover screen onto a wide display, update
-    // any active LiveStage session for this chat with the newly available pane
-    // docking callback so Placement can offer "Beside/Above the chat".
+    // When unfolding from the compact cover screen onto a wide display (or
+    // when a stream opens while this wide chat is active), keep the LiveStage
+    // session's docking callback fresh so Placement always offers Beside/Above.
     .onChange(of: duoPane != nil, initial: true) { _, hasPane in
       if hasPane {
+        LiveStage.shared.updateSourceContext(
+          forChatSessionId: sessionId,
+          context: makeLiveStageSourceContext()
+        )
+      }
+    }
+    .onReceive(LiveStage.shared.$session) { active in
+      guard duoPane != nil,
+            let active,
+            active.chatSessionId == sessionId,
+            active.sourceContext?.onRequestDock == nil else { return }
+      // `@Published` emits in `willSet`; defer one MainActor hop so
+      // `LiveStage.shared.session` has committed `active` before updating it.
+      Task { @MainActor in
         LiveStage.shared.updateSourceContext(
           forChatSessionId: sessionId,
           context: makeLiveStageSourceContext()
@@ -3291,6 +3306,14 @@ struct WorkSessionDestinationContent: View {
         }
       } message: {
         Text("The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.")
+      }
+      .alert("Delete this session?", isPresented: $savedCopyDeleteConfirmPresented) {
+        Button("Cancel", role: .cancel) {}
+        Button("Delete", role: .destructive) {
+          Task { await deleteCurrentChatSession(confirmed: true) }
+        }
+      } message: {
+        Text("Its computer was deleted, so this can't be undone.")
       }
       .alert("Rename session", isPresented: $sessionActionRenamePresented) {
         TextField("Title", text: $sessionActionRenameText)

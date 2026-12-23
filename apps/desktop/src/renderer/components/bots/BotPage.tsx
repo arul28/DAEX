@@ -3,6 +3,8 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
 import type { AgentChatSessionSummary, ChatSurfacePresentation } from "../../../shared/types";
 import type { AdeAccountMachine } from "../../../shared/types/account";
@@ -21,13 +23,15 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin, useBotsScopePin } from "./useBotHomeProjectPin";
-import { awakeHomeMachine, useBotHome, useJoinBusyCloudHome, type BotHomeView } from "./botHome";
+import { awakeHomeMachine, useBotHome, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
+import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
@@ -73,7 +77,8 @@ const BOT_SHOW_SURFACES = Object.keys(BOT_SHOW_TOOLS) as WorkToolShowSurface[];
  */
 
 const PANEL_OPEN_KEY = "ade.bots.panelOpen.v1";
-const MAX_WAKE_RETRIES = 3;
+/** At most one quick retry for fast transient startup races; timeouts and expected refusals surface immediately. */
+const MAX_WAKE_RETRIES = 1;
 
 function readPanelOpen(): boolean {
   try {
@@ -287,6 +292,7 @@ function BotPageBody({
     resting: home.resting,
     busy: restingBusy,
     scoutName: bot.name,
+    openChatTarget: () => ({ kind: "route", route: botPath(botId) }),
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.
@@ -337,7 +343,9 @@ function BotPageBody({
         })
         .catch((err) => {
           if (cancelled) return;
-          if (retries < MAX_WAKE_RETRIES) {
+          // Don't multiply a timeout, unreachable host, or deterministic refusal across silent retries.
+          const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+          if (!failFast && retries < MAX_WAKE_RETRIES) {
             retries += 1;
             timer = setTimeout(run, 800);
             return;
@@ -362,6 +370,10 @@ function BotPageBody({
   const lockedSummary = home.resting
     ? registrySummary(bot)
     : liveSummary ?? (home.live && chatWanted && statusSessionId ? registrySummary(bot) : null);
+  const slowOpen = useSlowWaitHint(
+    !lockedSummary && !home.offline && home.kind !== "none" && chatWanted && !error,
+    `${botId}:${home.key}:${attempt}`,
+  );
   // Settings opened straight away makes no chat, but an existing one is still
   // the scout's: its routines and context read it by the id its status names.
   const sessionId = lockedSummary?.sessionId ?? (chatWanted ? null : statusSessionId);
@@ -449,6 +461,14 @@ function BotPageBody({
   );
   const location = useLocation();
   useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("call") !== "1") return;
+    requestPendingVoiceCall({ kind: "bot", botId });
+    params.delete("call");
+    const nextSearch = params.toString();
+    navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, { replace: true });
+  }, [botId, location.hash, location.pathname, location.search, navigate]);
+  useEffect(() => {
     const asked = new URLSearchParams(location.search).get("tool");
     if (frame || !asked) return;
     showTool(asked);
@@ -505,7 +525,7 @@ function BotPageBody({
           name={bot.name}
           avatar="error"
           status="Couldn't open the chat"
-          statusHint={`${BRAND.NAME} tried a few times. Nothing was lost.`}
+          statusHint="Nothing was lost."
           tone="crit"
           detail={error}
           action={{ label: "Try again", onClick: () => setAttempt((n) => n + 1) }}
@@ -513,7 +533,16 @@ function BotPageBody({
       );
     }
     if (!lockedSummary) {
-      return <CtoStateCard look={bot.look} name={bot.name} avatar="thinking" status="Opening…" />;
+      return (
+        <CtoStateCard
+          look={bot.look}
+          name={bot.name}
+          avatar="thinking"
+          status={slowOpen ? `Waiting for ${home.label}…` : "Opening…"}
+          statusHint={slowOpen ? `${home.label} is taking longer than usual to respond.` : undefined}
+          action={slowOpen && home.live ? { label: "Try again", onClick: () => setAttempt((n) => n + 1) } : undefined}
+        />
+      );
     }
     return (
       <AgentChatPane
@@ -534,6 +563,10 @@ function BotPageBody({
       />
     );
   })();
+
+  // Texting is set up in the chat: the panel's note and Settings both ask there.
+  const openChat = useCallback(() => navigate(botPath(botId)), [botId, navigate]);
+  const textingAsk = useScoutTextingAsk(bot, home, sessionId, agentChat.send, openChat);
 
   const panel = (sheet: boolean) => (
     <BotSidePanel
@@ -556,6 +589,7 @@ function BotPageBody({
   );
 
   return (
+    <ScoutTextingAskContext.Provider value={textingAsk}>
     <CtoHomeBridgeProvider bridge={bridge}>
       <CtoLookProvider look={DEFAULT_CTO_AVATAR_LOOK} botLook={bot.look} cloudHome={home.kind === "cloud"} homeOffline={home.offline}>
         <div ref={pageRef} className="ade-cto-page" style={{ "--cto-accent": accent } as React.CSSProperties} data-testid="bot-page" data-bot-id={botId} data-tone={frame ? scoutWindow.tone : undefined}>
@@ -628,6 +662,7 @@ function BotPageBody({
         </div>
       </CtoLookProvider>
     </CtoHomeBridgeProvider>
+    </ScoutTextingAskContext.Provider>
   );
 }
 

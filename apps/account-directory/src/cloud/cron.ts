@@ -1,3 +1,5 @@
+import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
+import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import { syncAdPricesInTick, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
@@ -15,6 +17,7 @@ import { laneFactsStatement } from "./lanesWithoutComputer";
 import { botFactsStatement } from "./botComputers";
 import { markRestedWithBackups } from "./laneBackups";
 import { sweepLeftovers } from "./storageSweeps";
+import { finishOrphanedSessionEdits } from "./sessionEdits";
 import type { CloudInstance } from "./contract";
 import { refreshCostEstimate, runDailyCostReport } from "./costReport";
 import { REVYL_COST_DAYS_BACK, recordRevylDayCosts } from "./phoneRevyl";
@@ -57,6 +60,7 @@ import {
   restartStretchStatements,
   rollPeriodIfDue,
   statusChangeStatements,
+  statusGuard,
   writeSetting,
   type AccountRow,
   type CloudEnv,
@@ -108,6 +112,9 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     sweepLeftovers(env, now).catch((error: unknown) => {
       reportCloudFailure("cloud.storage_sweeps_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
+    finishOrphanedSessionEdits(env, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.session_edits_sweep_failed", { message: error instanceof Error ? error.message : "unknown" });
+    }),
     runLinearRenewalCron(env, now).catch((error: unknown) => {
       reportCloudFailure("cloud.linear_renewal_cron_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
@@ -128,6 +135,7 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     await runComputerTick(env, now, options, waitUntil);
   } finally {
     await macTick;
+    await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
   }
 }
 
@@ -405,6 +413,12 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       // A roll restarted the open stretches at this instant (see startFreshPeriod).
       if (account !== row) {
         for (const computer of owned) if (computer.awake_since != null && computer.awake_since <= now) computer.awake_since = now;
+      }
+      if (await isUnverifiedFreeAccount(env, account)) {
+        const charges = owned.flatMap((c) => c.awake_since == null || c.awake_since >= now ? [] :
+          spendStatements(env, account.user_id, "compute", computeCostMicrosFor(now - c.awake_since,
+            { type: c.type, cpu: c.cpu, memoryGb: c.memory_gb }), now, c.instance_id + ":" + c.awake_since, statusGuard(c)));
+        if (charges.length) await env.DB.batch(charges);
       }
       let phoneMilli = account === row ? phones.get(account.user_id) ?? 0 : 0;
       let used = liveUsedMilli(account, owned, now) + phoneMilli;

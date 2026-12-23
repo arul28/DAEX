@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -17,14 +18,20 @@ final class BotPageModel: ObservableObject {
   /// A resting cloud scout's last saved tools (the account copy); nil until read.
   @Published var savedToolUse: [SessionToolUse]?
   @Published var routines: [AgentChatScheduledWorkItem] = []
+  /// Texting from Messages. Its changes are this model's too.
+  let texting = ScoutTextsModel()
   @Published var loading: Set<String> = []
   @Published var errors: [String: String] = [:]
   /// Bumped after each saved write: the settings pages say "Saved".
   @Published var savedTick = 0
   /// The preview screens: no host.
-  var isFixture = false
+  var isFixture = false { didSet { texting.isFixture = isFixture } }
+  private var textingChanges: AnyCancellable?
 
-  init(botId: String) { self.botId = botId }
+  init(botId: String) {
+    self.botId = botId
+    textingChanges = texting.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+  }
 
   private func read<T>(_ key: String, _ body: () async throws -> T, apply: (T) -> Void) async {
     guard !isFixture else { return }

@@ -33,6 +33,7 @@ import { BotAppsPanel } from "./BotAppsPanel";
 import { BotMoveSheet, BotToolPage, useBotComputer } from "./BotComputerPanel";
 import { botToolMark, botToolTabTitle, type BotToolMark } from "./BotComputerTools";
 import { BotReadFailed } from "./BotReadFailed";
+import { TextingNote } from "./BotTexting";
 
 export type BotPanelTab = "activity" | "apps" | "memory";
 
@@ -318,7 +319,10 @@ export function BotSidePanel({
           {openTool ? (
             <BotToolPage computer={computer} tool={openTool} takeOverSlot={takeOverSlot} onMove={() => setMoving(true)} />
           ) : tab === "activity" ? (
-            <BotActivityTab bot={bot} home={home} sessionId={sessionId} turnActive={turnActive} liveStep={liveStep} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
+            <>
+              {home.offline ? null : <TextingNote bot={bot} onAsked={sheet ? onClose : undefined} />}
+              <BotActivityTab bot={bot} home={home} sessionId={sessionId} turnActive={turnActive} liveStep={liveStep} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
+            </>
           ) : tab === "apps" ? (
             <BotAppsPanel bot={bot} home={home} />
           ) : (
@@ -349,9 +353,10 @@ function BotActivityTab({
   onOpenSettings: (section?: string) => void;
 }) {
   const navigate = useNavigate();
-  const activity = useBotActivity(bot, home, turnsFinished, true);
+  const hasOpenSession = Boolean(sessionId);
+  const activity = useBotActivity(bot, home, turnsFinished, hasOpenSession);
   const { children, needs } = activity;
-  const { outputs, error: outputsError, retry: retryOutputs } = useBotOutputs(bot, home, turnsFinished, true);
+  const { outputs, error: outputsError, retry: retryOutputs } = useBotOutputs(bot, home, turnsFinished, hasOpenSession);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const memory = useCtoMemory(null);
   const refreshMemory = memory.refresh;

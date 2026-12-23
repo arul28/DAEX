@@ -16,6 +16,6 @@ protocol is `apps/desktop/native/ADESimHelper/Sources/ADESimHelperCore/Protocol.
 `APPLE_DEVICE_SETTING_KEYS` in `apps/desktop/src/shared/appleDeviceSettings.ts`:
 
 `apple.realisticBody` (bool, default true), `apple.recordingOverlays.tapRings` (true),
-`apple.recordingOverlays.keyBadges` (true), `apple.remoteBitrateKbpsCap` (number, default 2500),
+`apple.recordingOverlays.keyBadges` (true), `apple.remoteBitrateKbpsCap` (number, default 8000),
 `apple.recordingsWarnBytes` (number, default 5 GiB; warn only, never delete),
 `apple.autoRecordAgentInput` (bool, default true).

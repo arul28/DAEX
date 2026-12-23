@@ -131,6 +131,7 @@ import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
 /**
@@ -1138,6 +1139,24 @@ export function useSessionsForPin(
     (pinStateKey ? state.sessionsCacheByProject[pinStateKey] ?? null : null));
   if (!pinKey) return null;
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
+}
+
+/** What `useLanesForPin` and `useSessionsForPin` answer, read once: for a click, not for a render. */
+export function readMachineRowsForPin(
+  tabState: AppState,
+  pin: OpenProjectBinding | null | undefined,
+): { lanes: LaneSummary[] | null; sessions: TerminalSessionSummary[] | null } {
+  if (!pin) return { lanes: null, sessions: null };
+  const entry = machineEntryForBinding(rootAppStoreApi.getState(), pin);
+  return {
+    lanes: (pin.key === tabState.projectBinding?.key ? tabState.lanes : null)
+      ?? entry?.lanes
+      ?? tabState.laneCacheByProject[laneCacheKeyForPin(pin)]?.lanes
+      ?? EMPTY_LANES,
+    sessions: entry?.sessions
+      ?? tabState.sessionsCacheByProject[projectStateKeyForBinding(pin)]
+      ?? EMPTY_SESSIONS,
+  };
 }
 
 const NOOP_STORE_SUBSCRIBE = () => () => {};
@@ -2951,7 +2970,8 @@ async function readMachine(
     // Cancellation: a scope change or a newer snapshot bumped the generation
     // while this read was in flight, so its answer is about a different world.
     if (generation !== runtime.generation) return;
-    const sessions = decodeForeignSessions(sessionsAnswer.result);
+    const listed = decodeForeignSessions(sessionsAnswer.result);
+    const sessions = withoutDeletesWaiting(targetId, listed, sessionsAnswer.full);
     if (sessionsAnswer.full) {
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }
@@ -3010,7 +3030,8 @@ async function readMachine(
     // Only a full page can say a launched chat is absent from it, and paging
     // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
-      noteForeignSessionPage(machineId, sessions, binding, machineName);
+      // The page as it was read: one hidden delete must not make a full page look like the last one.
+      noteForeignSessionPage(machineId, listed, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
     }
   } catch (error) {

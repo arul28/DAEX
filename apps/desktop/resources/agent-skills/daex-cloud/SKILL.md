@@ -225,7 +225,9 @@ change request (`daex cloud resize --request`), your own disk
 (`daex cloud resize --free`), clearing caches with its card, and `delete` with
 its card. The account's lanes, saved chats, CLI copies, lane backups and
 server jobs too: `daex cloud lanes|chats|sessions|backups|jobs|project`, where
-each delete has its card. Each asks the person like a new lane when it uses credits or deletes.
+each delete has its card. `daex cloud chats delete` works with the computer
+asleep: the chat leaves every list now, and the computer moves its own copy to
+Recently deleted when it wakes. Each asks the person like a new lane when it uses credits or deletes.
 `create`, `copy` and `move` are the person's (see Never).
 On a lane's Linux cloud computer that needs more disk (a build, an emulator, a
 big install), grow it yourself: `daex cloud resize --free <GB> --reason "<why>"`
@@ -246,8 +248,8 @@ Is a computer usable? `daex cloud health <machine> --text` (read-only, wakes
 nothing, no card): state, awake since, restarts, memory and disk, whether its
 brain answers over sync, its build, and whether it resumed its memory or booted
 cold. `daex doctor --machine <name>` is the same read for any machine (exit 1
-when its brain doesn't answer). To use it now: `daex cloud wake <machine> --wait
-[--timeout 5m]` wakes it, then waits until its brain answers (exit 1 if not in
+when it isn't ready for work). To use it now: `daex cloud wake <machine> --wait
+[--timeout 5m]` wakes it, then waits until it accepts work (exit 1 if not in
 time); don't loop on `status` yourself.
 `daex cloud work-state` lists the lanes with work not pushed yet. Freeing a computer (keeping its lane) is refused while the agent works: stop it or wait.
 With nobody there you cannot change a size: ask with `daex cloud resize --request`, as in Never.

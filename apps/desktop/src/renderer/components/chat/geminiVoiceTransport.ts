@@ -49,7 +49,7 @@ export type GeminiVoiceLiveHandle = {
   isMuted: () => boolean;
   /** Sends a text input over the live DataChannel; returns false if reconnecting or closed so callers can retain it. */
   sendInput: (mode: "queue" | "silent" | "immediate", text: string) => Promise<boolean>;
-  sendVideoFrame: (frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string }) => Promise<void>;
+  sendVideoFrame: (frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string }) => Promise<boolean>;
   getUsage: () => GeminiVoiceUsageCounters;
   close: () => Promise<void>;
 };
@@ -391,10 +391,10 @@ export async function connectGeminiVoiceWebRTC(args: {
 
   const sendCompressedFrame = async (
     frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string },
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const jpegBase64 = await compressFrameToJpegBase64(frame);
-    if (!jpegBase64 || loopEnded || resourcesCleaned) return;
-    await safeSend({
+    if (!jpegBase64 || loopEnded || resourcesCleaned) return false;
+    return await safeSend({
       event_type: "input.video.append",
       mime_type: "image/jpeg",
       data: jpegBase64,

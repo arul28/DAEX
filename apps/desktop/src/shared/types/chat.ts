@@ -40,6 +40,7 @@ import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { RuntimeProcessSummary, SessionActivityReport } from "./sessions";
 import type { SubagentCapability } from "../subagentCapabilities";
 import type { ChatGoal } from "../chatGoals";
+import type { PermissionLevel } from "../permissionLadder";
 import { providerDisplayLabel } from "../pendingInputLabels";
 import {
   PROFILE_PROVIDER_IDS,
@@ -824,11 +825,14 @@ export type AgentChatHostContinuationMetadata = {
     | "cto_reaction_wake"
     /** A person took a tool over or gave it back mid-turn. The hold's card shows it, so clients draw nothing. */
     | "tool_hold"
+    /** One of this chat's one-time event waits ended (`eventWaitId`). */
+    | "event_wait"
     /**
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
      */
     | "automation_message";
+  eventWaitId?: string;
   /**
    * The ADE row's one line for `reason` (`HOST_CONTINUATION_REASON_LABEL`),
    * stamped by the host so clients need no table of their own. Older hosts
@@ -868,6 +872,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_review: "Reviewed a correction",
   card_answer: "Told the agent the answer to its request",
   tool_hold: "Told the agent who has the tool",
+  event_wait: "An event it was waiting for arrived",
   automation_message: "An automation sent this",
 };
 
@@ -1741,6 +1746,8 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   plainPrompt?: true;
   /** Identifies the outside app that sent this person-side message through ADE MCP. */
   remoteMcp?: { connectionId: string; label: string };
+  /** The person sent this from Messages on their phone (`botTexting.ts`). Their own words, like a typed message. */
+  phoneText?: { id: string };
   /**
    * A chat that sent this message on the person's behalf, when it is not the
    * person: the CTO messaging or steering a chat (`AgentChatSentByMetadata`).
@@ -3163,6 +3170,8 @@ export type AgentChatEvent =
        * older generation must drop it.
        */
       historyGeneration?: number;
+      /** One of this chat's event waits changed, so its list must re-read. Not chat activity. */
+      eventWaitsChanged?: true;
       /** A PR watch on this chat started or stopped, so its row must re-read. Not chat activity. */
       prWatchChanged?: true;
       /**
@@ -5478,6 +5487,10 @@ export type AgentChatImportExternalSessionArgs = {
   sourceModel?: string | null;
   /** The thinking level the source session ran with; kept when the model is. */
   sourceReasoningEffort?: string | null;
+  /** The permission mode the source session last ran in, kept by the chat. */
+  sourcePermissionMode?: AgentChatPermissionMode | null;
+  /** The access of the agent that imports: the chat gets no more. The runtime sets it, never a caller. */
+  permissionCeiling?: PermissionLevel | null;
   /**
    * The provider account the imported ADE chat should run on, when the user
    * picked one. Omitted keeps the chat on ADE's default account for the

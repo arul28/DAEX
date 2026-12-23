@@ -1912,9 +1912,14 @@ extension WorkSessionDestinationContent {
   }
 
   @MainActor
-  func deleteCurrentChatSession() async {
+  func deleteCurrentChatSession(confirmed: Bool = false) async {
+    // With its computer deleted there is no Recently deleted to come back from.
+    if !confirmed, syncService.cloudSessionRest(sessionId) == .deleted {
+      savedCopyDeleteConfirmPresented = true
+      return
+    }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId)
+      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
@@ -2459,16 +2464,11 @@ extension WorkSessionDestinationContent {
   func openLaneOpenPr() {
     guard let tag = chatDisplayPrTag else { return }
     prDetailsPresented = false
-    if let prId = tag.prId ?? chatDisplayPr?.id, !prId.isEmpty {
-      let laneId = (chatDisplayPr?.laneId ?? headerMenuLaneId).trimmingCharacters(in: .whitespacesAndNewlines)
-      syncService.requestedPrNavigation = PrNavigationRequest(
-        prId: prId,
-        prNumber: tag.githubPrNumber,
-        laneId: laneId.isEmpty ? nil : laneId
-      )
-    } else {
-      syncService.requestedPrNavigation = PrNavigationRequest(prNumber: tag.githubPrNumber)
-    }
+    syncService.requestedPrNavigation = PrNavigationRequest(
+      tag: tag,
+      prId: chatDisplayPr?.id,
+      laneId: chatDisplayPr?.laneId ?? headerMenuLaneId
+    )
   }
 
   func openLanePrOnGitHub() {

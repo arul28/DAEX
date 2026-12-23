@@ -7,11 +7,15 @@ import SwiftUI
 // `-adePreviewScreen hub-account -adeHubAccountState <state>` mounts the real
 // Hub over a seeded account list. States: `zero-computers` (projects, no
 // computer), `offline-computers` (the account's computers are all offline),
-// `empty` (no projects, no computer), `loading`, `cant-load` (first start
+// `empty` (no projects, no computer; on a paired simulator also pass
+// `-ade.sync.hostProfile none`, which hides its pairing for that run), `loading`, `cant-load` (first start
 // offline), `saved` (a read failed, the saved list shows), `real-shape` (20
 // projects on 5 computers, 3 of them offline; see `realShape`), `cloud`
 // (`zero-computers` with a Pro DAEX Cloud account and its model list, so the
-// composer starts on DAEX Cloud with the computer in its destination pill).
+// composer starts on DAEX Cloud with the computer in its destination pill),
+// `hosted` (`cloud` with GitHub connected, one DAEX-hosted project to publish
+// and two folders kept only on a computer), `hosted-no-github` (the same with
+// GitHub not connected).
 //
 // `-adeLiveAccountFixture <state>` seeds the same states into the normal app
 // (live pairing and sync, no Clerk), for a paired dev test machine. Like every
@@ -107,7 +111,21 @@ enum HubAccountPreviewData {
       let shape = realShape()
       AccountService.shared.seedPreviewMachines(shape.machines)
       store.seedPreview(projects: shape.projects, display: display, phase: .ready, lastSuccessAt: Date())
+    case "hosted", "hosted-no-github":
+      seedCloud()
+      GitHubAccountConnection.shared.seedPreview(state: state == "hosted" ? .connected(login: "sam-rivera") : .notConnected)
+      AccountService.shared.seedPreviewMachines(machines(online: true))
+      var planner = project("e", owner: "", name: "weekend-planner")
+      planner.displayName = "Weekend Planner"
+      planner.stableId = "k3v9q2m7x4t8b6n1c5z0w2ha"
+      planner.storageKind = "daex"
+      var budget = project("f", owner: "", name: "budget-2026", copies: [("mk-studio", "/Users/sam/budget-2026")])
+      budget.storageKind = "local"
+      var recipes = project("0", owner: "", name: "recipes", copies: [("mk-macbook", "/Users/sam/recipes")])
+      recipes.storageKind = "local"
+      store.seedPreview(projects: [planner, budget, recipes] + projects, display: display, phase: .ready, lastSuccessAt: Date())
     case "empty":
+      seedCloud()
       HubGuidedStartCard.previewRepos = nil
       GitHubAccountConnection.shared.seedPreview(state: .notConnected)
       AccountService.shared.seedPreviewMachines([])
@@ -135,10 +153,7 @@ enum HubAccountPreviewData {
       AccountService.shared.seedPreviewMachines(machines(online: false))
       store.seedPreview(projects: projects, display: display, phase: .offline, lastSuccessAt: Date().addingTimeInterval(-3_600))
     default:
-      if state == "cloud" {
-        _ = CloudPreviews.view("duo-cloud-v3-pro-on-sizes-mac")
-        AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.catalog, catalogError: nil, entries: [])
-      }
+      if state == "cloud" { seedCloud() }
       AccountService.shared.seedPreviewMachines([])
       store.seedPreview(
         projects: projects.map { project in
@@ -155,11 +170,18 @@ enum HubAccountPreviewData {
     }
   }
 
+  /// DAEX Cloud with its model list, so the composer can start there.
+  @MainActor
+  private static func seedCloud() {
+    _ = CloudPreviews.view("duo-cloud-v3-pro-on-sizes-mac")
+    AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.catalog, catalogError: nil, entries: [])
+  }
+
   /// `real-shape`: an account the size of a real one. 20 projects on 5
   /// computers (2 online, 3 offline); `ade` has two folders on the MacBook
   /// Pro; 4 projects are on no computer. Pair a dev test machine with many
   /// folders (`-adeLiveAccountFixture real-shape`) and its folders that are
-  /// no account project go to "Only on <computer>"; the count stays 20.
+  /// no account project join the same list.
   static func realShape() -> (machines: [AccountMachine], projects: [AccountProject]) {
     let now = Date().timeIntervalSince1970 * 1000
     let computers: [(key: String, name: String, type: String, online: Bool)] = [
@@ -224,22 +246,47 @@ enum HubAccountPreviewData {
   }
 }
 
+/// Holds nothing and keeps nothing.
+private final class EmptyPreviewKeychain: KeychainBackend {
+  func copyMatching(_ query: [String: Any]) -> (status: OSStatus, item: CFTypeRef?) { (errSecItemNotFound, nil) }
+  func add(_ attributes: [String: Any]) -> OSStatus { errSecSuccess }
+  func update(_ query: [String: Any], fields: [String: Any]) -> OSStatus { errSecItemNotFound }
+  func delete(_ query: [String: Any]) -> OSStatus { errSecSuccess }
+}
+
 /// `hub-account`: the real Hub over a seeded account list.
 struct HubAccountPreviewHost: View {
   @EnvironmentObject private var syncService: SyncService
+  @EnvironmentObject private var machineFleet: MachineFleet
   @State private var seeded = false
+  /// `empty`: a phone that never paired, whatever this simulator holds.
+  @State private var unpaired: (sync: SyncService, fleet: MachineFleet)?
 
   var body: some View {
     Group {
       if seeded {
         // The header reads the activity drawer, as under `ContentView`.
-        HubScreen().environmentObject(syncService.attentionDrawer)
+        HubScreen()
+          .environmentObject((unpaired?.sync ?? syncService).attentionDrawer)
+          .environmentObject(unpaired?.sync ?? syncService)
+          .environmentObject(unpaired?.fleet ?? machineFleet)
       } else {
         ADEColor.pageBackground.ignoresSafeArea()
       }
     }
     .task {
-      HubAccountPreviewData.seed(state: HubAccountPreviewData.requestedState)
+      let state = HubAccountPreviewData.requestedState
+      if state == "empty" {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ade-hub-empty-fixture", isDirectory: true)
+        try? FileManager.default.removeItem(at: folder)
+        let sync = SyncService(
+          database: DatabaseService(baseURL: folder), keychain: KeychainService(backend: EmptyPreviewKeychain())
+        )
+        let fleet = MachineFleet()
+        fleet.attach(sync)
+        unpaired = (sync, fleet)
+      }
+      HubAccountPreviewData.seed(state: state)
       seeded = true
     }
   }
@@ -274,6 +321,13 @@ struct HubAccountStatesPreviewHost: View {
           caption(label)
           HubAccountEmptyCard(kind: kind).adeKitCard(padding: nil)
         }
+        if let approval = ProjectGitHubApproval(AccountProjectsClient.ChangeError(
+          status: 403, message: "", manageUrl: "https://github.com/settings/installations/1",
+          githubNewUrl: "https://github.com/new?name=weekend-planner"
+        )) {
+          caption("GitHub refused to create a repository")
+          ProjectGitHubApprovalCard(approval: approval, owner: "sam-rivera", retryTitle: "Publish", offersNewRepository: true)
+        }
         caption("Cards with no reachable computer")
         LazyVGrid(columns: HubProjectGridMetrics.columns(for: dynamicTypeSize), spacing: HubProjectGridMetrics.spacing) {
           ForEach(HubAccountPreviewData.projects) { project in
@@ -282,10 +336,8 @@ struct HubAccountStatesPreviewHost: View {
                 project: hubAccountProjectSummary(project, display: HubAccountPreviewData.display[project.id]),
                 isActive: false, isSwitching: false, isLoading: false,
                 laneCount: 0, chatCount: 0, lanes: [],
-                note: hubAccountProjectNote(project, machines: HubAccountPreviewData.machines(online: true))
+                note: hubAccountProjectNote()
               ),
-              machineLabel: project.copies.isEmpty ? nil : "Mac Studio",
-              machineCount: Set(project.copies.map(\.machineKey)).count,
               subtitle: project.addressLabel,
               onOpenProject: {}, onChangeIcon: { _ in }, onMoveToTop: {}, onRemove: {}
             )
@@ -474,14 +526,14 @@ private struct AccountCreatePreview: View {
             name: $name,
             parentDir: $parent,
             publish: $publish,
-            publishUnavailable: HubAccountPreviewData.argument("-adePublishState") == "unavailable"
-              ? "Update \(Brand.name) on Mac Studio to publish from your phone. It stays on that computer only."
-              : nil,
-            computerName: "Mac Studio",
+            connected: true,
+            owner: .constant("owner"),
+            customRepository: .constant(nil),
+            repositoryDescription: .constant(""),
+            isPrivate: .constant(true),
+            onConnect: {},
             isSubmitting: false,
-            onChooseParent: {},
-            onCancel: {},
-            onCreate: {}
+            onChooseParent: {}
           )
         }
         .padding(20)

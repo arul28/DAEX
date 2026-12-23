@@ -26,7 +26,7 @@ patched file.
 | `AccessibilityBridge.swift` | `d3163df97c1efef3ea7aa0e45a939cfa77fa374a968e5fb7964f7f4c4630044d` (ADE-patched — see below; reapply on re-vendor) |
 | `CaptureEngine.swift` | `5a796d364cf2f1e74e81fa4e3817c43c95f32bda3a3e4086f7a38ea6cf7919ba` (ADE-patched — see below) |
 | `FrameCapture.swift` | `1923bf752f82a1023395b556f428861b2f5c26d1c78dfe49e6a51f8a9559399a` (ADE-patched — see below) |
-| `H264Encoder.swift` | `11dfb325ab7764009ff04e01e84b9f0fa1c9c2975fca872044c84237ac6e836b` |
+| `H264Encoder.swift` | `11dfb325ab7764009ff04e01e84b9f0fa1c9c2975fca872044c84237ac6e836b` (ADE-patched — see "ADE patches for live streaming and input") |
 | `HIDInjector.swift` | `1c62b64d37f6702964c0eb3f7824a77f69e6ba9ebb6a2a5a573f068f26482483` |
 | `PixelBufferUtils.swift` | `66191afe77b60b79ba9126a9e889184e7d80f9ff3829010181ebfddc81eee0d0` |
 | `SimFrameworks.swift` | `1ffd4ab81d9d09c3e0a7e7979d9e400c3c4231aa1d91e89a2538c17eb83df1ab` |
@@ -93,7 +93,7 @@ Verbatim, byte for byte:
 
 | File | SHA-256 |
 |---|---|
-| `CoreDeviceShim/CoreDeviceDigitizerShim.m` | `dfdf9611b57e74ad828bad0505c64dd01b425603da4c63746ef39c0d57eaa78e` |
+| `CoreDeviceShim/CoreDeviceDigitizerShim.m` | `dfdf9611b57e74ad828bad0505c64dd01b425603da4c63746ef39c0d57eaa78e` (ADE-patched — see "ADE patches for live streaming and input") |
 | `CoreDeviceShim/CoreDeviceDisplayShim.m` | `18335441b4687fc27fc6d0b263ef4ab5e801febe2ef74fd4f71ffc55e38c05ef` |
 | `CoreDeviceShim/CoreDeviceHingeReadbackShim.c` | `a9ddd3cec795bd86639f4d1d0cd9ed40701cf5f9d06ec777fcfc24233531bbe6` |
 | `CoreDeviceShim/CoreDeviceKeyboardShim.m` | `e5b0beac9310a6961432e78adb4f465775afcda7be530ed5fa4d997473e711e2` |
@@ -102,7 +102,7 @@ Verbatim, byte for byte:
 | `CoreDeviceShim/CoreDeviceShim.m` | `cb081b47bedf619510217fc2627230e4060025b8b71dbe54c0cf8455538bb7f2` |
 | `CoreDeviceShim/CoreDeviceStateReadbackShim.c` | `609d00f54933fae47985085f47e3819a127aeba4438b37686c651cc1b40457a5` |
 | `CoreDeviceShim/CoreDeviceTrampolines.S` | `6e1434423bc19550c0c501ba26716f54ebd299eb9589dcfd0eb29350e84263d8` |
-| `CoreDeviceShim/include/CoreDeviceDigitizerShim.h` | `b1d929c9b652859ecee2790c21381bb76a84c702c9abd91ca4d25abfa5890ae3` |
+| `CoreDeviceShim/include/CoreDeviceDigitizerShim.h` | `b1d929c9b652859ecee2790c21381bb76a84c702c9abd91ca4d25abfa5890ae3` (ADE-patched — see "ADE patches for live streaming and input") |
 | `CoreDeviceShim/include/CoreDeviceDisplayShim.h` | `05e731e413d931f8f2630a9566c4e6a9a8c7a0bcbfca00cf24640d58b0d15da1` |
 | `CoreDeviceShim/include/CoreDeviceMotionShim.h` | `e28f240dba2f8093fc2b6e2f2d230e9d03a670d905d2feb381aa51668ff58513` |
 | `CoreDeviceShim/include/CoreDeviceShim.h` | `90bf2bd2c3cbe6f249bd26ee70ff56afe32181ba8bd16e040a58d9dcaa8ac5a7` |
@@ -163,3 +163,12 @@ When re-vendoring, reapply those hooks and access changes; the extension file ne
 
 - `AccessibilityBridge.swift` passes an optional `AccessibilitySearch` through serialization for `ax-find`. A match skips the grid only when no region needs discovery. Partial containers and hollow bars can hold higher-ranked siblings.
 - `FrameCapture.swift` hashes the live IOSurface on demand for tree reuse and tap feedback. Cache admission also checks for intervening framebuffer updates.
+
+### ADE patches for live streaming and input (2026-12-22)
+
+- `H264Encoder.swift`: HEVC, hardware downscale and an in-place bitrate change, plus `periodicKeyframes`. When it is false (the `remote` stream profile) `MaxKeyFrameInterval` is set to `Int32.max` and no interval duration is set, so a keyframe comes only with a new session or a forced one. Measured over 1,500 frames on Xcode 27.2, H.264 and HEVC: the first frame and the forced one, nothing else.
+- `CaptureEngine.swift`: `AVCCEncoder` takes its keyframe request before the encode and puts it back when the frame was dropped, so a request that arrives during an encode reaches the next frame. A bitrate change no longer forces a keyframe. A dropped frame (busy consumer or frame-rate cap) sends the screen once more 20 ms after the last drop. `VideoFrameEncoding` is the seam the keyframe test uses.
+- `FrameCapture.swift`: `panelSize(screenID:)` reads one panel's size without copying a frame, and `setPreferredScreen(_:)` always emits.
+- `CoreDeviceDigitizerShim`: `SSCoreDeviceSendTouchesAt` takes optional per-contact HID identities, the report's timestamp, and a mask of the contacts that are down; upstream's `SSCoreDeviceSendTouches` calls it with default identities, "now", and all or none.
+
+`edge` is the panel's own edge, not the one the person sees. Upstream's client maps it the same way (`rawEdgeForDisplayEdge` in `src/client/simulator/orientation.ts` turns the visible bottom into `right` for `landscape_left`), so ADE reads the edge straight from the framebuffer point.

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { botsCallRpcTimeoutMs } from "../bots/botCallRouter";
 import { IPC } from "../../../shared/ipc";
 import { ATTENTION_CONTRACT_VERSION, type AttentionItem } from "../../../shared/types/attention";
 import { PushRelayRequestError } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -2428,11 +2429,12 @@ describe("registerRuntimeBridge", () => {
     ])("sends a call for a scout on $name there only", async ({ binding, machineId, where }) => {
       const callSync = registerWith(binding);
       await expect(ipcHandlers.get(IPC.botsCall)?.(eventForSender(), request, { machineId })).resolves.toEqual({ where });
+      const expectedOpts = { timeoutMs: botsCallRpcTimeoutMs("getState") };
       if (where === "remote") {
-        expect(remoteCallMachineForTargetMock).toHaveBeenCalledWith(keyedTarget, "bots.call", request, {});
+        expect(remoteCallMachineForTargetMock).toHaveBeenCalledWith(keyedTarget, "bots.call", request, expectedOpts);
         expect(callSync).not.toHaveBeenCalled();
       } else {
-        expect(callSync).toHaveBeenCalledWith("bots.call", request);
+        expect(callSync).toHaveBeenCalledWith("bots.call", request, expectedOpts);
         expect(remoteCallMachineForTargetMock).not.toHaveBeenCalled();
       }
     });
@@ -3811,16 +3813,21 @@ describe("registerIpc sync bridge", () => {
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserFillSavedLogin)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000);
-    const localBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [
-      { botId: "b1", method: "getState" },
-      { machineId: "__local__" },
-    ]);
-    const cloudBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [
-      { botId: "b1", method: "getState" },
-      { machineId: "m1", cloudInstanceId: "inst-1" },
-    ]);
+    const localBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "__local__" }]);
+    const cloudBotsTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "getState" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);
+    const cloudBotsWakeTimeout = ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.send" }, { machineId: "m1", cloudInstanceId: "inst-1" }]);
     expect(localBotsTimeout).toBeGreaterThan(30_000);
+    expect(localBotsTimeout).toBeLessThan(120_000);
     expect(cloudBotsTimeout).toBeGreaterThan(localBotsTimeout);
+    expect(cloudBotsTimeout).toBeLessThan(cloudBotsWakeTimeout);
+    const tidyRpc = botsCallRpcTimeoutMs("tidyMemory");
+    const uploadArgs = { data: "x".repeat(1_000_000) };
+    const uploadRpc = botsCallRpcTimeoutMs("chat.saveTempAttachment", uploadArgs);
+    expect(tidyRpc).toBeGreaterThan(90_000);
+    expect(uploadRpc).toBeGreaterThan(60_000);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "tidyMemory" }, { machineId: "__local__" }])).toBeGreaterThan(tidyRpc);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.saveTempAttachment", args: uploadArgs }, { machineId: "__local__" }])).toBeGreaterThan(uploadRpc);
+    expect(ipcInvokeTimeoutMs(IPC.botsCall, [{ botId: "b1", method: "chat.startScout" }, { machineId: "m1", cloudInstanceId: "inst-1" }])).toBeGreaterThan(botsCallRpcTimeoutMs("chat.startScout"));
   });
 
   it("does not count a cold runtime connect against the sync status read budget", async () => {

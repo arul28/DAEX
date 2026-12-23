@@ -72,12 +72,12 @@ export function ImportTopBar({
           data-import-search=""
         />
       </label>
-      <SmartTooltip content={{ label: "Refresh", description: "Scan again for sessions." }}>
+      <SmartTooltip content={{ label: "Scan again", description: "Look for new sessions on this computer." }}>
         <button
           type="button"
           onClick={onRefresh}
           disabled={loading}
-          aria-label="Refresh session list"
+          aria-label="Scan again"
           className="kit-icon-btn"
         >
           {loading ? <CircleNotch size={13} className="animate-spin" /> : <ArrowClockwise size={13} />}

@@ -30,18 +30,19 @@ import {
 } from "./contract";
 import { BOT_ASK_MAX_HOPS, isBotId } from "../../../desktop/src/shared/types/bots";
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
+import { launchOriginOf, ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { addLaunchMessage, cancelLaunchMessageStatement, LAUNCH_MESSAGE_ID, launchMessageOf } from "./launchMessages";
-import { activeContinueLaunch, githubOriginOf, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
+import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
 import { cloudSizeForTier, type CloudSize } from "./plans";
 import { macReaches } from "./macSwitch";
 import { laneSizeIdOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
-import { handOverQueuedMessagesStatements, logCloud, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
+import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
+import { sessionDeleted } from "./sessionEditRows";
 import { MOVE_HOLDS_MESSAGES_SQL, MOVE_JOB_KIND, moveMessageRouteOf } from "./moves";
 import { MAC_TEMPLATE_VERSION, channelTemplate, readUpdateTargets } from "./updates";
 
@@ -88,11 +89,6 @@ const CONTROLS_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that ca
 const CONTROLS_DRAIN_FAILED_MESSAGE = "This computer's DAEX is too old to change the chat's access level, so the message wasn't sent. Send it again: it goes straight to the computer now.";
 const CONTROLS_NEW_COMPUTER_MESSAGE = "This chat continues on a new DAEX Cloud computer, which can't change its access level with a message yet. Send it without changing the access level, then change it once the chat runs there.";
 const CONTROLS_MOVING_MESSAGE = "This chat is on its way to a new computer. Send this without changing the access level, then change it once the chat runs there.";
-
-/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
-function namesFeature(list: string | null | undefined, feature: string): boolean {
-  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
-}
 
 /**
  * Whether the image a continue launch starts from applies required controls:
@@ -468,6 +464,8 @@ function chatTarget(chat: CopyRow): QueueTarget {
  * took (`movedChatTarget`) or a scout launch made (`scoutChatTarget`).
  */
 async function resolveTarget(env: CloudEnv, userId: string, machineKey: string, chatId: string): Promise<QueueTarget | null> {
+  // Deleted, and its computer has yet to do it: a message would run it again.
+  if (await sessionDeleted(env, userId, chatId)) return null;
   const direct = await copyRow(env, userId, machineKey, chatId);
   if (direct) return chatTarget(direct);
   const moved = await env.DB.prepare(`
@@ -1096,7 +1094,7 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   const provider = input.provider ?? facts.provider;
   // A CLI needs no model: the computer restores it from its capsule with its own settings, or starts it fresh.
   const modelId = input.modelId ?? facts.model ?? (chat.kind === "cli" ? "" : null);
-  const origin = await cloneOriginOf(env.DB, userId, githubOriginOf(lane.projectOrigin ?? chat.project_key));
+  const origin = await cloneOriginOf(env.DB, userId, launchOriginOf(lane.projectOrigin ?? chat.project_key));
   if (!provider || modelId == null || !origin) {
     return gone(chat.kind === "cli"
       ? "This CLI's computer is gone and DAEX can't tell which CLI or repository it used. Start a new CLI in the lane."

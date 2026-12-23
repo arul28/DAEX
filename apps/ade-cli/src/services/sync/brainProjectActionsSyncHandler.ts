@@ -1,3 +1,4 @@
+import { COPY_ACTIONS } from "../../../../desktop/src/shared/projectCopyPlan";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import fs from "node:fs";
 import {
@@ -182,7 +183,8 @@ import {
   createTerminalInputDedupeLedger,
   isRuntimeHostPairingRecord,
   isConcurrentReadEnvelope,
-  isSyncHostRecoveryPairingRecord,
+  canManageSyncHost,
+  copyCommandDescriptors,
   MAX_CONCURRENT_PEER_READS,
   REQUIRED_SEND_MAX_BUFFERED_BYTES,
   type SyncForeignChatTranscriptResolver,
@@ -421,12 +423,6 @@ export function recoveryAnalyticsSurface(
     default:
       return "api";
   }
-}
-
-function canManageSyncHost(peer: BrainPeerState): boolean {
-  return peer.authKind === "paired"
-    && (isRuntimeHostPairingRecord(peer.pairingRecord)
-      || isSyncHostRecoveryPairingRecord(peer.pairingRecord));
 }
 
 /**
@@ -1445,6 +1441,17 @@ export function createBrainProjectActionsSyncHandler(
             failCommand(error);
           }
         };
+        if (COPY_ACTIONS.some((name) => name === action)) {
+          const execute = args.projectCatalogProvider.copyCommand;
+          if (!execute || !canManageSyncHost(peer)) {
+            rejectCommand("forbidden_command", "Connect as the owner of this computer.");
+            break;
+          }
+          const frozen = (action === "projects.ensureCopy" || action === "projects.executeCopy") ? cloudFreezeRefusal() : null;
+          if (frozen) { rejectCommand(frozen.code ?? "computer_deleting", frozen.message); break; }
+          await runAcceptedCommand(() => execute(action, commandArgs as Record<string, unknown>));
+          break;
+        }
         if (action === SYNC_HOST_DIAGNOSE_ACTION || action === SYNC_HOST_RECOVER_ACTION) {
           const authorized = canManageSyncHost(peer);
           if (action === SYNC_HOST_RECOVER_ACTION && !authorized) {
@@ -2645,6 +2652,7 @@ export function createBrainProjectActionsSyncHandler(
           if (!isPeerCurrent(lifecycleGeneration)) return;
           const brain = brainMetadata();
           const personalDescriptors = [
+            ...(args.projectCatalogProvider.copyCommand && canManageSyncHost(peer) ? copyCommandDescriptors() : []),
             ...personalChatCommandDescriptors(args.personalChatScope),
             ...(args.bots ? botsRemoteCommandDescriptors() : []),
           ];

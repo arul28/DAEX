@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { sameMachineKey } from "../../../shared/machineAddress";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
@@ -176,9 +177,64 @@ function keepLocalDeviceId(id: string | null): void {
   }
 }
 
+const LOCAL_DEVICE_ID_RETRY_INITIAL_MS = 2_000;
+const LOCAL_DEVICE_ID_RETRY_MAX_MS = 15_000;
+const LOCAL_DEVICE_ID_MAX_ERROR_RETRIES = 3;
+
 let localDeviceIdCache: string | null = null;
 const localDeviceIdListeners = new Set<(id: string | null) => void>();
 let localDeviceIdRead: Promise<void> | null = null;
+let localDeviceIdRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let localDeviceIdRetryDelayMs = LOCAL_DEVICE_ID_RETRY_INITIAL_MS;
+let localDeviceIdErrorRetries = 0;
+
+function requestLocalDeviceId(): void {
+  if (
+    localDeviceIdCache
+    || localDeviceIdRead
+    || localDeviceIdRetryTimer != null
+    || typeof window === "undefined"
+    || typeof window.ade?.sync?.getLocalStatus !== "function"
+  ) {
+    return;
+  }
+  const scheduleRetry = () => {
+    localDeviceIdRead = null;
+    if (localDeviceIdListeners.size === 0 || localDeviceIdRetryTimer != null) return;
+    const wait = localDeviceIdRetryDelayMs;
+    localDeviceIdRetryDelayMs = Math.min(localDeviceIdRetryDelayMs * 2, LOCAL_DEVICE_ID_RETRY_MAX_MS);
+    localDeviceIdRetryTimer = setTimeout(() => {
+      localDeviceIdRetryTimer = null;
+      if (localDeviceIdListeners.size > 0) requestLocalDeviceId();
+    }, wait);
+  };
+  localDeviceIdRead = readLocalSyncStatus().then(
+    (status) => {
+      // A machine too busy to answer names no device: back off and retry while
+      // a scout screen still waits, so mounted scout pages never hang forever
+      // in the pending ("Opening…") state.
+      if (isDegradedSyncSnapshot(status)) {
+        scheduleRetry();
+        return;
+      }
+      localDeviceIdRetryDelayMs = LOCAL_DEVICE_ID_RETRY_INITIAL_MS;
+      localDeviceIdErrorRetries = 0;
+      localDeviceIdCache = status?.localDevice?.deviceId?.trim() || null;
+      keepLocalDeviceId(localDeviceIdCache);
+      for (const listener of localDeviceIdListeners) listener(localDeviceIdCache);
+    },
+    (error) => {
+      console.warn("[bots] failed to read local sync status for device id", error);
+      // Only retry transient connectivity/timeout errors (capped); never loop forever on deterministic IPC failures.
+      if (isRemoteMachineAwayError(error) && localDeviceIdErrorRetries < LOCAL_DEVICE_ID_MAX_ERROR_RETRIES) {
+        localDeviceIdErrorRetries += 1;
+        scheduleRetry();
+        return;
+      }
+      localDeviceIdRead = null;
+    },
+  );
+}
 
 /** This computer's sync device id, read once per window (null until it answers, or on the web client). */
 export function useLocalDeviceId(): string | null {
@@ -189,28 +245,32 @@ export function useLocalDeviceId(): string | null {
       return undefined;
     }
     localDeviceIdListeners.add(setId);
-    if (!localDeviceIdRead && typeof window !== "undefined" && typeof window.ade?.sync?.getLocalStatus === "function") {
-      localDeviceIdRead = readLocalSyncStatus().then(
-        (status) => {
-          // A machine too busy to answer names no device: the next page asks again.
-          if (isDegradedSyncSnapshot(status)) {
-            localDeviceIdRead = null;
-            return;
-          }
-          localDeviceIdCache = status?.localDevice?.deviceId?.trim() || null;
-          keepLocalDeviceId(localDeviceIdCache);
-          for (const listener of localDeviceIdListeners) listener(localDeviceIdCache);
-        },
-        () => {
-          localDeviceIdRead = null;
-        },
-      );
-    }
+    requestLocalDeviceId();
     return () => {
       localDeviceIdListeners.delete(setId);
+      if (localDeviceIdListeners.size === 0) {
+        if (localDeviceIdRetryTimer != null) {
+          clearTimeout(localDeviceIdRetryTimer);
+          localDeviceIdRetryTimer = null;
+        }
+        localDeviceIdRetryDelayMs = LOCAL_DEVICE_ID_RETRY_INITIAL_MS;
+        localDeviceIdErrorRetries = 0;
+      }
     };
   }, []);
   return id;
+}
+
+/** Flips true once a Scout or CTO loading screen has waited longer than `delayMs`. */
+export function useSlowWaitHint(waiting: boolean, resetKey: string, delayMs = 6_000): boolean {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return undefined;
+    const timer = setTimeout(() => setSlow(true), delayMs);
+    return () => clearTimeout(timer);
+  }, [delayMs, resetKey, waiting]);
+  return slow;
 }
 
 /**

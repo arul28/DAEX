@@ -34,6 +34,7 @@ import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
+import { spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
 import { handleOwnerPromo } from "../src/cloud/promoCodes";
@@ -59,6 +60,7 @@ import { replaceMachineCopies } from "../src/accountProjects/store";
 import { cloneOriginOf, projectKeysOf } from "../src/cloud/repositoryAddresses";
 import { gzipSync } from "node:zlib";
 import { ctoBotIdFor, ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
+import { memoryBucket } from "./memoryBucket";
 import { stubCloudMac } from "./cloudMacFixture";
 import { openMigratedMemoryDb } from "./sqliteD1";
 
@@ -309,6 +311,8 @@ function buildHarness(): Harness {
   };
 }
 
+const openFreeGate = () => harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
+
 function seedAccount(data: Harness, userId: string, overrides: Row = {}): void {
   data.insert("cloud_accounts", {
     user_id: userId,
@@ -550,7 +554,7 @@ describe("ADE Cloud account", () => {
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/sleep`)).status).toBe(200);
     }, 2000],
   ])("charges one stretch once: %s", async (_label, run, expectedMilli) => {
-    seedAccount(harness, OWNER);
+    seedAccount(harness, OWNER, { free_github_exempt: 1 });
     seedComputer(harness, { awake_since: NOW - HOUR, machine_key: "key-a" });
     harness.insert("machines", { user_id: OWNER, machine_key: "key-a", last_seen_at: NOW });
     provide(harness);
@@ -4691,6 +4695,7 @@ describe("ADE Cloud server launcher", () => {
   });
 
   describe("a default-size launch whose setup runs out of memory", () => {
+    beforeEach(openFreeGate);
     const LAUNCH_2 = "7a2e4c6b-1d3f-4a5b-8c9d-0e1f2a3b4c5d";
     const LANE_2 = "3c5e7a9b-2d4f-4b6a-8c1d-9e0f1a2b3c4d";
     const moveUp = (launchId = LAUNCH, instanceId = "madenew12345") =>
@@ -5657,6 +5662,7 @@ describe("ADE Cloud server launcher", () => {
  * running it without end, and taking a delivery nobody signed.
  */
 describe("ADE Cloud automations", () => {
+  beforeEach(openFreeGate);
   const VERSION = "2026-11-09T12:00:00.000Z";
   const spec = (triggers: unknown[], limits: Record<string, unknown> = {}) => ({
     name: "Nightly review",
@@ -6168,7 +6174,7 @@ describe("ADE Cloud account data and event wakes", () => {
     ["facts of the wrong shape", wantsLabel, { type: "webhook", webhook: { hookId: HOOK, body: { action: "refunded" }, headers: "x" } }, 1],
     ["a filter list with one entry the server can't read", [...wantsLabel, { type: "time.cron" }], { type: "github.issue_opened" }, 1],
     ["no filters", undefined, { type: "github.issue_opened" }, 1],
-    ["an account past its day's filter checks (fails closed when filtered)", "past-bound", { type: "github.issue_opened" }, 0],
+    ["an account past its day's filter checks (fails closed when filtered)", "past-bound", { type: "github.issue_labeled", labels: ["bug"] }, 0],
   ])("an event wake with %s", async (_label, filters, facts, woken) => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { status: "sleeping", awake_since: null });
@@ -6461,31 +6467,6 @@ describe("ADE Cloud Linear renewal", () => {
     expect(harness.row("select count(*) as n from cloud_linear_renewals").n).toBe(0);
   });
 });
-
-/** R2 in memory: only what the saved-chat and capsule routes call. */
-function memoryBucket(): R2Bucket {
-  const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
-  const objectOf = (key: string) => {
-    const stored = objects.get(key);
-    return stored ? { key, size: stored.bytes.byteLength, customMetadata: stored.customMetadata, arrayBuffer: async () => stored.bytes.slice().buffer } : null;
-  };
-  return {
-    put: async (key: string, value: ArrayBuffer | Uint8Array | string, options?: { customMetadata?: Record<string, string> }) => {
-      const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value instanceof Uint8Array ? value : new Uint8Array(value));
-      objects.set(key, { bytes: bytes.slice(), customMetadata: options?.customMetadata });
-      return objectOf(key);
-    },
-    get: async (key: string) => objectOf(key),
-    head: async (key: string) => objectOf(key),
-    delete: async (keys: string | string[]) => {
-      for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key);
-    },
-    list: async ({ prefix = "" }: { prefix?: string } = {}) => ({
-      objects: [...objects.keys()].filter((key) => key.startsWith(prefix)).sort().map((key) => objectOf(key)!),
-      truncated: false,
-    }),
-  } as unknown as R2Bucket;
-}
 
 describe("ADE Cloud without a computer", () => {
   const LANE = "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21";
@@ -7995,6 +7976,7 @@ describe("ADE Cloud lane backups", () => {
 });
 
 describe("ADE Cloud iPhone", () => {
+  beforeEach(openFreeGate);
   const PERIOD = NOW - 8 * DAY;
 
   /** A paid Pro account on sub_1 with the ADE Cloud iPhone on. */
@@ -8443,6 +8425,22 @@ describe("ADE Cloud iPhone", () => {
   }
 
   const startPhone = (needs?: string[]) => harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], ...(needs ? { needs } : {}) });
+
+  it("counts a Free NoMac settlement once and closes admission at $50 even without a start flag", async () => {
+    seedPhoneTester("nomac", "off", { free: true });
+    const asked = phoneStartNetwork("ok");
+    expect((await startPhone()).status).toBe(200);
+    await harness.env.DB.batch(spendStatements(harness.env, OWNER, "compute", 49_985_000, clock));
+    const end = () => nomacDelivery("ses_new", clock, "phone.ended", {
+      state: "ended", cost: { billed_seconds: 60, accrued_microunits: "15000" },
+    });
+    expect((await end()).status).toBe(200);
+    expect((await end()).status).toBe(200);
+    expect(await unverifiedSummary(harness.env, clock)).toMatchObject({ totalMicros: 50_000_000, breakdown: { nomac: 15_000 } });
+    expect(harness.row("select value from cloud_settings where key = 'free_github_gate'").value).toBe("on");
+    expect(await errorCode(await startPhone())).toBe("github_required");
+    expect(asked).toEqual(["nomac"]);
+  });
 
   it("gives tunnel-only credentials to the owner of the live tunnel-capable phone", async () => {
     seedPhoneAccount();
@@ -9476,25 +9474,24 @@ describe("ADE Cloud iPhone", () => {
     harness.insert("cloud_settings", { key: "free_cost_mtd_micros", value: "10000000", updated_at: clock });
     const calls = revylBuildNetwork({ start: 200, job: "running" });
 
+    harness.exec("update cloud_settings set value = '0' where key = 'free_cost_mtd_micros'");
+    const unverified = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
+    expect([unverified.status, await errorCode(unverified)]).toEqual([403, "phone_needs_verification"]);
+    harness.exec("update cloud_settings set value = '10000000' where key = 'free_cost_mtd_micros'");
     const uploadBlocked = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
-    expect(uploadBlocked.status).toBe(503);
-    expect(await errorCode(uploadBlocked)).toBe("phone_unavailable");
+    expect([uploadBlocked.status, await errorCode(uploadBlocked)]).toEqual([503, "phone_unavailable"]);
 
     const buildBlocked = await buildCall("build.unsigned_ipa", {
       source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
       cache_key: "proj-1",
     });
-    expect(buildBlocked.status).toBe(503);
-    expect(await errorCode(buildBlocked)).toBe("phone_unavailable");
-    expect(calls).toHaveLength(0);
+    expect([buildBlocked.status, await errorCode(buildBlocked), calls.length]).toEqual([503, "phone_unavailable", 0]);
 
     // Paid accounts bypass the monthly free-use cap.
     harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER);
-    expect((await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true })).status).toBe(200);
-    expect((await buildCall("build.unsigned_ipa", {
-      source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
-      cache_key: "proj-1",
-    })).status).toBe(200);
+    const paidUpload = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
+    const paidBuild = await buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
+    expect([paidUpload.status, paidBuild.status]).toEqual([200, 200]);
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {
@@ -9559,6 +9556,7 @@ describe("ADE Cloud iPhone", () => {
 });
 
 describe("ADE Cloud server moves", () => {
+  beforeEach(openFreeGate);
   const MOVE = "6f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
   const OTHER_MOVE = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
   const TARGET = "madenew12345";
@@ -10690,7 +10688,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     }, "DAEX couldn't tell whether the agent is still working, so the computer stays. Try again in a moment."],
     ["a lane's work couldn't be pushed", () => {
       shell.push = JSON.stringify({ pushed: 0, failed: 1, skipped: 0, lanes: [lane("failed", { dirty: true, ahead: 0 })] });
-    }, "DAEX couldn't push the work in (Fix login) to GitHub, so the computer stays. Open it, push or discard that work, then try again."],
+    }, "DAEX couldn't push the work in (Fix login), so the computer stays. Open it, push or discard that work, then try again."],
     ["the main checkout couldn't be read in time (a cold git status on a big repository)", () => {
       shell.push = JSON.stringify({ pushed: 0, failed: 1, skipped: 0, lanes: [
         lane("clean", { dirty: false, ahead: 0 }),
@@ -10720,7 +10718,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     }, "Work changed on this computer while DAEX pushed it (Fix login), so it stays. Try again."],
     ["the check after the push can't say", () => {
       shell.check = JSON.stringify({ pushed: 0, failed: 0, skipped: 0 });
-    }, "DAEX couldn't confirm all work is on GitHub, so the computer stays. Try again."],
+    }, "DAEX couldn't confirm all work was pushed, so the computer stays. Try again."],
   ])("%s: nothing is deleted and no lane is kept", async (_label, arrange, why) => {
     arrange();
     expect((await start()).status).toBe(201);
@@ -14744,6 +14742,7 @@ describe("Pricing v3's ad price", () => {
         expect(harness.rows("select state from cloud_launches")).toEqual([{ state: "failed" }]);
       }
     }
+    if (c.madeBy?.kind === "automation") openFreeGate();
     const answer = await firstMessage();
     expect(answer.status).toBe(status);
     const made = harness.rows("select instance_id, multiplier_milli, ad_full_milli from cloud_computers where deleted_at is null and instance_id not like 'pending:%'");

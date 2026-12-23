@@ -1,3 +1,4 @@
+import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
 import type { AgentChatGeminiVoiceTranscriptLine, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
 import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
@@ -10,10 +11,10 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, listSessionsWithChatProjection, rescueTruncatedSubagentParents } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
-import { cloudMacCliGuidance } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { awaitCliProviderLogin } from "../../../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { readGithubContributionCalendar } from "../../../../desktop/src/main/services/usage/githubActivityStats";
 import {
@@ -39,6 +40,7 @@ import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKep
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import type { AgentChatSetFallbackChainArgs } from "../../../../desktop/src/shared/chatFallbackChain";
 import { isCtoNotesFile } from "../../../../desktop/src/shared/types/cto";
+import { hiddenChatMarker } from "../../../../desktop/src/shared/types/sessions";
 import { parseGitHubIssueListState } from "../../../../desktop/src/shared/githubIssueList";
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
@@ -389,7 +391,7 @@ import {
 import type { PushPublisherService } from "../push/pushPublisherService";
 import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
-import { openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
+import { DESKTOP_NOT_ANSWERING_MESSAGE, openLaneDevServerInBrowser, type WorkToolsBrowserTabOpener } from "./workToolsOpenBrowserTab";
 import type { ComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { ComputerUseArtifactListArgs } from "../../../../desktop/src/shared/types";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
@@ -2355,7 +2357,8 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
   const musePermissionMode = asTrimmedString(value.musePermissionMode);
   const devinPermissionMode = asTrimmedString(value.devinPermissionMode);
   return {
-    laneId: requireString(value.laneId, "chat.launchCli requires laneId."),
+    // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
+    laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
     kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
     ...(model ? { model } : {}),
@@ -2715,12 +2718,13 @@ function parseListExternalSessionsArgs(value: Record<string, unknown>): SyncList
     if (typeof value.limit !== "number" || !Number.isFinite(value.limit)) {
       throw new Error("work.listExternalSessions limit must be a finite number.");
     }
-    result.limit = Math.max(1, Math.min(100, Math.floor(value.limit)));
+    result.limit = Math.max(1, Math.min(200, Math.floor(value.limit)));
   }
   if (value.sessionId != null) {
     if (typeof value.sessionId !== "string") throw new Error("work.listExternalSessions sessionId must be a string.");
     result.sessionId = value.sessionId.trim();
   }
+  if (value.ranInTerminal === true) result.ranInTerminal = true;
   return result;
 }
 
@@ -2747,6 +2751,7 @@ function parseImportExternalSessionArgs(value: Record<string, unknown>): SyncImp
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(typeof value.fastMode === "boolean" ? { fastMode: value.fastMode } : {}),
     ...(asTrimmedString(value.permissionMode) ? { permissionMode: asTrimmedString(value.permissionMode)! } : {}),
+    ...(asTrimmedString(value.accountId) ? { accountId: asTrimmedString(value.accountId)! } : {}),
   };
 }
 
@@ -2837,6 +2842,10 @@ function projectChatLineage(
       : {}),
     ...(chat.launchedBySessionId ? { launchedBySessionId: chat.launchedBySessionId } : {}),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
+    // A chat the CTO or a scout started links to that page, never to a chat row.
+    ...(chat.parentIdentityKey ? { parentIdentityKey: chat.parentIdentityKey } : {}),
+    ...(chat.parentBotId ? { parentBotId: chat.parentBotId } : {}),
+    ...hiddenChatMarker(chat),
   };
 }
 
@@ -2909,17 +2918,24 @@ async function getRemoteWorkSession(
   // Runtime fields are projected for running rows only; a closed row must not
   // borrow a live `runtimeState` (or a leftover pending input) from its summary.
   let projected = false;
-  if (enriched.status === "running" && isChatToolType(enriched.toolType)) {
+  if (isChatToolType(enriched.toolType)) {
+    let chat: AgentChatSessionSummary | null = null;
     try {
-      const chat = await args.agentChatService?.getSessionSummary(enriched.id);
-      if (chat) {
-        enriched = projectChatOntoSession(enriched, chat);
-        projected = true;
-      }
+      chat = await args.agentChatService?.getSessionSummary(enriched.id) ?? null;
     } catch {
       // Detail reads should still return the persisted session if chat state
       // hydration fails during runtime restart/recovery.
     }
+    if (!chat) {
+      enriched = { ...enriched, ...await readHiddenChatMarker(args.agentChatService, enriched.id, args.logger) };
+    } else if (enriched.status === "running") {
+      enriched = projectChatOntoSession(enriched, chat);
+      projected = true;
+    } else {
+      enriched = projectChatLineage(enriched, chat);
+    }
+  } else {
+    enriched = { ...enriched, ...await hiddenOwnerMarker(args.agentChatService, enriched, args.logger) };
   }
   // A chat row's stored `status: "running"` is not turn liveness. With no
   // summary to project, a row that carries a failure marker is read as resting
@@ -4412,7 +4428,7 @@ async function buildLaneListSnapshots(
   options: ListLanesArgs = {},
 ): Promise<LaneListSnapshot[]> {
   const [rawSessions, chatSessions, stateSnapshots, batchAssessment] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ limit: 500 })),
+    Promise.resolve(filedInCloudLane(args.laneService, withoutHiddenChats(args, args.sessionService.list({ limit: 500 })))),
     args.agentChatService?.listSessions(undefined, { includeAutomation: true }).catch(() => [])
       ?? Promise.resolve([]),
     Promise.resolve(args.laneService.listStateSnapshots()),
@@ -4476,7 +4492,7 @@ async function buildLaneDetailPayload(
     overlaps,
     envInitProgress,
   ] = await Promise.all([
-    Promise.resolve(args.sessionService.list({ laneId, limit: 200 })),
+    Promise.resolve(withoutHiddenChats(args, args.sessionService.list({ laneId, limit: 200 }))),
     args.agentChatService?.listSessions(laneId, { includeAutomation: true }).catch(() => []) ?? Promise.resolve([]),
     Promise.resolve(args.laneService.getStateSnapshot(laneId)),
     args.gitService?.listRecentCommits({ laneId, limit: 20 }) ?? Promise.resolve([]),
@@ -4663,6 +4679,26 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
     const response = await buildLaneDetailPayload(args, detailArgs.laneId);
     return respondWithSignature(response, detailArgs.ifNoneMatch, {}, args.getLanePresenceStamp?.() ?? "");
   });
+  register("projects.nameFromPrompt" as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
+    const { resolveProjectNameFromPrompt } = await import("../../../../desktop/src/main/services/projects/projectNaming");
+    return resolveProjectNameFromPrompt({ prompt: requireString(payload.prompt, "Enter a prompt."), sessionModelId: asTrimmedString(payload.modelId) });
+  });
+  for (const action of ["lanes.finish", "lanes.undoFinish"] as const) {
+    register(action as SyncRemoteCommandAction, { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) => {
+      if (context.readOnly || context.author || context.machineDesktopPeer?.laneShareGuest) {
+        throw new Error("Only the project owner can merge or undo a lane.");
+      }
+      const { buildLaneFinishServiceForRuntime } = await import("../../../../desktop/src/main/services/adeActions/registry");
+      const service = buildLaneFinishServiceForRuntime({
+        projectRoot: requireProjectRoot(args, action), logger: args.logger, laneService: args.laneService,
+        agentChatService: args.agentChatService,
+      });
+      const laneId = requireString(payload.laneId, "Choose a lane.");
+      return action === "lanes.finish"
+        ? service.finishLane({ laneId, commitMessage: asTrimmedString(payload.commitMessage) ?? undefined, autoCommit: payload.autoCommit === true })
+        : service.undoLaneFinish({ laneId, mergeCommitSha: asTrimmedString(payload.mergeCommitSha) ?? undefined });
+    });
+  }
   register("lanes.create", { viewerAllowed: true, queueable: true }, async (payload) => {
     // No `start`: the lane service uses the project's new-lane defaults, the
     // same ones the desktop dialog and `ade lanes create` start from.
@@ -4949,10 +4985,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     agentChatService: args.agentChatService,
     logger: args.logger,
   });
-  register("work.getSession", { viewerAllowed: true }, async (payload, context) =>
-    getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
+  register("work.getSession", { viewerAllowed: true }, async (payload, context) => {
+    const session = await getRemoteWorkSession(args, parseSessionIdArgs(payload, "work.getSession").sessionId, {
       hydrateResumeTargets: context.readOnly !== true,
-    }));
+    });
+    // A guest's rights are checked against the lane a session is stored in: it gets that one.
+    return session && context.readOnly !== true ? filedInCloudLane(args.laneService, [session])[0] : session;
+  });
   register("work.deleteSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "Session id is required.");
     await deleteSessionRowWithRuntimeCleanup({
@@ -4964,11 +5003,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.getSessionDelta", { viewerAllowed: true }, async (payload) =>
     args.sessionDeltaService?.getSessionDelta(parseSessionIdArgs(payload, "work.getSessionDelta").sessionId) ?? null);
-  register("work.listSessions", { viewerAllowed: true }, async (payload) => {
+  register("work.listSessions", { viewerAllowed: true }, async (payload, context) => {
     const filters = parseListSessionsArgs(payload);
-    const sessions = filters.openOnly
+    // A guest of the cloud lane gets no session of the main checkout: its rows keep their own lane.
+    const sessions = context.readOnly === true
+      ? await listRemoteWorkSessions(args, filters)
+      : filters.openOnly
       ? await listSessionsWithChatProjection(args, filters)
-      : await listRemoteWorkSessions(args, filters);
+      : await listInCloudLane(args.laneService, filters, (own) => listRemoteWorkSessions(args, own));
     // `conditional: true` (newer phones) asks for `{ sessions, signature,
     // notModified }`, so a reconnect whose list did not change downloads a
     // signature instead of up to 200 rows. Without it the reply stays the bare
@@ -5256,11 +5298,12 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     // the same chat's, or a run lands in one lane under another chat.
     const chat = await requireService(args.agentChatService, "Agent chat service not available.")
       .getSessionSummary(parsed.chatSessionId);
-    if (!chat || chat.laneId !== parsed.laneId) {
+    // A client names the lane it lists the chat in (`filedInCloudLane`); the block runs in the chat's own folder.
+    if (!chat || (chat.laneId !== parsed.laneId && cloudLaneOfMainCheckout(args.laneService, chat.laneId)?.id !== parsed.laneId)) {
       throw new Error("work.runShellBlock: the chat is not in that lane.");
     }
     return await args.ptyService.create({
-      laneId: parsed.laneId,
+      laneId: chat.laneId,
       chatSessionId: parsed.chatSessionId,
       title: parsed.title,
       command: parsed.command,
@@ -6050,6 +6093,18 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.createEventWait(createEventWaitSchema.parse(payload));
+  });
+  register("chat.listEventWaits", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.listEventWaits(listEventWaitsSchema.parse(payload));
+  });
+  register("chat.cancelEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const chat = requireService(args.agentChatService, "Agent chat service not available.");
+    return chat.cancelEventWait(cancelEventWaitSchema.parse(payload));
+  });
   register("chat.createScheduledWork", { viewerAllowed: false, queueable: false }, async (payload) => {
     const recurring = asOptionalBoolean(payload.recurring);
     const reason = asTrimmedString(payload.reason);
@@ -7053,7 +7108,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       const tabId = requireString(payload.tabId, "workTools.closeBrowserTab requires tabId.");
       const browser = args.builtInBrowserService;
       if (!browser) throw new Error("The browser isn't available on this machine.");
-      const state = await workToolsStateService.getLaneState({ laneId });
+      const state = await workToolsStateService.getLaneState({ laneId }, { askDesktopNow: true });
+      if (state.browserUnavailable === "error") throw new Error(DESKTOP_NOT_ANSWERING_MESSAGE);
       if (!state.browser) {
         throw new Error(`${BRAND.NAME} Desktop isn't showing this project's browser right now, so the tab can't be closed from here.`);
       }
@@ -8148,7 +8204,10 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, never from the payload: it ties a stream
+    // ticket and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 
@@ -8165,7 +8224,9 @@ function registerAndroidRemoteCommands({ args, register }: RemoteCommandRegistra
       : undefined,
   });
   for (const entry of entries) {
-    register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+    // The peer from the connection, as in `registerAppleRemoteCommands`.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 

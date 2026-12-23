@@ -252,7 +252,7 @@ export function LaneMachineChip({
             <PopItem
               icon={<span className="cl-tile" data-tone="cloud"><CloudMark size={14} bold /></span>}
               title={ADE_CLOUD_NAME}
-              sub={adeCloud.unavailableReason ? (adeCloud.onPublish ? "Publish to GitHub first" : adeCloud.unavailableReason) : adeCloud.detail}
+              sub={adeCloud.unavailableReason ? (adeCloud.onPublish ? "Publish to GitHub to use Cloud" : adeCloud.unavailableReason) : adeCloud.detail}
               subTone={adeCloud.unavailableReason ? "warn" : undefined}
               selected={cloudSelected}
               disabled={Boolean(adeCloud.unavailableReason) && !adeCloud.onPublish}

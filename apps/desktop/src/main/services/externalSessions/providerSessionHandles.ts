@@ -332,17 +332,14 @@ export async function collectDescendantPidRoots(
   platform: NodeJS.Platform = process.platform,
 ): Promise<Map<number, number>> {
   const owners = new Map<number, number>();
-  for (const root of uniquePositivePids(rootPids)) {
+  const roots = uniquePositivePids(rootPids);
+  const childrenOf = roots.length ? await listChildPids(runCommand, platform) : new Map<number, number[]>();
+  for (const root of roots) {
     if (owners.has(root)) continue;
     owners.set(root, root);
     const queue = [root];
     while (queue.length) {
-      const parent = queue.pop();
-      if (parent == null) continue;
-      const children = platform === "win32"
-        ? await listWindowsChildPids(parent, runCommand)
-        : await listPosixChildPids(parent, runCommand);
-      for (const child of children) {
+      for (const child of childrenOf.get(queue.pop()!) ?? []) {
         if (owners.has(child)) continue;
         owners.set(child, root);
         queue.push(child);
@@ -352,32 +349,39 @@ export async function collectDescendantPidRoots(
   return owners;
 }
 
-async function listPosixChildPids(parent: number, runCommand: RunCommand): Promise<number[]> {
-  const result = await runCommand("pgrep", ["-P", String(parent)], { timeoutMs: 2_000 });
-  if (result.status !== 0) return [];
-  return result.stdout
-    .split(/\s+/u)
-    .map((token) => Number.parseInt(token, 10))
-    .filter((pid) => Number.isInteger(pid) && pid > 0);
-}
-
-async function listWindowsChildPids(parent: number, runCommand: RunCommand): Promise<number[]> {
-  const result = await runCommand(
-    "powershell.exe",
-    [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `Get-CimInstance Win32_Process -Filter "ParentProcessId=${parent}" | Select-Object -ExpandProperty ProcessId`,
-    ],
-    { timeoutMs: 4_000 },
-  );
-  if (result.status !== 0) return [];
-  return result.stdout
-    .split(/\r?\n/u)
-    .map((token) => Number.parseInt(token.trim(), 10))
-    .filter((pid) => Number.isInteger(pid) && pid > 0);
+/**
+ * Every process's children, from one listing. One command per process took
+ * 1.5 s of each Import scan on a busy Mac, and Windows starts a PowerShell for
+ * each command.
+ */
+async function listChildPids(runCommand: RunCommand, platform: NodeJS.Platform): Promise<Map<number, number[]>> {
+  const result = platform === "win32"
+    ? await runCommand(
+      "powershell.exe",
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }",
+      ],
+      { timeoutMs: 6_000 },
+    )
+    : await runCommand("ps", ["-axo", "pid=,ppid="], { timeoutMs: 3_000 });
+  const childrenOf = new Map<number, number[]>();
+  if (result.status !== 0) return childrenOf;
+  for (const line of result.stdout.split(/\r?\n/u)) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/u.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const parent = Number(match[2]);
+    // Windows reports 0 as its own parent.
+    if (pid <= 0 || pid === parent) continue;
+    const siblings = childrenOf.get(parent);
+    if (siblings) siblings.push(pid);
+    else childrenOf.set(parent, [pid]);
+  }
+  return childrenOf;
 }
 
 async function listProviderCliPids(

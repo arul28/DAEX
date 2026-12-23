@@ -3,7 +3,7 @@ import { isClaudePluginUiOnlyMetaEvent } from "../../shared/claudePluginUi";
 import { isCopilotShellAuthOnlyMetaEvent } from "../../shared/copilotShellAuth";
 import { isThreadCommentsOnlyMetaEvent } from "../../shared/threadComments";
 import { isPrWatchChangedOnlyMetaEvent } from "../../shared/prWatch";
-import { isSessionModelOnlyMetaEvent, isSideChatStatusOnlyMetaEvent } from "../../shared/sessionMetaEvents";
+import { isSessionMetaOnly, isSessionModelOnlyMetaEvent, isSideChatStatusOnlyMetaEvent } from "../../shared/sessionMetaEvents";
 import { invalidateAgentChatSessionListCache } from "./agentChatSessionListCache";
 import { invalidateSessionListCache } from "./sessionListCache";
 
@@ -105,6 +105,7 @@ export function getChatSessionLocalTouchTimestampForEvent(
       return isThreadCommentsOnlyMetaEvent(envelope.event)
         || isClaudePluginUiOnlyMetaEvent(envelope.event)
         || isCopilotShellAuthOnlyMetaEvent(envelope.event)
+        || isSessionMetaOnly(envelope.event, "eventWaitsChanged")
         || isPrWatchChangedOnlyMetaEvent(envelope.event)
         || isSessionModelOnlyMetaEvent(envelope.event)
         || isSideChatStatusOnlyMetaEvent(envelope.event)

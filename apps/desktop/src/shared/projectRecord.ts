@@ -1,6 +1,9 @@
+import type { AccountProjectView } from "./accountProject";
+import type { ProjectIcon } from "./types";
 import { accountRepoScopeKey } from "./accountSettingsScope";
 
 /**
+ * Legacy fallback for projects without an account project link:
  * The shared project record: a repository's display name and icon, the same
  * on every machine of one account.
  *
@@ -14,6 +17,12 @@ import { accountRepoScopeKey } from "./accountSettingsScope";
  * same values with these helpers, so they cannot disagree about what a value
  * means.
  */
+
+/** An explicit removal ignores every machine's old override. */
+export function accountProjectIcon(project: AccountProjectView): ProjectIcon | null {
+  if (!project.iconDataUrl || !project.iconSource || project.iconSource === "none") return null;
+  return { dataUrl: project.iconDataUrl, sourcePath: null, mimeType: "image/png" };
+}
 
 export const PROJECT_RECORD_ICON_KEY = "project.icon";
 export const PROJECT_RECORD_NAME_KEY = "project.name";

@@ -23,6 +23,7 @@ import { isScoutTool, ScoutToolRowLead } from "../bots/ScoutToolFace";
 import { maskShellCommandArgs, replaceInternalToolNames } from "./toolPresentation";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { pinKey } from "../../state/pinKey";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { looksLikeWorkspacePath, useChatWorkspacePathOpener, useChatWorkspacePaths } from "./chatWorkspacePaths";
@@ -478,6 +479,7 @@ export function webResultCount(entry: ChatWorkLogEntry): number | null {
 }
 
 function WebSearchResultRows({ entry }: { entry: ChatWorkLogEntry }) {
+  const openChatLink = useChatLinkOpener();
   const results = webSearchResults(entry);
   if (results.length === 0) return null;
   const total = typeof entry.resultsTotal === "number" ? entry.resultsTotal : results.length;
@@ -504,7 +506,7 @@ function WebSearchResultRows({ entry }: { entry: ChatWorkLogEntry }) {
           <button
             key={`${display.href}:${index}`}
             type="button"
-            onClick={(event) => openLinkFromUi(display.href, event)}
+            onClick={(event) => openChatLink(display.href, event)}
             className={cn(className, "transition-colors hover:bg-cyan-400/[0.06] hover:text-cyan-50")}
             title={display.href}
           >
@@ -521,6 +523,30 @@ function WebSearchResultRows({ entry }: { entry: ChatWorkLogEntry }) {
           +{moreCount} more
         </span>
       ) : null}
+    </div>
+  );
+}
+
+function WebSearchActionLinks({ actions }: { actions: ReturnType<typeof webSearchUrlActions> }) {
+  const openChatLink = useChatLinkOpener();
+  return (
+    <div className="mt-1 ml-[18px] flex min-w-0 max-w-full flex-wrap gap-1.5 border-t border-fg/[0.05] pt-2">
+      {actions.slice(0, 6).map((action, index) => {
+        const label = action.title ?? action.url ?? `Result ${index + 1}`;
+        return (
+          <button
+            key={`${action.url}:${index}`}
+            type="button"
+            onClick={(event) => openChatLink(action.url, event)}
+            className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cyan-300/15 bg-cyan-400/[0.06] px-2 py-0.5 text-left font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-cyan-100/78 transition-colors hover:border-cyan-300/30 hover:bg-cyan-400/[0.11] hover:text-cyan-50"
+            title={action.url}
+          >
+            <Globe size={10} weight="bold" className="shrink-0" aria-hidden />
+            <span className="min-w-0 truncate">{label}</span>
+            <ArrowSquareOut size={10} weight="bold" className="shrink-0 text-cyan-100/45" aria-hidden />
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -642,26 +668,7 @@ function ToolCallRow({
         </div>
       ) : null}
       {open && searchResults.length > 0 ? <WebSearchResultRows entry={entry} /> : null}
-      {open && searchUrlActions.length > 0 ? (
-        <div className="mt-1 ml-[18px] flex min-w-0 max-w-full flex-wrap gap-1.5 border-t border-fg/[0.05] pt-2">
-          {searchUrlActions.slice(0, 6).map((action, index) => {
-            const label = action.title ?? action.url ?? `Result ${index + 1}`;
-            return (
-              <button
-                key={`${action.url}:${index}`}
-                type="button"
-                onClick={(event) => openLinkFromUi(action.url, event)}
-                className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cyan-300/15 bg-cyan-400/[0.06] px-2 py-0.5 text-left font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-cyan-100/78 transition-colors hover:border-cyan-300/30 hover:bg-cyan-400/[0.11] hover:text-cyan-50"
-                title={action.url}
-              >
-                <Globe size={10} weight="bold" className="shrink-0" aria-hidden />
-                <span className="min-w-0 truncate">{label}</span>
-                <ArrowSquareOut size={10} weight="bold" className="shrink-0 text-cyan-100/45" aria-hidden />
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      {open && searchUrlActions.length > 0 ? <WebSearchActionLinks actions={searchUrlActions} /> : null}
       {open && visibleDetailBody ? (
         <>
           <FlatPre failed={failureText !== null}>{visibleDetailBody}</FlatPre>

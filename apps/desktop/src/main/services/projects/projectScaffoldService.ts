@@ -2,6 +2,8 @@ import {
   ADE_GIT_CREDENTIAL_HELPER_KEY,
   adeGitCredentialHelperValue,
   cloudAdeLauncherPath,
+  daexGitCredentialConfigKeys,
+  resolveDaexCredentialLauncherPath,
 } from "../../../../../ade-cli/src/services/github/gitCredentialHelper";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import crypto from "node:crypto";
@@ -17,7 +19,14 @@ import type {
   ListMyGitHubReposResult,
   MyGitHubRepoSummary,
 } from "../../../shared/types/core";
+import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { checkProjectFolderName } from "../../../shared/projectFolderName";
 import { codedError } from "../../../shared/codedError";
+import { daexGitHostFromRef, parseCodeHostRemote, type CodeHostRef } from "../../../shared/codeHost";
+import { codeHostCredentialGitEnv } from "../codeHosts/codeHostRegistry";
+import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
+import type { DaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { readProjectStarterTemplate } from "../../../shared/projectStarterTemplate";
 import { scaffoldProjectTemplate } from "./templates/scaffoldProjectTemplate";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
@@ -35,6 +44,7 @@ import { resolveGitMetadataDirectory } from "./worktreeParent";
 import { initializeOrRepairAdeProject } from "./adeProjectService";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
+import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
 import { BRAND } from "../../../shared/brand";
 import { GITHUB_NOT_CONNECTED_MESSAGE } from "../github/githubConnectMode";
 import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
@@ -45,6 +55,9 @@ const REPO_LIST_CACHE_TTL_MS = 60_000;
 
 const CLONE_TIMEOUT_MESSAGE =
   "The clone took longer than 5 minutes and was stopped. Try again on a faster connection, or clone it in a terminal and open the folder.";
+
+/** A rollback waits out a scanner or an indexer that holds a new file (EBUSY, EPERM on Windows). */
+const ROLLBACK_REMOVE = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 } as const;
 
 /** Why a clone failed, in the closed set its analytics carry. */
 export type ProjectCloneFailureKind = "timeout" | "auth" | "network" | "exists" | "other";
@@ -59,7 +72,7 @@ export function projectCloneFailureKind(error: unknown): ProjectCloneFailureKind
   return cloneFailureKinds.get(error) ?? "other";
 }
 
-function validateProjectName(name: string): string {
+function validateProjectName(name: string, platform: NodeJS.Platform): string {
   const trimmed = (name ?? "").trim();
   if (!trimmed.length) {
     throw new Error("Project name is required.");
@@ -73,10 +86,22 @@ function validateProjectName(name: string): string {
   if (trimmed.startsWith(".")) {
     throw new Error("Project name cannot start with a dot.");
   }
-  if (trimmed.includes("\0")) {
-    throw new Error("Project name contains an invalid character.");
-  }
+  const folder = checkProjectFolderName(trimmed, { platform });
+  if (!folder.ok) throw new Error(folder.problem);
   return trimmed;
+}
+
+export function validateProjectDestination(input: CreateProjectInput) {
+  const parent = input.parentDir.trim();
+  if (!path.isAbsolute(parent)) throw new Error("Choose an absolute folder path for the new project.");
+  const rootPath = path.join(parent, validateProjectName(input.name, "win32"));
+  const existing = fs.lstatSync(rootPath, { throwIfNoEntry: false });
+  if (existing && (!existing.isDirectory() || isDirectoryNonEmpty(rootPath))) {
+    throw codedError("Choose an empty project folder or a different name.", "target_exists");
+  }
+  ensureDirectory(parent);
+  fs.accessSync(existing ? rootPath : parent, fs.constants.W_OK | fs.constants.X_OK);
+  return { rootPath };
 }
 
 function isDirectoryNonEmpty(dirPath: string): boolean {
@@ -106,7 +131,7 @@ function isExistingDirectory(dirPath: string): boolean {
  * fails with EPERM, so a folder that exists is never made again; a folder this
  * account may not create is a plain answer naming it.
  */
-function ensureDirectory(dirPath: string): void {
+export function ensureDirectory(dirPath: string): void {
   if (isExistingDirectory(dirPath)) return;
   try {
     fs.mkdirSync(dirPath, { recursive: true });
@@ -135,28 +160,53 @@ function folderRefusalMessage(dirPath: string, error: unknown): string {
 
 type CloneTarget = {
   url: string;
-  repo: GithubRepoSlug;
+  repo: GithubRepoSlug | null;
+  codeHostRef: CodeHostRef;
   parentDir: string;
   rootPath: string;
 };
+
+function cloneTargetsMatch(a: { repo: GithubRepoSlug | null; repoKey: string }, b: { repo: GithubRepoSlug | null; repoKey: string }): boolean {
+  if (a.repo && b.repo) return githubRepoSlugsEqual(a.repo, b.repo);
+  return a.repoKey.toLowerCase() === b.repoKey.toLowerCase();
+}
 
 /** Where a clone of `input` lands, with the same checks and coded errors as the clone itself. */
 async function resolveCloneTarget(input: CloneProjectInput): Promise<CloneTarget> {
   const url = (input.url ?? "").trim();
   if (!url) {
-    throw codedError("Enter a GitHub repository URL.", "invalid_github_url");
+    throw codedError("Enter a repository URL.", "invalid_github_url");
   }
   const repo = await resolveGithubRemoteRepo(url);
-  if (!repo) {
-    throw codedError("Only GitHub repository URLs are supported.", "invalid_github_url");
+  let codeHostRef: CodeHostRef | null = null;
+  if (repo) {
+    codeHostRef = parseCodeHostRemote(`https://github.com/${repo.owner}/${repo.repo}`) ?? {
+      kind: "github",
+      host: "github.com",
+      baseUrl: "https://github.com",
+      path: `${repo.owner}/${repo.repo}`,
+      repoKey: `repo:github.com/${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}`,
+      stableId: null,
+      owner: repo.owner,
+      name: repo.repo,
+    };
+  } else {
+    const parsed = parseCodeHostRemote(url);
+    if (parsed?.kind === "daex") {
+      codeHostRef = parsed;
+    }
+  }
+  if (!codeHostRef) {
+    throw codedError("Only GitHub and DAEX repository URLs are supported.", "invalid_github_url");
   }
   const parentDir = (input.parentDir ?? "").trim();
   if (!parentDir.length) {
     throw new Error("Parent directory is required.");
   }
   const explicitName = (input.name ?? "").trim();
-  const name = validateProjectName(explicitName.length > 0 ? explicitName : repo.repo);
-  return { url, repo, parentDir, rootPath: path.join(parentDir, name) };
+  const defaultName = repo ? repo.repo : codeHostRef.name;
+  const name = validateProjectName(explicitName.length > 0 ? explicitName : defaultName, process.platform);
+  return { url, repo, codeHostRef, parentDir, rootPath: path.join(parentDir, name) };
 }
 
 export type CloneRepositoryOptions = {
@@ -178,8 +228,7 @@ export type CloneRepositoryOptions = {
   /**
    * Snapshot-born cloud computer metadata. When reusing a pre-warmed checkout
    * on a cloud computer, re-records the cloud git credential helper, fast-forwards
-   * onto `origin/<default>`, re-initializes `.ade/`, and falls back to a fresh
-   * clone if anything looks inconsistent.
+   * onto the default branch and preserves the checkout on any inconsistency.
    */
   snapshotSync?: SnapshotSyncInput | null;
   /** Called with delta sync metrics when a pre-warmed snapshot checkout was reused. */
@@ -195,17 +244,26 @@ const PARTIAL_CLONE_HELPER_RETRY_MS = 1_000;
  * clones into one folder would race: the loser's rollback deletes the
  * winner's folder mid-clone.
  */
-const clonesInFlight = new Map<string, { repo: GithubRepoSlug; result: Promise<CloneProjectResult> }>();
+const clonesInFlight = new Map<string, { repo: GithubRepoSlug | null; repoKey: string; result: Promise<CloneProjectResult> }>();
 
 /**
- * True when `rootPath` is itself a complete checkout whose `origin` is `repo`
+ * True when `rootPath` is itself a complete checkout whose `origin` matches `target`
  * (https, ssh or an alias, any case). A clone killed part-way is not one.
  */
-async function isCompleteCheckoutOf(rootPath: string, repo: GithubRepoSlug, logger: Logger): Promise<boolean> {
+async function isCompleteCheckoutOf(rootPath: string, target: Pick<CloneTarget, "repo" | "codeHostRef">, logger: Logger): Promise<boolean> {
   // Reads `rootPath/.git` only, so a plain folder inside another checkout never
   // answers with that checkout's origin.
   const origin = readGitConfigOriginUrl(rootPath);
-  if (!githubRepoSlugsEqual(parseGithubRemoteUrl(canonicalGitOriginUrl(origin)), repo)) return false;
+  if (target.repo) {
+    if (!githubRepoSlugsEqual(parseGithubRemoteUrl(canonicalGitOriginUrl(origin)), target.repo)) return false;
+  } else {
+    const parsedOrigin = parseCodeHostRemote(origin);
+    if (!parsedOrigin || parsedOrigin.repoKey.toLowerCase() !== target.codeHostRef.repoKey.toLowerCase()) return false;
+  }
+  return hasCompleteCheckout(rootPath, logger);
+}
+
+export async function hasCompleteCheckout(rootPath: string, logger?: Pick<Logger, "warn">): Promise<boolean> {
   // `git clone` writes HEAD before it checks files out; the index appears only
   // when the checkout finishes, and `index.lock` is there while it runs.
   const gitDir = resolveGitMetadataDirectory(rootPath);
@@ -215,10 +273,7 @@ async function isCompleteCheckoutOf(rootPath: string, repo: GithubRepoSlug, logg
     return head.exitCode === 0;
   } catch (error) {
     // A real checkout then answers target_exists; say why.
-    logger.warn("project_scaffold.clone_reuse_check_failed", {
-      rootPath,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    logger?.warn("project_scaffold.clone_reuse_check_failed", { failed: error instanceof Error });
     return false;
   }
 }
@@ -230,10 +285,13 @@ function hashToken(token: string): string {
 export function createProjectScaffoldService({
   logger,
   githubService,
+  getDaexGitTokenClient,
 }: {
+  getDaexGitTokenClient?: () => DaexGitTokenClient;
   logger: Logger;
   githubService: GithubService;
 }) {
+  const daexDriver = createDaexCodeHostDriver(getDaexGitTokenClient);
   let cachedRepos: { tokenHash: string; expiresAt: number; repos: MyGitHubRepoSummary[] } | null = null;
 
   const LOCAL_DB_WARM_TIMEOUT_MS = 15_000;
@@ -252,7 +310,7 @@ export function createProjectScaffoldService({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const warmPromise = ensureProjectLocalDatabase(rootPath, logger);
     // Prevent an unhandled rejection if the timeout wins and warm-up rejects later.
-    warmPromise.catch(() => undefined);
+    warmPromise.catch(() => logger.warn("project_scaffold.warm_failed"));
     try {
       await Promise.race([
         warmPromise,
@@ -276,25 +334,29 @@ export function createProjectScaffoldService({
 
   const createLocalProject = async (input: CreateProjectInput): Promise<CreateProjectResult> => {
     // Every path (IPC, RPC, phone sync) lands here, so the wire value is checked here.
+    const { daexRemoteUrl, initialCommit } = projectSyncOptions(input);
     const template = readProjectStarterTemplate(input.template);
     if (template === null) throw codedError("Unknown project starter.", "invalid_template");
-    const name = validateProjectName(input.name);
+    // A new project's name must also work on the person's Windows computer.
+    const name = validateProjectName(input.name, "win32");
     const parentDir = (input.parentDir ?? "").trim();
     if (!parentDir.length) {
       throw new Error("Parent directory is required.");
     }
 
-    const rootPath = path.join(parentDir, name);
+    const rootPath = daexRemoteUrl ? validateProjectDestination(input).rootPath : path.join(parentDir, name);
 
-    if (fs.existsSync(rootPath) && isDirectoryNonEmpty(rootPath)) {
+    if (!daexRemoteUrl && fs.existsSync(rootPath) && isDirectoryNonEmpty(rootPath)) {
       throw codedError("A folder already exists at that path.", "target_exists");
     }
 
     // Track whether WE created the dir so failures only roll back our own work.
     // Without this, a partial scaffold (git init or README write) leaves a
     // non-empty dir that the `target_exists` guard rejects on retry.
+    let pushAttempted = false;
     const preexisted = fs.existsSync(rootPath);
-    ensureDirectory(rootPath);
+    if (daexRemoteUrl && !preexisted) fs.mkdirSync(rootPath);
+    else ensureDirectory(rootPath);
 
     try {
       const initRes = await runGit(["init", "--initial-branch=main"], { cwd: rootPath, timeoutMs: 15_000 });
@@ -313,22 +375,54 @@ export function createProjectScaffoldService({
         if (symbolicRef.exitCode !== 0) {
           logger.warn("project_scaffold.symbolic_ref_failed", {
             rootPath,
-            stderr: symbolicRef.stderr.trim(),
+            exitCode: symbolicRef.exitCode,
           });
         }
       }
 
       // New Project in the app is always blank; `expo` / `swiftui` come only
       // from a programmatic caller (CLI, RPC) that names the template.
-      await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
+      const { written } = await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
       initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
+
+      const daexRef = parseCodeHostRemote(daexRemoteUrl);
+      if (daexRemoteUrl) {
+        if (daexRef?.kind !== "daex") {
+          throw codedError("Invalid DAEX repository URL.", "invalid_daex_url");
+        }
+        const addRemote = await runGit(["remote", "add", "origin", daexRemoteUrl], { cwd: rootPath, timeoutMs: 10_000 });
+        if (addRemote.exitCode !== 0) {
+          throw gitCommandError(addRemote.stderr.trim(), `git remote add origin failed: ${redactGitOutput(addRemote.stderr.trim())}`);
+        }
+        const gitHost = daexGitHostFromRef(daexRef) ?? "git.ade-app.dev";
+        const launcher = resolveDaexCredentialLauncherPath(resolveMachineAdeDir());
+        await recordDaexCredentialHelper(rootPath, gitHost, launcher);
+      }
+
+      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath, written)) {
+        throw codedError("Could not create the initial commit.", "initial_commit_failed");
+      }
+      if (daexRef) {
+        const credential = await daexDriver.getGitCredential(daexRef, "write");
+        const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
+        const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], opts);
+        if (head.exitCode !== 0) throw codedError("The initial main branch is missing.", "initial_commit_failed");
+        pushAttempted = true;
+        const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
+        const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
+        if (remote.exitCode !== 0 || remote.stdout.trim() !== head.stdout.trim() + "\trefs/heads/main") {
+          throw codedError(push.exitCode === 0 ? "Checkout preserved. Open the folder and retry private sync to verify the initial push."
+            : "Checkout preserved. Open the folder, check your sign-in and retry private sync.", "initial_push_failed");
+        }
+      }
+
       await warmLocalDatabase(rootPath, "project_scaffold.local_db_warm_failed");
 
       return { rootPath };
     } catch (err) {
-      if (!preexisted) {
+      if (!preexisted && !pushAttempted) {
         try {
-          fs.rmSync(rootPath, { recursive: true, force: true });
+          fs.rmSync(rootPath, ROLLBACK_REMOVE);
         } catch (cleanupErr) {
           logger.warn("project_scaffold.create_rollback_failed", {
             rootPath,
@@ -363,7 +457,7 @@ export function createProjectScaffoldService({
     const key = pathKey(path.resolve(target.rootPath));
     const running = clonesInFlight.get(key);
     if (running) {
-      if (!githubRepoSlugsEqual(running.repo, target.repo)) {
+      if (!cloneTargetsMatch(running, { repo: target.repo, repoKey: target.codeHostRef.repoKey })) {
         throw codedError("A folder already exists at that path.", "target_exists");
       }
       if (!retryAfterFailedJoin) return await running.result;
@@ -384,13 +478,21 @@ export function createProjectScaffoldService({
     // No await between the lookup above and the set below, so two clones can't both start.
     const entry = {
       repo: target.repo,
+      repoKey: target.codeHostRef.repoKey,
       result: (async (): Promise<CloneProjectResult> => {
         if (options.reuseExistingCheckout) {
-          if (await isCompleteCheckoutOf(target.rootPath, target.repo, logger)) {
+          if (await isCompleteCheckoutOf(target.rootPath, target, logger)) {
             if (options.snapshotSync && isAdeCloudComputer()) {
-              const credentialLauncher = cloudAdeLauncherPath(resolveMachineAdeDir());
-              await recordCloudCredentialHelper(target.rootPath, credentialLauncher);
               const delta = await syncSnapshotCheckout(target.rootPath, {
+                expectedOrigin: target.url,
+                prepareCredentials: async () => {
+                  const launcher = cloudAdeLauncherPath(resolveMachineAdeDir());
+                  if (target.codeHostRef.kind === "daex") {
+                    await recordDaexCredentialHelper(target.rootPath, daexGitHostFromRef(target.codeHostRef) ?? "git.ade-app.dev", launcher);
+                  } else {
+                    await recordCloudCredentialHelper(target.rootPath, launcher);
+                  }
+                },
                 snapshotCommit: options.snapshotSync.commitSha ?? null,
                 snapshotLockfileHash: options.snapshotSync.lockfileFingerprint ?? null,
                 logger,
@@ -401,17 +503,11 @@ export function createProjectScaffoldService({
                 options.onSnapshotSync?.(delta);
                 return { rootPath: target.rootPath };
               }
-              logger.warn("project_scaffold.snapshot_reuse_fallback_to_clone", {
-                rootPath: target.rootPath,
-                error: delta.error ?? "unknown",
-              });
-              fs.rmSync(target.rootPath, { recursive: true, force: true });
-            } else {
-              return { rootPath: target.rootPath };
+              throw new Error("Snapshot preserved at " + target.rootPath + ". " + delta.error + ". Choose another folder for a clean clone.");
             }
+            return { rootPath: target.rootPath };
           } else if (options.snapshotSync && isAdeCloudComputer() && fs.existsSync(target.rootPath)) {
-            logger.warn("project_scaffold.snapshot_incomplete_fallback_to_clone", { rootPath: target.rootPath });
-            fs.rmSync(target.rootPath, { recursive: true, force: true });
+            throw new Error("Incomplete checkout preserved at " + target.rootPath + ". Choose another folder for a clean clone.");
           }
         }
         return await wrapClone(async () => {
@@ -454,6 +550,93 @@ export function createProjectScaffoldService({
    * git setup works as in any repository. Best effort: a failure is logged.
    * True when the helper is recorded.
    */
+  /**
+   * Create a clean initial commit on `main` when a newly created or empty
+   * repository has no commits yet. Uses the user's configured Git identity when
+   * present, or a one-shot `-c` fallback (`DAEX <noreply@ade-app.dev>`) without
+   * writing to the user's Git config.
+   */
+  const createInitialCommitIfEmpty = async (rootPath: string, written: readonly string[] = []): Promise<boolean> => {
+    const headCheck = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 });
+    if (headCheck.exitCode === 0) return false;
+
+    const dataDir = resolveProjectAdeDir(rootPath);
+    const dataFiles = [".gitignore", ...ADE_TRACKED_PLACEHOLDER_PATHS].map((rel) =>
+      path.relative(rootPath, path.join(dataDir, ...rel.split("/"))),
+    );
+    const candidateFiles = [...new Set(["README.md", ".gitignore", ...dataFiles, ...written])].filter((rel) => fs.existsSync(path.join(rootPath, rel)));
+    if (candidateFiles.length > 0) {
+      const addRes = await runGit(["--literal-pathspecs", "add", "--", ...candidateFiles], { cwd: rootPath, timeoutMs: 15_000 });
+      if (addRes.exitCode !== 0) {
+        logger.warn("project_scaffold.initial_commit_stage_failed", { rootPath, exitCode: addRes.exitCode });
+        return false;
+      }
+    }
+
+    const [nameRes, emailRes] = await Promise.all([
+      runGit(["config", "--get", "user.name"], { cwd: rootPath, timeoutMs: 5_000 }),
+      runGit(["config", "--get", "user.email"], { cwd: rootPath, timeoutMs: 5_000 }),
+    ]);
+    const identityArgs: string[] = [];
+    if (nameRes.exitCode !== 0 || !nameRes.stdout.trim()) identityArgs.push("-c", `user.name=${BRAND.NAME}`);
+    if (emailRes.exitCode !== 0 || !emailRes.stdout.trim()) identityArgs.push("-c", "user.email=noreply@ade-app.dev");
+
+    const commitArgs = [
+      ...identityArgs,
+      // A signing key can need a passphrase or a touch that nobody answers here.
+      "-c", "commit.gpgsign=false",
+      "commit",
+      "--no-verify",
+      ...(candidateFiles.length === 0 ? ["--allow-empty"] : []),
+      "-m",
+      "Initial commit",
+    ];
+    const commitRes = await runGit(commitArgs, { cwd: rootPath, timeoutMs: 15_000 });
+    if (commitRes.exitCode !== 0) {
+      logger.warn("project_scaffold.initial_commit_failed", { rootPath, exitCode: commitRes.exitCode });
+      return false;
+    }
+    return true;
+  };
+
+  /**
+   * For DAEX-hosted repositories on ALL platforms (macOS, Windows, Linux, Cloud):
+   * record `useHttpPath = true`, `interactive = false`, empty reset `helper =`,
+   * and `helper = !'<launcher>' git credential` (Windows forward-slash quoted)
+   * so plain `git` commands in any terminal authenticate per project slug and
+   * never cache the 1-hour token in macOS Keychain or Windows GCM.
+   *
+   * With no launcher on this computer only the reset is recorded: DAEX's own
+   * Git signs in per command, and a stored credential must still never answer.
+   * True when the helper is recorded.
+   */
+  const recordDaexCredentialHelper = async (
+    rootPath: string,
+    gitHost: string,
+    launcher: string | null,
+  ): Promise<boolean> => {
+    const { useHttpPathKey, interactiveKey, helperKey } = daexGitCredentialConfigKeys(gitHost);
+    const configure = async (args: string[]) => {
+      const result = await runGit(["config", "--local", ...args], { cwd: rootPath, timeoutMs: 10_000 });
+      if (result.exitCode !== 0 || result.stdoutTruncated) throw new Error("Cannot configure the DAEX Git credential helper. Check .git/config permissions.");
+      return result.stdout;
+    };
+    // Install the empty reset first. Leave it in place even if a later step fails.
+    await configure(["--replace-all", helperKey, ""]);
+    await configure(["--replace-all", useHttpPathKey, "true"]);
+    await configure(["--replace-all", interactiveKey, "false"]);
+    if (!launcher) {
+      logger.warn("project_scaffold.daex_credential_helper_skipped", { reason: "no_launcher", gitHost });
+      return false;
+    }
+    const helper = adeGitCredentialHelperValue(launcher);
+    await configure(["--add", helperKey, helper]);
+    if (await configure(["--null", "--get-all", helperKey]) !== "\0" + helper + "\0") {
+      throw new Error("Could not verify DAEX credential isolation in .git/config. Retry private sync.");
+    }
+    return true;
+  };
+
   const recordCloudCredentialHelper = async (rootPath: string, launcher: string | null): Promise<boolean> => {
     if (!isAdeCloudComputer()) return false;
     if (!launcher) {
@@ -465,14 +648,14 @@ export function createProjectScaffoldService({
     for (const [index, value] of ["", adeGitCredentialHelperValue(launcher)].entries()) {
       const result = await configure(["--add", ADE_GIT_CREDENTIAL_HELPER_KEY, value]);
       if (result.exitCode === 0) continue;
-      logger.warn("project_scaffold.clone_credential_helper_failed", { step: index === 0 ? "reset" : "helper", error: redactGitOutput(String(result.stderr ?? "")).slice(0, 200) });
+      logger.warn("project_scaffold.clone_credential_helper_failed", { step: index === 0 ? "reset" : "helper", exitCode: result.exitCode });
       // A reset with no helper after it would leave this clone with none at
       // all, not even the person's own: undo it (the clone is fresh, so these
       // entries are only ours).
       if (index > 0) {
         const undo = await configure(["--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY]);
         if (undo.exitCode !== 0) {
-          logger.warn("project_scaffold.clone_credential_helper_undo_failed", { error: redactGitOutput(String(undo.stderr ?? "")).slice(0, 200) });
+          logger.warn("project_scaffold.clone_credential_helper_undo_failed", { exitCode: undo.exitCode });
         }
       }
       return false;
@@ -503,30 +686,37 @@ export function createProjectScaffoldService({
     // clone sent here) is used for this clone only and never stored here.
     let authHeader = (input.githubAuthHeader ?? "").trim();
     const borrowedHeader = authHeader.length > 0;
-    if (!authHeader) {
-      try {
-        const storedToken = await githubService.getGitTransportTokenOrThrowAsync({ owner: githubHttpsRemoteOwner(url) });
-        const basic = Buffer.from(`x-access-token:${storedToken}`, "utf8").toString("base64");
-        authHeader = `basic ${basic}`;
-      } catch {
-        authHeader = "";
+    const isDaexTarget = target.codeHostRef.kind === "daex";
+    let cloneEnv: NodeJS.ProcessEnv = {};
+
+    if (isDaexTarget) {
+      const cred = await daexDriver.getGitCredential(target.codeHostRef, "read").catch(() => {
+        logger.warn("project_scaffold.daex_credential_lookup_failed");
+        return null;
+      });
+      if (cred) cloneEnv = codeHostCredentialGitEnv(cred);
+    } else {
+      if (!authHeader) {
+        try {
+          const storedToken = await githubService.getGitTransportTokenOrThrowAsync({ owner: githubHttpsRemoteOwner(url) });
+          const basic = Buffer.from(`x-access-token:${storedToken}`, "utf8").toString("base64");
+          authHeader = `basic ${basic}`;
+        } catch {
+          logger.info("project_scaffold.github_credential_unavailable");
+          authHeader = "";
+        }
       }
+      cloneEnv = authHeader ? githubAuthHeaderGitEnv(authHeader) : {};
     }
 
-    // The header goes to this one command through Git's config environment
-    // (Git 2.31+, the same on every platform), never as `git clone -c …`:
-    // that form saves it in the new repository's .git/config, where any
-    // process, agent or copy of the folder can read the token. It also stays
-    // out of the command line that process listings show. The empty entry
-    // first resets a global header, so GitHub never sees two. Later, ADE's
-    // own fetch and push pass this computer's token the same way
-    // (`runGitWithGithubAuthFallback`); a computer with none of its own has
-    // nothing to pass, which the result says (`githubSignInMissing`).
-    const cloneEnv: NodeJS.ProcessEnv = authHeader ? githubAuthHeaderGitEnv(authHeader) : {};
-    const credentialLauncher = isAdeCloudComputer() ? cloudAdeLauncherPath(resolveMachineAdeDir()) : null;
+    const credentialLauncher = isDaexTarget
+      ? resolveDaexCredentialLauncherPath(resolveMachineAdeDir())
+      : isAdeCloudComputer()
+        ? cloudAdeLauncherPath(resolveMachineAdeDir())
+        : null;
     const cloneArgs = cloneArgsFor({ url, rootPath, partialClone, credentialLauncher });
     const partial = cloneArgs.includes(PARTIAL_CLONE_FILTER);
-    if (partialClone) logger.info("project_scaffold.clone_mode", { partial, ...(partial ? {} : { reason: "no_credential_helper" }) });
+    if (partialClone) logger.info("project_scaffold.clone_mode", { partial, ...(partial ? {} : { reason: isDaexTarget ? "host_disables_partial_clone" : "no_credential_helper" }) });
 
     /** Runs one `git clone`; a failure throws with its closed kind recorded. */
     const runClone = async (args: string[]): Promise<void> => {
@@ -556,36 +746,41 @@ export function createProjectScaffoldService({
     try {
       await runClone(cloneArgs);
 
-      let helperRecorded = await recordCloudCredentialHelper(rootPath, credentialLauncher);
-      if (partial && !helperRecorded) {
-        // Usually a moment's `.git/config.lock`: one more try.
-        await new Promise((resolve) => setTimeout(resolve, PARTIAL_CLONE_HELPER_RETRY_MS));
-        helperRecorded = await recordCloudCredentialHelper(rootPath, credentialLauncher);
-      }
-      if (partial && !helperRecorded) {
-        // A partial copy fetches the file contents it lacks later, as they are
-        // read, and the clone's sign-in lasted one command: with no helper a
-        // private repository's would fail. Clone it whole instead.
-        logger.warn("project_scaffold.partial_clone_without_credential_helper", { rootPath, fallback: "full_clone" });
-        fs.rmSync(rootPath, { recursive: true, force: true });
-        await runClone(cloneArgsFor({ url, rootPath, partialClone: false, credentialLauncher }));
-        await recordCloudCredentialHelper(rootPath, credentialLauncher);
-      } else if (partial) {
-        // Cloned with no checkout: the lane's worktree will be the one checkout.
-        await finishLeanClone(rootPath, cloneEnv, logger);
+      if (isDaexTarget) {
+        const gitHost = daexGitHostFromRef(target.codeHostRef) ?? "git.ade-app.dev";
+        await recordDaexCredentialHelper(rootPath, gitHost, credentialLauncher);
+      } else {
+        let helperRecorded = await recordCloudCredentialHelper(rootPath, credentialLauncher);
+        if (partial && !helperRecorded) {
+          // Usually a moment's `.git/config.lock`: one more try.
+          await new Promise((resolve) => setTimeout(resolve, PARTIAL_CLONE_HELPER_RETRY_MS));
+          helperRecorded = await recordCloudCredentialHelper(rootPath, credentialLauncher);
+        }
+        if (partial && !helperRecorded) {
+          // A partial copy fetches the file contents it lacks later, as they are
+          // read, and the clone's sign-in lasted one command: with no helper a
+          // private repository's would fail. Clone it whole instead.
+          logger.warn("project_scaffold.partial_clone_without_credential_helper", { rootPath, fallback: "full_clone" });
+          fs.rmSync(rootPath, ROLLBACK_REMOVE);
+          await runClone(cloneArgsFor({ url, rootPath, partialClone: false, credentialLauncher }));
+          await recordCloudCredentialHelper(rootPath, credentialLauncher);
+        } else if (partial) {
+          // Cloned with no checkout: the lane's worktree will be the one checkout.
+          await finishLeanClone(rootPath, cloneEnv, logger);
+        }
       }
 
-      initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
+      initializeOrRepairAdeProject(rootPath, { logger, mode: "auto" });
       await warmLocalDatabase(rootPath, "project_scaffold.clone_local_db_warm_failed");
 
       // Cloned with another computer's header: without a sign-in of its own,
       // this computer's fetch and push won't sign in. The caller says so.
-      if (borrowedHeader && !await hasOwnGithubSignIn(githubHttpsRemoteOwner(url))) return { rootPath, githubSignInMissing: true };
+      if (!isDaexTarget && borrowedHeader && !await hasOwnGithubSignIn(githubHttpsRemoteOwner(url))) return { rootPath, githubSignInMissing: true };
       return { rootPath };
     } catch (err) {
       if (!preexistedRoot) {
         try {
-          fs.rmSync(rootPath, { recursive: true, force: true });
+          fs.rmSync(rootPath, ROLLBACK_REMOVE);
         } catch (cleanupErr) {
           logger.warn("project_scaffold.clone_rollback_failed", {
             rootPath,
@@ -673,6 +868,8 @@ export function createProjectScaffoldService({
 
   return {
     createLocalProject,
+    createInitialCommitIfEmpty,
+    recordDaexCredentialHelper,
     cloneRepository,
     listMyGitHubRepos,
     getDefaultParentDir,

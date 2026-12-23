@@ -26,6 +26,7 @@ import {
   cloudInstanceType,
   cloudShape,
   isCloudMachineKind,
+  type CloudApprovalWindowResult,
   type CloudCreateMachineArgs,
   type CloudCreateMachineResult,
   type CloudCreateProgress,
@@ -43,7 +44,6 @@ import {
   type CloudPendingCreateStore,
   type CloudReconcileResult,
 } from "./cloudPendingCreates";
-import type { HeadlessApprovalResult } from "../../../../../ade-cli/src/services/account/cloudHeadlessApproval";
 import { CLOUD_JOIN_APPROVAL_WAIT_MS, cloudJoinApprovalWaitText } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
@@ -53,7 +53,7 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
  * `cancelled`: ADE closed the window itself because the box signed in another
  * way. Otherwise the same values as a brain's headless approval.
  */
-export type CloudApprovalWindowResult = HeadlessApprovalResult;
+export type { CloudApprovalWindowResult };
 
 /**
  * `ticket`: a one-time sign-in link from `/device/approve`; nothing to type,
@@ -66,6 +66,8 @@ export type CloudApprovalMode = "ticket" | "browser";
 export type CloudMachineCreatorDeps = {
   client: () => Promise<CloudProvider>;
   getAccountToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
+  /** The currently signed-in account user id, used to prevent cross-account approval races. */
+  getAccountUserId?: () => string | null;
   directoryBaseUrl: () => string | null;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
   renameMachine: (machineKey: string, name: string) => Promise<unknown>;
@@ -128,6 +130,19 @@ export class CloudCreateCancelled extends Error {
   constructor(message = "You cancelled making the machine.") {
     super(message);
     this.name = "CloudCreateCancelled";
+  }
+}
+
+/** Structured refusal or transport failure from `POST /device/approve`. */
+export class CloudApprovalTicketError extends Error {
+  readonly status: number | null;
+  readonly code: string | null;
+
+  constructor(message: string, status: number | null, code: string | null) {
+    super(message);
+    this.name = "CloudApprovalTicketError";
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -247,8 +262,10 @@ export async function requestCloudApprovalTicket(args: {
     }) as Record<string, unknown> | null;
   } catch (error) {
     if (args.signal?.aborted) throw new CloudCreateCancelled();
-    if (controller.signal.aborted) throw new Error(`${BRAND.NAME}'s account service didn't answer in time to approve the machine's sign-in. Try again.`);
-    throw new Error(`${BRAND.NAME} couldn't reach its account service to approve the machine's sign-in: ${error instanceof Error ? error.message : String(error)}`);
+    if (controller.signal.aborted) {
+      throw new CloudApprovalTicketError(`${BRAND.NAME}'s account service didn't answer in time to approve the machine's sign-in. Try again.`, null, "timeout");
+    }
+    throw new CloudApprovalTicketError(`${BRAND.NAME} couldn't reach its account service to approve the machine's sign-in: ${error instanceof Error ? error.message : String(error)}`, null, "network");
   } finally {
     clearTimeout(timer);
     args.signal?.removeEventListener("abort", onCancel);
@@ -263,7 +280,7 @@ export async function requestCloudApprovalTicket(args: {
   if (response.status === 503 && refusal === "unavailable") {
     return { url: `${directory}/device?user_code=${encodeURIComponent(args.userCode)}`, mode: "browser" };
   }
-  throw new Error(approvalErrorMessage(response.status, refusal));
+  throw new CloudApprovalTicketError(approvalErrorMessage(response.status, refusal), response.status, refusal);
 }
 
 /** `/device/approve`'s refusals, in words. */

@@ -910,6 +910,11 @@ export type IosSimulatorStreamStatus = {
   /** Where a viewer connects, and with what token. Minted by `startStream`. */
   transport?: IosSimulatorStreamTransport | null;
   /**
+   * The web client only: names this viewer to `controlGrant`, when its stream
+   * socket can carry live input. The name alone allows nothing.
+   */
+  liveViewerId?: string | null;
+  /**
    * The screen in points, the plane `tap`, `drag` and `swipe` take: the
    * transport's numbers, lifted to the top for `stream-status`. Null while
    * no stream runs.
@@ -918,6 +923,12 @@ export type IosSimulatorStreamStatus = {
   pointHeight?: number | null;
   /** Measured by the helper's encoder. */
   bitrateKbps?: number | null;
+  /**
+   * The encoder this start used. `remote` is the isolated one for phones and
+   * web tabs; absent or `local` is the shared one, also when a caller asked for
+   * `remote` and the helper has no profiles. The caller stops the one it got.
+   */
+  profile?: "local" | "remote" | null;
 };
 
 /**
@@ -1091,6 +1102,16 @@ export type IosSimulatorStartStreamArgs = {
   /** Caps the encoder's bitrate. Defaults to the `apple.remoteBitrateKbpsCap` setting. */
   bitrateKbps?: number | null;
   /**
+   * Stream encoder profile (`local` for on-Mac viewers, `remote` for phones/web).
+   * When the helper supports isolated profiles, remote bitrate/scaling/HEVC
+   * adjustments never disturb local desktop viewers.
+   */
+  profile?: "local" | "remote" | null;
+  /** Preferred hardware video codec for this stream profile (`hevc` falls back to `h264`). */
+  preferredCodec?: "h264" | "hevc" | null;
+  /** Optional cap on the encoded frame's long edge in pixels (e.g. 1600 for remote phones). */
+  maxLongEdge?: number | null;
+  /**
    * Set by the desktop preload when a renderer on this machine is the caller.
    *
    * The relay consults it before stopping a capture for its last remote viewer:
@@ -1179,6 +1200,16 @@ export type IosSimulatorDragArgs = {
   source?: AppleInputSource;
   /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
   noRecord?: boolean | null;
+};
+
+/** One phase of a finger that is down now, in device points on the raw frame. */
+export type IosSimulatorTouchArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  deviceUdid?: string | null;
+  phase: "begin" | "move" | "end";
+  x: number;
+  y: number;
 };
 
 /**
@@ -1495,6 +1526,12 @@ export type AppleSetPostureArgs = {
    * the stream's posture notes say where each one landed.
    */
   follow?: boolean | null;
+  /**
+   * Optional physical orientation to apply atomically alongside the fold,
+   * avoiding a separate multi-second `rotate` poll when a phone mirrors both
+   * hinge and rotation at once.
+   */
+  orientation?: AppleDeviceOrientation | null;
 };
 
 /**
@@ -1517,6 +1554,8 @@ export type AppleSetPostureResult = {
    * when the fold did not wait (`follow`).
    */
   settled?: boolean;
+  /** True when an atomic `orientation` passed alongside the fold was applied in the same helper turn. */
+  orientationApplied?: boolean;
 };
 
 /**

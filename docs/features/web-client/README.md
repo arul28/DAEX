@@ -12,13 +12,40 @@ Sign-in is required; there is no guest view. After sign-in the client shows:
   adapter sends remote commands, file requests and chat/terminal streams to
   that computer's brain.
 - **DAEX Cloud**, always: one machine in every list. The account server
-  (account-directory Worker) and GitHub answer every read; a read never wakes a
-  cloud computer. An action (send, run a terminal, open a changed file, Git)
+  (account-directory Worker) and the project's Git host answer resting
+  reads without waking a cloud computer. An action (send, run a terminal, open a changed file, Git)
   wakes the lane's computer without the UI waiting.
 
 A person with no computer of their own gets full DAEX on DAEX Cloud. An own
 computer that is offline does not show in Work, Lanes or Home; an asleep cloud
 computer is not offline, and its lanes and chats stay readable.
+
+## First project on the web
+
+With an empty project list, Focus Home selects **New project**. Send the
+first prompt to name and create a project and open Work on DAEX Cloud.
+[Private Git storage](../ade-cloud/README.md#private-project-storage)
+works without GitHub when the account has access. **Connect GitHub** is
+optional for setup. GitHub repositories and PRs still use GitHub access.
+
+[Add project](../onboarding-and-settings/README.md#add-project) also lets
+you publish a new project, browse GitHub or paste a URL. **Open local folder**
+browses a connected computer. A local-only project needs its computer
+online. The browser never clones onto its own filesystem.
+
+## Account surveys
+
+When analytics is enabled, `adapter/surveys.ts` and Desktop use the same
+`shared/surveyPolicy.ts` bridge. The account server handles
+`/account/surveys/offer` and `/account/surveys/event` without a project or
+a running computer. It checks consent and PostHog's `surveys-real-users`
+flag. Offers skip the first launch, expire after two minutes and share
+seen survey IDs and a 21-day cooldown across Desktop and Web.
+
+Web offers start with a rating or single-choice question. The server
+validates answers, scrubs free text and forwards events to PostHog.
+Account receipts use event IDs and keyed fingerprints to recognize
+retries without storing the answer text.
 
 ## Source file map
 
@@ -60,6 +87,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   the card's steps including `/sign-in/return`.
 - `account/leaseMonitor.ts`: a 30 s check; confirmed expiry, sign-out or an owner
   change disconnects and prunes account-owned trust.
+- `account/projectChangeWatch.ts`: shared backoff watcher for `/account/projects/changes`
+  that pauses on repeated auth/parse failures until sign-in or refresh.
+- `github/directAdapter.ts`, `github/repositoryCreate.ts`: direct GitHub API
+  reads, repo creation with `DAEX-Init` marker recovery, and rate-limit handling.
 - `account/devTestSession.ts`: dev-only test sign-in.
 - `linkStatus/main.ts`, `link-status.html`: the hidden `/link-status` page that
   `apps/web` frames.
@@ -122,7 +153,7 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   (target `__ade_cloud__`, `ADE_CLOUD_MACHINE_ID`), `isAccountAnsweredPin`
   (true for it and for `cloud-saved:<machineKey>` pins).
 - `apps/desktop/src/shared/adeCloud/accountReader.ts`
-  (`createAdeCloudAccountReader`): the reads the account and GitHub answer.
+  (`createAdeCloudAccountReader`): reads from the account and Git host.
 - `renderer/state/adeCloudTabs.ts`, `cloudSavedChats.ts`,
   `cloudSavedChatsSync.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
   `adeCloudLaneWake.ts`, `ownComputers.ts`, `renderer/lib/cloudMachineWake.ts`,
@@ -151,7 +182,7 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `light`/`thin` Phosphor SVG variants), and explicit `webclient-boot` /
   `webclient-gate` / `webclient-sync` chunk groups.
 - `apps/desktop/scripts/check-webclient-entry.mjs`: the first-load guard (no
-  eager Monaco/graph/terminal/Markdown chunks; entry ≤ 1000 KB, and ≤ 900 KB in
+  eager Monaco/graph/terminal/Markdown chunks; entry <= 1000 KB, and <= 900 KB in
   CI's `build` job, so pull requests that each pass are unlikely to block a
   deploy together). Over the limit, it prints the largest startup modules and packages and the
   imports that bring each one in (`vite.startupReport.ts`).
@@ -267,9 +298,9 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 | Transport | Endpoint | Hosted page |
 |---|---|---|
 | Relay | `wss://<relay>/connect/<machineKey>` | yes (every new connection) |
-| Saved direct | `wss://…` | yes (pre-account environments only) |
+| Saved direct | `wss://...` | yes (pre-account environments only) |
 | Local dev | `ws://127.0.0.1:<port>` | no (`http:` pages only) |
-| LAN / Tailscale | `ws://…` | no |
+| LAN / Tailscale | `ws://...` | no |
 
 Relay uses `ready=2`: no hello before `accepted` then `ready`; a Worker that
 does not answer v2 in time gets a fresh legacy socket.
@@ -314,7 +345,7 @@ Project reads are live round-trips to the binding's machine.
 
 ## DAEX Cloud reads
 
-A project tab binds to DAEX Cloud when no own computer with a copy is online
+A hosted project binds to DAEX Cloud when no own computer with a copy is online
 (`openAdeCloudProject`). Opening a tab whose copy is on a sleeping cloud
 computer never wakes it: `openProject` asks the account server and binds to the
 repository's DAEX Cloud tab, which moves to the copy when the computer is back
@@ -326,9 +357,9 @@ repository's DAEX Cloud tab, which moves to the copy when the computer is back
 | Work: chats, subagents | saved chats (`/cloud/chats`), nested by parent |
 | Work: CLI sessions, shells | saved copies (`/cloud/sessions`) |
 | Lanes | the project overview (`/cloud/projects/overview`) |
-| Files | GitHub at the lane's branch, read-only ([files](../files-and-editor/README.md#with-no-computer-awake)) |
-| PRs | GitHub with the account's sign-in ([PRs](../pull-requests/README.md#with-no-computer-awake)) |
-| Git panel, History | the saved Git summary (`/cloud/git`) and GitHub commits |
+| Files | DAEX account reader or GitHub at the lane's branch, read-only ([files](../files-and-editor/README.md#with-no-computer-awake)) |
+| PRs | GitHub projects only, with the account's sign-in ([PRs](../pull-requests/README.md#with-no-computer-awake)) |
+| Git panel, History | the saved Git summary (`/cloud/git`) and commits from the project's Git host |
 | Linear, Jira | the account server |
 | Search | online computers with `search.query`, plus Work rows already loaded |
 
@@ -355,14 +386,14 @@ repository's DAEX Cloud tab, which moves to the copy when the computer is back
   the machine is a selector inside the tab.
 - **A computer that leaves never closes a tab** (`useWebTabsFollowComputers.ts`):
   after the 30 s reconnect hold (`reconnectHold.ts`) plus 3 s, each tab moves to
-  a copy on another connected computer, else to DAEX Cloud, and moves back when
+  a copy on another connected computer, else to DAEX Cloud for hosted repos, and moves back when
   the computer returns.
 - A `background` connect (a repository tab joining every computer with a copy)
   never parks another machine and skips one the person disconnected.
 - Home lists the account's projects (`useHomeAccountProjects.ts`) plus the
   machines' catalogs. With no own computer, Home shows "Get started with DAEX"
   (`GetStartedCard.tsx`), a post-GitHub-connect cloud launch confirmation card
-  (`GithubCloudReadyCard`), and — when `machines.length === 0` — a DAEX Desktop
+  (`GithubCloudReadyCard`), and - when `machines.length === 0` - a DAEX Desktop
   download option (`DesktopDownloadCard`).
 - Updating another machine works through `machine.updateAndRestart` /
   `machine.updateImpact`; an older brain reports
@@ -371,7 +402,7 @@ repository's DAEX Cloud tab, which moves to the copy when the computer is back
 ## Deeplinks
 
 - `buildWebClientUrl` (`shared/webClientUrl.ts`) builds on the shared grammar;
-  `parseOpenTarget` (`shell/webRoutes.ts`) maps `/open?…` to app routes. A
+  `parseOpenTarget` (`shell/webRoutes.ts`) maps `/open?...` to app routes. A
   `lane-share` link maps to `/shared?grant=<id>`.
 - The target waits 10 minutes in localStorage (`PENDING_TARGET_TTL_MS`), so it
   survives sign-in.
@@ -379,7 +410,7 @@ repository's DAEX Cloud tab, which moves to the copy when the computer is back
   `shell/ownedLinkResolution.ts`: find the machine, connect, match the project,
   open it, check the chat or lane exists (`OWNED_LINK_CHECK_MS`, 3 s; no answer
   opens anyway), navigate. Failures show one banner (`WebOwnedLinkBanner.tsx`).
-  A chat link takes the shared saved-chat route (`resolveChatLink` →
+  A chat link takes the shared saved-chat route (`resolveChatLink` ->
   `openOnMachineOrSavedCopy`), as Activity rows do: a machine the account
   doesn't list online is asked of the account first, so a deleted computer's
   chat opens from its saved copy on the repository's DAEX Cloud tab, and with
@@ -390,10 +421,10 @@ repository's DAEX Cloud tab, which moves to the copy when the computer is back
   asked before the app listens), with its toast and Retry when the copy never
   lists.
 - **DAEX Cloud plan links**: `/?cloudPlan=<free|plus|pro|max>` and Stripe's
-  `/?cloudReturn=…` open Settings › DAEX Cloud at Plans. A paid plan starts
+  `/?cloudReturn=...` open Settings > DAEX Cloud at Plans. A paid plan starts
   checkout only when `GET /cloud/access` admits the account and it has no paid
   plan.
-- Entry points: `daex link … --web`, "Open in web" in the lane and session
+- Entry points: `daex link ... --web`, "Open in web" in the lane and session
   context menus. The website's `/open` page forwards the query unchanged
   ([Deeplinks](../deeplinks/README.md)).
 
@@ -424,7 +455,8 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
 
 - No OS notifications, web push, external editors, Finder reveal, native
   directory picker, local shell or file drop.
-- No DAEX browser, computer use or iOS Simulator; App Control is watch-only.
+- No DAEX browser or computer use; App Control is watch-only. The iOS Simulator
+  needs a Mac host.
 - No file watcher; file changes come from invalidation.
 - Passwords show only a notice; open DAEX desktop or the iPhone.
 - Lane delete, size and freeing a cloud computer stay in the desktop app.

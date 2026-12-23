@@ -774,7 +774,7 @@ export const BOTS_CALL_READ_METHODS = [
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
   "chat.streamEvents",
   // Reads of the scout's own chat for its page (W2's router serves them; nothing changes).
-  "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
+  "chat.listScheduledWork", "chat.listEventWaits", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
   // The Activity tab's PRs and proof: what the scout's chat and the chats it started produced.
   "chat.listOutputs",
   // The pictures and videos its replies show.
@@ -1003,6 +1003,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setComputerBranchNames",
     "switchBranch",
     "unarchive",
+    "finish",
+    "undoFinish",
     "unlinkLinearIssues",
     "updateAppearance",
   ],
@@ -1246,6 +1248,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "controlSubagent",
     "restartSession",
     "waitFor",
+    "createEventWait", "listEventWaits", "cancelEventWait",
     "armWait",
     "listWaits",
     "cancelWait",
@@ -1579,6 +1582,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // types the key, and the host saves it. `status` reports connected or not,
   // never a credential. Neither is secret-bearing.
   integration_connect: ["request", "status"],
+  // `request` raises the in-chat Publish to GitHub card for DAEX-hosted or local-only projects.
+  project_publish: ["request"],
   // the provider: the machine verbs. What spends money or deletes asks the
   // person first (the RPC server stamps who asks). Never the key.
   cloud: [

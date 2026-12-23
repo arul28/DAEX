@@ -145,6 +145,8 @@ struct BotStatus: Hashable {
   var updatedAt: String
   /// What it is doing, in one plain line (at most 80 characters), while it works.
   var activity: String? = nil
+  /// Its home can text for it. Older homes write none: texting isn't offered there.
+  var texts = false
 }
 
 /// A scout as every list shows it.
@@ -758,7 +760,8 @@ enum BotRegistry {
       needsYouSince: needsYouSince.value,
       working: working,
       updatedAt: updatedAt,
-      activity: activityLine(object["activity"])
+      activity: activityLine(object["activity"]),
+      texts: isBool(object["texts"]) == true
     )
   }
 
@@ -1511,7 +1514,11 @@ struct HeldFirstMessage: Codable, Equatable {
 final class BotsStore: ObservableObject {
   static let shared = BotsStore()
 
-  @Published private(set) var registry = BotRegistryParse()
+  @Published private(set) var registry = BotRegistryParse() {
+    didSet { if isMade { noteScoutChats() } }
+  }
+  /// False while `init` restores the cache: nothing may reach `shared` then.
+  private var isMade = false
   @Published private(set) var loaded = false
   @Published private(set) var loading = false
   @Published private(set) var lastError: String?
@@ -1535,6 +1542,14 @@ final class BotsStore: ObservableObject {
 
   init() {
     restoreCache()
+    isMade = true
+    // On the next turn, when the sync service exists too.
+    Task { noteScoutChats() }
+  }
+
+  /// Every list leaves out the scouts' own chats (`knownIdentitySessionIds`).
+  private func noteScoutChats() {
+    SyncService.shared?.noteIdentityChats(registry.bots.compactMap { $0.status?.sessionId })
   }
 
   var bots: [BotSummary] { registry.bots }
@@ -1652,6 +1667,18 @@ final class BotsStore: ObservableObject {
     }
     readTask = task
     await task.value
+  }
+
+  /// Reads the registry when this launch has not yet (events keep it current
+  /// after that). Waits a short time: a slow account must not hold up the caller.
+  func loadOnce() async {
+    guard !loaded else { return }
+    Task { await reload() }
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(3))
+    while !loaded, clock.now < deadline, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(100))
+    }
   }
 
   // MARK: Live changes (`bots_event`)
@@ -1955,9 +1982,13 @@ final class BotsStore: ObservableObject {
   /// The scout that link named, for the Scouts list to open once it shows.
   @Published private(set) var pendingScoutId: String?
 
-  func requestOpen(botId: String?, target: OpenTarget) {
+  /// Without a `target` the page opens on the Scouts tab, or on the Hub's
+  /// Scouts list with no project open.
+  func requestOpen(botId: String?, target: OpenTarget? = nil) {
+    let hasOpenProject = SyncService.shared?.activeProjectId != nil
+      || SyncService.shared?.isAccountProjectScope == true
     pendingScoutId = botId.flatMap { BotRegistry.isBotId($0) ? $0 : nil }
-    openRequest = OpenRequest(target: target)
+    openRequest = OpenRequest(target: target ?? (hasOpenProject ? .projectTab : .hub))
   }
 
   /// The scout a link named, once: nil when it is unknown or deleted (the

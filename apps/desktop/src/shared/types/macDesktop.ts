@@ -38,6 +38,7 @@ import { MCP_SERVER_REMOVE_METADATA_KEY, MCP_SERVER_REQUEST_METADATA_KEY } from 
 import { MCP_APP_TOOL_CALL_METADATA_KEY } from "../mcpApp";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../adeCloud";
 import { MACHINE_REMOVAL_REQUEST_METADATA_KEY } from "../machineRemovalRequest";
+import { SCOUT_TEXTING_REQUEST_METADATA_KEY } from "../scoutTexting";
 import { SETTING_CHANGE_REQUEST_METADATA_KEY } from "../settingChangeRequest";
 import { APPLE_PLAN_CARD_METADATA_KEY } from "../applePlan";
 import { BRAND } from "../brand";
@@ -2208,7 +2209,7 @@ export const MAC_DESKTOP_INPUT_LEASE_METADATA_KEY = "macDesktopInputLease" as co
  * True for a pending-input card only the user may answer: the shared-seat
  * consent, the real-input lease, the private secret card, the connect card,
  * the MCP server cards (add and remove), an MCP App's tool call, every
- * ADE Cloud approval, the computer removal card, and a settings change. The answer IS the permission (or the secret), so an
+ * ADE Cloud approval, the computer removal card, the texting setup card, and a settings change. The answer IS the permission (or the secret), so an
  * agent caller (session-bound, unbound, or the CTO's tools) is refused.
  */
 export function isUserOnlyConsentCard(providerMetadata: Record<string, unknown> | null | undefined): boolean {
@@ -2225,6 +2226,7 @@ export function isUserOnlyConsentCard(providerMetadata: Record<string, unknown> 
     || isNonNullRecord(providerMetadata?.[MCP_SERVER_REQUEST_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[MCP_SERVER_REMOVE_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[MACHINE_REMOVAL_REQUEST_METADATA_KEY])
+    || isNonNullRecord(providerMetadata?.[SCOUT_TEXTING_REQUEST_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[SETTING_CHANGE_REQUEST_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY]);
 }

@@ -375,7 +375,7 @@ export function createRemoteMcpMachineRouter(deps: {
     // only when the first try never left this computer, and goes out on a
     // connection of its own.
     const typed = findTypedTool(call.name);
-    const retryAfterSend = typed !== null && !typed.write;
+    const retryAfterSend = typed !== null && !typed.write && call.arguments.clone !== true;
     const url = `${relay}/m/${machine.endpointKey}/mcp`;
     // The same id on a retry, so a target that knows it runs the call once. It
     // is the request's JSON-RPC id too, so a cancel can name the call there.

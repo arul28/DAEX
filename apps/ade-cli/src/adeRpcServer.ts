@@ -107,6 +107,7 @@ import {
   type SessionHomeLane,
 } from "../../desktop/src/main/services/externalSessions/sessionHome";
 import { REMOTE_RUNTIME_EVENT_CATEGORIES } from "../../desktop/src/shared/types/remoteRuntime";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import type { CtoScoutToolDeps } from "../../desktop/src/main/services/ai/tools/ctoOperatorTools";
 import { createCtoExecutionLaneResolver } from "../../desktop/src/main/services/ai/tools/ctoExecutionLane";
 import { resolveClaudeCodeExecutable } from "../../desktop/src/main/services/ai/claudeCodeExecutable";
@@ -563,7 +564,36 @@ const NEW_LANE_SETUP_TOOL_PROPERTIES = {
   skipSetup: { type: "boolean", description: "Leave the lane a plain git worktree: no template, no environment setup." },
 } as const;
 
+const EVENT_WAIT_ACTIONS = new Map([
+  ["waitForEvent", "createEventWait"], ["listEventWaits", "listEventWaits"], ["cancelEventWait", "cancelEventWait"],
+]);
+
 const TOOL_SPECS: ToolSpec[] = [
+  {
+    name: "waitForEvent",
+    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
+    inputSchema: {
+      type: "object", required: ["event"], additionalProperties: false,
+      properties: {
+        event: { type: "string", enum: CHAT_WAIT_EVENTS },
+        numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
+        match: { type: "string", enum: ["all", "any"], default: "all" },
+        targetBranch: { type: "string" }, issue: { type: "string" }, state: { type: "string" },
+        title: { type: "string" }, prompt: { type: "string" },
+        timeoutSeconds: { type: "integer", minimum: 1, maximum: 604800 },
+      },
+    },
+  },
+  {
+    name: "listEventWaits",
+    description: "Inspect pending one-shot event waits for this chat.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "cancelEventWait",
+    description: "Cancel a pending one-shot event wait in this chat.",
+    inputSchema: { type: "object", required: ["id"], additionalProperties: false, properties: { id: { type: "string" } } },
+  },
   {
     name: "spawn_agent",
     description: "Old: starts a Codex or Claude CLI session in a lane. start_cli_session starts any provider; use it instead.",
@@ -4946,6 +4976,7 @@ function crossMachineRequesterTitle(
 const REQUEST_CARD_COMMAND: Readonly<Record<string, string>> = {
   "project_secret.request": "daex secrets request",
   "integration_connect.request": "daex integrations connect",
+  "project_publish.request": "daex projects publish-github",
   "mcp_registry.request": "daex mcp servers add",
   "mcp_registry.remove": "daex mcp servers remove",
   "passwords.requestLogin": "daex browser signin",
@@ -5035,6 +5066,9 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["holdBackgroundWork", "mesh"],
   ["restoreCancelledQueue", "mesh"],
   ["sendMessage", "self"],
+  ["createEventWait", "self"],
+  ["cancelEventWait", "self"],
+  ["listEventWaits", "self"],
   ["createScheduledWork", "self"],
   // Cancelling or pausing another chat's schedule could dismiss its
   // usage-limit auto-resume (parking it until a person acts), and the target's
@@ -6693,6 +6727,12 @@ function scopeExternalSessionsListArgs(
 ): { scopedArgs: Record<string, unknown>; laneId: string } {
   const method = "run_ade_action:external-sessions.list";
   const { laneId, laneCwd } = resolveAuthorizedExternalSessionsLane(runtime, session, method, listArgs);
+  // The answer shows what the shell printed, so the shell must be this lane's too.
+  if (listArgs.ranInTerminal === true) {
+    const shellId = asOptionalTrimmedString(listArgs.sessionId);
+    const shell = shellId ? runtime.sessionService.get(shellId) : null;
+    if (shell?.laneId !== laneId) externalSessionsAccessDenied(method);
+  }
   return {
     scopedArgs: {
       ...listArgs,
@@ -6736,10 +6776,11 @@ async function scopeExternalSessionsImportArgs(
   const method = "run_ade_action:external-sessions.import";
   const { laneId, laneCwd } = resolveAuthorizedExternalSessionsLane(runtime, session, method, importArgs);
   const scopedArgs: Record<string, unknown> = { ...importArgs, laneId };
-  delete scopedArgs.enforceLaneScopeCwd;
   const provider = asOptionalTrimmedString(scopedArgs.provider);
   const sessionId = asOptionalTrimmedString(scopedArgs.sessionId);
+  // The runtime's own fields: they replace anything the caller sent.
   scopedArgs.enforceLaneScopeCwd = laneCwd;
+  scopedArgs.permissionCeiling = await agentCliPermissionCeiling(runtime, session, null);
   // Every import, not only one that runs in the source folder: a copy or a
   // Codex continue moves the transcript into this lane, so the session must
   // belong to this lane first. The service's folder check alone admits child
@@ -6811,6 +6852,8 @@ async function runCtoOperatorBridgeTool(
   const { createCtoOperatorTools } = await import("../../desktop/src/main/services/ai/tools/ctoOperatorTools");
   const tools = createCtoOperatorTools({
     ...(scoutDeps ?? {}),
+    automationPlannerService: runtime.automationPlannerService,
+    eventWaitService: agentChatService,
     currentSessionId: ctoChatSessionId || "ade-cli-cto",
     logger: runtime.logger,
     defaultLaneId,
@@ -6835,7 +6878,7 @@ async function runCtoOperatorBridgeTool(
     getChatStatus: agentChatService.getSessionSummary,
     getChatTranscript: agentChatService.getChatTranscript,
     getChatTranscriptPage: agentChatService.getChatTranscriptPage,
-    createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }),
+    createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }, { anyLane: true }),
     updateChatSession: async (args) => agentChatService.updateSession({ ...args, runtimeActor: await bridgeActor() }),
     sendChatMessage: (args) => agentChatService.messageSession({ ...args, kind: "auto" }),
     interruptChat: async (args) => {
@@ -7804,6 +7847,16 @@ async function runTool(args: {
     }
     await sleep(250);
   };
+
+  const waitAction = EVENT_WAIT_ACTIONS.get(name);
+  if (waitAction) {
+    const sessionId = stampedChatSessionIdOf(session, callerCtx);
+    if (!sessionId) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Event waits need a bound chat.");
+    return runTool({
+      runtime, session, name: "run_ade_action", trustedChatSessionId,
+      toolArgs: { domain: "chat", action: waitAction, args: { ...toolArgs, sessionId } },
+    });
+  }
 
   if (CTO_OPERATOR_TOOL_NAMES.has(name)) {
     if (callerCtx.role !== "cto") {
@@ -9988,8 +10041,11 @@ async function runTool(args: {
   if (name === "list_lanes") {
     const includeArchived = asBoolean(toolArgs.includeArchived, false);
     const lanes = await runtime.laneService.list({ includeArchived });
+    // A cloud computer says which lane work goes in when the caller names none; elsewhere that is the main checkout.
+    const cloudLane = runtime.laneService.getCloudComputerLane?.() ?? null;
     return {
-      lanes: lanes.map((lane) => mapLaneSummary(lane as unknown as Record<string, unknown>))
+      lanes: lanes.map((lane) => mapLaneSummary(lane as unknown as Record<string, unknown>)),
+      ...(cloudLane ? { defaultLaneId: cloudLane.id } : {}),
     };
   }
 

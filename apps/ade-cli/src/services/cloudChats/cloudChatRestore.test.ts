@@ -150,13 +150,15 @@ describe("restoreCloudChat for a chat", () => {
  * computer is gone, each with its own id, and leaves every other chat where it is.
  */
 describe("restoreLaneChats", () => {
-  it("restores the lane's chats from gone computers (newest copy, read over pages), skips live, own, other-lane and unreadable ones", async () => {
+  it("restores the lane's chats from gone computers (newest copy, read over pages), skips live, own, other-lane, subagent and unreadable ones", async () => {
     const gone = { state: "deleted", deletedAt: 1, reason: "freed" } as const;
     const row = (chatId: string, machineKey: string, laneId: string, updatedAt: number, computer: unknown) =>
       ({ chatId, machineKey, laneId, updatedAt, computer, model: "claude-sonnet", title: chatId, lastSeq: 1 });
     const pages = [
       { chats: [row("c1", "key-old", "lane-1", 10, gone), row("c1", "key-older", "lane-1", 5, gone), row("live", "key-live", "lane-1", 9, { state: "exists" })], nextCursor: "p2" },
-      { chats: [row("mine", "key-new", "lane-1", 8, gone), row("other-lane", "key-old", "lane-2", 7, gone), row("cli", "key-old", "lane-1", 6, gone)], nextCursor: null },
+      { chats: [row("mine", "key-new", "lane-1", 8, gone), row("other-lane", "key-old", "lane-2", 7, gone), row("cli", "key-old", "lane-1", 6, gone),
+        // A subagent's transcript, saved beside its parent chat: never a chat of its own.
+        { ...row("c1:sub:a", "key-old", "lane-1", 11, gone), spawnKind: "native_subagent" }], nextCursor: null },
     ];
     const steps: string[] = [];
     const warnings: string[] = [];

@@ -118,7 +118,7 @@ export function reconcileRowsByKey<T>(previous: T[], next: T[], keyOf: (row: T) 
   let changed = previous.length !== next.length;
   const merged = next.map((row, index) => {
     const prior = previousById.get(keyOf(row));
-    const kept = prior && (prior === row || JSON.stringify(prior) === JSON.stringify(row)) ? prior : row;
+    const kept = prior && isStructurallyEqual(prior, row) ? prior : row;
     if (!changed && previous[index] !== kept) changed = true;
     return kept;
   });

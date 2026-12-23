@@ -59,7 +59,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/sync/appleRemoteCommands.ts` | `apple.*` remote commands for phone and web, including `apple.invoke`. |
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
-| `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
+| `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `DeviceLiveInput.swift` (live input, shared with Android), `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
 | `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift`, `WorkApplePlanPickLine.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist, team/simulator pick line, and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
 | `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | Phone handoff card (`ade_card` variant `apple_phone_link`): an install link shows the short URL and optional app version with Copy, `?` first-time setup steps, `Open install link` (opens in the browser), and native `Share`; an Expo preview carries only its lane and asks `apple.previewLink` for the tokened `exp://` link on tap; a simulator card opens the chat's live stream. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
@@ -493,6 +493,12 @@ identity). Rules (`guardAgentDeviceActions`):
   groups unmounted so their polling stops.
 - Closing the tool's tab powers the device off (confirmed when booted).
   Minimising the tools pane shows a floating player (per-chat opt-out).
+- **Input** (`useAppleDeviceInput.ts`). A finger, a drag and a scroll reach the
+  simulator while they happen (`useAppleLiveTouch.ts`). The web client sends them
+  on the stream socket under `apple.controlGrant`, renewed every 15 s. A desktop
+  reads the picture over HTTP, so it sends drags with the `touch` action and keeps
+  a tap, press or flick as one command. Losing focus, hiding the tab or giving up
+  control lifts the finger. A host without either gets the older whole gestures.
 - **Watching never boots.** A device that is off shows "{name} is off." with
   Start. Only Start, the picker, `start`, `stream-start`, `open-device` and
   `launch` power one on.
@@ -695,18 +701,37 @@ timeout is 5 s.
 
 Phone, web and other desktops get the stream through `appleStreamRelay.ts`: a
 single-use ticket over sync (`apple.streamTicket`, capture capped at
-`apple.remoteBitrateKbpsCap`, default 2500 kb/s), then a WebSocket carrying the
-helper's records. The ticket carries pixel and point size. A joiner gets the
-cached config and keyframe, then no deltas until a fresh keyframe.
+`apple.remoteBitrateKbpsCap`, default 8000 kb/s, returning `viewerId` and
+`liveInput: true`), then a WebSocket carrying the helper's records (`profile: "remote"`,
+HEVC only when every attached/pending viewer on the lane requests `"hevc"`,
+downgrading in place to H.264 whenever an H.264-only viewer joins, downscaled to
+`maxLongEdge: 1600`, no periodic keyframes). The ticket carries pixel and point
+size. A joiner gets the cached config and keyframe, then no deltas until a fresh
+keyframe.
 
-A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): past
-`APPLE_STREAM_LAG_BUDGET_MS` (250 ms) it stops getting deltas and resumes at a
-keyframe. The relay samples acknowledged bytes during sustained backlogs.
-It uses this rate to lower the encoder cap through `capLiveStream` on weak
-links (floor 200 kb/s), falling back to a 40% reduction without an estimate.
-The cap can recover once the viewers have caught up. The relay sends `{t:"stats"}` about
-once a second. Non-acking viewers get every record. See the "Apple stream relay"
-row in [the performance baseline](../../perf/macos-baseline.md#brain-and-services).
+A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): soft bitrate
+steps begin above 60 ms of sustained delay, and past `APPLE_STREAM_LAG_BUDGET_MS`
+(120 ms; 250 ms briefly after a keyframe) it stops getting deltas and resumes at a
+keyframe requested on a 250 ms cooldown (400 ms lost-request retry). Clients may
+also send `{t:"keyframe"}` after a decoder flush. The relay samples acknowledged
+bytes during sustained backlogs. It uses this rate to lower the encoder cap through
+`capLiveStream` on weak links (floor 200 kb/s), falling back to a 40% reduction
+without an estimate. The cap can recover once the viewers have caught up. The relay
+sends `{t:"stats"}` about once a second. Non-acking viewers get every record. See
+the "Apple stream relay" row in
+[the performance baseline](../../perf/macos-baseline.md#brain-and-services).
+
+Controller-granted viewers (`apple.controlGrant`, 30 s renewable TTL) can also send
+live `{t:"hinge"}` and timed `{t:"touch"}` packets directly on the stream WebSocket,
+which the host forwards fire-and-forget to the helper's `hinge-live` (`HingeServo`)
+and `touch-live` (`LiveTouchPlayer`) fast paths, lifting any held finger on socket
+close or grant expiry. The phone and the web client both do this.
+
+Each video record's header can carry the picture's own quarter-turns and screen id
+(bytes 6 and 7, when flag bit 1 is set). The players apply them with the frame they
+belong to, so a fold or turn on a Duo never shows one frame the wrong way up. Only a
+phone that folds is trusted this way, since the helper stamps 0 turns on a rigid one.
+A helper that stamps nothing leaves the turn to the `{t:"posture"}` note.
 
 Over the tunnel relay the Mac's config and keyframe can arrive before the
 brain's `{t:"ready"}`; the relay buffers them (up to 4 MiB per pipe). The phone
@@ -731,20 +756,26 @@ reverse action. Only the focused side accepts input. A tap on the other side
 changes focus and ends control of the previous side. Done or folding to the
 cover dismisses the companion and keeps the original viewer mounted.
 
-- **Watching** is the default. Tap the picture to hide the controls or
-  show them again. Hold the picture to take over. The simulator and Android
-  viewers put their controls below or beside the picture, with less frequent
-  actions in More. A half-folded Duo puts controls on the free half. Hide
-  expands the picture across the whole display. Device tools include Build,
-  Relaunch, inspection, recording and a searchable log where the host allows them.
-- **Controlling** sends every touch to the simulator and defers system edge
+- **Watching** is the default. The viewer fills the stage edge-to-edge with one
+  draggable, tuckable Floating Orb (`LiveStageMenuButton` -> `LiveStageOrbMenu`
+  in `LiveStageOrbMenu.swift`) holding Take over, Placement (`Beside`, `Above`,
+  `Full`), primary device tiles, Fold pose / Source rows, `More`, and an
+  explicit `Exit viewer` action. Hold the picture to take over. Device tools
+  include Build, Relaunch, inspection, recording and a searchable log where the
+  host allows them.
+- **Controlling** sends every touch (with timed coalesced samples and edge flags)
+  to the simulator over the live stream WebSocket once `apple.controlGrant` is
+  active (falling back to `apple.input` on older hosts) and defers system edge
   gestures. It ends on background, a lost picture, another chat's claim, a
   different device, a refused gesture, or 5 minutes idle. It is not offered when
   the host lacks `apple.input`/`apple.invoke` or point size, the device is not
   the lane's own, or another chat claimed it.
-- **Fold mirroring.** An iPhone Duo controlling a Duo simulator folds it to the
-  phone's hinge angle (`mirrorFold`, `setPosture` with `follow: true`, one in
-  flight).
+- **Fold mirroring & glass pin.** An iPhone Duo controlling a Duo simulator in
+  full screen streams live hinge angles (`{t:"hinge"}` -> `HingeServo`) and
+  physical orientation directly over the stream WebSocket while
+  `LiveStageGlass` (`LiveStageGlassOrientation.swift`) pins the raw panel
+  framebuffer 1:1 to the physical glass and locks the window to the simulator's
+  guest orientation.
 - **Input** follows `useAppleDeviceInput`: a fraction of the drawn picture,
   turned back, times the helper's point metrics from the stream config. With
   `liveTouch: true` the finger streams as `apple.input` `touch` begin/move/end

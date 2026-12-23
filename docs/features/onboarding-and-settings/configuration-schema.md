@@ -55,7 +55,9 @@ working tree, the first read carries only non-executable keys (`project`,
 keys (`testSuites`, `laneOverlayPolicies`, `automations`, `laneEnvInit`,
 `laneTemplates`, `defaultLaneTemplate`, `git`, `laneCleanup`) and the top-level
 `providers` bag are dropped. The carried `ai` value is allowlisted: model ids
-and toggles carry; permissions, keys, endpoints, hooks and commands do not. It
+and toggles carry; permissions, keys, endpoints, hooks and commands do not.
+`ui.webhookGatewayPublicUrl` (the host webhook addresses are built on) and
+`github.prTranscriptGists` (uploads chats to pull requests) are dropped too. It
 logs `projectConfig.carryOver` with counts; an unreadable file is left in place
 (`projectConfig.carryOver.unreadable`) and the project still opens.
 

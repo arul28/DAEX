@@ -200,6 +200,8 @@ export type CloudBusyTerminal = {
 export type CloudBusyChat = {
   /** The turn is stopped on a person's approval or question. */
   waitingOnPerson: boolean;
+  /** Its subagents, workflows or background shells still run behind that card. Older runtimes leave it out. */
+  backgroundWork?: boolean;
   /** An automation's chat (a scheduled, webhook or rule run): full-price work under Pricing v3. Older runtimes leave it out. */
   automation?: boolean;
   /** Last event, send or answer in the chat. */
@@ -348,10 +350,19 @@ function terminalBusyReason(terminal: CloudBusyTerminal, now: number): "agent_cl
 }
 
 /**
+ * A chat with agents at work: its turn runs, or its subagents do behind a card
+ * the person has not answered. An hour with nothing new is idle.
+ */
+export function cloudChatWorks(chat: CloudBusyChat, now: number): boolean {
+  return (!chat.waitingOnPerson || chat.backgroundWork === true) && now - chat.lastActivityAt < CLOUD_UNTOUCHED_IDLE_MS;
+}
+
+/**
  * The busy list. Busy: a running chat turn, a real running command, an agent CLI
  * actually working, setup, a new lane setting up, first clone, move, copy, resize. Idle: a shell at its
  * prompt, an agent CLI at its prompt, a chat waiting on approval (answering wakes
- * it), and a command or turn with no output and no touch for an hour. A
+ * it) with no subagent still at work, and a command or turn with no output and
+ * no touch for an hour. A
  * terminal a chat watches is busy however quiet it is (`terminal_watch`). Someone
  * watching a tool (`noteUse`) and a timer due soon are added by the keep-awake.
  */
@@ -361,7 +372,7 @@ export function decideCloudBusy(
 ): { busy: boolean; reasons: string[]; waitingOnPerson: boolean } {
   const reasons = new Set<string>();
   for (const chat of facts.chats) {
-    if (!chat.waitingOnPerson && now - chat.lastActivityAt < CLOUD_UNTOUCHED_IDLE_MS) reasons.add("chat");
+    if (cloudChatWorks(chat, now)) reasons.add("chat");
   }
   for (const terminal of facts.terminals) {
     const reason = terminalBusyReason(terminal, now);

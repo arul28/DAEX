@@ -894,6 +894,30 @@ describe("createAgentChatService", () => {
       await waitForSessionTitle(sessionService, session.id, "Manual Title");
     });
 
+    it("never names a CTO's chat from a message, and takes back a name an older build gave it", async () => {
+      const { service, sessionService } = createService();
+      const chat = { laneId: "lane-1", provider: "codex", model: "gpt-5.4" } as const;
+      const cto = await service.createSession({ ...chat, identityKey: "cto" });
+      const work = await service.createSession(chat);
+      const unnamed = sessionService.get(cto.id)?.title;
+      const text = "Check the login page";
+
+      await service.sendMessage({ sessionId: cto.id, text });
+      await service.sendMessage({ sessionId: work.id, text });
+      // Asked second, so the CTO's chat had its chance by the time this one has a name.
+      await waitForSessionTitle(sessionService, work.id, text);
+      expect(sessionService.get(cto.id)?.title).toBe(unnamed);
+      await expect(service.regenerateSessionMetadata({ sessionId: cto.id })).rejects.toThrow("Rename it instead");
+
+      sessionService.updateMeta({ sessionId: cto.id, title: text, manuallyNamed: false });
+      await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      expect(sessionService.get(cto.id)?.title).toBe(unnamed);
+
+      await service.updateSession({ sessionId: cto.id, title: "Atlas", manuallyNamed: true });
+      await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      expect(sessionService.get(cto.id)?.title).toBe("Atlas");
+    });
+
     it("never takes a trailing Droid context sample as the next turn's dispatch ack, and keeps it on its own turn", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({

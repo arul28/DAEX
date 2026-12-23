@@ -12,6 +12,8 @@
  * providers that have one.
  */
 
+import { HELPER_PROMPT_OPENINGS } from "../shared/helperPrompts";
+
 export type TurnEndAskClassification =
   /** `question` is the sentence to show on the row. */
   | { verdict: "ask"; question: string }
@@ -237,7 +239,7 @@ const TURN_END_ASK_USER_MESSAGE_CHARS = 600;
 const TURN_END_ASK_REPLY_TAIL_CHARS = 1_500;
 
 export const TURN_END_ASK_SYSTEM_PROMPT = [
-  "You read the end of an AI coding agent's reply to its user.",
+  HELPER_PROMPT_OPENINGS.turnEndAsk,
   "Decide whether the reply ends by asking the user to answer, choose, approve, or decide something that the agent must wait for before continuing.",
   "A progress update (work is running, the agent will report back later) is not an ask, even if it mentions what comes next.",
   "An optional offer (\"I can do X if you want\", \"say the word if you'd rather I do X\") is not an ask when work can continue without the user's answer.",

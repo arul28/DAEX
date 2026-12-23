@@ -7,6 +7,7 @@ import {
   applyChatLaunchEvent,
   chatLaunchAckMark,
   chatLaunchBindingKey,
+  chatLaunchHostKey,
   chatLaunchStore,
   hydrateChatLaunches,
   refreshChatLaunch,
@@ -96,9 +97,9 @@ export function useChatLaunchSync(): void {
   const extraSignature = useChatLaunchSelector((state) => {
     const keys = new Set<string>();
     for (const entry of Object.values(state.entries)) {
-      if (!entry.binding || entry.bindingKey === activeKey) continue;
+      if (!entry.binding || chatLaunchHostKey(entry) === activeKey) continue;
       if (isChatLaunchTerminal(entry.snapshot.phase)) continue;
-      keys.add(entry.bindingKey);
+      keys.add(chatLaunchHostKey(entry));
     }
     return [...keys].sort().join("\n");
   }, sameString);
@@ -113,8 +114,9 @@ export function useChatLaunchSync(): void {
     const extraKeys = new Set(extraSignature ? extraSignature.split("\n") : []);
     const seen = new Set<string>();
     for (const entry of Object.values(chatLaunchStore.getState().entries)) {
-      if (!entry.binding || !extraKeys.has(entry.bindingKey) || seen.has(entry.bindingKey)) continue;
-      seen.add(entry.bindingKey);
+      const hostKey = chatLaunchHostKey(entry);
+      if (!entry.binding || !extraKeys.has(hostKey) || seen.has(hostKey)) continue;
+      seen.add(hostKey);
       targets.push({ binding: entry.binding, pin: entry.binding });
     }
     if (targets.length === 0) return undefined;
