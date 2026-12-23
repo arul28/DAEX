@@ -10,6 +10,9 @@ import { assertAndroidDiskForStart } from "./androidDiskGuard";
 import { parseAndroidLowDisk } from "../../../shared/androidDisk";
 import { AndroidEmulatorOwnersStore, type AndroidEmulatorOwnerRecord } from "./androidEmulatorOwners";
 import { createAndroidEmulatorLifecycle } from "./androidEmulatorSweep";
+import { createAndroidEmulatorService } from "./androidEmulatorService";
+import type { AndroidLaneDeviceRepo } from "./androidLaneRelease";
+import type { AndroidLaneDevice } from "../../../shared/types/androidEmulator";
 
 // ADE's console ports are the emulator's defaults, so a user's own emulator can
 // come up on the very AVD name and port an old ADE start used. Claiming it
@@ -109,6 +112,89 @@ describe("Linux emulator discovery", () => {
     expect(found[0]?.avdName).toBe(AVD);
     expect(found[0]?.serial).toBe("emulator-5560");
     expect(found[0]?.pid).toBe(LIVE);
+  });
+});
+
+/**
+ * Every chat on screen asks for `known`. A look at the SDK there froze a cloud
+ * computer for 20 s right after it woke (its SDK sits on a slow image disk).
+ */
+describe("the status a chat on screen reads", () => {
+  let root = "";
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-android-known-"));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function writeAt(file: string, text: string, mode?: number): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, mode === undefined ? undefined : { mode });
+  }
+
+  it.skipIf(process.platform === "win32")("a chat on screen never looks at the Android SDK, and still sees an emulator that runs", async () => {
+    const sdk = path.join(root, "sdk");
+    const running = path.join(root, "running");
+    const avdHome = path.join(root, "avd");
+    writeAt(path.join(sdk, "platform-tools", "adb"), "#!/bin/sh\necho 1\n", 0o755);
+    writeAt(path.join(sdk, "system-images", "android-34", "google_apis", "x86_64", "source.properties"), "AndroidVersion.ApiLevel=34\n");
+    writeAt(path.join(avdHome, "Pixel_9.ini"), "target=android-34\n");
+    writeAt(path.join(avdHome, "Pixel_9.avd", "config.ini"), "hw.lcd.width=1080\n");
+    fs.mkdirSync(running);
+    const devices = new Map<string, AndroidLaneDevice>();
+    devices.set("lane-android", {
+      laneId: "lane-android", avdName: "Pixel_9", profileId: null, systemImage: null, origin: "attached", createdAt: "2026-12-01T00:00:00.000Z",
+    } as AndroidLaneDevice);
+    const service = createAndroidEmulatorService({
+      laneDevices: {
+        get: (laneId: string) => devices.get(laneId) ?? null,
+        extras: () => [],
+        holder: () => "lane-android",
+      } as unknown as AndroidLaneDeviceRepo,
+      dataDir: path.join(root, "data"),
+      serverJarPath: path.join(root, "server.jar"),
+      env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: avdHome },
+      platform: "linux",
+      home: root,
+      discoveryDirs: [running],
+      handOffOnDispose: true,
+    });
+    const looks: string[] = [];
+    const watch = (target: object, names: string[]) => {
+      for (const name of names) {
+        const real = (target as Record<string, (...args: unknown[]) => unknown>)[name]!;
+        vi.spyOn(target as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation((...args: unknown[]) => {
+          if (String(args[0]).startsWith(sdk)) looks.push(`${name} ${path.relative(sdk, String(args[0]))}`);
+          return real.apply(target, args);
+        });
+      }
+    };
+    watch(fs, ["statSync", "existsSync", "readFileSync", "readdirSync"]);
+    watch(fs.promises, ["stat", "access", "readFile", "readdir"]);
+    try {
+      // No device, and a device that is off: nothing to ask the SDK.
+      expect((await service.getStatus({ laneId: "lane-chat", known: true })).lane?.state).toBe("none");
+      expect((await service.getStatus({ laneId: "lane-android", known: true })).lane?.state).toBe("off");
+      expect(looks).toEqual([]);
+
+      writeAt(path.join(running, `pid_${process.pid}.ini`), "avd.id=Pixel_9\nport.serial=5554\nport.adb=5555\n");
+      expect((await service.getStatus({ laneId: "lane-android", known: true })).lane).toMatchObject({
+        state: "booted",
+        avd: { lcdWidth: 1080, running: { serial: "emulator-5554" } },
+      });
+      // Its adb was looked for; the images were not listed.
+      expect(looks.filter((look) => look.startsWith("readdir") || look.includes("source.properties"))).toEqual([]);
+
+      // The open tool still gets the full answer, from reads that do not block.
+      looks.length = 0;
+      expect((await service.getStatus({ laneId: "lane-android" })).sdk).toMatchObject({ found: true, root: sdk });
+      expect(looks.some((look) => look.startsWith("readdir "))).toBe(true);
+      expect(looks.filter((look) => look.includes("Sync"))).toEqual([]);
+    } finally {
+      await service.dispose();
+    }
   });
 });
 

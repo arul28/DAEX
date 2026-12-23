@@ -302,6 +302,10 @@ export function createAndroidEmulatorLifecycle(config: AndroidEmulatorLifecycleC
   const recordFor = (avdName: string): AndroidEmulatorOwnerRecord | null =>
     config.store.read().emulators.find((record) => sameAvdName(record.avdName, avdName)) ?? null;
 
+  /** `recordFor` without blocking, for a status read. */
+  const loadRecordFor = async (avdName: string): Promise<AndroidEmulatorOwnerRecord | null> =>
+    (await config.store.load()).emulators.find((record) => sameAvdName(record.avdName, avdName)) ?? null;
+
   /** "Keep running" on or off. False when ADE has no record of that emulator. */
   const setPinned = (avdName: string, pinned: boolean): boolean => {
     const at = iso();
@@ -647,6 +651,7 @@ export function createAndroidEmulatorLifecycle(config: AndroidEmulatorLifecycleC
     touch,
     lastUsedHereMs,
     recordFor,
+    loadRecordFor,
     setPinned,
     ledger,
     sweep,

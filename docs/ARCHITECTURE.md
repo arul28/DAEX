@@ -648,8 +648,12 @@ machine-local state (worktrees, caches, secrets, sockets, personal chats) that
 never leaves the device. `initializeOrRepairAdeProject(projectRoot, { mode })`
 picks `shared`, `auto` (the `openProject` default: local-only until scaffold
 files exist, with `.ade/` in `.git/info/exclude`) or `local`. No config arrives
-from a repository: a committed `.ade/ade.yaml` is carried into `local.yaml` once
-and then deleted.
+from a repository: a legacy `.ade/ade.yaml` is carried into `local.yaml` once,
+then deleted, unless the repository tracks it: an open never changes a tracked
+file (`trackedDataFiles.ts`). `.ade/` and `.daex/` are hidden by the exclude file
+of the repository's own git folder, also in a submodule; when git would still
+show DAEX's keys, or can't say, DAEX writes its own `.gitignore` in the data
+folder.
 
 The storage domain (`apps/desktop/src/main/services/storage/`) gates writes on
 disk pressure and runs the storage doctor; `storageLedger` declares a bounding

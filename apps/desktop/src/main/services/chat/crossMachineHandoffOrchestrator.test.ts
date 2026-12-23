@@ -1137,13 +1137,36 @@ describe("handoff git bundle", () => {
       },
       changed: true,
     },
-  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed }) => {
-    const { source } = makeRepos();
+    { label: "a file edited in a submodule after the carry", change: (source: string) => fs.writeFileSync(path.join(source, "lib", "edit.txt"), "edited later\n"), changed: true },
+    {
+      // The folder left the branch, which then got a commit of its own.
+      label: "a commit on the lane's branch while its folder is elsewhere",
+      change: (source: string) => {
+        const later = git(source, "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}");
+        git(source, "checkout", "--quiet", "--detach");
+        git(source, "update-ref", "refs/heads/feature", later);
+      },
+      changed: true,
+    },
+    // The delete takes the whole computer, so work the move never carried keeps it too.
+    { label: "files the lane set aside", change: () => {}, setAside: true, changed: true },
+    { label: "work off GitHub in another project", change: () => {}, elsewhere: "unpushed" as const, changed: true },
+  ])("a batch's source check reports $label as changed: $changed", async ({ change, changed, elsewhere, setAside }) => {
+    const { source, clone } = makeRepos();
+    git(source, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", path.join(clone("library"), ".git"), "lib");
+    git(source, "commit", "--quiet", "-m", "a library");
+    git(source, "push", "--quiet");
     // The work the move carries: an edit and an untracked file.
     fs.writeFileSync(path.join(source, "edit.txt"), "carried\n");
     fs.writeFileSync(path.join(source, "new.txt"), "new\n");
     const summary = { id: "lane-1", name: "feature", laneType: "worktree", branchRef: "feature", worktreePath: source } as LaneSummary;
     const laneService = { getSummary: async () => summary, list: async () => [summary] };
+    // The moved lane's own work travels with it: only the other lanes count.
+    const others: { failed: number; lanes: Array<{ laneId: string; laneName: string; state: "clean" | "unpushed" | "failed"; setAside?: boolean }> } = {
+      failed: 0,
+      lanes: [{ laneId: "lane-1", laneName: "feature", state: "unpushed", setAside }, { laneId: "lane-other", laneName: "other", state: elsewhere ?? "clean" }],
+    };
+    let kept = 0;
     const kv = new Map<string, unknown>();
     const store = createCrossMachineHandoffSource({
       runGit,
@@ -1160,6 +1183,7 @@ describe("handoff git bundle", () => {
       store,
       runGit,
       laneService,
+      readComputerWork: async () => ({ ...others, keepComputer: () => { kept += 1; } }),
       listChatSessions: () => [],
       readLaneOrigin: () => null,
       localMachineKey: () => "source-machine",
@@ -1198,7 +1222,18 @@ describe("handoff git bundle", () => {
     });
 
     change(source);
-    expect((await batchSource.batchSourceChanged("batch-1")).changed).toBe(changed);
+    const answer = await batchSource.batchSourceChanged("batch-1");
+    // Only an answer about everything on the computer lets a client delete it.
+    expect([answer.changed, answer.wholeComputer === true]).toEqual([changed, !changed]);
+    // New work stays refused only while the computer goes.
+    expect(kept).toBe(changed ? 1 : 0);
+    // What could not be read may hold work, also in the moved lane: no answer, so the computer stays.
+    others.failed = 1;
+    others.lanes[0]!.state = "failed";
+    if (!changed) {
+      await expect(batchSource.batchSourceChanged("batch-1")).rejects.toThrow(/couldn't read all the work/);
+      expect(kept).toBe(1);
+    }
   });
 
   it("offers bringing changes along for an unpublished branch only when something can travel", async () => {
@@ -1225,10 +1260,10 @@ describe("handoff git bundle", () => {
     expect(await unpublished()).toMatchObject({ clearedByIncludeChanges: true });
   });
 
-  it("refuses arriving commits that would overwrite an ignored file in the destination lane", async () => {
+  it.each([".env", " .env"])("refuses arriving commits that would overwrite an ignored file in the destination lane ('%s')", async (name) => {
     const { source, clone } = makeRepos();
-    fs.writeFileSync(path.join(source, ".env"), "SOURCE=1\n");
-    git(source, "add", "-f", ".env");
+    fs.writeFileSync(path.join(source, name), "SOURCE=1\n");
+    git(source, "add", "-f", name);
     git(source, "commit", "--quiet", "-m", "track the env file");
     const bundle = await packHandoffGitBundle({ worktreePath: source, branchRef: "feature", handoffId: "handoff:ignored-1" });
     if (!bundle) throw new Error("an unpushed commit must pack");
@@ -1236,7 +1271,8 @@ describe("handoff git bundle", () => {
     const destination = clone("ignored-destination");
     const lanePath = path.join(path.dirname(destination), "ignored-lane");
     git(destination, "worktree", "add", "--quiet", "-b", "feature", lanePath, "origin/feature");
-    fs.writeFileSync(path.join(lanePath, ".env"), "LOCAL_SECRET=1\n");
+    fs.writeFileSync(path.join(lanePath, name), "LOCAL_SECRET=1\n");
+    fs.appendFileSync(path.join(destination, ".git", "info", "exclude"), "*.env\n");
     const before = repoState(lanePath);
 
     await expect(applyHandoffGitBundle({
@@ -1245,8 +1281,8 @@ describe("handoff git bundle", () => {
       branchRef: "feature",
       bundle,
       target: { kind: "existing_worktree", worktreePath: lanePath },
-    })).rejects.toThrow(/already has '\.env'/);
-    expect(fs.readFileSync(path.join(lanePath, ".env"), "utf8")).toBe("LOCAL_SECRET=1\n");
+    })).rejects.toThrow(`already has '${name}'`);
+    expect(fs.readFileSync(path.join(lanePath, name), "utf8")).toBe("LOCAL_SECRET=1\n");
     expect(repoState(lanePath)).toEqual(before);
   });
 
@@ -1428,6 +1464,18 @@ describe("handoff git bundle", () => {
     expect(events.indexOf("first landed")).toBeLessThan(events.indexOf("second bound"));
     expect(events).toContain("second refused");
     expect(fs.readFileSync(path.join(lanePath, "edit.txt"), "utf8")).toBe("from the first move\n");
+
+    // A move that fails after its files arrived is undone, but not when someone changed the lane meanwhile.
+    git(lanePath, "checkout", "--quiet", "--", ".");
+    const hooks = makeTempDir("ade-failing-hook-");
+    git(destination, "config", "core.hooksPath", hooks);
+    const failWith = (step: string) => fs.writeFileSync(path.join(hooks, "post-checkout"), `#!/bin/sh\n${step}\nexit 1\n`, { mode: 0o755 });
+    failWith("");
+    await expect(land("handoff:race-3", second, () => {})).rejects.toThrow();
+    expect(git(lanePath, "status", "--porcelain=v1")).toBe("");
+    failWith("echo mine >> edit.txt");
+    await expect(land("handoff:race-4", second, () => {})).rejects.toThrow();
+    expect(fs.readFileSync(path.join(lanePath, "edit.txt"), "utf8")).toBe("from the second move\nmine\n");
   });
 
   it("carries unpushed commits and every working-tree change, unstaged, without touching the source", async () => {

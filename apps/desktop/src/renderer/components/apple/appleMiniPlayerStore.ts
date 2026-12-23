@@ -455,7 +455,7 @@ export async function handoffAppleMiniPlayerAsync(args: {
   const runtimePin = devicePinFor(args.runtimePin);
   if (!runtimePin) return;
   const closesBefore = tabCloses;
-  const listed = await api.deviceList({ laneId, installed: true }, runtimePin).catch(() => null);
+  const listed = await api.deviceList({ laneId, installed: true, known: true }, runtimePin).catch(() => null);
   if (tabCloses !== closesBefore) return;
   const lane = listed?.lane ?? null;
   if (!lane || !laneDeviceBooted(listed)) return;
@@ -524,7 +524,7 @@ export async function floatAppleMiniPlayerForChat(args: {
     const api = window.ade?.iosSimulator;
     const runtimePin = devicePinFor(args.runtimePin);
     if (!api?.deviceList || !runtimePin) return false;
-    const listed = await api.deviceList({ laneId, installed: true }, runtimePin).catch(() => null);
+    const listed = await api.deviceList({ laneId, installed: true, known: true }, runtimePin).catch(() => null);
     const lane = listed?.lane ?? null;
     if (!lane) return false;
     if (args.auto && !laneDeviceBooted(listed)) return false;

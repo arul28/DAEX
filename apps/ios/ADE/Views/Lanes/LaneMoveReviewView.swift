@@ -236,8 +236,8 @@ struct LaneMoveReviewView: View {
           .foregroundStyle(ended ? ADEColor.warning : ADEColor.textPrimary)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityAddTraits(.updatesFrequently)
-        if run.wakesInstead, let reason = nonEmptyTrimmed(failure) {
-          // The server's reason; nothing moved, so there are no rows to show.
+        if run.wakesInstead || (ended && parts.isEmpty), let reason = nonEmptyTrimmed(failure) {
+          // No rows to show it under: nothing moved, or the app restarted since.
           Text(reason)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
@@ -284,7 +284,7 @@ struct LaneMoveReviewView: View {
     case .done: return run.deletesComputer ? "Moved. The \(cloud) computer is deleted." : "Moved. Everything arrived."
     case .deleteFailed: return "Everything arrived, but the \(cloud) computer is still there."
     case .moveAgain: return "Everything the move carried arrived. The lane on \(cloud) has more since, so its computer is kept. Move the lane again to bring it."
-    case .pushFirst: return "Everything the move carried arrived, but the lane's files on \(cloud) may have changed since, so its computer is kept. Push to GitHub and delete commits the lane's files there, pushes them to its branch, checks nothing is left off GitHub, then deletes the computer. Then pull the branch on \(run.targetName)."
+    case .pushFirst: return "Everything the move carried arrived. Its \(cloud) computer is kept: it may have work that isn't on GitHub. Push to GitHub and delete commits and pushes its lanes, checks nothing is left, then deletes it. Work in its main checkout you push yourself. Then pull the branch on \(run.targetName)."
     case .failed:
       if run.computer != nil { return "Not all of it arrived. The \(cloud) computer is kept, so nothing is lost." }
       if run.kind == .restore, run.fromComputer != nil { return "Not all of it arrived. The lane stays in your account, so nothing is lost." }
