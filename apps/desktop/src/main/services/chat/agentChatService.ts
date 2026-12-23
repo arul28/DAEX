@@ -653,6 +653,7 @@ import {
   MAX_TRANSPARENT_HISTORY_BYTES,
   readHistoryFileRange,
   readHistoryFileSize,
+  readHistoryFile,
   readHistoryFileSync,
   reinflateHistoryFile,
   resolveReadableHistoryPath,
@@ -1778,6 +1779,7 @@ import {
   isSettledSteerDeliveryState,
   isParentVisibleTranscriptEnvelope,
   parseAgentChatTranscript,
+  parseAgentChatTranscriptAsync,
   readSteerQueueStanding,
   steerReachedModel,
   type UserMessageChatEvent,
@@ -20842,6 +20844,21 @@ export function createAgentChatService(args: {
     return buffered.length ? mergeEnvelopeStreams(fromFile, buffered) : fromFile;
   };
 
+  /** `readTranscriptEnvelopes` (the file alone) for a caller that can wait: other work runs while a long chat is read. */
+  const readTranscriptEnvelopesAsync = async (managed: ManagedChatSession): Promise<AgentChatEventEnvelope[]> => {
+    try {
+      const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed);
+      if (!transcriptPath) return [];
+      const envelopes = await parseAgentChatTranscriptAsync((await readHistoryFile(transcriptPath)).toString("utf8"), {
+        sessionIdFilter: managed.session.id,
+      });
+      return envelopes.filter(isParentVisibleTranscriptEnvelope);
+    } catch {
+      // The file changed its form (`.gz`) meanwhile, or can't be read: the plain read looks again and answers.
+      return readTranscriptEnvelopes(managed);
+    }
+  };
+
   /**
    * The newest `ade_card` event with this id in a chat's transcript, or null.
    * A repeat emit with the same id is the same card, changed.
@@ -24029,7 +24046,11 @@ export function createAgentChatService(args: {
 
   type HandoffBlockedReason = { kind: "turn_active" | "awaiting_input" | "closed"; message: string };
 
-  const resolveHandoffBlockedReason = (managed: ManagedChatSession): HandoffBlockedReason | null => {
+  const resolveHandoffBlockedReason = (
+    managed: ManagedChatSession,
+    /** The chat's transcript, from a caller that has it; else it is read here, in one step. */
+    transcript?: AgentChatEventEnvelope[],
+  ): HandoffBlockedReason | null => {
     const turnActive: HandoffBlockedReason = {
       kind: "turn_active",
       message: "Wait for the current response to finish before handing off this chat.",
@@ -24041,7 +24062,7 @@ export function createAgentChatService(args: {
     if (managed.closed) return { kind: "closed", message: "This chat is no longer available for handoff." };
     if (managed.session.status === "active") return turnActive;
     if (!managed.runtime) {
-      return deriveTranscriptTurnActive(readTranscriptEnvelopes(managed)) ? turnActive : null;
+      return deriveTranscriptTurnActive(transcript ?? readTranscriptEnvelopes(managed)) ? turnActive : null;
     }
 
     const runtime = managed.runtime;
@@ -24058,11 +24079,11 @@ export function createAgentChatService(args: {
       if (runtime.approvals.size > 0) return awaitingInput;
     }
 
-    return deriveTranscriptTurnActive(readTranscriptEnvelopes(managed)) ? turnActive : null;
+    return deriveTranscriptTurnActive(transcript ?? readTranscriptEnvelopes(managed)) ? turnActive : null;
   };
 
-  const ensureSessionIdleForHandoff = (managed: ManagedChatSession): void => {
-    const blockedReason = resolveHandoffBlockedReason(managed);
+  const ensureSessionIdleForHandoff = (managed: ManagedChatSession, transcript?: AgentChatEventEnvelope[]): void => {
+    const blockedReason = resolveHandoffBlockedReason(managed, transcript);
     if (blockedReason) {
       throw new Error(blockedReason.message);
     }
@@ -69862,12 +69883,18 @@ export function createAgentChatService(args: {
     return fs.readFileSync(filePath);
   };
 
+  /**
+   * Reads a Claude session's side files now, and answers what packs them. The
+   * caller reads the main file in the same tick, so a turn that starts while
+   * they are packed is in none of them.
+   */
   const collectClaudeForkSideFiles = (
     sourceSessionId: string,
     transcriptPath: string,
-  ): AgentChatCrossMachineForkTransport["sideFiles"] => {
+  ): (() => Promise<AgentChatCrossMachineForkTransport["sideFiles"]>) => {
+    const none = async (): Promise<undefined> => undefined;
     const sidecarDir = path.join(path.dirname(transcriptPath), sourceSessionId);
-    if (!fs.existsSync(sidecarDir)) return undefined;
+    if (!fs.existsSync(sidecarDir)) return none;
     const collected: Array<{ filePath: string; relPath: string; size: number }> = [];
     const walk = (dir: string): void => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -69893,23 +69920,28 @@ export function createAgentChatService(args: {
         sessionId: sourceSessionId,
         sidecarBytes,
       });
-      return undefined;
+      return none;
     }
-    const sideFiles = collected.map((file) => ({
-      relPath: file.relPath,
-      ...gzipToBase64(fs.readFileSync(file.filePath)),
-    }));
-    const encodedBytes = sideFiles.reduce((total, file) => total + file.contentBase64Gzip.length, 0);
-    if (encodedBytes > CROSS_MACHINE_FORK_SIDEFILES_MAX_BASE64) {
-      logger.warn("agent_chat.cross_machine_fork_claude_sidecars_dropped", {
-        sessionId: sourceSessionId,
-        sidecarBytes,
-      });
-      return undefined;
-    }
-    return sideFiles.length ? sideFiles : undefined;
+    const read = collected.map((file) => ({ relPath: file.relPath, content: fs.readFileSync(file.filePath) }));
+    return async () => {
+      const sideFiles: NonNullable<AgentChatCrossMachineForkTransport["sideFiles"]> = [];
+      for (const file of read) sideFiles.push({ relPath: file.relPath, ...await gzipToBase64(file.content) });
+      const encodedBytes = sideFiles.reduce((total, file) => total + file.contentBase64Gzip.length, 0);
+      if (encodedBytes > CROSS_MACHINE_FORK_SIDEFILES_MAX_BASE64) {
+        logger.warn("agent_chat.cross_machine_fork_claude_sidecars_dropped", {
+          sessionId: sourceSessionId,
+          sidecarBytes,
+        });
+        return undefined;
+      }
+      return sideFiles.length ? sideFiles : undefined;
+    };
   };
 
+  /**
+   * A chat's own provider history, packed. Files on this computer are all read
+   * before the first wait, so they show the same moment of the conversation.
+   */
   const packageCrossMachineForkTransport = async (
     managed: ManagedChatSession,
     laneWorktreePath: string,
@@ -69930,17 +69962,20 @@ export function createAgentChatService(args: {
       const source = findClaudeSessionTranscript(sdkSessionId, laneWorktreePath);
       if (!source) throw new Error(`${BRAND.NAME} could not find the Claude transcript to fork.`);
       const mainContent = readCrossMachineForkMainFile(source.transcriptPath);
-      const sideFiles = collectClaudeForkSideFiles(sdkSessionId, source.transcriptPath);
+      const packSideFiles = collectClaudeForkSideFiles(sdkSessionId, source.transcriptPath);
+      const claudeRetainedMedia = managed.claudeRetainedMedia ? { ...managed.claudeRetainedMedia } : null;
+      const mainFile = await gzipToBase64(mainContent);
+      const sideFiles = await packSideFiles();
       return {
         provider,
         nativeSessionId: sdkSessionId,
         kind: "claude-jsonl",
         mainFile: {
           name: `${sdkSessionId}.jsonl`,
-          ...gzipToBase64(mainContent),
+          ...mainFile,
         },
         ...(sideFiles ? { sideFiles } : {}),
-        ...(managed.claudeRetainedMedia ? { claudeRetainedMedia: { ...managed.claudeRetainedMedia } } : {}),
+        ...(claudeRetainedMedia ? { claudeRetainedMedia } : {}),
       };
     }
     if (provider === "codex") {
@@ -69968,7 +70003,7 @@ export function createAgentChatService(args: {
         kind: "codex-rollout",
         mainFile: {
           name: path.basename(sourcePath),
-          ...gzipToBase64(mainContent),
+          ...await gzipToBase64(mainContent),
         },
       };
     }
@@ -69999,36 +70034,29 @@ export function createAgentChatService(args: {
         kind: "opencode-export",
         mainFile: {
           name: `${sessionId}.json`,
-          ...gzipToBase64(exportedJson),
+          ...await gzipToBase64(exportedJson),
         },
       };
     }
     throw new Error("This chat's provider can't fork history. Use a brief handoff instead.");
   };
 
-  const packageCrossMachineTranscriptEnvelopes = (
-    managed: ManagedChatSession,
-    suffix?: { afterSequence: number; arrivalHandoffId: string },
-  ): AgentChatCrossMachineHandoffCapsule["transcriptEnvelopes"] => {
-    const source = readTranscriptEnvelopes(managed);
-    // A return carries only what this copy wrote while away.
-    const selected = suffix ? selectCrossMachineReturnSuffix(source, suffix) : source;
-    const lines = selected.map((envelope) =>
-      Buffer.from(`${JSON.stringify(envelope)}\n`, "utf8"),
-    );
-    if (!lines.length) return undefined;
-    const retained: Buffer[] = [];
+  /** The newest part of a transcript that fits a capsule, packed. */
+  const packageCrossMachineTranscriptEnvelopes = async (
+    envelopes: readonly AgentChatEventEnvelope[],
+  ): Promise<AgentChatCrossMachineHandoffCapsule["transcriptEnvelopes"]> => {
+    const newestFirst: Buffer[] = [];
     let retainedBytes = 0;
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index]!;
+    for (let index = envelopes.length - 1; index >= 0; index -= 1) {
+      const line = Buffer.from(`${JSON.stringify(envelopes[index])}\n`, "utf8");
       if (retainedBytes + line.length > CROSS_MACHINE_FORK_TRANSCRIPT_MAX_UNCOMPRESSED) break;
-      retained.unshift(line);
+      newestFirst.push(line);
       retainedBytes += line.length;
     }
-    if (!retained.length) return undefined;
+    if (!newestFirst.length) return undefined;
     return {
-      ...gzipToBase64(Buffer.concat(retained)),
-      truncated: retained.length < lines.length,
+      ...await gzipToBase64(Buffer.concat(newestFirst.reverse())),
+      truncated: newestFirst.length < envelopes.length,
     };
   };
 
@@ -70082,9 +70110,10 @@ export function createAgentChatService(args: {
     const includeChanges = args.includeChanges === true && !historyOnly;
     let source: Awaited<ReturnType<typeof readCrossMachineHistoryLane>>;
     if (historyOnly) {
-      // Still refused while a turn runs: the provider's history must be whole.
+      // Still refused while a turn runs: the provider's history must be whole. What the
+      // transcript says about that is asked below, once it has been read.
       await recoverWedgedClaudeSessionForHandoff(managed);
-      ensureSessionIdleForHandoff(managed);
+      ensureSessionIdleForHandoff(managed, []);
       source = await readCrossMachineHistoryLane(managed.session.laneId);
     } else {
       source = await requireCrossMachineSourceReady(managed, { includeChanges });
@@ -70122,11 +70151,23 @@ export function createAgentChatService(args: {
     // Checked before the brief is written: a queue that can't travel refuses.
     const held = historyOnly ? null : crossMachineCarriedWork.crossMachineHeldMessages(managed, portableText);
     const snapshotCreatedAt = nowIso();
-    const transcriptSourceEnvelopes = readTranscriptEnvelopes(managed);
+    const rawTranscript = await getChatTranscript({ sessionId: sourceSessionId, limit: 12, maxChars: 12_000 });
+    // Read once, for the artifacts and for a fork's own copy, and before the provider's history
+    // (`packageCrossMachineForkTransport`): a transcript newer than that history would hide the
+    // turns the agent then resumes without. An older one only makes a restore replay the chat.
+    const transcriptSourceEnvelopes = await readTranscriptEnvelopesAsync(managed);
+    if (mode === "fork") {
+      // A message sent during the reads above can be in the transcript already and not yet in the
+      // provider's history. From here to that history's read nothing waits, so none can come between.
+      ensureSessionIdleForHandoff(managed, transcriptSourceEnvelopes);
+      if (managed.turnAcceptedAt || hasTurnStartInFlight(managed.session.id)) {
+        throw new Error("Wait for the current response to finish before handing off this chat.");
+      }
+    }
+    // A return carries only what this copy wrote while away.
     const briefEnvelopes = returnSuffix
       ? selectCrossMachineReturnSuffix(transcriptSourceEnvelopes, returnSuffix)
       : transcriptSourceEnvelopes;
-    const rawTranscript = await getChatTranscript({ sessionId: sourceSessionId, limit: 12, maxChars: 12_000 });
     const selectedBriefEntries = returnSuffix
       ? transcriptEntriesFromEnvelopes(sourceSessionId, briefEnvelopes)
       : rawTranscript.entries;
@@ -70194,7 +70235,7 @@ export function createAgentChatService(args: {
       throw new Error("This chat's provider history could not be packaged for its return. Use a brief move back instead.");
     }
     const transcriptEnvelopes = mode === "fork"
-      ? packageCrossMachineTranscriptEnvelopes(managed, returnSuffix)
+      ? await packageCrossMachineTranscriptEnvelopes(briefEnvelopes)
       : undefined;
     const bundleEncodedBytes = gitBundle?.contentBase64.length ?? 0;
     let sideFilesDropped = false;
@@ -70721,7 +70762,7 @@ export function createAgentChatService(args: {
       : cliFreshReason(provider, conversationId);
     let conversation: AgentChatCrossMachineForkTransport | undefined;
     if (!freshReason && conversationId) {
-      const packed = packageCliConversation({
+      const packed = await packageCliConversation({
         provider,
         conversationId,
         laneWorktreePath: lane.worktreePath,

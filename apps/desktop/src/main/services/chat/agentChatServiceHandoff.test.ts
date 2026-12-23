@@ -3526,6 +3526,75 @@ describe("createAgentChatService", () => {
         expect(fs.readFileSync(placed[0]!, "utf8")).toContain("Keep my history");
       });
 
+      // A restore resumes the agent from a capsule that ends where the saved chat ends. One that names a turn its
+      // history does not hold would resume the agent without that turn, with no sign of it in the chat.
+      it("a rest capsule names no turn that landed after its history was read", async () => {
+        installCleanCrossMachineGitFixture();
+        installRealTranscriptParser();
+        process.env.CLAUDE_CONFIG_DIR = path.join(tmpHomeRoot, "claude-rest-same-moment");
+        installClaudeResponseFixture({ sdkSessionId: "claude-rest-moment", responseText: "ready" });
+        const { service } = createService();
+        const source = await service.createSession({
+          laneId: "lane-1",
+          provider: "claude",
+          model: "claude-sonnet-5",
+          modelId: "anthropic/claude-sonnet-5",
+        });
+        await startClaudeThread(service, source.id);
+        await vi.waitFor(() => expect(readPersistedChatState(source.id).sdkSessionId).toBeTruthy());
+        const sdkSessionId = String(readPersistedChatState(source.id).sdkSessionId);
+        const providerDir = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", tmpRoot.replace(/[^A-Za-z0-9]/g, "-"));
+        fs.mkdirSync(providerDir, { recursive: true });
+        const providerFile = path.join(providerDir, `${sdkSessionId}.jsonl`);
+        fs.writeFileSync(providerFile, `${JSON.stringify({ type: "user", sessionId: sdkSessionId, message: { role: "user", content: "First turn" } })}\n`, "utf8");
+        const turn = (sequence: number, text: string): AgentChatEventEnvelope => ({
+          sessionId: source.id,
+          timestamp: `2026-07-10T10:0${sequence}:00.000Z`,
+          sequence,
+          event: { type: "user_message", messageId: `turn-${sequence}`, text },
+        });
+        writeTestTranscriptEnvelopes(source.id, [turn(1, "First turn")]);
+        const readFileSync = fs.readFileSync.bind(fs);
+        const reads = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
+          const content = readFileSync(file, options);
+          // The next turn comes at the first moment other work can run after the history was read.
+          if (typeof file === "string" && path.basename(file) === path.basename(providerFile)) {
+            queueMicrotask(() => writeTestTranscriptEnvelopes(source.id, [turn(1, "First turn"), turn(2, "Second turn")]));
+          }
+          return content;
+        }) as typeof fs.readFileSync);
+        try {
+          const { capsule } = await service.prepareCloudRestCapsule({
+            sourceSessionId: source.id,
+            handoffId: "cloud-rest-moment-1",
+            targetModelId: "anthropic/claude-sonnet-5",
+          });
+          const unpack = (packed: { contentBase64Gzip: string }) => zlib.gunzipSync(Buffer.from(packed.contentBase64Gzip, "base64")).toString("utf8");
+          expect(unpack(capsule.forkTransport!.mainFile)).toContain("First turn");
+          expect(unpack(capsule.transcriptEnvelopes!)).toContain("First turn");
+          expect(unpack(capsule.transcriptEnvelopes!)).not.toContain("Second turn");
+        } finally {
+          reads.mockRestore();
+        }
+        // A message sent while the chat is being read: the transcript can name it before the history does.
+        const readFile = fs.promises.readFile.bind(fs.promises);
+        const lateSend = vi.spyOn(fs.promises, "readFile").mockImplementation((async (file: fs.PathLike, options?: never) => {
+          if (typeof file === "string" && path.basename(file).startsWith(source.id)) {
+            void service.sendMessage({ sessionId: source.id, text: "Third turn" }).catch(() => undefined);
+          }
+          return await readFile(file, options);
+        }) as typeof fs.promises.readFile);
+        try {
+          await expect(service.prepareCloudRestCapsule({
+            sourceSessionId: source.id,
+            handoffId: "cloud-rest-moment-2",
+            targetModelId: "anthropic/claude-sonnet-5",
+          })).rejects.toThrow("Wait for the current response");
+        } finally {
+          lateSend.mockRestore();
+        }
+      });
+
       it("packages only the transcript suffix after the original arrival boundary", async () => {
         installCleanCrossMachineGitFixture();
         installRealTranscriptParser();
