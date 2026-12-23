@@ -98,4 +98,13 @@ describe("createMachineConnector", () => {
     expect(deps.wake).toHaveBeenCalledWith("cloud");
     expect(deps.connect).toHaveBeenCalledWith("target-cloud", { background: false, forceReconnect: true });
   });
+
+  it("forces a fresh reconnect on forceReconnect even when a stale socket still reports connected", async () => {
+    const { deps, connector, connected } = harness({ saved: { cloud: "target-cloud" } });
+    connected.add("target-cloud");
+
+    await expect(connector.connect("cloud", { forceReconnect: true })).resolves.toMatchObject({ ok: true, address: { targetId: "target-cloud" } });
+    expect(deps.wake).not.toHaveBeenCalled();
+    expect(deps.connect).toHaveBeenCalledWith("target-cloud", { background: false, forceReconnect: true });
+  });
 });

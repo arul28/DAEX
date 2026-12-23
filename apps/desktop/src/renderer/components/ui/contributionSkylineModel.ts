@@ -62,9 +62,10 @@ export const levelOf = (count: number, busy: number): number =>
  * The grid: columns are weeks, rows are weekdays (row 0 = `weekStart`), the
  * last column holding `endMs`. Levels 1–4 split the non-zero days by their
  * share of a busy day (the 95th percentile), so one freak day can't wash
- * every other day out to level 1.
+ * every other day out to level 1. `busyFloor` is the least count that can be a
+ * busy day: where most days hold one, they stay low instead of all being towers.
  */
-export const buildGrid = (data: readonly ContributionDay[], endMs: number, weeks: number, weekStart = 0) => {
+export const buildGrid = (data: readonly ContributionDay[], endMs: number, weeks: number, weekStart = 0, busyFloor = 0) => {
   const counts = new Map<string, { count: number; detail?: string }>();
   for (const d of data) {
     if (!d || typeof d.date !== "string") continue;
@@ -86,11 +87,11 @@ export const buildGrid = (data: readonly ContributionDay[], endMs: number, weeks
     cells.push({ date, count: entry?.count ?? 0, detail: entry?.detail, level: 0, week: Math.floor(i / 7), day: i % 7 });
   }
   const nz = cells.map((c) => c.count).filter((c) => c > 0).sort((a, b) => a - b);
-  const busy = nz.length ? nz[Math.floor(0.95 * (nz.length - 1))]! : 0;
+  const busy = nz.length ? Math.max(busyFloor, nz[Math.floor(0.95 * (nz.length - 1))]!) : 0;
   for (const c of cells) c.level = levelOf(c.count, busy);
   // Heights scale to a busy day too, with headroom, so one enormous day stays the
   // tallest tower without flattening the rest of the street.
-  const max = nz.length ? Math.min(nz[nz.length - 1]!, busy * 1.6) : 0;
+  const max = nz.length ? Math.max(busyFloor, Math.min(nz[nz.length - 1]!, busy * 1.6)) : 0;
   return { cells, weeks: cells.length ? cells[cells.length - 1]!.week + 1 : 0, max };
 };
 

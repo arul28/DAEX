@@ -427,7 +427,7 @@ struct LinearIssueRow: View {
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 8) {
         HStack(alignment: .top, spacing: 8) {
-          Text(issue.title)
+          issueTitleText(issue.title)
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
@@ -590,7 +590,7 @@ struct LinearContextIssueRow: View {
         Text(ref.identifier)
           .font(.caption.weight(.medium).monospacedDigit())
           .foregroundStyle(ADEColor.textMuted)
-        Text(ref.title)
+        issueTitleText(ref.title)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)

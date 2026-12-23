@@ -1226,6 +1226,12 @@ export function cloudHoursShownMilli(account: CloudAccountState | null | undefin
 /** The name DAEX shows for a computer it made with no lane name (`cloudMachineCreator`). */
 export const CLOUD_MACHINE_DEFAULT_NAME = `${BRAND.CLOUD_NAME} computer`;
 
+/** A cloud computer's name as DAEX saves it: one line, at most 60 characters. */
+export function normalizeCloudMachineName(raw: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+  return cleaned || CLOUD_MACHINE_DEFAULT_NAME;
+}
+
 /**
  * True for the name DAEX gives a computer with no lane name, under either
  * product name (computers made before the rename keep "ADE Cloud computer").

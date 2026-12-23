@@ -123,6 +123,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { liveBotComputer } from "./botComputers";
 import { liveRunnerComputerForChat, runnerRowTier, runnerTierRank } from "./runnerComputers";
+import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
 import { isBotId } from "../../../desktop/src/shared/types/bots";
@@ -1057,6 +1058,8 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
   let restarted = false;
   if (body.retry === true) {
+    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
+    if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";

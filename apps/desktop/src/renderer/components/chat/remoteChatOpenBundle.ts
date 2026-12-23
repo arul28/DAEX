@@ -6,17 +6,9 @@ import type {
   AgentChatSessionSummary,
   OpenProjectBinding,
 } from "../../../shared/types";
-import {
-  peekAgentChatSlashCommandsCache,
-  registerPendingAgentChatSlashCommandsSeed,
-  seedAgentChatSlashCommandsCache,
-} from "../../lib/agentChatSlashCommandsCache";
-import {
-  isAiStatusInFlight,
-  peekAiStatusCached,
-  registerPendingAiStatusSeed,
-  seedAiStatusCache,
-} from "../../lib/aiDiscoveryCache";
+import type { ChatThreadComment } from "../../../shared/threadComments";
+import { seedAgentChatSlashCommandsCache } from "../../lib/agentChatSlashCommandsCache";
+import { seedAiStatusCache } from "../../lib/aiDiscoveryCache";
 import {
   peekProjectConfigCached,
   registerPendingProjectConfigSeed,
@@ -34,11 +26,15 @@ const openBundleUnsupportedPinKeys = new Set<string>();
 
 type BundledSummarySeed = { hit: true; summary: AgentChatSessionSummary | null } | { hit: false };
 type CachedBundledSummary = { summary: AgentChatSessionSummary | null; expiresAt: number };
+type BundledThreadCommentsSeed = { hit: true; comments: ChatThreadComment[] } | { hit: false };
+type CachedBundledThreadComments = { comments: ChatThreadComment[]; expiresAt: number };
 
 const BUNDLED_SUMMARY_TTL_MS = 5_000;
 const MAX_CACHED_BUNDLED_SUMMARIES = 32;
 const pendingBundledSummaryByKey = new Map<string, Promise<BundledSummarySeed>>();
 const cachedBundledSummaryByKey = new Map<string, CachedBundledSummary>();
+const pendingBundledThreadCommentsByKey = new Map<string, Promise<BundledThreadCommentsSeed>>();
+const cachedBundledThreadCommentsByKey = new Map<string, CachedBundledThreadComments>();
 
 // Lightweight shared recent-history mirror + in-flight coordinator so sibling
 // consumers (such as `useChatToolActivity` in the Tools Sidebar) reuse
@@ -209,6 +205,45 @@ export function clearCachedBundledSummary(
   cachedBundledSummaryByKey.delete(bundledKey(pin.key, sessionId));
 }
 
+export async function consumePendingOpenBundleThreadComments(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+): Promise<BundledThreadCommentsSeed> {
+  if (!sessionId || !pin) return { hit: false };
+  const key = bundledKey(pin.key, sessionId);
+  const cached = cachedBundledThreadCommentsByKey.get(key);
+  if (cached) {
+    cachedBundledThreadCommentsByKey.delete(key);
+    if (cached.expiresAt > Date.now()) {
+      return { hit: true, comments: cached.comments };
+    }
+  }
+  const pending = pendingBundledThreadCommentsByKey.get(key);
+  if (!pending) return { hit: false };
+  const result = await pending.catch((): BundledThreadCommentsSeed => ({ hit: false }));
+  if (result.hit) {
+    cachedBundledThreadCommentsByKey.delete(key);
+  }
+  return result;
+}
+
+function storeCachedBundledThreadComments(key: string, comments: ChatThreadComment[]): void {
+  const now = Date.now();
+  for (const [existingKey, entry] of cachedBundledThreadCommentsByKey) {
+    if (entry.expiresAt <= now) cachedBundledThreadCommentsByKey.delete(existingKey);
+  }
+  cachedBundledThreadCommentsByKey.delete(key);
+  cachedBundledThreadCommentsByKey.set(key, {
+    comments,
+    expiresAt: now + BUNDLED_SUMMARY_TTL_MS,
+  });
+  while (cachedBundledThreadCommentsByKey.size > MAX_CACHED_BUNDLED_SUMMARIES) {
+    const oldest = cachedBundledThreadCommentsByKey.keys().next().value;
+    if (oldest === undefined) break;
+    cachedBundledThreadCommentsByKey.delete(oldest);
+  }
+}
+
 function storeCachedBundledSummary(key: string, summary: AgentChatSessionSummary | null): void {
   const now = Date.now();
   for (const [existingKey, entry] of cachedBundledSummaryByKey) {
@@ -230,6 +265,8 @@ function clearRemoteChatOpenBundleCaches(): void {
   openBundleUnsupportedPinKeys.clear();
   pendingBundledSummaryByKey.clear();
   cachedBundledSummaryByKey.clear();
+  pendingBundledThreadCommentsByKey.clear();
+  cachedBundledThreadCommentsByKey.clear();
   recentChatHistoryByKey.clear();
   openingReads.clear();
   pendingChatHistoryByKey.clear();
@@ -284,13 +321,16 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
   onSummary?: (summary: AgentChatSessionSummary | null) => void;
 }): Promise<AgentChatEventHistorySnapshot> {
   const { api, chatPin, sessionId, laneId, projectRoot, maxEvents, maxBytes, resumeFrom } = args;
-  // On a live remote/awake-cloud pin, try the single-RTT `chat.openBundle` on
-  // non-resume opens. Keep sibling cache readers parked until history
-  // returns, then let them load any missing discovery data independently.
-  // Older brains fall back to `getEventHistory`.
+  // On a live remote/awake-cloud pin, use the single-RTT `chat.openBundle` for
+  // both cold opens and `afterOffset` delta resumes. Include only zero-cost
+  // synchronous host fields (`summary`, `projectConfig`, `threadComments`) so
+  // history is never stalled by slow CLI discovery probes, and never park
+  // `aiStatus` / `slashCommands` behind an openBundle that doesn't fetch them.
+  // Older brains that lack `chat.openBundle` fall back to `getEventHistory`,
+  // and older brains that omit `threadComments` or `afterOffset` fall back
+  // transparently to standalone `listThreadComments` / full snapshot merge.
   if (
-    !resumeFrom
-    && chatPin?.kind === "remote"
+    chatPin?.kind === "remote"
     && !isAccountAnsweredPin(chatPin)
     && typeof api.openBundle === "function"
     && !openBundleUnsupportedPinKeys.has(chatPin.key)
@@ -299,12 +339,10 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
     // Match `resolveAiStatusRuntimeScope`: foreign chats key AI status by the
     // remote pin's own rootPath rather than the local tab's projectRoot.
     const aiStatusProjectRoot = chatPin.rootPath || projectRoot;
-    const includeAiStatus = !peekAiStatusCached(aiStatusProjectRoot, chatPin)
-      && !isAiStatusInFlight(aiStatusProjectRoot, chatPin);
     const includeProjectConfig = Boolean(projectRoot) && !peekProjectConfigCached(projectRoot, chatPin);
     const slashArgs = { projectRoot, sessionId };
-    const includeSlashCommands = !peekAgentChatSlashCommandsCache(slashArgs, chatPin);
     const includeSummary = args.includeSummary !== false;
+    const includeThreadComments = true;
 
     let resolvePendingSeed = (): void => {};
     const pendingSeed = new Promise<void>((resolve) => {
@@ -319,14 +357,13 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
       });
       pendingBundledSummaryByKey.set(summaryKey, pendingSummaryPromise);
     }
+    let resolvePendingThreadComments = (_value: BundledThreadCommentsSeed): void => {};
+    const pendingThreadCommentsPromise = new Promise<BundledThreadCommentsSeed>((resolve) => {
+      resolvePendingThreadComments = resolve;
+    });
+    pendingBundledThreadCommentsByKey.set(summaryKey, pendingThreadCommentsPromise);
+
     const cleanups: Array<() => void> = [];
-    if (includeAiStatus) {
-      cleanups.push(registerPendingAiStatusSeed({
-        projectRoot: aiStatusProjectRoot,
-        pin: chatPin,
-        pending: pendingSeed,
-      }));
-    }
     if (includeProjectConfig) {
       cleanups.push(registerPendingProjectConfigSeed({
         projectRoot,
@@ -334,11 +371,9 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         pending: pendingSeed,
       }));
     }
-    if (includeSlashCommands) {
-      cleanups.push(registerPendingAgentChatSlashCommandsSeed(slashArgs, chatPin, pendingSeed));
-    }
 
     let summaryResolved = false;
+    let threadCommentsResolved = false;
     try {
       const bundle = await api.openBundle({
         sessionId,
@@ -346,10 +381,14 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         maxEvents,
         maxBytes,
         includeLeadingMessage: true,
+        ...(resumeFrom ? { afterOffset: resumeFrom.offset, historyGeneration: resumeFrom.generation } : {}),
         includeSummary,
-        // The host awaits every requested field before returning any events.
+        includeThreadComments,
+        // Fast synchronous read on the host; bundle when uncached to save an RTT.
+        includeProjectConfig,
+        // Slow async CLI discovery probes stay off the openBundle critical path
+        // and run concurrently instead of stalling behind history.
         includeAiStatus: false,
-        includeProjectConfig: false,
         includeSlashCommands: false,
       }, chatPin);
       if (bundle?.history) {
@@ -360,6 +399,11 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
             args.onSummary?.(summaryValue);
             resolvePendingSummary({ hit: true, summary: summaryValue });
             summaryResolved = true;
+          }
+          if (Array.isArray(bundle.threadComments)) {
+            storeCachedBundledThreadComments(summaryKey, bundle.threadComments);
+            resolvePendingThreadComments({ hit: true, comments: bundle.threadComments });
+            threadCommentsResolved = true;
           }
           if (bundle.aiStatus) {
             seedAiStatusCache({
@@ -393,8 +437,14 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
       if (pendingSummaryPromise && pendingBundledSummaryByKey.get(summaryKey) === pendingSummaryPromise) {
         pendingBundledSummaryByKey.delete(summaryKey);
       }
+      if (pendingBundledThreadCommentsByKey.get(summaryKey) === pendingThreadCommentsPromise) {
+        pendingBundledThreadCommentsByKey.delete(summaryKey);
+      }
       if (!summaryResolved) {
         resolvePendingSummary({ hit: false });
+      }
+      if (!threadCommentsResolved) {
+        resolvePendingThreadComments({ hit: false });
       }
       for (const cleanup of cleanups) cleanup();
       resolvePendingSeed();

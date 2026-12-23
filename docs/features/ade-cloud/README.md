@@ -18,7 +18,8 @@ credits and refusals; account calls take no pin; lane work goes to the lane's
 computer by its pin. Server routes, caps and errors are in
 [`apps/account-directory/README.md`](../../../apps/account-directory/README.md).
 To act as any plan or flip server switches, use the
-[account test tool](account-test-tool.md).
+[account test tool](account-test-tool.md). Open source tasks that people run
+on their own AI plan are in [Upstream](upstream.md).
 
 ## Private project storage
 
@@ -2228,9 +2229,8 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   meanwhile is linked too, and the cron deletes that computer unless it
   checked in or its join code was used. A start that made nothing (no computer
   and no reservation of its request, 20 minutes after it) is failed, so its
-  card offers Retry. The web app follows a start whose answer was lost (no
-  answer or a 5xx) by its id, and shows the error with Retry only when the
-  server has no such launch (404).
+  card offers Retry. A client whose start got no answer (or a 5xx) sends the
+  same id again and gets the launch that is there.
 - The desktop keeps one record per lane launch in
   `<userData>/cloud-lane-launches/<launchId>.json` until its cleanup is done;
   a brain keeps its own in `<machine .ade folder>/cloud-lane-launches/`.
@@ -2356,6 +2356,27 @@ that launch. `daex chat launch-status|launch-cancel <id> --machine cloud`. A
 computer a brain makes itself joins with a device sign-in whose link goes to the
 chat and as a push to the person's phones.
 
+### The setup card is one code on the desktop and the web
+
+Both open the thread at once with `LaneSetupCard`, fed by `chatLaunchStore`
+through `window.ade.chatLaunch`. Only the host behind it differs: the desktop's
+main process (`cloudLaneLaunchService.ts`), or the browser tab
+(`renderer/webclient/adapter/cloudChatLaunches.ts`). The words, the rows and the
+hand-off to the computer's brain are shared (`shared/cloudLaunchCard.ts`).
+
+- **`running` is not "over".** The server's record says it from the moment the
+  computer starts the lane, some time before it names the chat (`sessionId`).
+  A client reads on until the launch is `done`, `failed` or `cancelled`, or the
+  computer's brain has it. A tab that stopped at `running` left its card on
+  "Starting the agent" for good.
+- **A launch goes on with the tab closed.** Another tab or browser finds it in
+  `GET /cloud/launches?active=1` when it opens a project of that repository. A
+  found launch connects in the background and never takes the place of the
+  computer the person is on.
+- **Messages before the chat.** On the web, plain words go to the server, which
+  sends them with no tab open. One with files or issues waits in the tab for the
+  computer, so it is lost if the tab closes first.
+
 ### A new lane with no computer of your own (the server launcher)
 
 Every new cloud lane starts through the server (`launches.ts`); the web, phone
@@ -2446,8 +2467,8 @@ and cloud automations send it with no computer. Routes:
   list too). A cancel keeps such a computer as well: the launch ends, and the
   answer names the kept computer (`keptComputerId`) and says so in its error.
   It deletes the computer only with `?deleteComputer=1`, which a client sends
-  after the person saw that warning and said yes: the desktop launch card and
-  the web card, `daex chat launch-cancel --machine cloud --delete-computer`
+  after the person saw that warning and said yes: the setup card,
+  `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server
   cancel skips a kept computer. A brain that restarts during a sign-in wait
@@ -2632,7 +2653,13 @@ computer is put to sleep before it could report has not failed: it is put off
 (`update_state = 'deferred'`, shown to no client), and the next wake tries it
 again or any healthy boot settles it. It fails, with an alert, once the computer
 was awake 10 minutes with no report, came up and stopped by itself, or was
-updated on three wakes in a row with no report.
+updated on three wakes in a row with no report. If a resting computer failed an
+update while asleep and was stranded on the failed image (because provider
+auto-sleep kept resetting the running rollback clock), the next wake
+(`wakeOrUpdateComputer` → `rollbackFailedRestingUpdate`, `reason: "wake_rollback"`)
+automatically rolls it back to `previous_template` when `db_compat_level` still
+allows it, keeps `update_failed_template` excluded from automatic retries, and
+leaves the recovered computer awake (`sleepWhenIdle: false`).
 Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as

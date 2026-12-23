@@ -108,7 +108,7 @@ const WAKE_WAIT_MAX_MS = 10 * 60_000;
 const DELETE_CONFIRM_MAX_MS = 3 * 60_000;
 const DELETE_TRIES = 3;
 /** How often each wait looks again. */
-const IDLE_POLL_MS = 60_000;
+const IDLE_POLL_MS = 12_000;
 const JOIN_POLL_MS = 10_000;
 const APPROVAL_POLL_MS = 5_000;
 const WAKE_POLL_MS = 10_000;
@@ -254,6 +254,7 @@ export function moveRecordOf(job: JobRow): CloudMoveRecord {
     to: params.to,
     sizeId: sizeOf(params)?.tier ?? null,
     state: job.state as CloudMoveState,
+    step: job.step,
     message: job.message ?? "",
     approvalUrl: job.state === "needs_approval" ? job.approval_url : null,
     error: job.state === "failed" ? job.error : null,

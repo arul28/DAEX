@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -83,18 +83,26 @@ function IssueImage({ src, alt, title }: { src: string; alt: string; title?: str
 // raw step an HTML-only comment rendered as nothing.
 const ISSUE_REHYPE_PLUGINS = [rehypeRaw, [rehypeSanitize, PR_SAFE_SCHEMA]] as React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"];
 
-export function IssueMarkdown({ children, size = "body" }: { children: string; size?: "body" | "comment" }) {
+const ISSUE_REMARK_PLUGINS = [remarkGfm];
+
+/** Memoized: a long issue is a slow parse, and the page around it draws again whenever a chat reports. */
+export const IssueMarkdown = memo(function IssueMarkdown({ children, size = "body" }: {
+  children: string;
+  size?: "body" | "comment";
+}) {
   return (
     <div
       className={cn(
         "leading-relaxed text-fg/85 [overflow-wrap:anywhere]",
+        // The code box takes this from the chat's theme; without it the border is the text colour.
+        "[--chat-code-border:color-mix(in_srgb,var(--color-border)_72%,transparent)]",
         size === "body" ? "text-[12.5px] [--chat-font-size:13px]" : "text-[12px] [--chat-font-size:12px]",
       )}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={ISSUE_REHYPE_PLUGINS} components={LINEAR_MARKDOWN_COMPONENTS}>
+      <ReactMarkdown remarkPlugins={ISSUE_REMARK_PLUGINS} rehypePlugins={ISSUE_REHYPE_PLUGINS} components={LINEAR_MARKDOWN_COMPONENTS}>
         {children}
       </ReactMarkdown>
     </div>
   );
-}
+});
 

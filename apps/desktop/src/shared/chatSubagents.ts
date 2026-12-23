@@ -14,6 +14,8 @@ export type SubagentSnapshot = {
   name: string;
   kind: "subagent" | "teammate";
   status: "running" | "completed" | "failed" | "stopped";
+  /** True when a persistent worker (swarm/team) is parked idle waiting for messages. */
+  standby?: boolean;
   summary: string;
   parentToolUseId?: string | null;
   parentAgentId?: string | null;
@@ -67,6 +69,22 @@ function normalizeSubagentTaskType(value: unknown): SubagentSnapshot["taskType"]
 export const SUBAGENTS_ACTIVE_CAP = 12;
 export const BACKGROUND_ACTIVE_CAP = 8;
 export const SCHEDULE_ACTIVE_CAP = 10;
+
+/** Canonical progress summary emitted when a persistent swarm/team worker parks idle. */
+export const SUBAGENT_STANDBY_SUMMARY = "Standing by on swarm board";
+
+/**
+ * True when a `subagent_progress` summary (or explicit `standby` flag) indicates
+ * a persistent worker has finished its turn and parked waiting for new messages
+ * rather than actively executing work.
+ */
+export function isSubagentStandbySummary(summary: string | null | undefined): boolean {
+  const normalized = summary?.trim().toLowerCase();
+  return normalized === "standing by on swarm board"
+    || normalized === "standing by"
+    || normalized === "swarm worker standing by."
+    || normalized === "idle";
+}
 const MAX_WORKFLOW_AGENT_ENTRIES = 300;
 const MAX_WORKFLOW_PHASE_ENTRIES = 50;
 // The main-process preview clip keeps 240 source characters and appends one
@@ -986,16 +1004,17 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
         name: teamName ? `${teamName}/${teammateName}` : teammateName,
         kind: "teammate",
         status: "running",
-        summary: existing?.summary ?? "idle",
+        standby: true,
+        summary: existing?.summary ?? "Standing by",
         turnId: typeof event.turnId === "string" ? event.turnId : existing?.turnId,
         startedAt: existing?.startedAt ?? envelope.timestamp,
         tokens: existing?.tokens,
-      durationMs: existing?.durationMs,
-      lastToolName: existing?.lastToolName,
-      label: existing?.label,
-      model: existing?.model,
-      reasoningEffort: existing?.reasoningEffort,
-    });
+        durationMs: existing?.durationMs,
+        lastToolName: existing?.lastToolName,
+        label: existing?.label,
+        model: existing?.model,
+        reasoningEffort: existing?.reasoningEffort,
+      });
       continue;
     }
 
@@ -1121,9 +1140,12 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     };
     if (type === "subagent_result" || type === "subagent.completed") {
       const status = event.status === "failed" || event.status === "stopped" || event.status === "completed" ? event.status : "completed";
-      snapshots.set(id, { ...base, status });
+      snapshots.set(id, { ...base, status, standby: undefined });
+    } else if (type === "subagent_progress" || type === "subagent.progress") {
+      const isStandby = event.standby === true || isSubagentStandbySummary(summaryFromEvent);
+      snapshots.set(id, { ...base, status: "running", ...(isStandby ? { standby: true } : { standby: undefined }) });
     } else {
-      snapshots.set(id, { ...base, status: "running" });
+      snapshots.set(id, { ...base, status: "running", standby: undefined });
     }
   }
 

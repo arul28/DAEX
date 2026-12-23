@@ -538,7 +538,10 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // it skips the ownership and access checks agent browser commands keep.
   // Taking a chat's tool from its agent and handing it back are the person's
   // presses (Take over, Done — hand back); an agent hands over with `handoff`.
-  work_tools: ["readBrowserTabFrame", "sendBrowserTabInput", "takeOver", "handBack"],
+  work_tools: [
+    "readBrowserTabFrame", "sendBrowserTabInput", "surfaceStreamTicket", "surfaceControlGrant",
+    "takeOver", "handBack",
+  ],
   lane_share: [
     "updateRights", "resendInvite", "listReceived", "leave",
     "createLink", "revokeLink", "approveRequest", "denyRequest", "setLaneSettings",
@@ -1870,6 +1873,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // their input when they take control. User clients only (adeRpcServer).
     "readBrowserTabFrame",
     "sendBrowserTabInput",
+    // The same view as live video, for a browser tab or the lane's app, and
+    // the right to send input on it.
+    "surfaceStreamTicket",
+    "surfaceControlGrant",
     // Take over and hand back (`shared/types/toolHolds.ts`). The person's two
     // presses are user-only; an agent hands its own chat's tool over, waits
     // for it, withdraws its hand-off and reads its holds (adeRpcServer pins it

@@ -562,6 +562,7 @@ import {
 } from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
+import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services/liveVideo/liveVideoEncoderHost";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
@@ -654,6 +655,7 @@ import {
   replaceMovedRoots,
 } from "./services/projects/projectMoveController";
 import type { ProjectMoveRecord } from "../shared/types/projectMove";
+import { upstreamChatRouteOf } from "../shared/upstreamRoutes";
 import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/projects/adeDirMigrationGuards";
 // `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
 let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
@@ -689,15 +691,16 @@ import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./deskto
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
 
 /**
- * ADE's own windows: every BrowserWindow but the hidden offscreen ones that
- * paint a cloud iPhone, the quick prompt pop-up and popped-out chats. For
- * counting and picking windows ("the last window", "a window to show this
- * in"); broadcasts may still reach every window. Those two are left out so
- * they can never be "another window" that keeps DAEX running after the last
+ * ADE's own windows: every BrowserWindow but the hidden ones that paint a
+ * cloud iPhone or encode live video, the quick prompt pop-up and popped-out
+ * chats. For counting and picking windows ("the last window", "a window to
+ * show this in"); broadcasts may still reach every window. Those are left out
+ * so they can never be "another window" that keeps DAEX running after the last
  * project window closes.
  */
 function adeWindows(): BrowserWindow[] {
-  return BrowserWindow.getAllWindows().filter((win) => !isCloudPhoneViewWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
+  return BrowserWindow.getAllWindows().filter((win) =>
+    !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
 }
 
 /**
@@ -2035,10 +2038,11 @@ protocol.registerSchemesAsPrivileged([
   {
     // Agent-authored scenes. Non-standard on purpose: a non-standard scheme
     // gives the frame an opaque origin, which is exactly what a document ADE
-    // did not write should get. It never streams because a scene is a single
-    // in-memory string, and it never touches the filesystem at all.
+    // did not write should get. `corsEnabled` lets opaque scene frames load
+    // static bundled fonts from `ade-scene://font/<slug>` (`Access-Control-Allow-Origin: *`)
+    // while HTML responses omit CORS headers so no other page can read them.
     scheme: "ade-scene",
-    privileges: { standard: false, supportFetchAPI: true, stream: false },
+    privileges: { standard: false, supportFetchAPI: true, stream: false, corsEnabled: true },
   },
 ]);
 
@@ -2527,12 +2531,16 @@ app.whenReady().then(async () => {
     }
   }
 
-  // Handle ade-scene:// requests — serves agent-authored scenes from memory.
-  // The id in `ade-scene://view/<id>` is a key into `sceneDocumentStore`, never
-  // a path: this scheme has no filesystem reach by construction, so there is no
-  // jail here to widen and none of `ade-artifact`'s allow-root applies to it.
+  // Handle ade-scene:// requests — serves agent-authored scenes from memory
+  // plus the two allowlisted bundled variable fonts under `ade-scene://font/*`.
+  // Scene ids in `ade-scene://view/<id>` are memory keys, and font slugs come
+  // from a fixed two-entry allowlist: no caller input ever forms a path.
+  const sceneFontRoots = {
+    appPath: app.getAppPath(),
+    rendererDir: path.join(__dirname, "../renderer"),
+  };
   protocol.handle("ade-scene", (request) => {
-    const { status, body, headers } = respondToSceneProtocolRequest(request.url);
+    const { status, body, headers } = respondToSceneProtocolRequest(request.url, sceneFontRoots);
     return new Response(body, { status, headers });
   });
 
@@ -3120,6 +3128,9 @@ app.whenReady().then(async () => {
   const appControlScreencastRecorder = createAppControlScreencastRecorderHost({
     logger: builtInBrowserBridgeLogger,
   });
+  // Live video of browser tabs and App Control apps for viewers on other
+  // devices. It opens no window until someone watches.
+  const liveVideo = createLiveVideoEncoderHost({ logger: builtInBrowserBridgeLogger });
   let builtInBrowserBridgeServer: ReturnType<typeof startBuiltInBrowserDesktopBridgeServer> | null = null;
   // "Update & restart" pressed on another machine, forwarded by this machine's
   // brain. Built once the update service exists, further down.
@@ -3157,6 +3168,7 @@ app.whenReady().then(async () => {
       logger: builtInBrowserBridgeLogger,
       appControlScreencastRecorder,
       demoEngine: chromiumDemoEngine,
+      liveVideo,
       getAppUpdateInstaller: () => remoteUpdateInstaller,
       desktopSettings: createDesktopAppSettings({
         browser: builtInBrowserService,
@@ -11610,6 +11622,7 @@ app.whenReady().then(async () => {
         // ignore
       }
       try {
+        liveVideo.dispose();
         appControlScreencastRecorder.dispose();
         chromiumDemoEngine.dispose();
       } catch {
@@ -13559,6 +13572,15 @@ app.whenReady().then(async () => {
     item: AttentionItem,
     request: AppNavigationRequest,
   ): Promise<void> => {
+    // A donated chat stays in the Upstream tab: its repository is no project of this person.
+    const upstreamRoute = item.destination.kind === "session"
+      ? upstreamChatRouteOf(ipcBridge?.upstream(), { sessionId: item.destination.sessionId, laneId: item.laneId })
+      : null;
+    if (upstreamRoute) {
+      dispatchOrQueueAppNavigationRequest({ ...request, target: { kind: "route", route: upstreamRoute } });
+      return;
+    }
+
     const accountMachineKey = item.machine.accountMachineKey?.trim() ?? "";
     const localMachineKey = ipcBridge?.getLocalMachineIdentity().machineKey ?? "";
     const targetId = accountMachineKey
@@ -13863,7 +13885,8 @@ app.whenReady().then(async () => {
   const voiceCapture = registerVoiceCaptureIpc({
     removeModel: () => getSharedTranscriptionService(getMachineMainLogger(), transcriptionModelChanged).removeModel(),
     logger: getMachineMainLogger(),
-    windows: () => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isCloudPhoneViewWindow(win)),
+    windows: () => BrowserWindow.getAllWindows().filter((win) =>
+      !win.isDestroyed() && !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win)),
     focusWindow: (win) => {
       if (win.isDestroyed()) return;
       activateAdeApp();

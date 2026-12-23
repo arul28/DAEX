@@ -306,6 +306,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     readBrowserTabFrame: 1,
     readObservationPreview: 1,
     sendBrowserTabInput: 1,
+    surfaceControlGrant: 1,
+    surfaceStreamTicket: 1,
   },
 };
 

@@ -49,6 +49,11 @@ import {
   detachRemotePtyDataFilter,
   type RemotePtyDataFilter,
 } from "../pty/ptyDataSubscriptions";
+import {
+  attachRemoteChatEventFilter,
+  detachRemoteChatEventFilter,
+  type RemoteChatEventFilter,
+} from "../ipc/chatEventSubscriptions";
 import { bootstrapRemoteRuntime, ensureRemoteProject } from "./remoteBootstrap";
 import type { RemoteTargetRegistry } from "./remoteTargetRegistry";
 import { actionWaitsWhileRunning, adeActionAccess, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
@@ -843,6 +848,8 @@ export class RemoteConnectionPool {
         userId: string;
         token: string;
       } | null>;
+      /** Synchronous cached owner lookup to avoid a second `getAccessToken()` call after `bootstrapPairedRuntime`. */
+      getCurrentAccountOwnerId?: () => string | null;
     } = {},
   ) {}
 
@@ -1119,9 +1126,10 @@ export class RemoteConnectionPool {
           },
         });
         if (paired.relayAccountOwnerUserId) {
-          const refreshedProof = await this.options.getAccountRelayProof?.()
-            .catch(() => null) ?? null;
-          if (refreshedProof?.userId.trim() !== paired.relayAccountOwnerUserId) {
+          const currentOwnerUserId = this.options.getCurrentAccountOwnerId
+            ? this.options.getCurrentAccountOwnerId()?.trim() ?? null
+            : (await this.options.getAccountRelayProof?.().catch(() => null))?.userId.trim() ?? null;
+          if (currentOwnerUserId !== paired.relayAccountOwnerUserId) {
             paired.portForwardClient.dispose(false);
             paired.client.close();
             throw new PairedRuntimeRelayAuthRequiredError(
@@ -2012,6 +2020,7 @@ export class RemoteConnectionPool {
     options: {
       onPhase?: (phase: RemoteEventSetupPhase) => void;
       ptyDataFilter?: RemotePtyDataFilter;
+      chatEventFilter?: RemoteChatEventFilter;
     } = {},
   ): Promise<() => void> {
     return await this.withEntryForTarget(
@@ -2025,6 +2034,7 @@ export class RemoteConnectionPool {
           onEnded,
           onSubscribed,
           options.ptyDataFilter,
+          options.chatEventFilter,
         ),
       {
         retryOnConnectionError: true,
@@ -2658,6 +2668,7 @@ async function subscribeToRuntimeEvents(
   onEnded?: () => void,
   onSubscribed?: (result: RemoteRuntimeStreamEventsResult) => void,
   ptyDataFilter?: RemotePtyDataFilter,
+  chatEventFilter?: RemoteChatEventFilter,
 ): Promise<() => void> {
   const client = entry.client;
   // Only a brain that takes a list gets one; an older one sends everything.
@@ -2666,6 +2677,9 @@ async function subscribeToRuntimeEvents(
   // no list to send, nothing has to wait.
   if (ptyDataFilter && !filter) ptyDataFilter.markReady();
   const initialPtyDataIds = filter?.current() ?? null;
+  const chatFilter = entry.result.capabilities?.chatEventFilter === true ? chatEventFilter : undefined;
+  if (chatEventFilter && !chatFilter) chatEventFilter.markReady();
+  const initialChatSessionIds = chatFilter?.current() ?? null;
   const pendingNotifications: RuntimeEventNotification[] = [];
   let closed = false;
   let subscriptionId: string | null = null;
@@ -2688,6 +2702,7 @@ async function subscribeToRuntimeEvents(
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     onEnded?.();
   });
@@ -2710,6 +2725,7 @@ async function subscribeToRuntimeEvents(
         : {}),
       ...(typeof request.replay === "boolean" ? { replay: request.replay } : {}),
       ...(initialPtyDataIds ? { ptyDataIds: initialPtyDataIds } : {}),
+      ...(initialChatSessionIds ? { chatSessionIds: initialChatSessionIds } : {}),
     }, {
       timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS,
     });
@@ -2730,6 +2746,19 @@ async function subscribeToRuntimeEvents(
         },
       });
     }
+    if (chatFilter && !closed) {
+      const id = subscriptionId;
+      attachRemoteChatEventFilter(chatFilter, {
+        initialChatSessionIds,
+        isClosed: () => closed,
+        apply: async (chatSessionIds) => {
+          await client.call("runtimeEvents.setChatEventFilter", {
+            subscriptionId: id,
+            chatSessionIds,
+          }, { timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS });
+        },
+      });
+    }
     onSubscribed?.(normalizeRuntimeEventsSubscribeResult(value, request.cursor));
     for (const notification of pendingNotifications) {
       if (closed) break;
@@ -2740,6 +2769,7 @@ async function subscribeToRuntimeEvents(
   } catch (error) {
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     removeDisconnectListener();
     throw error;
@@ -2749,6 +2779,7 @@ async function subscribeToRuntimeEvents(
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     removeDisconnectListener();
     const id = subscriptionId;

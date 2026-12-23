@@ -32,7 +32,8 @@ type JsonRpcResponse = {
  * plain `Error`s.
  */
 export class JsonRpcResponseError extends Error {
-  constructor(message: string) {
+  /** `rpcCode`: the answer's JSON-RPC code (`JsonRpcErrorCode`), when it had one. */
+  constructor(message: string, readonly rpcCode?: number) {
     super(message);
     this.name = "JsonRpcResponseError";
   }
@@ -310,7 +311,7 @@ export class JsonRpcClient {
     this.pending.delete(pendingKey);
     clearTimeout(pending.timer);
     if (response.error) {
-      pending.reject(markExpectedFromWire(new JsonRpcResponseError(response.error.message), response.error.expected));
+      pending.reject(markExpectedFromWire(new JsonRpcResponseError(response.error.message, response.error.code), response.error.expected));
       return;
     }
     pending.resolve(response.result);

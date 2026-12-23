@@ -315,6 +315,8 @@ export function createAdeWebAdapter(
     // fallback proxy otherwise hands back a truthy stand-in, so
     // `window.ade.music` checks would pass on web and offer a dead control.
     music: undefined,
+    // Its own window for a chat: only the desktop app has one (`popoutOffered`).
+    popout: undefined,
     builtInBrowser: misc.builtInBrowser,
     // All 7 "This Mac" apps are macOS-desktop only; web reports unsupported cleanly.
     macApps: {

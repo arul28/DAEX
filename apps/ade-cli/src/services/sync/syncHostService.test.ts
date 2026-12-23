@@ -6453,6 +6453,11 @@ describe("CTO-gated Linear sync commands", () => {
           releaseConnection: vi.fn(),
           dispose: vi.fn(),
         },
+        // Live video of an app or a browser tab: every brain builds it.
+        surfaceStreams: {
+          ticket: vi.fn(async () => null),
+          grant: vi.fn(async () => null),
+        },
         // A runtime with automations wires its webhook source, which is what
         // registers the optional `automations.webhook*` actions.
         getWebhookAutomations: () => null,
@@ -6503,6 +6508,10 @@ describe("CTO-gated Linear sync commands", () => {
         "appControl.reload",
         "appControl.resizeWindow",
         "appControl.logs",
+        // The right to drive an app or a tab over its video socket: watching
+        // never grants it.
+        "appControl.controlGrant",
+        "workTools.browserControlGrant",
         // Closing a browser tab changes the desktop: the owner's phone only.
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
@@ -6660,6 +6669,10 @@ describe("CTO-gated Linear sync commands", () => {
         "appControl.reload",
         "appControl.resizeWindow",
         "appControl.logs",
+        // The right to drive an app or a tab over its video socket: watching
+        // never grants it.
+        "appControl.controlGrant",
+        "workTools.browserControlGrant",
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
         "workTools.takeOver",

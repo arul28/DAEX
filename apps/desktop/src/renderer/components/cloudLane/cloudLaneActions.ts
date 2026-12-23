@@ -147,6 +147,11 @@ export async function retryCloudLaneJob(jobId: string): Promise<void> {
   await call("retryJob", { jobId });
 }
 
+/** Promotes a waiting ("when idle") tier-change job to run right now, stopping any running turn. */
+export async function promoteCloudLaneJobNow(jobId: string): Promise<CloudLaneJobSnapshot | null> {
+  return await call("promoteJobNow", { jobId });
+}
+
 export async function cancelCloudLaneJob(jobId: string): Promise<void> {
   await call("cancelJob", { jobId });
 }

@@ -18,6 +18,7 @@ import { idleCleanupEntries } from "./idleCleanup";
 import { planCleanupState } from "./planCleanup";
 import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./plans";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
+import { upstreamAccountState } from "./upstream";
 import { readSummaryRow, referralSummary } from "./referrals";
 import { periodPhones, phoneAccess, phoneAccessConfigured, phoneAccountStateFrom, type PhoneRow } from "./phones";
 import {
@@ -150,7 +151,7 @@ export async function buildAccountState(
   // Wave 2: all reads that depend on Wave 1 (`growth`, `computers`, `settings`,
   // `phoneAccessRead`), including `freeModelsAccountState`, `macReaches`, and
   // `periodPhones` (only when phone access is actually `"on"`).
-  const [referral, sponsoredRead, priced, freeModels, macShown, periodPhoneRows] = await Promise.all([
+  const [referral, sponsoredRead, priced, freeModels, macShown, periodPhoneRows, upstream] = await Promise.all([
     growth
       ? referralSummary(env, account, now, growth).catch((error: unknown) => {
         reportCloudFailure("cloud.referral.summary_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "cloud-referrals");
@@ -182,6 +183,10 @@ export async function buildAccountState(
           return null;
         })
       : Promise.resolve<PhoneRow[]>([]),
+    upstreamAccountState(env, userId, now, settings).catch((error: unknown) => {
+      reportCloudFailure("cloud.upstream.account_state_failed", { message: error instanceof Error ? error.message : "unknown" });
+      return undefined;
+    }),
   ]);
   const pricing = priced?.state;
   // Credits in the dashboard's sentences, as this app shows them: Pricing v3's scale only where it reads `pricing` below.
@@ -216,6 +221,7 @@ export async function buildAccountState(
       )
     : undefined;
   return {
+    ...(upstream ? { upstream } : {}),
     freeGithubGate: settings?.free_github_gate ?? "on",
     ...(pricing && knowsV3 ? { pricing } : {}),
     ...(sponsored ? { sponsored } : {}),

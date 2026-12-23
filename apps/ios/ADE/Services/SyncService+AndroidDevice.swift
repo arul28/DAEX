@@ -237,13 +237,16 @@ func androidDeviceStateLabel(_ state: String?) -> String {
   }
 }
 
-/// The host's error code for an `android.*` failure: the code the host sent
-/// apart from the sentence, else an `ANDROID_…:` prefix on the sentence.
-func androidErrorCode(_ error: Error) -> String? {
+/// The host's error code for an `android.*` failure.
+func androidErrorCode(_ error: Error) -> String? { syncErrorCode(error, prefix: "ANDROID_") }
+
+/// A host's error code of one family: the code it sent apart from the
+/// sentence, else the `PREFIX_…:` that leads the sentence.
+func syncErrorCode(_ error: Error, prefix: String) -> String? {
   let nsError = error as NSError
-  if let code = nsError.userInfo["ADEErrorCode"] as? String, code.hasPrefix("ANDROID_") { return code }
+  if let code = nsError.userInfo["ADEErrorCode"] as? String, code.hasPrefix(prefix) { return code }
   let message = nsError.localizedDescription
-  guard let range = message.range(of: "^ANDROID_[A-Z_]+(?=:)", options: .regularExpression) else { return nil }
+  guard let range = message.range(of: "^\(prefix)[A-Z_]+(?=:)", options: .regularExpression) else { return nil }
   return String(message[range])
 }
 

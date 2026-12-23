@@ -36,6 +36,7 @@ import { inferAttachmentType } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import {
   appControlDisplayedMetrics,
+  appControlVideoDims,
   appControlOverlayBox,
   mapClientPointToFrame,
   type LiveFrameDims,
@@ -43,6 +44,10 @@ import {
 } from "./appControlFrameGeometry";
 import { AppControlMenuItem, AppControlMenuLabel } from "./AppControlMenu";
 import { APP_CONTROL_FRAME_STALE_MS, useAppControlLiveFrame } from "./useAppControlLiveFrame";
+import { SURFACE_INPUT_TEXT_MAX_CHARS } from "../../../shared/types/surfaceStream";
+import { attachLiveSurfaceInput } from "../device/liveSurfaceInput";
+import { LiveSurfaceCanvas } from "../device/LiveSurfaceCanvas";
+import { useLiveSurface } from "../device/useLiveSurface";
 import { usePaneOffScreen } from "../../lib/parkedSurface";
 import {
   AppControlAgentCursor,
@@ -115,6 +120,11 @@ type PanelUiState = {
 };
 
 const MAX_RECENT_LAUNCHES = 5;
+/**
+ * 9px, not 10: one pixel inside the stage's own radius, so the corner never
+ * shows a sliver of surface between the stage's ring and the picture it holds.
+ */
+const PICTURE_CLASS = "block max-h-[60vh] max-w-full rounded-[9px] object-contain";
 /** How long the agent cursor lingers after the action that summoned it. */
 const AGENT_CURSOR_LINGER_MS = 1_400;
 /** How long "The agent is driving" stays in the strip after its last action. */
@@ -185,6 +195,11 @@ function writePanelUiState(key: string, state: PanelUiState): void {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The video's last picture, to show dimmed once its app is gone. */
+function stillOfCanvas(canvas: HTMLCanvasElement): string | null {
+  return canvas.width > 0 && canvas.height > 0 ? canvas.toDataURL("image/jpeg", 0.8) : null;
 }
 
 function stripDataUrlPrefix(dataUrl: string): string {
@@ -394,14 +409,24 @@ export function ChatAppControlPanel({
   const panelRootRef = useRef<HTMLDivElement | null>(null);
   const panelParked = usePaneOffScreen(panelRootRef, { parked: true });
   const seedSession = status?.activeSession ?? snapshot?.session ?? null;
+  // Live video of the app, with this person's input on the same socket. Where
+  // the machine has none, the frames below run as they always did.
+  const liveVideo = useLiveSurface({
+    target: eventLaneId && seedSession?.status === "connected" ? { surface: "app-control", laneId: eventLaneId } : null,
+    pin: runtimePin,
+    paused: panelParked,
+    control: "on-input",
+  });
+  const liveVideoRef = useRef(liveVideo);
+  liveVideoRef.current = liveVideo;
   const liveFrame = useAppControlLiveFrame(imageRef, {
     laneId: eventLaneId,
     targetId: seedSession?.status === "connected" ? seedSession.cdpTargetId ?? null : null,
     runtimePinRef,
-    parked: panelParked,
+    paused: panelParked || !liveVideo.needsFallback,
   });
   const {
-    active: liveFrameActive,
+    active: liveImageActive,
     initialSrc: liveFrameInitialSrc,
     staleSrc: staleFrameSrc,
     dimsRef: liveFrameDimsRef,
@@ -412,6 +437,8 @@ export function ChatAppControlPanel({
     reset: resetLiveFrame,
     clear: clearLiveFrame,
   } = liveFrame;
+  /** The app's own picture is moving on screen, as video or as frames. */
+  const liveFrameActive = liveVideo.showing || liveImageActive;
   const activeTargetIdRef = useRef<string | null>(null);
   const scrollPendingRef = useRef<{ x: number; y: number; deltaX: number; deltaY: number; coordinateSpace: "viewport" } | null>(null);
   const scrollRafRef = useRef<number | null>(null);
@@ -547,22 +574,26 @@ export function ChatAppControlPanel({
 
   // The maths lives in `appControlFrameGeometry` — pure, DOM-free and tested.
   // These three are the thin bindings that hand it the panel's current state.
+  const videoDims = useMemo(
+    () => (liveVideo.showing && liveVideo.geometry ? appControlVideoDims(liveVideo.geometry) : null),
+    [liveVideo.geometry, liveVideo.showing],
+  );
   const getDisplayedMetrics = useCallback((): LiveFrameDims | null => appControlDisplayedMetrics({
     liveFrameActive,
-    liveFrameDims: liveFrameDimsRef.current,
+    liveFrameDims: videoDims ?? liveFrameDimsRef.current,
     snapshot,
-  }), [liveFrameActive, liveFrameDimsRef, snapshot]);
+  }), [liveFrameActive, liveFrameDimsRef, snapshot, videoDims]);
 
   const mapClientPoint = useCallback((
     clientX: number,
     clientY: number,
-    image: HTMLImageElement | null = imageRef.current,
+    picture: Element | null = liveVideoRef.current.showing ? liveVideoRef.current.canvas : imageRef.current,
   ): MappedPoint | null => {
-    if (!image) return null;
+    if (!picture) return null;
     return mapClientPointToFrame({
       clientX,
       clientY,
-      rect: image.getBoundingClientRect(),
+      rect: picture.getBoundingClientRect(),
       metrics: getDisplayedMetrics(),
     });
   }, [getDisplayedMetrics]);
@@ -622,7 +653,32 @@ export function ChatAppControlPanel({
     // that should re-bind is the live/empty mount flip. Only depending on
     // liveFrameActive here is intentional — re-binding on every snapshot
     // refresh would create a brief gap where wheel events get missed.
-  }, [controlsDisabled, liveFrameActive, mapClientPoint]);
+  }, [controlsDisabled, liveFrameActive, liveVideo.showing, mapClientPoint]);
+
+  // On live video every press, drag, turn of the wheel and key goes to the app
+  // over the video's own socket. The first one takes control for this window.
+  const liveInputReady = liveVideo.showing && liveVideo.phase === "live" && !liveVideo.controlRefused;
+  const liveInputRef = useRef(false);
+  liveInputRef.current = liveInputReady && mode === "control" && !controlsDisabled;
+  const { canvas: videoCanvas, send: sendLiveInput, showing: videoShowing } = liveVideo;
+  useEffect(() => {
+    if (!videoShowing) return undefined;
+    videoCanvas.tabIndex = 0;
+    return attachLiveSurfaceInput(videoCanvas, {
+      picture: () => videoCanvas,
+      enabled: () => liveInputRef.current,
+      send: sendLiveInput,
+      onPress: (at) => {
+        setControlPulse({ leftPct: at.x * 100, topPct: at.y * 100, nonce: Date.now() });
+        setMessage(null);
+      },
+      onKey: (event) => {
+        if (event.key !== "Escape" || !event.shiftKey) return false;
+        videoCanvas.blur();
+        return true;
+      },
+    });
+  }, [sendLiveInput, videoCanvas, videoShowing]);
 
   useEffect(() => {
     setScreenshotBlank(false);
@@ -741,7 +797,7 @@ export function ChatAppControlPanel({
     function resetSessionState(): void {
       // Keeps the last painted frame as the stale one, so a dropped session can
       // show it dimmed behind Reconnect instead of blanking to an empty pane.
-      resetLiveFrame();
+      resetLiveFrame(liveVideoRef.current.showing ? stillOfCanvas(liveVideoRef.current.canvas) : null);
       setSnapshot(null);
       setSelectedElement(null);
       setSelectedPoint(null);
@@ -1114,7 +1170,7 @@ export function ChatAppControlPanel({
       if (controlsDisabled) {
         throw new Error(controlsDisabledMessage);
       }
-      if (screenshotBlank) {
+      if (screenshotBlank && !liveVideoRef.current.showing) {
         throw new Error("The renderer is attached but the screenshot is blank. Open the app window or menu bar item, then refresh the snapshot before attaching context.");
       }
       if (!onAddContext) {
@@ -1224,11 +1280,13 @@ export function ChatAppControlPanel({
       .catch(() => {});
   }, []);
 
-  const handleImageClick = useCallback(
-    (event: MouseEvent<HTMLImageElement>) => {
+  const handlePictureClick = useCallback(
+    (event: MouseEvent<HTMLElement>) => {
       event.preventDefault();
       event.stopPropagation();
-      const point = mapClientPoint(event.clientX, event.clientY, event.currentTarget);
+      // The live video already sent this press.
+      if (liveInputRef.current) return;
+      const point = mapClientPoint(event.clientX, event.clientY);
       if (!point) return;
       if (controlsDisabled) {
         setMessage({ tone: "error", text: controlsDisabledMessage });
@@ -1267,9 +1325,10 @@ export function ChatAppControlPanel({
     [attachSelection, controlsDisabled, controlsDisabledMessage, liveFrameActive, mapClientPoint, runBusy, screenshotBlank],
   );
 
+  const pictureBlank = screenshotBlank && !videoShowing;
   const inspectHoverAt = useCallback(
     (point: MappedPoint) => {
-      if (controlsDisabled || !sessionConnected || screenshotBlank) return;
+      if (controlsDisabled || !sessionConnected || pictureBlank) return;
       if (hoverInspectTimerRef.current != null) {
         window.clearTimeout(hoverInspectTimerRef.current);
         hoverInspectTimerRef.current = null;
@@ -1298,8 +1357,25 @@ export function ChatAppControlPanel({
           });
       }, 60);
     },
-    [controlsDisabled, projectRoot, screenshotBlank, sessionConnected],
+    [controlsDisabled, pictureBlank, projectRoot, sessionConnected],
   );
+
+  const inspectPicture = {
+    onMouseMove: (event: MouseEvent<HTMLElement>) => {
+      if (mode !== "inspect") return;
+      const point = mapClientPoint(event.clientX, event.clientY);
+      if (!point) return;
+      inspectHoverAt(point);
+    },
+    onMouseLeave: () => {
+      if (hoverInspectTimerRef.current != null) {
+        window.clearTimeout(hoverInspectTimerRef.current);
+        hoverInspectTimerRef.current = null;
+      }
+      hoverInspectSeqRef.current += 1;
+      setHoverElement(null);
+    },
+  };
 
   const typeIntoApp = useCallback(
     () =>
@@ -1307,6 +1383,12 @@ export function ChatAppControlPanel({
         if (controlsDisabled) throw new Error(controlsDisabledMessage);
         if (modeRef.current !== "control") throw new Error("Switch to Control mode to type into the app.");
         if (!typeText.trim()) return;
+        // Only when it goes out at once: text that waits for control is lost when the app refuses it.
+        if (typeText.length <= SURFACE_INPUT_TEXT_MAX_CHARS && sendLiveInput({ t: "text", s: typeText }, { now: true })) {
+          setTypeText("");
+          setMessage({ tone: "info", text: "Typed into focused element." });
+          return;
+        }
         await window.ade.appControl.typeText({ ...laneArgsRef.current, text: typeText }, requireChatPin(runtimePinRef.current));
         setTypeText("");
         try {
@@ -1317,7 +1399,7 @@ export function ChatAppControlPanel({
         }
         setMessage({ tone: "info", text: "Typed into focused element." });
       }),
-    [controlsDisabled, controlsDisabledMessage, refreshSnapshot, runBusy, typeText],
+    [controlsDisabled, controlsDisabledMessage, refreshSnapshot, runBusy, sendLiveInput, typeText],
   );
 
   const requestDebugHelp = useCallback(() => {
@@ -1795,6 +1877,19 @@ export function ChatAppControlPanel({
           {hasFrame ? (
             <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-auto">
               <div className="relative max-h-full">
+                {videoShowing ? (
+                  <LiveSurfaceCanvas
+                    canvas={videoCanvas}
+                    label={`Live view of ${appName ?? "the app"}. Click it to drive the app, or press Enter to type into it. Shift+Esc leaves it.`}
+                    canvasClassName={cn(
+                      PICTURE_CLASS,
+                      "outline-none focus-visible:outline-2 focus-visible:outline-[var(--color-accent)]",
+                      mode === "inspect" ? "cursor-crosshair" : liveVideo.phase === "live" ? "cursor-default" : "cursor-wait",
+                    )}
+                    onClick={handlePictureClick}
+                    {...inspectPicture}
+                  />
+                ) : (
                 <img
                   ref={imageRef}
                   // When the screencast is live the src is driven by raf via
@@ -1802,14 +1897,11 @@ export function ChatAppControlPanel({
                   // before the first live frame arrives. We keep this <img>
                   // mounted whenever EITHER source can paint, so a missing
                   // static snapshot doesn't blank out an active live stream.
-                  src={liveFrameActive ? liveFrameInitialSrc ?? snapshot?.screenshot?.dataUrl : snapshot?.screenshot?.dataUrl}
+                  src={liveImageActive ? liveFrameInitialSrc ?? snapshot?.screenshot?.dataUrl : snapshot?.screenshot?.dataUrl}
                   alt="Electron app screenshot"
                   draggable={false}
                   className={cn(
-                    // 9px, not 10: one pixel inside the frame's own radius, so
-                    // the corner never shows a sliver of surface between the
-                    // frame's ring and the frame it holds.
-                    "block max-h-[60vh] max-w-full rounded-[9px] object-contain",
+                    PICTURE_CLASS,
                     screenshotBlank ? "cursor-not-allowed opacity-35" : mode === "inspect" ? "cursor-crosshair" : "cursor-pointer",
                   )}
                   onLoad={(event) => {
@@ -1827,23 +1919,11 @@ export function ChatAppControlPanel({
                     clearLiveFrame();
                     setScreenshotBlank(false);
                   }}
-                  onClick={handleImageClick}
-                  onMouseMove={(event) => {
-                    if (mode !== "inspect") return;
-                    const point = mapClientPoint(event.clientX, event.clientY, event.currentTarget);
-                    if (!point) return;
-                    inspectHoverAt(point);
-                  }}
-                  onMouseLeave={() => {
-                    if (hoverInspectTimerRef.current != null) {
-                      window.clearTimeout(hoverInspectTimerRef.current);
-                      hoverInspectTimerRef.current = null;
-                    }
-                    hoverInspectSeqRef.current += 1;
-                    setHoverElement(null);
-                  }}
+                  onClick={handlePictureClick}
+                  {...inspectPicture}
                 />
-                {screenshotBlank ? (
+                )}
+                {pictureBlank ? (
                   <div className="absolute inset-0 flex items-center justify-center rounded-[9px] border border-amber-300/18 bg-black/70 px-4 text-center backdrop-blur-sm">
                     <div className="max-w-[360px] text-[11px] leading-5 text-[#fef3c7]/85">
                       Renderer attached, but the screenshot is blank. Open the app window or menu bar item, then refresh Snapshot.
@@ -1852,7 +1932,7 @@ export function ChatAppControlPanel({
                 ) : null}
 
                 {/* Observe map — numbered handles an agent can quote back. */}
-                {observeMapOn && overlayViewport && !screenshotBlank ? (
+                {observeMapOn && overlayViewport && !pictureBlank ? (
                   <AppControlObserveOverlay
                     elements={observedElements}
                     viewport={overlayViewport}
@@ -1865,12 +1945,12 @@ export function ChatAppControlPanel({
                 ) : null}
 
                 {/* Agent cursor — where the last agent action actually landed. */}
-                {overlayViewport && !screenshotBlank ? (
+                {overlayViewport && !pictureBlank ? (
                   <AppControlAgentCursor cursor={agentCursor} viewport={overlayViewport} />
                 ) : null}
 
                 {/* Inspect-only: persistent outline for the attached/selected element */}
-                {mode === "inspect" && selectedElement && !screenshotBlank ? (() => {
+                {mode === "inspect" && selectedElement && !pictureBlank ? (() => {
                   const style = overlayStyleForElement(selectedElement);
                   if (!style) return null;
                   return (
@@ -1882,7 +1962,7 @@ export function ChatAppControlPanel({
                   );
                 })() : null}
                 {/* Inspect-only: hover affordance to telegraph what's selectable */}
-                {mode === "inspect" && hoverElement && !screenshotBlank && hoverElement.id !== selectedElement?.id ? (() => {
+                {mode === "inspect" && hoverElement && !pictureBlank && hoverElement.id !== selectedElement?.id ? (() => {
                   const style = overlayStyleForElement(hoverElement);
                   if (!style) return null;
                   return (
@@ -1894,7 +1974,7 @@ export function ChatAppControlPanel({
                   );
                 })() : null}
                 {/* Inspect-only: coordinate marker when no element matched */}
-                {mode === "inspect" && selectedPoint && !screenshotBlank && !selectedElement && metrics ? (
+                {mode === "inspect" && selectedPoint && !pictureBlank && !selectedElement && metrics ? (
                   <div
                     className="pointer-events-none absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-sky-300/90 bg-sky-300/40"
                     style={{
@@ -1904,7 +1984,7 @@ export function ChatAppControlPanel({
                   />
                 ) : null}
                 {/* Control-only: brief click pulse so the user gets feedback without persistent chrome */}
-                {mode === "control" && controlPulse && !screenshotBlank ? (
+                {mode === "control" && controlPulse && !pictureBlank ? (
                   <div
                     key={`pulse-${controlPulse.nonce}`}
                     className="pointer-events-none absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-sky-200/70 bg-sky-200/35 motion-safe:animate-ping"
@@ -2099,7 +2179,7 @@ export function ChatAppControlPanel({
           )}
           <button
             type="button"
-            disabled={Boolean(busy) || screenshotBlank || !selectedPoint || !sessionConnected || controlsDisabled}
+            disabled={Boolean(busy) || pictureBlank || !selectedPoint || !sessionConnected || controlsDisabled}
             onClick={() => {
               if (selectedPoint) void runBusy("select", () => attachSelection(selectedPoint.x, selectedPoint.y));
             }}

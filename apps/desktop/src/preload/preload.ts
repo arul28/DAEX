@@ -209,7 +209,7 @@ import {
   remoteAppControlFrameHoldKey,
   type RemoteAppControlFrameHold,
 } from "../shared/appControlFrameDemand";
-import { isUnsupportedAdeActionError } from "../shared/codedError";
+import { encodeCodedErrorMessage, isUnsupportedAdeActionError } from "../shared/codedError";
 import { normalizeSyncStatusLaneIds, settleLaneSyncStatuses } from "../shared/gitSyncStatuses";
 import { settlePrDetailBundle } from "../shared/prDetailBundle";
 import type { SceneStillRecord } from "../shared/chatScene";
@@ -327,6 +327,13 @@ import type {
   WorkToolsReadObservationPreviewArgs,
   WorkToolsSetActiveToolArgs,
 } from "../shared/types/workTools";
+import {
+  SURFACE_STREAM_UNAVAILABLE_CODE,
+  type SurfaceControlGrant,
+  type SurfaceControlGrantArgs,
+  type SurfaceStreamTicket,
+  type SurfaceStreamTarget,
+} from "../shared/types/surfaceStream";
 import {
   WORK_TOOL_SHOW_REQUEST_EVENT,
   type WorkToolShowAck,
@@ -3887,6 +3894,16 @@ function callAppControlActionOr<T>(
   return callPinnedOrBoundRuntimeActionOr(pin, "app_control", action, request, local);
 }
 
+/** Input to the lane's app, or a switch of its window: names this window, so another device in control keeps it. */
+function driveAppControlOr<T>(
+  pin: OpenProjectBinding | null | undefined,
+  action: string,
+  args: object,
+  local: () => Promise<T>,
+): Promise<T> {
+  return callAppControlActionOr(pin, action, { args: { ...args, clientId: surfaceStreamClientId } }, local);
+}
+
 /**
  * The lane's Android emulator runs on the machine that owns the lane, so
  * every call is per-lane in exactly the way `callIosSimulatorActionOr`
@@ -5756,6 +5773,9 @@ function createLoopbackStreamUrlResolver(forwardTag: string) {
 
 const resolveAndroidEmulatorStreamUrl = createLoopbackStreamUrlResolver("android");
 const resolveMacDesktopStreamUrl = createLoopbackStreamUrlResolver("mac-desktop");
+const resolveSurfaceStreamUrl = createLoopbackStreamUrlResolver("live-view");
+/** Tells this window's live views from another window's, for who has control. */
+const surfaceStreamClientId = globalThis.crypto.randomUUID();
 
 /**
  * Lanes whose screencast frames a mounted viewer is painting, refcounted. Main
@@ -12532,28 +12552,28 @@ const adeBridge = {
       args: AppControlClickArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "click", { args }, () =>
+      driveAppControlOr(pin, "click", args, () =>
         ipcRenderer.invoke(IPC.appControlClick, args),
       ),
     typeText: async (
       args: AppControlTypeTextArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "typeText", { args }, () =>
+      driveAppControlOr(pin, "typeText", args, () =>
         ipcRenderer.invoke(IPC.appControlTypeText, args),
       ),
     scroll: async (
       args: AppControlScrollArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "scroll", { args }, () =>
+      driveAppControlOr(pin, "scroll", args, () =>
         ipcRenderer.invoke(IPC.appControlScroll, args),
       ),
     dispatchKey: async (
       args: AppControlDispatchKeyArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "dispatchKey", { args }, () =>
+      driveAppControlOr(pin, "dispatchKey", args, () =>
         ipcRenderer.invoke(IPC.appControlDispatchKey, args),
       ),
     listTargets: async (
@@ -12570,11 +12590,8 @@ const adeBridge = {
       clearAround(
         () => appControlStatusCache.clear(),
         () =>
-          callAppControlActionOr(
-            pin,
-            "attachToTarget",
-            { args },
-            () => ipcRenderer.invoke(IPC.appControlAttachToTarget, args),
+          driveAppControlOr(pin, "attachToTarget", args, () =>
+            ipcRenderer.invoke(IPC.appControlAttachToTarget, args),
           ),
       ),
     // Recording: the same contract as Mac Desktop's (cap, idle cut, caption
@@ -12675,7 +12692,7 @@ const adeBridge = {
       clearAround(
         () => appControlStatusCache.clear(),
         () =>
-          callAppControlActionOr(pin, "switchWindow", { args }, () =>
+          driveAppControlOr(pin, "switchWindow", args, () =>
             appControlNeedsProjectRuntime("switchWindow"),
           ),
       ),
@@ -16287,6 +16304,7 @@ const adeBridge = {
         maxWidth?: number | null;
         viewport?: BuiltInBrowserRemoteViewport | null;
         ifNoneMatchCapturedAt?: string | null;
+        live?: boolean;
       },
       pin?: OpenProjectBinding | null,
     ): Promise<BuiltInBrowserRemoteTabFrame | null> => {
@@ -16305,8 +16323,40 @@ const adeBridge = {
       pin,
       "work_tools",
       "sendBrowserTabInput",
-      { args },
+      { args: { ...args, clientId: surfaceStreamClientId } },
       async () => ({ ok: false }),
+    ),
+    /**
+     * A single-use address for live video of a browser tab or the lane's app
+     * on the pinned machine. Rejects where that machine has none
+     * (`SURFACE_STREAM_UNAVAILABLE`, or an older DAEX without the action).
+     */
+    surfaceStreamTicket: async (
+      args: SurfaceStreamTarget,
+      pin?: OpenProjectBinding | null,
+    ): Promise<SurfaceStreamTicket> => {
+      const ticket = await callPinnedOrBoundRuntimeActionOr<SurfaceStreamTicket>(
+        pin,
+        "work_tools",
+        "surfaceStreamTicket",
+        { args: { ...args, clientId: surfaceStreamClientId } },
+        async () => { throw new Error(encodeCodedErrorMessage(SURFACE_STREAM_UNAVAILABLE_CODE, "Live video needs an open project.")); },
+      );
+      // The forward knows http addresses. It is the same port either way.
+      const resolved = await resolveSurfaceStreamUrl(ticket.url?.replace(/^ws:/, "http:") ?? null, pin);
+      if (resolved.error) throw new Error(resolved.error);
+      return { ...ticket, url: resolved.url?.replace(/^http:/, "ws:") ?? null };
+    },
+    /** Takes, renews or gives back control of what a ticket's viewer watches. */
+    surfaceControlGrant: async (
+      args: SurfaceControlGrantArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<SurfaceControlGrant> => callPinnedOrBoundRuntimeActionOr<SurfaceControlGrant>(
+      pin,
+      "work_tools",
+      "surfaceControlGrant",
+      { args: { ...args, clientId: surfaceStreamClientId } },
+      async () => { throw new Error(encodeCodedErrorMessage(SURFACE_STREAM_UNAVAILABLE_CODE, "Live video needs an open project.")); },
     ),
     /** Dev servers on the lane's machine; see `builtInBrowser.getDevServers`. */
     listDevServers: async (

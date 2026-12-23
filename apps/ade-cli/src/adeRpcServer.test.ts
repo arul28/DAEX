@@ -4017,12 +4017,16 @@ describe("adeRpcServer", () => {
     // access check agent browser commands keep: person-only, CTO included.
     const readBrowserTabFrame = vi.fn(async () => ({ tabId: "tab-1", frame: null }));
     const sendBrowserTabInput = vi.fn(async () => ({ ok: true }));
+    const surfaceStreamTicket = vi.fn(async () => ({ viewerId: "viewer-1" }));
+    const surfaceControlGrant = vi.fn(async () => ({ ok: true }));
     fixture.runtime.workToolsStateService = {
       getLaneState,
       setActiveTool,
       readObservationPreview,
       readBrowserTabFrame,
       sendBrowserTabInput,
+      surfaceStreamTicket,
+      surfaceControlGrant,
     };
 
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
@@ -4045,20 +4049,12 @@ describe("adeRpcServer", () => {
     expect(write.isError).toBe(true);
     expect(setActiveTool).not.toHaveBeenCalled();
 
-    const watch = await callTool(handler, "run_ade_action", {
-      domain: "work_tools",
-      action: "readBrowserTabFrame",
-      args: { tabId: "tab-1" },
-    });
-    const drive = await callTool(handler, "run_ade_action", {
-      domain: "work_tools",
-      action: "sendBrowserTabInput",
-      args: { tabId: "tab-1", event: { type: "text", text: "hi" } },
-    });
-    expect(watch.isError).toBe(true);
-    expect(drive.isError).toBe(true);
-    expect(readBrowserTabFrame).not.toHaveBeenCalled();
-    expect(sendBrowserTabInput).not.toHaveBeenCalled();
+    const personOnly = { readBrowserTabFrame, sendBrowserTabInput, surfaceStreamTicket, surfaceControlGrant };
+    for (const [action, call] of Object.entries(personOnly)) {
+      const args = { tabId: "tab-1", event: { type: "text", text: "hi" }, surface: "browser", clientId: "window-1", viewerId: "viewer-1" };
+      expect((await callTool(handler, "run_ade_action", { domain: "work_tools", action, args })).isError, action).toBe(true);
+      expect(call, action).not.toHaveBeenCalled();
+    }
 
     // The human's own desktop is elevated too but carries no run/step/chat
     // identity, so it is still a user client and still owns the write.
@@ -4078,6 +4074,26 @@ describe("adeRpcServer", () => {
     });
     expect(humanDrive?.isError).toBeUndefined();
     expect(sendBrowserTabInput).toHaveBeenCalledTimes(1);
+
+    // Its clicks in a lane's app name its window, and wait on the same one-device rule as a phone's.
+    const click = vi.fn(async () => ({ ok: true }));
+    const attachToTarget = vi.fn(async () => ({ ok: true }));
+    const runCommand = vi.fn(async () => { throw new Error("Another device has control."); });
+    const laneOfCall = async ({ chatSessionId }: { chatSessionId?: string }) => (chatSessionId === "chat-b" ? "lane-b" : null);
+    Object.assign(fixture.runtime, { appControlService: { click, attachToTarget, laneOfCall }, surfaceStreams: { runCommand } });
+    // A chat with no lane of its own names itself, and the rule still finds the lane.
+    for (const [action, args] of [
+      ["click", { laneId: "lane-b", x: 1, y: 2 }],
+      ["click", { chatSessionId: "chat-b", x: 1, y: 2 }],
+      ["attachToTarget", { laneId: "lane-b", targetId: "window-2" }],
+    ] as const) {
+      const call = { domain: "app_control", action, args: { ...args, clientId: "window-1" } };
+      expect((await callTool(desktop, "run_ade_action", call)).isError).toBe(true);
+      expect(runCommand).toHaveBeenLastCalledWith({ surface: "app-control", laneId: "lane-b" }, "desktop:window-1", expect.any(Function));
+    }
+    expect(runCommand).toHaveBeenCalledTimes(3);
+    expect(click).not.toHaveBeenCalled();
+    expect(attachToTarget).not.toHaveBeenCalled();
   });
 
   it("resolves both compact drag handles on one snapshot and refuses a stale destination before dispatch", async () => {

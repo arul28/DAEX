@@ -229,6 +229,7 @@ import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
+import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
@@ -2729,7 +2730,7 @@ function browserMockActivityItems(): any[] {
     preview: "",
     privacyPreview: "",
   };
-  const items: any[] = [];
+  const items: any[] = browserMockUpstreamActivity(base);
   if (browserMockFlag("mockRunningChats")) {
     const running = [
       ["lane-main", "Polish the welcome page"],
@@ -15411,6 +15412,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockProviderLogins((window as any).ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns((window as any).ade); // `?mockWhere=`: sign-ins on each computer
   applyBrowserMockCloud((window as any).ade); // `?mockCloud=`: the ADE Cloud dashboard
+  applyBrowserMockUpstream((window as any).ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect((window as any).ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
   applyBrowserMockRestingScoutChat((window as any).ade);
   // `?mockProjectCopy=`, `?mockAccountProjects`, `?mockPublishCard`: the project flows.

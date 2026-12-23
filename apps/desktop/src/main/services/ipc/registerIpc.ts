@@ -11471,7 +11471,7 @@ export function registerIpc({
           sceneStillFileLabel(title),
           "png",
         );
-        fs.writeFileSync(artifactPath, bytes);
+        await fs.promises.writeFile(artifactPath, bytes);
         const record: SceneStillRecord = {
           uri: toProjectArtifactUri(projectRoot, artifactPath),
           artifactId: null,
@@ -16267,6 +16267,8 @@ export function registerIpc({
       const lanes = await cloudLaneLife.lanesWithoutComputer().catch(() => []);
       return lanes.some((lane) => lane.laneId === laneId);
     },
+    /** The account's DAEX Upstream chats: a click on one opens it in that tab. */
+    upstream: () => cloudMachines.upstream(),
     /**
      * What a machine's saved chats say about a chat whose computer may be
      * gone (an account read, no wake): its saved copy and the server's own

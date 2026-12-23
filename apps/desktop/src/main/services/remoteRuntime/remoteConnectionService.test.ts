@@ -1855,11 +1855,15 @@ describe("RemoteConnectionService", () => {
     await service.connect(computer.id, { explicit: true });
     vi.useFakeTimers();
     try {
-      // The link closes while the provider still says "running": an error, with redials.
+      // The link closes while the provider still says "running": held briefly
+      // (CLOUD_RECONNECT_HOLD_MS = 6s) so transient desktop wake/network blips
+      // don't tear down UI, then surfaces the error with redials once expired.
       reachable = false;
       evicted!(computer.id, closed());
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(2_000);
       expect(asleepForUse).toHaveBeenCalled();
+      expect(service.snapshot().connections[0]?.state).toBe("connected");
+      await vi.advanceTimersByTimeAsync(4_500);
       expect(service.snapshot().connections[0]?.state).toBe("error");
 
       // The status catches up: the error goes, and nothing dials the computer again.

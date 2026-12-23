@@ -27,7 +27,7 @@ import {
 import {
   createSyncEnvelopeChunkAssembler,
   decodeStrictBase64,
-  encodeSyncEnvelope,
+  encodeSyncEnvelopeFrames,
   normalizeChannelId,
   reassembleSyncEnvelopeFrame,
   resolveOutboundSyncCompression,
@@ -114,6 +114,71 @@ const CORRELATION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const MAX_RELAY_WAIT_FOR_HOST_MS = 25_000;
 const RELAY_ACCEPTED_NEGOTIATION_MS = 350;
+/**
+ * When dialing an already-running host (`relayWaitMs === 0`) through the Relay,
+ * a healthy brain opens its pipe and confirms `{t:"ready",v:2}` well within a
+ * second. Waiting a full 10s stalls reconnects behind a half-open zombie
+ * control socket; failing at 4.5s frees the dial to retry/failover faster
+ * without adding any Cloudflare DO heartbeats or alarms.
+ */
+export const RELAY_READY_TIMEOUT_MS = 4_500;
+const RELAY_PREWARM_THROTTLE_MS = 3_000;
+const RELAY_PREWARM_TIMEOUT_MS = 3_000;
+const lastRelayPrewarmAt = new Map<string, number>();
+
+export function deriveRelayPrewarmUrl(endpoint: string | null | undefined): string | null {
+  const trimmed = endpoint?.trim();
+  if (!trimmed) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol === "wss:") url.protocol = "https:";
+  else if (url.protocol === "ws:") url.protocol = "http:";
+  else if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const match = /^\/connect\/([0-9a-f]{32,64})\/?$/i.exec(url.pathname);
+  if (!match) return null;
+  url.pathname = `/prewarm/${match[1]}`;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
+/**
+ * Fire-and-forget read-only `HEAD /prewarm/<machineKey>` so a hibernated
+ * Cloudflare Tunnel Durable Object wakes in parallel with cloud wake/auth
+ * checks instead of adding cold-DO latency onto the WebSocket dial.
+ */
+export function prewarmRelayEndpoint(
+  endpoint: string | null | undefined,
+  fetchImpl?: typeof fetch,
+): boolean {
+  if (!fetchImpl && process.env.VITEST === "true") return false;
+  const prewarmUrl = deriveRelayPrewarmUrl(endpoint);
+  if (!prewarmUrl) return false;
+  const now = Date.now();
+  const last = lastRelayPrewarmAt.get(prewarmUrl);
+  if (last != null && now - last < RELAY_PREWARM_THROTTLE_MS) return false;
+  if (lastRelayPrewarmAt.size >= 64) {
+    const oldestKey = lastRelayPrewarmAt.keys().next().value;
+    if (oldestKey !== undefined) lastRelayPrewarmAt.delete(oldestKey);
+  }
+  lastRelayPrewarmAt.set(prewarmUrl, now);
+  const runner = fetchImpl ?? globalThis.fetch;
+  if (typeof runner !== "function") return false;
+  void Promise.resolve(
+    runner(prewarmUrl, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: AbortSignal.timeout(RELAY_PREWARM_TIMEOUT_MS),
+    }),
+  )
+    .then((res) => res?.body?.cancel?.().catch(() => {}))
+    .catch(() => {});
+  return true;
+}
 
 export function withSyncRelayCorrelationId(endpoint: string, correlationId?: string): string {
   const normalized = correlationId?.trim() ?? "";
@@ -245,6 +310,7 @@ function emitCallbacks<T>(callbacks: Set<(value: T) => void>, value: T): void {
 
 type InternalSyncEnvelopeConnection = SyncEnvelopeConnection & {
   setNegotiatedCompression: (codec: "deflate" | null) => void;
+  setNegotiatedBinaryFrames: (enabled: boolean) => void;
 };
 
 function createConnection(
@@ -256,6 +322,7 @@ function createConnection(
   const closeCallbacks = new Set<(info?: SyncConnectionCloseInfo) => void>();
   const chunkAssembler = createSyncEnvelopeChunkAssembler();
   let negotiatedCompression: "deflate" | null = null;
+  let negotiatedBinaryFrames = false;
   let closeEmitted = false;
   let closeInfo: SyncConnectionCloseInfo | null = null;
   // Set before `ws.close` so the close event that follows is attributed to
@@ -308,18 +375,27 @@ function createConnection(
     setNegotiatedCompression(codec) {
       negotiatedCompression = codec;
     },
+    setNegotiatedBinaryFrames(enabled) {
+      negotiatedBinaryFrames = enabled;
+    },
     send(type, payload, requestId) {
       if (ws.readyState !== WebSocket.OPEN) {
         throw new Error("Sync WebSocket is not open.");
       }
       // Skip application-level gzip/deflate when permessage-deflate already
       // compresses the WebSocket stream (LAN/Tailnet) to avoid double-compressing.
-      ws.send(encodeSyncEnvelope({
+      // When the host advertises inbound binary frame support, compressed
+      // outbound envelopes ride raw ADE1 binary frames (avoiding base64 bloat).
+      const frames = encodeSyncEnvelopeFrames({
         type,
         payload,
         requestId,
+        binaryFrames: negotiatedBinaryFrames,
         ...resolveOutboundSyncCompression(ws.extensions, negotiatedCompression),
-      }));
+      });
+      for (const frame of frames) {
+        ws.send(frame);
+      }
     },
     onEnvelope(callback) {
       envelopeCallbacks.add(callback);
@@ -429,12 +505,15 @@ async function openAndWaitRelay(
           clearTimeout(acceptedTimer);
           acceptedTimer = null;
         }
+        const readyTimeoutMs = relayWaitMs > 0
+          ? relayWaitMs + timeoutMs
+          : Math.min(timeoutMs, RELAY_READY_TIMEOUT_MS);
         readyTimer = setTimeout(() => {
           finish(() => {
             closeQuietly("Relay ready timed out.");
-            reject(new Error(`Timed out waiting for relay readiness after ${relayWaitMs + timeoutMs}ms.`));
+            reject(new Error(`Timed out waiting for relay readiness after ${readyTimeoutMs}ms.`));
           });
-        }, relayWaitMs + timeoutMs);
+        }, readyTimeoutMs);
         readyTimer.unref?.();
         return;
       }
@@ -797,6 +876,7 @@ export async function openPairedSyncConnection(
     }
     const negotiatedCodec = hello.compression?.codec === "deflate" ? "deflate" : null;
     connection.setNegotiatedCompression(negotiatedCodec);
+    connection.setNegotiatedBinaryFrames(hello.features?.binaryEnvelopes === true);
     return Object.assign(connection, {
       hello,
       credentials: options.credentials,

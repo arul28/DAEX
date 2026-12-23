@@ -13,94 +13,142 @@ enum WorkToolsBrowserViewportState: Equatable {
   case blocked(String)
 }
 
-/// Edge-to-edge live view of one desktop browser tab with a single compact
-/// navigation, address, tabs, layout, control, and expand toolbar.
+/// Where the live browser is drawn: on the live stage, or inside the tools drawer.
+struct WorkToolsBrowserStageHost: Equatable {
+  var chatSessionId: String?
+  var presentation: LiveStagePresentation = .fullScreen
+  /// What the orb keeps clear of; nil reads the view's own safe area.
+  var chromeInsets: EdgeInsets?
+}
+
+/// What stands in the page's place while there is no picture of it.
+struct WorkToolsBrowserStandIn {
+  enum Action {
+    /// Opens the tabs and dev servers.
+    case tabs
+    /// Loads the failed page again, taking over first when needed.
+    case reload
+    case reconnect
+  }
+
+  var title: String
+  var detail: String?
+  var busy = false
+  var action: (kind: Action, title: String, symbol: String)?
+}
+
+/// The live view of one desktop browser tab: the page edge to edge, the
+/// floating orb over it, and nothing else (`LiveSurfaceStage`).
 ///
-/// The sheet owns the poll (`workTools.readBrowserTabFrame`) and hands this
-/// view the newest picture; this view only draws it and turns a finger into
-/// `WorkToolsBrowserTabInputEvent`s. Coordinates go out as fractions of the
-/// rendered picture, so its size on the phone never matters to the desktop.
+/// `WorkToolsSheet` owns the tab's state, the agent handoff and the page
+/// layout; this view draws the page and turns fingers and the orb into acts.
+/// Live video carries them on its own socket (`LiveSurfaceModel`). For a
+/// computer without it, `still` is the newest picture and each act is a
+/// `WorkToolsBrowserTabInputEvent`.
 struct WorkToolsBrowserLiveCard: View {
-  let image: UIImage
+  let host: WorkToolsBrowserStageHost
+  @ObservedObject var surface: LiveSurfaceModel
+  /// An older computer's newest picture of the tab, or a fixture's.
+  let still: UIImage?
+  let standIn: WorkToolsBrowserStandIn?
+  let laneId: String
   let title: String?
   let url: String?
+  let machineName: String
   let isLoading: Bool
   /// The host lets this phone send input and request remote viewport changes.
   let canControl: Bool
-  @Binding var inControl: Bool
+  let inControl: Bool
   /// True while an agent takeover / hand-back request is in flight.
-  var controlBusy: Bool = false
-  /// Routes Take over / Hand back through the sheet so agent handoff is
-  /// verified before flipping into controlling state and serialized on rapid taps.
-  var onSetControl: ((Bool) -> Void)? = nil
-  /// Optional toggle action that flips the sheet's desired control intent even
-  /// while a handoff RPC is already in flight.
-  var onToggleControl: (() -> Void)? = nil
-  /// Takes control (awaiting any agent handoff) and reloads the failed page.
-  var onTakeOverAndReload: (() -> Void)? = nil
+  let controlBusy: Bool
+  /// Taking over paused an agent: control goes back to it, not just away.
+  let pausedAgent: Bool
+  /// An agent is driving this tab now.
+  let agentBrowsing: Bool
+  /// Why the agent waits for the person (a sign-in), if it does.
+  let handoffReason: String?
+  /// Take over, through the sheet, so an agent's handoff is verified first.
+  /// The value reloads the page once in control.
+  let takeOver: (Bool) -> Void
+  /// The person is done: the page goes back to an agent that waits for it.
+  let stopControl: () -> Void
+  /// Control ends with nobody's press.
+  let dropControl: () -> Void
   let send: (WorkToolsBrowserTabInputEvent) -> Void
-  /// Phone layout on (`true`) or Desktop layout (`false`). Nil hides the toggle.
-  var phoneSize: Binding<Bool>? = nil
-  /// Verified state of the Phone / Desktop viewport switch.
-  var viewportState: WorkToolsBrowserViewportState = .idle
-  /// Called when the person picks Phone (`true`) or Desktop (`false`) layout.
-  var onSelectViewport: ((Bool) -> Void)? = nil
-  var onDismissViewportBlocker: (() -> Void)? = nil
-  /// Why the page did not load; the picture is then a plain white page.
-  var loadError: String? = nil
-  /// An agent is actively browsing this lane's browser.
-  var isAgentUsingBrowser: Bool = false
-  /// Active login handoff reason from the desktop browser, if any.
-  var handoffReason: String? = nil
+  /// Phone layout on (`true`) or Desktop (`false`). Nil: the host has one layout.
+  let phoneSize: Bool?
+  let viewportState: WorkToolsBrowserViewportState
+  let selectViewport: (Bool) -> Void
   /// Transient control or input notice.
-  var notice: String? = nil
-  var onDismissNotice: (() -> Void)? = nil
+  let notice: String?
+  /// The person read the notices in the open menu.
+  let clearNotices: () -> Void
+  let navigation: WorkToolsBrowserTabFrame.Navigation?
+  let tabCount: Int
+  let devServerCount: Int
+  let openTabs: () -> Void
+  let reconnect: () -> Void
+  /// Moves the page from the drawer to the live stage. Nil on the stage.
+  var openStage: (() -> Void)?
+  let onPageSize: (CGSize) -> Void
+  let onClose: () -> Void
 
-  var navigation: WorkToolsBrowserTabFrame.Navigation?
-  @Binding var expanded: Bool
-  let tabs: [WorkToolsBrowserTab]
-  let tabId: String
-  let selectTab: (String) -> Void
-  /// Opens the Tabs & Dev Servers sheet. Falls back to an inline menu when nil.
-  var onOpenTabsSheet: (() -> Void)? = nil
-  var devServerCount: Int = 0
-  var usePaneHeader = false
-  var onPageSizeChange: ((CGSize) -> Void)? = nil
-
+  @Environment(\.liveStageContext) private var stageContext
+  @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.duoLayout) private var duo
+  @ObservedObject private var turns = LiveStageTurns.shared
+  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @State private var menuOpen = liveSurfacePreviewOpensMenu
+  @State private var keyboardOn = false
+  @State private var zoom = MacDesktopZoom.identity
+  @State private var stageSize = CGSize.zero
+  @StateObject private var hint = LiveSurfaceHint()
   @State private var address = ""
   @State private var editingAddress = false
-  @State private var typed = ""
-  @State private var dragIsScroll = false
-  @State private var lastDragY: CGFloat?
-  @State private var pendingScroll: CGFloat = 0
-  @State private var lastScrollSentAt = Date.distantPast
-  @FocusState private var fieldFocused: Bool
-  @Environment(\.pixelLength) private var pixelLength
 
-  /// About ten scroll events a second while a finger drags the page.
-  private static let scrollInterval: TimeInterval = 0.1
-  /// Movement under this many points is a tap, not a scroll.
-  private static let tapSlop: CGFloat = 8
+  private var isFullScreen: Bool { host.presentation.isFullScreen }
+  private var turnKey: String { LiveStageTurns.key("browser", context: stageContext, layout: duo) }
+  private var turned: Bool { turns.isTurned(turnKey) }
+
+  private var pictureAspect: CGFloat? {
+    guard standIn == nil else { return nil }
+    if surface.showsLive { return surface.aspect }
+    guard let size = still?.size, size.width > 0, size.height > 0 else { return nil }
+    return size.width / size.height
+  }
 
   var body: some View {
-    VStack(spacing: 0) {
-      if !usePaneHeader { compactToolbar }
-      progressDivider
-      statusStrip
-      pageStage
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-          if size.width > 0, size.height > 0 { onPageSizeChange?(size) }
-        }
-      if inControl, loadError?.isEmpty ?? true {
-        typingBar
-      }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(ADEColor.pageBackground)
-    .preference(
-      key: DuoPaneHeaderActionsKey.self,
-      value: usePaneHeader ? DuoPaneHeaderActions(content: AnyView(compactToolbar), replacesTitle: true) : nil
+    LiveSurfaceStage(
+      presentation: host.presentation,
+      chromeInsets: host.chromeInsets,
+      aspect: pictureAspect,
+      turned: turned,
+      rules: LiveSurfaceTouchRules(
+        controlling: inControl, canDrag: surface.showsLive, liveDrag: surface.showsLive
+      ),
+      noun: "page",
+      hint: hint.text,
+      speedStore: showsSpeed && surface.showsLive ? surface.speedStore : nil,
+      badge: needsAttention,
+      loading: isLoading,
+      clearsTop: true,
+      zoom: $zoom,
+      menuOpen: $menuOpen,
+      keyboardOn: $keyboardOn,
+      keys: LiveSurfaceKeys(text: type, key: press),
+      act: perform,
+      onTakeOver: startControl,
+      onStopControl: endControl,
+      onStageSize: { size in
+        stageSize = size
+        onPageSize(size)
+      },
+      picture: { picture },
+      placeholder: { placeholder },
+      panel: { orbMenuPanel }
     )
+    .statusBarHidden(hidesStatusBar || isFullScreen)
     .alert("Open address", isPresented: $editingAddress) {
       TextField("https://", text: $address)
         .keyboardType(.URL)
@@ -115,570 +163,365 @@ struct WorkToolsBrowserLiveCard: View {
       Text("This opens in the current tab on your computer.")
     }
     .onChange(of: inControl) { _, active in
-      if !active { editingAddress = false; address = ""; typed = ""; fieldFocused = false }
+      if active {
+        hint.flash("Tap to click. Drag to scroll.")
+      } else {
+        editingAddress = false
+        address = ""
+      }
     }
     .onChange(of: canControl) { _, allowed in
-      if !allowed { requestControl(false) }
+      if !allowed { dropControl() }
     }
-    .onChange(of: loadError) { _, failed in
-      if failed?.isEmpty == false, navigation == nil { requestControl(false) }
+    .onChange(of: notice) { _, notice in
+      if let notice, !notice.isEmpty { hint.flash(notice, seconds: 4) }
     }
-  }
-
-  // MARK: - Single Compact Toolbar
-
-  private var compactToolbar: some View {
-    HStack(spacing: 4) {
-      addressPill
-      if canControl { controlToggle }
-      if !usePaneHeader { expandButton }
-      browserMenu
-    }
-    .padding(.horizontal, usePaneHeader ? 0 : 8)
-    .frame(height: 44)
-  }
-
-  private var addressPill: some View {
-    HStack(spacing: 6) {
-      Button {
-        guard inControl, navigation != nil else { return }
-        address = url ?? ""
-        editingAddress = true
-      } label: {
-        HStack(spacing: 6) {
-          Text(addressLabel)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-        .contentShape(Rectangle())
+    .onChange(of: viewportState) { _, state in
+      switch state {
+      case .blocked(let reason): hint.flash(reason, seconds: 4)
+      case .applying(let isPhone): hint.flash("Switching to the \(isPhone ? "phone" : "desktop") layout…")
+      case .applied, .idle: break
       }
-      .buttonStyle(.plain)
-      .disabled(!(inControl && navigation != nil))
-      .accessibilityLabel(inControl && navigation != nil ? "Edit address, \(addressLabel)" : addressLabel)
-      .accessibilityIdentifier("WorkToolsBrowser.Address")
+    }
+    .onChange(of: handoffReason, initial: true) { _, reason in
+      if let reason, !reason.isEmpty { hint.flash("The agent needs you to sign in: \(reason)", seconds: 4) }
+    }
+    .onChange(of: menuOpen) { wasOpen, isOpen in
+      if wasOpen, !isOpen { clearNotices() }
+    }
+    .onChange(of: host.presentation) { _, _ in menuOpen = false }
+    .onDisappear { hint.stop() }
+  }
 
+  // MARK: - Picture
+
+  @ViewBuilder
+  private var picture: some View {
+    if surface.showsLive {
+      LiveSurfacePicture(surface: surface)
+        .liveSurfaceDims(!surface.isLive)
+    } else if let still {
+      Image(uiImage: still)
+        .resizable()
+        .adeReplayMasked()
+    }
+  }
+
+  private var placeholder: some View {
+    let standIn = standIn ?? WorkToolsBrowserStandIn(title: "Opening \(siteLabel)…", busy: true)
+    let action = standIn.action
+    return DeviceStagePlaceholder(
+      symbol: "globe",
+      title: standIn.title,
+      detail: standIn.detail,
+      busy: standIn.busy || (action?.kind == .reload && controlBusy),
+      actionTitle: action?.title,
+      actionSymbol: action?.symbol,
+      actionIdentifier: "WorkToolsBrowser.StandInAction",
+      onAction: action.map { action in
+        {
+          switch action.kind {
+          case .tabs: openTabs()
+          case .reload: reload()
+          case .reconnect: reconnect()
+          }
+        }
+      },
+      aspect: stageSize.height > 0 ? min(max(stageSize.width / stageSize.height, 0.46), 1.6) : 0.6
+    )
+  }
+
+  // MARK: - Acts
+
+  private func perform(_ act: LiveSurfaceAct) {
+    guard inControl else { return }
+    if surface.showsLive {
+      surface.perform(act)
+      return
+    }
+    switch act {
+    case .tap(let point), .doubleTap(let point):
+      ADEHaptics.light()
+      send(.click(x: Double(point.x), y: Double(point.y)))
+    case .secondaryTap:
+      hint.flash("Right-click needs a newer \(Brand.name) on the computer.")
+    case .scroll(let point, let travel):
+      // An older computer scrolls by the picture's own pixels, up and down only.
+      let height = still.map { $0.size.height * $0.scale } ?? 0
+      let deltaY = Double(-travel.height * height).rounded()
+      if deltaY != 0 { send(.scroll(x: Double(point.x), y: Double(point.y), deltaY: deltaY)) }
+    case .began, .drag, .dragBegan, .dragMoved, .dragEnded, .dragCancelled:
+      break
+    }
+  }
+
+  private func type(_ text: String) {
+    guard inControl, !text.isEmpty else { return }
+    if surface.showsLive { surface.type(text) } else { send(.text(text)) }
+  }
+
+  /// `name` is the key capture's.
+  private func press(_ name: String, modifiers: [String]) {
+    guard inControl else { return }
+    if surface.showsLive {
+      surface.pressCaptured(name, modifiers: modifiers)
+      return
+    }
+    let plain = modifiers.allSatisfy { $0 == "shift" }
+    if plain, name == "space" {
+      send(.text(" "))
+    } else if plain, let key = Self.legacyKeys[name] {
+      send(.key(key))
+    } else {
+      hint.flash("That key needs a newer \(Brand.name) on the computer.")
+    }
+  }
+
+  /// What `workTools.sendBrowserTabInput` presses, by the key capture's names.
+  private static let legacyKeys: [String: String] = [
+    "return": "Enter", "tab": "Tab", "backspace": "Backspace", "forwarddelete": "Delete",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right", "escape": "Escape",
+  ]
+
+  private func startControl() {
+    guard canControl else {
+      ADEHaptics.warning()
+      hint.flash("This phone can only watch \(machineName).")
+      return
+    }
+    takeOver(false)
+  }
+
+  private func endControl() {
+    keyboardOn = false
+    stopControl()
+  }
+
+  private func reload() {
+    if inControl { send(.history(.reload)) } else { takeOver(true) }
+  }
+
+  private func paste() {
+    guard let text = UIPasteboard.general.string, !text.isEmpty else {
+      hint.flash("The iPhone clipboard has no text.")
+      return
+    }
+    let clipped = String(text.prefix(Self.maxPaste))
+    type(clipped)
+    if clipped.count < text.count { hint.flash("Paste limited to the first \(clipped.count) characters.") }
+  }
+
+  private static let maxPaste = 1_000
+
+  // MARK: - The orb
+
+  private var siteLabel: String {
+    if let url, let parts = URL(string: url), let host = parts.host, !host.isEmpty {
+      return parts.port.map { "\(host):\($0)" } ?? host
+    }
+    return "the page"
+  }
+
+  private var orbTitle: String {
+    if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
+    return url == nil ? "Browser" : siteLabel
+  }
+
+  private var orbSubtitle: String {
+    let mode = inControl ? "Controlling" : (agentWaits ? "Agent waiting" : (agentBrowsing ? "Agent browsing" : "Watching"))
+    return url == nil ? "\(mode) · \(machineName)" : "\(mode) · \(siteLabel)"
+  }
+
+  private var agentWaits: Bool { handoffReason?.isEmpty == false && !inControl }
+  private var blockedReason: String? {
+    if case .blocked(let reason) = viewportState { return reason }
+    return nil
+  }
+  private var needsAttention: Bool { agentWaits || notice?.isEmpty == false || blockedReason != nil }
+
+  private var orbTone: LiveStageOrbStatusTone {
+    if agentWaits { return .attention }
+    if inControl { return .controlling }
+    return pictureAspect == nil ? .neutral : .live
+  }
+
+  /// The lasting reason behind the badge, once the passing hint is gone.
+  private var statusHint: String? {
+    hint.text ?? notice ?? blockedReason ?? (agentWaits ? handoffReason.map { "The agent needs you to sign in: \($0)" } : nil)
+  }
+
+  private var orbHero: LiveStageOrbHero {
+    if controlBusy {
+      return .primary(
+        title: inControl ? "Handing back…" : "Taking over…", symbol: "hand.point.up.left.fill", busy: true, action: {}
+      )
+    }
+    if inControl {
+      return .controlling(
+        title: pausedAgent ? "Return to agent" : "Stop control",
+        symbol: pausedAgent ? "arrow.uturn.backward" : "hand.raised.slash",
+        identifier: "WorkToolsBrowser.ControlToggle",
+        hint: "Your touches stop going to the page.",
+        action: endControl
+      )
+    }
+    guard url != nil || pictureAspect != nil else { return .none }
+    guard canControl else { return .notice("This phone can only watch \(machineName).") }
+    return .primary(
+      title: agentWaits ? "Take over · Agent waiting" : "Take over",
+      symbol: agentWaits ? "hand.wave.fill" : "hand.point.up.left.fill",
+      tint: agentWaits ? ADEColor.warning : ADEColor.accentBright,
+      identifier: "WorkToolsBrowser.ControlToggle",
+      hint: agentBrowsing ? "Pauses the agent. Your touches go to the page." : "Your touches go to the page.",
+      action: startControl
+    )
+  }
+
+  private var orbTiles: [LiveStageOrbTile] {
+    guard inControl else {
+      var tiles = [
+        LiveStageOrbTile(
+          id: "tabs", title: tabCount == 1 ? "1 tab" : "\(tabCount) tabs", systemImage: "square.on.square",
+          identifier: "WorkToolsBrowser.Tabs", hint: "Picks another tab or a dev server."
+        ) { openTabs() },
+        LiveStageOrbTile(
+          id: "reload", title: "Reload", systemImage: "arrow.clockwise", dimmed: true,
+          identifier: "WorkToolsBrowser.Reload", hint: "Take over to reload the page."
+        ) { hint.flash("Take over to reload the page.") },
+      ]
+      if let url, !url.isEmpty {
+        tiles.append(LiveStageOrbTile(id: "copy", title: "Copy link", systemImage: "link") {
+          UIPasteboard.general.string = url
+          hint.flash("Link copied.")
+        })
+      }
+      if zoom.isZoomed { tiles.append(.fit("page", action: resetZoom)) }
+      return tiles
+    }
+    return [
+      LiveStageOrbTile(
+        id: "back", title: "Back", systemImage: "chevron.left", dimmed: navigation?.back != true,
+        dismissesMenu: false, identifier: "WorkToolsBrowser.Back"
+      ) { if navigation?.back == true { send(.history(.back)) } },
+      LiveStageOrbTile(
+        id: "forward", title: "Forward", systemImage: "chevron.right", dimmed: navigation?.forward != true,
+        dismissesMenu: false, identifier: "WorkToolsBrowser.Forward"
+      ) { if navigation?.forward == true { send(.history(.forward)) } },
+      LiveStageOrbTile(
+        id: "reload", title: "Reload", systemImage: "arrow.clockwise", dimmed: navigation == nil,
+        identifier: "WorkToolsBrowser.Reload"
+      ) { if navigation != nil { reload() } },
+      LiveStageOrbTile(
+        id: "keyboard", title: "Keyboard", systemImage: "keyboard", isOn: keyboardOn,
+        identifier: "WorkToolsBrowser.Keyboard", hint: "Types into the field you tapped in the page."
+      ) { keyboardOn.toggle() },
+    ]
+  }
+
+  private var orbMenuPanel: some View {
+    LiveStageOrbMenu(
+      title: orbTitle,
+      subtitle: orbSubtitle,
+      statusTone: orbTone,
+      speedStore: surface.speedStore,
+      isStreaming: surface.showsLive && surface.isLive,
+      hero: orbHero,
+      statusHint: statusHint,
+      placementContext: stageContext,
+      tiles: orbTiles,
+      closeID: "WorkToolsBrowser.Close",
+      onDismiss: { menuOpen = false },
+      onClose: onClose
+    ) {
       if inControl, navigation != nil {
         Button {
           ADEHaptics.light()
-          send(.history(.reload))
-        } label: {
-          Image(systemName: "arrow.clockwise")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 28, height: 32)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Reload")
-        .accessibilityIdentifier("WorkToolsBrowser.Reload")
-      }
-    }
-    .padding(.leading, 10)
-    .padding(.trailing, inControl && navigation != nil ? 4 : 10)
-    .frame(minWidth: 76, maxWidth: .infinity, minHeight: 32, maxHeight: 32)
-    .background(ADEKit.track, in: Capsule())
-    .adeContextMenu {
-      if let url, !url.isEmpty {
-        Button {
-          UIPasteboard.general.string = url
-        } label: {
-          Label("Copy link", systemImage: "link")
-        }
-      }
-      if inControl, navigation != nil {
-        Button {
+          menuOpen = false
           address = url ?? ""
           editingAddress = true
         } label: {
-          Label("Open address…", systemImage: "globe")
+          LiveStageOrbRowLabel(title: "Address", systemImage: "globe", detail: siteLabel, chevron: "chevron.right")
         }
-        Button {
-          send(.history(.reload))
+        .buttonStyle(.plain)
+        .accessibilityLabel("Edit address, \(siteLabel)")
+        .accessibilityIdentifier("WorkToolsBrowser.Address")
+      }
+      if phoneSize != nil {
+        ADEMenu {
+          layoutChoices
         } label: {
-          Label("Reload", systemImage: "arrow.clockwise")
+          LiveStageOrbRowLabel(
+            title: "Page layout",
+            systemImage: phoneSize == true ? "iphone" : "desktopcomputer",
+            detail: phoneSize == true ? "Phone" : "Desktop"
+          )
         }
+        .menuOrder(.fixed)
+        .accessibilityIdentifier("WorkToolsBrowser.ViewportMenu")
       }
+    } more: {
+      moreMenu
     }
   }
 
-  private var addressLabel: String {
-    if let url, let host = URL(string: url)?.host, !host.isEmpty {
-      if let port = URL(string: url)?.port { return "\(host):\(port)" }
-      return host
-    }
-    if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-      return title
-    }
-    return "Browser"
+  @ViewBuilder
+  private var layoutChoices: some View {
+    LiveSurfaceChoice(title: "Phone", systemImage: "iphone", on: phoneSize == true) { selectViewport(true) }
+    LiveSurfaceChoice(title: "Desktop", systemImage: "desktopcomputer", on: phoneSize == false) { selectViewport(false) }
   }
 
-  private var browserMenu: some View {
-    ADEMenu {
-      if usePaneHeader {
-        Button { expanded = true } label: {
-          Label("Full screen", systemImage: "arrow.up.left.and.arrow.down.right")
+  @ViewBuilder
+  private var moreMenu: some View {
+    Section {
+      if inControl {
+        Button("Paste from iPhone", systemImage: "doc.on.clipboard") {
+          menuOpen = false
+          paste()
         }
-      }
-      if let onOpenTabsSheet {
-        Button(action: onOpenTabsSheet) {
-          Label("Tabs (\(tabs.count))", systemImage: "square.on.square")
+        .accessibilityHint("Types the iPhone's copied text into the page.")
+        Button(tabCount == 1 ? "1 tab" : "\(tabCount) tabs", systemImage: "square.on.square") {
+          menuOpen = false
+          openTabs()
         }
-      } else {
-        ForEach(tabs, id: \.id) { tab in
-          Button { selectTab(tab.id) } label: {
-            Label(tab.title ?? tab.url ?? "Tab", systemImage: tab.id == tabId ? "checkmark" : "globe")
-          }
-        }
-      }
-      if inControl, let navigation {
-        Section {
-          Button { send(.history(.back)) } label: {
-            Label("Back", systemImage: "chevron.left")
-          }.disabled(!navigation.back)
-          Button { send(.history(.forward)) } label: {
-            Label("Forward", systemImage: "chevron.right")
-          }.disabled(!navigation.forward)
-        }
-      }
-      if let phoneSize {
-        let isPhone = phoneSize.wrappedValue
-        Section("Page layout") {
-          Button { requestViewport(isPhone: true, binding: phoneSize) } label: {
-            Label("Phone", systemImage: isPhone ? "checkmark" : "iphone")
-          }
-          Button { requestViewport(isPhone: false, binding: phoneSize) } label: {
-            Label("Desktop", systemImage: isPhone ? "desktopcomputer" : "checkmark")
-          }
-        }
-      }
-      Section {
         if let url, !url.isEmpty {
-          Button { UIPasteboard.general.string = url } label: {
-            Label("Copy link", systemImage: "link")
+          Button("Copy link", systemImage: "link") {
+            menuOpen = false
+            UIPasteboard.general.string = url
+            hint.flash("Link copied.")
           }
         }
-        if let onOpenTabsSheet, devServerCount > 0 {
-          Button(action: onOpenTabsSheet) {
-            Label("Dev servers (\(devServerCount))", systemImage: "server.rack")
+        if zoom.isZoomed {
+          Button("Fit picture", systemImage: "arrow.down.right.and.arrow.up.left") {
+            menuOpen = false
+            resetZoom()
           }
         }
       }
-    } label: {
-      Image(systemName: "ellipsis")
-        .font(.body.weight(.semibold))
-        .frame(width: 44, height: 44)
-        .contentShape(Rectangle())
-    }
-    .accessibilityLabel("Browser options")
-    .accessibilityValue(phoneSize.map { viewportAccessibilityLabel(isPhone: $0.wrappedValue) } ?? "")
-    .accessibilityIdentifier("WorkToolsBrowser.ViewportMenu")
-  }
-
-  private func requestViewport(isPhone: Bool, binding: Binding<Bool>) {
-    ADEHaptics.light()
-    if let onSelectViewport {
-      onSelectViewport(isPhone)
-    } else {
-      binding.wrappedValue = isPhone
-    }
-  }
-
-  private func viewportAccessibilityLabel(isPhone: Bool) -> String {
-    switch viewportState {
-    case .applying(let targetPhone):
-      return "Switching to \(targetPhone ? "Phone" : "Desktop") layout"
-    case .blocked(let reason):
-      return "Layout blocked: \(reason)"
-    case .applied(let appliedPhone):
-      return "\(appliedPhone ? "Phone" : "Desktop") layout active"
-    case .idle:
-      return isPhone ? "Phone layout" : "Desktop layout"
-    }
-  }
-
-  private func requestControl(_ active: Bool) {
-    if !active { fieldFocused = false }
-    if let onSetControl {
-      onSetControl(active)
-    } else {
-      inControl = active
-    }
-  }
-
-  private var controlToggle: some View {
-    Button {
-      ADEHaptics.light()
-      if inControl { fieldFocused = false }
-      if let onToggleControl {
-        onToggleControl()
-      } else {
-        requestControl(!inControl)
-      }
-    } label: {
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 5) {
-          if controlBusy {
-            ProgressView()
-              .controlSize(.mini)
-              .tint(inControl ? Color.white : ADEColor.accent)
-          } else {
-            Image(systemName: inControl ? "hand.point.up.left.fill" : "hand.point.up.left")
-          }
-          Text(controlBusy ? (inControl ? "Handing back…" : "Taking over…") : (inControl ? "Hand back" : "Take over"))
-        }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(inControl ? Color.white : ADEColor.accent)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-          inControl ? AnyShapeStyle(ADEColor.accent) : AnyShapeStyle(ADEColor.accent.opacity(0.14)),
-          in: Capsule()
-        )
-
-        Group {
-          if controlBusy {
-            ProgressView()
-              .controlSize(.mini)
-              .tint(inControl ? Color.white : ADEColor.accent)
-          } else {
-            Image(systemName: inControl ? "hand.point.up.left.fill" : "hand.point.up.left")
-              .font(.system(size: 13, weight: .semibold))
-              .foregroundStyle(inControl ? Color.white : ADEColor.accent)
-          }
-        }
-        .frame(width: 32, height: 30)
-        .background(
-          inControl ? AnyShapeStyle(ADEColor.accent) : AnyShapeStyle(ADEColor.accent.opacity(0.14)),
-          in: Capsule()
-        )
-      }
-      .frame(minHeight: 44)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(controlBusy ? "Updating browser control" : (inControl ? "Hand back browser control" : "Take over browser"))
-    .accessibilityIdentifier("WorkToolsBrowser.ControlToggle")
-  }
-
-  private var expandButton: some View {
-    toolbarIcon(
-      expanded ? "Exit full screen" : "Expand browser",
-      expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-      width: 36
-    ) {
-      ADEHaptics.light()
-      expanded.toggle()
-    }
-    .accessibilityIdentifier("WorkToolsBrowser.ExpandToggle")
-  }
-
-  private func toolbarIcon(
-    _ title: String,
-    _ glyph: String,
-    width: CGFloat = 38,
-    action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      Image(systemName: glyph)
-        .font(.system(size: 14, weight: .medium))
-        .foregroundStyle(ADEColor.textPrimary)
-        .frame(width: width, height: 44)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(title)
-  }
-
-  // MARK: - Progress Bar & Compact Status Strip
-
-  @ViewBuilder
-  private var progressDivider: some View {
-    if isLoading {
-      ProgressView()
-        .progressViewStyle(.linear)
-        .tint(ADEColor.accent)
-        .frame(height: 2)
-        .accessibilityLabel("Loading page")
-    } else {
-      Rectangle()
-        .fill(ADEFlat.hairline)
-        .frame(height: pixelLength)
-    }
-  }
-
-  @ViewBuilder
-  private var statusStrip: some View {
-    VStack(spacing: 0) {
-      if let notice, !notice.isEmpty {
-        HStack(spacing: 8) {
-          Image(systemName: "exclamationmark.circle.fill")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.warning)
-          Text(notice)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(2)
-          Spacer(minLength: 4)
-          if let onDismissNotice {
-            Button {
-              onDismissNotice()
-            } label: {
-              Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(ADEColor.textMuted)
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss notice")
-          }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(ADEColor.warning.opacity(0.08))
-        .overlay(alignment: .bottom) {
-          Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
+      if devServerCount > 0 {
+        Button("Dev servers (\(devServerCount))", systemImage: "server.rack") {
+          menuOpen = false
+          openTabs()
         }
       }
-
-      switch viewportState {
-      case .applying(let isPhone):
-        HStack(spacing: 8) {
-          ProgressView()
-            .controlSize(.mini)
-            .tint(ADEColor.accent)
-          Text("Switching to \(isPhone ? "Phone" : "Desktop") layout…")
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-          Spacer(minLength: 0)
+    }
+    Section {
+      if let openStage {
+        Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") {
+          menuOpen = false
+          openStage()
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(ADEColor.pageBackground)
-        .overlay(alignment: .bottom) {
-          Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
-        }
-        .accessibilityIdentifier("WorkToolsBrowser.ViewportStatus")
-
-      case .blocked(let reason):
-        HStack(spacing: 8) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.warning)
-          Text(reason)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(2)
-          Spacer(minLength: 4)
-          if isAgentUsingBrowser, !inControl, canControl {
-            Button {
-              ADEHaptics.light()
-              requestControl(true)
-            } label: {
-              if controlBusy {
-                ProgressView()
-                  .controlSize(.mini)
-                  .tint(ADEColor.accent)
-              } else {
-                Text("Take over")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(ADEColor.accent)
-              }
-            }
-            .disabled(controlBusy)
-            .buttonStyle(.plain)
-          }
-          if let onDismissViewportBlocker {
-            Button {
-              onDismissViewportBlocker()
-            } label: {
-              Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(ADEColor.textMuted)
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss layout notice")
-          }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(ADEColor.warning.opacity(0.08))
-        .overlay(alignment: .bottom) {
-          Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
-        }
-        .accessibilityIdentifier("WorkToolsBrowser.ViewportBlocked")
-
-      case .idle, .applied:
-        if notice?.isEmpty ?? true {
-          if let handoffReason, !handoffReason.isEmpty {
-            HStack(spacing: 6) {
-              Image(systemName: "hand.raised.fill")
-                .font(.caption2)
-                .foregroundStyle(ADEColor.warning)
-              Text("Agent needs you to sign in · “\(handoffReason)”")
-                .font(.caption)
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-              Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(ADEColor.warning.opacity(0.08))
-            .overlay(alignment: .bottom) {
-              Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
-            }
-          } else if isAgentUsingBrowser, !inControl {
-            HStack(spacing: 6) {
-              Circle()
-                .fill(ADEColor.accent)
-                .frame(width: 6, height: 6)
-              Text("Agent is browsing")
-                .font(.caption)
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-              Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(ADEColor.pageBackground)
-            .overlay(alignment: .bottom) {
-              Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
-            }
-            .accessibilityLabel("An agent is using the browser right now")
-          }
-        }
+      }
+      LiveSurfaceViewRows(
+        aspect: pictureAspect, stageSize: stageSize, turnKey: turnKey, offersSpeed: surface.showsLive
+      )
+      Button("Reconnect", systemImage: "arrow.clockwise") {
+        menuOpen = false
+        reconnect()
       }
     }
   }
 
-  // MARK: - Flush Edge-to-Edge Live Page Stage
-
-  @ViewBuilder
-  private var pageStage: some View {
-    if let loadError, !loadError.isEmpty {
-      VStack(spacing: 10) {
-        Image(systemName: "exclamationmark.triangle")
-          .font(.title3.weight(.semibold))
-          .foregroundStyle(ADEColor.warning)
-        Text("Couldn't load page")
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(loadError)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-          .lineLimit(2)
-          .padding(.horizontal, 24)
-        if inControl, navigation != nil {
-          Button("Reload") {
-            ADEHaptics.light()
-            send(.history(.reload))
-          }
-          .buttonStyle(ADEKitButtonStyle(tone: .accent))
-          .padding(.top, 2)
-        } else if canControl, navigation != nil {
-          Button(controlBusy ? "Taking over…" : "Take over to reload") {
-            ADEHaptics.light()
-            if let onTakeOverAndReload {
-              onTakeOverAndReload()
-            } else {
-              requestControl(true)
-            }
-          }
-          .disabled(controlBusy)
-          .buttonStyle(ADEKitButtonStyle(tone: .accent))
-          .padding(.top, 2)
-        }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .background(ADEColor.pageBackground)
-    } else {
-      ZStack(alignment: .top) {
-        Color.black
-        Image(uiImage: image)
-          .resizable()
-          .scaledToFit()
-          .overlay {
-            if inControl {
-              GeometryReader { proxy in
-                let rect = CGRect(origin: .zero, size: proxy.size)
-                Color.clear
-                  .contentShape(Rectangle())
-                  .highPriorityGesture(controlGesture(imageRect: rect))
-              }
-            }
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .clipped()
-      .overlay {
-        if inControl {
-          Rectangle()
-            .strokeBorder(ADEColor.accent, lineWidth: 2)
-            .allowsHitTesting(false)
-        }
-      }
-      .accessibilityLabel(hint.map { "Live picture of \($0)" } ?? "Live picture of the browser tab")
-      .accessibilityIdentifier("WorkToolsBrowser.PageStage")
-    }
-  }
-
-  // MARK: - Docked Typing Bar
-
-  private var typingBar: some View {
-    HStack(spacing: 8) {
-      TextField("Type into the page", text: $typed)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .submitLabel(.send)
-        .focused($fieldFocused)
-        .font(.subheadline)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onSubmit(submitTyped)
-      Button {
-        ADEHaptics.light()
-        send(.key("Backspace"))
-      } label: {
-        Image(systemName: "delete.left")
-          .font(.system(size: 15, weight: .medium))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 38, height: 36)
-          .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Backspace")
-      Button {
-        ADEHaptics.light()
-        if typed.isEmpty { send(.key("Enter")) } else { submitTyped() }
-      } label: {
-        Image(systemName: "return")
-          .font(.system(size: 15, weight: .medium))
-          .foregroundStyle(ADEColor.accent)
-          .frame(width: 38, height: 36)
-          .background(ADEColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Return")
-    }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 8)
-    .background(ADEColor.pageBackground)
-    .overlay(alignment: .top) {
-      Rectangle().fill(ADEFlat.hairline).frame(height: pixelLength)
-    }
-  }
-
-  // MARK: - Helpers & Input Gestures
+  private func resetZoom() { $zoom.reset(reduceMotion: reduceMotion) }
 
   private var destination: String? {
     let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -690,83 +533,38 @@ struct WorkToolsBrowserLiveCard: View {
           url.user == nil, url.password == nil else { return nil }
     return url.absoluteString
   }
-
-  private var hint: String? {
-    if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
-    if let url, !url.isEmpty { return url }
-    return nil
-  }
-
-  /// Types what is in the field, then presses Enter, and keeps the keyboard up
-  /// for the next line.
-  private func submitTyped() {
-    let text = typed
-    typed = ""
-    if !text.isEmpty { send(.text(text)) }
-    send(.key("Enter"))
-    fieldFocused = true
-  }
-
-  /// One finger: a tap clicks where it landed, a drag scrolls the page under it.
-  private func controlGesture(imageRect: CGRect) -> some Gesture {
-    DragGesture(minimumDistance: 0, coordinateSpace: .local)
-      .onChanged { value in
-        if !dragIsScroll {
-          guard hypot(value.translation.width, value.translation.height) > Self.tapSlop else { return }
-          dragIsScroll = true
-          lastDragY = value.location.y
-          return
-        }
-        let previous = lastDragY ?? value.location.y
-        pendingScroll += value.location.y - previous
-        lastDragY = value.location.y
-        if Date().timeIntervalSince(lastScrollSentAt) >= Self.scrollInterval {
-          flushScroll(at: value.startLocation, imageRect: imageRect)
-        }
-      }
-      .onEnded { value in
-        if dragIsScroll {
-          flushScroll(at: value.startLocation, imageRect: imageRect)
-        } else if let point = workToolsFraction(of: value.location, in: imageRect) {
-          ADEHaptics.light()
-          fieldFocused = false
-          send(.click(x: point.x, y: point.y))
-        }
-        dragIsScroll = false
-        lastDragY = nil
-        pendingScroll = 0
-      }
-  }
-
-  /// Sends the drag gathered since the last scroll event. A finger moving up
-  /// scrolls the page down, the way a touch screen does, and the distance is
-  /// scaled from the phone's picture to the frame's pixels so the page tracks
-  /// the finger.
-  private func flushScroll(at location: CGPoint, imageRect: CGRect) {
-    defer { lastScrollSentAt = Date() }
-    guard pendingScroll != 0, imageRect.width > 0 else { return }
-    let clamped = CGPoint(
-      x: min(max(location.x, imageRect.minX), imageRect.maxX),
-      y: min(max(location.y, imageRect.minY), imageRect.maxY)
-    )
-    guard let point = workToolsFraction(of: clamped, in: imageRect) else { return }
-    let pixelsPerPoint = image.size.width * image.scale / imageRect.width
-    let deltaY = Double(-pendingScroll * pixelsPerPoint).rounded()
-    pendingScroll = 0
-    guard deltaY != 0 else { return }
-    send(.scroll(x: point.x, y: point.y, deltaY: deltaY))
-  }
 }
 
-/// `point` as fractions (0–1) of `rect`, or nil when it falls outside it (a
-/// tap on the letterbox clicks nothing).
-func workToolsFraction(of point: CGPoint, in rect: CGRect) -> (x: Double, y: Double)? {
-  guard rect.width > 0, rect.height > 0,
-        (rect.minX...rect.maxX).contains(point.x), (rect.minY...rect.maxY).contains(point.y)
-  else { return nil }
-  let x = min(max((point.x - rect.minX) / rect.width, 0), 1)
-  let y = min(max((point.y - rect.minY) / rect.height, 0), 1)
-  return (Double(x), Double(y))
+/// Ties the browser's live video to the sheet that shows it: what it watches,
+/// and control in both directions.
+struct WorkToolsBrowserSurfaceLifecycle: ViewModifier {
+  @ObservedObject var surface: LiveSurfaceModel
+  /// The live stage shows the browser. Otherwise this does nothing.
+  let active: Bool
+  let key: String
+  let inControl: Bool
+  let update: () -> Void
+  let onControlLost: (LiveSurfaceModel.ControlLoss) -> Void
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: key, initial: true) { _, _ in if active { update() } }
+      .onChange(of: inControl) { _, controls in
+        guard active else { return }
+        if controls {
+          if surface.showsLive { surface.takeControl() }
+        } else {
+          surface.endControl()
+        }
+      }
+      // The video came while an older kind of control was on.
+      .onChange(of: surface.showsLive) { _, live in
+        if active, live, inControl { surface.takeControl() }
+      }
+      .onAppear { surface.onControlLost = onControlLost }
+      // The closure holds the sheet, and with it the model.
+      .onDisappear { surface.onControlLost = nil }
+  }
 }
 
 /// Ceiling on one live frame. These are JPEGs a few hundred KB at most; the cap

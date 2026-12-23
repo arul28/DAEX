@@ -237,7 +237,10 @@ import { reportHelloRejected, reportPeerAccepted } from "./syncHelloTelemetry";
 import type { AccountAuthService } from "../account/accountAuthService";
 import type { AccountSettingsStore } from "../account/accountSettingsStore";
 import type { AccountAttestationConfig } from "../account/sharedAccountAuthService";
-import { verifyClerkAccountAttestation } from "../account/accountAttestationVerifier";
+import {
+  prewarmClerkAccountAttestationJwks,
+  verifyClerkAccountAttestation,
+} from "../account/accountAttestationVerifier";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
 import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
@@ -403,6 +406,7 @@ import {
 import { APP_CONTROL_SYNC_CONNECTION_ACTIONS } from "./appControlSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
 import type { AppleDeviceRemoteService, AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AndroidDeviceRemoteService } from "./androidRemoteCommands";
 import { prepareProductAnalyticsRemoteCommand } from "./productAnalyticsRemoteCommand";
 import type { WebhookRemoteSource } from "./webhookRemoteCommands";
@@ -1425,6 +1429,8 @@ type SyncHostServiceArgs = {
   getAppleRemoteBitrateKbpsCap?: () => number | null;
   androidDeviceService?: AndroidDeviceRemoteService | null;
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /** Live video of App Control apps and browser tabs. */
+  surfaceStreams?: SurfaceStreamService | null;
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
   getLinearIssueTracker?: () => ReturnType<typeof createLinearIssueTracker> | null;
   projectConfigService?: ReturnType<typeof createProjectConfigService>;
@@ -2258,6 +2264,10 @@ export function buildSyncHostHelloOkPayload(args: {
       // connection: the project host answers and closes it before arbitration,
       // and the projectless brain has no arbitration to replace it with.
       connectionProbe: true as const,
+      // Both sync host and brain actions handler decode inbound ADE1 binary
+      // frames (`parseSyncEnvelopeFrame`), so desktop clients may send
+      // compressed outbound envelopes without base64 JSON expansion.
+      binaryEnvelopes: true as const,
     },
   };
   const maxBytes = args.maxProjectCatalogEnvelopeBytes ?? MAX_PROJECT_CATALOG_ENVELOPE_BYTES;
@@ -2804,6 +2814,11 @@ export function planChatEventResume(
 export function createSyncHostService(args: SyncHostServiceArgs) {
   const verifyAccountAttestation = args.verifyAccountAttestation
     ?? verifyClerkAccountAttestation;
+  // Warm Clerk's JWKS eagerly at startup so the first incoming relay `hello`
+  // after boot or cloud wake does not pay a synchronous JWKS HTTPS fetch.
+  if (!args.verifyAccountAttestation && process.env.VITEST !== "true") {
+    void prewarmClerkAccountAttestationJwks(args.getAccountAttestationConfig?.());
+  }
   // Per-peer delivered-changeset watermark bookkeeping. Declared here so the
   // peer close handler and the handoff adoption path — both of which can run
   // before the helpers further down are reached — never touch a TDZ binding.
@@ -2892,6 +2907,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     linearCredentialService: args.linearCredentialService,
     getLinearIssueTracker: args.getLinearIssueTracker,
     projectConfigService: args.projectConfigService,
@@ -3225,12 +3241,38 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (accountLeaseCheckInFlight === check) accountLeaseCheckInFlight = null;
     }
   };
+  const hasUnexpiredAccountLease = (
+    status: ReturnType<typeof readExplicitAccountStatus>,
+  ): boolean =>
+    status.userId != null
+    && !status.retained
+    && status.expiresAtMs != null
+    && Number.isFinite(status.expiresAtMs)
+    && status.expiresAtMs > Date.now();
+  const resolveAccountLeaseForHello = async (): Promise<string | null> => {
+    const initialStatus = readExplicitAccountStatus();
+    applyAccountLeaseFromStatus(initialStatus);
+    const userId = initialStatus.userId;
+    if (!userId || !args.accountAuthService) return null;
+    if (initialStatus.retained) return userId;
+    if (hasUnexpiredAccountLease(initialStatus)) {
+      if (accountLeaseContinuityUserId !== userId) {
+        seedAccountContinuity(userId, initialStatus.expiresAtMs);
+      }
+      if (initialStatus.expiresAtMs! - Date.now() <= 2 * 60_000) {
+        void refreshAccountLease().catch(() => undefined);
+      }
+      return userId;
+    }
+    return await refreshAccountLease();
+  };
   const captureAccountAuthorization = async (): Promise<{
     userId: string;
     generation: number;
   } | null> => {
-    const userId = await refreshAccountLease();
-    return userId ? { userId, generation: accountLeaseGeneration } : null;
+    const userId = await resolveAccountLeaseForHello();
+    if (!userId) return null;
+    return { userId, generation: accountLeaseGeneration };
   };
 
   const installRelayAuthorization = (
@@ -9279,7 +9321,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           }
           const pairingAccountOwner = toOptionalString(authenticatedPairingRecord.accountOwnerUserId);
           if (pairingAccountOwner) {
-            const currentOwner = await refreshAccountLease();
+            const currentOwner = await resolveAccountLeaseForHello();
             if (!isPeerLifecycleCurrent(peer, lifecycleGeneration)) return true;
             if (currentOwner !== pairingAccountOwner) {
               // A LAN client rejected here sees only "authentication"; the

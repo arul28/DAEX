@@ -38,7 +38,8 @@ export function isBotsScopeRootPath(rootPath: string | null | undefined): boolea
  * The lane commands a scout's tools take over sync, through the one runtime
  * command `bots.toolCall { botId, action, args }`. A home with no project open
  * serves them too, and each runs the lane's own handler on the scout's screen,
- * browser tabs and take-overs. The live picture is `bots.screenSubscribe`.
+ * browser tabs and take-overs. The live picture of its screen is
+ * `bots.screenSubscribe`; of a tab, the lane's own ticket and control grant.
  * The iPhone's `botToolCallActions` names the ones it sends.
  */
 export const BOT_TOOL_ACTIONS = [
@@ -62,6 +63,8 @@ export const BOT_TOOL_ACTIONS = [
   "workTools.noteWatching",
   "workTools.readBrowserTabFrame",
   "workTools.sendBrowserTabInput",
+  "workTools.browserStreamTicket",
+  "workTools.browserControlGrant",
   "workTools.closeBrowserTab",
   "workTools.listHolds",
   "workTools.takeOver",

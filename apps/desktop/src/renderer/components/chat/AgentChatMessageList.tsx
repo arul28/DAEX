@@ -2458,7 +2458,7 @@ function WorkingIndicator({
           aria-expanded={activityOpen}
           aria-label={`${activityOpen ? "Hide" : "Show"} activity from the active turn`}
           onClick={() => setActivityOpen((open) => !open)}
-          className="flex max-w-full items-center rounded-md py-0.5 text-left transition-colors hover:text-fg/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/40"
+          className="flex min-w-0 max-w-full items-center rounded-md py-0.5 text-left transition-colors hover:text-fg/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/40"
         >
           {status}
         </button>

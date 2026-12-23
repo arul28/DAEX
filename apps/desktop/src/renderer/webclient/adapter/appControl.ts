@@ -1,10 +1,13 @@
 /**
- * The App Control namespace for the hosted web client: watch only.
+ * The App Control namespace for the hosted web client: what a lane has
+ * attached, and its picture.
  *
  * App Control drives a local app over a CDP socket on the host, so a browser
- * tab cannot drive it. What it can do is watch: `appControl.status` says what
- * the lane has attached, and `appControl.streamSubscribe` pushes the lane's
- * throttled JPEG screencast frames as `appControl.streamFrame` envelopes.
+ * tab cannot attach, inspect or relaunch one. A host with live video shows the
+ * app and takes this person's input through `workTools.surfaceStreamTicket`
+ * (see `useLiveSurface`), and none of the frames below run. For an older host,
+ * `appControl.streamSubscribe` pushes the lane's throttled JPEG screencast
+ * frames as `appControl.streamFrame` envelopes, to watch only.
  *
  * The desktop's App Control panel reads `getStatus` and listens on `onEvent`
  * for `frame` and session events. This namespace gives it the same shapes:
@@ -20,7 +23,7 @@
  * - the newest frame per lane stays cached after the subscription ends, so a
  *   view that mounts again paints it at once through `getLatestFrame`;
  * - the reads the panel makes while a session is connected answer empty, and
- *   every call that would drive the app rejects with a clear message.
+ *   every call that needs the host's own CDP socket rejects with a clear message.
  *
  * `streamSubscribe` / `streamUnsubscribe` / `onStreamFrame` / `onStreamEnded`
  * / `supportsLiveStream` are web-only members for a view that manages its own
@@ -53,7 +56,7 @@ const RESUBSCRIBE_DELAY_MS = 1_500;
 /** Lanes whose newest picture is kept; the one used longest ago goes first. */
 const LATEST_FRAME_LANES = 8;
 
-const WATCH_ONLY_MESSAGE = "App Control runs on the desktop. From here you can only watch it.";
+const HOST_ONLY_MESSAGE = "This part of App Control works only in the desktop app.";
 
 export type AppControlStreamSubscribeArgs = {
   laneId: string;
@@ -136,8 +139,8 @@ function newSubscriptionId(): string {
   return `web-app-control-${random}`;
 }
 
-function rejectWatchOnly(): Promise<never> {
-  return Promise.reject(new Error(WATCH_ONLY_MESSAGE));
+function rejectHostOnly(): Promise<never> {
+  return Promise.reject(new Error(HOST_ONLY_MESSAGE));
 }
 
 export function createAppControlNamespace(infra: AdapterInfra): AppControlWebApi {
@@ -477,24 +480,24 @@ export function createAppControlNamespace(infra: AdapterInfra): AppControlWebApi
     listArtifacts: async () => [],
     listDevices: async () => [],
     // Everything below needs the app's CDP socket on the host.
-    getSnapshot: rejectWatchOnly,
-    listDrivers: rejectWatchOnly,
-    observe: rejectWatchOnly,
-    screenshot: rejectWatchOnly,
-    inspectPoint: rejectWatchOnly,
-    selectPoint: rejectWatchOnly,
-    launch: rejectWatchOnly,
-    launchInTerminal: rejectWatchOnly,
-    connect: rejectWatchOnly,
-    stop: rejectWatchOnly,
-    focusWindow: rejectWatchOnly,
-    minimizeWindow: rejectWatchOnly,
-    click: rejectWatchOnly,
-    typeText: rejectWatchOnly,
-    scroll: rejectWatchOnly,
-    dispatchKey: rejectWatchOnly,
-    attachToTarget: rejectWatchOnly,
-    windows: rejectWatchOnly,
-    switchWindow: rejectWatchOnly,
+    getSnapshot: rejectHostOnly,
+    listDrivers: rejectHostOnly,
+    observe: rejectHostOnly,
+    screenshot: rejectHostOnly,
+    inspectPoint: rejectHostOnly,
+    selectPoint: rejectHostOnly,
+    launch: rejectHostOnly,
+    launchInTerminal: rejectHostOnly,
+    connect: rejectHostOnly,
+    stop: rejectHostOnly,
+    focusWindow: rejectHostOnly,
+    minimizeWindow: rejectHostOnly,
+    click: rejectHostOnly,
+    typeText: rejectHostOnly,
+    scroll: rejectHostOnly,
+    dispatchKey: rejectHostOnly,
+    attachToTarget: rejectHostOnly,
+    windows: rejectHostOnly,
+    switchWindow: rejectHostOnly,
   };
 }

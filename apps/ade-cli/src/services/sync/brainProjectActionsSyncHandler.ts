@@ -792,12 +792,43 @@ export function createBrainProjectActionsSyncHandler(
         : { userId: null, ownerUnknown };
     }
   };
+  const hasUnexpiredAccountLease = (
+    status: ReturnType<typeof readExplicitAccountStatus>,
+  ): boolean =>
+    status.userId != null
+    && !status.retained
+    && status.expiresAtMs != null
+    && Number.isFinite(status.expiresAtMs)
+    && status.expiresAtMs > Date.now();
+  const resolveAccountLeaseForHello = async (): Promise<{
+    userId: string | null;
+    ownerUnknown: boolean;
+  }> => {
+    const initialStatus = readExplicitAccountStatus();
+    applyExplicitAccountUserIdFromStatus(initialStatus);
+    const ownerUserId = initialStatus.userId;
+    if (!ownerUserId) return { userId: null, ownerUnknown: initialStatus.ownerUnknown };
+    if (initialStatus.retained) {
+      return { userId: ownerUserId, ownerUnknown: initialStatus.ownerUnknown };
+    }
+    if (hasUnexpiredAccountLease(initialStatus)) {
+      if (accountAuthorizationContinuityUserId !== ownerUserId) {
+        seedAccountContinuity(ownerUserId, initialStatus.expiresAtMs);
+      }
+      if (initialStatus.expiresAtMs! - Date.now() <= 2 * 60_000) {
+        void getAccountLeaseUserId().catch(() => undefined);
+      }
+      return { userId: ownerUserId, ownerUnknown: false };
+    }
+    return await getAccountLeaseUserId();
+  };
   const captureAccountAuthorization = async (): Promise<{
     userId: string;
     generation: number;
   } | null> => {
-    const { userId } = await getAccountLeaseUserId();
-    return userId ? { userId, generation: accountAuthorizationGeneration } : null;
+    const { userId } = await resolveAccountLeaseForHello();
+    if (!userId) return null;
+    return { userId, generation: accountAuthorizationGeneration };
   };
   const verifyRelayAccountProof = async (
     token: string | null | undefined,
@@ -1765,6 +1796,8 @@ export function createBrainProjectActionsSyncHandler(
               ...(controller ? { controller: true } : {}),
               ...(macDesktopStream ? { macDesktopStream } : {}),
               ...(botActionNeedsConnection(action) ? { connectionId: peer.screenConnectionId } : {}),
+              // As the project host names it: one device is one device on both.
+              attachmentOwner: JSON.stringify([null, peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
             },
           ));
           break;
@@ -2500,7 +2533,7 @@ export function createBrainProjectActionsSyncHandler(
               }
               const pairingOwner = optionalString(authenticatedPairingRecord.accountOwnerUserId);
               if (pairingOwner) {
-                const { userId: currentOwner, ownerUnknown } = await getAccountLeaseUserId();
+                const { userId: currentOwner, ownerUnknown } = await resolveAccountLeaseForHello();
                 if (!isPeerCurrent(lifecycleGeneration)) return true;
                 // Unknown ownership is not a mismatch — `null` there means
                 // "no answer", not "nobody".

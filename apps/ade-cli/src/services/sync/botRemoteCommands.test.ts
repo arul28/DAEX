@@ -62,14 +62,19 @@ describe("a scout's tools over sync", () => {
     await runBotsRemoteCommand(host, "bots.toolCall", call("macDesktop.input", { laneId: "lane-of-a-project", chatSessionId: "someone-else", x: 1, y: 2 }), own);
     expect(runTool).toHaveBeenCalledWith("macDesktop.input", { laneId: HERE, chatSessionId: "scout-chat", x: 1, y: 2 }, { connectionId: "socket-1", controller: true });
 
+    // Control of a tab's live video is one device's: which one is the pairing's word, never the call's.
+    await runBotsRemoteCommand(host, "bots.toolCall", { ...call("workTools.browserControlGrant", { tabId: "t", viewerId: "v", attachmentOwner: "forged" }), attachmentOwner: "forged" }, { ...own, attachmentOwner: "phone-1" });
+    expect(runTool).toHaveBeenLastCalledWith("workTools.browserControlGrant", expect.anything(), { connectionId: "socket-1", attachmentOwner: "phone-1", controller: true });
+
     for (const context of [{ readOnly: true, controller: true }, {}]) {
       await expect(runBotsRemoteCommand(host, "bots.toolCall", call("macDesktop.input"), context)).rejects.toThrow(/your own devices/);
+      await expect(runBotsRemoteCommand(host, "bots.toolCall", call("workTools.browserControlGrant", { tabId: "t", viewerId: "v" }), context)).rejects.toThrow(/your own devices/);
     }
     for (const action of ["chat.send", "bots.call", "files.writeText", "terminal.write", "toString", ""]) {
       await expect(runBotsRemoteCommand(host, "bots.toolCall", call(action), own)).rejects.toThrow(/isn't one of/);
     }
     await expect(runBotsRemoteCommand(host, "bots.toolCall", call("macDesktop.input", {}, ELSEWHERE), own)).rejects.toThrow(/doesn't live on this computer/);
-    expect(runTool).toHaveBeenCalledTimes(1);
+    expect(runTool).toHaveBeenCalledTimes(2);
   });
 });
 

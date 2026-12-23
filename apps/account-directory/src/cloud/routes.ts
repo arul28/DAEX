@@ -144,6 +144,7 @@ import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
+import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
@@ -204,9 +205,14 @@ import {
   channelOfComputer,
   channelTemplate,
   followAccountTrack,
+  isRollbackInFlight,
+  isUpdateOrRollbackInFlight,
+  isWakeBootUpdateInFlight,
+  needsFailedUpdateRollbackOnWake,
   readUpdateChannel,
   readUpdateTargets,
   recordBootReport,
+  rollbackFailedRestingUpdate,
   startCloudUpdate,
   updateCheckOf,
   withUpdateFacts,
@@ -1181,10 +1187,11 @@ async function wakeOrUpdateComputer(
   computer: ComputerRow,
   now: number,
   wakeReason: string,
+  waitUntil?: CloudWaitUntil,
 ): Promise<{ status: string; updated: boolean }> {
-  // Already mid-update: if coming up/running, don't issue a competing start;
+  // Already mid-update or mid-rollback: if coming up/running, don't issue a competing start;
   // if left asleep after the provider swapped the image, finish booting it.
-  if (computer.update_state === "updating") {
+  if (isUpdateOrRollbackInFlight(computer)) {
     if (AWAKE_OR_WAKING_STATUSES.has(computer.status)) {
       return { status: computer.status, updated: true };
     }
@@ -1195,6 +1202,39 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
+    // Stranded on a failed update image whose computer went to rest before rolling back:
+    // roll it back to its compatible `previous_template` instead of booting the dead image again.
+    if (needsFailedUpdateRollbackOnWake(computer)) {
+      const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
+      if (rolled.outcome === "already_in_flight") {
+        const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+        return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+      }
+      if (rolled.outcome === "rolled_back") {
+        let status = rolled.status;
+        if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+          status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+        }
+        return { status, updated: true };
+      }
+      if (rolled.outcome === "rollback_failed") {
+        const providerError = rolled.providerError;
+        if (
+          providerError
+          && (providerError.code === "instance_suspended"
+            || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
+        ) {
+          throw providerError;
+        }
+        logCloud("cloud.wake_rollback_fallback", {
+          instanceId: computer.instance_id,
+          wakeReason,
+          code: providerError?.code ?? "unknown",
+        });
+      }
+      // `blocked_db_compat`, `cooldown`, or transient `rollback_failed`: fall through to check
+      // whether a newer channel image can rescue it, or fall back to a normal wake.
+    }
     const targets = await readUpdateTargets(env);
     await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
@@ -1206,6 +1246,7 @@ async function wakeOrUpdateComputer(
           target,
           expectsReport: true,
           now,
+          waitUntil,
           onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
         });
       } catch (error) {
@@ -2028,7 +2069,7 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   const reason = body.cause === "machine_call" ? "machine_call" : "user";
   let status: string;
   try {
-    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason));
+    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason, waitUntil));
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
@@ -2075,7 +2116,7 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     reportCloudFailure("cloud.update_refused_no_template_version", { userId: computer.user_id, instanceId: computer.instance_id, channel });
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
-  if (computer.update_state === "updating") return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.
@@ -2524,8 +2565,8 @@ async function buildInstancesPayload(
   };
 }
 
-async function handleList(env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
-  return json(await buildInstancesPayload(env, userId, provider));
+async function handleList(request: Request, env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
+  return await jsonWithEtag(request, await buildInstancesPayload(env, userId, provider));
 }
 
 async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
@@ -3168,7 +3209,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     check: async (computer, { outsideAgent, message }) => {
       const planRefused = await planRefusal(computer, outsideAgent, computer.multiplier_milli, message);
       if (planRefused) return planRefused;
-      const wakeUpdating = computer.update_state === "updating" && computer.update_reason === "wake";
+      const wakeUpdating = isWakeBootUpdateInFlight(computer);
       if (computer.update_state === "updating" && !wakeUpdating) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
       // A computer whose boot report didn't list `chat_queue` can't drain, and the image a
       // wake would update it to may have no drain either: the client wakes it and sends.
@@ -3196,7 +3237,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
-      if (computer.update_state === "updating" && computer.update_reason === "wake") {
+      if (isWakeBootUpdateInFlight(computer)) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to
         // drain in case its startup drain ran just before this message arrived;
@@ -3520,6 +3561,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     const freeModels = await routeFreeModels(request, path, env, caller.userId, now, waitUntil);
     if (freeModels) return freeModels;
   }
+  // DAEX Upstream (`upstream.ts`): rows and GitHub's public API only, no provider.
+  const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
+  if (upstream) return upstream;
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
   const writeBucket = writeBucketOf(path, request.method);
   if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
@@ -3656,7 +3700,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   return providerCall(async () => {
     if (path === CLOUD_PATHS.instances) {
-      if (request.method === "GET") return handleList(env, caller.userId, provider);
+      if (request.method === "GET") return handleList(request, env, caller.userId, provider);
       if (request.method === "POST") return handleCreate(request, env, caller.userId, provider, ctx);
       return notFound();
     }
