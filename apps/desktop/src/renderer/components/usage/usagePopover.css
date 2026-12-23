@@ -137,6 +137,8 @@
 
 .usage-bento-tile[data-wide="true"] {
   grid-column: 1 / -1;
+  container-type: inline-size;
+  container-name: usage-bento-wide;
 }
 
 .usage-bento-tile[data-wide="true"] .usage-bento-hit {
@@ -148,7 +150,7 @@
 }
 
 .usage-bento-tile[data-wide="true"] .usage-bento-hero {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   justify-content: flex-start;
   gap: 14px;
@@ -165,6 +167,7 @@
   min-height: 0;
   min-width: 0;
   flex: 0 1 auto;
+  max-width: 55%;
 }
 
 /* When a full-width tile also carries secondary window pills (e.g. Antigravity's
@@ -189,9 +192,37 @@
 
 .usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) > .usage-bento-foot {
   flex: 1 0 100%;
+  max-width: none;
   min-height: 21px;
   padding-top: 6px;
   border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent);
+}
+
+/* On narrow popovers, stack full-width tiles vertically so a status pill and
+   caret in the footer never compete with the hero or get squeezed. */
+@container usage-bento-wide (max-width: 340px) {
+  .usage-bento-tile[data-wide="true"] .usage-bento-hit,
+  .usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 6px;
+    padding: 4px 10px 8px;
+  }
+
+  .usage-bento-tile[data-wide="true"] .usage-bento-hit > .usage-bento-hero,
+  .usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) > .usage-bento-hero {
+    flex: none;
+  }
+
+  .usage-bento-tile[data-wide="true"] .usage-bento-hit > .usage-bento-foot,
+  .usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) > .usage-bento-foot {
+    flex: none;
+    max-width: none;
+    min-height: 21px;
+    padding-top: 6px;
+    border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent);
+  }
 }
 
 .usage-bento-tile:hover {
