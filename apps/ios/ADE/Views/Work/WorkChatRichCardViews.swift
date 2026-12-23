@@ -1867,12 +1867,10 @@ struct WorkTurnErrorBlockView: View, Equatable {
       case nil:
         EmptyView()
       }
-      if card.offersModelSwitch { switchModelLink }
+      // Only where another model is a way out, as in the desktop's line: a limit.
+      if card.offersModelSwitch || resolvedCategory == "rate_limit" { switchModelLink }
       if let onRetry {
         link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
-      }
-      if !card.offersModelSwitch, authAction != .connectGitHub, resolvedCategory != workStorageReadFailedCategory {
-        switchModelLink
       }
       if !details.isEmpty {
         link(isDetailsOpen ? "Hide details" : "Details", identifier: "Work.TurnError.DetailsToggle") {

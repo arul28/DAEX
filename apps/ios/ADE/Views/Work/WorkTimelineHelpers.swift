@@ -1880,7 +1880,13 @@ private func mergedWorkSubagentSnapshot(
   remote: WorkSubagentSnapshot,
   local: WorkSubagentSnapshot
 ) -> WorkSubagentSnapshot {
-  WorkSubagentSnapshot(
+  // An older computer lists a helper on another one as stopped by its own
+  // restart. The chat knows better (`workSubagentEventIsUntrue`).
+  if remote.status == .stopped, local.status.isOpen, local.childMachineName != nil,
+     workRestartStopReasons.contains(where: { remote.latestSummary == "Stopped: \($0)" }) {
+    return local
+  }
+  return WorkSubagentSnapshot(
     taskId: remote.taskId,
     agentId: remote.agentId ?? local.agentId,
     agentType: local.agentType ?? remote.agentType,
@@ -4383,7 +4389,7 @@ func buildWorkEventCards(
   // them (desktop `dropTodoRowsCoveredByPlan`).
   var todoCardIdsByTurn: [String: [String]] = [:]
   let terminalDoneTurnIds = workTerminalDoneTurnIds(from: transcript)
-  let errorWordsByTurn = workErrorWordsByTurn(from: transcript)
+  let errorTextsByTurn = workErrorTextsByTurn(from: transcript)
   // A turn-health card an action already settled (`recovered`) gives way to
   // its receipt; a card the turn raised after that (Keep waiting, then quiet
   // again) is a new one and stays.
@@ -4525,7 +4531,7 @@ func buildWorkEventCards(
       if foldedResolutionItemIds.contains(itemId) { continue }
       guard ribbonedResolutionItemIds.insert(itemId).inserted else { continue }
     }
-    if redundantWorkTerminalStatus(envelope.event, terminalDoneTurnIds: terminalDoneTurnIds, errorWordsByTurn: errorWordsByTurn) {
+    if redundantWorkTerminalStatus(envelope.event, terminalDoneTurnIds: terminalDoneTurnIds, errorTextsByTurn: errorTextsByTurn) {
       continue
     }
     if deliveredQueueNoticeIds.contains(envelope.id) { continue }
@@ -4829,20 +4835,23 @@ private func workTerminalDoneTurnIds(from transcript: [WorkChatEnvelope]) -> Set
   })
 }
 
-/// What each turn's error cards say, lowercased: a "failed" status that only
-/// repeats it draws no line of its own.
-private func workErrorWordsByTurn(from transcript: [WorkChatEnvelope]) -> [String: String] {
-  transcript.reduce(into: [:]) { words, envelope in
+/// What each turn's error cards say, lowercased: every text as a whole and each
+/// of its lines. A "failed" status that only repeats one draws no line of its own.
+private func workErrorTextsByTurn(from transcript: [WorkChatEnvelope]) -> [String: Set<String>] {
+  transcript.reduce(into: [:]) { texts, envelope in
     guard case .error(let message, let detail, _, let turnId, _, _) = envelope.event,
           let key = normalizedWorkTurnId(turnId) else { return }
-    words[key, default: ""] += [message, detail ?? ""].joined(separator: "\n").lowercased() + "\n"
+    for text in [message, detail ?? ""] {
+      let parts = [text] + text.components(separatedBy: .newlines)
+      texts[key, default: []].formUnion(parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+    }
   }
 }
 
 private func redundantWorkTerminalStatus(
   _ event: WorkChatEvent,
   terminalDoneTurnIds: Set<String>,
-  errorWordsByTurn: [String: String]
+  errorTextsByTurn: [String: Set<String>]
 ) -> Bool {
   guard case .status(let turnStatus, let message, let turnId) = event,
         let key = normalizedWorkTurnId(turnId)
@@ -4850,10 +4859,10 @@ private func redundantWorkTerminalStatus(
     return false
   }
   let normalizedStatus = turnStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  let errorWords = normalizedStatus == "failed" ? errorWordsByTurn[key] : nil
-  guard terminalDoneTurnIds.contains(key) || errorWords != nil else { return false }
+  let errorTexts = normalizedStatus == "failed" ? errorTextsByTurn[key] : nil
+  guard terminalDoneTurnIds.contains(key) || errorTexts != nil else { return false }
   let normalizedMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-  return (normalizedMessage.isEmpty || normalizedMessage == normalizedStatus || errorWords?.contains(normalizedMessage) == true)
+  return (normalizedMessage.isEmpty || normalizedMessage == normalizedStatus || errorTexts?.contains(normalizedMessage) == true)
     && (normalizedStatus == "interrupted" || normalizedStatus == "failed")
 }
 

@@ -275,7 +275,7 @@ comment.
 - **Domain failures** show one card per tab (`SyncDomainFailureNotice`) with
   Retry. Failed turns show an instruction card, never "Error". One turn has one
   card, also when no `done` came, and the same stop again counts up on it
-  (`workFoldRepeatedErrorCards`). `storage_read_failed` offers Retry only.
+  (`workFoldRepeatedErrorCards`). "Switch model" shows only for a limit, as on the desktop.
 - `ADETailscaleOffHintCard` shows only when turning Tailscale on is the one fix
   (`syncShouldShowTailscaleOffHint`: tailnet route saved, no `utun*` tailnet
   address, no relay candidate, not connected).
