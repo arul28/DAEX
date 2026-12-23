@@ -13079,7 +13079,7 @@ function AgentChatPaneContent({
     // session is already running, and switching chats and back (the clear above
     // is unconditional). Ask what is actually running instead of waiting for an
     // event that already fired.
-    void api.getStatus(chatRuntimePinRef.current).then((simulatorStatus) => {
+    void api.getStatus(chatRuntimePinRef.current, { known: true }).then((simulatorStatus) => {
       if (cancelled) return;
       const session = simulatorStatus?.activeSession ?? null;
       if (!session) return;

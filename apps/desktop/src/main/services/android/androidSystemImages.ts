@@ -293,7 +293,7 @@ export function createAndroidSystemImages(deps: AndroidSystemImagesDeps) {
         };
       }
       const root = sdk.root;
-      const installed = listAndroidSystemImages(root);
+      const installed = await listAndroidSystemImages(root);
       const emulator = sdk.tools.find((tool) => tool.id === "emulator");
       const emulatorVersion = emulator?.available ? emulator.version : null;
       const [avds, repo] = await Promise.all([
@@ -397,7 +397,7 @@ export function createAndroidSystemImages(deps: AndroidSystemImagesDeps) {
       const { pkg, archive, manifest } = offer;
       const parts = idParts(pkg.path);
       const name = imageName(parts.platform, parts.tag, parts.abi);
-      const installed = listAndroidSystemImages(root);
+      const installed = await listAndroidSystemImages(root);
       const current = installed.find((image) => sameId(image.packageId, id)) ?? null;
       const installedRevision = current ? readAndroidIniFile(path.join(current.path, "source.properties"))?.get("Pkg.Revision") ?? null : null;
       const have = parseRevision(installedRevision);
@@ -482,7 +482,7 @@ export function createAndroidSystemImages(deps: AndroidSystemImagesDeps) {
       const id = normalizeAndroidSystemImageId(args?.id);
       refuseWhileInstalling("remove the image");
       const { root } = await requireSdkRoot();
-      const installed = listAndroidSystemImages(root);
+      const installed = await listAndroidSystemImages(root);
       const image = installed.find((entry) => sameId(entry.packageId, id)) ?? null;
       if (!image) {
         throw new AndroidEmulatorFailure("ANDROID_NO_SYSTEM_IMAGE", `${id} is not installed on this machine. \`ade android sdk images --text\` lists the installed images.`);

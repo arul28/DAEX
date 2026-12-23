@@ -432,22 +432,22 @@ describe("lane backups", () => {
 
   it("work put in a lean main folder, where git doesn't look, is saved", async () => {
     const { source, origin } = seedOrigin();
-    write(source, "src/app.ts", "v1\n");
+    write(source, "src/page.txt", "v1\n");
     git(source, "add", "-A");
     git(source, "commit", "-q", "-m", "app");
     git(source, "push", "-q", "origin", BRANCH);
     const target = copyBranchClone(origin);
     git(source, "config", "daex.leanPrimary", "true");
-    git(source, "update-index", "--skip-worktree", "src/app.ts");
+    git(source, "update-index", "--skip-worktree", "src/page.txt");
     fs.rmSync(path.join(source, "src"), { recursive: true });
     const server = fakeServer();
     expect(await save(server, source)).toMatchObject({ state: "current", clean: 1 });
 
-    write(source, "src/app.ts", "v2, by hand\n");
+    write(source, "src/page.txt", "v2, by hand\n");
     expect(await save(server, source)).toMatchObject({ state: "current", saved: 1 });
     git(target, "pull", "-q", "origin", BRANCH);
     expect(await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger })).toBe("applied");
-    expect(fs.readFileSync(path.join(target, "src/app.ts"), "utf8")).toBe("v2, by hand\n");
+    expect(fs.readFileSync(path.join(target, "src/page.txt"), "utf8")).toBe("v2, by hand\n");
   }, TEST_TIMEOUT_MS);
 
   it("work under a tracked .ade folder comes back exactly, also beside the changes older builds made there; DAEX's live state stays home", async () => {

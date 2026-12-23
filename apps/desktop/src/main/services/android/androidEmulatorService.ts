@@ -6,6 +6,7 @@ import type {
   AndroidEmulatorEvent,
   AndroidEmulatorHostServiceApi,
   AndroidEmulatorStatus,
+  AndroidKnownStatus,
   AndroidLaneDevice,
   AndroidLaneDeviceStatus,
   AndroidRunningEmulator,
@@ -15,12 +16,13 @@ import type {
 } from "../../../shared/types/androidEmulator";
 import { getErrorMessage, sleep } from "../shared/utils";
 import { cloudAndroidNeedsVmMessage, cloudShapeForResources } from "../../../shared/adeCloud";
-import { listAndroidAvds, readAdeAvdLaneId, readAndroidAvd, sameAvdName } from "./androidAvds";
+import { listAndroidAvds, loadAndroidAvd, readAdeAvdLaneId, readAndroidAvd, sameAvdName } from "./androidAvds";
 import { createAndroidInspect } from "./androidInspect";
 import { createAndroidLaneMaintenance, readUseOnDevice } from "./androidLaneMaintenance";
 import { AndroidEmulatorFailure, requireLaneId } from "./androidEmulatorErrors";
 import {
   androidDiscoveryDirs,
+  loadAndroidDiscoveryFiles,
   readAndroidBootCompleted,
   readAndroidDiscoveryFiles,
   type AndroidDiscoveredEmulator,
@@ -247,6 +249,10 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     lastSdkKey = key;
     return sdk;
   };
+  const locateAdb = async (): Promise<string | null> => {
+    const located = await locateAndroidSdk({ settingPath: readSdkSettingPath(), env, platform, home });
+    return located ? androidSdkPaths(located.root, platform).adb : null;
+  };
 
   /** The SDK with adb and the emulator, or the refusal that says what is missing. */
   const requireSdk = async (needs: { emulator: boolean }): Promise<ReadyAndroidSdk> => {
@@ -305,20 +311,22 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   const runningFor = (avdName: string): AndroidDiscoveredEmulator | null =>
     discovered().find((emulator) => sameAvdName(emulator.avdName, avdName)) ?? null;
+  const runningNow = async (avdName: string): Promise<AndroidDiscoveredEmulator | null> =>
+    (await loadAndroidDiscoveryFiles(discoveryDirs)).find((emulator) => sameAvdName(emulator.avdName, avdName)) ?? null;
 
   /* ---------- lane status ---------- */
 
   const laneStatus = createAndroidLaneStatus({
     laneDevices: deps.laneDevices,
-    platform,
     peekLane: (laneId) => lanes.get(laneId),
-    readSdk: () => readSdk(),
-    runningFor,
+    avdHome: androidAvdHome(env, home),
+    locateAdb,
+    runningNow,
     asRunning,
     crashWatch,
     laneStatusFields: (avdName, startedByAde) => use.laneStatusFields(avdName, startedByAde),
     poweredOffRecord: (laneId) => maintenance.poweredOffRecord(laneId),
-    extraStatuses: (laneId, sdk) => extras.statuses(laneId, sdk),
+    extraStatuses: (laneId) => extras.statuses(laneId),
   });
 
   /** P1 look: `ade android render`, drawn by a desktop window (`androidRender.ts`). */
@@ -400,6 +408,8 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     slots,
     emit,
     runningFor,
+    runningNow,
+    locateAdb,
     asRunning,
     bootedNow,
     requireSdk,
@@ -727,10 +737,6 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   /** Running emulators the project's state files (the lanes' and the extras') list as ADE's. */
   const startedHere = () => discovered().filter((emulator) => registry.owns(emulator) || extraRegistry.owns(emulator));
-  const locateAdb = () => {
-    const located = locateAndroidSdk({ settingPath: readSdkSettingPath(), env, platform, home });
-    return located ? androidSdkPaths(located.root, platform).adb : null;
-  };
   const use = createAndroidEmulatorUse({
     lifecycle,
     laneDevices: deps.laneDevices,
@@ -756,7 +762,10 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       return emulator && ownsEmulator(emulator) ? emulator : null;
     },
     startedHere,
-    describe: (avdName) => ({ adbPath: locateAdb(), guestRamMb: readAndroidAvd(androidAvdHome(env, home), avdName)?.ramMb ?? null }),
+    describe: async (avdName) => ({
+      adbPath: await locateAdb(),
+      guestRamMb: (await loadAndroidAvd(androidAvdHome(env, home), avdName))?.ramMb ?? null,
+    }),
     serialize,
     stopIdleLocked: rows.stopIdleLocked,
     stopIdleExtra: (laneId, extra, idleMinutes, check) => extras.stopIdle(laneId, extra, idleMinutes, check),
@@ -1036,18 +1045,13 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     installSystemImage: systemImages.installSystemImage,
     removeSystemImage: systemImages.removeSystemImage,
 
-    async getStatus(args) {
-      const sdk = await readSdk();
+    getStatus: (async (args?: { laneId?: string | null; known?: boolean }): Promise<AndroidEmulatorStatus | AndroidKnownStatus> => {
       const laneId = args?.laneId?.trim() || null;
-      const status: AndroidEmulatorStatus = {
-        platformSupported,
-        unsupportedReason,
-        sdk,
-        lane: laneId ? await laneStatus(laneId, sdk) : null,
-        capabilities: await agent.capabilities(sdk),
-      };
-      return status;
-    },
+      const lane = laneId ? await laneStatus(laneId) : null;
+      if (args?.known === true) return { platformSupported, unsupportedReason, lane };
+      const sdk = await readSdk();
+      return { platformSupported, unsupportedReason, sdk, lane, capabilities: await agent.capabilities(sdk) };
+    }) as AndroidEmulatorHostServiceApi["getStatus"],
 
     ...inventory.api,
 
@@ -1068,7 +1072,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
         // ADE never stops an emulator it did not start, so it has nothing to
         // pin; without a lifecycle nothing stops it either. The status says so
         // (`keepRunning: null`).
-        if (ownsEmulator(emulator)) use.setKeepRunning(laneId, device.avdName, args.keepRunning);
+        if (ownsEmulator(emulator)) await use.setKeepRunning(laneId, device.avdName, args.keepRunning);
         return emitDeviceState(laneId);
       });
     },

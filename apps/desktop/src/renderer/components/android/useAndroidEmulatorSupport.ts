@@ -7,7 +7,7 @@ import { useDeviceMachinePin } from "../apple/useDeviceMachinePin";
  *
  * One `androidEmulator.getStatus` per machine, cached for the life of the
  * renderer, never a poller: `platformSupported` is a property of the host's OS
- * and CPU. The SDK half of the answer is NOT cached here and is not part of
+ * and CPU, so the read asks for what is known and no SDK is looked at. The SDK half of the answer is NOT cached here and is not part of
  * the gate, because a missing SDK keeps the tool (the panel shows the setup
  * card) and the panel re-reads it on use.
  *
@@ -66,7 +66,7 @@ export function useAndroidEmulatorSupport(args: {
       const machinePin = pinRef.current;
       if (!machinePin) return;
       void api
-        .getStatus({}, machinePin)
+        .getStatus({ known: true }, machinePin)
         .then((status) => {
           const answer: AndroidEmulatorSupport = {
             supported: status.platformSupported,

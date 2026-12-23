@@ -97,7 +97,7 @@ export type AndroidEmulatorUseDeps = {
   /** The running emulators ADE started for this project (its state file). */
   startedHere: () => AndroidDiscoveredEmulator[];
   /** The adb and the guest RAM to record for an emulator taken in. */
-  describe: (avdName: string) => { adbPath: string | null; guestRamMb: number | null };
+  describe: (avdName: string) => Promise<{ adbPath: string | null; guestRamMb: number | null }>;
   serialize: <T>(laneId: string, step: () => Promise<T>) => Promise<T>;
   /** Stops the lane's emulator as idle and says so (`poweredOff`); the caller holds the lane's queue. */
   stopIdleLocked: (laneId: string, device: AndroidLaneDevice, idleMinutes: number) => Promise<void>;
@@ -196,13 +196,15 @@ export function createAndroidEmulatorUse(deps: AndroidEmulatorUseDeps) {
    * upgrade with emulators running) are taken in as they run, with a fresh
    * idle clock, so they stop when idle like any other.
    */
-  const adoptUnrecordedEmulators = (): void => {
+  const adoptUnrecordedEmulators = async (): Promise<void> => {
     if (!lifecycle) return;
     for (const emulator of deps.startedHere()) {
       if (lifecycle.recordFor(emulator.avdName)) continue;
       const laneId = deps.laneDevices.holder(emulator.avdName);
       if (!laneId) continue;
-      const described = deps.describe(emulator.avdName);
+      const described = await deps.describe(emulator.avdName);
+      // Another call may have taken it in during the read.
+      if (lifecycle.recordFor(emulator.avdName)) continue;
       lifecycle.recordLaunch({
         avdName: emulator.avdName,
         consolePort: emulator.consolePort,
@@ -270,9 +272,9 @@ export function createAndroidEmulatorUse(deps: AndroidEmulatorUseDeps) {
     },
 
     /** "Keep running" on or off for a running emulator ADE started. */
-    setKeepRunning(laneId: string, avdName: string, keepRunning: boolean): void {
+    async setKeepRunning(laneId: string, avdName: string, keepRunning: boolean): Promise<void> {
       if (!lifecycle) return;
-      if (!lifecycle.recordFor(avdName)) adoptUnrecordedEmulators();
+      if (!lifecycle.recordFor(avdName)) await adoptUnrecordedEmulators();
       if (lifecycle.setPinned(avdName, keepRunning)) logger?.info("android.keep_running_set", { laneId, avdName, keepRunning });
     },
 

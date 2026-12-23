@@ -56,21 +56,13 @@ function readEnv(env: AndroidEnv, name: string, platform: NodeJS.Platform): stri
   return undefined;
 }
 
-function isFile(target: string): boolean {
-  try {
-    return fs.statSync(target).isFile();
-  } catch {
-    return false;
-  }
+function isFile(target: string): Promise<boolean> {
+  return fs.promises.stat(target).then((stat) => stat.isFile(), () => false);
 }
 
-function readReleaseVersion(home: string, p: path.PlatformPath): string | null {
-  try {
-    const text = fs.readFileSync(p.join(home, "release"), "utf8");
-    return /^JAVA_VERSION="?([^"\r\n]+)"?/mu.exec(text)?.[1]?.trim() || null;
-  } catch {
-    return null;
-  }
+async function readReleaseVersion(home: string, p: path.PlatformPath): Promise<string | null> {
+  const text = await fs.promises.readFile(p.join(home, "release"), "utf8").catch(() => "");
+  return /^JAVA_VERSION="?([^"\r\n]+)"?/mu.exec(text)?.[1]?.trim() || null;
 }
 
 /** "1.8.0_392" is 8, "21.0.13" is 21; null when unknown. */
@@ -88,15 +80,11 @@ function runJavaHome(): Promise<string | null> {
   });
 }
 
-function homebrewJdkHomes(): string[] {
+async function homebrewJdkHomes(): Promise<string[]> {
   const out: string[] = [];
   for (const prefix of ["/opt/homebrew/opt", "/usr/local/opt"]) {
-    let names: string[];
-    try {
-      names = fs.readdirSync(prefix).filter((name) => /^openjdk(@\d+)?$/u.test(name));
-    } catch {
-      continue;
-    }
+    const names = (await fs.promises.readdir(prefix).catch((): string[] => []))
+      .filter((name) => /^openjdk(@\d+)?$/u.test(name));
     // `openjdk` (no suffix) is the newest; then the highest `@N`.
     const rank = (name: string) => (name === "openjdk" ? Number.MAX_SAFE_INTEGER : Number(name.split("@")[1]));
     names.sort((a, b) => rank(b) - rank(a));
@@ -112,12 +100,12 @@ async function locateUncached(env: AndroidEnv, platform: NodeJS.Platform, homeDi
   let fallback: AndroidJdk | null = null;
 
   /** A JDK at `home`, or null. Records the place either way. */
-  const probe = (home: string, source: AndroidJdkSource, label = home): AndroidJdk | null => {
-    if (!isFile(p.join(home, "bin", javaName))) {
+  const probe = async (home: string, source: AndroidJdkSource, label = home): Promise<AndroidJdk | null> => {
+    if (!await isFile(p.join(home, "bin", javaName))) {
       looked.push(`${label} (no JDK)`);
       return null;
     }
-    const version = readReleaseVersion(home, p);
+    const version = await readReleaseVersion(home, p);
     const major = javaMajorVersion(version);
     const jdk: AndroidJdk = { home, source, version };
     if (source !== "JAVA_HOME" && major !== null && major < MIN_MAJOR) {
@@ -131,7 +119,7 @@ async function locateUncached(env: AndroidEnv, platform: NodeJS.Platform, homeDi
   // 1. JAVA_HOME.
   const javaHome = readEnv(env, "JAVA_HOME", platform)?.trim();
   if (javaHome) {
-    const found = probe(javaHome, "JAVA_HOME", `JAVA_HOME=${javaHome}`);
+    const found = await probe(javaHome, "JAVA_HOME", `JAVA_HOME=${javaHome}`);
     if (found) return { jdk: found, looked };
   } else {
     looked.push("JAVA_HOME (not set)");
@@ -153,7 +141,7 @@ async function locateUncached(env: AndroidEnv, platform: NodeJS.Platform, homeDi
     studioHomes.push("/opt/android-studio/jbr", p.join(homeDir, "android-studio/jbr"), "/snap/android-studio/current/jbr");
   }
   for (const home of studioHomes) {
-    const found = probe(home, "android-studio");
+    const found = await probe(home, "android-studio");
     if (found) return { jdk: found, looked };
   }
 
@@ -161,16 +149,16 @@ async function locateUncached(env: AndroidEnv, platform: NodeJS.Platform, homeDi
     // 3. The macOS registry of installed JDKs.
     const registered = await runJavaHome();
     if (registered) {
-      const found = probe(registered, "java_home", `/usr/libexec/java_home → ${registered}`);
+      const found = await probe(registered, "java_home", `/usr/libexec/java_home → ${registered}`);
       if (found) return { jdk: found, looked };
     } else {
       looked.push("/usr/libexec/java_home (no JDK)");
     }
     // 4. Homebrew's keg-only JDKs.
-    const brewHomes = homebrewJdkHomes();
+    const brewHomes = await homebrewJdkHomes();
     if (!brewHomes.length) looked.push("Homebrew openjdk (/opt/homebrew/opt, /usr/local/opt: none)");
     for (const home of brewHomes) {
-      const found = probe(home, "homebrew");
+      const found = await probe(home, "homebrew");
       if (found) return { jdk: found, looked };
     }
   }
@@ -181,17 +169,13 @@ async function locateUncached(env: AndroidEnv, platform: NodeJS.Platform, homeDi
   for (const dir of pathValue.split(p.delimiter)) {
     if (!dir) continue;
     const candidate = p.join(dir, javaName);
-    if (!isFile(candidate)) continue;
+    if (!await isFile(candidate)) continue;
     // The macOS stub only says "Unable to locate a Java Runtime".
     if (platform === "darwin" && candidate === "/usr/bin/java") continue;
     onPath = true;
-    let real = candidate;
-    try {
-      real = fs.realpathSync(candidate);
-    } catch {
-      // Keep the PATH entry.
-    }
-    const found = probe(p.dirname(p.dirname(real)), "path", `${candidate} on PATH`);
+    // A link that cannot be followed keeps the PATH entry.
+    const real = await fs.promises.realpath(candidate).catch(() => candidate);
+    const found = await probe(p.dirname(p.dirname(real)), "path", `${candidate} on PATH`);
     if (found) return { jdk: found, looked };
   }
   if (!onPath) looked.push(platform === "darwin" ? "java on PATH (only the macOS stub /usr/bin/java)" : "java on PATH (none)");

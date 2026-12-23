@@ -21,6 +21,12 @@ import { BRAND } from "../../../shared/brand";
  * `stat`s and small file reads; the one process, `emulator -accel-check`, is
  * cached per emulator binary.
  *
+ * The reads never block: the SDK can sit on a disk that is slow the first
+ * time (a cloud computer's image after a restart), and a blocking read there
+ * holds up the whole brain. One read at a time, so a slow disk does not take
+ * every file thread. Only someone who opens or uses the Android tool should
+ * start a scan; a chat on screen asks for `known` (`getStatus`).
+ *
  * Node built-ins only, so it runs under `tsx` on a machine with no
  * `node_modules`.
  */
@@ -57,20 +63,18 @@ export function readAndroidIniFile(filePath: string): Map<string, string> | null
   }
 }
 
-function isDirectory(target: string): boolean {
-  try {
-    return fs.statSync(target).isDirectory();
-  } catch {
-    return false;
-  }
+/** `readAndroidIniFile` without blocking. */
+export async function loadAndroidIniFile(filePath: string): Promise<Map<string, string> | null> {
+  const text = await fs.promises.readFile(filePath, "utf8").catch(() => null);
+  return text === null ? null : parseAndroidIni(text);
 }
 
-function isFile(target: string): boolean {
-  try {
-    return fs.statSync(target).isFile();
-  } catch {
-    return false;
-  }
+function isDirectory(target: string): Promise<boolean> {
+  return fs.promises.stat(target).then((stat) => stat.isDirectory(), () => false);
+}
+
+function isFile(target: string): Promise<boolean> {
+  return fs.promises.stat(target).then((stat) => stat.isFile(), () => false);
 }
 
 /** The platform's default SDK folder, the one Android Studio installs to. */
@@ -95,8 +99,11 @@ const LINUX_SYSTEM_SDK_ROOTS = ["/opt/android-sdk", "/usr/lib/android-sdk"] as c
  * A folder that holds at least one SDK part. An env var left pointing at a
  * deleted SDK is not an answer; the next candidate is tried instead.
  */
-function looksLikeSdkRoot(dir: string): boolean {
-  return ["platform-tools", "emulator", "system-images", "cmdline-tools"].some((part) => isDirectory(path.join(dir, part)));
+async function looksLikeSdkRoot(dir: string): Promise<boolean> {
+  for (const part of ["platform-tools", "emulator", "system-images", "cmdline-tools"]) {
+    if (await isDirectory(path.join(dir, part))) return true;
+  }
+  return false;
 }
 
 /**
@@ -108,7 +115,7 @@ function looksLikeSdkRoot(dir: string): boolean {
  * folders come last (`LINUX_SYSTEM_SDK_ROOTS`): a brain that systemd starts
  * may not get the env vars a shell profile sets.
  */
-export function locateAndroidSdk(options: AndroidSdkLocateOptions = {}): { root: string; source: AndroidSdkSource } | null {
+export async function locateAndroidSdk(options: AndroidSdkLocateOptions = {}): Promise<{ root: string; source: AndroidSdkSource } | null> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const candidates: Array<{ dir: string | null | undefined; source: AndroidSdkSource }> = [
@@ -122,39 +129,27 @@ export function locateAndroidSdk(options: AndroidSdkLocateOptions = {}): { root:
     const dir = candidate.dir?.trim();
     if (!dir) continue;
     const root = path.resolve(dir);
-    if (looksLikeSdkRoot(root)) return { root, source: candidate.source };
+    if (await looksLikeSdkRoot(root)) return { root, source: candidate.source };
   }
   return null;
 }
-
-export type AndroidSdkPaths = {
-  root: string;
-  adb: string;
-  emulator: string;
-  /** The cmdline-tools `bin` folder in use, when any is installed. */
-  cmdlineToolsBin: string | null;
-  sdkmanager: string | null;
-  avdmanager: string | null;
-};
 
 /**
  * The cmdline-tools folder: `latest` first, else the highest versioned one
  * (`cmdline-tools/19.0`), else the legacy `tools`. Returns the package folder
  * (the one with `bin` and `lib`).
  */
-export function androidCmdlineToolsDir(root: string): string | null {
+export async function androidCmdlineToolsDir(root: string): Promise<string | null> {
   const base = path.join(root, "cmdline-tools");
-  if (isDirectory(path.join(base, "latest", "bin"))) return path.join(base, "latest");
-  let versions: string[] = [];
-  try {
-    versions = fs.readdirSync(base).filter((name) => /^\d+(\.\d+)*$/u.test(name) && isDirectory(path.join(base, name, "bin")));
-  } catch {
-    // No cmdline-tools folder.
+  if (await isDirectory(path.join(base, "latest", "bin"))) return path.join(base, "latest");
+  const versions = (await fs.promises.readdir(base).catch((): string[] => []))
+    .filter((name) => /^\d+(\.\d+)*$/u.test(name))
+    .sort((a, b) => compareVersions(b, a));
+  for (const version of versions) {
+    if (await isDirectory(path.join(base, version, "bin"))) return path.join(base, version);
   }
-  versions.sort((a, b) => compareVersions(b, a));
-  if (versions[0]) return path.join(base, versions[0]);
   const legacy = path.join(root, "tools");
-  return isDirectory(path.join(legacy, "bin")) ? legacy : null;
+  return await isDirectory(path.join(legacy, "bin")) ? legacy : null;
 }
 
 function compareVersions(a: string, b: string): number {
@@ -167,25 +162,18 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** The binaries ADE runs, with Windows' `.exe` and `.bat` suffixes. */
-export function androidSdkPaths(root: string, platform: NodeJS.Platform = process.platform): AndroidSdkPaths {
+/** The binaries ADE runs, with Windows' `.exe` suffix. Names only: nothing is read. */
+export function androidSdkPaths(root: string, platform: NodeJS.Platform = process.platform): { adb: string; emulator: string } {
   const exe = platform === "win32" ? ".exe" : "";
-  const bat = platform === "win32" ? ".bat" : "";
-  const cmdline = androidCmdlineToolsDir(root);
-  const bin = cmdline ? path.join(cmdline, "bin") : null;
   return {
-    root,
     adb: path.join(root, "platform-tools", `adb${exe}`),
     emulator: path.join(root, "emulator", `emulator${exe}`),
-    cmdlineToolsBin: bin,
-    sdkmanager: bin ? path.join(bin, `sdkmanager${bat}`) : null,
-    avdmanager: bin ? path.join(bin, `avdmanager${bat}`) : null,
   };
 }
 
 /** `Pkg.Revision` from a package's `source.properties` (`37.1.11`). */
-function androidPackageRevision(packageDir: string): string | null {
-  return readAndroidIniFile(path.join(packageDir, "source.properties"))?.get("Pkg.Revision") ?? null;
+async function androidPackageRevision(packageDir: string): Promise<string | null> {
+  return (await loadAndroidIniFile(path.join(packageDir, "source.properties")))?.get("Pkg.Revision") ?? null;
 }
 
 /**
@@ -232,14 +220,14 @@ function androidHostAbi(machine: string = typeof os.machine === "function" ? os.
  * A folder counts once it has a `source.properties` (sdkmanager writes it
  * last, so a half-finished download is not listed). Newest API first.
  */
-export function listAndroidSystemImages(root: string): AndroidSystemImage[] {
+export async function listAndroidSystemImages(root: string): Promise<AndroidSystemImage[]> {
   const base = path.join(root, "system-images");
   const images: AndroidSystemImage[] = [];
-  for (const platformDir of safeReaddir(base)) {
-    for (const tag of safeReaddir(path.join(base, platformDir))) {
-      for (const abi of safeReaddir(path.join(base, platformDir, tag))) {
+  for (const platformDir of await subfolders(base)) {
+    for (const tag of await subfolders(path.join(base, platformDir))) {
+      for (const abi of await subfolders(path.join(base, platformDir, tag))) {
         const dir = path.join(base, platformDir, tag, abi);
-        const props = readAndroidIniFile(path.join(dir, "source.properties"));
+        const props = await loadAndroidIniFile(path.join(dir, "source.properties"));
         if (!props) continue;
         const apiFromProps = Number(props.get("AndroidVersion.ApiLevel"));
         const apiFromFolder = Number(/^android-(\d+)/u.exec(platformDir)?.[1]);
@@ -258,12 +246,9 @@ export function listAndroidSystemImages(root: string): AndroidSystemImage[] {
   return images.sort((a, b) => b.apiLevel - a.apiLevel || a.packageId.localeCompare(b.packageId));
 }
 
-function safeReaddir(dir: string): string[] {
-  try {
-    return fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-  } catch {
-    return [];
-  }
+async function subfolders(dir: string): Promise<string[]> {
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch((): fs.Dirent[] => []);
+  return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
 }
 
 /**
@@ -329,7 +314,7 @@ function runAccelCheck(emulatorPath: string): Promise<AccelCheckResult> {
 async function readAndroidAcceleration(emulatorPath: string, options: { force?: boolean; recheckUnusableAfterMs?: number } = {}): Promise<AndroidAcceleration> {
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(emulatorPath);
+    stat = await fs.promises.stat(emulatorPath);
   } catch {
     return { kind: null, usable: false, detail: "The Android emulator is not installed." };
   }
@@ -394,7 +379,7 @@ export async function readAndroidSdkStatus(options: AndroidSdkStatusOptions = {}
   const hostAbi = androidHostAbi();
   const avdHome = androidAvdHome(env, home);
   const checkedAt = new Date().toISOString();
-  const located = locateAndroidSdk({ ...options, env, platform, home });
+  const located = await locateAndroidSdk({ ...options, env, platform, home });
   if (!located) {
     return {
       found: false,
@@ -408,32 +393,34 @@ export async function readAndroidSdkStatus(options: AndroidSdkStatusOptions = {}
     };
   }
   const paths = androidSdkPaths(located.root, platform);
-  const adbFound = isFile(paths.adb);
-  const emulatorFound = isFile(paths.emulator);
-  const cmdlineDir = paths.cmdlineToolsBin ? path.dirname(paths.cmdlineToolsBin) : null;
-  const images = listAndroidSystemImages(located.root);
+  const adbFound = await isFile(paths.adb);
+  const emulatorFound = await isFile(paths.emulator);
+  const cmdlineDir = await androidCmdlineToolsDir(located.root);
+  const sdkmanager = cmdlineDir ? path.join(cmdlineDir, "bin", `sdkmanager${platform === "win32" ? ".bat" : ""}`) : null;
+  const sdkmanagerFound = sdkmanager !== null && await isFile(sdkmanager);
+  const images = await listAndroidSystemImages(located.root);
   const hostImages = images.filter((image) => image.abi === hostAbi);
   const tools: AndroidSdkTool[] = [
     {
       id: "platform-tools",
       available: adbFound,
       path: adbFound ? paths.adb : null,
-      version: adbFound ? androidPackageRevision(path.join(located.root, "platform-tools")) : null,
+      version: adbFound ? await androidPackageRevision(path.join(located.root, "platform-tools")) : null,
       detail: adbFound ? null : "Android SDK Platform-Tools (adb) is not installed.",
     },
     {
       id: "emulator",
       available: emulatorFound,
       path: emulatorFound ? paths.emulator : null,
-      version: emulatorFound ? androidPackageRevision(path.join(located.root, "emulator")) : null,
+      version: emulatorFound ? await androidPackageRevision(path.join(located.root, "emulator")) : null,
       detail: emulatorFound ? null : "The Android Emulator package is not installed.",
     },
     {
       id: "cmdline-tools",
-      available: Boolean(paths.sdkmanager && isFile(paths.sdkmanager)),
-      path: paths.sdkmanager && isFile(paths.sdkmanager) ? paths.sdkmanager : null,
-      version: cmdlineDir ? androidPackageRevision(cmdlineDir) : null,
-      detail: paths.sdkmanager && isFile(paths.sdkmanager) ? null : `Android SDK Command-line Tools are not installed. ${BRAND.NAME} reads the hardware profiles from them (or from Android Studio); without either it can only use AVDs you already have.`,
+      available: sdkmanagerFound,
+      path: sdkmanagerFound ? sdkmanager : null,
+      version: cmdlineDir ? await androidPackageRevision(cmdlineDir) : null,
+      detail: sdkmanagerFound ? null : `Android SDK Command-line Tools are not installed. ${BRAND.NAME} reads the hardware profiles from them (or from Android Studio); without either it can only use AVDs you already have.`,
     },
     {
       id: "system-image",

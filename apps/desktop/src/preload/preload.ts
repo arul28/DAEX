@@ -1362,6 +1362,7 @@ import type {
   AppleRecordStopArgs,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   MacDesktopActionResult,
   MacDesktopClaimArgs,
   MacDesktopClickArgs,
@@ -2014,10 +2015,12 @@ const agentChatSummaryCache =
   );
 
 const iosSimulatorStatusCache = createKeyedShortIpcCache<IosSimulatorStatus>(
-  () =>
-    callProjectRuntimeActionOr("ios_simulator", "getStatus", {}, () =>
-      iosSimulatorLocalFallback("getStatus", () => ipcRenderer.invoke(IPC.iosSimulatorGetStatus)),
-    ),
+  (key) => {
+    const args = parseBoundReadCacheArgs<Pick<IosSimulatorStatusArgs, "known">>(key, {});
+    return callProjectRuntimeActionOr("ios_simulator", "getStatus", { args }, () =>
+      iosSimulatorLocalFallback("getStatus", () => ipcRenderer.invoke(IPC.iosSimulatorGetStatus, args)),
+    );
+  },
   2_000,
 );
 
@@ -11643,15 +11646,16 @@ const adeBridge = {
   iosSimulator: {
     getStatus: async (
       pin?: OpenProjectBinding | null,
+      args: Pick<IosSimulatorStatusArgs, "known"> = {},
     ): Promise<IosSimulatorStatus> =>
       pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
-            {},
+            { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus")),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
     listDevices: async (
       pin?: OpenProjectBinding | null,
     ): Promise<IosSimulatorDevice[]> =>

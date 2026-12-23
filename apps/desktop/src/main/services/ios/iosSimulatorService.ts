@@ -189,7 +189,7 @@ import {
 } from "../../../shared/appleDeviceSettings";
 import type { AppleLiveTouchSample } from "./appleStreamLiveInput";
 import { createAppleWindowControl } from "./appleWindowControl";
-import { commandExistsCached } from "../ai/utils";
+import { commandExistsCached, prewarmCommandExists } from "../ai/utils";
 import type { Logger } from "../logging/logger";
 import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
@@ -5117,12 +5117,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  const computeStatus = async (runtime: LaneRuntime): Promise<IosSimulatorStatus> => {
+  /** The lane has a simulator of its own, or a session on one: only then does its status need the device list. */
+  const usesSimulator = (runtime: LaneRuntime): boolean => Boolean(
+    runtime.activeSession
+      || hub(runtime).getDeviceSession()
+      || (runtime.key && laneDevices.list().some((device) => device.laneId === runtime.key)),
+  );
+
+  const computeStatus = async (runtime: LaneRuntime, options: { listDevices: boolean } = { listDevices: true }): Promise<IosSimulatorStatus> => {
     const isDarwin = process.platform === "darwin";
+    // The first look for Xcode's tools is a login shell: not on the event loop.
+    if (isDarwin && commandExistsProbe === commandExistsCached) await prewarmCommandExists(["xcrun", "xcodebuild"]);
     const tools = buildToolStatuses();
     // A listing that failed says nothing about the devices, so the last good
     // one stands and no device is reported as powered off.
-    const listed = isDarwin
+    const listed = isDarwin && options.listDevices
       ? await listDevices().catch((error: unknown) => {
         // Once per outage: this read sits on a polled status.
         if (!runtime.deviceListingFailed) {
@@ -5135,7 +5144,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return null;
       })
       : [];
-    if (listed) {
+    if (listed && options.listDevices) {
       runtime.lastListedDevices = listed;
       runtime.deviceListingFailed = false;
     }
@@ -5197,6 +5206,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
   const getStatus = async (statusArgs: IosSimulatorStatusArgs = {}): Promise<IosSimulatorStatus> => {
     const runtime = resolveRuntime(statusArgs);
+    // Not kept for the next caller: it says nothing about the devices.
+    if (statusArgs.known === true && !usesSimulator(runtime)) return computeStatus(runtime, { listDevices: false });
     const status = await readStatus(runtime);
     const report = webKitWarnings.get(runtime);
     if (!report || report.udid !== status.activeDevice?.udid) return status;
@@ -9844,7 +9855,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(deviceArgs);
     const notices = process.platform === "darwin" ? await devicePowerOffNotices(runtime.key) : [];
     const result = await laneDevices.deviceList({
-      installed: deviceArgs.installed,
+      installed: deviceArgs.known === true && !usesSimulator(runtime) ? false : deviceArgs.installed,
       laneId: runtime.key || null,
       // Opt-in: the picker paints its list from the cheap call and asks for the
       // numbers afterwards, so a `du` over a 20 GB device store never sits in

@@ -93,6 +93,12 @@ The emulator runs on the lane's brain machine. It needs:
   none; a VM needs nested virtualization. The answer is cached per binary for
   10 minutes (30 s for a check that never answered).
 
+A look at the SDK never blocks the brain (`androidSdk.ts` uses async reads), and
+only the open tool, Settings and an agent start one. Everything that shows with a
+chat (cards, pills, the tool's place in a menu, the phone) asks
+`getStatus({ known: true })`: the lane's device and whether its emulator runs,
+from DAEX's own records and the emulator's own running files.
+
 `daex android status` and the pane report each part. A missing SDK shows the
 setup card; a non-supported OS reports `platformSupported: false`. Windows on
 Arm and Linux arm64 have no Google emulator.
@@ -461,7 +467,8 @@ a chat-bound agent is pinned to its chat's lane.
 `android.streamTicket` never boots (`ANDROID_NOT_RUNNING`); it uses the Apple
 relay on the same `/apple/stream/<ticket>` path. `android.input` `touch` takes
 up to 64 events per call. `android.status` carries `liveView`, `appCrash`,
-`recording` and the lease `owner`.
+`recording` and the lease `owner`; `sdkFound` is null unless the call asks for
+`full`, the only form that looks at the SDK.
 
 The hosted web client uses these commands (status read every 3 s while the pane
 listens and the tab is visible; SDK writes refused). The phone viewer

@@ -127,7 +127,7 @@ export function createAndroidSdkSetup(deps: AndroidSdkSetupDeps): AndroidEmulato
       }
       // A folder ADE would not find by itself becomes the machine's SDK setting once the install starts,
       // so a partial install is visible too.
-      const located = locateAndroidSdk({ settingPath: deps.settings.read(), env: deps.env, platform: deps.platform, home: deps.home });
+      const located = await locateAndroidSdk({ settingPath: deps.settings.read(), env: deps.env, platform: deps.platform, home: deps.home });
       const sameAsFound = located && path.resolve(located.root) === path.resolve(plan.sdkRoot);
       const previousSetting = deps.settings.read();
       const wantSetting = plan.sdkRootSource === "chosen" && !sameAsFound;
@@ -187,7 +187,7 @@ export function createAndroidSdkSetup(deps: AndroidSdkSetupDeps): AndroidEmulato
         return deps.getStatus();
       }
       if (!path.isAbsolute(raw)) throw new AndroidEmulatorFailure("ANDROID_SDK_PATH_INVALID", "Give the full path of the SDK folder.");
-      const located = locateAndroidSdk({ settingPath: raw, env: {}, platform: deps.platform, home: "/nonexistent-home" });
+      const located = await locateAndroidSdk({ settingPath: raw, env: {}, platform: deps.platform, home: "/nonexistent-home" });
       if (!located || located.source !== "setting") {
         throw new AndroidEmulatorFailure(
           "ANDROID_SDK_PATH_INVALID",

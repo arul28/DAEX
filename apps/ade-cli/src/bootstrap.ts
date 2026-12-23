@@ -3665,13 +3665,13 @@ export async function createAdeRuntime(args: {
         }
         if (kind === "android") {
           if (!androidEmulatorService || !laneId) return null;
-          const state = (await androidEmulatorService.getStatus({ laneId })).lane?.state ?? "none";
+          const state = (await androidEmulatorService.getStatus({ laneId, known: true })).lane?.state ?? "none";
           return state === "booted" || state === "starting"
             || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
         if (kind === "ios") {
           if (!iosSimulatorService) return null;
-          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
+          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId, known: true });
           return /booted/i.test(status.activeDevice?.state ?? "")
             || iosSimulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
