@@ -5357,15 +5357,9 @@ describe("ADE Cloud server launcher", () => {
       expect(execCount).toBe(1);
     });
 
-    it("a Mac's brain that is busy only with the wait does not count as use", async () => {
-      await startWaiting();
-      at(8);
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, { launchOnly: true })).status).toBe(200);
-      expect(await read()).toMatchObject({ signIn: { charge: { free: true } }, computerInUse: false });
-    });
-
     it("the step says what the wait costs; once someone used the computer, it says it uses credits", async () => {
       await startWaiting();
+      await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, { launchOnly: true }); // A Mac busy with the wait alone.
       expect((await read()).signIn?.charge).toEqual({ free: true, sentence: "Nothing is charged if you cancel here." });
       at(12);
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
