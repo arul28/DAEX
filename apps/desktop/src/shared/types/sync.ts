@@ -1377,7 +1377,9 @@ export type SyncMobileProjectSummary = {
   /**
    * Canonical coordinates parsed from the project's GitHub origin. Additive
    * for wire compatibility: older hosts omit both fields, while current hosts
-   * send both strings or both nulls.
+   * send both strings, or both nulls for a project that is not on GitHub. The
+   * background service leaves both out when it could not read the origin: the
+   * phone hides its PRs tab on null only.
    */
   repoOwner?: string | null;
   repoName?: string | null;
