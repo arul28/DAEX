@@ -2940,7 +2940,12 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   work-counting calls from the single wake policy (`actionWakesCloudComputer`).
 - Three minutes after the last work the brain calls
   `POST /cloud/instances/:id/idle` (with its backup report id); the provider's
-  5-minute timer is the backstop. DAEX's own background writes
+  5-minute timer is the backstop. The steps before that ask (update check, disk
+  grow, rest save, use report) ping the wake URL each minute, so the provider
+  does not end them, but only up to 10 minutes after the last work
+  (`CLOUD_REST_STEPS_PING_MS`): a sleep the server keeps refusing still ends at
+  the provider's timer. A sleep that cuts them anyway counts as a wake, and the
+  computer gets its full three minutes again. DAEX's own background writes
   (`isBackgroundAdeWrite`) and non-waking actions (`actionWakesCloudComputer(...) === null`)
   never wake or keep awake. No-op internal holds (`holdCloudWork` on empty
   message drains, read-only `pushCloudWork({ check: true })`, and cleanup saves)
