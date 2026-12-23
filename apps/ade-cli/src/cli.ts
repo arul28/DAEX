@@ -964,6 +964,7 @@ import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState }
 import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
+import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
@@ -36983,7 +36984,7 @@ async function runServe(
   const cloudWorkRunning = new Map<string, number>();
   const holdCloudWork = cloudKeepAwake && cloudKeepAwakeModule
     ? async <T>(
-        reason: string,
+        reason: CloudBusyReason,
         ttlMs: number,
         run: () => Promise<T>,
         options?: { noteUse?: boolean | ((result: T) => boolean) },
@@ -38067,6 +38068,20 @@ async function runServe(
   const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
     ? await import("./services/cloudChats/cloudRestSave")
     : null;
+  /** Reads (`check`) or pushes the work of every project on this computer. A project added meanwhile, or open but missing from the list, was not read: it counts as failed. */
+  const pushEveryProject = async (args: Omit<Parameters<typeof import("./services/power/cloudPushWork").pushCloudComputerWork>[0], "projects" | "logger">) => {
+    const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
+    const read = new Set(projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId));
+    const tally = await pushCloudComputerWork({
+      ...args,
+      projects: [...read].map((projectId) => async () => (await scopeRegistry.get(projectId)).runtime),
+      logger: headlessProjectLogger,
+    });
+    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady().map((scope) => scope.registryProjectId)];
+    const unread = new Set(here.filter((projectId) => !read.has(projectId))).size;
+    if (unread) headlessProjectLogger.warn("cloud.push_work_projects_unread", { unread });
+    return { ...tally, failed: tally.failed + unread };
+  };
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -38104,6 +38119,18 @@ async function runServe(
     // An embedded guest can't reach other machines, so it owns no moves (and
     // its chat services never sweep any).
     ...(embedded ? {} : { crossMachineHandoffTransport: () => crossMachineHandoffTransport }),
+    ...(embedded ? {} : {
+      readComputerWork: async () => {
+        const readWork = () => pushEveryProject({ check: true });
+        if (!cloudKeepAwake) return await readWork();
+        const { readComputerWorkForDelete } = await import("./services/power/cloudPushWork");
+        return await readComputerWorkForDelete({
+          // A write from another machine counts from its first moment; its hold comes only after ten seconds.
+          readBusy: async () => ({ reasons: restartWouldCut((await cloudKeepAwake.readBusyState()).reasons) }),
+          readWork,
+        });
+      },
+    }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),
     ...(embedded ? {} : { releaseRemoteWorkOfEndedChat: (event: RemoteWorkChatEnded) => releaseRemoteWorkOfEndedChat?.(event) }),
     syncRuntime: {
@@ -39553,6 +39580,7 @@ async function runServe(
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
         projects: () => projectRegistry.list().map((record) => ({
           projectId: record.projectId,
+          rootPath: record.rootPath,
           booted: () => bootedProjectRuntime(record.projectId),
           open: async () => (await scopeRegistry.get(record.projectId)).runtime,
         })),
@@ -39896,18 +39924,15 @@ async function runServe(
       remoteProviderSignIn,
       pushCloudWork: holdCloudWork
         ? async ({ check, message }: { check: boolean; message?: string | null }) => {
-            const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
             return await holdCloudWork(
               "push_work",
               10 * 60_000,
-              () => pushCloudComputerWork({
+              () => pushEveryProject({
                 check,
                 message,
                 ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
-                logger: headlessProjectLogger,
               }),
               { noteUse: !check },
             );

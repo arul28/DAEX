@@ -1,5 +1,5 @@
 import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
-import { isUnverifiedFreeAccount } from "./freePlanGithub";
+import { unverifiedFreeAccountCheck } from "./freePlanGithub";
 import { syncAdPricesInTick, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
@@ -397,6 +397,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
   const phones = await unsettledPhoneMilliByUser(env, accounts.filter((row) => row.deleted_at == null), now);
   let inJobsPromise: Promise<Set<string>> | null = null;
   const readInJobs = (): Promise<Set<string>> => (inJobsPromise ??= computersInJobs(env));
+  const isUnverifiedFree = unverifiedFreeAccountCheck(env, accounts.map((row) => row.user_id));
   await runWithConcurrency(accounts, 6, async (row) => {
     // Most accounts roll at once on the 1st: a tick does its share and leaves the rest due.
     if (row.deleted_at == null && row.period_end <= now && ++rolls > PERIOD_ROLLS_PER_TICK) return;
@@ -415,7 +416,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       if (account !== row) {
         for (const computer of owned) if (computer.awake_since != null && computer.awake_since <= now) computer.awake_since = now;
       }
-      if (await isUnverifiedFreeAccount(env, account)) {
+      if (await isUnverifiedFree(account)) {
         const charges = owned.flatMap((c) => c.awake_since == null || c.awake_since >= now ? [] :
           spendStatements(env, account.user_id, "compute", computeCostMicrosFor(now - c.awake_since,
             { type: c.type, cpu: c.cpu, memoryGb: c.memory_gb }), now, c.instance_id + ":" + c.awake_since, statusGuard(c)));

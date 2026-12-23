@@ -1195,12 +1195,10 @@ describe("laneService delete outside .daex/worktrees", () => {
           removeStarted();
           await removeHeld;
         }
+        if (gitArgs[0] === "for-each-ref") {
+          return { exitCode: 0, stdout: `refs/ade/deleted-lanes/1-lane-external\0abc\0ADE-Lane-Id: lane-external\nADE-Deleted-At: ${NOW}\n\x1e`, stderr: "" };
+        }
         return removeGit(gitArgs, opts);
-      });
-      const listGit = vi.mocked(runGitOrThrow).getMockImplementation()!;
-      vi.mocked(runGitOrThrow).mockImplementation(async (gitArgs: string[], opts?: any) => {
-        if (gitArgs[0] !== "for-each-ref") return listGit(gitArgs, opts);
-        return `refs/ade/deleted-lanes/1-lane-external\0abc\0ADE-Lane-Id: lane-external\nADE-Deleted-At: ${NOW}\n\x1e` as any;
       });
 
       const deleting = service.delete({ laneId: "lane-external", deleteBranch: false });

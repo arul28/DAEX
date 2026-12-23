@@ -142,7 +142,8 @@ export function createAndroidDeviceNamespace(
     async getStatus(args) {
       const laneId = text(record(args).laneId);
       if (!laneId) return invoke("getStatus", args);
-      const status = record(await call("android.status", { laneId, full: true }, unavailable(NO_HOST), true));
+      const known = record(args).known === true;
+      const status = record(await call("android.status", { laneId, full: true, ...(known ? { known } : {}) }, unavailable(NO_HOST), true));
       // Remembered without an event: the pane asked, so it already knows.
       laneStates.delete(laneId);
       laneStates.set(laneId, {

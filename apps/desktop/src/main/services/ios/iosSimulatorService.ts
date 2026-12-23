@@ -189,7 +189,7 @@ import {
 } from "../../../shared/appleDeviceSettings";
 import type { AppleLiveTouchSample } from "./appleStreamLiveInput";
 import { createAppleWindowControl } from "./appleWindowControl";
-import { commandExistsCached } from "../ai/utils";
+import { commandExistsCached, prewarmCommandExists } from "../ai/utils";
 import type { Logger } from "../logging/logger";
 import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
@@ -1298,6 +1298,8 @@ let spawnProcess: SpawnProcess = spawn;
 // asked again every 10 s with a synchronous login shell (about 35 ms each for
 // xcrun and xcodebuild), on the brain's loop, on a project's first status read.
 let commandExistsProbe: CommandExistsProbe = commandExistsCached;
+/** The first look for Xcode's tools is a login shell. This runs it off the event loop, so the probe above finds its answer. */
+let prewarmXcodeTools = (): Promise<void> => prewarmCommandExists(["xcrun", "xcodebuild"]);
 
 /**
  * The helper-client factory, swappable for tests.
@@ -1322,14 +1324,18 @@ export function __testSetIosSimulatorProcessHooks(hooks: {
   spawn?: SpawnProcess;
   commandExists?: CommandExistsProbe;
 }): () => void {
-  const previous = { run, spawnProcess, commandExistsProbe };
+  const previous = { run, spawnProcess, commandExistsProbe, prewarmXcodeTools };
   if (hooks.run) run = hooks.run;
   if (hooks.spawn) spawnProcess = hooks.spawn;
-  if (hooks.commandExists) commandExistsProbe = hooks.commandExists;
+  if (hooks.commandExists) {
+    commandExistsProbe = hooks.commandExists;
+    prewarmXcodeTools = async () => {};
+  }
   return () => {
     run = previous.run;
     spawnProcess = previous.spawnProcess;
     commandExistsProbe = previous.commandExistsProbe;
+    prewarmXcodeTools = previous.prewarmXcodeTools;
   };
 }
 
@@ -3785,7 +3791,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   // minute so an Xcode install is noticed without a spawn on every poll.
   let simctlMissingAt = 0;
   const listInstalledSimulators = async (): Promise<AppleInstalledSimulator[]> => {
-    if (process.platform !== "darwin" || !cachedCommandExists("xcrun")) return [];
+    if (process.platform !== "darwin") return [];
+    await prewarmXcodeTools();
+    if (!cachedCommandExists("xcrun")) return [];
     if (simctlMissingAt && Date.now() - simctlMissingAt < SIMCTL_MISSING_RECHECK_MS) return [];
     try {
       const { stdout } = await run("xcrun", ["simctl", "list", "devices", "available", "--json"], { timeoutMs: 30_000 });
@@ -5011,11 +5019,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return found;
   };
 
-  const buildToolStatuses = (): IosSimulatorToolStatus[] => {
+  const buildToolStatuses = (helperInfo: AppleHelperToolInfo): IosSimulatorToolStatus[] => {
     const isDarwin = process.platform === "darwin";
     const xcrunAvailable = isDarwin && cachedCommandExists("xcrun");
     const xcodebuildAvailable = isDarwin && cachedCommandExists("xcodebuild");
-    const helperInfo = helperToolInfo();
     const simulatorAppPath = findSimulatorApp();
     return [
       {
@@ -5065,9 +5072,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /** What `status.tools` and `status.helper` say about the vendored helper. */
   const helperToolInfo = (): AppleHelperToolInfo => {
-    if (process.platform !== "darwin") {
-      return { present: false, path: helperBinaryPath(), version: null };
-    }
+    // Looking for the binary is about a hundred file checks, for a helper only a Mac can run.
+    if (process.platform !== "darwin") return { present: false, path: "", version: null };
     // `helperClient` is read rather than created: `getStatus` runs every ~500ms
     // while the column is open, and a status poll must not be what starts a
     // subprocess.
@@ -5117,12 +5123,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  const computeStatus = async (runtime: LaneRuntime): Promise<IosSimulatorStatus> => {
+  /** The lane has a simulator of its own, or a session on one: only then does its status need the device list. */
+  const usesSimulator = (runtime: LaneRuntime): boolean => Boolean(
+    runtime.activeSession
+      || hub(runtime).getDeviceSession()
+      || (runtime.key && laneDevices.list().some((device) => device.laneId === runtime.key)),
+  );
+
+  const computeStatus = async (runtime: LaneRuntime, options: { listDevices: boolean } = { listDevices: true }): Promise<IosSimulatorStatus> => {
     const isDarwin = process.platform === "darwin";
-    const tools = buildToolStatuses();
+    if (isDarwin) await prewarmXcodeTools();
+    const helperInfo = helperToolInfo();
+    const tools = buildToolStatuses(helperInfo);
     // A listing that failed says nothing about the devices, so the last good
     // one stands and no device is reported as powered off.
-    const listed = isDarwin
+    const listed = isDarwin && options.listDevices
       ? await listDevices().catch((error: unknown) => {
         // Once per outage: this read sits on a polled status.
         if (!runtime.deviceListingFailed) {
@@ -5135,7 +5150,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return null;
       })
       : [];
-    if (listed) {
+    if (listed && options.listDevices) {
       runtime.lastListedDevices = listed;
       runtime.deviceListingFailed = false;
     }
@@ -5159,7 +5174,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // pane that polls the status must not pay a second `simctl list` for it.
     // A notice that cannot be built must not fail the status read; it is
     // logged so the failing read is not invisible.
-    const powerOffNotices = isDarwin && listed
+    const powerOffNotices = isDarwin && listed && options.listDevices
       ? await devicePowerOffNotices(runtime.key, listed).catch((error: unknown) => {
         args.logger.warn("apple.device_power_off_notices_failed", {
           laneId: runtime.key,
@@ -5178,7 +5193,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       deviceSession,
       laneDevice: laneDevice ?? null,
       laneId: runtime.laneId,
-      helper: helperToolInfo(),
+      helper: helperInfo,
       ...(powerOffNotices.length ? { deviceNotices: powerOffNotices } : {}),
       // The same redaction rule as `getStreamStatus`: the shape, never the
       // address or the token.
@@ -5197,6 +5212,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
   const getStatus = async (statusArgs: IosSimulatorStatusArgs = {}): Promise<IosSimulatorStatus> => {
     const runtime = resolveRuntime(statusArgs);
+    // A chat that names no lane gets the one busy lane's session, not a device
+    // list. Not kept for the next caller: it says nothing about the devices.
+    if (statusArgs.known === true && !(identifyRuntime(statusArgs) && usesSimulator(runtime))) {
+      return computeStatus(runtime, { listDevices: false });
+    }
     const status = await readStatus(runtime);
     const report = webKitWarnings.get(runtime);
     if (!report || report.udid !== status.activeDevice?.udid) return status;
@@ -9844,7 +9864,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(deviceArgs);
     const notices = process.platform === "darwin" ? await devicePowerOffNotices(runtime.key) : [];
     const result = await laneDevices.deviceList({
-      installed: deviceArgs.installed,
+      // The same rule as `getStatus`: a guessed lane's simulator is no reason to list.
+      installed: deviceArgs.known === true && !(identifyRuntime(deviceArgs) && usesSimulator(runtime)) ? false : deviceArgs.installed,
       laneId: runtime.key || null,
       // Opt-in: the picker paints its list from the cheap call and asks for the
       // numbers afterwards, so a `du` over a 20 GB device store never sits in

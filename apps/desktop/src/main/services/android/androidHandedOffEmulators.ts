@@ -65,9 +65,9 @@ export async function reconcileStartedEmulators(args: {
   /** Running emulators the state file lists as ADE's. */
   startedHere: () => AndroidDiscoveredEmulator[];
   /** Runs before the SDK is read: the emulators started before the owner file are taken in. */
-  takeIn: () => void;
+  takeIn: () => Promise<void>;
   /** The SDK's adb, or null without an SDK. */
-  locateAdb: () => string | null;
+  locateAdb: () => Promise<string | null>;
   isDisposed: () => boolean;
   serialize: <T>(laneId: string, step: () => Promise<T>) => Promise<T>;
   endLaneLocked: (device: AndroidLaneDevice) => Promise<object>;
@@ -91,9 +91,9 @@ export async function reconcileStartedEmulators(args: {
     .filter((laneId) => ended(laneId) && !endedLanes.some((device) => device.laneId === laneId));
   // `holder` reads both tables, so a running extra is never an orphan.
   const orphans = () => args.startedHere().filter((emulator) => args.laneDevices.holder(emulator.avdName) === null);
-  args.takeIn();
+  await args.takeIn();
   if (endedLanes.length === 0 && endedExtraLanes.length === 0 && orphans().length === 0) return false;
-  const adbPath = args.locateAdb();
+  const adbPath = await args.locateAdb();
   if (!adbPath || args.isDisposed()) return false;
   let changed = false;
   for (const device of endedLanes) {
