@@ -592,7 +592,10 @@ async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computer
     const ms = silentMs(computer, now);
     return !foundSignedOut(computer) && ms > ASK_SIGN_IN_AFTER_MS && ms <= ASK_SIGN_IN_UNTIL_MS;
   });
-  await runWithConcurrency((await unexpectedlySilent(env, silent, now)).slice(0, ASK_SIGN_IN_PER_TICK), 4, async (computer) => {
+  const due = await unexpectedlySilent(env, silent, now);
+  // Others each minute: the ones that give no answer stay in the list, and must not take every question.
+  const first = due.length > 0 ? (Math.floor(now / 60_000) * ASK_SIGN_IN_PER_TICK) % due.length : 0;
+  await runWithConcurrency([...due.slice(first), ...due.slice(0, first)].slice(0, ASK_SIGN_IN_PER_TICK), 4, async (computer) => {
     await recordIfSignedOut(env, provider, computer, now);
   });
 }
