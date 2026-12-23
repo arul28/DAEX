@@ -126,7 +126,8 @@ async function pruneReceivedFilesAsync(root: string, logger: Logger): Promise<vo
       let dirs: Array<{ name: string; at: number }>;
       try {
         const entries = await fs.promises.readdir(root, { withFileTypes: true });
-        const dirEntries = entries.filter((entry) => entry.isDirectory());
+        // Only the folders this file makes: one per call id (`remoteBrowserForwarder.ts`).
+        const dirEntries = entries.filter((entry) => entry.isDirectory() && entry.name.startsWith("bbc-"));
         const stats = await Promise.all(
           dirEntries.map(async (entry) => {
             try {

@@ -191,7 +191,6 @@ import {
   getSharedAccountAttestationConfig,
   getSharedAccountDirectoryBaseUrl,
   getSharedAccountAuthService,
-  registerAccountConfigProjectRoot,
 } from "./services/account/sharedAccountAuthService";
 import {
   AccountMachineDirectoryService,
@@ -206,7 +205,7 @@ import {
   readRelayEnabledArg,
   setMachineRelayEnabled,
 } from "./services/sync/machineConnectionRoutes";
-import { selectAccountMachine, shouldIgnoreDevelopmentAccountDirectoryUrl } from "../../desktop/src/shared/accountDirectory";
+import { selectAccountMachine } from "../../desktop/src/shared/accountDirectory";
 import { addProjectToAccount, type AccountProjectAddAnswer } from "./services/projects/accountProjectAdd";
 import type { LaneShareDirectoryAccess } from "./services/sync/laneShareGrantService";
 import { buildAccountMachineSnapshot, findMachineByMentionId } from "../../desktop/src/shared/accountMachineSnapshot";
@@ -255,7 +254,7 @@ import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock 
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
-import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
+import { snapshotNotUpdated, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 import { afterWakeSettles } from "../../desktop/src/main/services/power/wakeSettle";
 
 type HandlerEntry = {
@@ -680,7 +679,6 @@ export type MultiProjectRpcHandlerOptions = {
       cliSessions: number;
     } | null;
   };
-  registerAccountConfigRoot?: typeof registerAccountConfigProjectRoot;
   reconcileAccountOwnership?: typeof reconcileAccountOwnedMachineTrust;
 };
 
@@ -2222,6 +2220,8 @@ async function cloneRepositoryForRemoteAgent(
   cloneIntoFolder: (input: CloneProjectInput, beforeClone?: () => Promise<void>) => Promise<CloneProjectResult>,
   cloneDir?: string,
   name?: string,
+  /** Also runs `cloneIntoFolder` on a folder that is here already (a saved copy, `setUpRepositoryOnThisMachine`). */
+  refreshFound = false,
 ): Promise<ProjectRecord> {
   const identity = peerGitRemoteIdentity(originUrl);
   if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
@@ -2232,6 +2232,7 @@ async function cloneRepositoryForRemoteAgent(
       const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
       if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
     }),
+    ...(refreshFound ? { refresh: cloneIntoFolder } : {}),
   });
   const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
@@ -2295,7 +2296,12 @@ export async function setUpRepositoryOnThisMachine(
       snapshotSync: options.snapshotSync ?? null,
       onSnapshotSync: (delta) => { snapshotSyncResult = delta; },
     }),
+    undefined,
+    undefined,
+    Boolean(options.snapshotSync),
   );
+  // The folder was a project here already (a stop right after it became one, another device's copy): nobody knows how new it is.
+  if (options.snapshotSync && !freshClone && !snapshotSyncResult) snapshotSyncResult = snapshotNotUpdated("the folder was registered before the update");
   return { ...record, freshClone, ...(snapshotSyncResult ? { snapshotSync: snapshotSyncResult } : {}) };
 }
 
@@ -2329,14 +2335,6 @@ export function createMultiProjectRpcRequestHandler(
 } {
   const projectRegistry = options.projectRegistry ?? new ProjectRegistry();
   const projectRecords = options.projectRecords ?? null;
-  const registerAccountConfigRoot = options.registerAccountConfigRoot
-    ?? registerAccountConfigProjectRoot;
-  const registerAccountProjects = (): void => {
-    for (const project of projectRegistry.list({ skipOrigins: true })) {
-      registerAccountConfigRoot(project.rootPath);
-    }
-  };
-  registerAccountProjects();
   const cloneIntoFolder = machineCloneIntoFolder(options.holdCloudWork ?? null);
   const copyAnalytics = options.productAnalyticsService?.captureInternal
     ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.captureInternal?.(input); } }
@@ -2347,9 +2345,7 @@ export function createMultiProjectRpcRequestHandler(
     registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(),
     clone: cloneIntoFolder, analytics: copyAnalytics, logger: machineProjectLogger,
   });
-  const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService({
-    projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
-  });
+  const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService();
   const reconcileAccountOwnership = options.reconcileAccountOwnership
     ?? reconcileAccountOwnedMachineTrust;
   const currentAccountOwnerUserId = (): string | null => {
@@ -2360,9 +2356,7 @@ export function createMultiProjectRpcRequestHandler(
   const accountMachineDirectory = (): AccountMachineDirectoryService =>
     new AccountMachineDirectoryService(accountAuthService, {
       appVersion: options.serverVersion,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-      }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     });
   /** The account directory with this computer's account token, as the copy sync reaches it. */
   const accountProjectDirectoryAccess: LaneShareDirectoryAccess = {
@@ -2370,12 +2364,7 @@ export function createMultiProjectRpcRequestHandler(
       if (!accountAuthService.getStatus().signedIn) return null;
       return (await accountAuthService.getAccessToken(tokenOptions)).trim() || null;
     },
-    getDirectoryBaseUrl: () => {
-      const configured = getSharedAccountDirectoryBaseUrl({
-        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-      });
-      return shouldIgnoreDevelopmentAccountDirectoryUrl(configured, process.env) ? undefined : configured;
-    },
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
   };
   /** Puts a registered project on the signed-in account (`projects.addToAccount`, `projects.clone`). */
   const addRegisteredProjectToAccount = (record: ProjectRecord): Promise<AccountProjectAddAnswer> =>
@@ -4280,23 +4269,6 @@ export function createMultiProjectRpcRequestHandler(
           `account.${action} requires the cto role.`,
         );
       }
-      // Account auth commands connect with autoRegisterProject:false, so the
-      // invoking project may not be in projects.json. Register its root only as
-      // an account-config source (WITHOUT projects.add) so login and durable-token
-      // creation can resolve that project's CLERK_* secrets after a brain restart.
-      if (action === "startLogin" || action === "startDeviceLogin" || action === "createToken") {
-        const accountArgs = isRecord(params.args) ? params.args : {};
-        const accountProjectRoot =
-          typeof accountArgs.projectRoot === "string" ? accountArgs.projectRoot.trim() : "";
-        if (accountProjectRoot) {
-          // Prioritize the invoking project's root so its CLERK_* secrets win
-          // over any project registered earlier in a multi-project brain.
-          registerAccountConfigRoot(accountProjectRoot, undefined, {
-            prioritize: true,
-          });
-        }
-      }
-      registerAccountProjects();
       if (action === "showMachine") {
         // Read-only and open to every role on purpose: `ade machines show` is
         // how a chat agent reads a machine the user @-mentioned. It returns

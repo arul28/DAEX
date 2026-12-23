@@ -120,9 +120,7 @@ export async function publishMove(env: CloudEnv & { PROJECT_CHANGES?: DurableObj
     }
     captureArtifactsEvent(env, waitUntil, userId, { action: "publish_switched", storageKind }, moveId, now);
     const [project, cursor] = await Promise.all([readProject(db, userId, id), readAccountProjectsCursor(db, userId)]);
-    const notify = notifyProjectChanges(env, userId, cursor);
-    if (waitUntil) waitUntil(notify);
-    else await notify;
+    await notifyProjectChanges(env, userId, cursor, waitUntil);
     return json({ moveId, state: "switched", project, cursor, retainedPrivateSaves: move.retainedPrivateSaves });
   }
   const freeze = action === "publish/freeze";

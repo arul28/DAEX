@@ -171,9 +171,7 @@ export function resolveTrustedAccountDirectoryBaseUrl(
 
 /**
  * Development tokens are accepted only by ADE's isolated development Worker;
- * every other issuer uses the production directory. The project may select an
- * issuer, but it can never select an arbitrary bearer destination through this
- * mapping.
+ * every other issuer uses the production directory.
  */
 export function officialAccountDirectoryUrlForIssuer(
   rawIssuer: string | null | undefined,

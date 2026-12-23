@@ -416,7 +416,7 @@ import { migrateProjectAdeDirAtOpen } from "./services/projects/adeDirMigrationG
 import { repairRenamedProject } from "./services/projects/renamedFolder";
 import { repointMovedDataFolders } from "./services/projects/dataFolderRepoint";
 import { captureProblem } from "../../desktop/src/shared/sentry/capture";
-import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
+import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
 import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -498,7 +498,6 @@ import { AccountMachineDirectoryService } from "./services/account/accountMachin
 import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
-  registerAccountConfigProjectRoot,
 } from "./services/account/sharedAccountAuthService";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
@@ -964,10 +963,10 @@ let adeCodeHomeLeftoversRemoved = false;
  */
 function removeAdeCodeLeftovers(projectRoot: string, logger: Logger): void {
   if (process.env.VITEST) return;
-  const targets = [
-    path.join(resolveProjectAdeDir(projectRoot), "cache", "ade-code"),
-    path.join(resolveProjectAdeDir(projectRoot), "cache", "ade-code-clipboard"),
-  ];
+  const cacheDir = path.join(resolveProjectAdeDir(projectRoot), "cache");
+  const targets = isAtOwnPlace(projectRoot, cacheDir)
+    ? [path.join(cacheDir, "ade-code"), path.join(cacheDir, "ade-code-clipboard")]
+    : [];
   if (!adeCodeHomeLeftoversRemoved) {
     adeCodeHomeLeftoversRemoved = true;
     const homeAde = resolveDefaultAdeHome(null);
@@ -1874,15 +1873,11 @@ export async function createAdeRuntime(args: {
       storeOfferedApiKey: saveOfferedApiKey,
     });
     projectConfigServiceRef = projectConfigService;
-    registerAccountConfigProjectRoot(projectRoot);
-    const accountAuthService = getSharedAccountAuthService({
-      projectRoots: () => [projectRoot],
-      logger,
-    });
+    const accountAuthService = getSharedAccountAuthService({ logger });
     const reportFirstAgentRun = createFirstAgentRunReporter({
       analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
       account: () => accountAuthService,
-      baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+      baseUrl: () => getSharedAccountDirectoryBaseUrl(),
       logger,
     });
     const accountStoreAdeDir = resolveMachineAdeLayout().adeDir;
@@ -2263,7 +2258,7 @@ export async function createAdeRuntime(args: {
       // machine-local file only, never the shared layer (`ade.yaml`).
       useZenCredit: () => projectConfigService.get().local.ai?.chat?.jevZenCreditEnabled === true,
       bonus: {
-        baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+        baseUrl: () => getSharedAccountDirectoryBaseUrl(),
         accountToken: () => getAccountAccessToken(),
         signedIn: () => accountAuthService.getStatus().signedIn,
       },
@@ -2595,13 +2590,13 @@ export async function createAdeRuntime(args: {
     }
     // A project with no origin names its CTO by this machine's id. A fresh
     // home may not have one yet at the first open: make it here the way the
-    // device registry would (same file, same legacy project file), so the
-    // first open's CTO is the same scout as every later one.
+    // device registry would (same file), so the first open's CTO is the same
+    // scout as every later one.
     const scoutDeviceId = !hostsProjectScout
       ? null
       : readSyncDeviceId() ?? (scoutProjectOrigin ? null : (() => {
           try {
-            return readOrCreateLocalDeviceId(syncDeviceIdPath, path.join(resolveAdeLayout(projectRoot).secretsDir, "sync-device-id"));
+            return readOrCreateLocalDeviceId(syncDeviceIdPath);
           } catch {
             return null;
           }
@@ -3755,7 +3750,7 @@ export async function createAdeRuntime(args: {
       getAccountAccessToken,
       getAccountVault: accountRuntimeLifecycle.getAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       getAccountSetting: (scope, key) => accountSettingsStore?.get(scope, key),
       productAnalyticsService,
       getDeviceId: readSyncDeviceId,
@@ -3861,7 +3856,7 @@ export async function createAdeRuntime(args: {
           overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
           logger,
           fetchSnapshot: createWorkerRegistryFetcher({
-            baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+            baseUrl: () => getSharedAccountDirectoryBaseUrl(),
             getToken: async () => {
               const token = await getAccountAccessToken();
               if (!token) throw new Error("not signed in");
@@ -3892,7 +3887,7 @@ export async function createAdeRuntime(args: {
       ? createCloudChatUploader({
           adeDir: paths.adeDir,
           chatTranscriptsDir: paths.chatTranscriptsDir,
-          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
           getAccessToken: () => getAccountAccessToken(),
           getMachineKey: () => {
             try {
@@ -4003,7 +3998,7 @@ export async function createAdeRuntime(args: {
     cloudChatUploaderRef.current = cloudChatUploader;
     teardown.push(() => cloudChatUploader?.dispose());
     if (isAdeCloudComputer() && process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
-      const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+      const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
       const laneNameClient = createCloudServerProvider({
         accessToken: async () => (await getAccountAccessToken().catch(() => null)) ?? null,
         baseUrl: laneNameBaseUrl,
@@ -4016,7 +4011,7 @@ export async function createAdeRuntime(args: {
         client: async () => laneNameClient,
         // This computer's own machine, as the signed-in account (the directory scopes it to the account).
         renameMachine: async (machineKey, name) => await new AccountMachineDirectoryService(accountAuthService, {
-          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
         }).renameMachine(machineKey, name),
         logger,
       });
@@ -4392,7 +4387,7 @@ export async function createAdeRuntime(args: {
         accountMachineMentions: {
           listAccountMachines: () => new AccountMachineDirectoryService(accountAuthService, {
             appVersion: process.env.ADE_CLI_VERSION?.trim() || BUNDLED_ADE_VERSION || "0.0.0",
-            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
           }).listMachines({ timeoutMs: 4_000 }),
           getAccountActivity: async () => {
             const first = await pushPublisherService.getAttentionSnapshot(0);
@@ -4411,7 +4406,7 @@ export async function createAdeRuntime(args: {
             return { ...latest, items: [...byId.values()], itemsTruncated: latest.itemsTruncated };
           },
           listSavedCloudChats: async () => {
-            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
             const userId = accountAuthService.getStatus().userId ?? null;
             if (!userId) return [];
             const token = await getAccountAccessToken().catch(() => null);
@@ -4433,7 +4428,7 @@ export async function createAdeRuntime(args: {
             return chats;
           },
           listCloudMachineKeys: async () => {
-            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
             const userId = accountAuthService.getStatus().userId ?? null;
             if (!userId) return new Set<string>();
             const token = await getAccountAccessToken();
@@ -5221,14 +5216,14 @@ export async function createAdeRuntime(args: {
           return { spec: { ...compiled.spec, channel: track } };
         },
         api: () => {
-          const baseUrl = getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] });
+          const baseUrl = getSharedAccountDirectoryBaseUrl();
           if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
           return createCloudApiClient({ baseUrl, accessToken: async (options) => (await getAccountAccessToken(options).catch(() => null)) ?? null });
         },
         setHookForward: async (hookId, forward) => {
           const token = await getAccountAccessToken().catch(() => null);
           if (!token) throw new Error(`Sign in to ${BRAND.NAME} to point this webhook at ${BRAND.CLOUD_NAME}.`);
-          const response = await fetch(`${resolveWebhookRelayBaseUrl(db)}/hooks/forward`, {
+          const response = await fetch(`${resolveWebhookRelayBaseUrl()}/hooks/forward`, {
             method: "POST",
             headers: { "content-type": "application/json", [ACCOUNT_RELAY_TOKEN_HEADER]: token },
             body: JSON.stringify({ hookId, forward }),
@@ -6172,7 +6167,7 @@ export async function createAdeRuntime(args: {
         runtimeKind: syncRuntimeOptions.runtimeKind ?? "headless",
         sessionActivityReportingEnabled,
         localDeviceIdPath: syncRuntimeOptions.localDeviceIdPath,
-        phonePairingStateDir: syncRuntimeOptions.phonePairingStateDir,
+        phonePairingStateDir: syncRuntimeOptions.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
         fileService: headlessLinearServices.fileService,
         laneService,
         gitService,

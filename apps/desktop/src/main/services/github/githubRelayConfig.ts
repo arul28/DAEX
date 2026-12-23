@@ -17,12 +17,11 @@ export const ADE_GITHUB_APP_DISPLAY_NAME = BRAND.NAME;
 export const GITHUB_APP_INSTALLATIONS_URL = "https://github.com/settings/installations";
 // Default hosted GitHub App webhook relay. This is a project-operated Cloudflare
 // Worker used for the ADE GitHub App integration during beta; it can be pointed
-// at a self-hosted relay via GITHUB_RELAY_API_BASE_REF or the *_API_BASE_ENV_KEYS
-// env vars. Replacing this personal default with a first-party/self-hostable
-// endpoint is a tracked pre-external-launch item.
+// at a self-hosted relay via the *_API_BASE_ENV_KEYS env vars. Replacing this
+// personal default with a first-party/self-hostable endpoint is a tracked
+// pre-external-launch item.
 export const DEFAULT_GITHUB_RELAY_API_BASE_URL = "https://ade-github-webhook-relay.arulsharma1028.workers.dev";
 
-export const GITHUB_RELAY_API_BASE_REF = "automations.githubRelay.apiBaseUrl";
 export const GITHUB_RELAY_PROJECT_REF = "automations.githubRelay.remoteProjectId";
 export const GITHUB_RELAY_TOKEN_REF = "automations.githubRelay.accessToken";
 export const GITHUB_RELAY_API_BASE_ENV_KEYS = ["ADE_GITHUB_RELAY_API_BASE_URL", "GITHUB_RELAY_API_BASE_URL"] as const;
@@ -81,10 +80,12 @@ function readSecret(reader: GitHubRelaySecretReader | null | undefined, ref: str
   return value || null;
 }
 
+/**
+ * The relay's address comes from this computer's environment, else DAEX's own.
+ * It is the same for every project.
+ */
 export function readGitHubRelayConfig(secretReader?: GitHubRelaySecretReader | null): GitHubRelayConfig {
-  const configuredApiBaseUrl =
-    readSecret(secretReader, GITHUB_RELAY_API_BASE_REF)
-    || firstEnvValue(GITHUB_RELAY_API_BASE_ENV_KEYS);
+  const configuredApiBaseUrl = firstEnvValue(GITHUB_RELAY_API_BASE_ENV_KEYS);
   const apiBaseUrl = configuredApiBaseUrl || DEFAULT_GITHUB_RELAY_API_BASE_URL;
   const remoteProjectId =
     readSecret(secretReader, GITHUB_RELAY_PROJECT_REF)

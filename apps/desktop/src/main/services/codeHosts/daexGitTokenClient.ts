@@ -1,5 +1,5 @@
 import { DAEX_SLUG_PATTERN, daexSlugFromRemote } from "../../../shared/codeHost";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -116,7 +116,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     const sentIn = { signIn, cacheAge };
     let baseUrl: string | null = null;
     try {
-      baseUrl = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+      baseUrl = parseTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl());
     } catch {
       baseUrl = null;
     }
@@ -148,20 +148,25 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     timer.unref?.();
 
     try {
-      const headers: Record<string, string> = {
-        authorization: `Bearer ${bearer}`,
-        "content-type": "application/json",
-      };
-      headers["x-ade-machine-key"] = machineKey;
-
-      const response = await fetchImpl(url, {
+      const ask = (accountToken: string) => fetchImpl(url, {
         method: "POST",
-        headers,
+        headers: {
+          authorization: `Bearer ${accountToken}`,
+          "content-type": "application/json",
+          "x-ade-machine-key": machineKey,
+        },
         body: JSON.stringify({ scope, machineKey }),
         // A redirect would send the account's bearer token to another address.
         redirect: "error",
         signal: controller.signal,
       });
+      let response = await ask(bearer);
+      if (response.status === 401) {
+        // Its time can be over for the server and not here, on a computer whose clock is behind: once more with a new one.
+        const renewed = (await deps.getAccountAccessToken({ forceRefresh: true }).catch(() => null))?.trim();
+        if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
+        if (renewed && renewed !== bearer) response = await ask(renewed);
+      }
 
       if (!response.ok) {
         const refusal = await readServerRefusal(response);
@@ -246,7 +251,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     if (!DAEX_SLUG_PATTERN.test(slug)) return { refusal: daexGitTokenRefusal("unknown_project") };
     const cached = (await deps.resolveProjectIdBySlug(slug))?.trim();
     if (cached) return { id: cached };
-    const base = resolveTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl() ?? null);
+    const base = parseTrustedAccountDirectoryBaseUrl(deps.getAccountDirectoryBaseUrl());
     if (!base) return { refusal: daexGitTokenRefusal("unreachable") };
     const bearer = await deps.getAccountAccessToken();
     if (!bearer) return { refusal: daexGitTokenRefusal("signed_out") };

@@ -531,7 +531,10 @@ listener. The phone pairs once and stays on the same port across switches.
    (`sync.host_project_missing`).
 
 The viewer draft (`sync-peer-draft.json`) records the `projectSiteId` that made
-it; other projects ignore it.
+it. Another project uses it only when its own cluster row names the same
+machine, and then dials the address in the draft. A project whose cluster row
+names a machine this computer has no saved connection to does not dial: it
+hosts itself.
 
 ### Switching on the open socket
 

@@ -446,4 +446,38 @@ describe("automation rules that follow the account", () => {
     expect(store.writeRule(rule("nightly", "after-refresh"))).toBe(true);
     expect(store.read()?.rows.map((row) => (row.value as { prompt?: string }).prompt).sort()).toEqual(["after-refresh", "only-on-new"]);
   });
+
+  it("uses a saved copy only when it names the signed-in account", async () => {
+    const OTHER_SCOPE = "repo:github.com/acme/gadgets";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rule-copy-owner-"));
+    roots.push(root);
+    const statePath = path.join(root, "rules.state.json");
+    const account = createAccountSettingsStore({
+      adeDir: path.join(root, "machine"),
+      relay: createRelay() as never,
+      getAccountUserId: () => "user-1",
+      getDeviceId: () => "mac-1",
+    });
+    account.set(OTHER_SCOPE, "automations.rule.other", rule("other", "of-another-repository"));
+    await account.sync();
+    const readWith = (copy: { ownScope: string; accountUserId: string | null }) => {
+      fs.writeFileSync(statePath, JSON.stringify({ copy: { ...copy, scope: OTHER_SCOPE, fingerprint: "saved", rows: [{ value: rule("saved", "from-the-copy") }] } }));
+      const store = createAutomationRuleAccountStore({
+        backend: account,
+        readOriginUrl: () => "https://github.com/acme/widgets.git",
+        thisComputer: () => ({ deviceId: "mac-1", name: "Mac" }),
+        projectRoot: root,
+        accountUserId: () => "user-1",
+        statePath,
+      });
+      return store.read()?.rows.map((row) => (row.value as { id: string }).id);
+    };
+
+    // No name: the account is the only source, for both ways the copy is used.
+    expect(readWith({ ownScope: SCOPE, accountUserId: null })).toEqual([]);
+    expect(readWith({ ownScope: "repo:github.com/acme/old-name", accountUserId: null })).toEqual([]);
+    expect(account.get(SCOPE, "automations.rule.other")).toBeUndefined();
+    // The person's own copy still works.
+    expect(readWith({ ownScope: SCOPE, accountUserId: "user-1" })).toEqual(["saved"]);
+  });
 });

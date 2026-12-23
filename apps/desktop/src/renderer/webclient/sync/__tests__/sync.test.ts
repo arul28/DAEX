@@ -1725,6 +1725,80 @@ describe("browser sync connection and client", () => {
     connection.dispose();
   });
 
+  it("dials at once when the page or the network comes back, and drops a link that went silent", async () => {
+    const storage = new MemoryStorage();
+    const environment = await makeEnvironment(storage, { dpopPublicKeyX963: null });
+    const visibility = new VisibilityDocument();
+    const network = new EventTarget();
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    let hostUp = true;
+    let answersPing = true;
+    const script = createSocketFactory((socket, envelope) => {
+      if (envelope.type === "hello") {
+        if (hostUp) socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
+        else socket.close(4501, "Host offline");
+      } else if (envelope.type === "heartbeat" && answersPing) {
+        socket.serverSend({ type: "heartbeat", payload: { kind: "pong", sentAt: "", dbVersion: 0 } });
+      }
+    }, { relayReady: true });
+    const connection = new SyncConnection({ socketFactory: script.factory, document: visibility.document, network });
+    const state = () => connection.getStatus().state;
+    const connecting = connection.connect(
+      environment,
+      [{ url: pairingPayload.relayUrl!, kind: "relay", dialable: true }],
+      async () => "relay-account-token",
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    await connecting;
+
+    // The page hides while the next dial waits out its backoff.
+    script.sockets[0]!.close(1006, "network");
+    expect(state()).toBe("reconnecting");
+    visibility.setVisibility("hidden");
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(script.sockets).toHaveLength(1);
+    visibility.setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(state()).toBe("connected");
+
+    // No network for a while: the backoff has grown to half a minute.
+    hostUp = false;
+    script.sockets.at(-1)!.close(1006, "network");
+    await vi.advanceTimersByTimeAsync(190_000);
+    const dials = script.sockets.length;
+    // A look at another tab for a moment is no reason to dial.
+    visibility.setVisibility("hidden");
+    visibility.setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(1_010);
+    expect(script.sockets).toHaveLength(dials);
+    hostUp = true;
+    network.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(1_010);
+    expect(script.sockets).toHaveLength(dials + 1);
+    expect(state()).toBe("connected");
+
+    // A quiet link that still answers stays; one that does not is replaced.
+    const link = script.sockets.at(-1)!;
+    await vi.advanceTimersByTimeAsync(20_000);
+    visibility.setVisibility("hidden");
+    visibility.setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(script.sockets.at(-1)).toBe(link);
+    // The network changes twice; the second time the page is hidden for a moment.
+    network.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(3_000);
+    answersPing = false;
+    visibility.setVisibility("hidden");
+    network.dispatchEvent(new Event("online"));
+    visibility.setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(link.closedWith?.code).toBe(4008);
+    expect(script.sockets.at(-1)).not.toBe(link);
+    expect(state()).toBe("connected");
+    connection.dispose();
+  });
+
   it("allows a five-second transport open and a separate hello response within twelve seconds", async () => {
     const storage = new MemoryStorage();
     const environment = await makeEnvironment(storage, { dpopPublicKeyX963: null });
@@ -4706,6 +4780,36 @@ describe("browser sync connection and client", () => {
 
     client.dispose();
     await switchPromise;
+  });
+
+  it("stops dialing a cloud computer that announced its rest, and still dials one that restarts", async () => {
+    const storage = new MemoryStorage();
+    const environment = await makeEnvironment(storage, { dpopPublicKeyX963: null });
+    vi.useFakeTimers();
+    const dialsAfter = async (reason: "cloud_rest" | "quit" | "sleep"): Promise<{ dials: number; state: string }> => {
+      const script = createSocketFactory((socket, envelope) => {
+        if (envelope.type !== "hello") return;
+        // Only the first dial finds the computer: the relay has no host after it.
+        if (script.sockets.length === 1) {
+          socket.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: helloOk() });
+        } else socket.close(4501, "Host offline");
+      }, { relayReady: true });
+      const client = new AdeSyncClient({ storage, socketFactory: script.factory, document: null });
+      const connecting = client.connect(environment.envId, signedInRelayAccess);
+      await vi.advanceTimersByTimeAsync(10);
+      await connecting;
+      script.sockets[0]!.serverSend({ type: "host_health", payload: { goingAway: { reason, at: Date.now() } } });
+      if (reason === "quit") script.sockets[0]!.close(1006, "restarting");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      const result = { dials: script.sockets.length - 1, state: client.getStatus().state };
+      client.dispose();
+      return result;
+    };
+
+    expect(await dialsAfter("cloud_rest")).toEqual({ dials: 0, state: "disconnected" });
+    expect((await dialsAfter("quit")).dials).toBeGreaterThan(5);
+    // An ordinary computer that sleeps comes back by itself: nothing else watches for it.
+    expect((await dialsAfter("sleep")).dials).toBeGreaterThan(5);
   });
 });
 

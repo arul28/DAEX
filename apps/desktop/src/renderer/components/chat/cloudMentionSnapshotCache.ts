@@ -19,15 +19,18 @@ import { savedChatLocationForSession } from "../../state/cloudSavedChats";
 const RECHECK_MS = 30_000;
 const FIRST_READ_WAIT_MS = 800;
 
-type Entry = { snapshot: CloudMentionSnapshot | null; checkedAt: number; inFlight: Promise<CloudMentionSnapshot | null> | null };
+type Entry = { snapshot: CloudMentionSnapshot | null; checkedAt: number; inFlight: Promise<CloudMentionSnapshot | null> | null; failure: string | null };
 
 const entries = new Map<string, Entry>();
 registerAccountOwnedCache("cloudMentionSnapshotCache", () => {
   entries.clear();
 });
 
-/** Where a resting chat's saved menu is: its computer, project and lane, from its saved copy. */
-export function restingMentionAddress(sessionId: string): { machineKey: string; projectKey: string; laneId: string | null } | null {
+/** Where a resting computer's saved menu is: its computer, project and lane. */
+type MentionAddress = { machineKey: string; projectKey: string; laneId: string | null };
+
+/** The address of a resting chat's menu, from its saved copy. */
+export function restingMentionAddress(sessionId: string): MentionAddress | null {
   const location = savedChatLocationForSession(sessionId);
   const projectKey = location?.row.projectKey?.trim();
   if (!location || !projectKey) return null;
@@ -49,11 +52,20 @@ export async function restingMentionSnapshot(
   options: { waitMs?: number | null } = {},
 ): Promise<{ snapshot: CloudMentionSnapshot; laneId: string | null } | null> {
   const address = restingMentionAddress(sessionId);
-  if (!address) return null;
+  const snapshot = address && await savedMentionSnapshot(address, options);
+  return address && snapshot ? { snapshot, laneId: address.laneId } : null;
+}
+
+/** The same for a computer, project and lane. */
+export async function savedMentionSnapshot(
+  address: MentionAddress,
+  /** `fresh`: a caller that asks once waits for the check, also when the window holds a copy. With none, a failed check throws. */
+  options: { waitMs?: number | null; fresh?: boolean } = {},
+): Promise<CloudMentionSnapshot | null> {
   // Another account in this window starts empty: it never sees the last one's file names.
   const stamp = accountReadStamp();
   const key = `${stamp.scope ?? "signed-out"}\n${stamp.generation}\n${address.machineKey}\n${address.projectKey}\n${address.laneId ?? ""}`;
-  const entry = entries.get(key) ?? { snapshot: null, checkedAt: 0, inFlight: null };
+  const entry = entries.get(key) ?? { snapshot: null, checkedAt: 0, inFlight: null, failure: null };
   entries.set(key, entry);
   if (Date.now() - entry.checkedAt >= RECHECK_MS) {
     entry.inFlight ??= runAccountCall({
@@ -64,6 +76,7 @@ export async function restingMentionSnapshot(
       since: entry.snapshot?.savedAt ?? null,
     }).then((answer) => {
       // A failed read keeps what the window holds, and asks again on the next query.
+      entry.failure = answer && !answer.ok && answer.code === "network" ? answer.message : null;
       if (!answer?.ok) return entry.snapshot;
       entry.checkedAt = Date.now();
       const result = answer.result;
@@ -77,8 +90,9 @@ export async function restingMentionSnapshot(
   }
   const waitMs = options.waitMs === undefined ? FIRST_READ_WAIT_MS : options.waitMs;
   const pending = entry.inFlight;
-  const snapshot = entry.snapshot ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
+  const snapshot = (options.fresh && pending ? null : entry.snapshot) ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
   // The account changed during the wait: the answer is the last account's.
   if (!isAccountReadCurrent(stamp)) return null;
-  return snapshot ? { snapshot, laneId: address.laneId } : null;
+  if (options.fresh && !snapshot && entry.failure) throw new Error(entry.failure);
+  return snapshot;
 }

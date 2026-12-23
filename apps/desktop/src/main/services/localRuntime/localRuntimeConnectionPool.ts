@@ -962,7 +962,7 @@ const BRAIN_UPDATE_IN_FLIGHT_MS: Readonly<Record<string, number>> = {
 function readInFlightBrainUpdate(
   runtimeDir: string,
   nowMs: number = Date.now(),
-): { state: string; version: string | null } | null {
+): { state: string; version: string | null; remainingMs: number } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(path.join(runtimeDir, "update-status.json"), "utf8"));
@@ -978,8 +978,8 @@ function readInFlightBrainUpdate(
   if (!Number.isFinite(updatedAtMs)) return null;
   const ageMs = nowMs - updatedAtMs;
   // A timestamp from the future is a clock step, not a fresh update.
-  if (ageMs < 0 || ageMs > windowMs) return null;
-  return { state, version: typeof record.version === "string" ? record.version : null };
+  if (ageMs < 0 || ageMs >= windowMs) return null;
+  return { state, version: typeof record.version === "string" ? record.version : null, remainingMs: windowMs - ageMs };
 }
 
 /** Told to callers whose connect attempt was refused while an update runs. */
@@ -3772,6 +3772,13 @@ export class LocalRuntimeConnectionPool {
     this.noteBrainHistory("update_window_ended", { reason });
   }
 
+  /** How long the pool may still refuse connects for an update (`isUpdateWindowActive`); 0 when it does not. */
+  updateWindowRemainingMs(): number {
+    const now = Date.now();
+    const brainUpdate = readInFlightBrainUpdate(resolveMachineAdeLayout().runtimeDir, now);
+    return Math.max(0, this.updateWindowUntilMs - now, brainUpdate?.remainingMs ?? 0);
+  }
+
   private isUpdateWindowActive(): boolean {
     // A brain update this app did not start -- `ade brain update`, or
     // "Update & restart" pressed on another machine -- removes and restarts the
@@ -3782,7 +3789,7 @@ export class LocalRuntimeConnectionPool {
     if (brainUpdate) {
       if (!this.loggedBrainUpdateWindow) {
         this.loggedBrainUpdateWindow = true;
-        this.logger.info("local_runtime.brain_update_in_flight", brainUpdate);
+        this.logger.info("local_runtime.brain_update_in_flight", { state: brainUpdate.state, version: brainUpdate.version });
       }
       return true;
     }

@@ -35,6 +35,9 @@
  *  11. Desktop code never reads a bare `app.getVersion()`: after a fast layer
  *      update it still answers the shell binary's version. Each read says which
  *      version it means with `effectiveAppVersion(...)` or `shellAppVersion(...)`.
+ *  12. The account server's address and the sign-in service come from this
+ *      computer's environment, else DAEX's own, in one place
+ *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -820,6 +823,35 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const ACCOUNT_ADDRESS_REL = "apps/ade-cli/src/services/account/sharedAccountAuthService.ts";
+/** Each of these reads the environment itself and checks the address the same way. */
+const ACCOUNT_ADDRESS_READERS = new Set([
+  ACCOUNT_ADDRESS_REL,
+  "apps/ade-cli/src/services/account/accountAuthService.ts",
+  "apps/ade-cli/src/services/account/accountMachineDirectoryService.ts",
+  "apps/desktop/src/main/services/diagnostics/autoDiagnosticsService.ts",
+  "apps/desktop/src/main/services/usage/usageResearchUploader.ts",
+]);
+
+/** A client asks `getSharedAccountDirectoryBaseUrl()` where to send the account token; it never works it out. */
+export function checkAccountAddressSource(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const top of ["apps/ade-cli/src", "apps/desktop/src/main"]) {
+    if (!fs.existsSync(path.join(root, top))) continue;
+    for (const { file, text } of readSources(path.join(root, top))) {
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (rel === ACCOUNT_ADDRESS_REL && /project(?:Root|Secret)/i.test(withoutComments(text))) {
+        errors.push(`${rel}: the account server's address must not depend on a project (found projectRoot or projectSecret).`);
+      }
+      if (ACCOUNT_ADDRESS_READERS.has(rel)) continue;
+      if (/\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/.test(withoutComments(text))) {
+        errors.push(`${rel}: reads the account server's address itself. Use getSharedAccountDirectoryBaseUrl().`);
+      }
+    }
+  }
+  return errors;
+}
+
 const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
@@ -1344,6 +1376,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkNoSettingsFromProjectFolder(root),
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
+    ...checkAccountAddressSource(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),

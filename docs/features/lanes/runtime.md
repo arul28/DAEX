@@ -101,6 +101,17 @@ command or script may run 20 minutes (`LANE_ENV_COMMAND_TIMEOUT_MS`); callers
 of `lane.initEnv` and `lane.applyTemplate` wait 45
 (`LANE_ENV_SETUP_TIMEOUT_MS`).
 
+A command is done when its shell has exited and its output closes. A process
+the shell left running (`npm run dev &`) keeps that output open, so after the
+shell's exit the command is also done once nothing was printed for 60 seconds
+(2 seconds after a kill or a cancel), or at its limit: one that prints all the
+time is waited for until then. Its result is the shell's own exit code. The
+left process keeps running, and DAEX reads and drops what it prints. A setup
+line that starts a quiet job later steps need must `wait` for it. A delete or
+archive of the lane stops the left process (`laneFolderProcessReaper.ts`),
+found by its working folder on macOS and Linux, and on Windows only by a path
+in the lane that its program or command line names.
+
 On desktop the create dialog closes on submit and `runDetachedLaneCreate`
 runs create and setup in the background on the chosen machine; the sidebar
 shows "Creating…" then "Setting up…", and a failure leaves a sticky toast with

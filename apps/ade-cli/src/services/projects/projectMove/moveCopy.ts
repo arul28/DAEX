@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { BRAND } from "../../../../../desktop/src/shared/brand";
 import { ADE_DIR_NAMES, currentProjectAdeDir } from "../../../../../desktop/src/shared/adeDirNames";
+import { GIT_CONFIG_OVERRIDE_ARGS } from "../../../../../desktop/src/main/services/git/gitReadEnv";
 
 const execFileAsync = promisify(execFile);
 
@@ -95,7 +96,7 @@ export async function trackedDependencyDirs(root: string, laneRelativePaths: rea
   for (const relative of ["", ...laneRelativePaths]) {
     let stdout: string;
     try {
-      ({ stdout } = await execFileAsync("git", ["-C", path.join(root, relative), "ls-files", "-z"], {
+      ({ stdout } = await execFileAsync("git", [...GIT_CONFIG_OVERRIDE_ARGS, "-C", path.join(root, relative), "ls-files", "-z"], {
         timeout: 5 * 60_000,
         maxBuffer: 256 * 1024 * 1024,
         env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },

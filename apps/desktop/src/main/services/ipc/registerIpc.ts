@@ -10263,7 +10263,8 @@ export function registerIpc({
       await ensureAgentChatContext().agentChatService.resolveCrossMachineBatchMoveApproval(arg),
   );
 
-  handle(IPC.agentChatSend, async (_event, arg: AgentChatSendArgs): Promise<void> => {
+  // A send that joined a full queue was dropped: the answer says so (`assertSendTaken`).
+  handle(IPC.agentChatSend, async (_event, arg: AgentChatSendArgs): Promise<void | AgentChatSteerResult> => {
     const ctx = ensureAgentChatContext();
     // Host-only metadata is stripped at the boundary. `scheduledWake` and
     // `usageLimitResume: "manual"` exempt a message from the auto-resume cancel
@@ -10275,7 +10276,7 @@ export function registerIpc({
     const metadata = stripHostOnlyChatMetadata(
       arg?.metadata as Record<string, unknown> | null | undefined,
     );
-    await ctx.agentChatService.sendMessage(
+    return await ctx.agentChatService.sendMessage(
       { ...arg, ...(metadata ? { metadata } : { metadata: undefined }) } as AgentChatSendArgs,
       { awaitDispatch: true },
     );
@@ -13502,7 +13503,6 @@ export function registerIpc({
   // service in main and only ever exposes the token-free surface to the
   // renderer — getToken is deliberately never wired here.
   const accountBridge = createAccountBridge({
-    getProjectRoot: () => getCtx().project.rootPath ?? null,
     reconcileAccountOwnership: (currentOwnerUserId, reconcileOptions) => {
       const signedOut = !currentOwnerUserId && reconcileOptions?.signedOut === true;
       try {

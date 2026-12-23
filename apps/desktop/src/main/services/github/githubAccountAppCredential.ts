@@ -6,7 +6,7 @@ import {
   type AccountAppTokenClient,
   type AccountAppTokenStore,
 } from "../../../shared/github/accountAppTokenClient";
-import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
+import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import type { GitHubAccountAppStatus, GitHubRepoRef } from "../../../shared/types";
 import {
   appGrantAllowsCapability,
@@ -97,7 +97,7 @@ export function createGithubAccountAppCredential(deps: {
       getAccountUserId: () => getAccountUserId(),
       getDirectoryBaseUrl: () => {
         try {
-          return resolveTrustedAccountDirectoryBaseUrl(getDirectoryBaseUrl() ?? null);
+          return parseTrustedAccountDirectoryBaseUrl(getDirectoryBaseUrl());
         } catch {
           return null;
         }
