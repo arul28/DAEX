@@ -153,14 +153,24 @@ async function seatsTaken(env: CloudEnv): Promise<number> {
   return Number(row?.taken ?? 0);
 }
 
-/** Seats held before the one this account took at `now`: every line in use, and the setups that came first. */
-async function seatsAhead(env: CloudEnv, userId: string, now: number): Promise<number> {
-  const row = await env.DB.prepare(`
-    select count(*) as ahead from scout_texts where user_id <> ?1
-      and (state = 'on' or (state = 'pending' and (updated_at < ?2 or (updated_at = ?2 and user_id < ?1))))
-  `).bind(userId, now).first<{ ahead: number }>();
-  return Number(row?.ahead ?? 0);
+/**
+ * Holds a seat for this account before anything else is asked for. The count
+ * and the claim are one statement, so the last seat goes to one person however
+ * many ask at once. A setup that dies here is freed by the cron, like an unused code.
+ */
+async function takeSeat(env: CloudEnv, userId: string, now: number): Promise<boolean> {
+  const taken = await env.DB.prepare(`
+    insert into scout_texts (user_id, state, code_expires_at, created_at, updated_at)
+    select ?1, 'pending', ?2, ?3, ?3
+    where (select count(*) from scout_texts where state <> 'off' and user_id <> ?1) < ?4
+    on conflict (user_id) do update set state = 'pending', code = null, code_expires_at = excluded.code_expires_at, updated_at = excluded.updated_at
+  `).bind(userId, now + CODE_TTL_MS, now, seatsOf(env)).run();
+  return Boolean(taken.meta?.changes);
 }
+
+/** Gives back a seat `takeSeat` held for a setup that got no code. */
+const returnSeat = (env: CloudEnv, userId: string, now: number): Promise<unknown> =>
+  env.DB.prepare("update scout_texts set state = 'off', code_expires_at = null where user_id = ? and state = 'pending' and code is null and updated_at = ?").bind(userId, now).run();
 
 const lineOf = (row: Row): PhotonLine | null => (row.space_id && row.sender_id ? { spaceId: row.space_id, senderId: row.sender_id } : null);
 /** `sms:` with a body, the way Messages on iPhone and Mac reads it. */
@@ -327,8 +337,21 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
   if (!await takeRequest(env, userId, "scout_texts_setup", now)) return fail("rate_limited", "That's a lot of tries. Wait an hour, then try again.", 429);
   const other = await env.DB.prepare("select user_id from scout_texts where phone_hash = ? and user_id <> ?").bind(phoneHash, userId).first<{ user_id: string }>();
   if (other) return fail("phone_taken", `That number already texts a ${BRAND.BOT_NOUN} on another account.`, 409);
-  if (row?.state !== "pending" && row?.state !== "on" && await seatsTaken(env) >= seatsOf(env)) return fail("not_found", "Texting isn't available right now.", 404);
+  const holding = row?.state === "pending" || row?.state === "on";
+  if (!holding && !await takeSeat(env, userId, now)) return fail("not_found", "Texting isn't available right now.", 404);
+  try {
+    return await giveNumber(env, { userId, authorization, now, waitUntil, row, botId, sealed, photo, phone, phoneHash });
+  } finally {
+    if (!holding) await returnSeat(env, userId, now).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
+  }
+}
 
+/** The rest of a setup that holds a seat: the relay hook, the number, and the code. */
+async function giveNumber(env: RelayEnv, setup: {
+  userId: string; authorization: string; now: number; waitUntil: CloudWaitUntil; row: Row | null;
+  botId: string; sealed: string; photo: string | null; phone: string; phoneHash: string;
+}): Promise<Response> {
+  const { userId, authorization, now, waitUntil, row, botId, sealed, photo, phone, phoneHash } = setup;
   const hook = await registerHook(env, authorization, row, userId, now);
   if (!hook) return setupFailed();
   // A different phone gives its seat back first, so one person never holds two.
@@ -366,12 +389,6 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
     const winner = await env.DB.prepare("select user_id from scout_texts where phone_hash = ? and user_id <> ?").bind(phoneHash, userId).first<{ user_id: string }>();
     if (winner) return fail("phone_taken", `That number already texts a ${BRAND.BOT_NOUN} on another account.`, 409);
     throw error;
-  }
-  // Several people can take the last seat at the same moment: the later ones give theirs back.
-  if (row?.state !== "pending" && row?.state !== "on" && await seatsAhead(env, userId, now) >= seatsOf(env)) {
-    const mine = await readRow(env, userId);
-    if (mine) await turnOff(env, mine, "unverified", now, waitUntil).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
-    return fail("not_found", "Texting isn't available right now.", 404);
   }
   if (!await writeSetting(env, authorization, botId, now)) return setupFailed();
   logCloud("scout_texts.set_up", { photo: photo != null });
